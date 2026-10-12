@@ -7030,6 +7030,9 @@ pub struct Document {
     /// that copies the design does not copy the pictures.
     #[serde(default, skip_serializing, deserialize_with = "crate::markup_image::deserialize")]
     pub markup_images: std::collections::BTreeMap<String, crate::blob::Blob>,
+    /// Manufacturing: the tool library and the setups with their operations.
+    #[serde(default, skip_serializing_if = "crate::manufacture::Manufacture::is_empty")]
+    pub manufacture: crate::manufacture::Manufacture,
 }
 
 /// The browser's view of a design: items and folders hidden or shown, sketch profiles and
@@ -7422,6 +7425,7 @@ impl Document {
             plugin_data: Default::default(),
             plugin_data_omissions: serde_json::Value::Null,
             markup_images: Default::default(),
+            manufacture: Default::default(),
         }
     }
 

@@ -80,6 +80,7 @@ pub mod json_budget;
 pub mod json_layout;
 pub mod kernel_stamp;
 mod lineage;
+pub mod manufacture;
 pub mod markup_image;
 mod mesh_reconstruct;
 pub mod metadata;
@@ -372,6 +373,8 @@ pub use shaft_spline::SplineNumbers;
 pub use shaft_spline::SplinePlan;
 pub use shaft_spline::SplineRefusal;
 pub use solidcraft_feature_sheet_metal as develop;
+pub use params::{ParamRow, ParamUser, cycles};
+pub use solidcraft_cam as cam;
 pub use solidcraft_kernel as kernel;
 pub use solidcraft_sketch as sketch;
 

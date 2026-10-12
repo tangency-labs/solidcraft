@@ -111,6 +111,7 @@ solidcraft-panel-layout = { workspace = true }
 image = { workspace = true, features = ["jpeg"] }
 # an SVG canvas or decal image, drawn into a PNG as it is inserted (src/cmd/canvas_svg.rs)
 resvg = { workspace = true }
+solidcraft-cam = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
