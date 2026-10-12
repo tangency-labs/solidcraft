@@ -34,7 +34,7 @@ pub fn tab_name(tab: &str) -> String {
     solidcraft_ui_text::tr_label(&cased).to_string()
 }
 
-pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "ANNOTATE", "MANAGE", "VIEW"];
+pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "ANNOTATE", "MANUFACTURE", "MANAGE", "VIEW"];
 
 /// The contextual tab Assemble mode opens while it runs, as a sketch opens SKETCH.
 pub const ASSEMBLE_MODE_TAB: &str = "ASSEMBLE MODE";
