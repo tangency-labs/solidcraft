@@ -41,6 +41,8 @@ pub(crate) mod browser;
 pub use browser::camera_of as named_view_camera;
 mod cell_grid;
 pub(crate) mod clearance;
+mod browser;
+mod cam;
 mod clipboard;
 mod clipboard_foreign;
 mod compare;
@@ -1041,6 +1043,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_sketch::COMMANDS.iter());
     v.extend(drawing_view::COMMANDS.iter());
     v.extend(settings::COMMANDS.iter());
+    v.extend(cam::COMMANDS.iter());
     v.extend(diagnostics::COMMANDS.iter());
     v.extend(drawing_ui::COMMANDS.iter());
     v.extend(render::COMMANDS.iter());

@@ -7277,6 +7277,9 @@ pub struct Document {
     /// that copies the design does not copy the pictures.
     #[serde(default, skip_serializing, deserialize_with = "crate::markup_image::deserialize")]
     pub markup_images: std::collections::BTreeMap<String, crate::blob::Blob>,
+    /// Manufacturing: the tool library and the setups with their operations.
+    #[serde(default, skip_serializing_if = "crate::manufacture::Manufacture::is_empty")]
+    pub manufacture: crate::manufacture::Manufacture,
 }
 
 /// A part of a design that a change can be limited to: [`Document::same_apart_from`] leaves it out.
@@ -7766,6 +7769,7 @@ impl Document {
             plugin_data: Default::default(),
             plugin_data_omissions: serde_json::Value::Null,
             markup_images: Default::default(),
+            manufacture: Default::default(),
         }
     }
 
