@@ -1393,6 +1393,8 @@ fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     app.session.surface_types.hash(&mut h);
     world.hash(&mut h);
     view.hash(&mut h);
+    // The simulated stock, drawn in place of the bodies it was cut for.
+    crate::cam_ui::stock_key(app).hash(&mut h);
     h.finish()
 }
 
@@ -3944,7 +3946,10 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     let st = crate::open_meshing::shown_world(app);
     // The blocks the last scene built, reused when their bodies come back as they were.
     let mut kept = app.viewport.blocks.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
-    let (mut sc, made, draws) = body_scene(app, &st, |_| true, true, &mut kept);
+    // A simulated stock is drawn in place of the bodies it was cut for.
+    let stock = crate::cam_ui::stock_shown(app);
+    let (mut sc, made, draws) = body_scene(app, &st, |_| !stock, true, &mut kept);
+    crate::cam_ui::stock_scene(app, &mut sc);
     app.viewport.simplified_edges.prune();
     keep_body_tris(app, &made);
     if let Ok(mut b) = app.viewport.blocks.lock() {
