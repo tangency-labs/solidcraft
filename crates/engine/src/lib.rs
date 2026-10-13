@@ -74,6 +74,7 @@ pub mod step_delta;
 pub mod thumbnail;
 pub mod timing;
 pub mod title_block_text;
+pub mod toollib;
 #[cfg(feature = "usage-stats")]
 pub mod usage;
 pub mod view;
