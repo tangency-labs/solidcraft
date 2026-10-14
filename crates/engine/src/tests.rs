@@ -2264,6 +2264,7 @@ fn hostile_params_never_panic() {
                                 if k == "path"
                                     && (id.starts_with("parameters.")
                                         || id == "timeline.export_script"
+                                        || id.starts_with("cam.")
                                         || matches!(
                                             id,
                                             "file.export_3mf"
@@ -2278,7 +2279,7 @@ fn hostile_params_never_panic() {
                                         ))
                                     || (id == "diagnostics.profile" && k == "trace")
                                 {
-                                    continue; // parameter, script, export, package and trace files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, CAM, export, package and trace files: covered by their own tests (no stray files)
                                 }
                                 if k == "trace" && id == "diagnostics.profile" {
                                     continue; // the profile's trace file: covered by its own test (no stray files)
