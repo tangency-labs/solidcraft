@@ -1752,6 +1752,8 @@ struct PanelButton<'a> {
     coming_soon: bool,
     split_title: String,
     split_name: String,
+    /// The command waits for the user (`SolveApp::attention`).
+    attention: bool,
 }
 
 impl PanelButton<'_> {
@@ -1774,6 +1776,7 @@ impl PanelButton<'_> {
             }),
             app_paints: self.persistent,
             covers: self.covers,
+            attention: self.attention,
         }
     }
 }
@@ -1927,6 +1930,7 @@ impl<'n> RibbonPanels<'n> {
                         coming_soon: coming_soon(app, selected),
                         split_title,
                         split_name: family.map(|f| app.tr_label(f.label).to_owned()).unwrap_or_default(),
+                        attention: app.attention.contains_key(selected.id),
                     };
                     if cell { gallery.push(button) } else { large.push(button) }
                 }
@@ -2016,6 +2020,7 @@ impl<'n> RibbonPanels<'n> {
                         icon: &b.icon,
                         size: *size,
                         planned: false,
+                        attention: false,
                         enabled: true,
                         pressed: false,
                         exit: false,
@@ -3201,6 +3206,10 @@ fn command_tooltip(
         }
         if let Some(reason) = reason {
             ui.add(egui::Label::new(egui::RichText::new(reason).color(t.text_dim)).wrap());
+        }
+        // What waits for the user, as the button's mark says.
+        if let Some(why) = app.attention.get(command.id) {
+            ui.add(egui::Label::new(egui::RichText::new(why).color(t.warning)).wrap());
         }
     })
 }

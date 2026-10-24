@@ -90,6 +90,7 @@ pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> 
                 .len();
         }
         d.listed = Some((key, Arc::new(rows)));
+        d.linked = Arc::new(linked(app));
         d.lists += 1;
     }
     let all = d.listed.as_ref().map(|(_, rows)| rows.clone()).unwrap_or_default();
@@ -225,6 +226,7 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
             ("parameters.redesign.export_json", "export_tray", "json"),
             ("parameters.redesign.export_csv", "export_tray", "csv"),
             ("parameters.redesign.import", "import_tray", ""),
+            ("parameters.link_button", "chain", "link"),
         ];
         let search_width = if narrow { t.space_24 * 5.0 + t.space_10 } else { t.space_24 * 8.0 + t.space_8 };
         let labelled_width: f32 = actions.iter().map(|(label, icon, _)| ui_kit::icon_label_width(ui, tr(label), Some(icon), false)).sum();
@@ -271,13 +273,20 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
                 } else {
                     ui_kit::icon_label_button(ui, label, icon, true, false)
                 };
-                let key = if ext.is_empty() { "params:import".to_owned() } else { format!("params:export_{ext}") };
+                let key = match ext {
+                    "" => "params:import".to_owned(),
+                    "link" => "params:link".to_owned(),
+                    _ => format!("params:export_{ext}"),
+                };
                 crate::scenario::publish_target(&key, response.rect);
                 // The icon-only button brings its own tooltip: a second one would stack (#26709).
                 let response = if icons_only { response } else { response.backing_on_hover_text(label) };
                 if response.clicked() {
                     if ext.is_empty() {
                         app.pick_open_command("parameters.import", json!({}), IMPORT_TYPES);
+                    } else if ext == "link" {
+                        // Another design's user parameters, by name and read-only.
+                        app.pick_open_command("parameters.link_design", json!({}), &solidcraft_engine::io::DESIGN_EXTS);
                     } else {
                         app.pick_save_command(&format!("parameters.{ext}"), &[ext], "parameters.export", json!({"format":ext}));
                     }

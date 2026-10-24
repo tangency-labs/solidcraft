@@ -497,6 +497,7 @@ fn groups(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, workspace: &W
                             ribbon::ButtonSize { width: 40.0, min_width: 40.0 }
                         },
                         planned: false,
+                        attention: false,
                         enabled: true,
                         pressed: false,
                         exit: false,

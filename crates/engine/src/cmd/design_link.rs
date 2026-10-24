@@ -17,7 +17,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::Serialize;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::{DesignLink, Document, FeatureKind};
+use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedDesign};
 use solidcraft_sketch::LinkSource;
 
 /// The folder relative link paths are kept against: the design's own, once it has a file.
@@ -284,25 +284,27 @@ fn font_paths_through(design: &mut Cow<'_, Document>, map: impl Fn(&str) -> Opti
 /// here, and so does anything else that rewrites them (a pack's entry names).
 pub(crate) fn map_paths(design: &mut Cow<'_, Document>, map: impl Fn(&str) -> String) {
     let changed = mapped(design, &map);
-    if changed.0.is_some() || changed.1.is_some() {
+    if changed.0.is_some() || changed.1.is_some() || changed.2.is_some() {
         put(design.to_mut(), changed);
     }
 }
 
 /// Each whole file a link path of `doc`, a design saved at `from`, names, once, in the order first
-/// named: its component links', then its drawings' sources'. The read-only side of [`map_paths`].
+/// named: its component links', then its drawings' sources', then its linked designs' (Link
+/// Parameters). The read-only side of [`map_paths`].
 #[cfg_attr(not(test), expect(dead_code, reason = "a design pack (#9857) lists the files it packs here"))]
 pub(crate) fn linked_files(doc: &Document, from: Option<&str>) -> Vec<PathBuf> {
     // A link to a design that came from the session names no file: it is not a file to pack.
     let links = doc.links.values().map(|link| link.path.as_str()).filter(|path| !path.is_empty());
     let sources = doc.drawings.iter().flat_map(|d| d.sources.iter().filter_map(|source| source.path.as_deref()));
+    let linked = doc.linked_designs.iter().map(|d| d.path.as_str());
     let mut seen = BTreeSet::new();
-    links.chain(sources).map(|path| absolute(&resolve(from, path))).filter(|file| seen.insert(file.clone())).collect()
+    links.chain(sources).chain(linked).map(|path| absolute(&resolve(from, path))).filter(|file| seen.insert(file.clone())).collect()
 }
 
-/// A design's component links and drawings after a map of its link paths, each `None` when none of
-/// its paths changed.
-type Mapped = (Option<BTreeMap<u64, DesignLink>>, Option<Vec<Arc<Drawing>>>);
+/// A design's component links, drawings and linked designs after a map of its link paths, each
+/// `None` when none of its paths changed.
+type Mapped = (Option<BTreeMap<u64, DesignLink>>, Option<Vec<Arc<Drawing>>>, Option<Vec<LinkedDesign>>);
 
 /// What `map` makes of `doc`'s link paths ([`map_paths`]): the one list of the kinds of link path.
 fn mapped(doc: &Document, map: &impl Fn(&str) -> String) -> Mapped {
@@ -311,16 +313,20 @@ fn mapped(doc: &Document, map: &impl Fn(&str) -> String) -> Mapped {
         doc.links.iter().map(|(c, l)| (*c, DesignLink { path: if l.path.is_empty() { String::new() } else { map(&l.path) }, ..l.clone() })).collect();
     let mut drawings = doc.drawings.clone();
     let sources = sources_through(&mut drawings, map);
-    ((links != doc.links).then_some(links), sources.then_some(drawings))
+    let linked: Vec<LinkedDesign> = doc.linked_designs.iter().map(|d| LinkedDesign { path: map(&d.path), ..d.clone() }).collect();
+    ((links != doc.links).then_some(links), sources.then_some(drawings), (linked != doc.linked_designs).then_some(linked))
 }
 
 /// The links and drawings a map changed, put into `doc`.
-fn put(doc: &mut Document, (links, drawings): Mapped) {
+fn put(doc: &mut Document, (links, drawings, linked): Mapped) {
     if let Some(links) = links {
         doc.links = links;
     }
     if let Some(drawings) = drawings {
         doc.drawings = drawings;
+    }
+    if let Some(linked) = linked {
+        doc.linked_designs = linked;
     }
 }
 
