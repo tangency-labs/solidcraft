@@ -9,7 +9,7 @@ use egui::{Modifiers, Pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
-pub use solidcraft_engine::doc::display_units::{format_length, length_number, length_precision, unit_scale};
+pub use solidcraft_engine::doc::display_units::{format_length, format_mass, length_number, length_precision, unit_scale};
 use solidcraft_engine::doc::drawing::template;
 use solidcraft_engine::geom::cell::Projection;
 use solidcraft_viewport::Camera;
@@ -2484,6 +2484,13 @@ pub fn graphics_backend_label(backend: &str) -> String {
         "metal" => "Metal".into(),
         other => other.to_string(),
     }
+}
+
+/// A mass given in grams, in the preferences' mass unit and decimals. A saved unit that isn't a mass unit (or more
+/// than 8 decimals) reads as kilograms at 2 decimals, and a mass that isn't a number as a dash.
+pub fn show_mass(app: &SolveApp, grams: f64) -> String {
+    let p = &app.preferences;
+    format_mass(grams, &p.mass_unit, p.mass_decimals).or_else(|_| format_mass(grams, "kg", 2)).unwrap_or_else(|_| "—".into())
 }
 
 /// The window system choices (`Prefs::window_system`, #3083).
@@ -7592,6 +7599,8 @@ mod tests {
             ("nav_bridge_enabled", json!(true), PAGE_MOUSE3D),
             ("nav_bridge_port", json!(9876), PAGE_MOUSE3D),
             ("space_mouse_speed", json!(2.0), PAGE_MOUSE3D),
+            ("mass_unit", json!("lb"), PAGE_DESIGN),
+            ("mass_decimals", json!(3), PAGE_DESIGN),
             ("nav", json!("blender"), PAGE_NAVIGATION),
             ("look_at_anim", json!(false), PAGE_NAVIGATION),
             ("keep_hover_while_navigating", json!(false), PAGE_NAVIGATION),

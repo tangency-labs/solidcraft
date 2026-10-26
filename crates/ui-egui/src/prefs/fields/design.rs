@@ -91,6 +91,10 @@ macro_rules! design_preferences {
             /// The most parameters Down arrow lists in an empty expression box (#9246): fewer keeps the
             /// list light in a large design.
             parameter_list_rows: u16 = 50, PAGE_DESIGN;
+            /// The unit masses are shown in (`g`, `kg` or `lb`, #4866) and its decimals, a minimum
+            /// (`display_units::mass_number`).
+            mass_unit: String = "kg".into(), PAGE_DESIGN;
+            mass_decimals: u8 = 2, PAGE_DESIGN;
             /// The template new drawings of a part start from: a part's built-in, by name (ISO A3 when not set,
             /// or set to one this version doesn't have for a part), or a template file's path (#22120).
             part_drawing_template: String = template::default_for(false).into(), PAGE_DESIGN;
