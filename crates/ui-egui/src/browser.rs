@@ -2141,7 +2141,7 @@ impl Lit {
                 | Sel::ExternalSketchCurve { sketch, .. }
                 | Sel::ExternalSketchPoint { sketch, .. }
                 | Sel::PlacedSketchPoint { sketch, .. } => Thing::Sketch(*sketch),
-                Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => {
+                Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => {
                     match app.session.active_sketch {
                         Some(id) => Thing::Sketch(id),
                         None => continue,

@@ -10284,6 +10284,7 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
         | Sel::Feature { .. }
         | Sel::Occurrence { .. }
         | Sel::SketchConstraint { .. }
+        | Sel::SketchPattern { .. }
         | Sel::Drawing { .. }
         | Sel::JointOrigin { .. } => return None,
     })
@@ -11459,6 +11460,10 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
             cloud.hash(h);
             index.hash(h);
             hash_vec3(*point, h);
+        }
+        Sel::SketchPattern { id } => {
+            23u8.hash(h);
+            id.hash(h);
         }
         Sel::JointOrigin { name } => {
             19u8.hash(h);
