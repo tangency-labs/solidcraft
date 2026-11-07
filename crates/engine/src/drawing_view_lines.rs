@@ -335,12 +335,12 @@ pub fn paper_group(lines: &Lines, object: u64, group: LineGroup) -> Group {
     paper_lines(lines, object, group).0
 }
 
-/// `lines` as the paper scene group of the view `object`, in line `group`, and the index in `lines`
-/// of the line each stroke draws (none for a thread's): each piece one stroke, closed when it ends
-/// where it starts. Painted from the bottom: hidden pieces, dashed hidden lines, then reference
-/// parts' visible ones as thin lines, then the model's as visible lines; each with its threads after
-/// it: root lines thin, limit lines as the part's edges.
-pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
+/// `lines` as the paper scene group of the view `object`, in line `group`, and for each stroke the
+/// index in `lines` of the line it draws and that piece's visibility (none for a thread's): each
+/// piece one stroke, closed when it ends where it starts. Painted from the bottom: hidden pieces,
+/// dashed hidden lines, then reference parts' visible ones as thin lines, then the model's as visible
+/// lines; each with its threads after it: root lines thin, limit lines as the part's edges.
+pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<(usize, Visibility)>>) {
     let stroke = |piece: &Piece, width_mm: f64| {
         let path: Vec<Seg2> = piece.path.iter().copied().filter_map(drawable).collect();
         let ends_meet = path.first().zip(path.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= EPS);
@@ -353,7 +353,7 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
     let strokes = |reference: bool, visibility: Visibility, width_mm: f64| {
         let pieces = lines.lines.iter().enumerate().filter(move |(_, l)| l.reference == reference);
         let pieces = pieces.flat_map(|(at, l)| l.pieces.iter().map(move |p| (at, p)));
-        pieces.filter(move |(_, p)| p.visibility == visibility).filter_map(move |(at, p)| Some((stroke(p, width_mm)?, Some(at))))
+        pieces.filter(move |(_, p)| p.visibility == visibility).filter_map(move |(at, p)| Some((stroke(p, width_mm)?, Some((at, visibility)))))
     };
     // A thread's piece is one segment: a limit line at the width given, a root line thin.
     let thin_mm = LineKind::Thin.width_mm(group);
@@ -704,7 +704,9 @@ mod tests {
                 LineKind::Visible.width_mm(LineGroup::DEFAULT)
             ]
         );
-        assert_eq!(paper_lines(&lines, 7, LineGroup::DEFAULT).1, [Some(1), Some(0), Some(2)], "each stroke says which line it draws");
+        let visible = Visibility::Visible;
+        let drew = [Some((1, visible)), Some((0, visible)), Some((2, visible))];
+        assert_eq!(paper_lines(&lines, 7, LineGroup::DEFAULT).1, drew, "each stroke says which line it draws");
     }
 
     /// Hidden pieces come first, the reference parts' and then the model's, whatever order they were
@@ -752,7 +754,9 @@ mod tests {
             (1, false, LineKind::Visible.width_mm(LineGroup::DEFAULT), None),
         ];
         assert_eq!(strokes, want);
-        assert_eq!(paper_lines(&lines, 7, LineGroup::DEFAULT).1, [Some(1), Some(0), Some(0), Some(1), Some(0)], "each stroke's line, in paint order");
+        let (hidden, visible) = (Visibility::Hidden, Visibility::Visible);
+        let drew = [Some((1, hidden)), Some((0, hidden)), Some((0, hidden)), Some((1, visible)), Some((0, visible))];
+        assert_eq!(paper_lines(&lines, 7, LineGroup::DEFAULT).1, drew, "each stroke's line and visibility, in paint order");
         let scene = solidcraft_geom::paper::Scene::new(Vec2::new(420.0, 297.0), vec![group]);
         assert!(scene.validate().is_ok());
     }
@@ -820,7 +824,7 @@ mod tests {
         // Hidden: the reference's thread, the model's thread; visible: the reference's thread (all
         // thin), the model's line, the model's thread (root thin, limit as edges).
         assert_eq!(drawn, [(0.35, true), (0.35, true), (0.35, false), (0.35, false), (0.7, false), (0.35, false), (0.7, false)]);
-        assert_eq!(drew, [None, None, None, None, Some(0), None, None]);
+        assert_eq!(drew, [None, None, None, None, Some((0, Visibility::Visible)), None, None]);
     }
 
     /// A view's group past the paper scene's 100,000 records is caught by the scene's own check.
