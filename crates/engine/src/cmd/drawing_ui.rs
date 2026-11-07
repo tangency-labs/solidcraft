@@ -104,7 +104,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     planned!("drawing.surface_texture", "Surface Texture", "7258").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_surface_texture"),
     planned!("drawing.weld", "Weld", "7259").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_weld"),
     planned!("drawing.dimension.tidy", "Tidy", "4896").at("DRAWING ANNOTATE", "ARRANGE").icon("drawing_dimension_tidy"),
-    planned!("drawing.balloon.auto", "Auto Balloon", "13067").at("DRAWING PARTS", "ASSEMBLY").icon("drawing_auto_balloon"),
     planned!("drawing.table.edit.planned", "Edit Table", "3874").at("DRAWING PARTS", "TABLES").icon("drawing_edit_table"),
     planned!("drawing.replace_model", "Replace Model", "13029").at("DRAWING REVIEW", "CHANGES").icon("drawing_replace_model"),
     planned!("drawing.revise.planned", "Issue Revision", "3874").at("DRAWING REVIEW", "REVISION").icon("drawing_issue_revision"),
