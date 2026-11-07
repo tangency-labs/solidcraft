@@ -1194,7 +1194,7 @@
   "cmd.document_metadata_set": "Konstruktionseigenschaften ändern",
   "cmd.document_revision": "Konstruktionsrevision",
   "cmd.document_units": "Einheiten der Konstruktion ändern",
-  "cmd.drawing.balloon.auto": "Automatische Positionsnummern",
+  "cmd.drawing.balloon.auto": "Positionsnummer für jedes Teil",
   "cmd.drawing.dimension.chain": "Maßkette",
   "cmd.drawing.dimension.from_model.planned": "Modellmaße",
   "cmd.drawing.dimension.suggest": "Vorschlagen",

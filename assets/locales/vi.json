@@ -1409,7 +1409,7 @@
   "cmd.document_metadata_set": "Thay đổi thuộc tính thiết kế",
   "cmd.document_revision": "Phiên bản thiết kế",
   "cmd.document_units": "Thay đổi đơn vị thiết kế",
-  "cmd.drawing.balloon.auto": "Đánh số tự động",
+  "cmd.drawing.balloon.auto": "Bóng chú thích cho từng chi tiết",
   "cmd.drawing.dimension.chain": "Chuỗi kích thước",
   "cmd.drawing.dimension.from_model.planned": "Kích thước mô hình",
   "cmd.drawing.dimension.suggest": "Đề xuất",

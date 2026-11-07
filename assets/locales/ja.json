@@ -1409,7 +1409,7 @@
   "cmd.document_metadata_set": "デザインのプロパティを変更",
   "cmd.document_revision": "デザイン リビジョン",
   "cmd.document_units": "デザインの単位を変更",
-  "cmd.drawing.balloon.auto": "自動バルーン",
+  "cmd.drawing.balloon.auto": "部品ごとにバルーン",
   "cmd.drawing.dimension.chain": "連鎖寸法",
   "cmd.drawing.dimension.from_model.planned": "モデル寸法",
   "cmd.drawing.dimension.suggest": "寸法を提案",

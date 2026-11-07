@@ -1409,7 +1409,7 @@
   "cmd.document_metadata_set": "שינוי מאפייני תכן",
   "cmd.document_revision": "גרסת התכן",
   "cmd.document_units": "שינוי יחידות התכן",
-  "cmd.drawing.balloon.auto": "בלוני מיקום אוטומטיים",
+  "cmd.drawing.balloon.auto": "בלון לכל חלק",
   "cmd.drawing.dimension.chain": "מידות שרשרת",
   "cmd.drawing.dimension.from_model.planned": "מידות מודל",
   "cmd.drawing.dimension.suggest": "הצעת מידות",

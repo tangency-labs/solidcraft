@@ -35,7 +35,13 @@ fn placed() -> (Session, u64, [u64; 2]) {
     run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new", "body_name": "Base"}));
-    run(&mut s, "drawing.create", json!({}));
+    let id = front_view(&mut s);
+    (s, id, bracket)
+}
+
+/// A drawing of the design `s`, open, with a front view at 1:1 centred at (200, 150): its id.
+fn front_view(s: &mut Session) -> u64 {
+    run(s, "drawing.create", json!({}));
     let mut d = (**s.drawing("test").unwrap()).clone();
     let id = d.allocate_id(&mut ids::IdSource::seeded(3874)).unwrap();
     let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
@@ -44,7 +50,7 @@ fn placed() -> (Session, u64, [u64; 2]) {
     d.add_views([Arc::new(View { id, sheet, kind, place: ViewPlace::At([200.0, 150.0]), settings, reference_shown_percent: 0.0, label: None })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
-    (s, id, bracket)
+    id
 }
 
 /// A balloon on the Box's bottom front edge, through the Bracket, at (60, 40) on paper.
@@ -299,7 +305,9 @@ fn hostile_balloon_params_never_panic() {
     let (mut s, view, [_, bracket]) = placed();
     let id = add(&mut s, view, bracket)["balloon"].clone();
     let v = json!(ids::encode(view));
+    let parts_list = list(&mut s, json!({}));
     let calls = [
+        (AUTO, json!({"view": v, "parts_list": parts_list})),
         (ADD, json!({"view": v, "edge": {"point": [40, 0, 0], "path": [bracket]}, "at": [1, 2]})),
         (ADD, json!({"view": v, "edge": {"body": "Box", "index": 0, "path": [bracket]}, "at": [1, 2]})),
         (EDIT, json!({"balloon": id, "set": {"at": [3, 4]}})),
@@ -943,4 +951,186 @@ fn a_held_drawing_keeps_its_balloons_and_exports_them_from_a_scratch_copy() {
     assert_eq!(*now.scene, built(&s, sheet));
     let listed = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet)}));
     assert!(!listed["out_of_date"].as_array().into_iter().flatten().any(|v| *v == json!(ids::encode(id))), "{listed}");
+}
+
+/// Components made where they are placed, each a box `[length, width, height]` from `corner` and
+/// placed again once for each `translate` of its copies; then a front view of them. The session, the
+/// view, and each component's occurrences, the one it was made with first.
+fn parts(made: &[(&str, [f64; 3], [f64; 3], &[[f64; 3]])]) -> (Session, u64, Vec<Vec<u64>>) {
+    let mut s = Session::default();
+    let mut occurrences = Vec::new();
+    for (name, [length, width, height], corner, copies) in made {
+        let created = run(&mut s, "component.create", json!({"name": name}));
+        let first = created["occurrence"].as_u64().unwrap();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new", "body_name": name}),
+        );
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let mut placed = vec![first];
+        for translate in *copies {
+            placed.push(run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": translate}))["occurrence"].as_u64().unwrap());
+        }
+        occurrences.push(placed);
+    }
+    let view = front_view(&mut s);
+    (s, view, occurrences)
+}
+
+/// A plate 100 x 60 x 10 mm, and a bolt 6 x 6 x 30 mm standing on it at x 10 and placed four times,
+/// 25 mm apart along X: all four in a row, none hiding another from the front. The session, the
+/// view, the plate's occurrence and the bolts'.
+fn plate_and_four_bolts() -> (Session, u64, Vec<u64>, Vec<u64>) {
+    let bolts: &[[f64; 3]] = &[[25.0, 0.0, 0.0], [50.0, 0.0, 0.0], [75.0, 0.0, 0.0]];
+    let made: &[(&str, [f64; 3], [f64; 3], &[[f64; 3]])] =
+        &[("Plate", [100.0, 60.0, 10.0], [0.0, 0.0, 0.0], &[]), ("Bolt", [6.0, 6.0, 30.0], [10.0, 27.0, 10.0], bolts)];
+    let (s, view, mut placed) = parts(made);
+    let bolts = placed.pop().unwrap();
+    let plate = placed.pop().unwrap();
+    (s, view, plate, bolts)
+}
+
+fn auto(s: &mut Session, view: u64) -> Value {
+    let reply = run(s, AUTO, json!({"view": ids::encode(view)}));
+    let schema = output_schema_for::<AutoResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    reply
+}
+
+/// The balloon an auto run added, as the drawing saves it.
+fn saved_balloon(s: &Session, added: &Value) -> Balloon {
+    let id = ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    s.drawing("test").unwrap().balloons.by_id(id).unwrap().clone()
+}
+
+/// Where an added balloon's arrow ends, in the design's frame.
+fn tip(s: &mut Session, added: &Value) -> [f64; 3] {
+    serde_json::from_value(read(s, added["balloon"].as_str().unwrap())["point"].clone()).unwrap()
+}
+
+/// A plate and four bolts give two balloons, 1 and 2, one for each row. The plate's is on its
+/// longest edge, a front one 100 mm long whose middle is at x 50. The bolt's is on one of its front
+/// uprights, 30 mm long, whose middle is at z 25. Both are visible from the front. The run is one
+/// undo step. On paper, from the view's centre (x 50, z 20 at 1:1), the boundary runs ±50 by ±20,
+/// and each balloon goes to the side its tip is nearest, a gap and a radius (7 mm) outside it, at the
+/// tip's own place along that side. The plate's tip (0, -20 or -10) is nearest the bottom: its balloon
+/// is at (0, -27). A bolt's upright at x 10 is 10 mm from the left side and 15 from the top, so its
+/// balloon is at (-57, 5); one at x 91 is at (57, 5); any other is above its tip, at y 27.
+#[test]
+fn auto_balloons_number_each_row_the_view_shows_once() {
+    let (mut s, view, plate, bolts) = plate_and_four_bolts();
+    list(&mut s, json!({}));
+    let steps = s.undo.len();
+    let reply = auto(&mut s, view);
+    let added = reply["added"].as_array().unwrap().clone();
+    let mut items: Vec<&str> = added.iter().map(|a| a["item"].as_str().unwrap()).collect();
+    items.sort_unstable();
+    assert_eq!(items, ["1", "2"], "{reply}");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let (on_plate, on_bolt) = match saved_balloon(&s, &added[0]).occurrence() == plate.as_slice() {
+        true => (&added[0], &added[1]),
+        false => (&added[1], &added[0]),
+    };
+    let [x, y, z] = tip(&mut s, on_plate);
+    assert!((x - 50.0).abs() < 1e-9 && y.abs() < 1e-9 && (z.abs() < 1e-9 || (z - 10.0).abs() < 1e-9), "{x} {y} {z}");
+    let bolt = saved_balloon(&s, on_bolt);
+    assert!(bolts.iter().any(|b| bolt.occurrence() == [*b]), "{:?}", bolt.occurrence());
+    let [x, y, z] = tip(&mut s, on_bolt);
+    assert!((y - 27.0).abs() < 1e-9 && (z - 25.0).abs() < 1e-9, "{y} {z}");
+    let near = |at: [f64; 2], want: [f64; 2]| (at[0] - want[0]).abs() < 1e-6 && (at[1] - want[1]).abs() < 1e-6;
+    let at = saved_balloon(&s, on_plate).at;
+    assert!(near(at, [0.0, -27.0]), "{at:?}");
+    let want = match x - 50.0 {
+        left if left < -35.0 => [-57.0, 5.0],
+        right if right > 35.0 => [57.0, 5.0],
+        along => [along, 27.0],
+    };
+    let at = saved_balloon(&s, on_bolt).at;
+    assert!(near(at, want), "{at:?}, its tip at x {x}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.drawing("test").unwrap().balloons.is_empty(), "one undo takes both");
+}
+
+/// Run again, it adds none, says each part has its balloon, and makes no undo step and no change.
+#[test]
+fn auto_balloons_run_again_add_none() {
+    let (mut s, view, ..) = plate_and_four_bolts();
+    list(&mut s, json!({}));
+    auto(&mut s, view);
+    let (before, steps, revision) = (saved(&s), s.undo.len(), s.revision);
+    let again = auto(&mut s, view);
+    assert_eq!(again["added"], json!([]), "{again}");
+    let skipped = again["skipped"].as_array().unwrap();
+    assert!(!skipped.is_empty() && skipped.iter().all(|k| k["why"] == "it has a balloon"), "{again}");
+    assert_eq!((saved(&s), s.undo.len(), s.revision), (before, steps, revision));
+}
+
+/// A bar 100 mm long behind a post that hides the middle of both its long front edges: its balloon
+/// goes on the longest edge whose middle the view shows, an upright 6 mm end at x 0 or 100, z 3.
+#[test]
+fn an_auto_balloon_skips_an_edge_whose_middle_is_hidden() {
+    let made: &[(&str, [f64; 3], [f64; 3], &[[f64; 3]])] =
+        &[("Bar", [100.0, 6.0, 6.0], [0.0, 30.0, 0.0], &[]), ("Post", [10.0, 6.0, 40.0], [45.0, 0.0, 0.0], &[])];
+    let (mut s, view, placed) = parts(made);
+    list(&mut s, json!({}));
+    let reply = auto(&mut s, view);
+    let added = reply["added"].as_array().unwrap();
+    let bar = added.iter().find(|a| saved_balloon(&s, a).occurrence() == placed[0].as_slice());
+    let bar = bar.unwrap_or_else(|| panic!("{reply}")).clone();
+    let [x, _, z] = tip(&mut s, &bar);
+    assert!((x.abs() < 1e-9 || (x - 100.0).abs() < 1e-9) && (z - 3.0).abs() < 1e-9, "{x} {z}");
+}
+
+/// What auto balloons can't number by is refused, and nothing changes: no list, two lists and none
+/// named, a table that isn't a list, an unknown view, a view a deferred drawing holds out of date.
+/// A drawing of the design's own body adds none: it has no placed part.
+#[test]
+fn auto_balloons_are_refused_what_they_cant_number_by() {
+    let (mut s, view, ..) = plate_and_four_bolts();
+    let v = ids::encode(view);
+    let unchanged = |s: &mut Session, p: Value, says: &str| {
+        let (before, revision) = (saved(s), s.revision);
+        let why = refused(s, AUTO, p);
+        assert!(why.contains(says), "{why}");
+        assert_eq!((saved(s), s.revision), (before, revision), "{why}");
+    };
+    unchanged(&mut s, json!({"view": v}), "no parts list");
+    let first = list(&mut s, json!({}));
+    list(&mut s, json!({"list": {"levels": "top"}}));
+    unchanged(&mut s, json!({"view": v}), "name the parts list");
+    unchanged(&mut s, json!({"view": v, "parts_list": ids::encode(99)}), "isn't one of the drawing's parts lists");
+    unchanged(&mut s, json!({"view": ids::encode(99), "parts_list": first}), "no view");
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    run(&mut s, "drawing.close", json!({}));
+    let plate = s.doc.features[0].id;
+    run(&mut s, "timeline.edit", json!({"feature": plate.to_string(), "set": {"height": 12}}));
+    run(&mut s, "drawing.open", drawing);
+    unchanged(&mut s, json!({"view": v, "parts_list": first}), "older model");
+
+    let mut own = Session::default();
+    run(&mut own, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let view = front_view(&mut own);
+    list(&mut own, json!({}));
+    assert_eq!(auto(&mut own, view)["added"], json!([]));
+}
+
+/// Of a part's copies, its row's balloon goes on the copy whose edge shows longest. The bar made
+/// first sits behind a post that leaves only its 6 mm ends' middles in view; its copy, 40 mm in
+/// front of the post, shows its whole 100 mm front edges. So the balloon is on the copy, at x 50.
+#[test]
+fn an_auto_balloon_goes_on_the_copy_that_shows_most() {
+    let made: &[(&str, [f64; 3], [f64; 3], &[[f64; 3]])] =
+        &[("Bar", [100.0, 6.0, 6.0], [0.0, 30.0, 0.0], &[[0.0, -40.0, 0.0]]), ("Post", [10.0, 6.0, 40.0], [45.0, 0.0, 0.0], &[])];
+    let (mut s, view, placed) = parts(made);
+    list(&mut s, json!({}));
+    let reply = auto(&mut s, view);
+    let added = reply["added"].as_array().unwrap();
+    let bar = added.iter().find(|a| placed[0].iter().any(|o| saved_balloon(&s, a).occurrence() == [*o]));
+    let bar = bar.unwrap_or_else(|| panic!("{reply}")).clone();
+    assert_eq!(saved_balloon(&s, &bar).occurrence(), [placed[0][1]], "{reply}");
+    let [x, y, _] = tip(&mut s, &bar);
+    assert!((x - 50.0).abs() < 1e-9 && (y + 10.0).abs() < 1e-9, "{x} {y}");
 }

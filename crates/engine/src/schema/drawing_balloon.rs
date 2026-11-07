@@ -55,6 +55,19 @@ pub struct AddParams {
     pub parts_list: Option<TableIdParam>,
 }
 
+/// What `drawing.balloon.auto` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct AutoParams {
+    pub view: ViewIdParam,
+    /// The parts list its balloons read and number by. Left out, the one a balloon on the view reads:
+    /// its sheet's only one, else the drawing's only one.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "TableIdParam")]
+    pub parts_list: Option<TableIdParam>,
+}
+
 /// What `drawing.balloon.inspect` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +118,39 @@ pub struct EditResult {
     pub changed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// What `drawing.balloon.auto` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AutoResult {
+    /// The parts list its balloons read.
+    pub parts_list: String,
+    /// The balloons added, one per row, in the order of the view's parts.
+    pub added: Vec<AutoAdded>,
+    /// The parts the view shows that got no balloon, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<AutoSkipped>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A balloon `drawing.balloon.auto` added.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AutoAdded {
+    pub balloon: String,
+    /// Its row's item ("1.2").
+    pub item: String,
+}
+
+/// A part a view shows that `drawing.balloon.auto` gave no balloon.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AutoSkipped {
+    /// The part: the ids of the occurrences its body is placed through.
+    pub occurrence: Vec<u64>,
+    /// Its row's item, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    pub why: String,
 }
 
 /// A balloon as the model has it now.

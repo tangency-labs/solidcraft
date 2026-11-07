@@ -1146,7 +1146,7 @@
   "cmd.document_metadata_remove": "설계 속성 제거",
   "cmd.document_metadata_set": "설계 속성 변경",
   "cmd.document_units": "설계 단위 변경",
-  "cmd.drawing.balloon.auto": "자동 풍선",
+  "cmd.drawing.balloon.auto": "부품마다 풍선",
   "cmd.drawing.dimension.chain": "연쇄 치수",
   "cmd.drawing.dimension.from_model.planned": "모델 치수",
   "cmd.drawing.dimension.suggest": "치수 제안",

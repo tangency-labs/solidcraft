@@ -1409,7 +1409,7 @@
   "cmd.document_metadata_set": "تغيير خصائص التصميم",
   "cmd.document_revision": "مراجعة التصميم",
   "cmd.document_units": "تغيير وحدات التصميم",
-  "cmd.drawing.balloon.auto": "بالونات تلقائية",
+  "cmd.drawing.balloon.auto": "بالون لكل جزء",
   "cmd.drawing.dimension.chain": "أبعاد متسلسلة",
   "cmd.drawing.dimension.from_model.planned": "أبعاد النموذج",
   "cmd.drawing.dimension.suggest": "اقتراح",

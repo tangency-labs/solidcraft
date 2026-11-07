@@ -1,0 +1,10 @@
+{
+  "en": { "help.drawing.balloon.auto": "Adds a balloon for each part a view shows that its parts list doesn't number yet, in rows and columns round the view. Use it to number the parts of an assembly view in one step." },
+  "ar": { "help.drawing.balloon.auto": "يضيف بالوناً لكل جزء يظهره المسقط ولم تُرقّمه قائمة الأجزاء بعد، في صفوف وأعمدة حول المسقط. استخدمه لترقيم أجزاء مسقط التجميع في خطوة واحدة." },
+  "de": { "help.drawing.balloon.auto": "Fügt jedem Teil, das eine Ansicht zeigt und das ihre Stückliste noch nicht nummeriert, eine Positionsnummer hinzu, in Reihen und Spalten um die Ansicht. Damit nummerieren Sie die Teile einer Baugruppenansicht in einem Schritt." },
+  "he": { "help.drawing.balloon.auto": "מוסיף בלון לכל חלק שמבט מציג ושרשימת החלקים עדיין לא ממספרת, בשורות ובעמודות סביב המבט. השתמשו בכך כדי למספר את חלקי מבט המכלול בצעד אחד." },
+  "ja": { "help.drawing.balloon.auto": "ビューに表示され、部品表でまだ番号が付いていない部品ごとにバルーンを追加し、ビューの周りに行と列で並べます。アセンブリビューの部品に一度に番号を付けるときに使います。" },
+  "ko": { "help.drawing.balloon.auto": "뷰에 보이고 부품표에서 아직 번호가 없는 부품마다 풍선을 추가하여 뷰 주위에 행과 열로 배치합니다. 조립품 뷰의 부품에 한 번에 번호를 매길 때 사용합니다." },
+  "vi": { "help.drawing.balloon.auto": "Thêm một bóng chú thích cho mỗi chi tiết mà hình chiếu hiển thị và danh sách chi tiết chưa đánh số, xếp thành hàng và cột quanh hình chiếu. Dùng để đánh số các chi tiết của hình chiếu lắp ráp trong một bước." },
+  "zh": { "help.drawing.balloon.auto": "为视图中显示且零件表尚未编号的每个零件添加零件序号，按行和列排在视图周围。用于一步为装配视图的零件编号。" }
+}

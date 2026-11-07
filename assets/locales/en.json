@@ -1409,7 +1409,7 @@
   "cmd.document_metadata_set": "Change Design Properties",
   "cmd.document_revision": "Design Revision",
   "cmd.document_units": "Change Design Units",
-  "cmd.drawing.balloon.auto": "Auto Balloon",
+  "cmd.drawing.balloon.auto": "Balloon Each Part",
   "cmd.drawing.dimension.chain": "Chain",
   "cmd.drawing.dimension.from_model.planned": "Model Dimensions",
   "cmd.drawing.dimension.suggest": "Suggest",

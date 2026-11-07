@@ -1409,7 +1409,7 @@
   "cmd.document_metadata_set": "更改设计属性",
   "cmd.document_revision": "设计版本号",
   "cmd.document_units": "更改设计单位",
-  "cmd.drawing.balloon.auto": "自动气泡",
+  "cmd.drawing.balloon.auto": "为每个零件添加序号",
   "cmd.drawing.dimension.chain": "链式标注",
   "cmd.drawing.dimension.from_model.planned": "模型尺寸",
   "cmd.drawing.dimension.suggest": "建议",

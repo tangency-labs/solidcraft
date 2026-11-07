@@ -125,3 +125,142 @@ fn hostile_places_and_arrows_never_panic() {
         }
     }
 }
+
+/// A view 100 x 60 mm centred on the origin.
+fn plate_view() -> Aabb2 {
+    Aabb2 { min: Vec2::new(-50.0, -30.0), max: Vec2::new(50.0, 30.0) }
+}
+
+/// The view 20 mm square centred on the origin.
+fn square() -> Aabb2 {
+    Aabb2 { min: Vec2::new(-10.0, -10.0), max: Vec2::new(10.0, 10.0) }
+}
+
+/// The first two leaders, from different tips, that meet.
+fn crossing(tips: &[Vec2], at: &[Vec2]) -> Option<(usize, usize)> {
+    let p = |v: Vec2| [v.x, v.y];
+    (0..tips.len())
+        .flat_map(|i| (i + 1..tips.len()).map(move |j| (i, j)))
+        .find(|&(i, j)| tips[i] != tips[j] && segments_meet(p(tips[i]), p(at[i]), p(tips[j]), p(at[j])))
+}
+
+/// The closest two balloons' centres.
+fn closest(at: &[Vec2]) -> f64 {
+    (0..at.len()).flat_map(|i| (i + 1..at.len()).map(move |j| at[i].dist(at[j]))).fold(f64::INFINITY, f64::min)
+}
+
+/// How far `at` is from the box `around`: 0 inside it.
+fn outside(at: Vec2, around: Aabb2) -> f64 {
+    at.dist(Vec2::new(at.x.clamp(around.min.x, around.max.x), at.y.clamp(around.min.y, around.max.y)))
+}
+
+/// Four tips, each nearest one side of a view 100 x 60 mm, go to that side at their own place
+/// along it, a gap (2 mm) and a radius (5 mm) outside the view: (10, 25) is 5 mm below the top, so
+/// its balloon is at (10, 37); (-45, 0) is 5 mm from the left, at (-57, 0); (40, -28) is 2 mm above
+/// the bottom, at (40, -37); (48, 10) is 2 mm from the right, at (57, 10).
+#[test]
+fn a_balloon_goes_to_the_side_its_tip_is_nearest() {
+    let tips = [Vec2::new(10.0, 25.0), Vec2::new(-45.0, 0.0), Vec2::new(40.0, -28.0), Vec2::new(48.0, 10.0)];
+    let at = frame(&tips, plate_view(), 5.0, 2.0).unwrap();
+    let want = [Vec2::new(10.0, 37.0), Vec2::new(-57.0, 0.0), Vec2::new(40.0, -37.0), Vec2::new(57.0, 10.0)];
+    for (got, want) in at.iter().zip(want) {
+        assert!(got.dist(want) < 1e-9, "{at:?}");
+    }
+}
+
+/// A column 20 mm tall holds one balloon 12 mm across with a 2 mm gap. Three tips near the left
+/// side: the top one is as far from the middle as the bottom one, so it goes to the top row first,
+/// at (-9, 17); then the bottom one to the bottom row, at (-9, -17); the middle one keeps the
+/// column, at (-17, 0).
+#[test]
+fn a_full_column_passes_its_outer_balloons_to_the_rows() {
+    let tips = [Vec2::new(-9.0, -8.0), Vec2::new(-9.0, 0.0), Vec2::new(-9.0, 8.0)];
+    let at = frame(&tips, square(), 5.0, 2.0).unwrap();
+    let want = [Vec2::new(-9.0, -17.0), Vec2::new(-17.0, 0.0), Vec2::new(-9.0, 17.0)];
+    for (got, want) in at.iter().zip(want) {
+        assert!(got.dist(want) < 1e-9, "{at:?}");
+    }
+}
+
+/// No tips give no balloons; one tip gives one balloon, on its nearest side: (0, 3) is 7 mm below
+/// the top of the 20 mm square, so its balloon is at (0, 17).
+#[test]
+fn none_and_one() {
+    assert_eq!(frame(&[], square(), 5.0, 2.0).unwrap(), Vec::new());
+    let at = frame(&[Vec2::new(0.0, 3.0)], square(), 5.0, 2.0).unwrap();
+    assert!(at[0].dist(Vec2::new(0.0, 17.0)) < 1e-9, "{at:?}");
+}
+
+/// Crowds on every side and in every corner, with balloons as wide as a long number's: no two
+/// balloons touch, a row's never reach a column's at the corners, and every balloon is a gap clear
+/// of the view.
+#[test]
+fn neighbours_never_overlap_anywhere_at_the_corners_too() {
+    let radius = 9.5;
+    let around = plate_view();
+    let mut tips = Vec::new();
+    for k in 0..40 {
+        let t = k as f64 / 40.0;
+        tips.push(Vec2::new(-49.0 + t, 29.0 - t));
+        tips.push(Vec2::new(49.0 - t, -29.0 + t));
+        tips.push(Vec2::new(-49.0, -30.0 + 60.0 * t));
+        tips.push(Vec2::new(-50.0 + 100.0 * t, 29.5));
+    }
+    let at = frame(&tips, around, radius, 2.0).unwrap();
+    assert!(closest(&at) >= 2.0 * radius + 2.0 - 1e-9, "{}", closest(&at));
+    assert!(at.iter().all(|c| outside(*c, around) >= radius + 2.0 - 1e-9), "{at:?}");
+    assert_eq!(crossing(&tips, &at), None);
+}
+
+/// What can't be placed is refused, never placed wrong.
+#[test]
+fn hostile_frames_are_refused() {
+    let tip = [Vec2::new(0.0, 0.0)];
+    assert!(frame(&[Vec2::new(f64::NAN, 0.0)], square(), 5.0, 2.0).is_err());
+    assert!(frame(&[Vec2::new(1e300, 0.0)], square(), 5.0, 2.0).is_err());
+    assert!(frame(&tip, Aabb2::EMPTY, 5.0, 2.0).is_err());
+    assert!(frame(&tip, Aabb2 { min: Vec2::new(-1e9, 0.0), max: Vec2::new(1.0, 1.0) }, 5.0, 2.0).is_err());
+    for (radius, gap) in [(0.0, 2.0), (-1.0, 2.0), (f64::NAN, 2.0), (1e9, 2.0), (5.0, -1.0), (5.0, f64::INFINITY)] {
+        assert!(frame(&tip, square(), radius, gap).is_err(), "{radius} {gap}");
+    }
+    assert!(frame(&vec![Vec2::new(0.0, 0.0); MAX_FRAMED + 1], square(), 5.0, 2.0).is_err());
+}
+
+/// Frames of every shape, sized from a fixed seed: random tips, tips repeated, tips in a line, all
+/// at one point, on the boundary, in tiny and large views; 1 to 60 balloons, and 0, 1, 2 and 1000.
+/// Every balloon keeps a pitch from the others and a gap and a radius from the view, every centre
+/// is finite, and no two leaders from different tips meet.
+#[test]
+fn frames_of_every_shape_keep_their_pitch_and_never_cross() {
+    let mut seed = 0x0001_3067_u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let random: Vec<usize> = (0..600).map(|_| 1 + (next() * 60.0) as usize).collect();
+    let fixed = [0, 1, 2, 1000].into_iter().flat_map(|n| std::iter::repeat_n(n, 5));
+    for (case, n) in random.into_iter().chain(fixed).enumerate() {
+        let half = [1e-6, 0.5, 20.0, 400.0][case % 4];
+        let around = Aabb2 { min: Vec2::new(-half, -half * 0.6), max: Vec2::new(half, half * 0.6) };
+        let mut point = || Vec2::new((next() * 2.0 - 1.0) * half, (next() * 2.0 - 1.0) * half * 0.6);
+        let tips: Vec<Vec2> = match case % 5 {
+            0 => (0..n).map(|_| point()).collect(),
+            1 => {
+                let few: Vec<Vec2> = (0..3).map(|_| point()).collect();
+                (0..n).map(|k| few[k % 3]).collect()
+            }
+            2 => (0..n).map(|k| Vec2::new(-half + 2.0 * half * k as f64 / n as f64, half * 0.1)).collect(),
+            3 => vec![point(); n],
+            _ => (0..n)
+                .map(|k| if k % 2 == 0 { Vec2::new(half, (next() - 0.5) * half) } else { Vec2::new((next() - 0.5) * half, -half * 0.6) })
+                .collect(),
+        };
+        let (radius, gap) = (1.0 + next() * 6.0, next() * 3.0);
+        let at = frame(&tips, around, radius, gap).unwrap();
+        assert_eq!(at.len(), tips.len());
+        assert!(at.iter().all(|c| c.is_finite()), "case {case}");
+        assert!(closest(&at) >= (2.0 * radius + gap) * (1.0 - 1e-9), "case {case}: {} < {}", closest(&at), 2.0 * radius + gap);
+        assert!(at.iter().all(|c| outside(*c, around) >= (radius + gap) * (1.0 - 1e-9)), "case {case}");
+        assert_eq!(crossing(&tips, &at), None, "case {case}: {n} balloons");
+    }
+}

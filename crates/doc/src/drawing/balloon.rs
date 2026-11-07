@@ -79,15 +79,20 @@ impl Drawing {
     /// The parts list balloon `b` reads, by its id: the one it names, else its sheet's only one, else
     /// the drawing's only one. With none to go by, the lists it could name, by id.
     pub fn parts_list_for(&self, b: &Balloon) -> std::result::Result<(u64, PartsList), Vec<u64>> {
+        self.parts_list_on(b.view, b.parts_list)
+    }
+
+    /// The parts list a balloon on view `view` naming `named` reads ([`Self::parts_list_for`]).
+    pub fn parts_list_on(&self, view: u64, named: Option<u64>) -> std::result::Result<(u64, PartsList), Vec<u64>> {
         let list = |t: &SheetTable| match t.kind {
             Kind::PartsList(list) => Some((t.id, list)),
             Kind::Revision => None,
         };
         let lists: Vec<(u64, u64, PartsList)> = self.tables.iter().filter_map(|t| list(t).map(|(id, l)| (id, t.sheet, l))).collect();
-        if let Some(named) = lists.iter().find(|(id, ..)| Some(*id) == b.parts_list) {
+        if let Some(named) = lists.iter().find(|(id, ..)| Some(*id) == named) {
             return Ok((named.0, named.2));
         }
-        let sheet = self.view(b.view).map(|v| v.sheet);
+        let sheet = self.view(view).map(|v| v.sheet);
         let mut on_sheet = lists.iter().filter(|(_, on, _)| Some(*on) == sheet);
         if let (Some(only), None) = (on_sheet.next(), on_sheet.next()) {
             return Ok((only.0, only.2));
@@ -205,13 +210,23 @@ impl Document {
     /// looked up and its edge names worked out once for the call, however many balloons name it.
     /// `Err` only for an id the drawing doesn't have.
     pub fn resolve_balloons(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
-        let mut lookup = Lookup::new(self, model);
-        wanted
+        let edges = wanted
             .iter()
-            .map(|id| {
-                let b = drawing.balloons.by_id(*id).ok_or_else(|| DocError::Unknown(format!("balloon {}", ids::encode(*id))))?;
-                let (status, point, exact) = lookup.middle(&b.edge);
-                Ok(Resolved { status, point, exact })
+            .map(|id| drawing.balloons.by_id(*id).map(|b| &b.edge).ok_or_else(|| DocError::Unknown(format!("balloon {}", ids::encode(*id)))))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(self.balloon_tips(model, &edges))
+    }
+
+    /// Balloons pointing at `edges` as `model` (this design's) has them now, in their order: each edge
+    /// found again by name, and its middle, where a balloon's arrow ends. A body is looked up and its
+    /// edge names worked out once for the call.
+    pub fn balloon_tips(&self, model: &Model, edges: &[&ModelEdge]) -> Vec<Resolved> {
+        let mut lookup = Lookup::new(self, model);
+        edges
+            .iter()
+            .map(|edge| {
+                let (status, point, exact) = lookup.middle(edge);
+                Resolved { status, point, exact }
             })
             .collect()
     }
