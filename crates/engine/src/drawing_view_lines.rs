@@ -437,6 +437,12 @@ pub fn paper_group(lines: &Lines, object: u64, group: LineGroup) -> Group {
 /// parts' visible ones as thin lines, then the model's as visible lines; each with its threads after
 /// it: root lines thin, limit lines as the part's edges.
 pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
+    let (group, sources) = paper_strokes(lines, object, group);
+    (group, sources.into_iter().map(|source| source.map(|(index, _)| index)).collect())
+}
+
+/// Keep visibility alongside the owner through clipping, breaks and overlays.
+pub(crate) fn paper_strokes(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<(usize, Visibility)>>) {
     let drawn = |piece: &Piece, width_mm: f64| {
         let hidden = piece.visibility == Visibility::Hidden;
         stroke(piece, width_mm, hidden.then(|| LineKind::Hidden.dashes_mm(group)).flatten().map(|d| d.to_vec()))
@@ -471,7 +477,7 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
                 } else {
                     phase.reset();
                 }
-                Some((item, Some(at)))
+                Some((item, Some((at, visibility))))
             })
         })
     };
