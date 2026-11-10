@@ -5130,6 +5130,8 @@ impl SolveApp {
     pub fn animate_to(&mut self, to: Camera) {
         self.pending_fit = None;
         self.viewport.orbit_free = None;
+        // A view change (Home, Fit, a standard view) lets go of a CATIA middle click's centre.
+        self.viewport.centred_pivot = None;
         if !to.is_valid() {
             return;
         }
