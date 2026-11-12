@@ -1,7 +1,9 @@
 use serde_json::json;
+use solidcore_record::Seg2;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::drawing_view::NamedView;
+use solidcraft_geom::paper::Item;
 use solidcraft_geom::table::BALLOONED;
 use solidcraft_sketch::PaperFonts;
 
@@ -1133,4 +1135,53 @@ fn an_auto_balloon_goes_on_the_copy_that_shows_most() {
     assert_eq!(saved_balloon(&s, &bar).occurrence(), [placed[0][1]], "{reply}");
     let [x, y, _] = tip(&mut s, &bar);
     assert!((x - 50.0).abs() < 1e-9 && (y + 10.0).abs() < 1e-9, "{x} {y}");
+}
+
+/// Eight posts in a row, each its own row of the parts list, numbered from 999 990 but the first
+/// set to 1: one balloon with a one-digit number and seven with six digits, whose circles are wider
+/// than the least one. Their tips all lie on the view's middle line, so most go to the row above it
+/// and crowd past its corners. The circles the sheet draws for them keep a gap between each two,
+/// and a gap clear of the view, at its corners too.
+#[test]
+fn auto_balloons_with_wide_numbers_do_not_touch() {
+    let made: Vec<(String, [f64; 3])> = (0..8).map(|k| (format!("Post {k}"), [8.0 * k as f64, 0.0, 0.0])).collect();
+    let made: Vec<(&str, [f64; 3], [f64; 3], &[[f64; 3]])> = made.iter().map(|(name, at)| (name.as_str(), [6.0, 6.0, 20.0], *at, &[][..])).collect();
+    let (mut s, view, _) = parts(&made);
+    list(&mut s, json!({}));
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    s.execute("drawing.close", &json!({})).unwrap();
+    s.execute("assembly.bom.renumber", &json!({"levels": "flat", "start": 999_990})).unwrap();
+    s.execute("assembly.bom.item.set", &json!({"row": "999990", "item": 1, "locked": true})).unwrap();
+    s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+    let reply = auto(&mut s, view);
+    let added = reply["added"].as_array().unwrap().clone();
+    assert_eq!(added.len(), 8, "{reply}");
+    assert_eq!(added[0]["item"], json!("1"), "the first balloon has the narrow number: {reply}");
+    let fonts = PaperFonts::new("", "en", true);
+    // Each circle as the sheet draws it: one arc round its centre.
+    let circles: Vec<(Vec2, f64)> = added
+        .iter()
+        .map(|a| {
+            let on = crate::drawing_balloon_paper::balloon_group(&saved_balloon(&s, a), a["item"].as_str(), None, 0.25, &fonts);
+            let circle = on.group.items.iter().find_map(|i| match i {
+                Item::Stroke { closed: true, path, .. } => match path.as_slice() {
+                    [Seg2::Arc { center, radius, .. }] => Some((*center, *radius)),
+                    _ => None,
+                },
+                _ => None,
+            });
+            circle.unwrap_or_else(|| panic!("a circle: {:?}", on.group))
+        })
+        .collect();
+    assert!(circles.iter().filter(|(_, r)| *r > RADIUS_MM + 1e-6).count() == 7, "seven wide circles: {circles:?}");
+    for (i, (a, ra)) in circles.iter().enumerate() {
+        for (b, rb) in &circles[i + 1..] {
+            assert!(a.dist(*b) >= ra + rb + GAP_MM - 1e-6, "{a:?} {ra} and {b:?} {rb} touch");
+        }
+    }
+    let around = view_edges(&mut s, view, AUTO).unwrap().boundary;
+    for (at, r) in &circles {
+        let nearest = Vec2::new(at.x.clamp(around.min.x, around.max.x), at.y.clamp(around.min.y, around.max.y));
+        assert!(at.dist(nearest) - r >= GAP_MM - 1e-6, "{at:?} {r} reaches the view {around:?}");
+    }
 }

@@ -84,6 +84,18 @@ fn a_wide_number_gets_a_wider_circle() {
     assert_eq!(circle_of(&on.group), Loop2::circle(Vec2::ZERO, radius).segs);
 }
 
+/// A balloon's size for its number is the circle the sheet draws round it, whatever the number: none,
+/// narrow, wide, or one no font can set.
+#[test]
+fn a_balloons_size_is_the_circle_it_draws() {
+    let lettering = PaperFonts::new("", "en", true);
+    for item in [None, Some("1"), Some("12.34.56"), Some("999990"), Some("\u{378}")] {
+        let circle = circle_of(&drawn(&balloon([30.0, 20.0]), item, None).group);
+        assert_eq!(circle, Loop2::circle(Vec2::new(30.0, 20.0), size(item, &lettering)).segs, "{item:?}");
+    }
+    assert!(size(Some("12.34.56"), &lettering) > RADIUS_MM);
+}
+
 /// A lost balloon keeps its circle and number with no leader; one with no row keeps an empty circle
 /// and its leader; an arrow inside or just outside the circle draws no leader and says so; and a
 /// number the font can't set keeps the rest.
@@ -191,12 +203,13 @@ fn none_and_one() {
     assert!(at[0].dist(Vec2::new(0.0, 17.0)) < 1e-9, "{at:?}");
 }
 
-/// Crowds on every side and in every corner, with balloons as wide as a long number's: no two
-/// balloons touch, a row's never reach a column's at the corners, and every balloon is a gap clear
-/// of the view.
+/// Crowds on every side and in every corner, spaced for a wide number ("10.12.3", by the size
+/// rule the sheet draws its circle with): no two balloons touch, a row's never reach a column's at
+/// the corners, and every balloon is a gap clear of the view.
 #[test]
 fn neighbours_never_overlap_anywhere_at_the_corners_too() {
-    let radius = 9.5;
+    let radius = size(Some("10.12.3"), &PaperFonts::new("", "en", true));
+    assert!(radius > RADIUS_MM, "{radius}");
     let around = plate_view();
     let mut tips = Vec::new();
     for k in 0..40 {

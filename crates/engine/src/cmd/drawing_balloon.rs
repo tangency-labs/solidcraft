@@ -25,11 +25,12 @@ use solidcraft_doc::drawing::dimension::{EdgePick, ModelEdge};
 use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::ids;
 use solidcraft_geom::prelude::*;
+use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use super::drawing_dimension::{Slot, repair_reference, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
-use crate::drawing_balloon_paper::{MAX_FRAMED, RADIUS_MM, frame};
+use crate::drawing_balloon_paper::{MAX_FRAMED, RADIUS_MM, frame, size};
 use crate::drawing_scene::{ViewEdge, ViewEdges, row_why, view_edges};
 use crate::drawing_view::CHORD_MM;
 use crate::params::bad;
@@ -204,7 +205,10 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let chosen: Vec<&Candidate> = picked.iter().filter_map(|(at, _)| candidates.get(*at)).collect();
     let tips: Vec<Vec2> = chosen.iter().map(|c| c.tip).collect();
-    let places = frame(&tips, shown.boundary, RADIUS_MM, GAP_MM).map_err(|why| bad(AUTO, why))?;
+    // Every place has room for the widest of the circles the sheet will draw round these numbers.
+    let lettering = PaperFonts::new(&record.font, &record.language, true);
+    let widest = picked.iter().map(|(_, item)| size(Some(item), &lettering)).fold(RADIUS_MM, f64::max);
+    let places = frame(&tips, shown.boundary, widest, GAP_MM).map_err(|why| bad(AUTO, why))?;
     check_drawn(&record, view, chosen.iter().map(|c| c.path.as_slice()), AUTO)?;
     let mut balloons = Vec::with_capacity(chosen.len());
     let mut added = Vec::with_capacity(chosen.len());

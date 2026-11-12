@@ -31,13 +31,29 @@ pub(crate) const MAX_FRAMED: usize = 1000;
 /// The most passes of swaps in [`frame`]: a pass swaps every two crossing leaders it finds.
 const MAX_PASSES: usize = 64;
 
+/// The radius of the circle round `item` (none when it has no row to read), set in `lettering`: the
+/// circle the sheet draws ([`balloon_group`]), so automatic balloons are spaced by what is drawn.
+pub(crate) fn size(item: Option<&str>, lettering: &PaperFonts) -> f64 {
+    radius(number(item, lettering).half)
+}
+
+/// A balloon's number set in `lettering` at a dimension's cap height.
+fn number(item: Option<&str>, lettering: &PaperFonts) -> Text {
+    Text::set(item, TEXT_MM, lettering, &TextStyle::default())
+}
+
+/// The radius of a balloon round a number `half` its size: [`RADIUS_MM`], or a gap clear of the
+/// number's corners when that is more.
+fn radius(half: Vec2) -> f64 {
+    RADIUS_MM.max(half.len() + GAP_MM)
+}
+
 /// `balloon` showing `item` (none when it has no row to read), at its place from its view's centre,
 /// in lines `line_mm` wide, its leader ending at `tip` when its edge was found: its group.
 pub fn balloon_group(balloon: &Balloon, item: Option<&str>, tip: Option<Vec2>, line_mm: f64, lettering: &PaperFonts) -> OnPaper {
     let centre = Vec2::new(balloon.at[0], balloon.at[1]);
-    let text = Text::set(item, TEXT_MM, lettering, &TextStyle::default());
-    // Round the number's corners, a gap clear of them.
-    let radius = RADIUS_MM.max(text.half.len() + GAP_MM);
+    let text = number(item, lettering);
+    let radius = radius(text.half);
     let mut items = vec![Item::Stroke { path: Loop2::circle(centre, radius).segs, closed: true, width_mm: line_mm, pattern: None }];
     let mut why = text.why;
     if let Some(tip) = tip {
