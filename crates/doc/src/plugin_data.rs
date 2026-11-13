@@ -19,7 +19,7 @@ use crate::blob::Blob;
 
 /// The container folder plugin data lives in.
 pub const PREFIX: &str = "plugins/";
-/// At most this many files of plugin data in one design; past it the rest is left out.
+/// At most this many valid files of plugin data in one design; excess files are refused.
 pub const MAX_FILES: usize = 1024;
 
 /// A plugin data key, `<plugin-id>/<path>`: a plugin id (1–64 lowercase letters, digits and
@@ -98,16 +98,18 @@ pub fn meta(data: &BTreeMap<String, Blob>, id: &str) -> Meta {
     meta
 }
 
-/// Reads the `plugin_data` an older plain JSON design kept, base64 by key, decoding each file once.
-/// Keys that are not [`valid_key`], text that is not base64 and anything past [`MAX_FILES`] are left
-/// out, so a hand-edited design still opens. Nothing writes this field any more: a container keeps
-/// the files as parts of their own.
+/// Reads an older design's base64 plugin files, decoding each valid file once.
+/// Invalid keys and base64 remain ignored. Excess valid files are refused rather than dropped.
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, Blob>, D::Error> {
     let all = BTreeMap::<String, String>::deserialize(deserializer)?;
-    Ok(all
+    let files: BTreeMap<_, _> = all
         .into_iter()
         .filter(|(key, _)| valid_key(key))
         .filter_map(|(key, text)| crate::blob::from_legacy_text(&text).map(|blob| (key, blob)))
-        .take(MAX_FILES)
-        .collect())
+        .take(MAX_FILES + 1)
+        .collect();
+    if files.len() > MAX_FILES {
+        return Err(serde::de::Error::custom(format!("plugin data exceeds {MAX_FILES} files")));
+    }
+    Ok(files)
 }
