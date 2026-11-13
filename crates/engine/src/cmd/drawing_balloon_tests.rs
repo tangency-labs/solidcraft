@@ -709,6 +709,30 @@ fn a_balloon_on_an_exploded_view_ends_where_the_view_draws_its_edge() {
     ends_near(&run(&mut s, INSPECT, json!({"balloon": added["balloon"]})), [65.0, 0.0, 0.0]);
 }
 
+/// Auto-balloons on an exploded view number its moved parts where the view draws them: a plate and
+/// a bolt 6 x 6 x 30 mm standing on it, as [`plate_and_four_bolts`] makes them but placed once, with
+/// the bolt moved 50 mm up. The view draws the bolt's front uprights 50 mm above where the design
+/// has them, so its balloon ends on one of them there: y 27, z 25 + 50.
+#[test]
+fn auto_balloons_on_an_exploded_view_number_its_moved_parts() {
+    let made: &[(&str, [f64; 3], [f64; 3], &[[f64; 3]])] =
+        &[("Plate", [100.0, 60.0, 10.0], [0.0, 0.0, 0.0], &[]), ("Bolt", [6.0, 6.0, 30.0], [10.0, 27.0, 10.0], &[])];
+    let (mut s, view, placed) = parts(made);
+    let bolt = placed[1][0];
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": bolt, "translate": [0, 0, 50]}]}));
+    run(&mut s, "drawing.open", drawing);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"exploded": "Apart"}}));
+    list(&mut s, json!({}));
+    let reply = auto(&mut s, view);
+    let added = reply["added"].as_array().unwrap();
+    let on_bolt = added.iter().find(|a| saved_balloon(&s, a).occurrence() == [bolt]).cloned();
+    assert!(on_bolt.is_some(), "the moved bolt is numbered: {reply}");
+    let [_, y, z] = tip(&mut s, &on_bolt.unwrap_or_default());
+    assert!((y - 27.0).abs() < 1e-6 && (z - 75.0).abs() < 1e-6, "{y} {z}");
+}
+
 /// The balloon's group in the reply of `drawing.scene` for the first sheet (`Null` when it isn't
 /// drawn), and the reply's word on it (`Null` when it isn't listed).
 fn on_sheet(s: &mut Session, balloon: &str) -> (Value, Value) {

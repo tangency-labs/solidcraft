@@ -32,7 +32,7 @@ use super::drawing_dimension::{Slot, repair_reference, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_balloon_paper::{MAX_FRAMED, RADIUS_MM, frame, size};
 use crate::drawing_scene::{ViewEdge, ViewEdges, row_why, view_edges};
-use crate::drawing_view::CHORD_MM;
+use crate::drawing_view::{CHORD_MM, ViewSessions};
 use crate::params::bad;
 use crate::schema::drawing_balloon::{
     AddParams, AutoAdded, AutoParams, AutoResult, AutoSkipped, BalloonResult, EditParams, EditResult, InspectParams, RepairParams,
@@ -169,7 +169,12 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
         _ => bad(AUTO, format!("name the parts list to number by: {}", choices.iter().map(|id| ids::encode(*id)).collect::<Vec<_>>().join(", "))),
     })?;
     let shown = view_edges(s, view, AUTO)?;
-    let (candidates, mut skipped) = candidates(s, &shown);
+    // Its edges are found where it drew them: on a posed or exploded view, its own copy of the design.
+    let (candidates, mut skipped) = {
+        let mut sessions = ViewSessions::new(s);
+        let from = sessions.of(&shown.view).map_err(|why| bad(AUTO, format!("view {} isn't drawn: {why}", ids::encode(view))))?;
+        candidates(from, &shown)
+    };
     // One read of the list's rows: the balloons that already read it, then each candidate's.
     let reading = record.balloons_by_list().remove(&list).unwrap_or_default();
     let probes: Vec<Balloon> =
@@ -225,33 +230,49 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// For each part `shown` draws, in the view's order of parts, the first of its [`TRIES`] longest
-/// edges whose middle lies on a visible stroke of it; and the parts with none.
-fn candidates(s: &Session, shown: &ViewEdges) -> (Vec<Candidate>, Vec<AutoSkipped>) {
+/// edges whose middle lies on a visible stroke of it; and the parts with none. `from` is the session
+/// the view drew its lines from ([`ViewEdges::view`]).
+fn candidates(from: &Session, shown: &ViewEdges) -> (Vec<Candidate>, Vec<AutoSkipped>) {
     let length = |e: &ViewEdge| e.visible.iter().flatten().map(|seg| seg.length()).sum::<f64>();
     let mut by_part: BTreeMap<usize, Vec<(&ViewEdge, f64)>> = BTreeMap::new();
     for e in &shown.edges {
         by_part.entry(e.body.index).or_default().push((e, length(e)));
     }
-    let on_stroke = |e: &ViewEdge, tip: Vec2| e.visible.iter().flatten().any(|seg| seg.point_at(seg.closest_param(tip)).dist(tip) <= ON_STROKE_MM);
-    let mut found = Vec::new();
-    let mut skipped = Vec::new();
     for edges in by_part.values_mut() {
         edges.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut tried = edges.iter().take(TRIES).filter_map(|(e, shows_mm)| {
-            let pick = EdgePick::Index { body: e.body.body.clone(), index: e.edge };
-            let edge = s.doc.edge_reference(&s.model, &pick, &e.body.path).ok()?;
-            let tip = s.doc.balloon_tips(&s.model, &[&edge]).pop()?.point.map(|p| shown.frame.to_paper(p))?;
-            on_stroke(e, tip).then(|| Candidate { path: e.body.path.clone(), edge, tip, shows_mm: *shows_mm })
-        });
-        match (tried.next(), edges.first()) {
-            (Some(c), _) => found.push(c),
-            (None, Some((e, _))) => {
-                skipped.push(AutoSkipped { occurrence: e.body.path.clone(), item: None, why: "no edge of it shows its middle".into() });
+    }
+    let on_stroke = |e: &ViewEdge, tip: Vec2| e.visible.iter().flatten().any(|seg| seg.point_at(seg.closest_param(tip)).dist(tip) <= ON_STROKE_MM);
+    let mut found: BTreeMap<usize, Candidate> = BTreeMap::new();
+    // Every part's next edge at once, so one lookup finds the middles of a round: only the parts
+    // whose edge missed try their next one.
+    for round in 0..TRIES {
+        let asked: Vec<(usize, &ViewEdge, f64, ModelEdge)> = by_part
+            .iter()
+            .filter(|(part, _)| !found.contains_key(*part))
+            .filter_map(|(part, edges)| {
+                let (e, shows_mm) = edges.get(round)?;
+                let pick = EdgePick::Index { body: e.body.body.clone(), index: e.edge };
+                Some((*part, *e, *shows_mm, from.doc.edge_reference(&from.model, &pick, &e.body.path).ok()?))
+            })
+            .collect();
+        if asked.is_empty() {
+            continue;
+        }
+        let tips = from.doc.balloon_tips(&from.model, &asked.iter().map(|(.., edge)| edge).collect::<Vec<_>>());
+        for ((part, e, shows_mm, edge), tip) in asked.into_iter().zip(tips) {
+            let Some(tip) = tip.point.map(|p| shown.frame.to_paper(p)) else { continue };
+            if on_stroke(e, tip) {
+                found.insert(part, Candidate { path: e.body.path.clone(), edge, tip, shows_mm });
             }
-            (None, None) => {}
         }
     }
-    (found, skipped)
+    let skipped = by_part
+        .iter()
+        .filter(|(part, _)| !found.contains_key(*part))
+        .filter_map(|(_, edges)| edges.first())
+        .map(|(e, _)| AutoSkipped { occurrence: e.body.path.clone(), item: None, why: "no edge of it shows its middle".into() })
+        .collect();
+    (found.into_values().collect(), skipped)
 }
 
 /// `drawing.balloon.auto`'s answer.

@@ -569,9 +569,13 @@ pub struct ViewEdge {
     pub visible: Vec<Vec<Seg2>>,
 }
 
-/// A view's edges as its sheet draws them ([`view_edges`]), and the frame and boundary they are in.
+/// A view's edges as its sheet draws them ([`view_edges`]), the frame and boundary they are in, and
+/// the view as they were drawn.
 #[derive(Clone, Debug)]
 pub struct ViewEdges {
+    /// The view as its lines were drawn. Its edges are found on the session they were drawn from,
+    /// [`ViewSessions::of`] this view, so their middles land where its strokes are.
+    pub view: ResolvedView,
     /// The frame its lines were drawn through: where a model point is on paper, from the view's centre.
     pub frame: ViewFrame,
     /// Its boundary, centred on the view as its lines are.
@@ -593,7 +597,7 @@ pub fn view_edges(s: &mut Session, view: u64, cmd: &str) -> Result<ViewEdges> {
         return Err(bad(cmd, format!("view {} shows an older model: update the drawing first", ids::encode(view))));
     }
     let not_drawn = |why: String| bad(cmd, format!("view {} isn't drawn: {why}", ids::encode(view)));
-    let DrawnLines { group, owners, frame, boundary } = drawn_lines(s, &answer, view).map_err(not_drawn)?;
+    let DrawnLines { view: drawn_as, group, owners, frame, boundary } = drawn_lines(s, &answer, view).map_err(not_drawn)?;
     let (Some(frame), Some(boundary)) = (frame, boundary) else { return Err(not_drawn("it has no frame".into())) };
     let mut edges: BTreeMap<(usize, usize), Vec<Vec<Seg2>>> = BTreeMap::new();
     for (item, owner) in group.items.iter().zip(&owners.items) {
@@ -606,7 +610,7 @@ pub fn view_edges(s: &mut Session, view: u64, cmd: &str) -> Result<ViewEdges> {
         }
     }
     let edge = |((shown, edge), visible): ((usize, usize), Vec<Vec<Seg2>>)| Some(ViewEdge { body: owners.bodies.get(shown)?.clone(), edge, visible });
-    Ok(ViewEdges { frame, boundary, edges: edges.into_iter().filter_map(edge).collect() })
+    Ok(ViewEdges { view: drawn_as.clone(), frame, boundary, edges: edges.into_iter().filter_map(edge).collect() })
 }
 
 /// Sheet `sheet` of `d`, the drawing open, as the page shows it: what is out of date drawn first
@@ -617,8 +621,9 @@ fn settled(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetView> {
     extract(s, sheet)
 }
 
-/// A drawn view's lines, what drew each, and the frame and boundary they were drawn in.
+/// A drawn view's lines, what drew each, and the view, frame and boundary they were drawn in.
 struct DrawnLines<'s> {
+    view: &'s ResolvedView,
     group: &'s Group,
     owners: &'s Owners,
     frame: Option<ViewFrame>,
@@ -632,9 +637,9 @@ fn drawn_lines<'s>(s: &'s Session, shown: &SheetView, view: u64) -> std::result:
     if let Some(why) = status.reason() {
         return Err(why);
     }
-    match s.drawing_scenes.views.get(&view).map(|e| &e.drawn) {
-        Some(Drawn { group: Some(group), owners: Some(owners), frame, boundary, .. }) => {
-            Ok(DrawnLines { group, owners, frame: *frame, boundary: *boundary })
+    match s.drawing_scenes.views.get(&view) {
+        Some(Entry { view, drawn: Drawn { group: Some(group), owners: Some(owners), frame, boundary, .. }, .. }) => {
+            Ok(DrawnLines { view, group, owners, frame: *frame, boundary: *boundary })
         }
         _ => Err("it has no lines".into()),
     }
