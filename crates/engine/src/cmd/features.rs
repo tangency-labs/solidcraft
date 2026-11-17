@@ -191,7 +191,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane")
         .contract(&OFFSET_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("base: XY|XZ|YZ|plane name, or a planar face {face: [x,y,z], body?, index?, path?}; offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; name?"),
+        .params("base: XY|XZ|YZ|plane name, or a planar face {face: [x,y,z], body?, index?, path?}; offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; tilt_x?: angle expr, turns the plane about its own x axis through its origin or the through point; tilt_y?: angle expr, then about its own y axis; name?"),
     CommandSpec::new("construct.plane.at_angle", "Plane at Angle", crate::checked!("construct.plane.at_angle", plane_angle))
         .at("SOLID", "CONSTRUCT")
         .icon("plane_angle")
@@ -3199,12 +3199,21 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
             d
         }
     };
+    let tilt = |key: &str| -> Result<Option<solidcraft_doc::Expr>> {
+        if p.get(key).is_none_or(Value::is_null) {
+            return Ok(None);
+        }
+        let a = req_expr(cmd, p, key)?;
+        check_expr(s, &a, Kind::Angle, cmd, key)?;
+        Ok(Some(a))
+    };
+    let (tilt_x, tilt_y) = (tilt("tilt_x")?, tilt("tilt_y")?);
     let offset = move |base: PlaneRef| match through {
         Some(point) => PlaneRef::ThroughPoint { base: Box::new(base), point: Box::new(point) },
         None => PlaneRef::Offset { base: Box::new(base), distance },
     };
     // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it.
-    if let Some(face) = p.get("base").filter(|b| b.get("face").is_some()) {
+    let plane = if let Some(face) = p.get("base").filter(|b| b.get("face").is_some()) {
         let base = super::sketch::face::capture(s, face, cmd)?;
         super::sketch::face::capture_positions(s, &base)?;
         let mut plane = offset(base);
@@ -3216,10 +3225,52 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
                 **point = local;
             }
         }
-        return add_feature_in(s, p, FeatureKind::ConstructionPlane { plane }, false);
+        plane
+    } else {
+        let mut kind = FeatureKind::ConstructionPlane { plane: offset(plane_param(s, p.get("base"), cmd)?) };
+        super::component::to_active_frame(s, &mut kind);
+        let FeatureKind::ConstructionPlane { plane } = kind else { return Err(bad(cmd, "the plane changed kind")) };
+        plane
+    };
+    let plane = tilted_layers(s, plane, tilt_x, tilt_y, cmd)?;
+    add_feature_in(s, p, FeatureKind::ConstructionPlane { plane }, false)
+}
+
+/// `plane` (in the active component's frame) with Offset Plane's tilts (#18489) as one at-angle
+/// layer each: about the plane's own x axis, then its own y axis, through its origin or the point
+/// it goes through. Each layer saves the axis as it is now as well, for builds that can't read
+/// `about`. No tilt, no layer: the plane saves what it saved before.
+fn tilted_layers(
+    s: &Session,
+    plane: solidcraft_doc::PlaneRef,
+    tilt_x: Option<solidcraft_doc::Expr>,
+    tilt_y: Option<solidcraft_doc::Expr>,
+    cmd: &str,
+) -> Result<solidcraft_doc::PlaneRef> {
+    use solidcraft_doc::{InPlaneAxis, PlaneRef};
+    if tilt_x.is_none() && tilt_y.is_none() {
+        return Ok(plane);
     }
-    let base = plane_param(s, p.get("base"), cmd)?;
-    add_feature(s, p, FeatureKind::ConstructionPlane { plane: offset(base) })
+    let (vals, _) = s.doc.param_values();
+    let now = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state())).map_err(|e| bad(cmd, e.to_string()))?;
+    let pivot = match &plane {
+        PlaneRef::ThroughPoint { point, .. } => Some(point.clone()),
+        _ => None,
+    };
+    // Tilt Y turns about the plane's y as Tilt X left it.
+    let tx = tilt_x.as_ref().map(|e| solidcraft_doc::Document::eval_in(&vals, e, Kind::Angle)).transpose().map_err(|e| bad(cmd, e.to_string()))?;
+    let y_after_x = solidcraft_doc::tilted(&now, tx.unwrap_or(0.0), 0.0, now.origin).ok_or_else(|| bad(cmd, "the tilted plane is degenerate"))?.y;
+    let layers = [tilt_x.map(|a| (InPlaneAxis::X, now.x, a)), tilt_y.map(|a| (InPlaneAxis::Y, y_after_x, a))];
+    Ok(layers.into_iter().flatten().fold(plane, |base, (about, axis_dir, angle)| PlaneRef::AtAngle {
+        base: Box::new(base),
+        axis_origin: now.origin,
+        axis_dir,
+        angle,
+        line: None,
+        direction_only: true,
+        pivot: pivot.clone(),
+        about: Some(about),
+    }))
 }
 
 fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3244,6 +3295,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         line: line.clone(),
         direction_only,
         pivot: pivot.clone(),
+        about: None,
     };
     // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it.
     if let Some(face) = p.get("base").filter(|b| b.get("face").is_some()) {

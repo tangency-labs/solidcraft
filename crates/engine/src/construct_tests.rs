@@ -922,6 +922,146 @@ fn offset_plane_through_a_point_follows_the_point() {
     assert!(s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 5, "through": {"vertex": [0, 0, 0]}})).is_err());
 }
 
+/// `v` turned by `deg` degrees about the unit axis `d` (right hand), worked out by hand for the
+/// tilt tests: Rodrigues' formula.
+fn turn(v: Vec3, d: Vec3, deg: f64) -> Vec3 {
+    let (c, s) = (deg.to_radians().cos(), deg.to_radians().sin());
+    v * c + d.cross(v) * s + d * (d.dot(v) * (1.0 - c))
+}
+
+fn close(a: Vec3, b: Vec3) -> bool {
+    a.dist(b) < 1e-12
+}
+
+/// #18489: Offset Plane's Tilt X turns the plane about its own x axis, then Tilt Y about its own
+/// y axis as it is after Tilt X, both through the plane's origin.
+#[test]
+fn offset_plane_tilts_about_its_own_x_then_its_own_y() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "tilt_x": "30 deg", "name": "TiltX"}));
+    let x = plane(&s, "TiltX");
+    assert!(close(x.normal(), Vec3::new(0.0, -30_f64.to_radians().sin(), 30_f64.to_radians().cos())), "{x:?}");
+    assert!(close(x.x, Vec3::X) && close(x.origin, Vec3::Z * 20.0), "{x:?}");
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "tilt_x": "30 deg", "tilt_y": "20 deg", "name": "TiltXY"}));
+    let xy = plane(&s, "TiltXY");
+    // About X by 30, then about the turned y by 20: the same as R_x(30) R_y(20) taken on Z and X.
+    let (c20, s20, c30, s30) = (20_f64.to_radians().cos(), 20_f64.to_radians().sin(), 30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+    assert!(close(xy.normal(), Vec3::new(s20, -c20 * s30, c20 * c30)), "{xy:?}");
+    assert!(close(xy.x, Vec3::new(c20, s20 * s30, -s20 * c30)), "{xy:?}");
+    assert!(close(xy.origin, Vec3::Z * 20.0), "{xy:?}");
+    // Tilt Y alone turns about the plane's own y, which is world Y here.
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "tilt_y": "-10 deg", "name": "TiltY"}));
+    assert!(close(plane(&s, "TiltY").normal(), turn(Vec3::Z, Vec3::Y, -10.0)), "{:?}", plane(&s, "TiltY"));
+    // Each tilt is one layer that turns about its base's own axis.
+    let f = s.doc.find_feature("TiltXY").unwrap();
+    let solidcraft_doc::FeatureKind::ConstructionPlane {
+        plane: solidcraft_doc::PlaneRef::AtAngle { base, about: Some(solidcraft_doc::InPlaneAxis::Y), .. },
+    } = &f.kind
+    else {
+        panic!("{:?}", f.kind)
+    };
+    assert!(
+        matches!(base.as_ref(), solidcraft_doc::PlaneRef::AtAngle { base, about: Some(solidcraft_doc::InPlaneAxis::X), .. } if matches!(base.as_ref(), solidcraft_doc::PlaneRef::Offset { .. })),
+        "{base:?}"
+    );
+}
+
+/// #18489: with neither tilt given (or both `null`), Offset Plane saves exactly what it saved
+/// before the tilts came.
+#[test]
+fn offset_plane_with_no_tilts_saves_what_it_saved_before() {
+    let mut s = Session::default();
+    let kind = |s: &mut Session, p: Value| {
+        let id = run(s, "construct.plane.offset", p)["feature"].as_u64().unwrap();
+        serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap()
+    };
+    let plain = kind(&mut s, json!({"base": "XY", "offset": 20}));
+    assert_eq!(plain, json!({"type": "construction_plane", "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "20"}}));
+    assert_eq!(kind(&mut s, json!({"base": "XY", "offset": 20, "tilt_x": null, "tilt_y": null})), plain);
+    let through = kind(&mut s, json!({"base": "XY", "through": {"point": [1, 2, 3]}}));
+    assert_eq!(kind(&mut s, json!({"base": "XY", "through": {"point": [1, 2, 3]}, "tilt_y": null})), through);
+}
+
+/// #18489: the tilts turn about the base's own axes as the base is on each evaluation: a base
+/// turned in its own plane by a parameter takes the tilt axes with it. Undo, redo, save and open
+/// keep them; a design read without `about` (as the last release reads it) gets the same plane
+/// until the base turns.
+#[test]
+fn offset_plane_tilts_follow_a_base_that_turns_and_survive_undo_and_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "a", "expression": "10 deg"}));
+    // XY turned about Z by `a`: the same plane, its x axis turned by `a`.
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": "Z", "angle": "a", "name": "B"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "B", "offset": 5, "tilt_x": "30 deg", "tilt_y": "20 deg", "name": "T"}));
+    let (c20, s20, c30, s30) = (20_f64.to_radians().cos(), 20_f64.to_radians().sin(), 30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+    let expected = |a: f64| turn(Vec3::new(s20, -c20 * s30, c20 * c30), Vec3::Z, a);
+    let tilted = |s: &Session, a: f64| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let t = plane(s, "T");
+        assert!(t.normal().dist(expected(a)) < 1e-9 && near(t.origin, Vec3::Z * 5.0), "a = {a}: {t:?}");
+    };
+    tilted(&s, 10.0);
+    // As the last release reads it: no `about`, the saved axes. The same plane while `a` holds.
+    let mut json: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    fn strip(v: &mut Value) -> usize {
+        match v {
+            Value::Object(o) => usize::from(o.remove("about").is_some()) + o.values_mut().map(strip).sum::<usize>(),
+            Value::Array(a) => a.iter_mut().map(strip).sum(),
+            _ => 0,
+        }
+    }
+    assert_eq!(strip(&mut json), 2, "one `about` per tilt: {json}");
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&json.to_string()).unwrap());
+    old.refresh();
+    tilted(&old, 10.0);
+    run(&mut old, "parameters.change", json!({"name": "a", "expression": "40 deg"}));
+    assert!(plane(&old, "T").normal().dist(expected(40.0)) > 0.1, "without `about` the axes stay where they were made");
+    // This build follows the base.
+    run(&mut s, "parameters.change", json!({"name": "a", "expression": "40 deg"}));
+    tilted(&s, 40.0);
+    run(&mut s, "edit.undo", json!({}));
+    tilted(&s, 10.0);
+    run(&mut s, "edit.redo", json!({}));
+    tilted(&s, 40.0);
+    let mut cold = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    cold.refresh();
+    tilted(&cold, 40.0);
+}
+
+/// #18489: with `through`, the tilts turn about lines through the point, so the point stays on
+/// the plane whatever the angles.
+#[test]
+fn offset_plane_through_a_point_tilts_about_that_point() {
+    let mut s = Session::default();
+    let at = Vec3::new(10.0, 5.0, 7.0);
+    for (i, (tx, ty)) in [(30.0, 20.0), (-75.0, 140.0), (90.0, 0.0), (0.0, -90.0)].into_iter().enumerate() {
+        let name = format!("P{i}");
+        run(
+            &mut s,
+            "construct.plane.offset",
+            json!({"base": "XY", "through": {"point": [10, 5, 7]}, "tilt_x": format!("{tx} deg"), "tilt_y": format!("{ty} deg"), "name": name}),
+        );
+        let p = plane(&s, &name);
+        assert!(p.height(at).abs() < 1e-9, "{tx}, {ty}: {p:?}");
+        let n = turn(turn(Vec3::Z, Vec3::X, tx), turn(Vec3::Y, Vec3::X, tx), ty);
+        assert!(p.normal().dist(n) < 1e-9, "{tx}, {ty}: {p:?}");
+    }
+}
+
+/// #18489: a tilt that is not an angle is refused, and the design is left as it was.
+#[test]
+fn offset_plane_tilts_refuse_bad_angles_without_changing_the_document() {
+    let mut s = Session::default();
+    let before = s.doc.to_json();
+    for (key, bad) in [("tilt_x", json!("abc")), ("tilt_y", json!({})), ("tilt_x", json!([])), ("tilt_y", json!("5 mm")), ("tilt_x", json!(true))] {
+        let mut p = json!({"base": "XY", "offset": 5});
+        p[key] = bad.clone();
+        let e = s.execute("construct.plane.offset", &p).expect_err("refused").to_string();
+        assert!(e.contains(key), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+    }
+}
+
 #[test]
 fn offset_plane_redefine_maps_world_geometry_into_its_owning_component() {
     use solidcraft_doc::{FeatureKind, PlaneRef};

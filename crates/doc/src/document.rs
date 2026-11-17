@@ -83,6 +83,11 @@ pub enum PlaneRef {
         /// Pivot for `direction_only`; absent means the base plane's origin.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pivot: Option<Box<GeoRef>>,
+        /// Turn about the base's own x or y axis, as the base is on each evaluation (Offset
+        /// Plane's tilts, #18489), with `direction_only`. `axis_dir` keeps that axis as it was
+        /// made, for builds that can't read this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<InPlaneAxis>,
     },
     /// A construction plane feature (by id).
     Construction {
@@ -136,6 +141,39 @@ pub enum PlaneRef {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<Box<crate::FaceAnchor>>,
     },
+}
+
+/// One of a plane's own in-plane axes: its x or its y.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InPlaneAxis {
+    X,
+    Y,
+}
+
+impl InPlaneAxis {
+    /// The axis's direction on `p`.
+    pub fn of(self, p: &Plane) -> Vec3 {
+        match self {
+            InPlaneAxis::X => p.x,
+            InPlaneAxis::Y => p.y,
+        }
+    }
+}
+
+/// `base` turned by `angle` (radians, right hand) about the line through `origin` along the unit
+/// `d` (Rodrigues' formula).
+pub fn turned(base: &Plane, origin: Vec3, d: Vec3, angle: f64) -> Option<Plane> {
+    let (c, s) = (angle.cos(), angle.sin());
+    let rot = |v: Vec3| v * c + d.cross(v) * s + d * (d.dot(v) * (1.0 - c));
+    Plane::new(origin + rot(base.origin - origin), rot(base.x), rot(base.y))
+}
+
+/// `base` tilted as Offset Plane tilts it (#18489): by `tilt_x` about its own x axis, then by
+/// `tilt_y` about its y axis as it is after that, both through `pivot`, a point on `base`.
+pub fn tilted(base: &Plane, tilt_x: f64, tilt_y: f64, pivot: Vec3) -> Option<Plane> {
+    let once = turned(base, pivot, base.x, tilt_x)?;
+    turned(&once, pivot, once.y, tilt_y)
 }
 
 /// Complete source curves of an outer boundary and each of its holes. Unlike a
@@ -4977,15 +5015,16 @@ impl Document {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 Ok(b.offset(Self::eval_in(vals, distance, Kind::Length)?))
             }
-            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot } => {
+            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, about } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 let a = Self::eval_in(vals, angle, Kind::Angle)?;
-                let (axis_origin, axis_dir) = match line {
-                    Some(g) => {
+                let (axis_origin, axis_dir) = match (about, line) {
+                    (Some(about), _) => (*axis_origin, about.of(&b)),
+                    (None, Some(g)) => {
                         let st = st.ok_or_else(|| DocError::Invalid("this plane is built from the model: evaluate first".into()))?;
                         crate::construct::model_axis_in(Some(self), st, g, component)?
                     }
-                    None => (*axis_origin, *axis_dir),
+                    (None, None) => (*axis_origin, *axis_dir),
                 };
                 let (axis_origin, d) = if *direction_only {
                     let n = b.normal();
@@ -5007,9 +5046,7 @@ impl Document {
                     let d = axis_dir.normalized().ok_or_else(|| DocError::Invalid("rotation axis".into()))?;
                     (axis_origin, d)
                 };
-                let rot = |v: Vec3| v * a.cos() + d.cross(v) * a.sin() + d * (d.dot(v) * (1.0 - a.cos()));
-                let o = axis_origin + rot(b.origin - axis_origin);
-                Plane::new(o, rot(b.x), rot(b.y)).ok_or_else(|| DocError::Invalid("degenerate plane".into()))
+                turned(&b, axis_origin, d, a).ok_or_else(|| DocError::Invalid("degenerate plane".into()))
             }
             PlaneRef::Flipped { base, about_y } => Ok(self.resolve_plane_in(vals, base, depth + 1, component, st)?.flipped(*about_y)),
             PlaneRef::Construction { feature, placement } => {
