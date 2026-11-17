@@ -1053,6 +1053,7 @@ fn auto_balloons_number_each_row_the_view_shows_once() {
     let mut items: Vec<&str> = added.iter().map(|a| a["item"].as_str().unwrap()).collect();
     items.sort_unstable();
     assert_eq!(items, ["1", "2"], "{reply}");
+    assert!(reply["warnings"].is_null(), "{reply}");
     assert_eq!(s.undo.len(), steps + 1, "one undo step");
     let (on_plate, on_bolt) = match saved_balloon(&s, &added[0]).occurrence() == plate.as_slice() {
         true => (&added[0], &added[1]),

@@ -31,6 +31,21 @@ pub(crate) const MAX_FRAMED: usize = 1000;
 /// The most passes of swaps in [`frame`]: a pass swaps every two crossing leaders it finds.
 const MAX_PASSES: usize = 64;
 
+/// Balloon places round a view ([`frame`]), and the leaders that still cross if the swaps ran out.
+pub(crate) struct Framed {
+    /// One centre for each tip, in the tips' order.
+    pub(crate) places: Vec<Vec2>,
+    /// How many leaders still cross another after [`MAX_PASSES`] passes: none unless the passes ran out.
+    pub(crate) crossing: usize,
+}
+
+impl Framed {
+    /// What a reply says when leaders still cross, so it never passes silently.
+    pub(crate) fn warning(&self) -> Option<String> {
+        (self.crossing > 0).then(|| format!("{} leaders still cross; move them by hand", self.crossing))
+    }
+}
+
 /// The radius of the circle round `item` (none when it has no row to read), set in `lettering`: the
 /// circle the sheet draws ([`balloon_group`]), so automatic balloons are spaced by what is drawn.
 pub(crate) fn size(item: Option<&str>, lettering: &PaperFonts) -> f64 {
@@ -100,13 +115,14 @@ enum Side {
 ///   each moving as little as it can ([`spread`]).
 /// - **Overflow.** A column with more balloons than fit beside the boundary passes its outer ones
 ///   to the row at their end, the one further from the column's middle first.
-/// - **No crossings.** Two leaders that cross swap balloons ([`uncross`]).
+/// - **No crossings.** Two leaders that cross swap balloons ([`uncross`]), for at most
+///   [`MAX_PASSES`] passes; if leaders still cross then, [`Framed::crossing`] counts them.
 ///
 /// Each place has room for a balloon `radius_mm` in radius, the widest the caller places: a swap
 /// moves a balloon into another's place, so a place sized for a narrower one would let a wide one
 /// touch its neighbours. Refused, with the reason, for more than [`MAX_FRAMED`] tips, a tip or
 /// boundary off paper, and a radius or gap that isn't a size on paper.
-pub(crate) fn frame(tips: &[Vec2], around: Aabb2, radius_mm: f64, gap_mm: f64) -> std::result::Result<Vec<Vec2>, &'static str> {
+pub(crate) fn frame(tips: &[Vec2], around: Aabb2, radius_mm: f64, gap_mm: f64) -> std::result::Result<Framed, &'static str> {
     let on_paper = |p: Vec2| is_paper_coordinate(p.x) && is_paper_coordinate(p.y);
     if tips.len() > MAX_FRAMED {
         return Err("at most 1000 balloons are placed at once");
@@ -171,8 +187,8 @@ pub(crate) fn frame(tips: &[Vec2], around: Aabb2, radius_mm: f64, gap_mm: f64) -
             }
         }
     }
-    uncross(tips, &mut at);
-    Ok(at)
+    let crossing = uncross(tips, &mut at, MAX_PASSES);
+    Ok(Framed { places: at, crossing })
 }
 
 /// `targets`, in order, moved apart to `pitch` at least, each as little as it can: a run too close
@@ -196,28 +212,40 @@ fn spread(targets: &[f64], pitch: f64, between: Option<(f64, f64)>) -> Vec<f64> 
     blocks.iter().flat_map(|&(mean, count)| std::iter::repeat_n(mean, count)).enumerate().map(|(k, y)| held(y) + k as f64 * pitch).collect()
 }
 
-/// Swaps the balloons of any two leaders (`tips` to `at`) that cross, until none do or the passes
-/// run out. In exact arithmetic a swap makes the two leaders shorter together (the triangle
-/// inequality), so the swaps end, with no crossing left. The lengths aren't compared: two tips
-/// 1e-8 mm apart with balloons 2000 mm away sum the same either way in floating point, and the
-/// crossing would stay. Leaders from one tip share their end and never swap. A leader drawn to a
+/// Swaps the balloons of any two leaders (`tips` to `at`) that cross, for at most `passes` passes,
+/// and gives how many leaders still cross another: none once a pass swaps nothing. What ends the
+/// swaps is the pass count, and what it leaves is counted, so a crossing is never left silently.
+/// In exact arithmetic each swap also makes the two leaders shorter together (the triangle
+/// inequality), so the swaps would end by themselves; in floating point that can't be relied on
+/// (two tips 1e-8 mm apart with balloons 2000 mm away sum the same either way), so the lengths
+/// aren't compared. Leaders from one tip share their end and never swap. A leader drawn to a
 /// balloon's rim is part of the one to its centre, so the drawn leaders don't cross either.
-fn uncross(tips: &[Vec2], at: &mut [Vec2]) {
-    let p = |v: Vec2| [v.x, v.y];
-    for _ in 0..MAX_PASSES {
+fn uncross(tips: &[Vec2], at: &mut [Vec2], passes: usize) -> usize {
+    for _ in 0..passes {
         let mut swapped = false;
         for i in 0..at.len() {
             for j in i + 1..at.len() {
-                let (Some(&ti), Some(&tj), Some(&ai), Some(&aj)) = (tips.get(i), tips.get(j), at.get(i), at.get(j)) else { continue };
-                if ti != tj && segments_meet(p(ti), p(ai), p(tj), p(aj)) {
+                if meets(tips, at, i, j) {
                     at.swap(i, j);
                     swapped = true;
                 }
             }
         }
         if !swapped {
-            return;
+            return 0;
         }
+    }
+    // The passes ran out: count the leaders that still cross another, for the caller to report.
+    let at: &[Vec2] = at;
+    (0..at.len()).filter(|&i| (0..at.len()).any(|j| j != i && meets(tips, at, i, j))).count()
+}
+
+/// Whether leaders `i` and `j` (from `tips` to `at`) cross: leaders from one tip never do.
+fn meets(tips: &[Vec2], at: &[Vec2], i: usize, j: usize) -> bool {
+    let p = |v: Vec2| [v.x, v.y];
+    match (tips.get(i), tips.get(j), at.get(i), at.get(j)) {
+        (Some(&ti), Some(&tj), Some(&ai), Some(&aj)) => ti != tj && segments_meet(p(ti), p(ai), p(tj), p(aj)),
+        _ => false,
     }
 }
 

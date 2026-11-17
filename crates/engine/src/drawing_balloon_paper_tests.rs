@@ -173,7 +173,7 @@ fn outside(at: Vec2, around: Aabb2) -> f64 {
 #[test]
 fn a_balloon_goes_to_the_side_its_tip_is_nearest() {
     let tips = [Vec2::new(10.0, 25.0), Vec2::new(-45.0, 0.0), Vec2::new(40.0, -28.0), Vec2::new(48.0, 10.0)];
-    let at = frame(&tips, plate_view(), 5.0, 2.0).unwrap();
+    let at = frame(&tips, plate_view(), 5.0, 2.0).unwrap().places;
     let want = [Vec2::new(10.0, 37.0), Vec2::new(-57.0, 0.0), Vec2::new(40.0, -37.0), Vec2::new(57.0, 10.0)];
     for (got, want) in at.iter().zip(want) {
         assert!(got.dist(want) < 1e-9, "{at:?}");
@@ -187,7 +187,7 @@ fn a_balloon_goes_to_the_side_its_tip_is_nearest() {
 #[test]
 fn a_full_column_passes_its_outer_balloons_to_the_rows() {
     let tips = [Vec2::new(-9.0, -8.0), Vec2::new(-9.0, 0.0), Vec2::new(-9.0, 8.0)];
-    let at = frame(&tips, square(), 5.0, 2.0).unwrap();
+    let at = frame(&tips, square(), 5.0, 2.0).unwrap().places;
     let want = [Vec2::new(-9.0, -17.0), Vec2::new(-17.0, 0.0), Vec2::new(-9.0, 17.0)];
     for (got, want) in at.iter().zip(want) {
         assert!(got.dist(want) < 1e-9, "{at:?}");
@@ -198,8 +198,8 @@ fn a_full_column_passes_its_outer_balloons_to_the_rows() {
 /// the top of the 20 mm square, so its balloon is at (0, 17).
 #[test]
 fn none_and_one() {
-    assert_eq!(frame(&[], square(), 5.0, 2.0).unwrap(), Vec::new());
-    let at = frame(&[Vec2::new(0.0, 3.0)], square(), 5.0, 2.0).unwrap();
+    assert_eq!(frame(&[], square(), 5.0, 2.0).unwrap().places, Vec::new());
+    let at = frame(&[Vec2::new(0.0, 3.0)], square(), 5.0, 2.0).unwrap().places;
     assert!(at[0].dist(Vec2::new(0.0, 17.0)) < 1e-9, "{at:?}");
 }
 
@@ -219,10 +219,27 @@ fn neighbours_never_overlap_anywhere_at_the_corners_too() {
         tips.push(Vec2::new(-49.0, -30.0 + 60.0 * t));
         tips.push(Vec2::new(-50.0 + 100.0 * t, 29.5));
     }
-    let at = frame(&tips, around, radius, 2.0).unwrap();
+    let at = frame(&tips, around, radius, 2.0).unwrap().places;
     assert!(closest(&at) >= 2.0 * radius + 2.0 - 1e-9, "{}", closest(&at));
     assert!(at.iter().all(|c| outside(*c, around) >= radius + 2.0 - 1e-9), "{at:?}");
     assert_eq!(crossing(&tips, &at), None);
+}
+
+/// When the passes of swaps run out, the leaders that still cross are counted and said, never
+/// left silently. Tips (0, 0) and (10, 0) with balloons at (10, 10) and (0, 10): the leaders cross
+/// at (5, 5). With no pass both still cross, and the warning says so; one pass swaps them, and
+/// none cross. A frame that needs no more passes than it has warns of nothing.
+#[test]
+fn crossings_left_when_the_passes_run_out_are_counted_and_said() {
+    let tips = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)];
+    let mut at = [Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
+    let crossing = uncross(&tips, &mut at, 0);
+    assert_eq!(crossing, 2);
+    let warning = Framed { places: at.to_vec(), crossing }.warning();
+    assert_eq!(warning.as_deref(), Some("2 leaders still cross; move them by hand"));
+    assert_eq!(uncross(&tips, &mut at, 1), 0);
+    assert_eq!(at, [Vec2::new(0.0, 10.0), Vec2::new(10.0, 10.0)]);
+    assert_eq!(frame(&tips, square(), 5.0, 2.0).unwrap().warning(), None);
 }
 
 /// What can't be placed is refused, never placed wrong.
@@ -269,7 +286,9 @@ fn frames_of_every_shape_keep_their_pitch_and_never_cross() {
                 .collect(),
         };
         let (radius, gap) = (1.0 + next() * 6.0, next() * 3.0);
-        let at = frame(&tips, around, radius, gap).unwrap();
+        let framed = frame(&tips, around, radius, gap).unwrap();
+        assert_eq!(framed.crossing, 0, "case {case}: {n} balloons ran out of passes");
+        let at = framed.places;
         assert_eq!(at.len(), tips.len());
         assert!(at.iter().all(|c| c.is_finite()), "case {case}");
         assert!(closest(&at) >= (2.0 * radius + gap) * (1.0 - 1e-9), "case {case}: {} < {}", closest(&at), 2.0 * radius + gap);

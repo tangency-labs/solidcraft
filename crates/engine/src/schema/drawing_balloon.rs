@@ -130,6 +130,9 @@ pub struct AutoResult {
     /// The parts the view shows that got no balloon, and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<AutoSkipped>,
+    /// What to check by hand: leaders that still cross when the passes of swaps ran out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

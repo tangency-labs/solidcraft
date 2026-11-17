@@ -75,11 +75,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<AutoResult>)
         .params(
             "view: a saved view's id; parts_list?: the table its balloons read (default the one a balloon on the view reads: its sheet's \
-             only parts list, else the drawing's) → {parts_list, added: [{balloon, item}], skipped?: [{occurrence, item?, why}]}. One \
+             only parts list, else the drawing's) → {parts_list, added: [{balloon, item}], skipped?: [{occurrence, item?, why}], \
+             warnings?: [text]}. One \
              balloon for each row of the list that the view shows a part of and no balloon numbers yet, pointing at an edge of the part \
              whose middle the view draws visible. The balloons go in a row above the view, a row below it and a column on each side, \
              each to the side its arrow's end is nearest, pushed apart until they don't touch; a column too full passes its outer ones \
-             to the next row, and two leaders that cross swap balloons, so none cross. Running it again adds none. Refused for a view \
+             to the next row, and two leaders that cross swap balloons, at most 64 passes of swaps; if leaders still cross then, the \
+             balloons are added and warnings says how many to move by hand. Running it again adds none. Refused for a view \
              that isn't drawn or that a deferred drawing holds out of date. One undo step, none when it adds nothing; a view of another \
              configuration evaluates a copy of the design; the design is unchanged.",
         ),
@@ -203,7 +205,7 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
     let mut picked: Vec<(usize, String)> = chosen.into_iter().map(|(item, at)| (at, item.to_string())).collect();
     picked.sort_unstable();
     if picked.is_empty() {
-        return reply(list, Vec::new(), skipped);
+        return reply(list, Vec::new(), skipped, Vec::new());
     }
     if picked.len() > MAX_FRAMED || record.balloons.len().saturating_add(picked.len()) > MAX_BALLOONS {
         return Err(bad(AUTO, format!("one call adds at most {MAX_FRAMED} balloons, and a drawing has at most {MAX_BALLOONS}")));
@@ -213,11 +215,12 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
     // Every place has room for the widest of the circles the sheet will draw round these numbers.
     let lettering = PaperFonts::new(&record.font, &record.language, true);
     let widest = picked.iter().map(|(_, item)| size(Some(item), &lettering)).fold(RADIUS_MM, f64::max);
-    let places = frame(&tips, shown.boundary, widest, GAP_MM).map_err(|why| bad(AUTO, why))?;
+    let framed = frame(&tips, shown.boundary, widest, GAP_MM).map_err(|why| bad(AUTO, why))?;
+    let warnings: Vec<String> = framed.warning().into_iter().collect();
     check_drawn(&record, view, chosen.iter().map(|c| c.path.as_slice()), AUTO)?;
     let mut balloons = Vec::with_capacity(chosen.len());
     let mut added = Vec::with_capacity(chosen.len());
-    for ((c, (_, item)), place) in chosen.iter().zip(picked).zip(places) {
+    for ((c, (_, item)), place) in chosen.iter().zip(picked).zip(framed.places) {
         let id = record.allocate_id(&mut s.ids).map_err(|e| bad(AUTO, e.to_string()))?;
         balloons.push(Arc::new(Balloon { id, view, edge: c.edge.clone(), at: [place.x, place.y], parts_list: named }));
         added.push(AutoAdded { balloon: ids::encode(id), item });
@@ -226,7 +229,7 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
         d.balloons.add(balloons);
         Ok(())
     })?;
-    reply(list, added, skipped)
+    reply(list, added, skipped, warnings)
 }
 
 /// For each part `shown` draws, in the view's order of parts, the first of its [`TRIES`] longest
@@ -276,9 +279,9 @@ fn candidates(from: &Session, shown: &ViewEdges) -> (Vec<Candidate>, Vec<AutoSki
 }
 
 /// `drawing.balloon.auto`'s answer.
-fn reply(list: u64, added: Vec<AutoAdded>, mut skipped: Vec<AutoSkipped>) -> Result<Value> {
+fn reply(list: u64, added: Vec<AutoAdded>, mut skipped: Vec<AutoSkipped>, warnings: Vec<String>) -> Result<Value> {
     skipped.truncate(MAX_BALLOONS);
-    let reply = AutoResult { parts_list: ids::encode(list), added, skipped, param_warnings: Vec::new() };
+    let reply = AutoResult { parts_list: ids::encode(list), added, skipped, warnings, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
