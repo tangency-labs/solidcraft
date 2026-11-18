@@ -173,10 +173,11 @@ commands:
                   --add-imports instead puts back, in the files changed since the base, the
                   `use solidcraft_ui_text::tr` (and `format as trf`) lines #20255 removed
   test [CARGO ARGS] [-- TEST ARGS]
-                  build the tests with the ci profile, then run every test binary at once
-                  (and the doc tests alongside); SOLIDCRAFT_TEST_JOBS=N bounds concurrent test
-                  and side commands for test/ci and splits each binary's test threads and action
-                  matrix workers across the binaries in flight; explicit RUST_TEST_THREADS and
+                  build the tests with the ci profile, then run the test binaries (and the doc
+                  tests alongside), half as many at once as there are cores (at least two);
+                  SOLIDCRAFT_TEST_JOBS=N sets another bound for test/ci, `all` runs them all at
+                  once; a bound splits each binary's test threads and action matrix workers
+                  across the binaries in flight; explicit RUST_TEST_THREADS and
                   ACTION_MATRIX_JOBS overrides still win
   wasm            cargo check every library crate and the web app for wasm32-unknown-unknown
   web-offline [DIR]
