@@ -26,6 +26,8 @@
 //!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools]
 //!                    [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]
 //!                                                             MCP server on stdio or local loopback Streamable HTTP (docs/mcp.md)
+//! solidcraft-cli serve --dir DIR|design.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE] [--allow-plugins] ...
+//!                                                             the server edition: MCP over HTTP, the data folder, the browser app (docs/server-edition.md)
 //! solidcraft-cli mcp setup [--dry-run] [--client NAME] [--live] (alias: mcp install) add it to OpenCode, Claude Desktop, Claude Code, Cursor
 //! solidcraft-cli plugin check <folder|plugin.zip> [--json]    what Install and a call would refuse, with fixes
 //! solidcraft-cli plugin test <folder|plugin.zip> [--json] [--out DIR] [--require-cases]  run the plugin's tests/*.json on the real host
@@ -55,6 +57,7 @@ mod preview;
 mod profiling;
 mod recipe;
 mod render;
+mod serve;
 mod spatial;
 mod textconv;
 
@@ -179,6 +182,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "fuzz", usage: USAGE_FUZZ, listed: true },
     Command { name: "fuzz-one", usage: USAGE_FUZZ_ONE, listed: false },
     Command { name: "mcp", usage: USAGE_MCP, listed: true },
+    Command { name: "serve", usage: serve::USAGE, listed: true },
     Command { name: "plugin", usage: USAGE_PLUGIN, listed: true },
     Command { name: "crashes", usage: USAGE_CRASHES, listed: true },
     Command { name: "licences", usage: USAGE_LICENCES, listed: true },
@@ -462,6 +466,11 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("fuzz-one") => fuzz::one(&args[1..]),
         Some("mcp") => {
             let result = cmd_mcp(&args[1..]);
+            solidcraft_mcp::cleanup_scratch_dir();
+            result
+        }
+        Some("serve") => {
+            let result = serve::run(&args[1..]);
             solidcraft_mcp::cleanup_scratch_dir();
             result
         }
