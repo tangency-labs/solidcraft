@@ -105,6 +105,8 @@ pub struct Files {
     /// Only one browser write at a time. Each prepared save retains its own acknowledgment.
     writes: RefCell<VecDeque<Write>>,
     writing: Cell<bool>,
+    /// The SolidCraft server the page came from, if it is one (`server.rs`).
+    pub server: crate::server::Server,
 }
 
 pub type SaveOutcome = Result<(), String>;
@@ -127,6 +129,12 @@ impl Files {
     pub fn failed_disk(&self, path: &str, error: &str) {
         self.unsaved.borrow_mut().push(path.to_string());
         self.say(format!("Not saved to your computer: {error}"), true);
+    }
+
+    /// Saving the design at server `path` failed: say so, and take its "saved" back.
+    pub fn failed_server(&self, path: &str, error: &str) {
+        self.unsaved.borrow_mut().push(path.to_string());
+        self.say(format!("Not saved to the server: {error}"), true);
     }
 
     /// A file arrived from the computer.
@@ -421,6 +429,10 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
 /// Store what commands wrote: OPFS paths into OPFS, download paths as downloads.
 pub fn flush(files: &Rc<Files>) {
     for (path, bytes) in vfs::take_writes() {
+        if crate::server::is_server_path(&path) {
+            crate::server::enqueue(files, &path, bytes, None);
+            continue;
+        }
         match disk::route(&path) {
             disk::WriteTo::Opfs | disk::WriteTo::Disk => enqueue(files, Write { path, bytes, done: None, replaces: None }),
             disk::WriteTo::Download => {
@@ -438,6 +450,12 @@ pub fn flush(files: &Rc<Files>) {
 /// closes its writable stream (or local storage accepts the value).
 pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiver<SaveOutcome> {
     let (done, reply) = std::sync::mpsc::channel();
+    if crate::server::is_server_path(&path) {
+        flush(files);
+        let snapshot = vfs::snapshot(&path);
+        crate::server::enqueue(files, &path, bytes, Some((snapshot, done)));
+        return reply;
+    }
     if let Err(error) = disk::design_save_route(&path) {
         let shown = solidcraft_ui_egui::display_user_path(&path);
         let _ = done.send(Err(format_write_error(shown, error)));
