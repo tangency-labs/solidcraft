@@ -445,6 +445,16 @@ pub fn evidence(
         Some(r) if r.get("run").is_some() => crashed_log_lines(r).unwrap_or_default(),
         _ => log_lines(app),
     };
+    // The failed operation rebuilt with the kernel's calls traced, as a rig case: only what the
+    // failing operation took. Made here, sent only when its box is ticked.
+    let kernel_case = match (&report, &failing) {
+        (None, Some(payload::Failing { command: Some(command), params: Some(params), .. })) => {
+            solidcraft_engine::kernel_case::rebuild(&app.session, command, params, crate::help::commit())
+                .inspect_err(|why| log::info!(target: "report", "no kernel case for {command}: {why}"))
+                .ok()
+        }
+        _ => None,
+    };
     payload::Evidence {
         system: system_text,
         system_fields,
@@ -459,6 +469,7 @@ pub fn evidence(
         design_from,
         crash,
         images: Vec::new(),
+        kernel_case,
     }
 }
 
@@ -592,7 +603,7 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
     if let Some(ask) = &draft.agent {
         // What the agent asked for, but the crash report stays the person's to tick, and the model
         // box starts as the person left it, whatever the agent asked.
-        ticks = payload::Ticks { design: ticks.design, crash: false, ..ask.ticks };
+        ticks = payload::Ticks { design: ticks.design, crash: false, kernel_case: false, ..ask.ticks };
         form.kind = ask.kind;
         form.app.clone_from(&ask.app);
         if !draft.title.is_empty() {
@@ -659,6 +670,17 @@ fn model_box(ticket: &mut TicketDraft, ui: &mut Ui) {
             note(ui, "report.design_hint", tr!("report.design_hint"));
         }
     }
+}
+
+/// The kernel case's box, under the model's, for a failed operation that rebuilds as one: what it
+/// holds (the geometry the failing operation took, not the design) and who sees it. Off until
+/// ticked.
+fn kernel_case_box(ticket: &mut TicketDraft, ui: &mut Ui) {
+    let Some(case) = &ticket.evidence.kernel_case else { return };
+    let (name, size) = (case.name.clone(), payload::size_text(case.entry.len() + case.bodies.len()));
+    check(ui, "report.kernel_case", &mut ticket.ticks.kernel_case);
+    note(ui, "report.kernel_case_note", tr!("report.kernel_case_note"));
+    note(ui, "report.kernel_case_file", &tr!("report.design_file", name = &name, size = &size));
 }
 
 /// The other attachment boxes, each with what it holds. Returns whether to retake the screenshot
@@ -969,6 +991,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
                         }
                         ui_kit::divider(ui, "report-model");
                         model_box(&mut ticket, ui);
+                        kernel_case_box(&mut ticket, ui);
                         ui_kit::divider(ui, "report-attach");
                         (retake, attach) = attachments(app, draft, &mut ticket, ui);
                         ui_kit::divider(ui, "report-other");
