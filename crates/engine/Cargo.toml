@@ -114,6 +114,8 @@ resvg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# a reported failure's kernel case: its operand records, gzipped (src/kernel_case.rs)
+flate2 = { workspace = true }
 toml_edit = "0.25"
 # the generator package file (generator.toml) and its scripts
 toml = { workspace = true }
