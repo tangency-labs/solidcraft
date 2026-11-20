@@ -120,7 +120,11 @@ fn docked_ribbon_geometry_and_search() {
             });
             // Two outer paddings, two item gaps, and total keycap padding: the shared pill
             // padding (`space_10`) applies closed too, as in every other search field (#22642).
-            assert_eq!(search.width(), (hint_width + key_width + t.space_16 + t.space_4 * 4.0 + t.space_10 + t.space_2).ceil());
+            // In a window smaller than the full layout (960) the tabs need the field's room, and it
+            // folds to its magnifier.
+            let whole = (hint_width + key_width + t.space_16 + t.space_4 * 4.0 + t.space_10 + t.space_2).ceil();
+            let folded = solidcraft_ui_kit::CommandSearch::compact_width(search.height());
+            assert_eq!(search.width(), if width < 960.0 { folded } else { whole }, "{width}");
             assert!(ribbon.contains_rect(search));
             assert!(search.left() > workspace.right());
             assert!(h.app.viewport.rect.unwrap().top() < ribbon.bottom(), "the ribbon overlays the viewport");
