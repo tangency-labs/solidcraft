@@ -329,7 +329,7 @@ pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
 }
 
 pub fn can_open_options(id: &str) -> bool {
-    Tool::for_command(id).is_some() || matches!(id, "drawing.sheet.add" | "drawing.sheet.set") || runs_for_the_sheet(id)
+    Tool::for_command(id).is_some() || matches!(id, "drawing.sheet.add" | "drawing.sheet.set") || runs_for_the_sheet(id) || to_sheet(id).is_some()
 }
 
 /// Planned ribbon ids whose click runs a working command on the open drawing (#18995). The ids
@@ -361,6 +361,29 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
         }
         Err(why) => app.set_status(why, true),
     }
+}
+
+/// The ribbon's Move to sheet and Copy to sheet: whether each copies. They open the sheet list
+/// the sheet's menu shows for a selected view.
+fn to_sheet(id: &str) -> Option<bool> {
+    match id {
+        "drawing.view.move_to_sheet.planned" => Some(false),
+        "drawing.view.copy_to_sheet.planned" => Some(true),
+        _ => None,
+    }
+}
+
+/// The selected objects of the open drawing, in the order they were selected.
+pub(crate) fn selected_objects(app: &SolveApp) -> Vec<u64> {
+    let open = app.session.open_drawing;
+    app.session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            solidcraft_engine::Sel::Drawing { drawing, object } if open == Some(*drawing) => Some(*object),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Dismiss the current Drawing inspector without touching source or drawing data.
@@ -404,8 +427,8 @@ pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
 /// settings or a panel opened another way stays as it is; the panel closed by hand stays closed
 /// until the selection changes.
 pub(crate) fn follow_selection(app: &mut SolveApp) {
-    let one = match &app.session.selection[..] {
-        [solidcraft_engine::Sel::Drawing { drawing, object }] if app.session.open_drawing == Some(*drawing) => Some(*object),
+    let one = match selected_objects(app)[..] {
+        [object] => Some(object),
         _ => None,
     };
     if one == app.drawing_workspace.selection_seen {
@@ -460,6 +483,12 @@ fn prepare_editor_with(app: &mut SolveApp, command: &str, params: &serde_json::V
 
 /// Toolbar clicks inspect options. Engine execution still uses command parameters directly.
 pub fn start(app: &mut SolveApp, id: &str) -> bool {
+    start_from(app, id, None)
+}
+
+/// [`start`] from the ribbon button at `opener` (none from a key or the command search): a list
+/// it opens, such as Move to sheet's, goes under that button.
+pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
     // Select All selects what is on the sheet shown.
     if id == "select.all" && active(app) && app.session.open_drawing.is_some() {
         let sheet = active_sheet(app).map(solidcraft_engine::doc::ids::encode);
@@ -474,6 +503,14 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
     }
     if !active(app) || !can_open_options(id) {
         return false;
+    }
+    if let Some(copy) = to_sheet(id) {
+        if crate::drawing_sheet_page::selected_drawing_view(app).is_some() {
+            app.open_choice_menu(opener, crate::context_menu::Target::ViewToSheet { copy });
+        } else {
+            app.set_status(tr!(app, "ui.drawing_view_to_sheet.select_view").to_string(), true);
+        }
+        return true;
     }
     let command = match id {
         "drawing.view.base.planned" | "drawing.view.pictorial" => "drawing.view.base",
@@ -1827,7 +1864,7 @@ mod tests {
         h.frames(3);
         let menu = crate::context_menu::describe(&h.app);
         let rows: Vec<&str> = menu["items"].as_array().unwrap().iter().filter_map(|item| item["label"].as_str()).collect();
-        assert_eq!(&rows[..3], ["Edit View", "Projected View", "Delete"], "{rows:?}");
+        assert_eq!(&rows[..5], ["Edit View", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{rows:?}");
         crate::context_menu::close(&mut h.app);
         h.frames(2);
 

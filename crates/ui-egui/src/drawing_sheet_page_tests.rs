@@ -585,7 +585,7 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.step(&json!({"click": screen(140.0, 180.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = labels(&h);
-    assert_eq!(&rows[..3], ["Edit View", "Projected View", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..5], ["Edit View", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{rows:?}");
     crate::context_menu::pick(&mut h.app, "Edit View").unwrap();
     h.frames(3);
     assert!(crate::drawing_workspace::inspector_visible(&h.app), "Edit opens the view's options, as a double-click does");
@@ -608,6 +608,133 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.frames(4);
     assert_eq!(labels(&h).first().map(String::as_str), Some("Edit View"));
     h.call("ui.menu", json!({"close": true}));
+}
+
+/// The plate sheet and a second sheet, "Detail", with the plate sheet shown: the harness and the
+/// front view's id, and the plate sheet's view (pane).
+fn plate_and_detail_sheets() -> (Harness, u64, u64) {
+    let (mut h, front) = plate_sheet();
+    let plate = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    h.app.run("drawing.sheet.add", json!({"name": "Detail"})).unwrap();
+    // Adding a sheet opens it as the focused view (#20937): the plate sheet is focused again.
+    let drawing = h.app.session.open_drawing.unwrap();
+    // The Detail sheet's view stays open beside it, so `pane` names the plate sheet's view.
+    let pane = crate::sheet_views::open_in(&mut h.app, drawing, plate, false).unwrap();
+    h.frames(8);
+    (h, solidcraft_engine::doc::ids::decode(&front).unwrap(), pane)
+}
+
+/// The screen point of paper point (x, y) on the sheet in view `pane` (A3, 420 × 297 mm).
+fn paper_point(pane: u64, x: f64, y: f64) -> [f32; 2] {
+    let paper = crate::scenario::rect_of(&format!("sheet:paper:{pane}")).unwrap();
+    [paper.left() + paper.width() * x as f32 / 420.0, paper.bottom() - paper.height() * y as f32 / 297.0]
+}
+
+/// The name of the sheet view `view` is on.
+fn sheet_of(h: &Harness, view: u64) -> String {
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let sheet = drawing.view(view).unwrap().sheet;
+    drawing.sheets.iter().find(|record| record.id == sheet).unwrap().name.clone()
+}
+
+fn select_drawing_objects(h: &mut Harness, objects: &[u64]) {
+    let drawing = h.app.session.open_drawing.unwrap();
+    h.app.session.selection = objects.iter().map(|object| solidcraft_engine::Sel::Drawing { drawing, object: *object }).collect();
+}
+
+fn status(h: &Harness) -> Option<&str> {
+    h.app.status.as_ref().map(|(text, _, _)| text.as_str())
+}
+
+/// A selected view's sheet menu moves it to another sheet, or copies it there (#19027): Move View
+/// to Sheet and Copy View to Sheet each open a flyout with a row per sheet. A move is one undo step,
+/// its lined-up views go with it, and the status line says where it went. A dimension selected, or
+/// two views, offers neither row.
+#[test]
+fn the_sheet_menu_moves_a_view_to_another_sheet_in_one_undo_step() {
+    let (mut h, front, pane) = plate_and_detail_sheets();
+    let right = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|view| view.id).find(|id| *id != front).unwrap();
+    h.step(&json!({"click": paper_point(pane, 140.0, 180.0), "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = crate::context_menu::describe(&h.app)["items"].as_array().cloned().unwrap_or_default();
+    let labels: Vec<&str> = rows.iter().filter_map(|row| row["label"].as_str()).collect();
+    assert_eq!(&labels[..5], ["Edit View", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{labels:?}");
+    let sheets: Vec<&str> = rows[2]["children"].as_array().into_iter().flatten().filter_map(|row| row["label"].as_str()).collect();
+    assert_eq!(sheets, ["Sheet 1", "Detail"], "a row per sheet");
+    let undo = h.app.session.undo.len();
+    // Move's flyout is listed before Copy's, so its Detail is the one picked.
+    crate::context_menu::pick(&mut h.app, "Detail").unwrap();
+    h.frames(3);
+    assert_eq!((sheet_of(&h, front), sheet_of(&h, right)), ("Detail".into(), "Detail".into()), "the view lined up with it goes too");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert_eq!(status(&h), Some("Moved to Detail."));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(sheet_of(&h, front), "Sheet 1", "one Undo puts it back");
+
+    // A dimension, or two views, selected: neither row. The menu opens on empty paper, which
+    // keeps the selection.
+    let dimension = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    for chosen in [vec![dimension], vec![front, right]] {
+        select_drawing_objects(&mut h, &chosen);
+        h.step(&json!({"click": paper_point(pane, 300.0, 60.0), "button": "right"})).unwrap();
+        h.frames(3);
+        let rows = crate::context_menu::describe(&h.app)["items"].as_array().cloned().unwrap_or_default();
+        assert!(
+            rows.iter().all(|row| !matches!(row["label"].as_str(), Some("Move View to Sheet" | "Copy View to Sheet"))),
+            "{chosen:?} selected: {rows:?}"
+        );
+        h.call("ui.menu", json!({"close": true}));
+    }
+}
+
+/// The ribbon's Copy to sheet opens the same sheet list for the selected view; a copy takes the
+/// views lined up with it, in one undo step. With no view selected it opens nothing and the
+/// status line asks for one.
+#[test]
+fn the_ribbons_copy_to_sheet_copies_a_view_with_its_lined_up_views() {
+    let (mut h, front, _) = plate_and_detail_sheets();
+    let views_on = |h: &Harness, name: &str| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let sheet = drawing.sheets.iter().find(|record| record.name == name).unwrap().id;
+        drawing.views.iter().filter(|view| view.sheet == sheet).count()
+    };
+    select_drawing_objects(&mut h, &[]);
+    h.app.start("drawing.view.copy_to_sheet.planned");
+    h.frames(2);
+    assert_eq!(crate::context_menu::describe(&h.app)["open"], false, "no list without a view");
+    assert_eq!(status(&h), Some("Select a view on the sheet first."));
+
+    select_drawing_objects(&mut h, &[front]);
+    h.app.start("drawing.view.copy_to_sheet.planned");
+    h.frames(3);
+    assert_eq!(h.app.menu.target, crate::context_menu::Target::ViewToSheet { copy: true });
+    let undo = h.app.session.undo.len();
+    crate::context_menu::pick(&mut h.app, "Detail").unwrap();
+    h.frames(3);
+    assert_eq!((views_on(&h, "Sheet 1"), views_on(&h, "Detail")), (2, 2), "the view and the one lined up with it, copied");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert_eq!(status(&h), Some("Copied to Detail."));
+}
+
+/// Move to sheet offers the sheet a view is on as off, and a view lined up with its parent moves
+/// to another sheet placed apart, its parent staying.
+#[test]
+fn move_to_sheet_keeps_a_view_off_its_own_sheet_and_moves_a_lined_up_view_apart() {
+    use solidcraft_engine::doc::drawing::view::ViewPlace;
+    let (mut h, front, _) = plate_and_detail_sheets();
+    let right = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|view| view.id).find(|id| *id != front).unwrap();
+    select_drawing_objects(&mut h, &[right]);
+    h.app.start("drawing.view.move_to_sheet.planned");
+    h.frames(3);
+    let refused = crate::context_menu::pick(&mut h.app, "Sheet 1").unwrap_err();
+    assert!(refused.contains("disabled"), "its own sheet is off: {refused}");
+    crate::context_menu::pick(&mut h.app, "Detail").unwrap();
+    h.frames(3);
+    assert_eq!((sheet_of(&h, right), sheet_of(&h, front)), ("Detail".into(), "Sheet 1".into()));
+    let place = h.app.session.drawing("drawing.inspect").unwrap().view(right).unwrap().place;
+    assert!(!matches!(place, ViewPlace::Aligned(_)), "placed apart: {place:?}");
+    assert_eq!(status(&h), Some("Moved to Detail."));
 }
 
 /// A double-click on a dimension or a note edits its text where it is, in the box a sketch
@@ -2997,14 +3124,14 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.step(&json!({"click": on_screen(140.0, 150.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = menu_labels(&h);
-    assert_eq!(&rows[..3], ["Edit View", "Projected View", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..5], ["Edit View", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{rows:?}");
     h.call("ui.menu", json!({"close": true}));
 
     // On the door's left edge.
     h.step(&json!({"click": on_screen(290.0, 150.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = menu_labels(&h);
-    assert_eq!(&rows[..4], ["Edit View", "Projected View", "Hide in This View", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..6], ["Edit View", "Projected View", "Hide in This View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{rows:?}");
     let undo = h.app.session.undo.len();
     crate::context_menu::pick(&mut h.app, "Hide in This View").unwrap();
     settle(&mut h);

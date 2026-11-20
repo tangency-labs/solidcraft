@@ -94,6 +94,11 @@ pub enum Target {
     SelectionFilter,
     /// Selection mode: what a click on the model picks, the current one marked (#4255).
     SelectionMode,
+    /// Move to sheet or Copy to sheet in the Drawing ribbon: the open drawing's sheets, for the
+    /// one view selected (#19027).
+    ViewToSheet {
+        copy: bool,
+    },
     /// The mouse mappings (Preferences › Navigation), from the status bar (#7023).
     Navigation,
     /// An assembly joint.
@@ -851,6 +856,10 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 })
                 .collect()
         }
+        Target::ViewToSheet { copy } => match crate::drawing_sheet_page::selected_drawing_view(app) {
+            Some(view) => to_sheet_rows(app, view, *copy),
+            None => Vec::new(),
+        },
     };
     if !crate::render_workspace::active(app) {
         v.extend(crate::browser::folded_folder_items(app, target));
@@ -1075,15 +1084,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     use solidcraft_engine::doc::ids::encode;
     let mut v = Vec::new();
     let drawing = app.session.drawing("drawing.inspect").ok();
-    let chosen: Vec<u64> = app
-        .session
-        .selection
-        .iter()
-        .filter_map(|s| match s {
-            Sel::Drawing { drawing: d, object } if drawing.is_some_and(|open| open.id == *d) => Some(*object),
-            _ => None,
-        })
-        .collect();
+    let chosen = crate::drawing_workspace::selected_objects(app);
     if let ([one], Some(drawing)) = (&chosen[..], drawing) {
         let object = json!({"object": encode(*one)});
         if drawing.view(*one).is_some() {
@@ -1098,6 +1099,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                     act("ui.drawingHideBody", "Hide in This View", "eye")
                         .with(json!({"view": encode(*view), "path": shown.path, "body": shown.body})),
                 );
+            }
+            for (copy, id, label) in [(false, MOVE_TO_SHEET, "Move View to Sheet"), (true, COPY_TO_SHEET, "Copy View to Sheet")] {
+                let mut flyout = cmd(app, id, label);
+                flyout.children = to_sheet_rows(app, *one, copy);
+                v.push(flyout);
             }
         } else if drawing.dimension(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
@@ -1118,6 +1124,58 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));
     v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty()));
     v
+}
+
+const MOVE_TO_SHEET: &str = "drawing.view.move_to_sheet";
+const COPY_TO_SHEET: &str = "drawing.view.copy_to_sheet";
+
+/// One row per sheet of the open drawing: a pick moves (or copies) view `view` there. A view lined
+/// up with its parent is placed apart when it moves, and a copy takes the views lined up with it
+/// along. The sheet a view is on is off for a move.
+fn to_sheet_rows(app: &SolveApp, view: u64, copy: bool) -> Vec<Item> {
+    use solidcraft_engine::doc::ids::encode;
+    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return Vec::new() };
+    let Some(on) = drawing.view(view).map(|record| record.sheet) else { return Vec::new() };
+    let here = tr!(app, "ui.drawing_view_to_sheet.here").to_string();
+    drawing
+        .sheets
+        .iter()
+        .map(|sheet| {
+            let (view, to) = (encode(view), encode(sheet.id));
+            let mut row = if copy {
+                cmd(app, COPY_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "with_linked": true}))
+            } else {
+                cmd(app, MOVE_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "break_alignment": true}))
+            };
+            row.icon = "".into();
+            row.off_because((!copy && sheet.id == on).then(|| here.clone()))
+        })
+        .collect()
+}
+
+/// Run a Move or Copy to sheet row, and say on the status line where the view went, which views
+/// now lie outside that sheet's drawing area, or why the drawing refused it, in its own words.
+fn to_sheet(app: &mut SolveApp, id: &str, p: Value) {
+    let out = match app.run(id, p) {
+        Ok(out) => out,
+        Err(error) => return app.set_status(error, true),
+    };
+    let sheet = out["sheet"].as_str().and_then(solidcraft_engine::doc::ids::decode);
+    let name = app
+        .session
+        .drawing("drawing.inspect")
+        .ok()
+        .and_then(|drawing| drawing.sheets.iter().find(|record| Some(record.id) == sheet).map(|record| record.name.clone()))
+        .unwrap_or_default();
+    let outside = out["outside"].as_array().map_or(0, Vec::len);
+    let message = if outside > 0 {
+        tr!(app, "ui.drawing_view_to_sheet.outside", sheet = &name, count = &outside.to_string())
+    } else if id == COPY_TO_SHEET {
+        tr!(app, "ui.drawing_view_to_sheet.copied", sheet = &name)
+    } else {
+        tr!(app, "ui.drawing_view_to_sheet.moved", sheet = &name)
+    };
+    app.set_status(message, false);
 }
 
 /// The sketch whose entries the menu of selected profiles offers: the sketch of the profile under
@@ -3238,6 +3296,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         // carry) goes to the status line: nothing else would show why the menu changed nothing.
         "component.link_mode" if item.params.is_some() => crate::linked_source::change_mode(app, p),
         "body.remove_history" => remove_history(app, p),
+        MOVE_TO_SHEET | COPY_TO_SHEET if item.params.is_some() => to_sheet(app, &item.id, p),
         id if item.params.is_some() => {
             let _ = app.run(id, p);
         }
@@ -3890,6 +3949,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Section { plane } => app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == *plane),
         Target::Analysis => !app.session.section.is_empty() || !app.session.section_hidden.is_empty(),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
+        // The list is the one selected view's: it goes with that selection.
+        Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
     };
     if found {
         return Ok(());
