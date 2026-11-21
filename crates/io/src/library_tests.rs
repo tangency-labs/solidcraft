@@ -189,6 +189,30 @@ fn an_unknown_field_inside_a_material_card_reads_as_newer() {
     assert_eq!(refused(&library_at(dir.path()), "carded.json"), &Reason::NewerFormat);
 }
 
+/// An entry's schema 2 card reads. A hardness scale this build doesn't know reads as newer, as a
+/// field a newer SolidCraft added does.
+#[test]
+fn a_version_2_card_reads_and_an_unknown_hardness_scale_reads_as_newer() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    let card = solidcraft_doc::physical_material::ValidatedCard::from_value(
+        &json!({"schema_version":2,"designation":"Original synthetic rubber","family":"polymer","similar_to":["Generic EPDM"],
+        "sources":[{"id":"fixture","title":"Original invented constants","kind":"illustrative"}],
+        "properties":[{"source_id":"fixture","basis":"typical","data":{"kind":"hardness","scale":"shore_a","value":70.0}}]}),
+    )
+    .unwrap();
+    let definition = Definition::Material(LibraryMaterial { name: "Rubber".into(), density_g_cm3: 1.1, appearance: None, physical_card: Some(card) });
+    let entry = Entry::with_id(ID, "rubber", definition, Provenance::default()).unwrap();
+    let file = dir.path().join("materials/rubber.json");
+    put_json(&file, &entry);
+    let set = Set::new(vec![scan(&Place::Library(path(dir.path())))]);
+    assert_eq!(set.get("user.shop/rubber"), Some(&entry));
+    let mut newer = serde_json::to_value(&entry).unwrap();
+    newer["definition"]["value"]["physical_card"]["properties"][0]["data"]["scale"] = json!("janka");
+    put_json(&file, &newer);
+    assert_eq!(refused(&library_at(dir.path()), "rubber.json"), &Reason::NewerFormat);
+}
+
 #[test]
 fn limits_are_kept_at_their_boundaries() {
     let small = Limits {

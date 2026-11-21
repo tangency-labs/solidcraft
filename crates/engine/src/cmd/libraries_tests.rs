@@ -373,6 +373,31 @@ fn rich_material_copy_retains_engineering_card_label_optics_and_explicit_mass_de
     assert_eq!(s.doc.user_materials, reopened.doc.user_materials);
 }
 
+/// A library entry's schema 2 card reaches the design whole.
+#[test]
+fn library_apply_copies_a_version_2_card_whole() {
+    use solidcraft_doc::physical_material::ValidatedCard;
+    let mut c = rich_catalog();
+    if let Definition::Material(m) = &mut c.entries[1].definition {
+        m.physical_card = Some(
+            ValidatedCard::from_value(&json!({"schema_version":2,"designation":"Original synthetic rubber","family":"polymer",
+                "description":"Invented values for tests.","similar_to":["Generic EPDM"],
+                "sources":[{"id":"fixture","title":"Original invented constants","kind":"illustrative"}],
+                "properties":[{"source_id":"fixture","basis":"typical","conditions":{"method":"Synthetic method"},
+                    "data":{"kind":"hardness","scale":"shore_a","value":70.0}}]}))
+            .unwrap(),
+        );
+    }
+    c.entries[1] = Entry::new("user.test", c.entries[1].definition.clone(), c.entries[1].provenance.clone()).unwrap();
+    let file = File::new();
+    file.write(&c);
+    let mut s = session();
+    apply_entry(&mut s, &file, &c.entries[1], json!({"bodies":["Body1"]})).unwrap();
+    let Definition::Material(source) = &c.entries[1].definition else { panic!("material fixture") };
+    assert_eq!(s.doc.user_materials[0].physical_card, source.physical_card);
+    assert_eq!(s.doc.user_materials[0].physical_card.as_ref().unwrap().card().schema_version, 2);
+}
+
 #[test]
 fn explicit_v1_export_refuses_richer_data_before_overwriting_and_scalar_v1_still_works() {
     let file = File::new();

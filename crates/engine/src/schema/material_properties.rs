@@ -35,7 +35,7 @@ pub struct DirectionalModulusParams {
 /// The card, checked by the handler (`admit_card`), with its messages.
 pub(super) fn card_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "A schema_version 1 engineering material card in SI units (see docs/physical-material-cards.md).",
+        "description": "A schema_version 1 or 2 engineering material card in SI units (see docs/physical-material-cards.md). Version 2 adds a basis, a direction and a test method per property, and more property kinds.",
         "type": "object"
     })
 }
@@ -133,8 +133,8 @@ pub struct CardValidation {
     pub property_kinds: Vec<String>,
     /// The shear and bulk moduli an isotropic card's numbers imply.
     pub isotropic_moduli: Option<CardModuli>,
-    /// The property kinds given without every condition they hold at (temperature, state, and
-    /// moisture for wood or strain rate for polymers).
+    /// The labels of the properties given without every condition they hold at (temperature,
+    /// state, moisture for wood, strain rate for polymers, a heat deflection value's load).
     pub unspecified_conditions: Vec<String>,
     /// Per property label: the condition fields it lacks. A label is the property's kind, then
     /// what tells its repeats apart (`tensile_strength:z`, `hardness:shore_a`).
