@@ -1,6 +1,6 @@
 //! Candidate and saved-card review through the shared physical-material validator.
 use serde_json::{Value, json};
-use solidcraft_engine::doc::physical_material::{Family, MaterialCard, PropertyData, admit_card};
+use solidcraft_engine::doc::physical_material::{Family, MaterialCard, PropertyData, admit_card, schema_id};
 
 use crate::{SolveApp, ui_kit};
 use solidcraft_ui_text::tr;
@@ -225,6 +225,14 @@ fn show_data(ui: &mut egui::Ui, data: &PropertyData) {
         PropertyData::ThermalConductivity { w_m_k, .. } => numbers(ui, "k1, k2, k3", w_m_k, "W/(m·K)"),
         PropertyData::ThermalExpansion { per_k, .. } => numbers(ui, "α1, α2, α3", per_k, "K⁻¹"),
         PropertyData::SpecificHeat { j_kg_k } => numbers(ui, "c", &[*j_kg_k], "J/(kg·K)"),
+        PropertyData::ElongationBreak { ratio } => numbers(ui, "A", &[*ratio], "1"),
+        PropertyData::ProofStress { pa } | PropertyData::FlexuralStrength { pa } => numbers(ui, "σ", &[*pa], "Pa"),
+        PropertyData::FlexuralModulus { pa } | PropertyData::TensileModulus { pa } => numbers(ui, "E", &[*pa], "Pa"),
+        PropertyData::Hardness { scale, value: number } => value(ui, &schema_id(scale), Some(number.to_string()), ""),
+        PropertyData::HeatDeflection { k, load_pa } => {
+            numbers(ui, "T", &[*k], "K");
+            value(ui, "load_pa", load_pa.map(|load| format!("{load:e}")), "Pa");
+        }
     }
 }
 

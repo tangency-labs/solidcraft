@@ -136,8 +136,11 @@ pub struct CardValidation {
     /// The property kinds given without every condition they hold at (temperature, state, and
     /// moisture for wood or strain rate for polymers).
     pub unspecified_conditions: Vec<String>,
-    /// Per property kind: the condition fields it lacks.
+    /// Per property label: the condition fields it lacks. A label is the property's kind, then
+    /// what tells its repeats apart (`tensile_strength:z`, `hardness:shore_a`).
     pub missing_condition_fields: BTreeMap<String, Vec<String>>,
+    /// The labels of the properties that don't say their basis (minimum, typical, ...).
+    pub unspecified_basis: Vec<String>,
     /// The sources the card's properties cite, which still need review.
     pub source_review_required: Vec<String>,
     /// Always false: there is no analysis solver.
@@ -155,6 +158,7 @@ impl From<Validation> for CardValidation {
             isotropic_moduli,
             unspecified_conditions,
             missing_condition_fields,
+            unspecified_basis,
             source_review_required,
             analysis_solver_available,
             rendering_properties_available,
@@ -165,6 +169,7 @@ impl From<Validation> for CardValidation {
             isotropic_moduli: isotropic_moduli.map(|IsotropicModuli { shear_pa, bulk_pa }| CardModuli { shear_pa, bulk_pa }),
             unspecified_conditions,
             missing_condition_fields,
+            unspecified_basis,
             source_review_required,
             analysis_solver_available,
             rendering_properties_available,

@@ -237,6 +237,9 @@ impl CardDraft {
             schema_version: 1,
             designation: self.designation.clone(),
             family: self.family,
+            description: None,
+            designations: Vec::new(),
+            similar_to: Vec::new(),
             sources: self.sources.clone(),
             properties: self.properties.iter().map(PropertyDraft::build).collect::<Result<_, _>>()?,
         };
@@ -288,6 +291,14 @@ impl PropertyDraft {
             PropertyData::ThermalConductivity { w_m_k, axes } => (w_m_k.to_vec(), false, *axes),
             PropertyData::ThermalExpansion { per_k, axes } => (per_k.to_vec(), false, *axes),
             PropertyData::SpecificHeat { j_kg_k } => (vec![*j_kg_k], false, MaterialAxes::Material123),
+            // Schema 2 kinds: the panel can't draft them yet.
+            PropertyData::ProofStress { pa }
+            | PropertyData::FlexuralStrength { pa }
+            | PropertyData::FlexuralModulus { pa }
+            | PropertyData::TensileModulus { pa } => (vec![*pa], false, MaterialAxes::Material123),
+            PropertyData::ElongationBreak { ratio: value } | PropertyData::Hardness { value, .. } | PropertyData::HeatDeflection { k: value, .. } => {
+                (vec![*value], false, MaterialAxes::Material123)
+            }
         };
         let c = &property.conditions;
         Self {
@@ -339,7 +350,10 @@ impl PropertyDraft {
                 moisture_dry_basis_kg_kg: optional(1)?,
                 strain_rate_per_s: optional(2)?,
                 state: self.conditions.get(3).filter(|s| !s.is_empty()).cloned(),
+                direction: None,
+                method: None,
             },
+            basis: None,
         })
     }
 }
