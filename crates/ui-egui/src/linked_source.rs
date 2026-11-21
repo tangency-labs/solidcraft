@@ -335,6 +335,10 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
 /// those alone).
 pub(crate) fn read(app: &mut SolveApp, components: Vec<u64>) {
     let mut request = crate::file_load::Request::new("", crate::file_load::Kind::UpdateLinks);
+    // Within the folders of the program that opened the design, if one did.
+    if app.docs.link_scope.is_some() {
+        request.scope.clone_from(&app.docs.link_scope);
+    }
     request.options.insert("components".into(), json!(components));
     // A linked design saved without the bodies of its own links reads them no further than this
     // design's folder and its own: the user allowed those two, not what the design names.
@@ -1508,6 +1512,42 @@ mod tests {
         assert!(!app.docs.quiet_open, "only that open is quiet");
         assert!((volume(&app) - 6000.0).abs() < 1e-6, "{}", volume(&app));
         assert!(out_of_date(&mut app));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A design a program opened within some folders reads its links by itself within those
+    /// folders too: a link whose file resolves outside them is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn links_read_by_themselves_stay_within_the_opening_callers_folders() {
+        let root = std::env::temp_dir().join(format!("solidcraft-links-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        let part = root.join("a").join("b").join("part.solidcraft");
+        save_part(&part, [10.0, 20.0, 30.0], false);
+        let case = root.join("a").join("case.solidcraft");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.run("component.insert_design", json!({"path": part})).unwrap();
+        app.run("file.save", json!({"path": case})).unwrap();
+        drop(app);
+        // The link's folder becomes a link to a folder outside, where its file changed.
+        std::fs::rename(root.join("a").join("b"), root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("a").join("b")).unwrap();
+        save_part(&part, [10.0, 20.0, 30.0], true);
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let mut request = crate::file_load::Request::new(&case.to_string_lossy(), crate::file_load::Kind::Open);
+        request.reply = Some(std::sync::mpsc::channel().0);
+        request.scope = Some(solidcraft_engine::io::vfs::PathScope::new([root.join("a").canonicalize().unwrap()]));
+        crate::file_load::begin_request(&mut app, request).unwrap();
+        settle(&mut app);
+        assert!(app.docs.link_scope.is_some(), "the design keeps its caller's folders");
+        assert!((volume(&app) - 6000.0).abs() < 1e-6, "the file outside the folders is not read: {}", volume(&app));
+        // The same design opened by the user reads it.
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        crate::file_load::begin_request(&mut app, crate::file_load::Request::new(&case.to_string_lossy(), crate::file_load::Kind::Open)).unwrap();
+        settle(&mut app);
+        assert!(app.docs.link_scope.is_none());
+        assert!((volume(&app) - 6250.0).abs() < 1e-6, "{}", volume(&app));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -1951,10 +1951,13 @@ fn behind(app: &mut SolveApp, mut running: Running) {
     let request = &running.request;
     let key = format!("file:{}", request.serial);
     let uid = made.session.uid;
+    // The design keeps the folders its caller may use, as one shown at once does (`land_now`).
+    app.docs.opening_scope = request.scope.clone();
     let opened = match request.new_tab_at {
         Some(at) => crate::documents::open_tab_behind_at(app, made.session, at),
         None => crate::documents::open_tab_behind(app, made.session),
     };
+    app.docs.opening_scope = None;
     match opened {
         Ok(()) => {
             crate::operations::ended(app, &key, Outcome::Done);
@@ -2120,6 +2123,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // A tab of its own at the place asked for, or the blank design's place.
                     // Opened by a program, not the user: nothing is asked about its links.
                     app.docs.quiet_open = request.reply.is_some() || request.chat_turn.is_some();
+                    // The design keeps the folders its caller may use: what it reads by itself stays within them.
+                    app.docs.opening_scope = request.scope.clone();
                     let shown = if provisional.is_some() {
                         crate::documents::replace_provisional(app, made.session)
                     } else {
@@ -2130,6 +2135,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         })
                     };
                     app.docs.quiet_open = false;
+                    app.docs.opening_scope = None;
                     // No tab left for it: the status said why, and nothing else of the open happens.
                     if !shown {
                         app.open_meshing_next = false;
