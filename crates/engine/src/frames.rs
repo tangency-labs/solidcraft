@@ -252,6 +252,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Align finds its picks where they are shown and takes both ends into the moved bodies'
         // frame itself: a pick mapped into the frame of the body under it would put the two ends
         // in different frames when they lie on separately placed components.
+        "solid.amalgam_tag" => &[("remove", Body), ("add", Body), ("new", Body)],
         "solid.align" => &[("bodies", Body)],
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
