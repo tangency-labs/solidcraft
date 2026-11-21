@@ -28,6 +28,7 @@ macro_rules! planned {
 }
 
 pub mod also_export;
+mod amalgam;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
@@ -920,6 +921,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(features::COMMANDS.iter());
     v.extend(dogbone::COMMANDS.iter());
     v.extend(vertex_chamfer::COMMANDS.iter());
+    v.extend(amalgam::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());

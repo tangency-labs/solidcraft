@@ -4363,6 +4363,19 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         joints: Vec<CapturedJoint>,
     },
+    /// Amalgam Tag (#18799): makes this design a tool that other designs place with Amalgamate.
+    /// Where it is placed, its `remove` bodies are cut from the bodies named for them, then its
+    /// `add` bodies are joined into the bodies named for those, and its `new` bodies come in as
+    /// a part of their own. It changes no geometry; its name is the feature's name
+    /// ([`crate::amalgam`]).
+    AmalgamTag {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        new: Vec<BodyName>,
+    },
 }
 
 fn zero_translate() -> [Expr; 3] {
@@ -5877,6 +5890,7 @@ impl FeatureKind {
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
+            FeatureKind::AmalgamTag { .. } => "AmalgamTagFeature",
         }
     }
 
@@ -5991,6 +6005,7 @@ impl FeatureKind {
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
             FeatureKind::CapturePosition { .. } => "capture_position",
+            FeatureKind::AmalgamTag { .. } => "amalgam_tag",
         }
     }
 
@@ -6104,6 +6119,7 @@ impl FeatureKind {
             "MeshReduceFeature" => "mesh_reduce",
             "RepairFeature" => "repair",
             "CapturePositionFeature" => "capture_position",
+            "AmalgamTagFeature" => "amalgam_tag",
             _ => return None,
         })
     }
@@ -6232,6 +6248,7 @@ impl FeatureKind {
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
+            FeatureKind::AmalgamTag { .. } => DefaultFeatureKind::AmalgamTag,
         }
     }
 }
@@ -6389,6 +6406,7 @@ define_default_feature_kinds!(
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
+    AmalgamTag => ("AmalgamTag", "feature_name.AmalgamTag", None),
 );
 
 /// The `participants` entry that stands for every body of one component, as the evaluator finds

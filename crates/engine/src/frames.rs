@@ -304,6 +304,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // in the first tool's frame, so they move with that tool's part.
         "solid.boundary_fill" => &[("cells", TargetPoints), ("tools", Body)],
         "solid.remove" | "solid.bounding_solid" | "material.assign" => &[("bodies", Body)],
+        "solid.amalgam_tag" => &[("remove", Body), ("add", Body), ("new", Body)],
         _ => &[],
     }
 }
