@@ -50,6 +50,8 @@ pub(crate) use extract::unlinked;
 mod tree;
 use link_parameters::{LinkParameters, link_parameters, parameters_json, parameters_map, with_parameters};
 
+#[path = "amalgam_source.rs"]
+pub(super) mod amalgam_source;
 #[path = "robot_links.rs"]
 pub(super) mod robot_links;
 
