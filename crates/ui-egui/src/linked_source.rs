@@ -343,7 +343,12 @@ pub(crate) fn read(app: &mut SolveApp, components: Vec<u64>) {
 fn read_unasked(app: &mut SolveApp, components: Vec<u64>) {
     let (mut plain, mut scoped) = (Vec::new(), Vec::new());
     for c in components {
-        let plugin = app.docs.link_scope.is_none().then(|| app.session.doc.links.get(&c).and_then(|l| solidcraft_engine::plugin::link_read_scope(&l.path))).flatten();
+        let plugin = app
+            .docs
+            .link_scope
+            .is_none()
+            .then(|| app.session.doc.links.get(&c).and_then(|l| solidcraft_engine::plugin::link_read_scope(&l.path)))
+            .flatten();
         match plugin {
             Some(scope) => scoped.push((vec![c], scope)),
             None => plain.push(c),
@@ -1595,7 +1600,10 @@ mod tests {
         opened.execute("doc.open", &json!({"path": case})).unwrap();
         let link = opened.doc.links.values().next().unwrap().path.clone();
         // As the plugin host records it when a plugin inserts the link, reading only `a/b`.
-        solidcraft_engine::plugin::remember_link_scope(&link, solidcraft_engine::io::vfs::PathScope::new([root.join("a").join("b").canonicalize().unwrap()]));
+        solidcraft_engine::plugin::remember_link_scope(
+            &link,
+            solidcraft_engine::io::vfs::PathScope::new([root.join("a").join("b").canonicalize().unwrap()]),
+        );
         std::fs::rename(root.join("a").join("b"), root.join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere"), root.join("a").join("b")).unwrap();
         save_part(&part, [10.0, 20.0, 30.0], true);
