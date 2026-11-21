@@ -1,6 +1,6 @@
 //! Candidate and saved-card review through the shared physical-material validator.
 use serde_json::{Value, json};
-use solidcraft_engine::doc::physical_material::{Family, MaterialCard, PropertyData, admit_card, schema_id};
+use solidcraft_engine::doc::physical_material::{Family, MaterialCard, Property, PropertyData, admit_card, schema_id};
 
 use crate::{SolveApp, ui_kit};
 use solidcraft_ui_text::tr;
@@ -141,13 +141,15 @@ pub(crate) fn show_saved_material(ui: &mut egui::Ui, doc: &solidcraft_engine::do
 
 /// Read-only card preview shared by the saved-material panel and library picker.
 pub(crate) fn show_record(ui: &mut egui::Ui, record: &solidcraft_engine::doc::physical_material::ValidatedCard) {
-    ui_kit::section(ui, "saved_physical_card", tr("ui.material_review.properties"), false, |ui| {
-        let card = record.card();
-        match card.validate() {
-            Ok(report) => show_card(ui, card, &json!({"validation":report})),
-            Err(error) => {
-                ui_kit::text(ui, &error.to_string(), ui_kit::Text::Report("material_error", true));
-            }
+    show_card_section(ui, record.card());
+}
+
+/// A card's read-only review, checked again, in a closed Properties section.
+pub(crate) fn show_card_section(ui: &mut egui::Ui, card: &MaterialCard) {
+    ui_kit::section(ui, "saved_physical_card", tr("ui.material_review.properties"), false, |ui| match card.validate() {
+        Ok(report) => show_card(ui, card, &json!({"validation":report})),
+        Err(error) => {
+            ui_kit::text(ui, &error.to_string(), ui_kit::Text::Report("material_error", true));
         }
     });
 }
@@ -158,42 +160,30 @@ fn show_card(ui: &mut egui::Ui, card: &MaterialCard, report: &Value) {
     // Schema identifiers are inert metadata, not translated source claims or assigned body axes.
     let family = serde_json::to_value(card.family).unwrap_or(Value::Null);
     value(ui, "family", family.as_str().map(str::to_string), "");
+    if let Some(description) = &card.description {
+        ui_kit::text(ui, &format!("{}: {description}", tr("ui.material_review.description")), ui_kit::Text::Report("description", false));
+    }
+    for (names, key) in [(&card.designations, "designations"), (&card.similar_to, "similar_to")] {
+        if !names.is_empty() {
+            let label = format!("ui.material_review.{key}");
+            ui_kit::text(ui, &format!("{}: {}", tr(&label), names.join(", ")), ui_kit::Text::Report(key, false));
+        }
+    }
     ui_kit::text(ui, tr("ui.material_review.properties"), ui_kit::Text::Report("properties", false));
+    // Every value of a kind, repeats included. A schema 1 kind the card lacks shows as unknown.
     for &kind in KINDS {
-        let label = format!("ui.material_review.{kind}");
-        let Some(property) = card.properties.iter().find(|p| p.data.kind() == kind) else {
+        let mut given = card.properties.iter().filter(|p| p.data.kind() == kind).peekable();
+        if given.peek().is_none() {
+            let label = format!("ui.material_review.{kind}");
             ui_kit::text(ui, &format!("{}: {}", tr(&label), tr("ui.material_review.unknown")), ui_kit::Text::Report(kind, false));
-            continue;
-        };
-        ui_kit::section(ui, kind, tr(&label), true, |ui| {
-            show_data(ui, &property.data);
-            if let Some(axes) = serde_json::to_value(&property.data)
-                .ok()
-                .and_then(|d| d.get("axes").or_else(|| d.get("model").and_then(|m| m.get("axes"))).and_then(Value::as_str).map(str::to_string))
-            {
-                let axes = if axes == "wood_lrt" { "wood_lrt (1=L, 2=R, 3=T)".to_string() } else { axes };
-                value(ui, "axes", Some(axes), "");
-                ui_kit::text(ui, tr("ui.material_review.axes"), ui_kit::Text::Report("axes", false));
-            }
-            ui_kit::text(ui, tr("ui.material_review.conditions"), ui_kit::Text::Report("conditions", false));
-            let c = &property.conditions;
-            value(ui, "temperature_k", c.temperature_k.map(|v| v.to_string()), "K");
-            value(ui, "state", c.state.clone(), "");
-            if card.family == Family::Wood || c.moisture_dry_basis_kg_kg.is_some() {
-                value(ui, "moisture_dry_basis_kg_kg", c.moisture_dry_basis_kg_kg.map(|v| v.to_string()), tr("ui.material_review.moisture_unit"));
-            }
-            if card.family == Family::Polymer || c.strain_rate_per_s.is_some() {
-                value(ui, "strain_rate_per_s", c.strain_rate_per_s.map(|v| v.to_string()), "s⁻¹");
-            }
-            ui_kit::text(ui, tr("ui.material_review.source"), ui_kit::Text::Report("source", false));
-            if let Some(source) = card.sources.iter().find(|s| s.id == property.source_id) {
-                ui_kit::text(ui, &source.title, ui_kit::Text::Report("source_title", false));
-                value(ui, "source_id", Some(source.id.clone()), "");
-                value(ui, "kind", serde_json::to_value(source.kind).ok().and_then(|v| v.as_str().map(str::to_string)), "");
-                value(ui, "license", source.license.clone(), "");
-                value(ui, "reference", source.reference.clone(), "");
-            }
-        });
+        }
+        for property in given {
+            show_property(ui, card, property);
+        }
+    }
+    // A schema 2 kind shows only when the card gives it.
+    for property in card.properties.iter().filter(|p| !KINDS.contains(&p.data.kind())) {
+        show_property(ui, card, property);
     }
     if let Some(moduli) = report.get("validation").and_then(|v| v.get("isotropic_moduli")).filter(|v| v.is_object()) {
         ui_kit::text(ui, tr("ui.material_review.derived"), ui_kit::Text::Report("derived", false));
@@ -202,6 +192,52 @@ fn show_card(ui: &mut egui::Ui, card: &MaterialCard, report: &Value) {
         }
     }
     ui_kit::text(ui, tr("ui.material_review.claims"), ui_kit::Text::Note("claims"));
+}
+
+/// One property in its own section, titled with its kind and what tells its repeats apart, such
+/// as "Tensile strength (z, typical)".
+fn show_property(ui: &mut egui::Ui, card: &MaterialCard, property: &Property) {
+    let label = property.label();
+    let key = format!("ui.material_review.{}", property.data.kind());
+    let name = tr(&key);
+    let qualifiers: Vec<&str> = label.split(':').skip(1).collect();
+    let title = if qualifiers.is_empty() { name.to_string() } else { format!("{name} ({})", qualifiers.join(", ")) };
+    ui_kit::section(ui, &label, &title, true, |ui| {
+        show_data(ui, &property.data);
+        if let Some(axes) = serde_json::to_value(&property.data)
+            .ok()
+            .and_then(|d| d.get("axes").or_else(|| d.get("model").and_then(|m| m.get("axes"))).and_then(Value::as_str).map(str::to_string))
+        {
+            let axes = if axes == "wood_lrt" { "wood_lrt (1=L, 2=R, 3=T)".to_string() } else { axes };
+            value(ui, "axes", Some(axes), "");
+            ui_kit::text(ui, tr("ui.material_review.axes"), ui_kit::Text::Report("axes", false));
+        }
+        value(ui, "basis", property.basis.map(|b| schema_id(&b)), "");
+        ui_kit::text(ui, tr("ui.material_review.conditions"), ui_kit::Text::Report("conditions", false));
+        let c = &property.conditions;
+        value(ui, "temperature_k", c.temperature_k.map(|v| v.to_string()), "K");
+        value(ui, "state", c.state.clone(), "");
+        if card.family == Family::Wood || c.moisture_dry_basis_kg_kg.is_some() {
+            value(ui, "moisture_dry_basis_kg_kg", c.moisture_dry_basis_kg_kg.map(|v| v.to_string()), tr("ui.material_review.moisture_unit"));
+        }
+        if card.family == Family::Polymer || c.strain_rate_per_s.is_some() {
+            value(ui, "strain_rate_per_s", c.strain_rate_per_s.map(|v| v.to_string()), "s⁻¹");
+        }
+        if let Some(direction) = c.direction {
+            value(ui, "direction", Some(schema_id(&direction)), "");
+        }
+        if let Some(method) = &c.method {
+            value(ui, "method", Some(method.clone()), "");
+        }
+        ui_kit::text(ui, tr("ui.material_review.source"), ui_kit::Text::Report("source", false));
+        if let Some(source) = card.sources.iter().find(|s| s.id == property.source_id) {
+            ui_kit::text(ui, &source.title, ui_kit::Text::Report("source_title", false));
+            value(ui, "source_id", Some(source.id.clone()), "");
+            value(ui, "kind", serde_json::to_value(source.kind).ok().and_then(|v| v.as_str().map(str::to_string)), "");
+            value(ui, "license", source.license.clone(), "");
+            value(ui, "reference", source.reference.clone(), "");
+        }
+    });
 }
 
 fn show_data(ui: &mut egui::Ui, data: &PropertyData) {
