@@ -328,16 +328,41 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
     if changed.is_empty() || app.file_load.room() == 0 {
         return;
     }
-    read(app, changed);
+    read_unasked(app, changed);
 }
 
 /// Read `components`, links of the shown design, again off the window thread (Update Links for
-/// those alone).
+/// those alone), as the user asked to (Load in the linked-folders question).
 pub(crate) fn read(app: &mut SolveApp, components: Vec<u64>) {
+    begin_read(app, components, None);
+}
+
+/// [`read`], for the reads the design makes by itself (its tab came back, it was just opened):
+/// within the folders of the program that opened the design, if one did. Otherwise a link a
+/// plugin inserted is read within the folders that plugin could read, on its own.
+fn read_unasked(app: &mut SolveApp, components: Vec<u64>) {
+    let (mut plain, mut scoped) = (Vec::new(), Vec::new());
+    for c in components {
+        let plugin = app.docs.link_scope.is_none().then(|| app.session.doc.links.get(&c).and_then(|l| solidcraft_engine::plugin::link_read_scope(&l.path))).flatten();
+        match plugin {
+            Some(scope) => scoped.push((vec![c], scope)),
+            None => plain.push(c),
+        }
+    }
+    if !plain.is_empty() {
+        let scope = app.docs.link_scope.clone();
+        begin_read(app, plain, scope);
+    }
+    for (components, scope) in scoped {
+        begin_read(app, components, Some(scope));
+    }
+}
+
+/// One Update Links run for `components`, within `scope` when given (otherwise the caller's own).
+fn begin_read(app: &mut SolveApp, components: Vec<u64>, scope: Option<solidcraft_engine::io::vfs::PathScope>) {
     let mut request = crate::file_load::Request::new("", crate::file_load::Kind::UpdateLinks);
-    // Within the folders of the program that opened the design, if one did.
-    if app.docs.link_scope.is_some() {
-        request.scope.clone_from(&app.docs.link_scope);
+    if scope.is_some() {
+        request.scope = scope;
     }
     request.options.insert("components".into(), json!(components));
     // A linked design saved without the bodies of its own links reads them no further than this
@@ -1548,6 +1573,37 @@ mod tests {
         settle(&mut app);
         assert!(app.docs.link_scope.is_none());
         assert!((volume(&app) - 6250.0).abs() < 1e-6, "{}", volume(&app));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A link a plugin inserted is read by itself later within the folders that plugin could read:
+    /// once its file resolves outside them, the design the user opened leaves it as it was.
+    #[cfg(unix)]
+    #[test]
+    fn links_a_plugin_inserted_are_read_within_its_folders() {
+        let root = std::env::temp_dir().join(format!("solidcraft-links-plugin-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        let part = root.join("a").join("b").join("part.solidcraft");
+        save_part(&part, [10.0, 20.0, 30.0], false);
+        let case = root.join("a").join("case.solidcraft");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.run("component.insert_design", json!({"path": part})).unwrap();
+        app.run("file.save", json!({"path": case})).unwrap();
+        drop(app);
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": case})).unwrap();
+        let link = opened.doc.links.values().next().unwrap().path.clone();
+        // As the plugin host records it when a plugin inserts the link, reading only `a/b`.
+        solidcraft_engine::plugin::remember_link_scope(&link, solidcraft_engine::io::vfs::PathScope::new([root.join("a").join("b").canonicalize().unwrap()]));
+        std::fs::rename(root.join("a").join("b"), root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("a").join("b")).unwrap();
+        save_part(&part, [10.0, 20.0, 30.0], true);
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        crate::file_load::begin_request(&mut app, crate::file_load::Request::new(&case.to_string_lossy(), crate::file_load::Kind::Open)).unwrap();
+        settle(&mut app);
+        assert!(app.docs.link_scope.is_none(), "the user opened it");
+        assert!((volume(&app) - 6000.0).abs() < 1e-6, "the file outside the plugin's folders is not read: {}", volume(&app));
         let _ = std::fs::remove_dir_all(root);
     }
 

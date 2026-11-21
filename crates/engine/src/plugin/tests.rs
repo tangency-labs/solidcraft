@@ -7545,3 +7545,40 @@ fn importer_always_uses_current_permissions_after_the_question() {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+/// A linked design a plugin inserts is remembered with the folders that plugin could read, so the
+/// app's later reads of that link stay within them.
+#[test]
+fn a_design_a_plugin_links_keeps_the_plugins_folders_for_later_reads() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-link-scope-{}", std::process::id()));
+    let library = root.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let part = library.join("bracket.solidcraft");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.save", &json!({"path":part})).unwrap();
+    let mut host = SolidCraftHost {
+        messages: Vec::new(),
+        user_data: None,
+        session: Session::default(),
+        input_folders: Vec::new(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![library.clone()],
+        file_read_folders: vec![library.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+    };
+    host.begin_transaction().unwrap();
+    let inserted = host.run_command("component.insert_design", &json!({"path":part})).unwrap();
+    host.commit_transaction().unwrap();
+    let component = inserted["component"].as_u64().unwrap();
+    let link = host.session.doc.links[&component].path.clone();
+    let scope = link_read_scope(&link).expect("the link keeps the plugin's folders");
+    assert!(scope.check(&part.to_string_lossy()).is_ok());
+    assert!(scope.check(&root.to_string_lossy()).is_err(), "nothing outside the plugin's folders");
+    std::fs::remove_dir_all(root).unwrap();
+}

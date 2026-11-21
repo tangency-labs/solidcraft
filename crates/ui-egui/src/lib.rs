@@ -2623,6 +2623,9 @@ impl SolveApp {
                     // tabs. Its feature ids must not inherit views from the old design.
                     documents::forget_sketch_views(self);
                     documents::reset_chat(self);
+                    // The design in the tab now reads its links by itself within the folders of
+                    // whoever replaced it: none for the user, not those of who opened the last one.
+                    self.docs.link_scope = solidcraft_engine::io::vfs::current_scope();
                     self.edit_in_place.active = None;
                     render_workspace::reset_document(self);
                     drawing_workspace::reset_document(self);
