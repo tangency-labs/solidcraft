@@ -4415,10 +4415,6 @@ pub enum FeatureKind {
     },
 }
 
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
 fn zero_translate() -> [Expr; 3] {
     ["0".into(), "0".into(), "0".into()]
 }
