@@ -48,7 +48,6 @@ const SOLIDCRAFT_C494A18: &[&str] = &[
     "edgeuse_convexity_propagates_step_off_failure",
     "fillet_chamfer_cone_on_arc",
     "fillet_exact_round_classes",
-    "fillet_knife_edge_rounds",
     "fillet_patch_keeps_fillet_edges",
     "fillet_rail_trim_at_near_knot",
     "fillet_refuse_face_consuming_blends",
