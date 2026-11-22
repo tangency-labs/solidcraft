@@ -1884,10 +1884,18 @@ mod tests {
         let (mut wire_b, wire_eu) = wire_edgeuse();
         assert!(crate::topology::edgeuse::p1::is_shell_edgeuse(&wire_b, wire_eu).unwrap());
         let (mut lone_b, lone_eu) = lone_edgeuse();
-        for (b, eu) in [(&mut wire_b, wire_eu), (&mut lone_b, lone_eu)] {
-            for (samples, tol_deg) in [(1, 0.0), (5, 2.0), (10, 0.0)] {
-                let err = is_convex_radial_sector(&k, b, eu, samples, false, tol_deg).unwrap_err();
-                assert_eq!(err.upstream_status(), Some(1007), "{eu:?}: {err}");
+        let outside = TopologyFailure::EdgeUseNotInLoop;
+        for (b, eu, step_offs) in [
+            (&mut wire_b, wire_eu, &[false, true][..]),
+            (&mut lone_b, lone_eu, &[false][..]),
+        ] {
+            for &step_off in step_offs {
+                for (samples, tol_deg) in [(1, 0.0), (5, 2.0), (10, 0.0)] {
+                    let err =
+                        is_convex_radial_sector(&k, b, eu, samples, step_off, tol_deg).unwrap_err();
+                    assert_eq!(err.upstream_status(), Some(1007), "{eu:?}: {err}");
+                    assert_eq!(err.topology_failure(), Some(&outside), "{eu:?}: {err}");
+                }
             }
         }
     }
