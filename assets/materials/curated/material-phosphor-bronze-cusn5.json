@@ -1,0 +1,129 @@
+{
+  "id": "material-phosphor-bronze-cusn5",
+  "look": "appearance-brass-polished",
+  "card": {
+    "schema_version": 2,
+    "designation": "Phosphor bronze CuSn5",
+    "family": "metal",
+    "description": "Aurubis material datasheet. The physical table prints no basis word; its \"@ 20°C\" cell belongs to the specific heat column, so the density carries no temperature. The sheet notes that its conductivity is for the soft temper only. Rp0.2 and A50 cells print \"≥\"; Rm and HV are ranges, not on the card. The sheet says it is general information, not kept up to date, and no warranty of quality.\nThe sheet prints two tempers, R400 and R490; the card keeps the first printed, R400.",
+    "designations": [
+      "C51000",
+      "CW451K",
+      "C5102"
+    ],
+    "sources": [
+      {
+        "id": "NEW-17",
+        "title": "Aurubis AG, \"Material Datasheet\" PNA 285 CuSn5 C51000, EN_2026_01",
+        "kind": "public_reference",
+        "license": "Facts cited from Aurubis AG's public page; the page is not copied or redistributed.",
+        "reference": "https://aurubis.com/dam/jcr:40641c0b-1dee-40d0-839b-e9a5bfe966bc/PNA%20285_CuSn5_C51000-E.N.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 8900
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; no temperature printed for density"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 377
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; @ 20°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 120000000000
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; column \"Young's modulus\""
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            96,
+            96,
+            96
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.000018,
+            0.000018,
+            0.000018
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; @20-300°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 240000000
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "temper R400; Rp0.2, printed \"≥\""
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.14
+        },
+        "source_id": "NEW-17",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "A50; temper R400; printed \"≥\""
+        },
+        "basis": "minimum"
+      }
+    ]
+  }
+}

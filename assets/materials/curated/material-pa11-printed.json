@@ -1,0 +1,148 @@
+{
+  "id": "material-pa11-printed",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PA11 (printed)",
+    "family": "polymer",
+    "description": "Prusament PA11, technical datasheet version 1.0, linked as the tech sheet from https://prusament.com/materials/prusament-pa11/ . Table columns \"Horizontal xy | Vertical xz\". Footnote (3): the specimens were printed on a Prusa CORE One+ (firmware 6.4.0) with a 0.4 mm High-Flow CHT nozzle and sliced in Prusa Slicer 2.9.6, with 100 % rectilinear infill and an extrusion multiplier of 1.0; other settings were left at their defaults. No dry or conditioned state is stated. The sheet adds that print settings, the operator and the surroundings change the values a lot. The sheet gives yield, not strength at break, and no elongation at break.\nPrusa Polymers sheet: table \"Mechanical properties of 3D printed testing specimens\" (no basis word) and \"Typical material properties | Typical Value | Method\". \"Vertical xz\" is direction xz; a plain \"Horizontal\" gets no direction value and is quoted in the state. The sheet says its results are for information and comparison only. The sheet states no dry or conditioned state, annealing or test speed.",
+    "designations": [
+      "Prusament PA11",
+      "Polyamide 11"
+    ],
+    "sources": [
+      {
+        "id": "NEW-7",
+        "title": "Prusa Polymers, \"Technical datasheet, Prusament PA11 by Prusa Polymers\", V1.0 (Version: 1.0, Last update: 22-07-2026)",
+        "kind": "public_reference",
+        "license": "Facts cited from Prusa Polymers a.s.'s public page; the page is not copied or redistributed.",
+        "reference": "https://storage.googleapis.com/prusa3d-content-prod-14e8-wordpress-prusament-prod/2026/08/2d2145fc-pa11_tds_eng.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1020
+        },
+        "source_id": "NEW-7",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 1183",
+          "method": "ISO 1183"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 1200000000
+        },
+        "source_id": "NEW-7",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ISO 527-1; direction Xy (printed \"Horizontal xy\"); printed \"1.2 ± 0.0\"",
+          "direction": "xy",
+          "method": "ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 1200000000
+        },
+        "source_id": "NEW-7",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ISO 527-1; direction Xz (printed \"Vertical xz\"); printed \"1.2 ± 0.0\"",
+          "direction": "xz",
+          "method": "ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 38300000
+        },
+        "source_id": "NEW-7",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; tensile yield strength; ISO 527-1; direction Xy (printed \"Horizontal xy\"); printed \"38.3 ± 0.8\"",
+          "direction": "xy",
+          "method": "ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 39500000
+        },
+        "source_id": "NEW-7",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; tensile yield strength; ISO 527-1; direction Xz (printed \"Vertical xz\"); printed \"39.5 ± 0.5\"",
+          "direction": "xz",
+          "method": "ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_d",
+          "value": 70
+        },
+        "source_id": "NEW-7",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; method \"Prusa Polymers\"",
+          "method": "Prusa Polymers"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 331.85,
+          "load_pa": 450000
+        },
+        "source_id": "NEW-7",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 75; 0.45 MPa",
+          "method": "ISO 75"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 323.05,
+          "load_pa": 1800000
+        },
+        "source_id": "NEW-7",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 75; 1.80 MPa",
+          "method": "ISO 75"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

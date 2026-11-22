@@ -1,0 +1,113 @@
+{
+  "id": "material-42crmo4-qt",
+  "look": "appearance-steel-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "42CrMo4 +QT",
+    "family": "metal",
+    "description": "42CrMo4 to EN ISO 683-2 (the page names EN ISO 683-2, not EN 10083-3). Ovako variant \"42CrMo4 M (6082), MoC 410 M\", \"+QT\", \"Round bar\". \"**\" values are ReL by the page legend (\"** Rel\"). The card keeps the first printed size band, \"25 < 40\". The similar names are the page's equivalents list.\nOvako's page says its data are general guidance only, with no warranty.",
+    "designations": [
+      "42CrMo4",
+      "1.7225"
+    ],
+    "similar_to": [
+      "AISI 4140",
+      "42CD4",
+      "SAE 4140H",
+      "41Cr4",
+      "42CrMoS4",
+      "708M40(B.S.)",
+      "SS 2244",
+      "ASTM A193 B7"
+    ],
+    "sources": [
+      {
+        "id": "S41",
+        "title": "Ovako AB, Steel Navigator, \"42CrMo4\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from Ovako AB's public page; the page is not copied or redistributed.",
+        "reference": "https://steelnavigator.ovako.com/steel-grades/42crmo4"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 750000000
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"750**\" (legend \"** Rel\"); +QT, Round bar; band \"25 < 40\""
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.11
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; A5; +QT, Round bar; \"25 < 40\""
+        }
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7800
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Other properties (typical values)\"; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elasticity",
+          "model": {
+            "symmetry": "isotropic",
+            "young_modulus_pa": 210000000000,
+            "poisson_ratio": 0.3
+          }
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Other properties (typical values)\"; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.000012,
+            0.000012,
+            0.000012
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Average CTE 20-300°C\""
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

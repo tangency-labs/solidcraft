@@ -1,0 +1,116 @@
+{
+  "id": "material-resin-standard-sla-msla",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "Resin, standard (SLA/MSLA)",
+    "family": "polymer",
+    "description": "Formlabs Grey Resin V5. No basis word on either page. Footnote 1: part geometry, print orientation, print settings, temperature and disinfection or sterilisation change the properties. Footnote 3: the test parts were printed on a Form 4 at 100 µm with the Grey Resin V5 settings, washed for 5 minutes in ≥99 % isopropyl alcohol in a Form Wash, and post-cured for 15 minutes at 60 °C in a Form Cure. Disclaimer: Formlabs gives no warranty that the results are accurate.",
+    "designations": [
+      "Grey Resin V5"
+    ],
+    "sources": [
+      {
+        "id": "NEW-9",
+        "title": "Formlabs, Inc., \"MATERIAL PROPERTIES DATA | Grey Resin V5\" TDS, prepared 03.20.2024, Rev. 01",
+        "kind": "public_reference",
+        "license": "Facts cited from Formlabs, Inc.'s public page; the page is not copied or redistributed.",
+        "reference": "https://formlabs-media.formlabs.com/datasheets/2401898-TDS-ENUS-0.pdf"
+      },
+      {
+        "id": "NEW-10",
+        "title": "Formlabs, \"Density of selected Formlabs SLA resins\" support page",
+        "kind": "public_reference",
+        "license": "Facts cited from Formlabs, Inc.'s public page; the page is not copied or redistributed.",
+        "reference": "https://formlabs.com/uk/support/Density-of-selected-Formlabs-SLA-resins/"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1210
+        },
+        "source_id": "NEW-10",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"POST-CURED\" column; cure conditions and method not stated"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 62000000
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Post-Cured 15 min at 60 °C\" column; ASTM D638-14",
+          "method": "ASTM D638-14"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 2675000000
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; post-cured 15 min at 60 °C; ASTM D638-14",
+          "method": "ASTM D638-14"
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.13
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; post-cured 15 min at 60 °C; ASTM D638-14",
+          "method": "ASTM D638-14"
+        }
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 332.15,
+          "load_pa": 1800000
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 1.8 MPa; post-cured 15 min at 60 °C; ASTM D648-16",
+          "method": "ASTM D648-16"
+        }
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 344.15,
+          "load_pa": 450000
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 0.45 MPa; post-cured 15 min at 60 °C; ASTM D648-16",
+          "method": "ASTM D648-16"
+        }
+      }
+    ]
+  }
+}

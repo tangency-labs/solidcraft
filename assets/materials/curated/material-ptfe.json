@@ -1,0 +1,118 @@
+{
+  "id": "material-ptfe",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PTFE",
+    "family": "polymer",
+    "description": "Ensinger's grade TECAFLON PTFE natural (colour \"white\"). The page has no modulus and no specific heat row. It prints two Shore D rows by two methods (55 to ASTM D 2240, 59 to DIN EN ISO 868); the card keeps the ISO 868 row.\nEnsinger GmbH stock-shape product page, live, no version or date. Tables \"Mechanical properties | Value | Unit | Parameter | Norm\", \"Thermal properties ...\", \"Other properties ...\". No basis word, no temperature line and no dry or conditioned statement on the page, so every value is typical with \"basis not stated on the page\". The density appears only in the \"FACTS\" block, with no method. Where the page prints the expansion over several ranges, the card keeps 23-60 °C.",
+    "designations": [
+      "polytetrafluoroethylene"
+    ],
+    "sources": [
+      {
+        "id": "S19",
+        "title": "Ensinger GmbH, \"TECAFLON PTFE natural\" stock-shape product page",
+        "kind": "public_reference",
+        "license": "Facts cited from Ensinger GmbH's public page; the page is not copied or redistributed.",
+        "reference": "https://www.ensingerplastics.com/en/shapes/tecaflon-ptfe-natural"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2150
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; FACTS block"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 22000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ASTM D 4894; no test speed printed",
+          "method": "ASTM D 4894"
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 2.2
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ASTM D 4894",
+          "method": "ASTM D 4894"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_d",
+          "value": 59
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; DIN EN ISO 868",
+          "method": "DIN EN ISO 868"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            0.2,
+            0.2,
+            0.2
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ASTM C 177",
+          "method": "ASTM C 177"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.00013,
+            0.00013,
+            0.00013
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 23-100°C, long.; ASTM D 696",
+          "method": "ASTM D 696"
+        }
+      }
+    ]
+  }
+}

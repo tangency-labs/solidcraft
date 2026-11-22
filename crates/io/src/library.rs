@@ -854,6 +854,10 @@ fn built_in() -> Library {
         }
         Err(e) => Listed { label: preset.name.to_string(), kind: Kind::Appearance, state: Err(Reason::Unsupported(e.to_string())) },
     }));
+    // After the tables, so every id above keeps its place.
+    let curated: Vec<Listed> =
+        curated::CURATED.iter().map(|(file, json)| curated_entry(file, json, &entries, from(&format!("assets/materials/curated/{file}")))).collect();
+    entries.extend(curated);
     refuse_duplicate_entries(&mut entries);
     let provenance = Provenance { license: LICENSE.into(), author: Some(AUTHOR.into()), source_url: None };
     Library {
@@ -864,6 +868,52 @@ fn built_in() -> Library {
         entries,
         bytes: 0,
     }
+}
+
+#[path = "../../../assets/materials/curated.rs"]
+mod curated;
+
+/// A curated file: its entry id, the local id of the built-in appearance it looks like, and its card.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Curated {
+    id: String,
+    look: Option<String>,
+    card: solidcraft_doc::physical_material::ValidatedCard,
+}
+
+/// The entry a curated file makes. Each value is written once, in the card: the entry's name is the
+/// card's designation and its density the card's density. Its look is a built-in appearance's.
+fn curated_entry(file: &str, json: &str, built_in: &[Listed], provenance: Provenance) -> Listed {
+    use solidcraft_doc::physical_material::PropertyData;
+    let state = serde_json::from_str::<Curated>(json).map_err(|e| Reason::Invalid(e.to_string())).and_then(|curated| {
+        let card = curated.card.card();
+        let name = card.designation.clone();
+        let density = card
+            .properties
+            .iter()
+            .find_map(|p| match p.data {
+                PropertyData::Density { kg_m3 } => Some(kg_m3 / 1000.0),
+                _ => None,
+            })
+            .ok_or_else(|| Reason::Invalid("a curated card needs a density".into()))?;
+        let appearance = curated.look.as_deref().map(|look| built_in_look(built_in, look)).transpose()?;
+        let definition = Definition::Material(LibraryMaterial { name, density_g_cm3: density, appearance, physical_card: Some(curated.card) });
+        Entry::with_id(BUILT_IN_ID, &curated.id, definition, provenance).map_err(|e| Reason::Invalid(e.to_string()))
+    });
+    Listed { label: file.to_string(), kind: Kind::Material, state }
+}
+
+/// The built-in appearance `local` (its id within the built-in library).
+fn built_in_look(built_in: &[Listed], local: &str) -> Result<LibraryLook, Reason> {
+    let id = format!("{BUILT_IN_ID}/{local}");
+    built_in
+        .iter()
+        .find_map(|listed| match listed.entry() {
+            Ok(Entry { id: found, definition: Definition::Appearance(look), .. }) if *found == id => Some(look.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| Reason::Invalid(format!("no built-in appearance {local}")))
 }
 
 /// An id part from a name: lowercase letters and digits, anything else one `-`.

@@ -1,0 +1,131 @@
+{
+  "id": "material-cu-of",
+  "look": "appearance-copper",
+  "card": {
+    "schema_version": 2,
+    "designation": "Cu-OF",
+    "family": "metal",
+    "description": "Aurubis material datasheet. The physical table prints no basis word; its \"@ 20°C\" cell belongs to the specific heat column, so the density carries no temperature. The sheet notes that its conductivity is for the soft temper only. Rp0.2 and A50 cells print \"≥\"; Rm and HV are ranges, not on the card. The sheet says it is general information, not kept up to date, and no warranty of quality.\nThe composition table gives Cu min 99.95 while the text says 99.99 %.",
+    "designations": [
+      "C10200",
+      "CW008A",
+      "1020",
+      "C102",
+      "OF-OK"
+    ],
+    "sources": [
+      {
+        "id": "NEW-14",
+        "title": "Aurubis AG, \"Material Datasheet\" PNA 400 Cu-OF C10200, EN_2024_06",
+        "kind": "public_reference",
+        "license": "Facts cited from Aurubis AG's public page; the page is not copied or redistributed.",
+        "reference": "https://aurubis.com/dam/jcr:73fe9ecb-99aa-4cf8-9ced-ff341bfae92d/PNA%20400_Cu-OF_C10200-E.N.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 8940
+        },
+        "source_id": "NEW-14",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; no temperature printed for density"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 394
+        },
+        "source_id": "NEW-14",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; @ 20°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 127000000000
+        },
+        "source_id": "NEW-14",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; column \"Young's modulus\""
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            394,
+            394,
+            394
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-14",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000177,
+            0.0000177,
+            0.0000177
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-14",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; @20-300°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 250000000
+        },
+        "source_id": "NEW-14",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "temper R290; Rp0.2, printed \"≥\""
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.04
+        },
+        "source_id": "NEW-14",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "A50; temper R290; printed \"≥\""
+        },
+        "basis": "minimum"
+      }
+    ]
+  }
+}

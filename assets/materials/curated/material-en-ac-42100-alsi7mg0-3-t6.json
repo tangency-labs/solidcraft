@@ -1,0 +1,105 @@
+{
+  "id": "material-en-ac-42100-alsi7mg0-3-t6",
+  "look": "appearance-aluminum-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "EN AC-42100 (AlSi7Mg0,3) T6",
+    "family": "metal",
+    "description": "Cast aluminium alloy EN AC-42100 (AlSi7Mg0,3), a primary alloy (\"Hüttenlegierung\" on Roth's sheet), in the T6 state: \"T6 = lösungsgeglüht und vollständig warmausgelagert\" (solution treated and fully artificially aged).\nThe mechanical values are Roth's: \"Chemische Zusammensetzung und mechanische Eigenschaften nach DIN EN 1706:1998\". Its footnote says the mechanical values are the standard's minimums for separately cast sand test bars. The sheet says a part's mechanical properties are to be agreed before the contract, taking its shape into account. \"Alle Angaben ohne Gewähr\". Roth's F row is not on this T6 card.\nThe density is the alloy's, from Rheinfelden Alloys' Anticorodal-70 sheet (an alloy-supply sheet; Rheinfelden's alloy page names it \"Numerical denomination: 42 100\"), not a measured T6 casting. Rheinfelden's sheet states no temper or product form.",
+    "designations": [
+      "EN AC-42100",
+      "EN AC-AlSi7Mg0,3",
+      "AlSi7Mg0.3",
+      "42 100",
+      "Anticorodal-70"
+    ],
+    "sources": [
+      {
+        "id": "NEW-12",
+        "title": "Metallgießerei Roth GmbH & Co. KG, \"Datenblatt – EN AC-AlSi7Mg0,3\"",
+        "kind": "public_reference",
+        "license": "Facts cited from Metallgießerei Roth GmbH & Co. KG's public page; the page is not copied or redistributed.",
+        "reference": "https://www.roth-giesserei.de/pdf/MechEigenschaftenAluTabelleHomepage2019Si7Mg.pdf"
+      },
+      {
+        "id": "NEW-D3",
+        "title": "Rheinfelden Alloys GmbH & Co.KG, \"Technical information according to 1907/2006/EC, Article 32\", trade name Anticorodal-70 / AlSi7Mg0,3, Version number 2, revision 20.08.2015",
+        "kind": "public_reference",
+        "license": "Facts cited from Rheinfelden Alloys GmbH & Co.KG's public page; the page is not copied or redistributed.",
+        "reference": "https://rheinfelden-alloys.eu/wp-content/uploads/2015/11/TDB_Anticorodal-70_AlSi7Mg03_EN_V2.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 230000000
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Mpa min.\"; T6; separately cast sand test bars; DIN EN 1706:1998"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 190000000
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "min.; Rp0.2; T6; separately cast sand test bars; DIN EN 1706:1998"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.02
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "A50mm, \"% min.\"; T6; separately cast sand test bars; DIN EN 1706:1998"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 75
+        },
+        "source_id": "NEW-12",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "HBS min.; T6; separately cast sand test bars; DIN EN 1706:1998; scale printed \"HBS\""
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2660
+        },
+        "source_id": "NEW-D3",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Density at 20°C\"; alloy Anticorodal-70 / AlSi7Mg0,3 (Rheinfelden's page names it \"Numerical denomination: 42 100\"); \"Form: Solid\"; no temper or product form stated (an alloy-supply sheet, not a T6 casting)"
+        }
+      }
+    ]
+  }
+}

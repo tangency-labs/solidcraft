@@ -1,0 +1,130 @@
+{
+  "id": "material-titanium-grade-2",
+  "look": "appearance-titanium",
+  "card": {
+    "schema_version": 2,
+    "designation": "Titanium Grade 2",
+    "family": "metal",
+    "description": "Commercially pure titanium TIMETAL 50A, which TIMET gives as equivalent to ASTM Grade 2, with a guaranteed minimum 0.2 % yield strength of 40 ksi (275 MPa). Table 4 \"TYPICAL MECHANICAL PROPERTIES\" names no product form or temper; its foot says the data come from several sources that TIMET trusts. The Table 2 physical values print no basis word.",
+    "designations": [
+      "TIMETAL 50A",
+      "ASTM Grade 2"
+    ],
+    "sources": [
+      {
+        "id": "NEW-21",
+        "title": "TIMET (Titanium Metals Corporation), \"TIMETAL® 50A, Commercially Pure Titanium\", TMC-0159",
+        "kind": "public_reference",
+        "license": "Facts cited from TIMET (Titanium Metals Corporation)'s public page; the page is not copied or redistributed.",
+        "reference": "https://www.timet.com/documents/datasheets/cp-grades/timetal-50a.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 275000000
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"guaranteed minimum 0.2% yield strength\"; Rp0.2"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 4510
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            21.79,
+            21.79,
+            21.79
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000086,
+            0.0000086,
+            0.0000086
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; mean, 68-212°F (20-100°C)"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 485000000
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 4 \"TYPICAL MECHANICAL PROPERTIES\"; no product form or temper printed; printed \"70 (485)\""
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 345000000
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 4; \"0.2% YS\"; printed \"50 (345)\""
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.28
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 4"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

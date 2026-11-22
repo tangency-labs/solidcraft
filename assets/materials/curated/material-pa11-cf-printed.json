@@ -1,0 +1,146 @@
+{
+  "id": "material-pa11-cf-printed",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PA11-CF (printed)",
+    "family": "polymer",
+    "description": "Prusament PA11 Carbon Fiber, technical datasheet version 1.0, linked from https://prusament.com/materials/prusament-pa11-nylon-carbon-fiber/ . The dry or conditioned state of the specimens is not stated on the sheet. Specimens: Original Prusa i3 MK3S/S+, Slic3r Prusa Edition 2.4.2, 0.20 mm FAST, solid layers top 0, bottom 0, perimeters 2, infill 100% rectilinear, infill print speed 100 mm/s, nozzle 285 °C all layers, bed 110 °C all layers, other parameters default. The sheet gives yield, not strength at break, and no elongation at break.\nPrusa Polymers sheet: table \"Mechanical properties of 3D printed testing specimens\" (no basis word) and \"Typical material properties | Typical Value | Method\". \"Vertical xz\" is direction xz; a plain \"Horizontal\" gets no direction value and is quoted in the state. The sheet says its results are for information and comparison only. The sheet states no dry or conditioned state, annealing or test speed.",
+    "designations": [
+      "Prusament PA11 (Nylon) Carbon Fiber",
+      "Polyamide 11 filled with carbon fibers"
+    ],
+    "sources": [
+      {
+        "id": "NEW-4",
+        "title": "Prusa Polymers, \"Technical datasheet, Prusament PA11 Carbon Fiber\", V1.0 (Version: 1.0 Last update: 29-06-2022)",
+        "kind": "public_reference",
+        "license": "Facts cited from Prusa Polymers a.s.'s public page; the page is not copied or redistributed.",
+        "reference": "https://prusament.com/wp-content/uploads/2022/08/TDS_PA11CFB.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1110
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 1183",
+          "method": "ISO 1183"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 2500000000
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ISO 527-1; no direction value (state printed \"Horizontal\"); dry/conditioned state not stated; printed \"2.5 ± 0.1\"",
+          "method": "ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 3300000000
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ISO 527-1; direction Xz (printed \"Vertical xz\"); state not stated; printed \"3.3 ± 0.1\"",
+          "direction": "xz",
+          "method": "ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 42000000
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; tensile yield strength; ISO 527-1; no direction value (state printed \"Horizontal\"); state not stated; printed \"42 ± 1\"",
+          "method": "ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 49000000
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; tensile yield strength; ISO 527-1; direction Xz (printed \"Vertical xz\"); state not stated; printed \"49 ± 2\"",
+          "direction": "xz",
+          "method": "ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_d",
+          "value": 77
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; method \"Prusa Polymers\"",
+          "method": "Prusa Polymers"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 465.15,
+          "load_pa": 450000
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 75; 0.45 MPa",
+          "method": "ISO 75"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 425.15,
+          "load_pa": 1800000
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\"; ISO 75; 1.80 MPa",
+          "method": "ISO 75"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

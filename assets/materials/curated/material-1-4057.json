@@ -1,0 +1,99 @@
+{
+  "id": "material-1-4057",
+  "look": "appearance-stainless-steel-brushed",
+  "card": {
+    "schema_version": 2,
+    "designation": "1.4057",
+    "family": "metal",
+    "description": "Euro Inox tables, hosted by Informationsstelle Edelstahl Rostfrei and cited as the association source. \"(I) Physical properties according to EN 10088-1, June 2005\". The physical table prints no basis word.\nThe publication's copyright notice forbids reproduction without permission; single values are cited, no table is copied.\nThe card holds no strength values (no yield, tensile, elongation or hardness), only the physical table's values.",
+    "designations": [
+      "AISI 431"
+    ],
+    "sources": [
+      {
+        "id": "NEW-5",
+        "title": "Euro Inox, \"Stainless Steel: Tables of Technical Properties\", Materials and Applications Series, Volume 5, Second Edition 2007, ISBN 978-2-87997-242-8",
+        "kind": "public_reference",
+        "license": "Facts cited from Euro Inox's public page; the page is not copied or redistributed.",
+        "reference": "https://www.edelstahl-rostfrei.de/fileadmin/user_upload/ISER/downloads/Tables_TechnicalProperties_EN.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7700
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at 20°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 215000000000
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"MODULUS OF ELASTICITY at 20°C\""
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000105,
+            0.0000105,
+            0.0000105
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20°C → 200°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            25,
+            25,
+            25
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at 20°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 460
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at 20°C"
+        }
+      }
+    ]
+  }
+}

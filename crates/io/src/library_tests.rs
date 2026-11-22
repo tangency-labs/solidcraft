@@ -458,18 +458,15 @@ fn the_built_in_library_has_fixed_ids_and_todays_values() {
     // Each entry names its table, with the licence ATTRIBUTION.md gives that table.
     assert!(usable.iter().all(|e| e.provenance.license == "MIT OR Apache-2.0"));
     let from = |source: &str| usable.iter().filter(|e| e.provenance.source_url.as_deref() == Some(source)).count();
+    let starters = from("assets/appearances/starter_pack.rs");
     assert_eq!(
-        [
-            from("assets/materials/library.rs"),
-            from("assets/appearances/library.rs"),
-            from("assets/appearances/opaque_finishes.rs"),
-            from("assets/appearances/starter_pack.rs")
-        ],
+        [from("assets/materials/library.rs"), from("assets/appearances/library.rs"), from("assets/appearances/opaque_finishes.rs"), starters],
         [14, solidcraft_doc::appearance::LIBRARY.len(), solidcraft_doc::appearance::OPAQUE_FINISHES.len(), 34]
     );
-    // Written out, not read from the starter pack: renaming a preset there must fail here.
+    // Written out, not read from the starter pack: renaming a preset there must fail here. The pack's usable presets
+    // (its refused glass recipes are not entries) follow the 40 entries counted above, and the curated ones follow them.
     assert_eq!(
-        ids.get(40..).unwrap(),
+        ids.get(40..40 + starters).unwrap(),
         [
             "solidcraft.builtin/starter.wood.oak-honey",
             "solidcraft.builtin/starter.wood.oak-smoked",
@@ -561,6 +558,7 @@ fn the_built_in_library_has_fixed_ids_and_todays_values() {
     // Today's values for the 14 old names, exactly.
     let materials: Vec<(&str, f64, Option<([u8; 3], f64)>)> = usable
         .iter()
+        .filter(|e| e.provenance.source_url.as_deref() == Some("assets/materials/library.rs"))
         .filter_map(|e| match &e.definition {
             Definition::Material(m) => Some((m.name.as_str(), m.density_g_cm3, m.appearance.as_ref().map(|a| (a.color, a.opacity)))),
             Definition::Appearance(_) => None,
@@ -585,6 +583,353 @@ fn the_built_in_library_has_fixed_ids_and_todays_values() {
             ("Glass", 2.50, Some(([170, 208, 218], 0.25))),
         ]
     );
+}
+
+/// The curated entries' ids within the built-in library, sorted. Like every built-in id, each one
+/// is fixed once shipped.
+const CURATED_IDS: &[&str] = &[
+    "material-1-4016",
+    "material-1-4057",
+    "material-1-4301",
+    "material-1-4305",
+    "material-1-4307",
+    "material-1-4401",
+    "material-1-4404",
+    "material-1-4462-duplex",
+    "material-1-4542",
+    "material-2024-t3-extruded-bar-d-50-mm",
+    "material-42crmo4-qt",
+    "material-6061-t6",
+    "material-6063-t5",
+    "material-6063-t6",
+    "material-6082-t6",
+    "material-7075-t6",
+    "material-abs",
+    "material-abs-printed-generic",
+    "material-aisi-4140-annealed",
+    "material-asa-printed-generic",
+    "material-az91d-die-cast",
+    "material-borosilicate-glass",
+    "material-brass-cuzn37-sheet",
+    "material-brass-cuzn39pb3",
+    "material-c45-n-normalised",
+    "material-c45-qt",
+    "material-cr-60-shore-a",
+    "material-cu-etp-half-hard-r290-h040",
+    "material-cu-of",
+    "material-en-ac-42100-alsi7mg0-3-t6",
+    "material-en-gjl-250",
+    "material-en-gjs-400-18",
+    "material-epdm-70-shore-a",
+    "material-hdpe",
+    "material-nbr-70-shore-a",
+    "material-nr-60-shore-a",
+    "material-pa11-cf-printed",
+    "material-pa11-printed",
+    "material-pa6",
+    "material-pa66",
+    "material-pa66-gf30",
+    "material-pc",
+    "material-pc-printed-generic",
+    "material-peek",
+    "material-peek-printed-generic",
+    "material-pet",
+    "material-petg-printed-generic",
+    "material-phosphor-bronze-cusn5",
+    "material-phosphor-bronze-cusn8",
+    "material-pla-plus-printed-generic",
+    "material-pla-printed-generic",
+    "material-pom-c",
+    "material-pom-h",
+    "material-pp-h",
+    "material-ptfe",
+    "material-pvc-u",
+    "material-resin-standard-sla-msla",
+    "material-resin-tough-sla-msla",
+    "material-s235jr",
+    "material-s275jr",
+    "material-s355j2",
+    "material-soda-lime-glass",
+    "material-titanium-grade-2",
+    "material-titanium-grade-5-ti-6al-4v",
+    "material-tool-steel-d2",
+    "material-tool-steel-h13",
+    "material-tool-steel-o1",
+    "material-tpu-95a-printed-generic",
+    "material-uhmw-pe",
+    "material-vmq-60-shore-a",
+    "material-zamak-3",
+    "material-zamak-5",
+];
+/// The rubbers: a density and a Shore A hardness, never a stiffness (a rubber's isn't one number).
+const RUBBERS: &[&str] =
+    &["material-cr-60-shore-a", "material-epdm-70-shore-a", "material-nbr-70-shore-a", "material-nr-60-shore-a", "material-vmq-60-shore-a"];
+/// The licence texts a curated card's source may carry.
+const US_FEDERAL_WORK: &str = "US federal government work, not under US copyright (17 U.S.C. 105); facts cited.";
+const EU_REUSE: &str = "European Commission reuse policy (Decision 2011/833/EU); facts cited.";
+/// Hosts a curated value never comes from: their terms forbid reuse, or they copy paid works,
+/// or they are pointers only. And the AGPL slicers' repositories.
+const REFUSED_SOURCES: &[&str] = &[
+    "matweb.com",
+    "makeitfrom.com",
+    "engineeringtoolbox.com",
+    "azom.com",
+    "matmatch.com",
+    "totalmateria.com",
+    "ansys.com",
+    "grantadesign.com",
+    "matereality.com",
+    "ulprospector.com",
+    "campusplastics.com",
+    "wikipedia.org",
+    "scribd.com",
+    "github.com/prusa3d/prusaslicer",
+    "github.com/softfever/orcaslicer",
+    "github.com/bambulab/bambustudio",
+    "github.com/ultimaker",
+];
+
+/// Every curated entry as the built-in library lists it, with the file it came from.
+fn curated_listed(library: &Library) -> Vec<&Listed> {
+    library.entries().iter().filter(|l| curated::CURATED.iter().any(|(file, _)| *file == l.label())).collect()
+}
+fn built_in_library() -> Library {
+    scan(&Place::BuiltIn).libraries()[0].clone()
+}
+/// Each curated entry: its id within the library, its material and its card.
+fn curated_cards(library: &Library) -> Vec<(&str, &LibraryMaterial, &solidcraft_doc::physical_material::MaterialCard)> {
+    curated_listed(library)
+        .into_iter()
+        .filter_map(|l| l.entry().ok())
+        .map(|e| match &e.definition {
+            Definition::Material(m) => {
+                let local = e.id.split_once('/').map(|(_, local)| local).unwrap();
+                (local, m, m.physical_card.as_ref().unwrap_or_else(|| panic!("{} has no card", e.id)).card())
+            }
+            Definition::Appearance(_) => panic!("{} is an appearance", e.id),
+        })
+        .collect()
+}
+
+/// The curated grades, classes, plastics, printing materials and rubbers (#12982): every file
+/// becomes a usable entry, under its planned id.
+#[test]
+fn the_curated_entries_are_all_usable_under_their_ids() {
+    let library = built_in_library();
+    let listed = curated_listed(&library);
+    let refused: Vec<String> = listed.iter().filter_map(|l| l.entry().err().map(|why| format!("{}: {why}", l.label()))).collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+    let mut ids: Vec<&str> = curated_cards(&library).iter().map(|(id, ..)| *id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, CURATED_IDS);
+}
+
+/// The old names stay as they are, byte for byte (card 6): what a design names is what it gets.
+/// A grade that a generic stands for names the generic in its `similar_to`.
+#[test]
+fn the_old_built_in_materials_keep_their_bytes_and_no_curated_name_takes_one() {
+    let library = built_in_library();
+    let old: Vec<(&str, &str)> = library
+        .entries()
+        .iter()
+        .filter_map(|l| l.entry().ok())
+        .filter(|e| e.provenance.source_url.as_deref() == Some("assets/materials/library.rs"))
+        .map(|e| (e.id.as_str(), e.revision.as_str()))
+        .collect();
+    assert_eq!(old, OLD_REVISIONS);
+    let key = |name: &str| name.trim().to_lowercase();
+    let mut names: Vec<String> = solidcraft_doc::MATERIALS.iter().map(|(name, ..)| key(name)).collect();
+    for (id, material, card) in curated_cards(&library) {
+        assert_eq!(material.name, card.designation, "{id}: the name is the card's designation");
+        assert!(!names.contains(&key(&material.name)), "{id}: `{}` is taken", material.name);
+        names.push(key(&material.name));
+    }
+    let similar = |old: &str| curated_cards(&library).iter().filter(|(.., card)| card.similar_to.iter().any(|s| s == old)).count();
+    for (old, ..) in solidcraft_doc::MATERIALS.iter().filter(|(name, ..)| *name != solidcraft_doc::DEFAULT_MATERIAL) {
+        let wanted = usize::from(!NO_GRADE_YET.contains(old));
+        assert_eq!(similar(old), wanted, "{wanted} grade names `{old}` in similar_to");
+    }
+}
+/// Old names no curated grade stands for yet: the grade's card has no density from a usable public
+/// page, so it is held back.
+const NO_GRADE_YET: &[&str] = &["Oak"];
+/// The 14 old entries' ids and revisions as they were before the curated entries.
+const OLD_REVISIONS: &[(&str, &str)] = &[
+    ("solidcraft.builtin/material-default", "781bc66208ee46d218c6a039e6efc72d4e66ffe4af4bac947a3f13ba27f7828f"),
+    ("solidcraft.builtin/material-steel", "ab48746f7de136b794a8591557226c3b5df1b166aacd42d7758bd7d6f4883aa8"),
+    ("solidcraft.builtin/material-stainless-steel", "fdd2a54ec3a34369ca6ae94f760392291e699e667600c5aa36e4d846c417a07b"),
+    ("solidcraft.builtin/material-aluminum", "e326e76947097e9045ce73de25f8a3c46b689b2683db55b6ef9de2a951d979de"),
+    ("solidcraft.builtin/material-brass", "bc6381c68e1c7d7231b9d49ffa0743b5cc5cff33f738e2678925515fdc010ce9"),
+    ("solidcraft.builtin/material-copper", "831a982b420936146faff63ce6f88888600dc109c804bdf076f26de6d95631c8"),
+    ("solidcraft.builtin/material-titanium", "e3e77f777b080b9e056645925d6cfdf73dd855a229eb097050e607133e4d8313"),
+    ("solidcraft.builtin/material-cast-iron", "16b6fd32bdf8f64c31d2e5402ec5954e7d81ddb8d22648365f7183c4ea455cc0"),
+    ("solidcraft.builtin/material-abs-plastic", "3e021214bc54c4551276ae28c376de67cc49f2bd729f820e482638b33838896e"),
+    ("solidcraft.builtin/material-pla", "6c8ea4f5869b6f1d820ddcd9b1aba60f272b2aa3289f8be0c008ee0ac8af4569"),
+    ("solidcraft.builtin/material-nylon", "eafb31ddc79beaec67d39b0bca88d2a63923dd520086b21579040d5b164350ed"),
+    ("solidcraft.builtin/material-polycarbonate", "e08505942afeca10c1d94efc58eb5702e2bf73ee504c56831cddadda3aa627a2"),
+    ("solidcraft.builtin/material-oak", "0b37083655a5851dcbba7e4f2e0055ff63369183cecceb0bf7eb85df12e75c17"),
+    ("solidcraft.builtin/material-glass", "8be17389db5daa3cbb702332ea8035be5da4bc8624148efcaf433497132c38a3"),
+];
+
+/// Every curated value says what it promises, where it holds and where it was read, and the entry
+/// takes its density and look from one place each.
+#[test]
+fn every_curated_card_is_complete_and_cites_a_usable_public_source() {
+    use solidcraft_doc::physical_material::{PropertyData, SourceKind};
+    let library = built_in_library();
+    for (id, material, card) in curated_cards(&library) {
+        let validation = card.validate().unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(card.schema_version, 2, "{id}");
+        for property in &card.properties {
+            let label = property.label();
+            // A temperature only where the page prints one: the card reports a missing one
+            // (`missing_condition_fields`) rather than claim a room temperature the page never gave.
+            let state = property.conditions.state.as_deref().unwrap_or_else(|| panic!("{id}: {label} needs a state"));
+            // A basis only where the page prints one, and the state says when it doesn't: the
+            // card reports the value as `unspecified_basis` rather than guess Typical.
+            let unstated = state.contains("basis not stated on the page");
+            assert_eq!(property.basis.is_none(), unstated, "{id}: {label}: basis {:?}, state `{state}`", property.basis);
+        }
+        assert_eq!(validation.unspecified_basis.len(), card.properties.iter().filter(|p| p.basis.is_none()).count(), "{id}");
+        for source in &card.sources {
+            assert_eq!(source.kind, SourceKind::PublicReference, "{id}: {}", source.id);
+            let license = source.license.as_deref().unwrap_or_else(|| panic!("{id}: {} has no licence", source.id));
+            let cited = license.starts_with("Facts cited from ") && license.ends_with("; the page is not copied or redistributed.");
+            assert!(cited || license == US_FEDERAL_WORK || license == EU_REUSE, "{id}: {} licence `{license}`", source.id);
+            let reference = source.reference.as_deref().unwrap_or_else(|| panic!("{id}: {} has no link", source.id)).to_lowercase();
+            assert!(reference.starts_with("https://"), "{id}: {reference}");
+            let at = reference.trim_start_matches("https://");
+            let host = at.split('/').next().unwrap();
+            for refused in REFUSED_SOURCES {
+                let hit = if refused.contains('/') { at.starts_with(refused) } else { host == *refused || host.ends_with(&format!(".{refused}")) };
+                assert!(!hit, "{id}: {} cites {refused}", source.id);
+            }
+        }
+        let density = card.properties.iter().find_map(|p| match p.data {
+            PropertyData::Density { kg_m3 } => Some(kg_m3),
+            _ => None,
+        });
+        assert_eq!(Some(material.density_g_cm3), density.map(|d| d / 1000.0), "{id}: the density is the card's");
+        let file = curated::CURATED.iter().find(|(file, _)| file.strip_suffix(".json") == Some(id)).map(|(_, json)| *json).unwrap();
+        let look = serde_json::from_str::<Value>(file).unwrap()["look"].as_str().map(str::to_string);
+        let built_in =
+            look.map(|look| match library.entries().iter().filter_map(|l| l.entry().ok()).find(|e| e.id == format!("{BUILT_IN_ID}/{look}")) {
+                Some(Entry { definition: Definition::Appearance(look), .. }) => look.clone(),
+                _ => panic!("{id}: no built-in appearance {look}"),
+            });
+        assert_eq!(material.appearance, built_in, "{id}: the look is the built-in appearance's");
+    }
+}
+
+/// Rubbers carry a density and a Shore A hardness and no stiffness. Printed materials give their
+/// strengths and moduli by direction, from a sheet whose title names its version.
+#[test]
+fn rubbers_have_no_stiffness_and_printed_values_have_a_direction() {
+    use solidcraft_doc::physical_material::{HardnessScale, PropertyData};
+    let library = built_in_library();
+    let cards = curated_cards(&library);
+    for rubber in RUBBERS {
+        let (.., card) = cards.iter().find(|(id, ..)| id == rubber).unwrap_or_else(|| panic!("{rubber} is missing"));
+        let has = |f: &dyn Fn(&PropertyData) -> bool| card.properties.iter().any(|p| f(&p.data));
+        assert!(has(&|d| matches!(d, PropertyData::Density { .. })), "{rubber}");
+        assert!(has(&|d| matches!(d, PropertyData::Hardness { scale: HardnessScale::ShoreA, .. })), "{rubber}");
+        assert!(
+            !has(&|d| matches!(d, PropertyData::Elasticity { .. } | PropertyData::TensileModulus { .. } | PropertyData::FlexuralModulus { .. })),
+            "{rubber}"
+        );
+    }
+    for (id, _, card) in cards.iter().filter(|(id, ..)| id.ends_with("-printed-generic")) {
+        for property in &card.properties {
+            let directed = matches!(
+                property.data,
+                PropertyData::TensileStrength { .. }
+                    | PropertyData::YieldStrength { .. }
+                    | PropertyData::TensileModulus { .. }
+                    | PropertyData::FlexuralStrength { .. }
+                    | PropertyData::FlexuralModulus { .. }
+                    | PropertyData::ElongationBreak { .. }
+            );
+            assert!(!directed || property.conditions.direction.is_some(), "{id}: {} has no direction", property.label());
+        }
+        for source in &card.sources {
+            let title = source.title.to_lowercase();
+            // A version, or what the sheet prints instead: its revision date or its document code.
+            let versioned =
+                title.split(|c: char| c.is_whitespace() || c == ',').any(|w| w.len() > 1 && w.starts_with('v') && w.as_bytes()[1].is_ascii_digit());
+            let dated = title.contains("revision date") || title.contains("document code");
+            assert!(versioned || dated, "{id}: `{}` names no version, revision date or document code", source.title);
+        }
+    }
+}
+
+/// Values a page prints in US units are converted exactly: each converts back to the printed number.
+#[test]
+fn values_printed_in_us_units_convert_back_to_the_printed_number() {
+    use solidcraft_doc::physical_material::PropertyData;
+    /// kg/m³ per lb/in³, W/(m·K) per international table BTU/(h·ft·°F), and per K per µin/(in·°F).
+    const LB_IN3: f64 = 0.453_592_37 / (0.0254 * 0.0254 * 0.0254);
+    const BTU_IT: f64 = 1_055.055_852_62 / (3600.0 * 0.3048 * 5.0 / 9.0);
+    const UIN_F: f64 = 1.8e-6;
+    fn density(d: &PropertyData) -> Option<f64> {
+        if let PropertyData::Density { kg_m3 } = d { Some(*kg_m3) } else { None }
+    }
+    fn conductivity(d: &PropertyData) -> Option<f64> {
+        if let PropertyData::ThermalConductivity { w_m_k, .. } = d { Some(w_m_k[0]) } else { None }
+    }
+    fn expansion(d: &PropertyData) -> Option<f64> {
+        if let PropertyData::ThermalExpansion { per_k, .. } = d { Some(per_k[0]) } else { None }
+    }
+    let library = built_in_library();
+    let cards = curated_cards(&library);
+    for (id, pick, factor, printed) in [
+        ("material-az91d-die-cast", density as fn(&PropertyData) -> Option<f64>, LB_IN3, 0.066),
+        ("material-az91d-die-cast", conductivity, BTU_IT, 41.8),
+        ("material-az91d-die-cast", expansion, UIN_F, 14.0),
+        ("material-zamak-3", conductivity, BTU_IT, 65.3),
+        ("material-zamak-5", conductivity, BTU_IT, 62.9),
+    ] {
+        let (.., card) = cards.iter().find(|(found, ..)| *found == id).unwrap_or_else(|| panic!("{id} is missing"));
+        let value = card.properties.iter().find_map(|p| pick(&p.data)).unwrap_or_else(|| panic!("{id}: no such value"));
+        let back = value / factor;
+        assert!((back - printed).abs() <= 1e-12 * printed, "{id}: {back} is not the printed {printed}");
+    }
+}
+
+/// A card quotes its source only in short passages, such as a label or a column heading. Anything
+/// longer is put in our own words. Quote marks come in pairs, so a stray one can't hide a quote.
+#[test]
+fn a_card_quotes_its_source_only_in_short_passages() {
+    const MOST_WORDS: usize = 12;
+    let library = built_in_library();
+    for (id, _, card) in curated_cards(&library) {
+        let states = card.properties.iter().filter_map(|p| p.conditions.state.as_deref());
+        for text in card.description.as_deref().into_iter().chain(states) {
+            let parts: Vec<&str> = text.split('"').collect();
+            assert!(parts.len() % 2 == 1, "{id}: an unpaired quote mark in `{text}`");
+            for quote in parts.iter().skip(1).step_by(2) {
+                let words = quote.split_whitespace().count();
+                assert!(words <= MOST_WORDS, "{id}: a {words}-word quote: \"{quote}\"");
+            }
+        }
+    }
+}
+
+/// The list and the folder agree: each file in `assets/materials/curated/` is listed once, in
+/// order, under its own id, with its own contents.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_curated_list_names_every_file_in_its_folder() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials/curated");
+    let mut files: Vec<String> =
+        std::fs::read_dir(&dir).map_or_else(|_| Vec::new(), |d| d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect());
+    files.sort_unstable();
+    let listed: Vec<&str> = curated::CURATED.iter().map(|(file, _)| *file).collect();
+    assert_eq!(listed, files.iter().map(String::as_str).collect::<Vec<_>>(), "sorted, once each");
+    for (file, json) in curated::CURATED {
+        assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), *json, "{file}");
+        let id = serde_json::from_str::<Value>(json).unwrap()["id"].as_str().map(|id| format!("{id}.json"));
+        assert_eq!(id.as_deref(), Some(*file), "a curated file is named after its id");
+    }
 }
 
 /// A link inside a place is never followed: a library can't reach files outside it.
