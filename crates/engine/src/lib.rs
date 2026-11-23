@@ -23,6 +23,7 @@ pub mod crash;
 pub mod crash_share;
 #[cfg(not(target_arch = "wasm32"))]
 mod crash_symbols;
+pub mod display_state;
 pub mod drawing_balloon_paper;
 pub mod drawing_dimension_paper;
 pub mod drawing_hardware_callout;
@@ -8318,6 +8319,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         named_selections,
         home_view,
         saved_sections,
+        display_states,
         notes,
         annotations,
         welds,
@@ -8384,6 +8386,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *browser_groups == b.browser_groups
         && *timeline_groups == b.timeline_groups
         && *browser_order == b.browser_order
+        && *display_states == b.display_states
         && *named_views == b.named_views
         && *named_selections == b.named_selections
         && *home_view == b.home_view

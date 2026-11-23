@@ -7181,6 +7181,10 @@ pub struct Document {
     /// orbit follow them instead of the up axis preference. None: the preference's.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "solidcraft_viewport::frame_or_none")]
     pub view_frame: Option<solidcraft_viewport::ViewFrame>,
+    /// Display states: named snapshots of what is shown and how the bodies look (no camera).
+    /// Saving, updating, renaming and deleting them are undo steps, and so is applying one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub display_states: Vec<crate::display_state::NamedDisplayState>,
     /// Notes: text anchored to points in model space, drawn as screen-facing callouts (#1631).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::notes::Note>,
@@ -7313,6 +7317,12 @@ impl Visibility {
 }
 
 impl Visibility {
+    /// A body was renamed: its hidden entry follows.
+    pub fn rename_body(&mut self, old: &str, new: &str) {
+        for b in self.hidden_bodies.iter_mut().filter(|b| *b == old) {
+            *b = new.to_string();
+        }
+    }
     /// Nothing hidden or shown one by one (the default view).
     pub fn is_empty(&self) -> bool {
         self.hidden_bodies.is_empty()
@@ -7686,6 +7696,7 @@ impl Document {
             saved_sections: Vec::new(),
             plane_extents: std::collections::BTreeMap::new(),
             view_frame: None,
+            display_states: Vec::new(),
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
@@ -7768,6 +7779,9 @@ impl Document {
             }
             if let Some(c) = self.body_components.remove(old) {
                 self.body_components.insert(new.to_string(), c);
+            }
+            for state in &mut self.display_states {
+                state.rename_body(old, new);
             }
         }
         let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
