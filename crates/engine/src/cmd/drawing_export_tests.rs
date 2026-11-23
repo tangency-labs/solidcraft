@@ -169,6 +169,14 @@ fn a_view_with_hidden_lines_exports_dashed() {
     let svg = reply["svg"].as_str().unwrap();
     assert_eq!(svg.matches("stroke-dasharray=\"3 0.75\"").count(), 7, "{svg}");
     assert_eq!(svg.as_bytes(), scene_svg(&s, sheet).as_slice());
+    // Each hidden line in the hidden lines' colour (#18989); `lines: black` keeps the one black ink.
+    let [r, g, b] = solidcraft_io::paper::SheetLines::LIGHT.hidden;
+    let hidden = format!("stroke=\"#{r:02X}{g:02X}{b:02X}\" stroke-width");
+    assert_eq!(svg.matches(&hidden).count(), 7, "{svg}");
+    let black = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "black"}))["svg"].as_str().unwrap().to_string();
+    assert_eq!((black.matches(&hidden).count(), black.matches("stroke-dasharray=\"3 0.75\"").count()), (0, 7), "{black}");
+    assert_eq!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "kinds"}))["svg"].as_str(), Some(svg));
+    assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "lines": "blue"})).contains("lines"));
 }
 
 /// A view that failed stops the export, and the refusal names it with why; a placeholder draws

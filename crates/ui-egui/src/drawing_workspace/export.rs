@@ -1,6 +1,6 @@
 //! The drawing's Export panel (Drawing Review › Output › Export): the file format (PDF, SVG, PNG or
-//! DXF), and for a PDF
-//! whether it holds the sheet shown or every sheet, one page each, then a file dialog. The file is
+//! DXF), for a PDF whether it holds the sheet shown or every sheet, one page each, and for a PDF or
+//! SVG whether each kind of line keeps its colour or every line is black, then a file dialog. The file is
 //! written by `drawing.export` off the window thread, as an agent's export is
 //! ([`crate::file_load::Kind::ExportSheet`]), so a large sheet doesn't stop the window.
 
@@ -26,6 +26,14 @@ pub(crate) struct ExportForm {
     pub(crate) format: usize,
     /// A PDF of every sheet rather than the sheet shown.
     pub(crate) all_sheets: bool,
+    /// A PDF or SVG with every line black, not each kind of line in its colour.
+    pub(crate) black_lines: bool,
+}
+
+/// Whether the format's file shows the lines' colours: a PDF or SVG does; the panel's PNG is grey
+/// and a DXF colours its lines by layer.
+fn shows_line_colours(format: &str) -> bool {
+    matches!(format, "pdf" | "svg")
 }
 
 fn tr(id: &'static str) -> &'static str {
@@ -35,11 +43,15 @@ fn tr(id: &'static str) -> &'static str {
 /// The `drawing.export` parameters for `form` on the sheet `sheet`, without the path.
 pub(crate) fn params(form: ExportForm, sheet: Option<u64>) -> Value {
     let (_, format, _) = FORMATS[form.format.min(FORMATS.len() - 1)];
-    match (format, form.all_sheets, sheet) {
+    let mut params = match (format, form.all_sheets, sheet) {
         // A PDF naming no sheet holds every sheet, in the drawing's order.
         ("pdf", true, _) | (_, _, None) => json!({"format": format}),
         (_, _, Some(sheet)) => json!({"format": format, "sheet": ids::encode(sheet)}),
+    };
+    if form.black_lines && shows_line_colours(format) {
+        params["lines"] = json!("black");
     }
+    params
 }
 
 /// The file name offered: the drawing's name, and the sheet's when only one sheet is written.
@@ -92,6 +104,13 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             let note =
                 if FORMATS[form.format.min(FORMATS.len() - 1)].1 == "dxf" { "ui.drawing_export.dxf_note" } else { "ui.drawing_export.one_sheet" };
             ui_kit::text(ui, tr(note), ui_kit::Text::Note(note));
+        }
+        if shows_line_colours(FORMATS[form.format.min(FORMATS.len() - 1)].1) {
+            let mut lines = usize::from(form.black_lines);
+            let options = [tr("ui.drawing_export.lines_kinds"), tr("ui.drawing_export.lines_black")];
+            let r = ui_kit::choice_row(ui, tr("ui.drawing_export.lines"), "drawing:export:lines", &mut lines, &options);
+            crate::scenario::publish_handle("drawing:export:lines", r.rect.center());
+            form.black_lines = lines == 1;
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -146,7 +165,7 @@ mod tests {
         h.step(&json!({"click":{"handle":"button:drawing.export"}})).unwrap();
         h.frames(4);
         assert_eq!(h.app.drawing_workspace.options, Some(super::super::Tool::Export));
-        h.app.drawing_workspace.export = Some(ExportForm { format: 0, all_sheets: true });
+        h.app.drawing_workspace.export = Some(ExportForm { format: 0, all_sheets: true, black_lines: false });
         h.frames(2);
         let dir = h.dir.clone();
         h.app.services.pick_save = Some(Box::new(move |name, extensions| {
@@ -167,10 +186,16 @@ mod tests {
     fn each_choice_names_its_sheets_and_format() {
         let sheet = Some(7);
         let id = ids::encode(7);
-        assert_eq!(params(ExportForm { format: 0, all_sheets: true }, sheet), json!({"format": "pdf"}));
-        assert_eq!(params(ExportForm { format: 0, all_sheets: false }, sheet), json!({"format": "pdf", "sheet": id}));
-        assert_eq!(params(ExportForm { format: 1, all_sheets: true }, sheet), json!({"format": "svg", "sheet": id}), "svg is one sheet");
-        assert_eq!(params(ExportForm { format: 2, all_sheets: false }, sheet), json!({"format": "png", "sheet": id}));
-        assert_eq!(params(ExportForm { format: 3, all_sheets: true }, sheet), json!({"format": "dxf", "sheet": id}), "dxf is one sheet");
+        let form = |format, all_sheets| ExportForm { format, all_sheets, black_lines: false };
+        assert_eq!(params(form(0, true), sheet), json!({"format": "pdf"}));
+        assert_eq!(params(form(0, false), sheet), json!({"format": "pdf", "sheet": id}));
+        assert_eq!(params(form(1, true), sheet), json!({"format": "svg", "sheet": id}), "svg is one sheet");
+        assert_eq!(params(form(2, false), sheet), json!({"format": "png", "sheet": id}));
+        assert_eq!(params(form(3, true), sheet), json!({"format": "dxf", "sheet": id}), "dxf is one sheet");
+        // Black lines for the files that show the lines' colours; the PNG and DXF pass it over.
+        let black = |format| params(ExportForm { black_lines: true, ..form(format, true) }, sheet);
+        assert_eq!(black(0), json!({"format": "pdf", "lines": "black"}));
+        assert_eq!(black(1), json!({"format": "svg", "sheet": id, "lines": "black"}));
+        assert_eq!((black(2), black(3)), (json!({"format": "png", "sheet": id}), json!({"format": "dxf", "sheet": id})));
     }
 }

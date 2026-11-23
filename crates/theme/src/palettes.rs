@@ -1,7 +1,7 @@
 //! Original light and dark palette values.
 use crate::{IconColors, Tokens};
 use egui::Color32;
-use solidcraft_color::AnalysisColors;
+use solidcraft_color::{AnalysisColors, SheetLines};
 
 /// The primary (`active-3`) strokes, light then dark, that the tokens share with SolidCraft's icon artwork
 /// (`crates/look/icons/design/palette.toml`, including its colour vision variants). The look crate's icon tests hold them equal.
@@ -19,6 +19,12 @@ use icon_strokes as strokes;
 
 const fn icon_primary(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+/// A drawing sheet's line colours as tokens, in [`SheetLines::all`]'s order.
+const fn sheet_lines(lines: SheetLines) -> [Color32; 4] {
+    let [hidden, centre, line, text] = lines.all();
+    [icon_primary(hidden), icon_primary(centre), icon_primary(line), icon_primary(text)]
 }
 impl Tokens {
     pub const fn light() -> Tokens {
@@ -304,6 +310,9 @@ impl Tokens {
             paper_prussian_blue_ink: Color32::from_rgb(0xD6, 0xE3, 0xEC),
             paper_dark: Color32::from_rgb(0x2B, 0x2F, 0x36),
             paper_dark_ink: Color32::from_rgb(0xD9, 0xDD, 0xE3),
+            // As the paper writers draw them (solidcraft_color::SheetLines).
+            paper_lines: sheet_lines(SheetLines::LIGHT),
+            paper_dark_lines: sheet_lines(SheetLines::DARK),
             interference: Color32::from_rgb(235, 45, 40),
             comb_envelope: Color32::from_rgb(130, 40, 175),
             comb_teeth: Color32::from_rgb(215, 105, 0),

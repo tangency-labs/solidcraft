@@ -1510,6 +1510,105 @@ fn every_sheet_colour_stands_off_the_backdrop() {
     assert_eq!(SheetColour::parse("warm"), None);
 }
 
+/// The white and dark sheets show each kind of line in its own colour (#18989); White, one ink,
+/// Blueprint and Prussian Blue show every line in their one ink, as a blueprint is.
+#[test]
+fn a_sheet_colours_its_lines_unless_it_is_one_ink() {
+    for t in [Tokens::light(), Tokens::dark()] {
+        assert_eq!(SheetColour::White.lines(&t, true), Some(t.paper_lines));
+        assert_eq!(SheetColour::Auto.lines(&t, false), Some(t.paper_lines));
+        assert_eq!(SheetColour::Auto.lines(&t, true), Some(t.paper_dark_lines));
+        for one in [SheetColour::WhiteOneInk, SheetColour::Blueprint, SheetColour::PrussianBlue] {
+            assert_eq!(one.lines(&t, false), None, "{one:?}");
+        }
+        assert_eq!(SheetColour::WhiteOneInk.paper(&t, true), SheetColour::White.paper(&t, true), "white paper, its ink");
+    }
+    assert_eq!(SheetColour::parse("white_one_ink"), Some(SheetColour::WhiteOneInk));
+}
+
+/// WCAG contrast of `a` on `b` (1 to 21).
+fn contrast(a: Color32, b: Color32) -> f64 {
+    let lin = solidcraft_color::srgb::decode8;
+    let luminance = |c: Color32| 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
+    let (hi, lo) = (luminance(a).max(luminance(b)), luminance(a).min(luminance(b)));
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Each line colour reads on its sheet in both themes: lines at least 3:1 (WCAG 1.4.11), the
+/// annotation text 4.5:1 (1.4.3).
+#[test]
+fn each_line_colour_reads_on_its_sheet() {
+    for t in [Tokens::light(), Tokens::dark()] {
+        for (paper, lines) in [(t.paper_white, t.paper_lines), (t.paper_dark, t.paper_dark_lines)] {
+            let [hidden, centre, line, text] = lines;
+            for (name, c, floor) in [("hidden", hidden, 3.0), ("centre", centre, 3.0), ("line", line, 3.0), ("text", text, 4.5)] {
+                assert!(contrast(c, paper) >= floor, "{name} {c:?} on {paper:?}: {}", contrast(c, paper));
+            }
+        }
+    }
+}
+
+/// Every colour a path or mesh in `shapes` is painted in, in paint order.
+fn painted_colours(shapes: &[egui::epaint::ClippedShape]) -> Vec<Color32> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<Color32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Path(p) => {
+                if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                    out.push(c);
+                }
+            }
+            egui::Shape::Mesh(mesh) => out.extend(mesh.vertices.iter().map(|v| v.color)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+    out
+}
+
+/// A view's hidden line, cut into dashes and by its clip, keeps its role in every piece, and a
+/// dimension's line and words theirs; each is painted in its colour, and what is lit all in the
+/// accent.
+#[test]
+fn each_kind_of_line_is_painted_in_its_colour() {
+    use solidcraft_engine::io::paper::LineRole;
+    let line = |y: f64, lengths_mm: Option<Vec<f64>>| Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(10.0, y), b: Vec2::new(90.0, y) }],
+        closed: false,
+        width_mm: 0.5,
+        pattern: lengths_mm.map(|lengths_mm| Dashes { lengths_mm, phase_mm: 0.0 }),
+    };
+    let head = Loop2::polygon(&[Vec2::new(10.0, 20.0), Vec2::new(12.0, 21.0), Vec2::new(12.0, 19.0)]);
+    let groups = vec![
+        Group { object: 1, kind: ObjectKind::View, items: vec![line(50.0, None), line(60.0, Some(vec![3.0, 1.0]))] },
+        Group { object: 2, kind: ObjectKind::Dimension, items: vec![line(20.0, None), Item::Fill { region: Region2 { outer: head, holes: vec![] } }] },
+    ];
+    // The view cut short by its clip, so its dashes are cut too.
+    let clips = vec![(1, Clip::Rect { min: Vec2::new(0.0, 0.0), max: Vec2::new(55.0, 100.0) })];
+    let scene = Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips };
+    let marks = Marks::of(&scene, 1, 0.01);
+    let roles: Vec<(u64, LineRole)> = marks.owners.iter().copied().zip(marks.roles.iter().copied()).collect();
+    let dashes = roles.iter().filter(|(owner, role)| *owner == 1 && *role == LineRole::Hidden).count();
+    assert!(dashes > 5, "the hidden line's dashes, cut at the clip: {roles:?}");
+    assert_eq!(roles.iter().filter(|(owner, _)| *owner == 1).count(), dashes + 1, "and the visible line: {roles:?}");
+    assert!(roles.iter().filter(|(owner, _)| *owner == 2).all(|(_, role)| *role == LineRole::Line), "{roles:?}");
+
+    let ctx = egui::Context::default();
+    let at = OnScreen { centre: Pos2::ZERO, target: Vec2::ZERO, scale: 10.0 };
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let [ink, hidden, centre, annotation, text] = [Color32::BLACK, Color32::RED, Color32::GREEN, Color32::BLUE, Color32::YELLOW];
+    let shapes = ctx.run_ui(egui::RawInput::default(), |ui| {
+        marks.paint(ui.painter(), &at, visible, [ink, hidden, centre, annotation, text], 1.0, &PictureTextures::default())
+    });
+    let colours = painted_colours(&shapes.shapes);
+    assert_eq!(colours.iter().filter(|c| **c == hidden).count(), dashes, "{colours:?}");
+    assert!(colours.contains(&ink) && colours.contains(&annotation) && !colours.contains(&centre) && !colours.contains(&text), "{colours:?}");
+    let accent = Color32::from_rgb(1, 2, 3);
+    let lit = ctx.run_ui(egui::RawInput::default(), |ui| marks.paint_lit(ui.painter(), &at, visible, 1.0, &PictureTextures::default(), &[1, 2], accent));
+    assert!(painted_colours(&lit.shapes).iter().all(|c| *c == accent), "what is lit is all accent");
+}
+
 fn square(at: Vec2, side: f64) -> Loop2 {
     let p = [at, at + Vec2::new(side, 0.0), at + Vec2::new(side, side), at + Vec2::new(0.0, side)];
     Loop2 { segs: (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect() }
@@ -1655,7 +1754,7 @@ fn picture_scene(source: u64, rect: Aabb2, opacity: f64, clip: Option<Clip>) -> 
 fn painted(ctx: &egui::Context, marks: &Marks, pictures: &PictureTextures) -> Vec<egui::epaint::ClippedShape> {
     let at = OnScreen { centre: Pos2::ZERO, target: Vec2::ZERO, scale: 10.0 };
     let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
-    ctx.run_ui(egui::RawInput::default(), |ui| marks.paint(ui.painter(), &at, visible, Color32::BLACK, 1.0, pictures)).shapes
+    ctx.run_ui(egui::RawInput::default(), |ui| marks.paint(ui.painter(), &at, visible, [Color32::BLACK; 5], 1.0, pictures)).shapes
 }
 
 /// Each text shape's words in `shapes`.

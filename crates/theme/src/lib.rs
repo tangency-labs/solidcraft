@@ -1253,6 +1253,10 @@ pub struct Tokens {
     pub paper_prussian_blue_ink: Color32,
     pub paper_dark: Color32,
     pub paper_dark_ink: Color32,
+    /// Each kind of line on the white and on the dark sheet (#18989): hidden, centre, dimension
+    /// line, annotation text ([`solidcraft_color::SheetLines`]). A blue sheet is its one ink.
+    pub paper_lines: [Color32; 4],
+    pub paper_dark_lines: [Color32; 4],
     /// Interference: the clash fill, before its shading.
     pub interference: Color32,
     /// Curvature Comb: the envelope through the teeth tips (purple) and the teeth, the scaled

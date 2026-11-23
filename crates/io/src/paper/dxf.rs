@@ -26,6 +26,7 @@ use crate::dxf_out::{
     DxfEntityWeight as EntityWeight, DxfFile, DxfLayerId as LayerId, DxfLinetype, DxfPath, DxfPathStyle, DxfShape,
     DxfStandardWeight as StandardWeight, path_shapes, write_dxf_file,
 };
+use super::{LineRole, dashed_role};
 use crate::{IoError, Result};
 
 /// What writing a sheet's DXF did that the scene didn't say.
@@ -57,10 +58,10 @@ enum Layer {
 }
 
 /// The layer of a stroke `width_mm` wide, dashed in `pattern` lengths, in a line group whose wide
-/// line is `wide_mm`.
+/// line is `wide_mm`. A dashed line's layer follows its role ([`dashed_role`]), as its colour does.
 fn stroke_layer(width_mm: f64, pattern: Option<usize>, wide_mm: f64) -> Layer {
-    match pattern {
-        Some(2) => Layer::Hidden,
+    match pattern.map(dashed_role) {
+        Some(LineRole::Hidden) => Layer::Hidden,
         Some(_) => Layer::Dashed,
         None if width_mm >= 0.75 * wide_mm => Layer::Visible,
         None => Layer::Thin,

@@ -27,6 +27,18 @@
     "paper_dark": "#000000",
     "paper_ink": "#000000",
     "paper_dark_ink": "#ffffff",
+    "paper_dark_lines": [
+      "#ffffff",
+      "#ffffff",
+      "#ffffff",
+      "#ffffff"
+    ],
+    "paper_lines": [
+      "#000000",
+      "#000000",
+      "#000000",
+      "#000000"
+    ],
     "bend_up": "#55ff55",
     "body": "#aa00aa",
     "body_edge": "#55ffff",

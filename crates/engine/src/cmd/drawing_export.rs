@@ -16,7 +16,7 @@ use solidcraft_doc::ids;
 use solidcraft_geom::paper::line::LineKind;
 use solidcraft_geom::paper::{GridReport, Pictures, Prepared};
 use solidcraft_io::MAX_DRAWING_BYTES;
-use solidcraft_io::paper::{DPI, PaperColour, PdfOptions, PdfPictures, PngColour, PngOptions};
+use solidcraft_io::paper::{DPI, Lines, PaperColour, PdfOptions, PdfPictures, PngColour, PngOptions};
 
 use super::CommandSpec;
 use crate::drawing_pictures::SheetPictures;
@@ -154,7 +154,7 @@ fn chosen_sheets(d: &Drawing, request: &ExportParams) -> Result<Vec<u64>> {
 /// print it at actual size.
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let request: PrintParams = crate::schema::read(PRINT, p)?;
-    let mut params = serde_json::json!({"format": "pdf"});
+    let mut params = serde_json::json!({"format": "pdf", "lines": request.lines});
     if let Some(path) = request.path {
         params["path"] = Value::String(path);
     }
@@ -182,6 +182,7 @@ fn export_into(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actu
     let sheets = chosen_sheets(&d, &request)?;
     let sheet = sheets[0];
     let paper: Option<PaperColour> = request.paper.into();
+    let lines: Lines = request.lines.into();
     let png = match request.format {
         ExportFormat::Svg => None,
         ExportFormat::Pdf => {
@@ -256,7 +257,7 @@ fn export_into(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actu
             let sources: Vec<&dyn Pictures> = pictures.iter().map(|p| p as &dyn Pictures).collect();
             let options = PdfOptions { title: Some(d.name.clone()).filter(|name| !name.is_empty()), output_time: None, layers: true, actual_size };
             let (pdf, reports) =
-                solidcraft_io::paper::paper_pdf_pages_with(&scenes, &options, Some(PdfPictures { pages: &sources, dpi: DEFAULT_DPI }))
+                solidcraft_io::paper::paper_pdf_pages_with(&scenes, &options, lines, Some(PdfPictures { pages: &sources, dpi: DEFAULT_DPI }))
                     .map_err(|e| bad(CMD, e.to_string()))?;
             let mut grid = GridReport::default();
             for report in reports {
@@ -266,14 +267,16 @@ fn export_into(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, actu
             (pdf, grid, None)
         }
         (_, None) => {
-            let (svg, grid) = solidcraft_io::paper::paper_svg_on(prepared, paper, &pictures[0], DEFAULT_DPI).map_err(|e| bad(CMD, e.to_string()))?;
+            let (svg, grid) =
+                solidcraft_io::paper::paper_svg_on(prepared, paper, lines, &pictures[0], DEFAULT_DPI).map_err(|e| bad(CMD, e.to_string()))?;
             (svg, grid, None)
         }
         (_, Some(options)) => {
             // Bounded only for the reply: a file may be as large as the sheet needs.
             let limit = if request.path.is_some() { usize::MAX } else { MAX_DRAWING_BYTES };
             let mut held = Held { bytes: Vec::new(), limit };
-            let written = solidcraft_io::paper::paper_png(prepared, options, &pictures[0], &mut held).map_err(|e| bad(CMD, e.to_string()))?;
+            let written =
+                solidcraft_io::paper::paper_png_with(prepared, options, lines, &pictures[0], &mut held).map_err(|e| bad(CMD, e.to_string()))?;
             (held.bytes, written.grid, Some(written.pixels))
         }
     };
