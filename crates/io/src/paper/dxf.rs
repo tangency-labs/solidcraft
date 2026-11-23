@@ -22,11 +22,11 @@
 use solidcore_record::Seg2;
 use solidcraft_geom::paper::{Item, Prepared};
 
+use super::{LineRole, dashed_role};
 use crate::dxf_out::{
     DxfEntityWeight as EntityWeight, DxfFile, DxfLayerId as LayerId, DxfLinetype, DxfPath, DxfPathStyle, DxfShape,
     DxfStandardWeight as StandardWeight, path_shapes, write_dxf_file,
 };
-use super::{LineRole, dashed_role};
 use crate::{IoError, Result};
 
 /// What writing a sheet's DXF did that the scene didn't say.

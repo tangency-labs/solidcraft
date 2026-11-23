@@ -1377,11 +1377,14 @@ fn sheet_colour_is_screen_only() {
         let (stage, paper) = stage_and_paper(paper, t.viewport_top);
         assert_eq!((&p["stage"], &p["paper"]), (&json!(hex(stage)), &json!(hex(paper))), "{colour:?}");
         assert_eq!(p["ink"], json!(hex(ink)), "{colour:?}");
-        seen.push(p["paper"].clone());
+        seen.push((colour, p["paper"].clone()));
         assert_eq!(svg(&mut h), first, "{colour:?}");
     }
-    assert_ne!(seen[1], seen[2], "White and Blueprint differ");
-    assert_ne!(seen[2], seen[3], "Blueprint and Prussian Blue differ");
+    // By name, not by place in `ALL`: a colour added to the list must not shift what is compared.
+    let paper = |c: SheetColour| seen.iter().find(|(s, _)| *s == c).map(|(_, p)| p.clone());
+    assert_eq!(paper(SheetColour::White), paper(SheetColour::WhiteOneInk), "White in one ink is on the same white paper");
+    assert_ne!(paper(SheetColour::White), paper(SheetColour::Blueprint), "White and Blueprint differ");
+    assert_ne!(paper(SheetColour::Blueprint), paper(SheetColour::PrussianBlue), "Blueprint and Prussian Blue differ");
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, undo));
     let bad = h.call("ui.prefs", json!({"drawing_sheet_colour": "blue"}));
     assert_eq!(bad["ok"], false, "{bad}");
@@ -1582,7 +1585,11 @@ fn each_kind_of_line_is_painted_in_its_colour() {
     let head = Loop2::polygon(&[Vec2::new(10.0, 20.0), Vec2::new(12.0, 21.0), Vec2::new(12.0, 19.0)]);
     let groups = vec![
         Group { object: 1, kind: ObjectKind::View, items: vec![line(50.0, None), line(60.0, Some(vec![3.0, 1.0]))] },
-        Group { object: 2, kind: ObjectKind::Dimension, items: vec![line(20.0, None), Item::Fill { region: Region2 { outer: head, holes: vec![] } }] },
+        Group {
+            object: 2,
+            kind: ObjectKind::Dimension,
+            items: vec![line(20.0, None), Item::Fill { region: Region2 { outer: head, holes: vec![] } }],
+        },
     ];
     // The view cut short by its clip, so its dashes are cut too.
     let clips = vec![(1, Clip::Rect { min: Vec2::new(0.0, 0.0), max: Vec2::new(55.0, 100.0) })];
@@ -1605,7 +1612,8 @@ fn each_kind_of_line_is_painted_in_its_colour() {
     assert_eq!(colours.iter().filter(|c| **c == hidden).count(), dashes, "{colours:?}");
     assert!(colours.contains(&ink) && colours.contains(&annotation) && !colours.contains(&centre) && !colours.contains(&text), "{colours:?}");
     let accent = Color32::from_rgb(1, 2, 3);
-    let lit = ctx.run_ui(egui::RawInput::default(), |ui| marks.paint_lit(ui.painter(), &at, visible, 1.0, &PictureTextures::default(), &[1, 2], accent));
+    let lit =
+        ctx.run_ui(egui::RawInput::default(), |ui| marks.paint_lit(ui.painter(), &at, visible, 1.0, &PictureTextures::default(), &[1, 2], accent));
     assert!(painted_colours(&lit.shapes).iter().all(|c| *c == accent), "what is lit is all accent");
 }
 

@@ -51,9 +51,9 @@ use solidcraft_geom::paper::{
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_geom::prelude::*;
 
-use super::{Lines, TEN_NANOMETRES, line_role, push_mm};
 use super::flatten::{seg, vec};
 use super::png::{BAND_BYTES, PICTURE_DPI, ask};
+use super::{Lines, TEN_NANOMETRES, line_role, push_mm};
 use crate::{IoError, MAX_DRAWING_BYTES, Result};
 
 /// How far an arc's cubics may stray from the arc, rounding onto the grid included.

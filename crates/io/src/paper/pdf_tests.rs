@@ -368,7 +368,10 @@ fn each_kind_of_line_is_stroked_in_its_colour() {
     let line = |y: f64, pattern: Option<Dashes>| stroke(vec![Seg2::Line { a: p(10.0, y), b: p(100.0, y) }], false, 0.35, pattern);
     let hidden = Some(Dashes { lengths_mm: vec![4.2, 1.05], phase_mm: 0.0 });
     let view = vec![line(10.0, None), line(20.0, hidden), line(30.0, None)];
-    let groups = vec![Group { object: 1, kind: ObjectKind::View, items: view }, Group { object: 2, kind: ObjectKind::Dimension, items: vec![line(40.0, None)] }];
+    let groups = vec![
+        Group { object: 1, kind: ObjectKind::View, items: view },
+        Group { object: 2, kind: ObjectKind::Dimension, items: vec![line(40.0, None)] },
+    ];
     let sheet = Scene::new(p(210.0, 297.0), groups);
     let colours = |lines| {
         let bytes = paper_pdf_pages_with(&[sheet.prepare().unwrap()], &NONE, lines, None).unwrap().0;

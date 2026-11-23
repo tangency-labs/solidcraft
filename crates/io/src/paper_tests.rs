@@ -226,7 +226,8 @@ fn a_blue_export_is_one_ink_whatever_the_lines() {
         assert_eq!(on(Lines::Kinds), on(Lines::Black));
         let png = |lines| {
             let mut out = Vec::new();
-            paper_png_with(&scene.prepare().unwrap(), PngOptions { dpi: 254.0, colour: PngColour::On(paper) }, lines, &Provider::default(), &mut out).unwrap();
+            paper_png_with(&scene.prepare().unwrap(), PngOptions { dpi: 254.0, colour: PngColour::On(paper) }, lines, &Provider::default(), &mut out)
+                .unwrap();
             out
         };
         assert_eq!(png(Lines::Kinds), png(Lines::Black));

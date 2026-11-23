@@ -271,7 +271,8 @@ fn a_watched_sheet_png_reports_its_rows_and_stops_when_cancelled() {
     let run = |after| {
         let watch = std::sync::Arc::new(Stop { reports: Default::default(), after });
         let mut out = Vec::new();
-        let written = solidcraft_kernel::watch::watching(watch.clone(), || write(&prepared, options, Lines::Kinds, &NoPictures, &mut out, 3 * 200 * 4));
+        let written =
+            solidcraft_kernel::watch::watching(watch.clone(), || write(&prepared, options, Lines::Kinds, &NoPictures, &mut out, 3 * 200 * 4));
         let reports = watch.reports.lock().unwrap().clone();
         (written.map(|_| out), reports)
     };
