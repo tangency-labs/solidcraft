@@ -142,7 +142,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
     .output(output_schema_for::<SnapshotResult>)
     .params(concat!(
         "view?: front (default), back, top, bottom, left, right, iso (= iso_front_right), iso_front_left, iso_back_right, iso_back_left, or {direction, up, origin?}; ",
-        "scale?: \"paper:model\" such as \"1:2\" (default: the largest ISO 5455 scale that fits the sheet's drawing area); ",
+        "scale?: \"paper:model\" such as \"1:2\" (default: the largest ISO 5455 scale at which it keeps the room two rows of dimensions take to the sheet's drawing border); ",
         "position_mm?: [x, y] for the view's centre on the sheet (default the sheet's centre); ",
         "sheet?: {size: {standard: a3} or {custom: {sides_mm: [w, h]}}, orientation?: landscape|portrait, dpi?: 25..2400} (default A3 landscape, 300 dpi); ",
         "visual_style?, reference_style?: visible (default), visible_hidden or shaded (drawn as a picture, without its own lines, and not with scene; shaded_visible and shaded_visible_hidden aren't supported yet); ",
@@ -227,7 +227,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "sheet: id or name; ",
             "view?: as drawing.view.snapshot's (front by default); ",
-            "scale?: \"paper:model\" (default: the largest ISO 5455 preset at which it lies inside the sheet's drawing space and off its title block, centred where it goes, or 1:1 with nothing to measure; saved either way); ",
+            "scale?: \"paper:model\" (default: the largest ISO 5455 preset at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block, centred where it goes, or 1:1 with nothing to measure; saved either way); ",
             "position_mm?: [x, y] for its centre (default the sheet's centre); ",
             "visual_style?, reference_style?, reference_hides_model?, reference_shown_percent?, tangent_edges?, source?: {occurrences: [[ids…]]}, hide?: [[ids…]] (as drawing.view.snapshot's), exploded?: \"assembled\" (default) or an exploded view of the design by its name or id, pose?: \"designed\" (default), [{joint: id or name, values: [as joint.drive takes them]}] or {study: id or name, step: a whole step of its timeline}, configuration?: \"active\" (default) or a row of the design's configuration table by its name or id: settings it sets itself (each left out follows the default) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?: [it, when its boundary leaves the sheet's drawing space or lies over its title block]}. A view of the drawing's design. One undo step; ",
             "a view of another configuration evaluates a copy of the design; ",
@@ -284,7 +284,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "sheet: id or name; ",
             "body?: a sheet-metal body's name (default the last one made); ",
-            "scale?: \"paper:model\" (default: the largest ISO 5455 preset at which it lies inside the sheet's drawing space and off its title block; saved either way); ",
+            "scale?: \"paper:model\" (default: the largest ISO 5455 preset at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block; saved either way); ",
             "position_mm?: [x, y] for its centre (default the sheet's centre); ",
             "turn?: 0 (default), 90, 180 or 270 degrees counter-clockwise → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?}. The flat pattern as sheet.flat_pattern reports it: its outlines and cut-outs as visible lines, bends up as chain lines (long dash, dot) and bends down as double-chain lines (long dash, two dots), narrow. Refused as sheet.flat_pattern refuses the body. One undo step; ",
             "no model is evaluated.",
@@ -1796,9 +1796,8 @@ fn gaps_for(grid: &Grid, room: Room, edge: f64) -> Option<([f64; 3], [f64; 3])> 
     if !(slack_x >= 0.0 && slack_y >= 0.0) {
         return None;
     }
-    let Some(block) = room.block else { return Some((share(free_x), share(free_y))) };
-    let clear = block.inflated(edge);
-    let (low, left) = (block.center().y < space.center().y, block.center().x < space.center().x);
+    let Some(clear) = room.inset(edge).block else { return Some((share(free_x), share(free_y))) };
+    let (low, left) = (clear.center().y < space.center().y, clear.center().x < space.center().x);
     // The gaps with the views pressed to the low (left or bottom) side or the high side: `edge` there, `r * edge`
     // between, and the slack on the far side.
     let pressed = |slack: f64, to_low: bool| if to_low { [edge, r * edge, edge + slack] } else { [edge + slack, r * edge, edge] };
@@ -2057,10 +2056,12 @@ fn direction(basis: &Plane) -> ViewResult {
 }
 
 /// The largest preset scale at which what a view shows (model mm), placed by the middle of its model at
-/// `position`, lies where `room` says: the room inside the drawing border is twice the distance from
-/// the position to the nearer side, each way, for the box round the model's middle that holds what
-/// shows; that box at a smaller preset, if need be, is off the title block.
+/// `position`, keeps the room its dimensions take ([`BAND_MM`]) to `room`'s border and title block: the
+/// room inside the border, a band in, is twice the distance from the position to the nearer side, each way,
+/// for the box round the model's middle that holds what shows; that box at a smaller preset, if need be, is
+/// a band off the title block.
 fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, cmd: &str) -> Result<Scale> {
+    let room = room.inset(BAND_MM);
     let border = room.space;
     let off = shown.center() - extents.model.center();
     let size = shown.size() + Vec2::new(off.x.abs(), off.y.abs()) * 2.0;
@@ -2074,11 +2075,11 @@ fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, cmd: &str) -
     largest.and_then(|largest| PRESETS.iter().copied().filter(|s| s.factor() <= largest.factor()).find(clear)).ok_or_else(|| {
         let name = |s: Option<&Scale>| s.map(|s| s.to_string()).unwrap_or_default();
         let presets = format!("from {} to {}", name(PRESETS.first()), name(PRESETS.last()));
-        let off_block = if room.block.is_some() { ", off its title block," } else { "" };
+        let off_block = if room.block.is_some() { " and title block" } else { "" };
         bad(
             cmd,
             format!(
-                "the view fits the sheet's drawing area{off_block} at no preset scale {presets} here: give a scale, a position or a larger sheet"
+                "the view fits the sheet's drawing area, {BAND_MM} mm from its border{off_block}, at no preset scale {presets} here: give a scale, a position or a larger sheet"
             ),
         )
     })

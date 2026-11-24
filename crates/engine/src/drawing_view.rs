@@ -872,6 +872,12 @@ impl Room {
         let space = self.space.inflated(EPS);
         space.contains(boundary.min) && space.contains(boundary.max) && self.clear_of_block(boundary)
     }
+
+    /// The room that keeps `by` from this one's border and block: the space pulled in by `by` on every side and
+    /// the block grown by `by`. A view this room holds is `by` clear of both.
+    pub fn inset(&self, by: f64) -> Room {
+        Room { space: self.space.inflated(-by), block: self.block.map(|block| block.inflated(by)) }
+    }
 }
 
 /// Whether a view `placed` on `sheet` isn't where its [`Room`] says: [`outside`]'s rule.

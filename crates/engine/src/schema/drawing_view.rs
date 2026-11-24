@@ -180,7 +180,7 @@ impl JsonSchema for ScaleParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ws = super::types::whitespace_class();
         json_schema!({
-            "description": "The scale as paper:model text, such as \"1:2\" or \"5:1\", from 1:100000 to 1000:1; spaces round each number are ignored. When not given, the largest ISO 5455 scale at which the view fits the sheet's drawing area.",
+            "description": "The scale as paper:model text, such as \"1:2\" or \"5:1\", from 1:100000 to 1000:1; spaces round each number are ignored. When not given, the largest ISO 5455 scale at which the view keeps the room two rows of dimensions take to the sheet's drawing border and title block.",
             "type": "string",
             "pattern": format!("^[{ws}]*[0-9]+(\\.[0-9]+)?[{ws}]*:[{ws}]*[0-9]+(\\.[0-9]+)?[{ws}]*$")
         })
@@ -965,8 +965,8 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
-    /// Its scale (when not given, the largest preset at which it lies inside the sheet's drawing
-    /// space, or 1:1 with nothing to measure); saved either way.
+    /// Its scale (when not given, the largest preset at which it keeps the room two rows of dimensions
+    /// take to the sheet's drawing border and title block, or 1:1 with nothing to measure); saved either way.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
@@ -1069,8 +1069,8 @@ pub struct FlatParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub body: Option<String>,
-    /// Its scale (when not given, the largest preset at which it lies inside the sheet's drawing
-    /// space); saved either way.
+    /// Its scale (when not given, the largest preset at which it keeps the room two rows of dimensions
+    /// take to the sheet's drawing border and title block); saved either way.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,

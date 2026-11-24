@@ -732,9 +732,9 @@ fn a_base_view_fits_what_its_percent_shows() {
     }
 }
 
-/// A 100 mm square view at the A3 sheet's middle would be 2:1 (200 mm across, 277 mm of room).
-/// A block in any corner reaching into that box brings it to 1:1, one whose side only meets it leaves
-/// it, one under the middle fits nothing, whatever preset, and no block is what the border alone says.
+/// A 100 mm square view at the A3 sheet's middle would be 2:1 (200 mm across, 234 mm of room a band in).
+/// A block in any corner coming within a band of that box brings it to 1:1, one exactly a band from it
+/// leaves it, one under the middle fits nothing, whatever preset, and no block is what the border alone says.
 #[test]
 fn a_fitted_view_keeps_off_a_block_in_any_corner() {
     let model = Aabb2 { min: Vec2::ZERO, max: Vec2::new(100.0, 100.0) };
@@ -749,12 +749,12 @@ fn a_fitted_view_keeps_off_a_block_in_any_corner() {
     for block in corners {
         assert_eq!(scaled(block).unwrap(), "1:1", "{block:?}");
     }
-    assert_eq!(scaled(at(230.0, 10.0, 410.0, 48.5)).unwrap(), "2:1", "a side on the box's is clear");
-    assert_eq!(scaled(at(310.0, 10.0, 410.0, 287.0)).unwrap(), "2:1", "a side on the box's is clear");
+    assert_eq!(scaled(at(230.0, 10.0, 410.0, 48.5 - BAND_MM)).unwrap(), "2:1", "a band below the box is clear");
+    assert_eq!(scaled(at(310.0 + BAND_MM, 10.0, 410.0, 287.0)).unwrap(), "2:1", "a band beside the box is clear");
     // The drawing space's whole, and past it: nothing is clear of them.
     for block in [at(20.0, 10.0, 410.0, 287.0), at(0.0, 0.0, 420.0, 297.0), at(200.0, 140.0, 220.0, 150.0)] {
         let refusal = scaled(block).unwrap_err().to_string();
-        assert!(refusal.contains("off its title block, at no preset scale from 50:1 to 1:10000"), "{refusal}");
+        assert!(refusal.contains("21.5 mm from its border and title block, at no preset scale from 50:1 to 1:10000"), "{refusal}");
     }
     // A view of a point has no box to keep off anything clear of the middle.
     let point = Aabb2 { min: Vec2::ZERO, max: Vec2::ZERO };
@@ -762,7 +762,7 @@ fn a_fitted_view_keeps_off_a_block_in_any_corner() {
     assert_eq!(fit(&dot, point, middle, Room { space, block: corners[0] }, BASE).unwrap().to_string(), "50:1");
 }
 
-/// With no block the fit is what the border alone gives, scale for scale, at every size and place.
+/// With no block the fit is what the border alone gives, a band in, scale for scale, at every size and place.
 #[test]
 fn a_fit_with_no_block_is_the_borders() {
     let space = Aabb2 { min: Vec2::new(20.0, 10.0), max: Vec2::new(410.0, 287.0) };
@@ -773,28 +773,30 @@ fn a_fit_with_no_block_is_the_borders() {
         let extents = Extents { model, error_mm: 0.0, bodies: 1 };
         let at = Vec2::new(x, y);
         let got = fit(&extents, model, at, Room { space, block: None }, BASE).ok();
-        let within = Vec2::new(2.0 * (at.x - space.min.x).min(space.max.x - at.x), 2.0 * (at.y - space.min.y).min(space.max.y - at.y));
+        let inner = space.inflated(-BAND_MM);
+        let within = Vec2::new(2.0 * (at.x - inner.min.x).min(inner.max.x - at.x), 2.0 * (at.y - inner.min.y).min(inner.max.y - at.y));
         assert_eq!(got, Scale::fit(model.size(), within), "{w} x {h} at {at:?}");
     }
 }
 
 /// The base view on a real sheet, its built-in block 180 x 61 mm on the border's lower-right corner
-/// (230 to 410 across, 10 to 71 up): at 2:1 the 100 x 20 view at (210, 82) would reach down to 62, so
-/// it is 1:1, and listed as nothing. Over the block no scale will do, and that says so; with a scale
-/// given it goes there and is listed, as ever. A sheet with no block fits as the border says, however
-/// small, and a block the paper can't hold is refused where it's set.
+/// (230 to 410 across, 10 to 71 up): at 2:1 the 100 x 20 view at (210, 110) would reach down to 90, within
+/// a band of the block, so it is 1:1, and listed as nothing. Over the block no scale will do, and that says
+/// so; with a scale given it goes there and is listed, as ever. A sheet with no block fits as the border
+/// says, a band in; one too small for a band fits nothing; and a block the paper can't hold is refused
+/// where it's set.
 #[test]
 fn a_base_view_fits_around_the_sheets_block() {
     let mut s = block_drawing();
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"}));
-    let (off, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [210, 82]}));
+    let (off, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [210, 110]}));
     assert_eq!(off["scale"]["text"], "1:1", "{off}");
-    assert_box(&off, [160.0, 72.0], [260.0, 92.0]);
+    assert_box(&off, [160.0, 100.0], [260.0, 120.0]);
     assert!(off.get("outside").is_none(), "{off}");
     let (roomy, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [210, 148.5]}));
     assert_eq!(roomy["scale"]["text"], "2:1", "{roomy}");
     let refusal = create_refused(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [320, 35]}));
-    assert!(refusal.contains("off its title block, at no preset scale"), "{refusal}");
+    assert!(refusal.contains("21.5 mm from its border and title block, at no preset scale"), "{refusal}");
     let (given, over) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [320, 35], "scale": "1:1"}));
     assert_eq!(outside(&given).1, [over]);
 
@@ -804,15 +806,36 @@ fn a_base_view_fits_around_the_sheets_block() {
         s.execute(BASE, &json!({"sheet": "Sheet 1", "position_mm": at}))
     };
     let free = bare(&mut s, [420.0, 297.0], [320.0, 35.0]).unwrap();
-    assert_eq!(free["scale"]["text"], "1:1", "the border's room: 180 x 50 mm: {free}");
-    let tiny = bare(&mut s, [45.0, 30.0], [22.5, 15.0]).unwrap();
-    assert_eq!(tiny["scale"]["text"], "1:5", "25 x 10 mm of room: {tiny}");
-    let past = bare(&mut s, [45.0, 30.0], [0.0, 15.0]).unwrap_err().to_string();
-    assert!(past.contains("drawing area at no preset scale"), "{past}");
+    assert_eq!(free["scale"]["text"], "1:5", "the border's room a band in: 137 x 7 mm: {free}");
+    let tiny = bare(&mut s, [45.0, 30.0], [22.5, 15.0]).unwrap_err().to_string();
+    assert!(tiny.contains("drawing area, 21.5 mm from its border, at no preset scale"), "25 x 10 mm of room has none a band in: {tiny}");
     let mut big = solidcraft_geom::title_block::default_block();
     big.size_mm = Vec2::new(5000.0, 49.0);
     let refused = s.execute("drawing.sheet.set", &json!({"sheet": "Sheet 1", "title_block": big})).unwrap_err().to_string();
     assert!(refused.contains("a title block"), "{refused}");
+}
+
+/// A fitted view keeps one band of room for its dimensions ([`BAND_MM`]) to the border and to the title block,
+/// and the scale is picked after that room: the 100 x 20 front view 110 mm from the left border would fit the
+/// border at 2:1 (200 of 220 mm) but not a band clear of it (177 mm), so it is 1:1; over the built-in block,
+/// its middle a band and 15 mm above the block's top, 2:1 would reach 5 mm into the band (20 mm below the
+/// middle), so it is 1:1 there too. The snapshot fits the same way.
+#[test]
+fn a_fitted_view_keeps_a_band_to_the_border_and_the_block() {
+    let mut s = block_drawing();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"}));
+    let d = s.drawing(BASE).unwrap();
+    let room = Room::on(crate::drawing_view::sheet(d, d.sheets[0].id, BASE).unwrap(), BASE).unwrap();
+    let (space, block) = (room.space, room.block.unwrap());
+    let by_the_border = [space.min.x + 110.0, 148.5];
+    for at in [by_the_border, [270.0, block.max.y + BAND_MM + 15.0]] {
+        let (made, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": at}));
+        assert_eq!((made["scale"]["text"].as_str(), made["scale"]["fitted"].as_bool()), (Some("1:1"), Some(true)), "{made}");
+        let b = Aabb2 { min: point(&made["boundary_mm"]["min"]), max: point(&made["boundary_mm"]["max"]) };
+        assert!(to_edges(&b, &space) >= BAND_MM - 1e-6 && apart(&b, &block) >= BAND_MM - 1e-6, "{at:?}: {b:?}");
+    }
+    let snapped = snap(&mut s, json!({"position_mm": by_the_border}));
+    assert_eq!(snapped["scale"]["text"], "1:1", "{snapped}");
 }
 
 /// What view creation refuses, each with the drawing and the undo steps unchanged: no drawing, a
@@ -974,8 +997,8 @@ fn a_blocks_boundary_in_each_view_is_its_size_at_the_scale() {
     assert_eq!(iso["view"]["named"], "iso_front_right");
 }
 
-/// With no scale the view takes the largest preset scale that fits the sheet's drawing border,
-/// centred on the sheet: the 100 x 20 front view on A3 landscape at 2:1 (5:1 would be 500 mm
+/// With no scale the view takes the largest preset scale at which it keeps a band of room to the sheet's
+/// drawing border, centred on the sheet: the 100 x 20 front view on A3 landscape at 2:1 (5:1 would be 500 mm
 /// wide), boundary 110..310 x 128.5..168.5. A scale given is used as it is, even when it overhangs.
 #[test]
 fn without_a_scale_the_view_fits_and_centres_on_its_sheet() {
@@ -985,9 +1008,9 @@ fn without_a_scale_the_view_fits_and_centres_on_its_sheet() {
     assert!((point(&v["boundary_mm"]["min"]) - Vec2::new(110.0, 128.5)).len() < EPS, "{v}");
     assert!((point(&v["boundary_mm"]["max"]) - Vec2::new(310.0, 168.5)).len() < EPS, "{v}");
     let a4 = snap(&mut s, json!({"sheet": {"size": {"standard": "a4"}, "orientation": "portrait"}}));
-    assert_eq!(a4["scale"]["text"], "1:1", "A4 portrait has 95 mm to the border each side: 190 mm of room, so 2:1 (200 mm) doesn't fit");
+    assert_eq!(a4["scale"]["text"], "1:1", "A4 portrait has 95 mm to the border each side: 147 mm of room a band in, so 2:1 (200 mm) doesn't fit");
     let near_the_left = snap(&mut s, json!({"position_mm": [80, 148.5]}));
-    assert_eq!(near_the_left["scale"]["text"], "1:1", "70 mm to the left border: 140 mm of room");
+    assert_eq!(near_the_left["scale"]["text"], "1:2", "70 mm to the left border: 97 mm of room a band in, so 1:1 (100 mm) doesn't fit");
     let overhanging = snap(&mut s, json!({"scale": "5:1"}));
     assert!((boundary(&overhanging).0 - Vec2::new(500.0, 100.0)).len() < EPS);
     let off_the_border = refused(&mut s, json!({"position_mm": [5, 148.5]}));
