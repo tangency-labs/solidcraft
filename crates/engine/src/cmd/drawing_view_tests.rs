@@ -207,8 +207,8 @@ fn an_edit_is_one_undo_step_and_names_its_followers() {
 /// back in. An edit that changes no size or place lists nothing.
 /// Standard views: the main view, its top view above and its right view to the right of it in third
 /// angle (below and to the left in first), lined up with it, and an isometric view in the corner
-/// between, at the largest preset at which all of them fit, a gap apart; one undo step. A scale too
-/// large lists the views that leave the sheet; a bad gap is refused.
+/// between, at the largest preset at which all of them fit with room for dimensions between them; one
+/// undo step. A scale too large lists the views that leave the sheet; a bad gap is refused.
 #[test]
 fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     let mut s = block();
@@ -224,8 +224,8 @@ fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     let (main, top, right, iso) = (view(&mut s, "view"), view(&mut s, "top"), view(&mut s, "right"), view(&mut s, "iso"));
     let min = |v: &Value| point(&v["boundary_mm"]["min"]);
     let max = |v: &Value| point(&v["boundary_mm"]["max"]);
-    assert!((min(&top).y - max(&main).y - 20.0).abs() < 1e-6, "top view 20 mm above: {top}");
-    assert!((min(&right).x - max(&main).x - 20.0).abs() < 1e-6, "right view 20 mm to the right: {right}");
+    assert!(min(&top).y - max(&main).y >= 2.0 * BAND_MM - 1e-6, "top view two bands above: {top}");
+    assert!(min(&right).x - max(&main).x >= 2.0 * BAND_MM - 1e-6, "right view two bands to the right: {right}");
     assert!((boundary(&top).1.x - boundary(&main).1.x).abs() < 1e-6 && (boundary(&right).1.y - boundary(&main).1.y).abs() < 1e-6, "lined up");
     assert!(min(&iso).x > max(&main).x && min(&iso).y > max(&main).y, "the iso view in the corner between: {iso}");
     assert_eq!((top["kind"].clone(), top["side"].clone(), right["side"].clone()), (json!("projected"), json!("above"), json!("right")));
@@ -240,8 +240,8 @@ fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     assert!(reply.get("iso").is_none(), "{reply}");
     let view = |s: &mut Session, key: &str| inspect_view(s, ids::decode(reply[key].as_str().unwrap()).unwrap());
     let (main, top, right) = (view(&mut first, "view"), view(&mut first, "top"), view(&mut first, "right"));
-    assert!((min(&main).y - max(&top).y - 10.0).abs() < 1e-6, "top view 10 mm below: {top}");
-    assert!((min(&main).x - max(&right).x - 10.0).abs() < 1e-6, "right view 10 mm to the left: {right}");
+    assert!(min(&main).y - max(&top).y >= 20.0 - 1e-6, "top view at least twice gap_mm below: {top}");
+    assert!(min(&main).x - max(&right).x >= 20.0 - 1e-6, "right view at least twice gap_mm to the left: {right}");
     // A scale too large leaves the sheet, and says so; a gap out of range is refused.
     let huge = run(&mut first, STANDARD, json!({"sheet": "Sheet 1", "scale": "10:1"}));
     assert_eq!(huge["scale"]["fitted"], false);
@@ -249,6 +249,140 @@ fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     for gap in [-1.0, 1000.5, 1e308] {
         let e = first.execute(STANDARD, &json!({"sheet": "Sheet 1", "gap_mm": gap})).unwrap_err().to_string();
         assert!(e.contains("gap_mm"), "{gap}: {e}");
+    }
+}
+
+/// The standard views' boundaries on their sheet (main, top, right, then the isometric view when there is
+/// one), and the room they keep clear of.
+fn standard_boxes(s: &mut Session, reply: &Value) -> (Vec<Aabb2>, Room) {
+    let ids = ["view", "top", "right", "iso"].into_iter().filter_map(|key| reply[key].as_str()).map(|id| ids::decode(id).unwrap());
+    let boxes = ids.map(|id| inspect_view(s, id)).map(|v| Aabb2 { min: point(&v["boundary_mm"]["min"]), max: point(&v["boundary_mm"]["max"]) });
+    let boxes = boxes.collect();
+    let d = s.drawing(STANDARD).unwrap();
+    (boxes, Room::on(crate::drawing_view::sheet(d, d.sheets[0].id, STANDARD).unwrap(), STANDARD).unwrap())
+}
+
+/// How far apart two boxes are: the larger of their gaps across and up, negative when they overlap.
+fn apart(a: &Aabb2, b: &Aabb2) -> f64 {
+    (b.min.x - a.max.x).max(a.min.x - b.max.x).max(b.min.y - a.max.y).max(a.min.y - b.max.y)
+}
+
+/// The least gap from `b` to the edges of `space`, from inside.
+fn to_edges(b: &Aabb2, space: &Aabb2) -> f64 {
+    (b.min.x - space.min.x).min(space.max.x - b.max.x).min(b.min.y - space.min.y).min(space.max.y - b.max.y)
+}
+
+/// Standard views keep the room two rows of dimensions take ([`BAND_MM`]) to the border and the title
+/// block, and twice that between them, where two views' dimensions meet. Where the room is tight the gap
+/// between is exactly twice the edge gap. The same in first angle, and with a `gap_mm` of its own.
+#[test]
+fn standard_views_keep_twice_the_edge_gap_between_them() {
+    for (projection, gap) in [("third", None), ("first", None), ("third", Some(10.0))] {
+        let mut s = block();
+        run(&mut s, "drawing.create", json!({"projection": projection}));
+        let mut p = json!({"sheet": "Sheet 1"});
+        if let Some(gap) = gap {
+            p["gap_mm"] = json!(gap);
+        }
+        let reply = run(&mut s, STANDARD, p);
+        let (b, room) = standard_boxes(&mut s, &reply);
+        let (floor, block) = (gap.unwrap_or(BAND_MM), room.block.unwrap());
+        let edge = b.iter().map(|v| to_edges(v, &room.space).min(apart(v, &block))).fold(f64::INFINITY, f64::min);
+        let (main_top, main_right) = (apart(&b[0], &b[1]), apart(&b[0], &b[2]));
+        let case = format!("{projection} {gap:?}: edge {edge}, main-top {main_top}, main-right {main_right}");
+        assert!(edge >= floor - 1e-6, "{case}");
+        assert!(main_top >= 2.0 * floor - 1e-6 && main_right >= 2.0 * floor - 1e-6, "{case}");
+        assert!((main_top.min(main_right) - 2.0 * edge).abs() < 1e-6, "the tight gap between is twice the edge gap: {case}");
+        let iso = b[3];
+        assert!(b[..3].iter().all(|v| apart(v, &iso) >= 2.0 * edge - 1e-6), "the isometric view as far from the others: {case}");
+        if projection == "first" {
+            assert!(b[1].max.y < b[0].min.y && b[2].max.x < b[0].min.x, "top view below, right view to the left: {case}");
+        }
+    }
+}
+
+/// The scale is picked after the room between the views: a part whose views fit the next larger preset
+/// only without that room drops to the preset that keeps it.
+#[test]
+fn standard_views_drop_a_scale_only_when_the_gaps_cannot_fit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 320, "width": 150, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "drawing.create", json!({}));
+    let reply = run(&mut s, STANDARD, json!({"sheet": "Sheet 1"}));
+    let at = PRESETS.iter().position(|p| p.to_string() == reply["scale"]["text"].as_str().unwrap()).unwrap();
+    let (b, room) = standard_boxes(&mut s, &reply);
+    let now = PRESETS[at].factor();
+    let grid = |factor: f64| Grid { size: std::array::from_fn(|i| b[i].size() * (factor / now)), side_left: false, side_below: false };
+    assert!(spread(&grid(now), room, BAND_MM).is_some(), "the chosen preset keeps the gaps");
+    let larger = PRESETS[at - 1].factor();
+    assert!(spread(&grid(larger), room, BAND_MM).is_none(), "the next larger preset can't keep them");
+    assert!(spread(&grid(larger), room, 0.0).is_some(), "but it fits with no room between: the gaps chose the scale");
+}
+
+/// A grid of four views from their sizes, third angle.
+fn grid(size: [(f64, f64); 4]) -> Grid {
+    Grid { size: size.map(|(x, y)| Vec2::new(x, y)), side_left: false, side_below: false }
+}
+
+/// The same grid mirrored across, up and down or both: the side column left, the side row below.
+fn mirrored(g: &Grid, side_left: bool, side_below: bool) -> Grid {
+    Grid { size: g.size, side_left, side_below }
+}
+
+fn room(max: (f64, f64), block: Option<((f64, f64), (f64, f64))>) -> Room {
+    let corner = |(x, y): (f64, f64)| Vec2::new(x, y);
+    Room { space: Aabb2 { min: Vec2::ZERO, max: corner(max) }, block: block.map(|(min, max)| Aabb2 { min: corner(min), max: corner(max) }) }
+}
+
+/// With no title block the free room goes 1 : 2 : 1 across and up. The tight axis (up here, 120 mm
+/// spare) sets the edge gap, 30 mm; across, 220 mm spare goes 55 : 110 : 55.
+#[test]
+fn spread_shares_the_room_one_two_one() {
+    let g = grid([(100.0, 20.0), (100.0, 50.0), (50.0, 20.0), (80.0, 60.0)]);
+    let (middles, edge) = spread(&g, room((400.0, 200.0), None), 0.0).unwrap();
+    assert!((edge - 30.0).abs() < 1e-9, "{edge}");
+    let b = g.boxes(middles);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(b[0].min.x, 55.0) && near(b[2].min.x - b[0].max.x, 110.0) && near(400.0 - b[3].max.x, 55.0), "{b:?}");
+    assert!(near(b[0].min.y, 30.0) && near(b[1].min.y - b[0].max.y, 60.0) && near(200.0 - b[3].max.y, 30.0), "{b:?}");
+}
+
+/// A title block under the right view. Over a wide block the views rise clear of it; beside a tall one
+/// the right view moves left of it. Either way every view keeps the edge gap from the block. A block in any
+/// other corner, with the views mirrored to match, gives the same gaps.
+#[test]
+fn spread_keeps_the_views_clear_of_the_title_block() {
+    let g = grid([(100.0, 20.0), (100.0, 50.0), (50.0, 20.0), (80.0, 60.0)]);
+    // A low block across most of the width: raised, 15 mm higher, so the edge gap is (120 - 15) / 4.
+    // A taller block at the right: moved left, the right view's edge at 150 + 3e clears 250 - e.
+    for (((x0, y0), (x1, y1)), expected) in [(((100.0, 0.0), (400.0, 15.0)), 26.25), (((250.0, 0.0), (400.0, 40.0)), 25.0)] {
+        for (side_left, side_below) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (min_x, max_x) = if side_left { (400.0 - x1, 400.0 - x0) } else { (x0, x1) };
+            let (min_y, max_y) = if side_below { (200.0 - y1, 200.0 - y0) } else { (y0, y1) };
+            let (g, r) = (mirrored(&g, side_left, side_below), room((400.0, 200.0), Some(((min_x, min_y), (max_x, max_y)))));
+            let (middles, edge) = spread(&g, r, 0.0).unwrap();
+            let case = format!("block {:?}: edge {edge} for {expected}", r.block);
+            assert!((edge - expected).abs() < 1e-9, "{case}");
+            let block = r.block.unwrap();
+            assert!(g.boxes(middles).iter().all(|b| apart(b, &block) >= edge - 1e-9), "{case}: {:?}", g.boxes(middles));
+        }
+    }
+}
+
+/// The floor: met exactly, the views are spread; a hair over, they aren't. Hostile sizes and an empty room
+/// give nothing or a finite answer, never a panic.
+#[test]
+fn spread_meets_its_floor_and_never_panics() {
+    let g = grid([(100.0, 20.0), (100.0, 50.0), (50.0, 20.0), (80.0, 60.0)]);
+    let r = room((400.0, 200.0), Some(((250.0, 0.0), (400.0, 40.0))));
+    let (_, best) = spread(&g, r, 0.0).unwrap();
+    assert!(spread(&g, r, best).is_some() && spread(&g, r, best + 1e-6).is_none(), "{best}");
+    for size in [0.0, f64::NAN, f64::INFINITY, -1.0, 1e12, f64::MIN_POSITIVE] {
+        for r in [r, room((0.0, 0.0), None), room((400.0, 200.0), None)] {
+            if let Some((middles, edge)) = spread(&grid([(size, size); 4]), r, 0.0) {
+                assert!(edge.is_finite() && middles.iter().all(|m| m.x.is_finite() && m.y.is_finite()), "{size}: {middles:?}");
+            }
+        }
     }
 }
 

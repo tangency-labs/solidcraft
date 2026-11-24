@@ -846,12 +846,13 @@ pub struct StandardParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
-    /// The scale they are all drawn at (when not given, the largest preset at which all of them lie
-    /// inside the sheet's drawing space and off its title block); saved either way.
+    /// The scale they are all drawn at (when not given, the largest preset at which they keep `gap_mm` to the
+    /// sheet's border and title block and twice it between them); saved either way.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
-    /// The paper gap between neighbouring views, 0 to 1000 mm (20 when not given).
+    /// The least paper gap from each view to the sheet's border and title block, 0 to 1000 mm (when not given,
+    /// the room two rows of dimensions take); the views keep twice it between them.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub gap_mm: Option<f64>,

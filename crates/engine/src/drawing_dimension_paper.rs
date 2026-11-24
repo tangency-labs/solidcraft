@@ -27,8 +27,14 @@ pub(crate) const ARROW: Terminator = Terminator::Arrow { shape: ArrowShape::Fill
 pub(crate) const GAP_MM: f64 = SIZES.gap;
 /// The height of a dimension's capitals, and a note's unless it sets its own.
 pub(crate) const TEXT_MM: f64 = 3.5;
+/// The room two rows of dimensions take beside what they measure, on paper: the first row's offset, the
+/// second row's stack, and its text above its line.
+pub(crate) const BAND_MM: f64 = SIZES.offset + STACK_MM + GAP_MM + TEXT_MM;
 /// How close two points of a layout are when they are one point.
 const SAME_POINT_MM: f64 = 1e-6;
+/// How far apart a baseline set's dimension lines stand on paper: room for a 3.5 mm text and its
+/// gaps. Until the drafting profile (#4896, W09d) gives it.
+const STACK_MM: f64 = 7.0;
 
 /// One laid-out piece of a dimension: a chain has one for each of its members.
 struct Piece {

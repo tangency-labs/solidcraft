@@ -75,6 +75,7 @@ use solidcraft_io::paper::MAX_PICTURE_DPI;
 use solidcraft_render::VisualStyle;
 
 use super::CommandSpec;
+use crate::drawing_dimension_paper::BAND_MM;
 use crate::drawing_view::{
     CHORD_RANGE, Extents, LeftOut, LineRequest, Lines, NOTHING_CHOSEN, OnSheet, PreparedBodies, Room, ShownSet, Styles, Unmeasured, ViewSessions,
 };
@@ -124,8 +125,11 @@ const SECTION_CONTRACT: TypedContract<SectionParams> = TypedContract::new();
 
 const STANDARD: &str = "drawing.view.standard";
 const STANDARD_CONTRACT: TypedContract<StandardParams> = TypedContract::new();
-/// The most paper gap `drawing.view.standard` takes between views, in millimetres.
+/// The most paper gap `drawing.view.standard` takes round its views, in millimetres.
 const MAX_STANDARD_GAP_MM: f64 = 1000.0;
+/// How much wider the gaps between the standard views are than their gaps to the border and the title
+/// block: two views' dimensions meet between them, one view's beside an edge.
+const BETWEEN_PER_EDGE: f64 = 2.0;
 
 /// How far a new projected view's boundary is from its parent's, in paper millimetres, until a
 /// drawing style gives it.
@@ -324,8 +328,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "sheet: id or name; ",
             "view?: the main view's direction, as drawing.view.base takes it (front by default); ",
-            "scale?: \"paper:model\" for all of them (default: the largest ISO 5455 preset at which every one lies inside the sheet's drawing space and off its title block); ",
-            "gap_mm?: the paper gap between neighbouring views, 0 to 1000 (default 20); ",
+            "scale?: \"paper:model\" for all of them (default: the largest ISO 5455 preset at which they keep gap_mm to the sheet's border and title block and twice it between them); ",
+            "gap_mm?: the least paper gap from each view to the border and the title block, 0 to 1000 (default: the room two rows of dimensions take); views keep twice it between them, and spare room is shared out evenly; ",
             "iso?: an isometric view in the fourth corner (default true) → {view, top, right, iso?, sheet, scale: {text, factor, fitted}, outside?: [those that leave the sheet's drawing space or lie over its title block at a given scale]}. The main view as a base view, its top and right views projected from it and lined up with it on the sides the drawing's projection puts them (above and right in third angle, below and left in first), and an isometric base view in the corner between them, laid out together. One undo step; ",
             "no model is evaluated.",
         )),
@@ -1585,8 +1589,8 @@ pub(super) fn first_standard_views(s: &mut Session, drawing: &Drawing) -> Result
 }
 
 fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> Result<(Drawing, StandardResult)> {
-    let gap = request.gap_mm.unwrap_or(DEFAULT_GAP_MM);
-    if !(gap.is_finite() && (0.0..=MAX_STANDARD_GAP_MM).contains(&gap)) {
+    let floor = request.gap_mm.unwrap_or(BAND_MM);
+    if !(floor.is_finite() && (0.0..=MAX_STANDARD_GAP_MM).contains(&floor)) {
         return Err(bad(STANDARD, format!("gap_mm is 0 to {MAX_STANDARD_GAP_MM} mm")));
     }
     let (sheet, middle) = sheet_named(record, &request.sheet, STANDARD)?;
@@ -1661,38 +1665,10 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         off[i] = boundary.center() - centre;
     }
     let room = Room::on(crate::drawing_view::sheet(&staged, sheet, STANDARD)?, STANDARD)?;
-    // The group as two columns and two rows, the main view's and the sides', in the order the
-    // projection puts them: the centre each view goes to at `factor`, the group put at `anchor`.
-    let place = |factor: f64, anchor: Anchor| -> [Vec2; 4] {
-        let sized = |i: usize| size[i] * factor;
-        let (main_col, side_col) = (sized(0).x.max(sized(1).x), sized(2).x.max(sized(3).x));
-        let (main_row, side_row) = (sized(0).y.max(sized(2).y), sized(1).y.max(sized(3).y));
-        let min = anchor.corner(room.space, Vec2::new(main_col + gap + side_col, main_row + gap + side_row));
-        let (main_x, side_x) = match right_side {
-            ProjectedSide::Left => (min.x + side_col + gap + main_col / 2.0, min.x + side_col / 2.0),
-            _ => (min.x + main_col / 2.0, min.x + main_col + gap + side_col / 2.0),
-        };
-        let (main_y, side_y) = match top_side {
-            ProjectedSide::Below => (min.y + side_row + gap + main_row / 2.0, min.y + side_row / 2.0),
-            _ => (min.y + main_row / 2.0, min.y + main_row + gap + side_row / 2.0),
-        };
-        // The top and right views sit the gap from the main view's row and column, whatever the
-        // isometric view beside them takes: their near edges on the gap, not centred in theirs.
-        let top_y = match top_side {
-            ProjectedSide::Below => min.y + side_row - sized(1).y / 2.0,
-            _ => min.y + main_row + gap + sized(1).y / 2.0,
-        };
-        let right_x = match right_side {
-            ProjectedSide::Left => min.x + side_col - sized(2).x / 2.0,
-            _ => min.x + main_col + gap + sized(2).x / 2.0,
-        };
-        let middles = [Vec2::new(main_x, main_y), Vec2::new(main_x, top_y), Vec2::new(right_x, main_y), Vec2::new(side_x, side_y)];
-        let mut centres = [Vec2::ZERO; 4];
-        for (i, centre) in centres.iter_mut().enumerate() {
-            *centre = middles[i] - off[i] * factor;
-        }
-        centres
-    };
+    let (side_left, side_below) = (matches!(right_side, ProjectedSide::Left), matches!(top_side, ProjectedSide::Below));
+    let grid = |factor: f64| Grid { size: size.map(|s| s * factor), side_left, side_below };
+    // Each view's centre for its boundary's middle: the boundary's middle is `off` from the centre.
+    let centres = |factor: f64, middles: [Vec2; 4]| -> [Vec2; 4] { std::array::from_fn(|i| middles[i] - off[i] * factor) };
     let holds = |staged: &Drawing| -> Result<bool> {
         for id in made {
             if !room.holds(&crate::drawing_view::on_sheet(s, staged, *id, STANDARD)?.boundary) {
@@ -1702,22 +1678,32 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         Ok(true)
     };
     let (scale, chosen, fitted) = match request.scale {
-        Some(scale) => (scale.0, stage(views(scale.0, place(scale.0.factor(), Anchor::Middle)))?, false),
+        Some(scale) => {
+            let (factor, grid) = (scale.0.factor(), grid(scale.0.factor()));
+            // A given scale that leaves no room at all is centred, as far apart as asked; `outside` lists it.
+            let middles = spread(&grid, room, 0.0).map_or_else(|| grid.centred(room.space, floor * BETWEEN_PER_EDGE), |(middles, _)| middles);
+            (scale.0, stage(views(scale.0, centres(factor, middles)))?, false)
+        }
         None => {
             let mut found = None;
-            'scales: for scale in PRESETS.iter().copied() {
-                for anchor in [Anchor::Middle, Anchor::TopLeft, Anchor::TopRight, Anchor::BottomLeft] {
-                    // A place past the record's limits at a large scale isn't one that fits.
-                    let Ok(staged) = stage(views(scale, place(scale.factor(), anchor))) else { continue };
-                    if holds(&staged)? {
-                        found = Some((scale, staged));
-                        break 'scales;
-                    }
+            for scale in PRESETS.iter().copied() {
+                let factor = scale.factor();
+                let Some((middles, _)) = spread(&grid(factor), room, floor) else { continue };
+                // A place past the record's limits at a large scale isn't one that fits.
+                let Ok(staged) = stage(views(scale, centres(factor, middles))) else { continue };
+                if holds(&staged)? {
+                    found = Some((scale, staged));
+                    break;
                 }
             }
             let (scale, staged) = found.ok_or_else(|| {
                 let presets = format!("from {} to {}", PRESETS.first().map(Scale::to_string).unwrap_or_default(), PRESETS.last().map(Scale::to_string).unwrap_or_default());
-                bad(STANDARD, format!("the views fit the sheet's drawing area, off its title block, at no preset scale {presets}: give a scale, a smaller gap or a larger sheet"))
+                bad(
+                    STANDARD,
+                    format!(
+                        "the views fit the sheet's drawing area, {floor} mm from its border and title block and twice that apart, at no preset scale {presets}: give a scale, a smaller gap_mm or a larger sheet"
+                    ),
+                )
             })?;
             (scale, staged, true)
         }
@@ -1736,24 +1722,131 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
     Ok((chosen, reply))
 }
 
-/// Where the group of standard views is anchored in the sheet's drawing space.
-#[derive(Clone, Copy)]
-enum Anchor {
-    Middle,
-    TopLeft,
-    TopRight,
-    BottomLeft,
+/// The standard views at one scale: each one's boundary size on paper, in the order main, top, right and
+/// isometric, and the sides the drawing's projection puts the top and right views on. They sit in two
+/// columns and two rows: the main view's and the sides'.
+struct Grid {
+    size: [Vec2; 4],
+    /// The side column (the right view's) is left of the main view's: first angle.
+    side_left: bool,
+    /// The side row (the top view's) is below the main view's: first angle.
+    side_below: bool,
 }
 
-impl Anchor {
-    fn corner(self, space: Aabb2, total: Vec2) -> Vec2 {
-        match self {
-            Self::Middle => space.center() - total * 0.5,
-            Self::TopLeft => Vec2::new(space.min.x, space.max.y - total.y),
-            Self::TopRight => Vec2::new(space.max.x - total.x, space.max.y - total.y),
-            Self::BottomLeft => space.min,
+impl Grid {
+    /// The main column's and the side column's widths.
+    fn widths(&self) -> (f64, f64) {
+        (self.size[0].x.max(self.size[1].x), self.size[2].x.max(self.size[3].x))
+    }
+
+    /// The main row's and the side row's heights.
+    fn heights(&self) -> (f64, f64) {
+        (self.size[0].y.max(self.size[2].y), self.size[1].y.max(self.size[3].y))
+    }
+
+    /// The columns' widths, left to right.
+    fn cols(&self) -> [f64; 2] {
+        let (main, side) = self.widths();
+        if self.side_left { [side, main] } else { [main, side] }
+    }
+
+    /// The rows' heights, bottom to top.
+    fn rows(&self) -> [f64; 2] {
+        let (main, side) = self.heights();
+        if self.side_below { [side, main] } else { [main, side] }
+    }
+
+    /// Each view's boundary middle with the gaps `gx` (left, between, right) and `gy` (bottom, between, top)
+    /// from `origin`. The top and right views sit on the gap next to the main view, whatever the isometric
+    /// view beside them takes; the isometric view sits in the middle of its corner.
+    fn middles(&self, origin: Vec2, gx: [f64; 3], gy: [f64; 3]) -> [Vec2; 4] {
+        let ((main_col, side_col), (main_row, side_row)) = (self.widths(), self.heights());
+        let (x0, y0) = (origin.x + gx[0], origin.y + gy[0]);
+        let (x1, y1) = (x0 + self.cols()[0] + gx[1], y0 + self.rows()[0] + gy[1]);
+        let (main_x0, side_x0) = if self.side_left { (x1, x0) } else { (x0, x1) };
+        let (main_y0, side_y0) = if self.side_below { (y1, y0) } else { (y0, y1) };
+        let main = Vec2::new(main_x0 + main_col / 2.0, main_y0 + main_row / 2.0);
+        let top_y = if self.side_below { side_y0 + side_row - self.size[1].y / 2.0 } else { side_y0 + self.size[1].y / 2.0 };
+        let right_x = if self.side_left { side_x0 + side_col - self.size[2].x / 2.0 } else { side_x0 + self.size[2].x / 2.0 };
+        [main, Vec2::new(main.x, top_y), Vec2::new(right_x, main.y), Vec2::new(side_x0 + side_col / 2.0, side_y0 + side_row / 2.0)]
+    }
+
+    /// Each view's boundary for its middle.
+    fn boxes(&self, middles: [Vec2; 4]) -> [Aabb2; 4] {
+        std::array::from_fn(|i| Aabb2 { min: middles[i] - self.size[i] / 2.0, max: middles[i] + self.size[i] / 2.0 })
+    }
+
+    /// The views centred in `space`, `between` apart: where a given scale that fits nowhere puts them.
+    fn centred(&self, space: Aabb2, between: f64) -> [Vec2; 4] {
+        let total = Vec2::new(self.cols().iter().sum::<f64>() + between, self.rows().iter().sum::<f64>() + between);
+        self.middles(space.center() - total / 2.0, [0.0, between, 0.0], [0.0, between, 0.0])
+    }
+}
+
+/// The gaps (columns left to right, rows bottom to top) that keep `edge` from every view to `room`'s border
+/// and title block and `BETWEEN_PER_EDGE` times it between the views, with the spare room shared out in the
+/// same proportion; `None` when no gaps do. The views level with the title block move up or down away from
+/// it until they clear it, or, when they can't, sideways away from it.
+fn gaps_for(grid: &Grid, room: Room, edge: f64) -> Option<([f64; 3], [f64; 3])> {
+    let r = BETWEEN_PER_EDGE;
+    let share = |free: f64| -> [f64; 3] { [free / (2.0 + r), free * r / (2.0 + r), free / (2.0 + r)] };
+    let space = room.space;
+    let (free_x, free_y) = (space.size().x - grid.cols().iter().sum::<f64>(), space.size().y - grid.rows().iter().sum::<f64>());
+    let (slack_x, slack_y) = (free_x - (2.0 + r) * edge, free_y - (2.0 + r) * edge);
+    if !(slack_x >= 0.0 && slack_y >= 0.0) {
+        return None;
+    }
+    let Some(block) = room.block else { return Some((share(free_x), share(free_y))) };
+    let clear = block.inflated(edge);
+    let (low, left) = (block.center().y < space.center().y, block.center().x < space.center().x);
+    // The gaps with the views pressed to the low (left or bottom) side or the high side: `edge` there, `r * edge`
+    // between, and the slack on the far side.
+    let pressed = |slack: f64, to_low: bool| if to_low { [edge, r * edge, edge + slack] } else { [edge + slack, r * edge, edge] };
+    // The gaps with at least `near` on the low or the high side, and the rest shared r : 1 between and beyond.
+    let settled = |free: f64, near: f64, at_low: bool| {
+        let near = share(free)[0].max(near);
+        let rest = free - near;
+        if at_low { [near, rest * r / (1.0 + r), rest / (1.0 + r)] } else { [rest / (1.0 + r), rest * r / (1.0 + r), near] }
+    };
+    let drawn = |b: &&Aabb2| b.size().x > 0.0 && b.size().y > 0.0;
+    // Up or down: pressed to the block's side, the gap there grows until every view level with it clears it.
+    let boxes = grid.boxes(grid.middles(space.min, share(free_x), pressed(slack_y, low)));
+    let across = boxes.iter().filter(drawn).filter(|b| b.max.x > clear.min.x && b.min.x < clear.max.x);
+    let short = across.map(|b| if low { clear.max.y - b.min.y } else { b.max.y - clear.min.y }).fold(0.0, f64::max);
+    if short <= slack_y {
+        return Some((share(free_x), settled(free_y, edge + short, low)));
+    }
+    // Or sideways: pressed away from the block, the gaps away from it grow only while every view level with it
+    // still clears it.
+    let boxes = grid.boxes(grid.middles(space.min, pressed(slack_x, !left), share(free_y)));
+    let up = boxes.iter().filter(drawn).filter(|b| b.max.y > clear.min.y && b.min.y < clear.max.y);
+    let past = up.map(|b| if left { clear.max.x - b.min.x } else { b.max.x - clear.min.x }).fold(f64::NEG_INFINITY, f64::max);
+    (past <= 0.0).then(|| {
+        let far = share(free_x)[0].min(edge - past / (1.0 + r));
+        let near = free_x - (1.0 + r) * far;
+        let gx = if left { [near, r * far, far] } else { [far, r * far, near] };
+        (gx, share(free_y))
+    })
+}
+
+/// The largest edge gap [`gaps_for`] can keep, and each view's boundary middle with it; `None` when it is
+/// under `floor`. The gap is found by halving: a larger gap fits only where a smaller one does.
+fn spread(grid: &Grid, room: Room, floor: f64) -> Option<([Vec2; 4], f64)> {
+    let (mut fits, mut too_big) = (0.0, room.space.size().x.min(room.space.size().y));
+    gaps_for(grid, room, fits)?;
+    for _ in 0..50 {
+        let mid = (fits + too_big) / 2.0;
+        if gaps_for(grid, room, mid).is_some() {
+            fits = mid;
+        } else {
+            too_big = mid;
         }
     }
+    if fits < floor {
+        return None;
+    }
+    let (gx, gy) = gaps_for(grid, room, fits)?;
+    Some((grid.middles(room.space.min, gx, gy), fits))
 }
 
 fn flat(s: &mut Session, p: &Value) -> Result<Value> {
