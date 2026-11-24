@@ -302,7 +302,14 @@ impl Brep {
     /// and by `second` on the other, with bevelled corners (setbacks measured at each edge's
     /// midpoint).
     pub fn chamfer_sides(&self, edges: &[[f64; 3]], tolerance: f64, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Brep> {
-        if edges.is_empty() || edges.len() > MAX_POINTS {
+        self.chamfer_sides_each(edges, tolerance, distance, second, &[first])
+    }
+
+    /// [`Self::chamfer_sides`] with one direction in `first` for every edge, or one per point of
+    /// `edges`: each edge's `distance` is back along the face whose outward normal leans most
+    /// along its own direction, so that a face's normal there names that face.
+    pub fn chamfer_sides_each(&self, edges: &[[f64; 3]], tolerance: f64, distance: f64, second: ChamferSecond, first: &[[f64; 3]]) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS || (first.len() != 1 && first.len() != edges.len()) {
             return Err(Error::Argument);
         }
         let r = core::blend::chamfer_sides(self.core(), edges, tolerance, distance, second, first).map(Brep::made_core);
@@ -310,6 +317,10 @@ impl Brep {
             let second = match second {
                 ChamferSecond::Distance(d) => json!({"distance": d}),
                 ChamferSecond::Angle(a) => json!({"angle": a}),
+            };
+            let first = match first {
+                [one] => json!(one),
+                each => json!(each),
             };
             json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distance": distance, "second": second, "first": first})
         });

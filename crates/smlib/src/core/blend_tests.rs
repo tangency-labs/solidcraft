@@ -228,7 +228,7 @@ fn on_core(name: &str, c: &Case) -> crate::Result<Body> {
     let tol = tolerance(name);
     match &c.op {
         Op::Blend(s, kind, points, size) => blend(&s.core(), *kind, points, &[*size], tol, &[], &[], Corners::Filled),
-        Op::Sides(s, points, d, second, first) => chamfer_sides(&s.core(), points, tol, *d, *second, *first),
+        Op::Sides(s, points, d, second, first) => chamfer_sides(&s.core(), points, tol, *d, *second, &[*first]),
         Op::Setback(s, points, size, corners, setbacks) => {
             blend(&s.core(), Blend::Round, points, &vec![*size; points.len()], tol, corners, setbacks, Corners::Filled)
         }
@@ -328,7 +328,7 @@ fn cornered_variable_fillet_builds_and_chamfer_pick_reports_no_match() {
         // 1 to 2 and back to 1: a corner at the middle.
         let bent = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 2.0, 1.0]).map(|_| ());
         // A pick that fails still says so first.
-        let far = chamfer_sides(&b, &[[100.0; 3]], TOL, 2.0, ChamferSecond::Distance(3.0), [0.0, 0.0, 1.0]).err();
+        let far = chamfer_sides(&b, &[[100.0; 3]], TOL, 2.0, ChamferSecond::Distance(3.0), &[[0.0, 0.0, 1.0]]).err();
         (bent, far)
     });
     assert_eq!(r.0, Ok(()));
@@ -450,7 +450,7 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
 fn a_distance_angle_chamfer_with_equal_setbacks_too_large_names_its_distance() {
     const RIB: Shape = Shape::Box([0.0; 3], [40.0, 4.0, 20.0]);
     const TOP: [[f64; 3]; 2] = [[20.0, 0.0, 20.0], [20.0, 4.0, 20.0]];
-    let sides = |d: f64| chamfer_sides(&RIB.core(), &TOP, TOL, d, ChamferSecond::Angle(PI / 4.0), [0.0, 0.0, 1.0]);
+    let sides = |d: f64| chamfer_sides(&RIB.core(), &TOP, TOL, d, ChamferSecond::Angle(PI / 4.0), &[[0.0, 0.0, 1.0]]);
     let e = timed("angle_fit", move || sides(3.0).map(|_| ()).unwrap_err());
     let Error::TooLarge { size, kind: crate::FitKind::Distance, at: Some(_), why: Some(crate::RoomReason::BandsOverlap), .. } = e else {
         panic!("{e:?}")
@@ -1000,8 +1000,8 @@ fn hostile_arguments_are_refused() {
     assert_eq!(fillet_variable(&b, TOP_FRONT, TOL, [0.0; 3], 1, &[0.0, 1.0], &[1.0, 2.0]).err(), Some(Error::Argument));
     // A radius that pinches to nothing inside the edge.
     assert_eq!(fillet_variable(&b, TOP_FRONT, TOL, [0.0; 3], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 0.0, 1.0]).err(), Some(Error::Unsupported));
-    assert_eq!(chamfer_sides(&b, &[TOP_FRONT], TOL, 1.0, ChamferSecond::Angle(4.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
-    assert_eq!(chamfer_sides(&b, &[TOP_FRONT], TOL, 1.0, ChamferSecond::Distance(1.0), [0.0; 3]).err(), Some(Error::Argument));
+    assert_eq!(chamfer_sides(&b, &[TOP_FRONT], TOL, 1.0, ChamferSecond::Angle(4.0), &[[0.0, 0.0, 1.0]]).err(), Some(Error::Argument));
+    assert_eq!(chamfer_sides(&b, &[TOP_FRONT], TOL, 1.0, ChamferSecond::Distance(1.0), &[[0.0; 3]]).err(), Some(Error::Argument));
 }
 
 /// A setback longer than an edge at its corner leaves no room, before any blend is made.
@@ -1038,7 +1038,7 @@ fn the_first_distance_goes_on_the_face_along_first() {
     for (first, top, front) in [([0.0, 0.0, 1.0], 2.0, 3.0), ([0.0, -1.0, 0.0], 3.0, 2.0)] {
         let r = timed("sides_first", move || {
             let b = BLOCK.core();
-            chamfer_sides(&b, &[TOP_FRONT], TOL, 2.0, ChamferSecond::Distance(3.0), first).and_then(|c| super::mass_properties(&c, 1e-8))
+            chamfer_sides(&b, &[TOP_FRONT], TOL, 2.0, ChamferSecond::Distance(3.0), &[first]).and_then(|c| super::mass_properties(&c, 1e-8))
         });
         let m = r.unwrap_or_else(|e| panic!("{first:?}: {e}"));
         let cut = 15.0 * top * front;

@@ -84,15 +84,10 @@ pub(crate) fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body
     imp::blend(body, "chamfer", Kind::Chamfer, edges, &vec![distance; edges.len()])
 }
 
-/// A chamfer `d1` back along the face facing up most (down most with `flip`), the other side by
-/// `side` ([`crate::chamfer_sides`]).
-pub(crate) fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, flip: bool) -> Result<Body> {
-    imp::sides(body, edges, d1, side, flip)
-}
-
-/// [`chamfer_sides`] with `d1` back along the face whose outward normal at the middle of its edge
-/// leans most along `first` (the first of the edge's two faces where they lean alike).
-pub(crate) fn chamfer_sides_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, first: Vec3) -> Result<Body> {
+/// A chamfer `d1` back along the face whose outward normal at the middle of its edge leans most
+/// along `first` (one direction for all, or one per pick; the first of the edge's two faces where
+/// they lean alike), the other side by `side` ([`crate::chamfer_sides`]).
+pub(crate) fn chamfer_sides_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, first: &[Vec3]) -> Result<Body> {
     imp::sides_along(body, edges, d1, side, first)
 }
 
@@ -399,11 +394,12 @@ mod imp {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn sides(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, flip: bool) -> Result<Body> {
-        sides_along(body, edges, d1, side, Vec3::new(0.0, 0.0, if flip { -1.0 } else { 1.0 }))
+        sides_along(body, edges, d1, side, &[crate::blend::up(flip)])
     }
 
-    pub(super) fn sides_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, first: Vec3) -> Result<Body> {
+    pub(super) fn sides_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, first: &[Vec3]) -> Result<Body> {
         body.require_brep("chamfer")?;
         sizes_ok("chamfer", &vec![d1; edges.len()])?;
         let picked = resolve(body, edges)?;
@@ -413,7 +409,8 @@ mod imp {
             crate::ChamferSide::Angle(a) => ChamferSecond::Angle(a),
         };
         let tol = pick_tolerance(body);
-        run(body, "chamfer", &picked.edges, |b| b.chamfer_sides(&picked.points, tol, d1, second, [first.x, first.y, first.z]))
+        let first: Vec<[f64; 3]> = first.iter().map(|v| [v.x, v.y, v.z]).collect();
+        run(body, "chamfer", &picked.edges, |b| b.chamfer_sides_each(&picked.points, tol, d1, second, &first))
             .map_err(|e| crate::blend::with_continuation(e, next))
     }
 

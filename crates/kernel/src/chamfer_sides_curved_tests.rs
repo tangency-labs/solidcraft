@@ -240,6 +240,31 @@ fn rounded_plate_top_loop() {
     assert!(rel(volume(&out), volume(&equal)) < 1e-9);
 }
 
+/// Each edge's first face named by its own direction: the faces' normals that
+/// `chamfer_first_faces` gives build what one direction for all builds, and two edges given
+/// different faces take each its own (the top's 2 across it on one, 2 down its wall on the other).
+#[test]
+fn each_edge_takes_the_first_face_its_direction_names() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let base = volume(&b);
+    let (left, right) = (Vec3::new(0.0, 15.0, 10.0), Vec3::new(40.0, 15.0, 10.0));
+    for flip in [false, true] {
+        let first = crate::chamfer_first_faces(&b, &[left, right], flip).unwrap();
+        let each = crate::chamfer_sides_facing_carrying_face(&b, &[left, right], 2.0, ChamferSide::Distance(3.0), &first).unwrap();
+        let one = chamfer_sides(&b, &[left, right], 2.0, ChamferSide::Distance(3.0), flip).unwrap();
+        assert!(rel(volume(&each), volume(&one)) < 1e-9, "flip {flip}: {} vs {}", volume(&each), volume(&one));
+    }
+    let out = crate::chamfer_sides_facing_carrying_face(&b, &[left, right], 2.0, ChamferSide::Distance(3.0), &[Vec3::Z, Vec3::X]).unwrap();
+    sound(&out);
+    // Two triangles 2 × 3 along 30 mm edges, whichever way round.
+    assert!(rel(volume(&out), base - 2.0 * 30.0 * 3.0) < 1e-9, "{} vs {}", volume(&out), base - 180.0);
+    let on = |p: Vec3| out.face_at_point(p).unwrap().is_some();
+    // The left edge: 2 across the top, 3 down the wall.
+    assert!(on(Vec3::new(2.5, 15.0, 10.0)) && !on(Vec3::new(0.0, 15.0, 7.5)), "left: the top first");
+    // The right edge: 2 down the wall, 3 across the top.
+    assert!(!on(Vec3::new(37.5, 15.0, 10.0)) && on(Vec3::new(40.0, 15.0, 7.5)), "right: the wall first");
+}
+
 /// A smooth oval of four cubic Béziers (no lines or arcs) round the origin, 40 × 28, extruded 10.
 fn bezier_oval() -> (Body, f64) {
     let (a, b, k) = (20.0, 14.0, 0.5523);

@@ -150,7 +150,7 @@ const NO_KERNEL: [&str; 16] = [
     "start",
 ];
 
-const ANSWERING: [&str; 71] = [
+const ANSWERING: [&str; 72] = [
     "set_dump_dir",
     "current_call",
     "crash_test",
@@ -174,6 +174,7 @@ const ANSWERING: [&str; 71] = [
     "blend_setback_open",
     "fillet_variable",
     "chamfer_sides",
+    "chamfer_sides_each",
     "shell",
     "offset_faces",
     "thicken",
@@ -311,6 +312,7 @@ fn every_entry_point_answers() {
     says("blend_setback_open", a.blend_setback_open(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
     says("fillet_variable", a.fillet_variable(edge[0], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+    says("chamfer_sides_each", a.chamfer_sides_each(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("thicken", a.thicken(1.0, false));

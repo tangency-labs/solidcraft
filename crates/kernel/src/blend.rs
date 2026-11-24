@@ -829,14 +829,14 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 /// chamfer of the edges, as for [`chamfer_max_why`]: where SMLib fails a chamfer too large for
 /// the faces beside its edges inside the blend (status 1001) instead of refusing it as too large,
 /// a candidate that builds says it was its size (#18545).
-pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<FitSearch> {
+pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
     largest_that_fits(1.0, None, |scale| {
         let side = match side {
             ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
             angle => angle,
         };
-        chamfer_sides_carrying_face(body, edges, d1 * scale, side, flip)
+        chamfer_sides_facing_carrying_face(body, edges, d1 * scale, side, first)
     })
 }
 
@@ -1118,6 +1118,18 @@ pub enum ChamferSide {
 /// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
 /// (the one facing up most, the other with `flip`), the second side by distance or angle.
 pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
+    chamfer_sides_facing(body, edges, d1, side, &[up(flip)])
+}
+
+/// The direction a two-sided chamfer's first face leans most along by default: up, down with `flip`.
+pub(crate) fn up(flip: bool) -> Vec3 {
+    Vec3::new(0.0, 0.0, if flip { -1.0 } else { 1.0 })
+}
+
+/// [`chamfer_sides`] with `d1` along, per edge, the face whose outward normal leans most along
+/// `first` (one direction for every edge, or one per edge): a face's outward normal at the middle
+/// of its edge ([`chamfer_first_faces`]) names that face.
+fn chamfer_sides_facing(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "chamfer_sides");
     body.require_brep("chamfer")?;
     let ok = |x: f64| x.is_finite() && x > 1e-6 && x < 1e6;
@@ -1132,7 +1144,7 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     if edges.is_empty() || edges.len() > 1000 {
         return Err(KernelError::Invalid("select 1…1000 edges".into()));
     }
-    crate::blend_smlib::chamfer_sides(body, edges, d1, side, flip)
+    crate::blend_smlib::chamfer_sides_along(body, edges, d1, side, first)
 }
 
 /// [`chamfer`], and where SMLib refuses the equal chamfer of a single edge as too large or fails
@@ -1159,16 +1171,22 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 /// does not apply, SMLib's error.
 ///
 /// The first distance stays along the face SMLib gives it on the body itself
-/// ([`first_face_normal`]), and the angle is from that face: the body with the face carried on
+/// ([`first_face_normal_along`]), and the angle is from that face: the body with the face carried on
 /// is another body, whose edge may list its two faces the other way round, so there the chamfer
 /// is asked along that face's normal, which only that face leans along.
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    match (chamfer_sides(body, edges, d1, side, flip), edges) {
+    chamfer_sides_facing_carrying_face(body, edges, d1, side, &[up(flip)])
+}
+
+/// [`chamfer_sides_carrying_face`] with each edge's first face named by a direction, as
+/// [`chamfer_sides_facing`] takes it (one for every edge, or one per edge).
+pub fn chamfer_sides_facing_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: &[Vec3]) -> Result<Body> {
+    match (chamfer_sides_facing(body, edges, d1, side, first), edges, first) {
         // As the equal chamfer: past its face SMLib refuses it as too large, and just past the
         // largest that fits it fails it as an operation (its status 1001).
-        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_))), [pick]) => {
+        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_))), [pick], [dir]) => {
             // Deliberate: where the first face cannot be told, SMLib's refusal stands.
-            let Some(first) = first_face_normal(body, *pick, flip) else { return Err(e) };
+            let Some(first) = first_face_normal_along(body, *pick, *dir) else { return Err(e) };
             // The reach sizes only the slab the flat face is carried on as (four times the
             // body's size and the reach, each way from the edge). By an angle the second side's
             // contact may lie further than any multiple of the first distance: where it lies past
@@ -1178,11 +1196,23 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
                 ChamferSide::Distance(d2) => d1.max(d2),
                 ChamferSide::Angle(_) => d1,
             };
-            concave_overflow_round(body, *pick, reach, |carried| crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first))?
+            concave_overflow_round(body, *pick, reach, |carried| crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, &[first]))?
                 .ok_or(e)
         }
-        (plain, _) => plain,
+        (plain, _, _) => plain,
     }
+}
+
+/// Per edge `edges` take, the outward unit normal at its middle of the face [`chamfer_sides`]
+/// gives its first distance on `body` ([`first_face_normal_along`]): the directions
+/// [`chamfer_sides_facing_carrying_face`] takes for the same faces, on this body or on a moved or
+/// mirrored copy of it (moved with it). Where an edge's face cannot be told, up (down with
+/// `flip`): the direction the chamfer chooses that edge's face by anyway.
+pub fn chamfer_first_faces(body: &Body, edges: &[Vec3], flip: bool) -> Result<Vec<Vec3>> {
+    let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
+    let form = body.ops_body();
+    let told = |e: usize| form.as_deref().and_then(|(ops, order)| leaning_face_normal(ops, order, e, up(flip)));
+    Ok(picked.into_iter().map(|e| told(e).unwrap_or(up(flip))).collect())
 }
 
 /// How far apart two leans (each a unit normal's component along a unit direction) must be for
@@ -1200,27 +1230,32 @@ fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
 }
 
 /// The outward unit normal, at the middle of the edge `pick` takes, of the face [`chamfer_sides`]
-/// gives its first distance on `body`: the edge's two faces and how far each leans along up (down
-/// with `flip`) are the kernel's ([`solidcore_ops::edge_faces_along_ordered`]), for the choice
-/// ([`second_face_first`]), and so is the chosen face's normal there
-/// ([`solidcore_ops::Body::face_normal_at_edge`]).
+/// gives its first distance on `body`: the edge's two faces and how far each leans along `dir`
+/// (up, down with `flip`, or a face's own normal) are the kernel's
+/// ([`solidcore_ops::edge_faces_along_ordered`]), for the choice ([`second_face_first`]), and so
+/// is the chosen face's normal there ([`solidcore_ops::Body::face_normal_at_edge`]).
 ///
 /// `None` where the edge, its faces or the choice cannot be told (a mesh body, an edge not
 /// between two faces, leans that rounding decides), and where the two faces do not lean clearly
 /// apart along that normal ([`LEANS_APART`]), so that it would not single the face out.
-fn first_face_normal(body: &Body, pick: Vec3, flip: bool) -> Option<Vec3> {
+fn first_face_normal_along(body: &Body, pick: Vec3, dir: Vec3) -> Option<Vec3> {
     let (picked, _) = crate::blend_smlib::picked_edges(body, &[pick]).ok()?;
     let [e] = picked.as_slice() else { return None };
     let form = body.ops_body()?;
     let (ops, order) = &*form;
-    let leans = |dir: [f64; 3]| solidcore_ops::edge_faces_along_ordered(ops, order, *e, dir).ok();
-    let [(f0, l0), (f1, l1)] = leans([0.0, 0.0, if flip { -1.0 } else { 1.0 }])?;
+    leaning_face_normal(ops, order, *e, dir)
+}
+
+/// [`first_face_normal_along`] of the edge `e` (an index in `order`) of `ops`.
+fn leaning_face_normal(ops: &solidcore_ops::Body, order: &solidcore_ops::Order, e: usize, dir: Vec3) -> Option<Vec3> {
+    let leans = |dir: [f64; 3]| solidcore_ops::edge_faces_along_ordered(ops, order, e, dir).ok();
+    let [(f0, l0), (f1, l1)] = leans([dir.x, dir.y, dir.z])?;
     if f0 == f1 {
         return None;
     }
     let second = second_face_first(l0, l1)?;
     let first = if second { f1 } else { f0 };
-    let [x, y, z] = ops.face_normal_at_edge(order, *e, first).ok()?.value;
+    let [x, y, z] = ops.face_normal_at_edge(order, e, first).ok()?.value;
     let n = Vec3::new(x, y, z);
     let [(_, a), (_, b)] = leans([n.x, n.y, n.z])?;
     (a != b && second_face_first(a, b)? == second).then_some(n)
@@ -2351,9 +2386,9 @@ mod tests {
                 assert_eq!(bytes(&plain), unflipped, "{d1} {side:?}: flipped");
                 let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, side, flip).unwrap();
                 assert_eq!(bytes(&out), bytes(&plain), "{d1} {side:?} flip {flip}");
-                let first = first_face_normal(&body, BOSS_EDGE, flip).expect("the first face");
+                let first = first_face_normal_along(&body, BOSS_EDGE, up(flip)).expect("the first face");
                 assert_eq!(first, Vec3::new(0.0, -1.0, 0.0), "the plate's front face");
-                let along = crate::blend_smlib::chamfer_sides_along(&body, &[BOSS_EDGE], d1, side, first).unwrap();
+                let along = crate::blend_smlib::chamfer_sides_along(&body, &[BOSS_EDGE], d1, side, &[first]).unwrap();
                 assert_eq!(bytes(&along), bytes(&plain), "{d1} {side:?} flip {flip}: along the first face's normal");
                 if let ChamferSide::Distance(d2) = side {
                     let (p, q, area) = boss_chamfer_sides_section(d1, d2);
@@ -2416,7 +2451,7 @@ mod tests {
         let boss = Vec3::new((big * big - (yp - cy).powi(2)).sqrt() / big, (yp - cy) / big, 0.0);
         for (first, plate, along_boss) in [(Vec3::new(0.0, -1.0, 0.0), 9.0, 10.0), (boss, 10.0, 9.0)] {
             let out = concave_overflow_round(&body, BOSS_EDGE, 10.0, |carried| {
-                crate::blend_smlib::chamfer_sides_along(carried, &[BOSS_EDGE], 9.0, ChamferSide::Distance(10.0), first)
+                crate::blend_smlib::chamfer_sides_along(carried, &[BOSS_EDGE], 9.0, ChamferSide::Distance(10.0), &[first])
             })
             .expect("carried on")
             .expect("it applies");
@@ -2438,8 +2473,8 @@ mod tests {
         for edge in [Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 0.0, 15.0), Vec3::new(10.0, 20.0, 15.0), Vec3::new(0.0, 20.0, 15.0)] {
             for flip in [false, true] {
                 let plain = chamfer_sides(&body, &[edge], 2.0, ChamferSide::Distance(3.0), flip).unwrap();
-                let first = first_face_normal(&body, edge, flip).expect("the first face");
-                let along = crate::blend_smlib::chamfer_sides_along(&body, &[edge], 2.0, ChamferSide::Distance(3.0), first).unwrap();
+                let first = first_face_normal_along(&body, edge, up(flip)).expect("the first face");
+                let along = crate::blend_smlib::chamfer_sides_along(&body, &[edge], 2.0, ChamferSide::Distance(3.0), &[first]).unwrap();
                 assert_eq!(bytes(&along), bytes(&plain), "{edge:?} flip {flip}");
                 across_x += usize::from(first.x != 0.0);
             }
@@ -2523,7 +2558,7 @@ mod tests {
             let tip = 5.0 * 5.0 * sin / (15.0 - 5.0 * cos);
             let full = 20.0 * 0.5 * (5.0 * 15.0 * sin - 5.0 * tip);
             for flip in [false, true] {
-                let first = first_face_normal(&body, WALL_EDGE, flip).expect("the first face");
+                let first = first_face_normal_along(&body, WALL_EDGE, up(flip)).expect("the first face");
                 assert!(first.dist(Vec3::new(sin, -cos, 0.0)) < 1e-12, "{wedge}° flip {flip}: {first:?}");
                 assert!(matches!(chamfer_sides(&body, &[WALL_EDGE], 5.0, side, flip), Err(KernelError::TooLarge(_))), "{wedge}°");
                 let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, side, flip).unwrap_or_else(|e| panic!("{wedge}° flip {flip}: {e}"));
