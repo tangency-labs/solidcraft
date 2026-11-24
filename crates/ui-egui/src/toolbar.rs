@@ -4416,9 +4416,14 @@ mod home_tests {
                     if item.starts_with("Export") {
                         h.step(&json!({"widget": h.app.tr("ui.export_as")})).unwrap();
                     }
-                    // A same-named File navigation action is now present: target the menu row explicitly.
-                    if let Some(at) = crate::scenario::handle_at(&format!("menu:{item}")) {
-                        h.call("ui.click", json!({"x":at.x,"y":at.y}));
+                    // A same-named File navigation action is now present: target the menu row explicitly. An
+                    // export row must be found, so a menu move can't leave this test clicking nothing.
+                    match crate::scenario::handle_at(&format!("menu:{item}")) {
+                        Some(at) => {
+                            h.call("ui.click", json!({"x":at.x,"y":at.y}));
+                        }
+                        None if item.starts_with("Export") => panic!("File › Export As › {item}: no menu row to click"),
+                        None => {}
                     }
                 }),
             ));
