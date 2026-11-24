@@ -75,7 +75,7 @@ use solidcraft_io::paper::MAX_PICTURE_DPI;
 use solidcraft_render::VisualStyle;
 
 use super::CommandSpec;
-use crate::drawing_dimension_paper::BAND_MM;
+use crate::drawing_dimension_paper::{BAND_MM, ROW_MM};
 use crate::drawing_view::{
     CHORD_RANGE, Extents, LeftOut, LineRequest, Lines, NOTHING_CHOSEN, OnSheet, PreparedBodies, Room, ShownSet, Styles, Unmeasured, ViewSessions,
 };
@@ -132,7 +132,7 @@ const MAX_STANDARD_GAP_MM: f64 = 1000.0;
 const BETWEEN_PER_EDGE: f64 = 2.0;
 
 /// How far a new projected view's boundary is from its parent's, in paper millimetres, until a
-/// drawing style gives it.
+/// drawing style gives it; and how far apart the standard views go on a sheet with no room for dimensions.
 const DEFAULT_GAP_MM: f64 = 20.0;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snapshot", crate::checked!("drawing.view.snapshot", snapshot))
@@ -329,7 +329,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "sheet: id or name; ",
             "view?: the main view's direction, as drawing.view.base takes it (front by default); ",
             "scale?: \"paper:model\" for all of them (default: the largest ISO 5455 preset at which they keep gap_mm to the sheet's border and title block and twice it between them); ",
-            "gap_mm?: the least paper gap from each view to the border and the title block, 0 to 1000 (default: the room two rows of dimensions take); views keep twice it between them, and spare room is shared out evenly; ",
+            "gap_mm?: the least paper gap from each view to the border and the title block, 0 to 1000 (default: the room two rows of dimensions take, else one row's, else 20 mm between the views and none to the border, as before views kept that room); views keep twice it between them, and spare room is shared out evenly; ",
             "iso?: an isometric view in the fourth corner (default true) → {view, top, right, iso?, sheet, scale: {text, factor, fitted}, outside?: [those that leave the sheet's drawing space or lie over its title block at a given scale]}. The main view as a base view, its top and right views projected from it and lined up with it on the sides the drawing's projection puts them (above and right in third angle, below and left in first), and an isometric base view in the corner between them, laid out together. One undo step; ",
             "no model is evaluated.",
         )),
@@ -1685,15 +1685,23 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
             (scale.0, stage(views(scale.0, centres(factor, middles)))?, false)
         }
         None => {
+            // Room for two rows of dimensions where a preset keeps it. A sheet with none (A5 under the default title
+            // block) still gets its views: with room for one row, else where they went before they kept any,
+            // DEFAULT_GAP_MM apart and up to the border. That last is spread in a room grown by half the gap,
+            // kept half the gap from its edges. A caller's own gap_mm is kept or refused.
+            let before = DEFAULT_GAP_MM / BETWEEN_PER_EDGE;
+            let ladder = [(room, floor), (room, ROW_MM), (room.inset(-before), before)];
             let mut found = None;
-            for scale in PRESETS.iter().copied() {
-                let factor = scale.factor();
-                let Some((middles, _)) = spread(&grid(factor), room, floor) else { continue };
-                // A place past the record's limits at a large scale isn't one that fits.
-                let Ok(staged) = stage(views(scale, centres(factor, middles))) else { continue };
-                if holds(&staged)? {
-                    found = Some((scale, staged));
-                    break;
+            'floors: for &(on, edge) in &ladder[..if request.gap_mm.is_some() { 1 } else { ladder.len() }] {
+                for scale in PRESETS.iter().copied() {
+                    let factor = scale.factor();
+                    let Some((middles, _)) = spread(&grid(factor), on, edge) else { continue };
+                    // A place past the record's limits at a large scale isn't one that fits.
+                    let Ok(staged) = stage(views(scale, centres(factor, middles))) else { continue };
+                    if holds(&staged)? {
+                        found = Some((scale, staged));
+                        break 'floors;
+                    }
                 }
             }
             let (scale, staged) = found.ok_or_else(|| {

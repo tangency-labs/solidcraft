@@ -852,7 +852,8 @@ pub struct StandardParams {
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
     /// The least paper gap from each view to the sheet's border and title block, 0 to 1000 mm (when not given,
-    /// the room two rows of dimensions take); the views keep twice it between them.
+    /// the room two rows of dimensions take, else one row's, else 20 mm between the views and none to the
+    /// border); the views keep twice it between them.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub gap_mm: Option<f64>,

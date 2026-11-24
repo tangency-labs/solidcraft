@@ -319,6 +319,23 @@ fn standard_views_drop_a_scale_only_when_the_gaps_cannot_fit() {
     assert!(spread(&grid(larger), room, 0.0).is_some(), "but it fits with no room between: the gaps chose the scale");
 }
 
+/// On A5 the default title block is as wide as the drawing space, and no preset keeps two rows of dimensions
+/// round the views. They are still placed, with room for one row; a caller's own `gap_mm` is refused instead.
+#[test]
+fn standard_views_on_a_sheet_too_small_for_the_band_keep_one_row() {
+    let a5 = json!({"first_sheet_paper": {"size": {"standard": "a5"}, "orientation": "landscape"}});
+    let mut s = block();
+    run(&mut s, "drawing.create", a5.clone());
+    let reply = run(&mut s, STANDARD, json!({"sheet": "Sheet 1"}));
+    let (b, room) = standard_boxes(&mut s, &reply);
+    let edge = b.iter().map(|v| to_edges(v, &room.space).min(apart(v, &room.block.unwrap()))).fold(f64::INFINITY, f64::min);
+    assert!((ROW_MM - 1e-6..BAND_MM).contains(&edge), "one row, not two: edge {edge}, scale {}", reply["scale"]["text"]);
+    assert!(b.iter().all(|v| room.holds(v)), "{b:?}");
+    let mut s = block();
+    run(&mut s, "drawing.create", a5);
+    assert!(s.execute(STANDARD, &json!({"sheet": "Sheet 1", "gap_mm": BAND_MM})).is_err(), "a given gap_mm is kept or refused");
+}
+
 /// A grid of four views from their sizes, third angle.
 fn grid(size: [(f64, f64); 4]) -> Grid {
     Grid { size: size.map(|(x, y)| Vec2::new(x, y)), side_left: false, side_below: false }
