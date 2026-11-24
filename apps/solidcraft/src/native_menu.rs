@@ -7,8 +7,8 @@
 //! `edit.undo` and `edit.redo`. The other entries' ids are defined here: `ui.file.new`,
 //! `ui.file.new_drawing`, `ui.file.open`, `ui.file.open_recent {path}`, `ui.file.clear_recent`, `ui.file.save`,
 //! `ui.file.save_as`, `ui.file.save_json`, `ui.file.export {format}`,
-//! `ui.file.export_mesh {format}`. Menus are `menu.file`, `menu.file.recent`, `menu.edit`,
-//! `menu.window` and `menu.help`.
+//! `ui.file.export_mesh {format}`. Menus are `menu.file`, `menu.file.recent`, `menu.file.export`,
+//! `menu.edit`, `menu.window` and `menu.help`.
 //!
 //! The menu bar itself is macOS's; the entries and their ids build everywhere, so their tests run
 //! on every system.
@@ -35,7 +35,10 @@ const INSERTS: [(&str, FileAction); 3] = [
     ("Insert Design", FileAction::Command("component.insert_design")),
 ];
 
-/// File > Export entries.
+/// The Export As submenu, which holds the export entries as the in-window File menu does (#18472).
+const EXPORT_MENU: &str = "menu.file.export";
+
+/// File > Export As entries.
 const EXPORTS: [(&str, FileAction); 8] = [
     ("Export STL\u{2026}", FileAction::ExportMesh("stl")),
     ("Export 3MF\u{2026}", FileAction::ExportMesh("3mf")),
@@ -177,7 +180,7 @@ fn menu_bar(app: &SolveApp, recent: &[String]) -> MenuBar {
         item(app.tr("cmd.file.verify"), &FileAction::VerifySignature),
         Item::sep(),
     ]);
-    file.extend(EXPORTS.iter().map(|(label, action)| item(app.tr_label(label), action)));
+    file.push(submenu(EXPORT_MENU, app.tr("ui.export_as"), EXPORTS.iter().map(|(label, action)| item(app.tr_label(label), action)).collect()));
     file.extend([Item::sep(), item(app.tr_label("Design Properties"), &DESIGN_PROPERTIES)]);
     let edit = vec![item(app.tr("ui.undo"), &FileAction::Undo), item(app.tr("ui.redo"), &FileAction::Redo)];
     let window = vec![item(app.tr_label("Agent Chat"), &FileAction::AgentChat)];
@@ -293,6 +296,7 @@ mod tests {
             ("solid.nothing", None),
             (OPEN_RECENT, None),
             (RECENT, None),
+            (EXPORT_MENU, None),
             (native_menu::WINDOW, None),
         ] {
             assert_eq!(entry_of(id, params.as_ref()), None, "{id} {params:?}");
@@ -353,6 +357,22 @@ mod tests {
             assert!(entry_of(&item.id, item.params.as_ref()).is_some(), "`{}` {:?} runs nothing", item.id, item.params);
         }
         assert!(bar.menus.iter().all(|m| m.id.starts_with("menu.")), "menu ids are never actions");
+    }
+
+    /// #18472: the export entries share one Export As submenu, as in the in-window File menu, so
+    /// the File menu's top level has none of them.
+    #[test]
+    fn the_file_menu_keeps_its_exports_in_one_export_as_submenu() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let bar = menu_bar(&app, &[]);
+        let file = bar.menus.iter().find(|m| m.id == "menu.file").expect("a File menu");
+        let exports: Vec<&Item> = file.children.iter().filter(|i| i.id == EXPORT_MENU).collect();
+        assert_eq!(exports.len(), 1, "one Export As submenu");
+        assert_eq!(exports[0].label, app.tr("ui.export_as"));
+        let inside: Vec<Option<Entry>> = exports[0].children.iter().map(|i| entry_of(&i.id, i.params.as_ref())).collect();
+        assert_eq!(inside, Vec::from(EXPORTS.map(|(_, a)| Some(Entry::File(a)))));
+        let is_export = |i: &Item| EXPORTS.iter().any(|(_, a)| id_of(a) == (i.id.clone(), i.params.clone()));
+        assert!(!file.children.iter().any(is_export), "no export entry on the File menu's top level");
     }
 
     /// The entries whose ids are control actions do over the control channel what they do in
