@@ -3813,7 +3813,7 @@ pub enum FileRow {
         item: FileItem,
         tip: Option<String>,
     },
-    /// A submenu of rows (Open Recent).
+    /// A submenu of rows (Open Recent, Export As), opening beside its row on hover.
     Sub {
         label: String,
         rows: Vec<FileRow>,
@@ -3857,7 +3857,10 @@ fn file_rows(ui: &mut egui::Ui, rows: &[FileRow], chosen: &mut Option<String>, i
                 }
             }
             FileRow::Sub { label, rows } => {
-                crate::Menu::button(ui, label, |ui| file_rows(ui, rows, chosen, true));
+                // A full-width row whose flyout opens beside it on hover and waits a moment for
+                // the pointer crossing a neighbouring row on its way in (#6657).
+                let row = crate::MenuItem { submenu: true, ..crate::MenuItem::new(label, label, "") };
+                crate::Menu::item_button(ui, &row, |ui| file_rows(ui, rows, chosen, true));
             }
             FileRow::Separator => {
                 ui.separator();

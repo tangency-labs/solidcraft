@@ -3818,6 +3818,40 @@ mod header_report_tests {
         assert!(top.iter().any(|id| id == "drawing.print"), "Drawing Print stays on the top level: {top:?}");
     }
 
+    /// #18472: Export As is a full-width row that opens its formats beside the File menu when the
+    /// pointer reaches it. A path down to a lower format crosses Design Properties first; the
+    /// flyout waits a moment there, as the context menu's flyouts do (#6657), so it is still open
+    /// when the pointer arrives. Resting on Design Properties closes it, and the File menu stays.
+    #[test]
+    fn file_menu_export_as_opens_beside_its_row_and_stays_open_on_the_way_in() {
+        use crate::scenario::rect_of;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
+        h.frames(2);
+        let export_as = format!("menu:{}", h.app.tr("ui.export_as"));
+        let properties = format!("menu:{}…", h.app.tr_label("Design Properties"));
+        let obj = format!("menu:{}", h.app.tr_label("Export OBJ…"));
+        h.step(&json!({"move":{"handle": export_as}})).unwrap();
+        h.frames(2);
+        let row = rect_of(&export_as).unwrap();
+        let flyout = rect_of(&obj).expect("hovering Export As opens its formats");
+        assert!(flyout.left() >= row.right(), "the formats open beside the row: {row:?}, {flyout:?}");
+        assert_eq!(row.width(), rect_of(&properties).unwrap().width(), "Export As is as wide as the other rows");
+        h.step(&json!({"move":{"handle": properties}})).unwrap();
+        h.frames(2);
+        assert!(rect_of(&obj).is_some(), "crossing Design Properties on the way keeps the formats open");
+        h.step(&json!({"move":{"handle": obj}})).unwrap();
+        h.frames(30);
+        assert!(rect_of(&obj).is_some(), "the formats stay open while the pointer is on them");
+        h.step(&json!({"move":{"handle": properties}})).unwrap();
+        h.frames(30);
+        assert!(rect_of(&obj).is_none(), "resting on Design Properties closes the formats");
+        assert!(rect_of(&export_as).is_some(), "the File menu itself stays open");
+    }
+
     /// File › New Drawing draws the open design: it enters Drawing and shows the new drawing's first
     /// sheet, in one undo step. With nothing to draw the row is greyed and nothing changes.
     #[test]
