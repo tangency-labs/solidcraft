@@ -51,6 +51,9 @@
   "click": {"handle": "appbar:file"}
  },
  {
+  "widget": "Export As"
+ },
+ {
   "widget": "Export STEP\u2026"
  },
  {

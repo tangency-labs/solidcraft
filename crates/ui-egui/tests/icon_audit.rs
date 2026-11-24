@@ -474,6 +474,8 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     escape(&mut h);
     h.app.start("inspect.colored_components");
     click(&mut h, "appbar:file");
+    h.step(&json!({"widget":h.app.tr("ui.export_as")})).expect("click Export As submenu");
+    h.frames(3);
     assert!(h.widget("Export Current View as DXF…").is_some(), "painted File rows retain accessible action labels");
     collect(&mut h, "File", &mut requested);
     escape(&mut h);

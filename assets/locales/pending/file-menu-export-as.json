@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.export_as": "Export As"
+  },
+  "en-GB": {
+    "ui.export_as": "Export As"
+  },
+  "ar": {
+    "ui.export_as": "تصدير بصيغة"
+  },
+  "de": {
+    "ui.export_as": "Exportieren als"
+  },
+  "he": {
+    "ui.export_as": "ייצוא בתור"
+  },
+  "ja": {
+    "ui.export_as": "形式を指定してエクスポート"
+  },
+  "ko": {
+    "ui.export_as": "다른 형식으로 내보내기"
+  },
+  "vi": {
+    "ui.export_as": "Xuất dưới dạng"
+  },
+  "zh": {
+    "ui.export_as": "导出为"
+  }
+}

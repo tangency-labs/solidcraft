@@ -750,21 +750,25 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<app_bar::FileRow> {
     rows.push(FileRow::Separator);
     // Each format's item runs its own command, so it shows that command's key.
     let key = |id: &str| crate::keymap::effective(app, id).unwrap_or_default();
-    rows.push(row("file.export_stl", app.tr_label("Export STL…"), &key("file.export_stl"), "mesh_export", shown));
-    rows.push(row("file.export_3mf", app.tr_label("Export 3MF…"), &key("file.export_3mf"), "mesh_export", shown));
-    rows.push(row("file.send_to_slicer", app.tr("cmd.file_send_to_slicer"), "", "mesh_export", shown && crate::dialogs_save_mesh::available(app)));
-    rows.push(row("file.export_step", app.tr_label("Export STEP…"), &key("file.export_step"), "export", shown));
-    rows.push(row("file.export_view_dxf", app.tr_label("Export Current View as DXF…"), "", "export", shown));
-    rows.push(row("file.export_obj", app.tr_label("Export OBJ…"), &key("file.export_obj"), "export", shown));
-    rows.push(row("export_glb", &format!("{}…", app.tr("ui.export_glb")), "", "export", shown));
-    rows.push(row("export_usd", &format!("{}…", app.tr("ui.export_usd")), "", "export", shown));
-    rows.push(row("file.export_urdf", app.tr_label("Export URDF…"), &key("file.export_urdf"), "export", shown));
-    rows.push(row("file.export_sdf", app.tr_label("Export SDF Model…"), &key("file.export_sdf"), "export", shown));
-    rows.push(row("export_json", app.tr_label("Export Design as JSON…"), "", "export", true));
+    // The formats share one Export As submenu, so they take one row of the menu (#18472).
+    let mut exports = vec![
+        row("file.export_stl", app.tr_label("Export STL…"), &key("file.export_stl"), "mesh_export", shown),
+        row("file.export_3mf", app.tr_label("Export 3MF…"), &key("file.export_3mf"), "mesh_export", shown),
+        row("file.send_to_slicer", app.tr("cmd.file_send_to_slicer"), "", "mesh_export", shown && crate::dialogs_save_mesh::available(app)),
+        row("file.export_step", app.tr_label("Export STEP…"), &key("file.export_step"), "export", shown),
+        row("file.export_view_dxf", app.tr_label("Export Current View as DXF…"), "", "export", shown),
+        row("file.export_obj", app.tr_label("Export OBJ…"), &key("file.export_obj"), "export", shown),
+        row("export_glb", &format!("{}…", app.tr("ui.export_glb")), "", "export", shown),
+        row("export_usd", &format!("{}…", app.tr("ui.export_usd")), "", "export", shown),
+        row("file.export_urdf", app.tr_label("Export URDF…"), &key("file.export_urdf"), "export", shown),
+        row("file.export_sdf", app.tr_label("Export SDF Model…"), &key("file.export_sdf"), "export", shown),
+        row("export_json", app.tr_label("Export Design as JSON…"), "", "export", true),
+    ];
     // Each installed export slot is a format of its own, labelled with the plugin's name.
     for (format, label) in crate::plugin_slots::export_slots(app) {
-        rows.push(row(&format!("{PLUGIN_EXPORT}{format}"), &label, "", "export", shown));
+        exports.push(row(&format!("{PLUGIN_EXPORT}{format}"), &label, "", "export", shown));
     }
+    rows.push(FileRow::Sub { label: app.tr("ui.export_as").to_string(), rows: exports });
     // Print the drawing shown: only in Drawing, where Ctrl+P does the same.
     if crate::drawing_workspace::active(app) && app.session.open_drawing.is_some() {
         rows.push(row("drawing.print", &format!("{}…", app.tr("ui.drawing_print.menu")), &key("drawing.print"), "export", true));
@@ -3738,6 +3742,7 @@ mod header_report_tests {
         h.app.session.doc_mut().name = "Exported copy".into();
         h.frames(3);
         h.step(&json!({"click":{"handle":"appbar:folder"}})).unwrap();
+        h.step(&json!({"widget":h.app.tr("ui.export_as")})).unwrap();
         h.step(&json!({"widget":"Export Design as JSON…"})).unwrap();
         assert_eq!(h.app.session.path.as_deref(), Some(saved.as_str()));
         assert!(h.dir.join("Exported copy.json").is_file());
@@ -3755,6 +3760,7 @@ mod header_report_tests {
         for (item, format) in [("Export STL…", "stl"), ("Export 3MF…", "3mf")] {
             h.frames(3);
             h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
+            h.step(&json!({"widget": h.app.tr("ui.export_as")})).unwrap();
             h.step(&json!({"widget": item})).unwrap();
             let Some(crate::dialogs::Kind::SaveMesh(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("{item}: no Save as mesh dialog") };
             assert_eq!(k.format_name(), format, "{item}");
@@ -3764,6 +3770,52 @@ mod header_report_tests {
             let found = crate::shortcut_box::search(&h.app, q);
             assert!(found.iter().any(|r| r.0 == "file.save_mesh"), "{q}: {:?}", found.iter().map(|r| r.0).collect::<Vec<_>>());
         }
+    }
+
+    /// #18472: the export formats share one Export As submenu, so the File menu's top level has no
+    /// export row. Drawing Print stays on the top level: it prints the sheet, it doesn't export.
+    #[test]
+    fn file_menu_puts_every_export_format_in_one_export_as_submenu() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        FileAction::NewDrawing.run(&mut h.app);
+        h.frames(3);
+        let rows = file_rows(&h.app);
+        let ids = |rows: &[app_bar::FileRow]| -> Vec<String> {
+            rows.iter()
+                .filter_map(|row| match row {
+                    app_bar::FileRow::Item(item) => Some(item.id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let label = h.app.tr("ui.export_as");
+        let subs: Vec<&Vec<app_bar::FileRow>> = rows
+            .iter()
+            .filter_map(|row| match row {
+                app_bar::FileRow::Sub { label: l, rows } if l == label => Some(rows),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(subs.len(), 1, "one Export As submenu");
+        let formats = [
+            "file.export_stl",
+            "file.export_3mf",
+            "file.send_to_slicer",
+            "file.export_step",
+            "file.export_view_dxf",
+            "file.export_obj",
+            "export_glb",
+            "export_usd",
+            "file.export_urdf",
+            "file.export_sdf",
+            "export_json",
+        ];
+        assert_eq!(ids(subs[0]), formats);
+        let top = ids(&rows);
+        assert!(!top.iter().any(|id| formats.contains(&id.as_str()) || id.starts_with(PLUGIN_EXPORT)), "{top:?}");
+        assert!(top.iter().any(|id| id == "drawing.print"), "Drawing Print stays on the top level: {top:?}");
     }
 
     /// File › New Drawing draws the open design: it enters Drawing and shows the new drawing's first
@@ -4360,6 +4412,10 @@ mod home_tests {
                 Box::new(move |h| {
                     h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_file_menu"), false));
                     click(h, "appbar:folder");
+                    // The export rows are in the Export As submenu (#18472): open it, so they are clicked too.
+                    if item.starts_with("Export") {
+                        h.step(&json!({"widget": h.app.tr("ui.export_as")})).unwrap();
+                    }
                     // A same-named File navigation action is now present: target the menu row explicitly.
                     if let Some(at) = crate::scenario::handle_at(&format!("menu:{item}")) {
                         h.call("ui.click", json!({"x":at.x,"y":at.y}));
@@ -4405,6 +4461,7 @@ mod home_tests {
         h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_file_menu"), false));
         let at = crate::scenario::handle_at("appbar:folder").unwrap();
         h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.step(&json!({"widget": h.app.tr("ui.export_as")})).unwrap();
         let _ = h.step(&json!({"widget": "Export URDF…"}));
         h.settle();
         let files: Vec<String> = std::fs::read_dir(&h.dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -6012,8 +6069,8 @@ mod app_bar_tests {
             }
         }
         h.app.ui.tab = "MODEL".into();
-        // Tall enough for the whole File menu (Export SDF Model made it a row longer), so the
-        // plugin's row at its foot is on screen without scrolling the menu.
+        // Tall enough for the whole File menu, so the plugin's row at its foot is on screen without
+        // scrolling the menu.
         h.call("ui.resize", json!({"width":1600,"height":1600}));
         h.frames(3);
         h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
