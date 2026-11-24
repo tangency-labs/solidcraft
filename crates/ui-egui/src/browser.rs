@@ -2170,7 +2170,7 @@ fn component_rows_inner(
         acts.menu = Some((p, Target::Component { id }));
     }
     if let Some((d, _, source)) = r.dropped_as::<ItemDrag>() {
-        acts.drop_from(source, DropAction::Component { to: id, folder: d.folder, keys: d.keys.clone() });
+        acts.drop_from(source, DropAction::Component { to: id, folder: d.folder, keys: d.keys.clone(), path: None });
     } else if let Some((d, _, source)) = r.dropped_as::<PlacementDrag>() {
         let occurrence = d.path.last().copied().unwrap_or(0);
         acts.drop_from(source, DropAction::Reparent { occurrence, path: d.path.clone(), parent: id, parent_path: None });
@@ -2394,7 +2394,7 @@ fn occurrence_rows_inner(
         acts.menu = Some((p, Target::Occurrence { path: path.to_vec() }));
     }
     if let Some((d, _, source)) = r.dropped_as::<ItemDrag>() {
-        acts.drop_from(source, DropAction::Component { to: placement.component, folder: d.folder, keys: d.keys.clone() });
+        acts.drop_from(source, DropAction::Component { to: placement.component, folder: d.folder, keys: d.keys.clone(), path: Some(path.to_vec()) });
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
         let dragged = d.path.last().copied().unwrap_or(0);
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
@@ -3533,7 +3533,7 @@ fn folder_rows_at(
                         order: order_before(&data.top_order, &d.entries(), None),
                     }
                 } else {
-                    DropAction::Component { to: comp, folder: d.folder, keys: d.keys.clone() }
+                    DropAction::Component { to: comp, folder: d.folder, keys: d.keys.clone(), path: path.map(<[u64]>::to_vec) }
                 },
             );
         }
@@ -4052,11 +4052,13 @@ enum DropAction {
         groups: Vec<u64>,
         order: Vec<BrowserEntry>,
     },
-    /// Into another component (bodies and sketches).
+    /// Into another component (bodies and sketches), dropped on the row of the placement `path`:
+    /// that placement places the bodies, which a component placed more than once needs.
     Component {
         to: u64,
         folder: &'static str,
         keys: Vec<String>,
+        path: Option<Vec<u64>>,
     },
     /// A placement moved into another component (or the design, `parent` 0).
     Reparent {
@@ -4095,9 +4097,15 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
             let order: Vec<Value> = order.iter().map(entry_json).collect();
             let _ = app.run("browser.order", json!({ "component": comp, "folder": folder, "order": order }));
         }
-        DropAction::Component { to, folder, keys } => {
+        DropAction::Component { to, folder, keys, path } => {
             let _ = match folder {
-                "bodies" => app.run("component.move_bodies", json!({ "bodies": keys, "component": to })),
+                "bodies" => {
+                    let mut params = json!({ "bodies": keys, "component": to });
+                    if let Some(path) = path {
+                        params["component_path"] = json!(path);
+                    }
+                    app.run("component.move_bodies", params)
+                }
                 "sketches" => {
                     // Ids, as numbers: a string is a sketch's name first, and a sketch may be named like another one's id.
                     let ids: Vec<u64> = keys.iter().filter_map(|k| k.parse().ok()).collect();
