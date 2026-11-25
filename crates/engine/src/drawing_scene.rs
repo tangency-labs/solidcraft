@@ -64,6 +64,9 @@
 //! result that comes too late changes nothing. [`step`] does whichever comes next, a long one run
 //! at once.
 //!
+//! `drawing.rebuild` ([`rebuild`]) hands every view of the drawing open back to that work, its last
+//! lines showing until it is drawn again, and has every other kind the cache keeps read again.
+//!
 //! Lines stand where the design places its parts: an occurrence move not captured yet is left out,
 //! as dimensions leave it out.
 //!
@@ -732,6 +735,39 @@ pub(crate) fn update(s: &mut Session) {
 /// `d`, the drawing open, is deferred and the model has moved on from its last [`update`].
 pub(crate) fn held(s: &Session, d: &Drawing) -> bool {
     s.world_state().is_ok_and(|state| s.drawing_scenes.holds(d, &state))
+}
+
+/// Has `d`, the drawing open, draw everything again from the model as it is now (#4892 gap 7). Each
+/// view keeps its lines, and its dimensions', notes' and balloons', out of date until its job draws it
+/// again, so a view that failed is tried again. Its sheet sketches and fills are solved again, and the
+/// shown set, the pictures' bodies and the title block's text are read again. A request in flight is
+/// dropped: it was asked before. Nothing is drawn here, the design isn't evaluated again, and the
+/// caches of other drawings (in other tiles, or kept from a close) are left as they are. Says how many
+/// of `d`'s views it handed back lines of: a view never drawn has none.
+pub(crate) fn rebuild(s: &mut Session, d: &Drawing) -> usize {
+    forget_closed(s);
+    // A deferred drawing takes the model, as `drawing.update` does.
+    update(s);
+    let cache = &mut s.drawing_scenes;
+    // The lines kept at its close too, which would otherwise come back after this.
+    cache.adopt(d.id);
+    let mut handed_back = 0;
+    for (id, entry) in &mut cache.views {
+        // Its world state, as `Cache::redraw` hands a view back, and what it showed, or
+        // `keep_what_shows_the_same` would find it up to date again at once.
+        entry.state = Arc::default();
+        entry.shows = None;
+        handed_back += usize::from(d.view(*id).is_some());
+    }
+    cache.serial = cache.serial.wrapping_add(1);
+    // Each sketch and fill is fresh only for the inputs it was solved from: new ones solve them again.
+    (cache.source, cache.context) = (None, None);
+    cache.shown = None;
+    cache.bodies = None;
+    cache.picturing = None;
+    cache.last = None;
+    cache.requested = None;
+    handed_back
 }
 
 #[derive(Clone, Debug)]
@@ -2519,6 +2555,15 @@ impl Cache {
         }
     }
 
+    /// Makes it drawing `drawing`'s, the lines kept when that closed back ([`Self::take_kept`]), when it
+    /// isn't already.
+    fn adopt(&mut self, drawing: u64) {
+        if self.drawing != Some(drawing) {
+            self.take_kept(drawing);
+            self.drawing = Some(drawing);
+        }
+    }
+
     /// `d` is deferred, and `state` isn't the one its last [`update`] took.
     fn holds(&self, d: &Drawing, state: &Arc<ModelState>) -> bool {
         d.updates == Updates::Deferred && !self.updated.as_ref().is_some_and(|updated| Arc::ptr_eq(updated, state))
@@ -3450,11 +3495,7 @@ fn by_their_jobs(s: &Session, on: &[(u64, ResolvedView, Vec2)]) -> BTreeSet<u64>
 /// `state` ([`keep_what_shows_the_same`]). [`extract`], [`step`], [`begin`] and [`standing`] all start
 /// here, so each says the same of a view.
 fn catch_up(s: &mut Session, d: &Drawing, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
-    let cache = &mut s.drawing_scenes;
-    if cache.drawing != Some(d.id) {
-        cache.take_kept(d.id);
-        cache.drawing = Some(d.id);
-    }
+    s.drawing_scenes.adopt(d.id);
     keep_what_shows_the_same(s, on, state);
 }
 

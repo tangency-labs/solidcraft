@@ -9,7 +9,8 @@
 //! `drawing.status` (#4894 WE2) says where the drawing open stands: each view as the provider last
 //! drew it, and each dimension as the model has it now and whether its sheet shows that yet, in one
 //! read. `drawing.update` (#4892) lets a
-//! deferred drawing draw from the model as it is now.
+//! deferred drawing draw from the model as it is now, and `drawing.rebuild` (#4892 gap 7) has the drawing
+//! open draw every view again from it.
 
 use serde_json::Value;
 use solidcraft_doc::ids;
@@ -17,9 +18,9 @@ use solidcraft_doc::ids;
 use super::CommandSpec;
 use crate::drawing_scene::{BalloonState, CMD, DimensionState, NoteState, TableState};
 use crate::schema::drawing_scene::{
-    DimensionStatusResult, DrawingStatusParams, DrawingStatusResult, DrawingUpdateParams, DrawingUpdateResult, HitResult, LineHitResult,
-    SheetHitParams, SheetHitResult, SheetLineParams, SheetLineResult, SheetPaperScene, SheetSceneBalloon, SheetSceneDimension, SheetSceneNote,
-    SheetSceneParams, SheetSceneResult, SheetSceneTable, SheetSceneTag, ViewStatusResult,
+    DimensionStatusResult, DrawingRebuildParams, DrawingRebuildResult, DrawingStatusParams, DrawingStatusResult, DrawingUpdateParams,
+    DrawingUpdateResult, HitResult, LineHitResult, SheetHitParams, SheetHitResult, SheetLineParams, SheetLineResult, SheetPaperScene,
+    SheetSceneBalloon, SheetSceneDimension, SheetSceneNote, SheetSceneParams, SheetSceneResult, SheetSceneTable, SheetSceneTag, ViewStatusResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -33,6 +34,8 @@ const STATUS: &str = "drawing.status";
 const STATUS_CONTRACT: TypedContract<DrawingStatusParams> = TypedContract::new();
 const UPDATE: &str = "drawing.update";
 const UPDATE_CONTRACT: TypedContract<DrawingUpdateParams> = TypedContract::new();
+const REBUILD: &str = "drawing.rebuild";
+const REBUILD_CONTRACT: TypedContract<DrawingRebuildParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(STATUS, "Drawing Status", crate::checked!("drawing.status", status))
     .icon("inspect")
@@ -50,6 +53,14 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(STATUS, "Drawing Status
     .contract(&UPDATE_CONTRACT)
     .output(output_schema_for::<DrawingUpdateResult>)
     .params("→ {waiting}: a deferred drawing's views may draw from the model as it is now, until that moves on; waiting: how many are out of date until they are drawn. Nothing is drawn here: the sheet page draws them, and for a deferred drawing so do drawing.scene and an export of their sheet. A drawing that isn't deferred follows the model already: its scenes and exports draw from the model at once, and waiting counts only what the sheet page hasn't drawn yet."),
+    CommandSpec::new(REBUILD, "Rebuild Drawing", crate::checked!("drawing.rebuild", rebuild))
+    .icon("update")
+    .in_drawing()
+    .noundo()
+    .doc_only()
+    .contract(&REBUILD_CONTRACT)
+    .output(output_schema_for::<DrawingRebuildResult>)
+    .params("→ {rebuilt, waiting}: the drawing open draws every view again from the model as it is now. Each view keeps its last lines on its sheet, out of date, until it is drawn again, so a view that failed is tried again; its dimensions, notes and balloons are read again with it, and the sheet sketches, fills, pictures and title blocks are read again too. A deferred drawing takes the model, as drawing.update does. It redraws the drawing from the model as it is; it doesn't evaluate the design again, and other drawings are left as they are. rebuilt: how many views keep their last lines until drawn (a view never drawn has none); waiting: how many views are out of date until they are drawn. Nothing is drawn here: the sheet page draws them, and for a deferred drawing so do drawing.scene and an export of their sheet."),
     CommandSpec::new(HIT, "What Is Under a Point", crate::checked!("drawing.scene.hit", hit))
     .icon("inspect")
     .in_drawing()
@@ -107,8 +118,21 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let _: DrawingUpdateParams = crate::schema::read(UPDATE, p)?;
     let d = s.drawing(UPDATE)?.clone();
     crate::drawing_scene::update(s);
-    let waiting = crate::drawing_scene::standing(s, &d).views.iter().filter(|v| v.status == "out_of_date").count();
+    let waiting = views_waiting(s, &d);
     serde_json::to_value(DrawingUpdateResult { waiting, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
+    let _: DrawingRebuildParams = crate::schema::read(REBUILD, p)?;
+    let d = s.drawing(REBUILD)?.clone();
+    let rebuilt = crate::drawing_scene::rebuild(s, &d);
+    let waiting = views_waiting(s, &d);
+    serde_json::to_value(DrawingRebuildResult { rebuilt, waiting, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// How many views of `d`, the drawing open, are out of date on the sheet page.
+fn views_waiting(s: &mut Session, d: &solidcraft_doc::drawing::Drawing) -> usize {
+    crate::drawing_scene::standing(s, d).views.iter().filter(|v| v.status == "out_of_date").count()
 }
 
 fn hit(s: &mut Session, p: &Value) -> Result<Value> {

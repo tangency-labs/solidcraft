@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.drawing_rebuild": "Rebuild Drawing",
+    "Rebuild Drawing": "Rebuild Drawing"
+  },
+  "ar": {
+    "cmd.drawing_rebuild": "إعادة بناء اللوحة",
+    "Rebuild Drawing": "إعادة بناء اللوحة"
+  },
+  "he": {
+    "cmd.drawing_rebuild": "בנייה מחדש של שרטוט",
+    "Rebuild Drawing": "בנייה מחדש של שרטוט"
+  },
+  "ja": {
+    "cmd.drawing_rebuild": "図面を再構築",
+    "Rebuild Drawing": "図面を再構築"
+  },
+  "vi": {
+    "cmd.drawing_rebuild": "Dựng lại bản vẽ",
+    "Rebuild Drawing": "Dựng lại bản vẽ"
+  },
+  "zh": {
+    "cmd.drawing_rebuild": "重建图纸",
+    "Rebuild Drawing": "重建图纸"
+  },
+  "de": {
+    "cmd.drawing_rebuild": "Zeichnung neu aufbauen",
+    "Rebuild Drawing": "Zeichnung neu aufbauen"
+  },
+  "ko": {
+    "cmd.drawing_rebuild": "도면 재구성",
+    "Rebuild Drawing": "도면 재구성"
+  }
+}

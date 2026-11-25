@@ -348,6 +348,24 @@ pub struct DrawingUpdateResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Has the drawing open draw everything again from the model as it is now. It takes nothing.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DrawingRebuildParams {}
+
+/// What `drawing.rebuild` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DrawingRebuildResult {
+    /// How many views keep their last lines, out of date, until they are drawn again. A view never
+    /// drawn has none.
+    pub rebuilt: usize,
+    /// How many views wait to be drawn on the sheet page, as `drawing.update` counts them.
+    pub waiting: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// One view: `current`, `out_of_date`, `placeholder` or `failed`, with why for the last two.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ViewStatusResult {

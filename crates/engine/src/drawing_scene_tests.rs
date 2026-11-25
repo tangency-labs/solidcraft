@@ -2256,6 +2256,132 @@ fn updating_an_automatic_drawing_changes_nothing() {
     assert!(settled(&mut s, sheet).stale.is_empty());
 }
 
+/// `drawing.rebuild`'s answer, matching its schema: how many views it handed back lines of, and how
+/// many wait to be drawn.
+fn rebuilt(s: &mut Session) -> (Value, Value) {
+    let reply = run(s, "drawing.rebuild", json!({}));
+    let schema = output_schema_for::<crate::schema::drawing_scene::DrawingRebuildResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    (reply["rebuilt"].clone(), reply["waiting"].clone())
+}
+
+/// `drawing.rebuild` hands back only the lines of views drawn, and counts every view out of date as
+/// waiting: none drawn yet, then one. It needs a drawing open.
+#[test]
+fn a_rebuild_says_how_many_views_it_handed_back_and_how_many_wait() {
+    let (mut s, sheet, _) = front_and_top();
+    assert_eq!(rebuilt(&mut s), (json!(0), json!(2)), "nothing drawn yet");
+    extract(&mut s, sheet).unwrap();
+    step(&mut s);
+    assert_eq!(rebuilt(&mut s), (json!(1), json!(2)), "one drawn");
+    run(&mut s, "drawing.close", json!({}));
+    assert!(s.execute("drawing.rebuild", &json!({})).is_err(), "no drawing open");
+}
+
+/// After `drawing.rebuild` every view is out of date and the sheet shows its last lines, then each is
+/// drawn once more, the same bytes from the same model. A job asked for before the rebuild is dropped.
+#[test]
+fn a_rebuild_keeps_each_views_lines_until_it_is_drawn_again() {
+    let (mut s, sheet, _) = front_and_top();
+    let before = settled(&mut s, sheet);
+    let projections = s.drawing_scenes.projections;
+    assert_eq!(rebuilt(&mut s), (json!(2), json!(2)));
+    assert_eq!(s.drawing_scenes.projections, projections, "nothing drawn by the command");
+    assert!(all_are(&status_of(&mut s).1, "out_of_date"));
+    let kept = extract(&mut s, sheet).unwrap();
+    assert_eq!((kept.stale.len(), bytes(&kept.scene)), (2, bytes(&before.scene)), "its last lines, out of date");
+    let asked = begin(&mut s).unwrap().run();
+    rebuilt(&mut s);
+    assert!(!finish(&mut s, asked), "asked for before the rebuild");
+    let after = settled(&mut s, sheet);
+    assert_eq!(s.drawing_scenes.projections, projections + 2, "each view drawn once");
+    assert!(all_are(&status_of(&mut s).1, "current"));
+    assert_eq!(bytes(&after.scene), bytes(&before.scene));
+}
+
+/// A view failed by a panic while its job made its copy is up to date, so it isn't asked for again
+/// until the design changes; `drawing.rebuild` tries it again, and it draws.
+#[test]
+fn a_rebuild_draws_a_failed_view_again() {
+    let (mut s, sheet, [front, _], _) = configured_front_and_top();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"configuration": "Long"}}));
+    let failed = copy_panics::with(|| settled(&mut s, sheet));
+    assert!(failed.views.iter().all(|v| v.status == Status::Failed(COPY_PANICKED.into())), "{:?}", failed.views);
+    assert!(begin(&mut s).is_none() && !step(&mut s), "not asked for again");
+    rebuilt(&mut s);
+    let drawn = settled(&mut s, sheet);
+    assert!(drawn.views.iter().all(|v| v.status == Status::Drawn), "{:?}", drawn.views);
+    assert_eq!(bytes(&drawn.scene), bytes(&built(&s, sheet).scene));
+}
+
+/// `drawing.rebuild` reads every kind the sheet page keeps again, each showing as it last was until
+/// then: a sheet sketch is solved again and its fill's regions too, and a shaded view's dimension is
+/// read again, its picture's bodies read and its bands drawn again. The shown set, the bodies and the
+/// title block's text are forgotten at once.
+#[test]
+fn a_rebuild_reads_every_kind_the_page_keeps_again() {
+    let (mut s, _, sheet, sketch, boundary) = w38d_scene_fixture();
+    w38d_create_fill(&mut s, sketch, &boundary, json!({"kind": "solid"}));
+    settled(&mut s, sheet);
+    let cache = &s.drawing_scenes;
+    let solves = (cache.sketch_solves, cache.fill_solves, cache.fill_expansions);
+    assert_eq!(rebuilt(&mut s), (json!(0), json!(0)), "no views");
+    let held = extract(&mut s, sheet).unwrap();
+    assert_eq!((held.stale_sketches.len(), held.stale_fills.len()), (1, 1));
+    let shows = |kind: ObjectKind| held.scene.groups.iter().any(|g| g.kind == kind);
+    assert!(shows(ObjectKind::Sketch) && shows(ObjectKind::Fill), "its sketch and fill as they were");
+    settled(&mut s, sheet);
+    let cache = &s.drawing_scenes;
+    assert_eq!((cache.sketch_solves, cache.fill_solves, cache.fill_expansions), (solves.0 + 1, solves.1 + 1, solves.2 + 1));
+
+    let (mut s, sheet, view) = shaded_front([200.0, 150.0]);
+    let dimension = front_edge(&mut s, view);
+    settled(&mut s, sheet);
+    let (bands, serial) = (s.drawing_scenes.bands, s.drawing_scenes.dimensions[&dimension].serial);
+    let read = s.drawing_scenes.bodies.as_ref().and_then(|b| b.scene.clone().ok()).unwrap();
+    rebuilt(&mut s);
+    assert!(s.drawing_scenes.dimensions.contains_key(&dimension), "its last lines stay");
+    let cache = &s.drawing_scenes;
+    assert!(cache.shown.is_none() && cache.bodies.is_none() && cache.last.is_none());
+    let after = settled(&mut s, sheet);
+    assert!(s.drawing_scenes.bands > bands && !only_picture(&after).stale, "its picture drawn again");
+    assert!(s.drawing_scenes.dimensions[&dimension].serial > serial, "its dimension read again");
+    let again = s.drawing_scenes.bodies.as_ref().and_then(|b| b.scene.clone().ok()).unwrap();
+    assert!(!Arc::ptr_eq(&read, &again), "its bodies read again");
+}
+
+/// A held deferred drawing takes the model on `drawing.rebuild`, as on `drawing.update`, and draws from
+/// it.
+#[test]
+fn a_rebuild_of_a_held_deferred_drawing_takes_the_model() {
+    let (mut s, sheet, _) = front_and_top();
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    let before = settled(&mut s, sheet);
+    let block = s.doc.features[0].id;
+    run(&mut s, "timeline.edit", json!({"feature": block.to_string(), "set": {"height": 40}}));
+    let held = settled(&mut s, sheet);
+    assert_eq!((held.stale.len(), bytes(&held.scene)), (2, bytes(&before.scene)), "held, its last lines");
+    assert_eq!(rebuilt(&mut s).1, json!(2));
+    let now = settled(&mut s, sheet);
+    assert_eq!((now.stale.len(), bytes(&now.scene)), (0, bytes(&built(&s, sheet).scene)), "drawn from the model as it is now");
+    assert!(run(&mut s, "drawing.status", json!({})).get("held").is_none());
+}
+
+/// `drawing.rebuild` and drawing again change nothing in the design: no undo step, no new revision, and
+/// the model isn't evaluated again.
+#[test]
+fn a_rebuild_adds_no_undo_step_and_evaluates_nothing() {
+    let (mut s, sheet, _) = front_and_top();
+    settled(&mut s, sheet);
+    let (doc, model) = (s.doc.clone(), s.model.state());
+    let history = (s.undo.len(), s.redo.len(), s.revision, s.evaluations, s.is_dirty());
+    rebuilt(&mut s);
+    settled(&mut s, sheet);
+    assert!(Arc::ptr_eq(&doc, &s.doc) && Arc::ptr_eq(&model, &s.model.state()));
+    assert_eq!((s.undo.len(), s.redo.len(), s.revision, s.evaluations, s.is_dirty()), history);
+}
+
 /// Opened again after a model change, with a view's scale changed too, a drawing shows its last
 /// lines, out of date, until each view is drawn; then it draws as the built scene does.
 #[test]
