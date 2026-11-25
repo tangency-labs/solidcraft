@@ -5825,6 +5825,65 @@ fn sheet_fill_paints_between_views_and_sketches_in_physical_paper_coordinates() 
     assert!(!step(&mut s));
 }
 
+/// Sheet sketches, a view's sketch and fills are sheet objects (#19046). Each box is round what it
+/// draws where the sheet draws it: a view's sketch through its view's frame, to the view's centre, and
+/// each is listed where its group paints. Until the sheet page acts on them, `hit` passes them over,
+/// so a click on a view's sketch still finds the view under it. The sketch an object names, a fill's
+/// own for a fill, opens for editing with its owner, as a double-click on it will.
+#[test]
+fn sheet_sketches_and_fills_are_listed_where_drawn_and_a_click_reaches_the_view_under_them() {
+    use solidcraft_doc::drawing::Owner;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(sheet)}));
+    let on_sheet = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[15,10],"p1":[55,30]}));
+    run(&mut s, "sketch.circle.center", json!({"center":[35,20],"radius":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let profiles = run(&mut s, "drawing.fill.profiles", json!({"sketch":ids::encode(on_sheet)}));
+    let boundaries = profiles["fill_profiles"]["boundaries"].as_array().unwrap();
+    let disc = boundaries.iter().find(|boundary| boundary["holes"].as_array().unwrap().is_empty()).unwrap().clone();
+    let fill = w38d_create_fill(&mut s, on_sheet, &disc, json!({"kind":"solid"}));
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(front)}));
+    let on_view = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[50,0]],"infer":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let shown = settled(&mut s, sheet);
+    assert_eq!(&*shown.objects, built(&s, sheet).objects.as_slice(), "the page's objects are the ones built at once");
+    let object = |id: u64, kind: ObjectKind| *shown.objects.iter().find(|o| o.object == id && o.kind == kind).unwrap();
+    let near = |a: Aabb2, min: Vec2, max: Vec2| a.min.dist(min) < 1e-6 && a.max.dist(max) < 1e-6;
+    let sketch_box = object(on_sheet, ObjectKind::Sketch).bounds_mm;
+    assert!(near(sketch_box, Vec2::new(15.0, 10.0), Vec2::new(55.0, 30.0)), "{sketch_box:?}");
+    let disc_box = object(fill, ObjectKind::Fill).bounds_mm;
+    assert!(near(disc_box, Vec2::new(30.0, 15.0), Vec2::new(40.0, 25.0)), "{disc_box:?}");
+    // The view's sketch starts at its plane's origin where the view puts it: 50 mm at 1:2 is 25 mm.
+    let d = s.drawing("test").unwrap().clone();
+    let centre = views_on(&d, sheet).unwrap().into_iter().find(|(view, ..)| *view == front).unwrap().2;
+    let origin = s.drawing_scenes.views[&front].drawn.frame.unwrap().paper_map().apply(Vec2::ZERO) + centre;
+    let line = object(on_view, ObjectKind::Sketch).bounds_mm;
+    let (lo, hi, _) = reach(cached_sketch_group(&shown.scene, on_view));
+    assert!(near(line, lo, hi) && line.min.dist(origin).min(line.max.dist(origin)) < 1e-9, "{line:?} from {origin:?}");
+    assert!((line.size().x.hypot(line.size().y) - 25.0).abs() < 1e-9, "{line:?}");
+    let hit_at = |p: Vec2| hit(&shown.objects, p, 0.5).map(|h| (h.object, h.kind));
+    assert_eq!(hit_at(line.center()), Some((front, ObjectKind::View)), "a click on the view's sketch finds the view");
+    assert!(hit_at(Vec2::new(35.0, 20.0)).is_none_or(|h| h.1 != ObjectKind::Fill), "the fill isn't hit yet");
+    assert!(hit_at(Vec2::new(18.0, 12.0)).is_none_or(|h| h.1 != ObjectKind::Sketch), "nor the sheet's sketch");
+    let view_box = object(front, ObjectKind::View).boundary_mm.unwrap();
+    assert_eq!(hit_at(view_box.center()), Some((front, ObjectKind::View)), "the view elsewhere");
+    let ours = [(front, ObjectKind::View), (fill, ObjectKind::Fill), (on_sheet, ObjectKind::Sketch), (on_view, ObjectKind::Sketch)];
+    let listed: Vec<_> = shown.objects.iter().map(|o| (o.object, o.kind)).filter(|o| ours.contains(o)).collect();
+    let painted: Vec<_> = shown.scene.groups.iter().map(|g| (g.object, g.kind)).filter(|g| ours.contains(g)).collect();
+    assert_eq!((listed.len(), &listed), (4, &painted), "listed in their owners' bands, as their groups paint");
+    for ((object, kind), sketch, owner) in
+        [((fill, ObjectKind::Fill), on_sheet, Owner::Sheet(sheet)), ((on_view, ObjectKind::Sketch), on_view, Owner::View(front))]
+    {
+        let opens = if kind == ObjectKind::Fill { d.sheet_fill(object).unwrap().sketch } else { object };
+        run(&mut s, "drawing.sketch.edit", json!({"sketch":ids::encode(opens)}));
+        let entry = s.active_sheet_sketch.clone().unwrap();
+        assert_eq!((entry.sketch, entry.owner), (sketch, owner));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+}
+
 #[test]
 fn sheet_fill_provider_failed_source_is_cached_and_draws_no_retained_fill() {
     let (mut s, drawing, sheet, sketch, _) = w38d_scene_fixture();

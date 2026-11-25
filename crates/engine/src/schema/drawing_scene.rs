@@ -450,8 +450,8 @@ pub struct SheetSceneResult {
     pub scene: SheetPaperScene,
     /// Each view on the sheet, in id order.
     pub views: Vec<SheetSceneView>,
-    /// The sheet's border, then each view on it, then each dimension, note, balloon, table and sketch drawn, in paint order:
-    /// each that is on paper. What draws nothing and has no boundary isn't one.
+    /// The sheet's border, then each view on it, then each dimension, note, balloon, table, fill and sketch drawn, in paint
+    /// order: each that is on paper. What draws nothing and has no boundary isn't one.
     pub objects: Vec<SheetObjectResult>,
     /// Each dimension of a view on the sheet, by view and id.
     pub dimensions: Vec<SheetSceneDimension>,

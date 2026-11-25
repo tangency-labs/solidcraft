@@ -217,8 +217,13 @@ a valid numeric view move does not. Failed solves are cached until their inputs 
 Deleted entries and a closed drawing are retired, and unchanged entries can be
 reused when switching sheets.
 
-Cam's object sidecar and Nathan's canvas/pointer host remain their integration
-seams. This provider work does not accept a native or browser paper editor.
+Each sketch drawn is also one of the scene's objects, beside the scene: its box
+is round its strokes where the sheet draws them, a view's through its view, and it
+is listed in its owner's paint band. So `drawing.scene` lists it and `drawing.check` says
+when it lies off the paper. `drawing.scene.hit` passes it over until the sheet page acts on
+a sketch, so a click on one still finds the view under it. Nathan's
+canvas/pointer host remains the integration seam that acts on a hit. This provider
+work does not accept a native or browser paper editor.
 
 The record tests live in the existing `crates/doc/src/drawing_tests.rs`. Original
 fixtures cover a paper rectangle and stored expressions; deterministic ordering;
