@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::check::schema_keys;
 use super::features::{BoxParams, ExtrudeParams};
+use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use super::*;
 use crate::Session;
 
@@ -76,6 +77,33 @@ fn axes_and_scale_factors_match_their_readers() {
         assert!(parse::<ScaleFactors>(v.clone()).is_none(), "{v}");
         assert!(!conforms(root, root, &v), "{v}");
     }
+}
+
+/// A cylinder's `AxisDirExpr` (#18822) takes what `AxisDir` takes, and `[x, y, z]` or
+/// `{x, y, z}` with expressions among the numbers; its schema agrees with its reader, except
+/// for the zero vector, which a schema can't refuse.
+#[test]
+fn an_expression_axis_matches_its_reader() {
+    let root = schemars::schema_for!(AxisDirExpr);
+    let root = root.as_value();
+    let given = [json!("X"), json!(" y "), json!([0, 0, 1]), json!([0, "-sin(t)", "-cos(t)"]), json!({"x": "a", "y": 0, "z": 1})];
+    for v in given {
+        assert!(crate::cmd::axis_expr_form(&v).is_ok(), "{v}");
+        assert!(parse::<AxisDirExpr>(v.clone()).is_some(), "{v}");
+        assert!(conforms(root, root, &v), "{v}");
+    }
+    for v in [json!("W"), json!([1, 2]), json!([0, "", 1]), json!([0, true, "a"]), json!({"x": "a"}), json!(null), json!([0, 0, 0])] {
+        assert!(crate::cmd::axis_expr_form(&v).is_err(), "{v}");
+        assert!(parse::<AxisDirExpr>(v.clone()).is_none(), "{v}");
+        if !v.is_string() {
+            assert_eq!(conforms(root, root, &v), v == json!([0, 0, 0]), "{v}");
+        }
+    }
+    // Plain numbers are normalized, as `AxisDir` reads them; expressions are kept as given.
+    let d = crate::cmd::axis_expr_form(&json!([0, 0, 2])).unwrap();
+    assert_eq!(d.map(|e| e.to_string()), ["0", "0", "1"]);
+    let d = crate::cmd::axis_expr_form(&json!([0, "-sin(t)", 2])).unwrap();
+    assert_eq!(d.map(|e| e.to_string()), ["0", "-sin(t)", "2"]);
 }
 
 #[test]
@@ -274,13 +302,13 @@ fn present_null_is_refused_but_absent_is_fine() {
     assert!(c.check(&json!({"distance": 5})).is_empty());
     // `body` picks the placed instance `face` is read in (frames::to_local), so it is a key.
     assert!(c.check(&json!({"distance": 5, "face": [0, 0, 0], "body": "Part"})).is_empty());
-    for key in ["sketch", "profiles", "faces", "convention", "to", "from", "thin"] {
+    for key in ["sketch", "profiles", "faces", "face", "convention", "to", "from", "thin"] {
         let mut p = json!({"distance": 5});
         p[key] = Value::Null;
         assert_eq!(c.check(&p).len(), 1, "{key}: null");
     }
     // Keys today's reader treats `null` like absence stay optional.
-    for key in ["taper", "direction", "face", "operation", "name"] {
+    for key in ["taper", "direction", "operation", "name"] {
         let mut p = json!({"distance": 5});
         p[key] = Value::Null;
         assert!(c.check(&p).is_empty(), "{key}: null");
@@ -379,8 +407,11 @@ fn issues_are_read_from_the_commands_own_contract() {
     let issues = super::issues("solid.box", &json!({"length": 1, "width": 1, "height": 1, "operaton": "cut"}));
     assert_eq!(messages(&issues), ["unknown key `operaton`; did you mean `operation`?"]);
     assert_eq!(issues, box_contract().check(&json!({"length": 1, "width": 1, "height": 1, "operaton": "cut"})));
-    // No contract, or no such command: nothing to say.
-    assert!(super::issues("solid.chamfer", &json!({"nonsense": 1})).is_empty());
+    // No contract, or no such command: nothing to say. The first command without a contract
+    // stands for them all, so converting a command doesn't break this.
+    if let Some(c) = crate::cmd::command_specs().into_iter().find(|c| c.contract.is_none()) {
+        assert!(super::issues(c.id, &json!({"nonsense": 1})).is_empty(), "{}", c.id);
+    }
     assert!(super::issues("no.such", &json!({"nonsense": 1})).is_empty());
 }
 
@@ -388,6 +419,28 @@ fn issues_are_read_from_the_commands_own_contract() {
 fn a_level_is_read_back_from_its_name() {
     for level in ParamCheck::ALL {
         assert_eq!(ParamCheck::parse(level.name()), Some(level));
+    }
+}
+
+#[test]
+fn ui_prefs_browser_scroll_wheel_schema_lists_supported_modes() {
+    use super::ui_prefs::{BrowserScrollWheel, PrefsParams};
+    let schema = input_schema_for::<PrefsParams>();
+    let schema = schema.as_value();
+    assert!(schema["properties"]["browser_scroll_wheel"].is_object());
+    for (id, expected) in
+        [("automatic", BrowserScrollWheel::Automatic), ("always_zoom", BrowserScrollWheel::AlwaysZoom), ("always_pan", BrowserScrollWheel::AlwaysPan)]
+    {
+        let value = json!({"browser_scroll_wheel":id});
+        let parsed = serde_json::from_value::<PrefsParams>(value.clone()).unwrap();
+        assert_eq!(parsed.browser_scroll_wheel, Some(expected));
+        assert!(conforms(schema, schema, &value), "{value}");
+    }
+    assert_eq!(serde_json::from_value::<PrefsParams>(json!({})).unwrap().browser_scroll_wheel, None);
+    for invalid in [json!("future"), json!(42), json!(true), json!(null)] {
+        let value = json!({"browser_scroll_wheel":invalid});
+        assert!(serde_json::from_value::<PrefsParams>(value.clone()).is_err());
+        assert!(!conforms(schema, schema, &value), "{value}");
     }
 }
 
@@ -492,6 +545,11 @@ pub(crate) fn conforms(root: &Value, node: &Value, v: &Value) -> bool {
     {
         return false;
     }
+    if let Some(branches) = node.get("allOf").and_then(Value::as_array)
+        && !branches.iter().all(|b| conforms(root, b, v))
+    {
+        return false;
+    }
     if node.get("not").is_some_and(|n| conforms(root, n, v)) {
         return false;
     }
@@ -513,8 +571,15 @@ pub(crate) fn conforms(root: &Value, node: &Value, v: &Value) -> bool {
     if !typed {
         return false;
     }
+    // `prefixItems` checks the leading elements; `items` then covers the rest.
+    let prefix = node.get("prefixItems").and_then(Value::as_array);
+    if let (Some(prefix), Some(a)) = (prefix, v.as_array())
+        && !prefix.iter().zip(a).all(|(p, x)| conforms(root, p, x))
+    {
+        return false;
+    }
     if let (Some(items), Some(a)) = (node.get("items"), v.as_array())
-        && !a.iter().all(|x| conforms(root, items, x))
+        && !a.iter().skip(prefix.map_or(0, Vec::len)).all(|x| conforms(root, items, x))
     {
         return false;
     }
@@ -712,7 +777,8 @@ pub(super) fn names_of<T: serde::Serialize>(values: &[T]) -> Vec<String> {
 /// (strict's comes from `TypedContract::check` and serde), and the handler may stop first at
 /// one the contract can't see (against the design: a pick that finds nothing, a missing sketch,
 /// an expression that doesn't evaluate; one of two keys, such as `radius` or `diameter`; an
-/// empty list).
+/// empty list). A value a helper reads as another command's (the pick-up's `appearance.chain`
+/// target) names that command with the check off and the one that was called in strict.
 /// Each module's `strict_keeps_todays_errors` calls this with its commands' cases; each runs
 /// after `sketch_rectangle`.
 pub(super) fn assert_strict_keeps_todays_errors(cases: &[(&str, Value)]) {
@@ -1033,8 +1099,10 @@ fn references_match_the_reference_reader() {
         (json!({"plane": 2.5, "axis": "X"}), false),
         (json!({"point": [1, 2, 3], "plane": 2.5}), true),
         (json!({"axis": "X"}), true),
+        (json!({"axis": "o:2/3/origin/X"}), true),
         (json!({"axis": 1, "construct_point": "P"}), true),
         (json!({"construct_point": "P"}), true),
+        (json!({"construct_point": "o:2/3/origin/O"}), true),
         (json!({"construct_point": 1}), false),
         (json!("Shelf"), true),
         (json!(""), true),
@@ -1137,7 +1205,9 @@ fn axis_lines_match_the_axis_reader() {
         (json!("Bore"), true),
         (json!({"dir": [0, 0, 1]}), true),
         (json!({"origin": [1, 2, 3], "dir": {"x": 0, "y": 1, "z": 0}}), true),
-        (json!({"origin": ["1 mm", 0, 0], "dir": [0, 0, 1]}), false),
+        (json!({"origin": ["1 mm", "r - 2 mm", 0], "dir": [0, 0, 1]}), true),
+        (json!({"origin": [true, 0, 0], "dir": [0, 0, 1]}), false),
+        (json!({"origin": [0, 0], "dir": [0, 0, 1]}), false),
         (json!({"dir": [0, 0, 1], "type": "world", "axis": "X"}), true),
         (json!({"edge": [1, 2, 3]}), true),
         (json!({"face": [1, 2, 3], "dir": [0, 0, 1]}), true),
@@ -1161,6 +1231,87 @@ fn axis_lines_match_the_axis_reader() {
     }
 }
 
+/// A revolve's `axis` is accepted as `features::axis_param` reads it before it looks anything up,
+/// and its schema says the same, apart from what a schema can't say (below).
+#[test]
+fn revolve_axes_match_the_axis_reader() {
+    let schema = input_schema_for::<RevolveAxis>();
+    let schema = schema.as_value();
+    for (v, accepted) in [
+        (json!("y"), true),
+        (json!("Z"), true),
+        (json!("z"), true),
+        (json!("l1"), true),
+        (json!("Spindle"), true),
+        (json!(""), true),
+        (json!({"dir": [0, 0, 1]}), true),
+        (json!({"dir": [0, 0, 0]}), true),
+        (json!({"origin": [1, 2, 3], "dir": {"x": 0, "y": 1, "z": 0}}), true),
+        (json!({"origin": ["1 mm", 0, {"x": 1}], "dir": [0, 0, 1]}), false),
+        (json!({"origin": ["1 mm", "w / 2", 0], "dir": [0, 0, 1]}), true),
+        (json!({"origin": {"x": 1, "y": 2, "z": "3 mm"}, "dir": [0, 0, 1]}), true),
+        (json!({"origin": "o", "dir": [0, 0, 1]}), false),
+        (json!({"origin": null, "dir": [0, 0, 1]}), false),
+        (json!({"origin": [1, 2], "dir": [0, 0, 1]}), false),
+        (json!({"origin": [0, 0, 0]}), false),
+        (json!({"dir": [0, 1]}), false),
+        (json!({"dir": "y"}), false),
+        (json!({"dir": [0, 0, 1], "type": "sketch_line", "extra": 1}), true),
+        // A line of another sketch, named by its owner (#6548), also as saved with its type.
+        (json!({"sketch": 12, "curve": "l1"}), true),
+        (json!({"sketch": "Axis", "curve": "l1"}), true),
+        (json!({"curve": "l1"}), true),
+        (json!({"type": "sketch_line", "sketch": 12, "curve": "l1"}), true),
+        (json!({"sketch": 12}), false),
+        (json!({"sketch": 12, "curve": 5}), false),
+        (json!({"type": "world", "axis": "X"}), true),
+        (json!({"type": "world", "axis": "X", "origin": 5, "dir": "q"}), true),
+        (json!({"type": "world", "axis": "x"}), false),
+        (json!({"type": "world", "axis": 5}), false),
+        (json!({"type": "world"}), false),
+        (json!({"type": "world", "dir": [0, 0, 1]}), false),
+        (json!({"edge": [1, 2, 3]}), true),
+        (json!({"face": [1, 2, 3], "dir": [0, 0, 1]}), true),
+        (json!({"face": "x", "dir": [0, 0, 1]}), false),
+        (json!({"type": "face", "at": [1, 2, 3]}), true),
+        (json!({"type": "vertex", "at": [1, 2, 3]}), false),
+        (json!({"face": "x", "vertex": [1, 2, 3]}), false),
+        (json!({}), false),
+        (json!(5), false),
+        (json!(true), false),
+        (json!(null), false),
+        (json!([0, 0, 1]), false),
+    ] {
+        assert_eq!(parse::<RevolveAxis>(v.clone()).is_some(), accepted, "{v}");
+        assert_eq!(conforms(schema, schema, &v), accepted, "schema {v}");
+    }
+    // Where the schema can't follow the reader: a saved edge is read whole by serde.
+    let v = json!({"type": "edge", "at": "x"});
+    assert!(parse::<RevolveAxis>(v.clone()).is_none() && conforms(schema, schema, &v), "{v}");
+}
+
+/// Revolve's `direction` and `convention` take what the handler reads, and its `to` is a point.
+#[test]
+fn revolve_keywords_match_the_handler() {
+    for (v, accepted) in
+        [(json!("symmetric"), true), (json!("SYMMETRIC"), true), (json!(" symmetric"), false), (json!("negative"), false), (json!(true), false)]
+    {
+        assert_eq!(parse::<RevolveDirection>(v.clone()).is_some(), accepted, "{v}");
+        let schema = input_schema_for::<RevolveDirection>();
+        assert_eq!(conforms(schema.as_value(), schema.as_value(), &v), accepted && v == json!("symmetric"), "schema {v}");
+    }
+    for (v, accepted) in [
+        (json!("sketch_normal"), true),
+        (json!("legacy_axis_start"), true),
+        (json!("Sketch_Normal"), false),
+        (json!("legacy_per_side"), false),
+        (json!(null), false),
+    ] {
+        assert_eq!(parse::<RevolveConventionParam>(v.clone()).is_some(), accepted, "{v}");
+    }
+    assert!(parse::<RevolveToPoint>(json!([1, 2, 3])).is_some() && parse::<RevolveToPoint>(json!([1, 2])).is_none());
+}
+
 /// A construction plane's name is refused when `features::check_plane_name` refuses it. (The
 /// schema can't say which names: see `PlaneName`.)
 #[test]
@@ -1176,7 +1327,7 @@ fn plane_names_match_check_plane_name() {
 fn sketch_edit_contracts_validate_markers_before_changing_the_session() {
     use crate::schema::sketch::{CancelResult, EditParams, EditResult, ExitParams, FinishResult};
     use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
-    assert_keys(input_schema_for::<EditParams>(), &["restore_marker", "sketch"]);
+    assert_keys(input_schema_for::<EditParams>(), &["restore_marker", "sketch", "view"]);
     assert_keys(input_schema_for::<ExitParams>(), &["restore_marker"]);
     let mut s = crate::Session::default();
     let run = |s: &mut crate::Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap();
@@ -1203,6 +1354,61 @@ fn sketch_edit_contracts_validate_markers_before_changing_the_session() {
         let r = run(&mut s, exit, json!({}));
         let schema = if exit == "sketch.finish" { output_schema_for::<FinishResult>() } else { output_schema_for::<CancelResult>() };
         assert!(conforms(schema.as_value(), schema.as_value(), &r));
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn step_and_component_link_schema_keys_and_replies() {
+    use super::{component_link::*, insert_step::InsertStepParams};
+    assert_keys(
+        input_schema_for::<InsertStepParams>(),
+        &["envelope", "flatten", "folder", "history", "link", "matrix", "name", "names", "path", "reader", "tolerance", "up"],
+    );
+    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
+    assert_keys(input_schema_for::<LinksParams>(), &[]);
+    let examples = [
+        (
+            "component.links",
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": true, "changed": false}]}),
+        ),
+        (
+            "component.links",
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": false, "changed": null}]}),
+        ),
+        (
+            "component.links",
+            json!({"links": [{"component": 1, "name": "Part", "path": "part.step", "file": "/parts/part.step", "found": null, "host": "nas", "state": "not_allowed", "reason": "not allowed"}]}),
+        ),
+        (
+            "component.update_links",
+            json!({"updated": ["Part"], "unchanged": [], "failed": [{"component": 2, "name": "Missing", "error": "file missing"}], "warnings": ["Missing keeps its bodies"]}),
+        ),
+        ("component.break_link", json!({"component": 1, "path": "part.step"})),
+        ("component.links", json!({"links": [], "param_warnings": ["unknown parameter"]})),
+        (
+            "file.insert_step",
+            json!({"path": "part.step", "feature": 1, "name": "Import", "component": 1, "component_name": "Part", "occurrence": 1, "bodies": ["Box"], "created_bodies": ["Box"], "warnings": [], "system": "SolidCraft", "content_sha256": "0000000000000000000000000000000000000000000000000000000000000000"}),
+        ),
+    ];
+    for (id, reply) in examples {
+        let spec = crate::find_command(id).unwrap();
+        let schema = spec.output.unwrap()();
+        assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{id}: {reply}");
+    }
+    let mut s = crate::Session { param_check: ParamCheck::Strict, ..Default::default() };
+    for (id, params) in [
+        ("file.insert_step", json!({"path": "part.step", "link": "yes"})),
+        ("file.insert_step", json!({"path": "part.step", "unknown": true})),
+        ("component.update_links", json!({"components": "all"})),
+        ("component.update_links", json!({"component": null})),
+        ("component.update_links", json!({"components": null})),
+        ("component.break_link", json!({"component": []})),
+        ("component.links", json!({"unknown": true})),
+    ] {
+        let before = s.doc.to_json();
+        assert!(s.execute(id, &params).is_err(), "{id} {params}");
         assert_eq!(s.doc.to_json(), before);
     }
 }

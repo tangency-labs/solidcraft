@@ -407,12 +407,20 @@ fn a_body_the_view_leaves_out_is_skipped_as_not_drawn() {
     assert!(why.contains("doesn't draw that part: its source draws only the occurrences it chose"), "{why}");
 }
 
-/// A view that draws an exploded view takes no model dimensions, as `drawing.dimension.add` takes none
-/// there: one rule where both place a dimension. They would measure its parts where the design places
-/// them. The refusal leaves the drawing and the undo steps as they were.
+/// Whether `reply` brought in the plate's sketch's two dimensions, `width` reading 100 and `height` 60,
+/// as a top view of the plate reads them.
+fn brought_the_plates_two(s: &mut Session, reply: &Value, [width, height]: &[String; 2]) -> bool {
+    let read = added(s, reply);
+    read.len() == 2 && read[0].0 == *width && near(read[0].1, 100.0) && read[1].0 == *height && near(read[1].1, 60.0)
+}
+
+/// A view that draws an exploded view takes its model dimensions, as `drawing.dimension.add` takes
+/// dimensions there (#13048): read where the view draws its parts. Apart moves only the bolt, so the
+/// plate's sketch's 100 and 60 come in reading as on any top view of the plate.
 #[test]
-fn an_exploded_view_takes_no_model_dimensions() {
+fn an_exploded_view_takes_its_model_dimensions() {
     let (mut s, _) = plate();
+    let two: [String; 2] = dimensions_of(&s, "Plate").try_into().unwrap();
     run(&mut s, "component.create", json!({"name": "Bolt"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 40, "corner": [0, 0, 20], "body_name": "Shank"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -424,18 +432,17 @@ fn an_exploded_view_takes_no_model_dimensions() {
     run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": bolt, "translate": [0, 0, 50]}]}));
     let top = view(&mut s, json!("top"), [150.0, 150.0]);
     run(&mut s, "drawing.view.edit", json!({"view": top, "set": {"exploded": "Apart"}}));
-    let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
-    let e = refused(&mut s, json!({"view": top}));
-    assert!(e.contains("not supported yet: dimensions on an exploded view"), "{e}");
-    assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
+    let reply = brought(&mut s, &top, json!({}));
+    assert!(brought_the_plates_two(&mut s, &reply, &two), "{reply}");
 }
 
-/// A view in a position of its own takes no model dimensions either, by the same rule: they would
-/// measure its parts where the design places them. The plate, with its sketch's two dimensions to bring
-/// in, and a bolt on revolute joint Turn turned 30°. The drawing and the undo steps are left as they were.
+/// A view in a position of its own takes its model dimensions too, by the same rule. The plate, with
+/// its sketch's two dimensions to bring in, and a bolt on revolute joint Turn turned 30°, which leaves
+/// the plate where it is: the 100 and 60 come in as on any top view of the plate.
 #[test]
-fn a_posed_view_takes_no_model_dimensions() {
+fn a_posed_view_takes_its_model_dimensions() {
     let (mut s, _) = plate();
+    let two: [String; 2] = dimensions_of(&s, "Plate").try_into().unwrap();
     run(&mut s, "component.create", json!({"name": "Bolt", "grounded": false}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 40, "corner": [0, 0, 20], "body_name": "Shank"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -443,8 +450,32 @@ fn a_posed_view_takes_no_model_dimensions() {
     run(&mut s, "joint.as_built", json!({"type": "revolute", "name": "Turn", "a": 0, "b": "Bolt", "at": at}));
     let view = view(&mut s, json!("top"), [150.0, 150.0]);
     run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"pose": [{"joint": "Turn", "values": [30]}]}}));
-    let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
-    let e = refused(&mut s, json!({"view": view}));
-    assert!(e.contains("not supported yet: dimensions on a view in a position of its own"), "{e}");
-    assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
+    let reply = brought(&mut s, &view, json!({}));
+    assert!(brought_the_plates_two(&mut s, &reply, &two), "{reply}");
+}
+
+/// The issue's primitives (#19885): a box, a fillet and a hole bring in their own dimensions, found
+/// on the exact body. Its 100 x 60 x 10 plate has its corners rounded 5 and a hole 10 across: on the
+/// top view the length and the width come in (100 and 60), the height can't be measured there, and
+/// on the front view the height does (10); the fillet's radius and the hole's diameter read 5 and 10.
+#[test]
+fn a_boxs_fillets_and_holes_sizes_come_in() {
+    let mut s = Session::default();
+    for (name, value) in [("L", "100 mm"), ("W", "60 mm"), ("T", "10 mm"), ("D", "10 mm")] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "solid.box", json!({"length": "L", "width": "W", "height": "T", "name": "Plaque", "body_name": "Plaque"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 5], [100, 0, 5], [0, 60, 5], [100, 60, 5]], "radius": 5}));
+    run(&mut s, "solid.hole", json!({"position": ["25 mm", "W/2", "T"], "diameter": "D"}));
+    let top = view(&mut s, json!("top"), [120.0, 180.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    let read = added(&mut s, &reply);
+    let names: Vec<&str> = read.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["Length", "Width", "Radius", "Diameter"], "{reply}");
+    assert!(read.iter().zip([100.0, 60.0, 5.0, 10.0]).all(|((_, r), e)| near(*r, e)), "{read:?} {reply}");
+    assert_eq!(skipped_for(&reply, "unmeasurable"), ["Height"], "{reply}");
+    let front = view(&mut s, json!("front"), [300.0, 180.0]);
+    let second = brought(&mut s, &front, json!({}));
+    let read = added(&mut s, &second);
+    assert!(read.len() == 1 && read[0].0 == "Height" && near(read[0].1, 10.0), "{second}");
 }

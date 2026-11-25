@@ -61,6 +61,7 @@ with SolidCraft, the user installs the agent.
 | Google Antigravity | a separate server, `agy_acp_server.par` (`.exe` on Windows), from the ACP registry's zip (`agy-acp-server-1.4.0-…`, with `localharness_external` beside it, ~330 MB). The `agy` command (1.4.0) rejects `--acp`; its `--input-format stream-json` print mode is not ACP. Started without arguments (the registry's Linux entry passes an empty `--uid=`, not needed here). | proprietary (Google's terms) | none: `--version` prints a build date and takes about two seconds, so it is not asked | Agent methods `oauth-personal`, `oauth-business`, `gemini-api-key` (`GEMINI_API_KEY`), `agent-platform`; `session/new` answers "Authentication required" until one is chosen. Settings in `~/.gemini/antigravity-acp/settings.json`. |
 | Gemini CLI (retired) | `gemini --acp` | `@google/gemini-cli` 0.64, Apache-2.0 | `--version` | Google ended it for consumer accounts on 2026-06-18 in favour of Antigravity. Still found when installed (enterprise licences may keep it working) but no longer offered for install. Its own login `~/.gemini/oauth_creds.json` or a key in the environment. |
 | OpenCode | built in: `opencode acp` | `opencode-ai` 1.19, MIT | `--version` | Its own providers' logins (`~/.local/share/opencode/auth.json`) or keys in the environment. |
+| Mistral Vibe | `uv tool install mistral-vibe`, then `vibe-acp` over stdio | Apache-2.0 | `vibe-acp --version` | Vibe's ACP sign-in or `vibe --setup`. Vibe keeps credentials in its keyring or `~/.vibe/.env` and accepts `MISTRAL_API_KEY`. |
 | XAI Grok | built in: `grok agent stdio` | [Grok Build](https://github.com/xai-org/grok-build), Apache-2.0; installed separately | `grok --version` prints `grok 1.0.58 (…) [alpha]` (checked 2026-10-15; in-app connection also checked with 1.0.60) | Its own `~/.grok/auth.json` or `XAI_API_KEY`. `grok login` signs in in the browser; ACP advertises `cached_token` and `grok.com` authentication methods. |
 | Others in the ACP registry | `copilot --acp`, `qwen --acp`, `opencode acp`, `goose acp`, `cline --acp`, `kimi acp`, … | mixed; several are proprietary, one is GPL and one AGPL (we only start them as programs, never link them) | `--version` | each its own |
 
@@ -224,10 +225,26 @@ behavior.
 
 ACP lets the client offer a file system and a terminal; the chat offers neither, and starts the
 agent in an empty working folder of SolidCraft's own (`<data>/agent-chat/work`), not the
-design's folder. The Claude Code adapter has shell, file and web tools of its own anyway: the
-session asks it to turn them off (`_meta.claudeCode.options.disallowedTools`) and not to offer
-"bypass permissions". Other agents' own permission requests appear in the panel with their
-options.
+design's folder. The Claude Code adapter has shell, file and web tools of its own anyway, and
+loads the user's claude.ai connectors and their own MCP servers (#19554). The session's
+`_meta.claudeCode.options`, which the adapter spreads over its own defaults, close all of that:
+- `tools: ["ExitPlanMode"]` (`acp::CLAUDE_TOOLS`): the only built-in tools. A list of what is
+  allowed, so a tool a later Claude Code adds stays off. `ExitPlanMode` ends the plan mode the
+  mode picker offers; without it the agent stays in plan mode.
+- `disallowedTools` (`acp::CLAUDE_DISALLOWED_TOOLS`): the shell, file and web tools, a second
+  guard.
+- `strictMcpConfig: true`: only the servers in `session/new`'s `mcpServers`, that is
+  `solidcraft-app`, or none.
+- `allowDangerouslySkipPermissions: false`: no "bypass permissions".
+
+The user's own Claude Code settings still load (`settingSources` is the adapter's default):
+leaving them out removed nothing more and would drop a settings file's `env` (Bedrock, Vertex or
+a proxy). Plugins synced from the user's claude.ai organisation still load too; with no `Skill`
+tool their skills can't run, but their hooks do. Checked with `claude-agent-acp` 0.107.0, from the
+session's `init` event and with `ToolSearch` over ACP after the connectors had time to load:
+before, 39 connector tools, the user's own servers and 21 built-in tools outside the disallowed
+list; after, `solidcraft-app`'s tools and `ExitPlanMode`. Other agents' own permission requests
+appear in the panel with their options.
 
 ### Processes
 
