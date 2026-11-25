@@ -941,9 +941,9 @@ fn a_shaded_part_leaves_out_only_its_own_lines() {
     assert_eq!(bodies(&model_shaded).union(&bodies(&references_shaded)).cloned().collect::<std::collections::BTreeSet<_>>(), bodies(&all));
 }
 
-/// What the snapshot refuses, each with nothing changed: bad settings, the shaded styles with
-/// lines until the view's exact lines, the sheet's resolution out of range, an empty design, a
-/// position off the sheet's limit, and a view that would reach past the paper's coordinates.
+/// What the snapshot refuses, each with nothing changed: bad settings, the sheet's resolution out of
+/// range, an empty design, a position off the sheet's limit, and a view that would reach past the
+/// paper's coordinates.
 #[test]
 fn hostile_snapshots_are_refused() {
     let mut s = block();
@@ -1396,6 +1396,44 @@ fn a_pocket_behind_the_front_face_is_hidden() {
         inside && [p.x - 190.0, p.x - 230.0, p.y - 143.5, p.y - 153.5].iter().any(|d| d.abs() < 1e-6)
     };
     assert!(segments(&v, "hidden").iter().all(|(a, b)| on_pocket(*a) && on_pocket(*b)), "{v}");
+}
+
+/// The shaded styles with lines draw the lines their names say, as a saved view does
+/// ([`VisualStyle::draws_hidden`]): the pocket above, shaded with hidden lines, has the lines
+/// `visible_hidden` has, its 100 mm of hidden lines too; shaded with visible lines, the lines
+/// `visible` has; and each a picture. With a scene, the picture is the scene's first item, under
+/// the lines.
+#[test]
+fn a_shaded_snapshot_draws_the_lines_its_style_names() {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [30, 40, 5], "operation": "cut", "targets": ["Block"]}));
+    let styled = |s: &mut Session, style: &str| snap(s, json!({"scale": "1:1", "visual_style": style, "scene": true}));
+    let both = |v: &Value| (segments(v, "hidden"), segments(v, "visible"));
+    let (lines, hidden) = (styled(&mut s, "visible_hidden"), styled(&mut s, "shaded_visible_hidden"));
+    assert!((drawn_length(&hidden, "hidden") - 100.0).abs() < 1e-6, "{hidden}");
+    assert_eq!(both(&hidden), both(&lines), "{hidden}");
+    let (lines, visible) = (styled(&mut s, "visible"), styled(&mut s, "shaded_visible"));
+    assert!(segments(&visible, "hidden").is_empty() && both(&visible) == both(&lines), "{visible}");
+    for shaded in [&hidden, &visible] {
+        let items = shaded["scene"]["groups"][0]["items"].as_array().unwrap();
+        assert!(shaded.get("picture").is_some() && items[0]["kind"] == "picture", "{shaded}");
+        assert!(items[1..].iter().all(|item| item["kind"] == "stroke") && items.len() > 1, "{shaded}");
+    }
+}
+
+/// The snapshot's parameter text names every key its contract takes, and every visual style as one it
+/// draws: none is left "not supported yet".
+#[test]
+fn the_snapshot_text_names_each_key_and_style_it_takes() {
+    let text = COMMANDS.iter().find(|c| c.id == CMD).unwrap().params;
+    let schema = crate::schema::input_schema_for::<SnapshotParams>();
+    for key in schema.as_value()["properties"].as_object().unwrap().keys() {
+        assert!(text.contains(&format!("{key}?")), "{key}: {text}");
+    }
+    for style in VisualStyle::ALL {
+        assert!(text.contains(&snake_name(style)), "{style:?}: {text}");
+    }
+    assert!(!text.contains("supported yet"), "{text}");
 }
 
 /// Two blocks side by side, touching at x = 100: from the front at 1:2 their shared side, 222.5 mm
@@ -1883,13 +1921,15 @@ fn a_reference_part_much_bigger_than_the_model_is_held_or_refused() {
 }
 
 /// Reference lines test against everything: with both parts reference, the block hides 20 mm of the
-/// plate, the setting off.
+/// plate, the setting off. Shaded with hidden lines, they draw the same lines.
 #[test]
 fn reference_parts_hide_each_other_whatever_the_setting() {
     let (mut s, [plate, _]) = plate_and_block(5.0);
     run(&mut s, "occurrence.bom_type", json!({"occurrence": plate, "bom_type": "reference"}));
-    let v = snap(&mut s, json!({"view": "top", "scale": "1:1", "reference_style": "visible_hidden"}));
-    assert_lengths(&v, true, 220.0, 20.0);
+    for style in ["visible_hidden", "shaded_visible_hidden"] {
+        let v = snap(&mut s, json!({"view": "top", "scale": "1:1", "reference_style": style}));
+        assert_lengths(&v, true, 220.0, 20.0);
+    }
 }
 
 /// A reference part's edge on a model part's: the block's right edge moved onto the plate's. Merged
@@ -4781,6 +4821,40 @@ fn a_flat_view_inspects_as_flat() {
     }
     let at = run(&mut s, PROJECTION_FOR, json!({"parent": parent, "offset_mm": [80.0, 0.0]}));
     assert_eq!((at["kind"].as_str(), at["why"].as_str()), (Some("none"), Some(refusal)));
+}
+
+/// `drawing.view.inspect`'s and `drawing.inspect`'s texts list every kind a saved view inspects as
+/// ([`ViewKind::name`]), in the record's order.
+#[test]
+fn the_inspect_texts_list_every_kind_of_view() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+    let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(0.0, -1.0), Vec2::new(0.0, 1.0)], ArrowSide::Right).unwrap();
+    let kinds = [
+        ViewKind::Base { source: 0, view: ViewDirection::Named(NamedView::Front) },
+        ViewKind::Projected { parent: 0, side: ProjectedSide::Right },
+        ViewKind::Section { parent: 0, line },
+        ViewKind::Pictorial { parent: 0, diagonal: Diagonal::AboveRight },
+        ViewKind::Auxiliary { parent: 0, toward: [1.0, 0.0] },
+        ViewKind::Detail { parent: 0, boundary: DetailBoundary::Circle { centre: [0.0, 0.0], radius: 1.0 } },
+        ViewKind::Flat { source: 0, body: String::new(), turn: QuarterTurn::None },
+    ];
+    for kind in &kinds {
+        // No wildcard: a new kind of view stops this test building, so it is added to `kinds` too.
+        match kind {
+            ViewKind::Base { .. }
+            | ViewKind::Projected { .. }
+            | ViewKind::Section { .. }
+            | ViewKind::Pictorial { .. }
+            | ViewKind::Auxiliary { .. }
+            | ViewKind::Detail { .. }
+            | ViewKind::Flat { .. } => {}
+        }
+    }
+    let listed = kinds.iter().map(ViewKind::name).collect::<Vec<_>>().join("|");
+    for id in [INSPECT, "drawing.inspect"] {
+        let text = crate::cmd::command_specs().into_iter().find(|c| c.id == id).unwrap().params;
+        assert!(text.contains(&format!("kind: {listed}, ")), "{id}: {listed}: {text}");
+    }
 }
 
 /// A flat view saved with its design and opened again in a new session keeps its body and turn, and

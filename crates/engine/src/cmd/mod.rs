@@ -9,6 +9,14 @@ macro_rules! created_doc {
     };
 }
 
+/// The kinds of saved view, as `ViewKind::name` gives them, for the params docs of `drawing.inspect`
+/// and `drawing.view.inspect` (`the_inspect_texts_list_every_kind_of_view` keeps it whole).
+macro_rules! view_kinds_doc {
+    () => {
+        "base|projected|section|pictorial|auxiliary|detail|flat"
+    };
+}
+
 /// A command that is designed and registered (id, toolbar place, icon, params doc) but not built
 /// yet. It is disabled with the reason, so the toolbar greys it and says why, and its `run`
 /// refuses too, however it is reached. `$issue` is the GitHub issue that tracks building it.
