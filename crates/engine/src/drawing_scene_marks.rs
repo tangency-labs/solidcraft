@@ -182,7 +182,9 @@ fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overs
 }
 
 fn stroke(line: solidcore_record::Seg2) -> Item {
-    Item::Stroke { path: vec![line], closed: false, width_mm: WIDTH_MM, pattern: Some(chain(line.length() / 2.0)) }
+    let (a, b) = (line.start(), line.end());
+    let length = solidcraft_kernel::services::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
+    Item::Stroke { path: vec![line], closed: false, width_mm: WIDTH_MM, pattern: Some(chain(length / 2.0)) }
 }
 
 /// The chain line's dashes, with the middle of a long dash `at` millimetres along the path.

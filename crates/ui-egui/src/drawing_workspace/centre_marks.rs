@@ -54,7 +54,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     }
     if clicked {
         match dimension::pick(app, sheet, point, band) {
-            Ok(Some((view, hole))) if matches!(hole.shape, Shape::Round(_)) => toggle(app, &mut draft, (sheet, revision, view), hole),
+            Ok(Some((view, hole))) if is_hole(&hole) => toggle(app, &mut draft, (sheet, revision, view), hole),
             Ok(_) => {}
             Err(error) => app.set_status(error, true),
         }
@@ -63,9 +63,9 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     // not picked yet.
     let view = draft.picks.as_ref().map(|picks| picks.view);
     if let Some((on, hole)) = dimension::hovered(app, at, sheet, point, band, true)
-        && matches!(hole.shape, Shape::Round(_))
+        && is_hole(&hole)
         && view.is_none_or(|view| view == on)
-        && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same_edge(&hole)))
+        && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same(&hole)))
     {
         dimension::paint_pick(painter, at, hole.shape, &hole.stroke);
     }
@@ -75,6 +75,12 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     app.drawing_workspace.centre_marks = Some(draft);
 }
 
+/// Whether a pick is a hole: a round edge seen face on. A curved face's round outline (a sphere's)
+/// is no edge, so it is not one.
+fn is_hole(pick: &Picked) -> bool {
+    matches!(pick.shape, Shape::Round(_)) && !pick.is_outline()
+}
+
 /// A click on a hole picks it, or drops it if it is picked. Every hole is on the first one's view.
 fn toggle(app: &mut SolveApp, draft: &mut Draft, (sheet, revision, view): (u64, u64, u64), hole: Picked) {
     let picks = draft.picks.get_or_insert_with(|| Picks { sheet, revision, view, holes: Vec::new() });
@@ -82,7 +88,7 @@ fn toggle(app: &mut SolveApp, draft: &mut Draft, (sheet, revision, view): (u64, 
         app.set_status(tr("ui.drawing_centre_tool.one_view"), true);
         return;
     }
-    match picks.holes.iter().position(|picked| picked.same_edge(&hole)) {
+    match picks.holes.iter().position(|picked| picked.same(&hole)) {
         Some(at) => {
             picks.holes.remove(at);
         }
