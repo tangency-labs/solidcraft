@@ -12,7 +12,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcore_record::Seg2;
-use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
 use solidcraft_doc::drawing::view::{Beside, Diagonal, QuarterTurn, ViewPlace};
 use solidcraft_doc::drawing_view::{MAX_JOINT_VALUES, MAX_POSE_JOINTS, TangentEdges, ViewDirection, ViewSettings};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
@@ -589,6 +589,10 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
+    /// A section view's cutting line, as `drawing.view.section` takes it: the cut moved or reshaped.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line: Option<CuttingLineParam>,
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
@@ -1227,6 +1231,14 @@ pub struct CuttingLineParam {
     #[schemars(length(min = 2, max = 32))]
     pub points: Vec<Point2>,
     pub arrows: ArrowSideParam,
+}
+
+impl CuttingLineParam {
+    /// The line as the drawing saves it, by its one checker ([`CuttingLine::new`]): the rule a new
+    /// section view and a moved cut both keep.
+    pub fn line(&self) -> solidcraft_doc::Result<CuttingLine> {
+        CuttingLine::new(self.kind.0, self.points.iter().map(|point| point.0).collect(), self.arrows.0)
+    }
 }
 
 /// A cutting line's shape.
