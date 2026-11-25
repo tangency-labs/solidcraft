@@ -18,12 +18,15 @@
 pub mod agreement;
 pub mod check;
 pub mod collapse;
+pub mod constraint;
 pub mod curve;
 pub mod folded;
 pub mod form;
 pub mod geometry;
+pub mod hole_stacks;
 pub mod label;
 pub mod normal_section;
+pub mod outline;
 pub mod pcurve;
 #[rustfmt::skip]
 pub mod plan;
