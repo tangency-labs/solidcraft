@@ -3251,7 +3251,7 @@ mod tests {
             shows: vec![ShownBody { path: vec![1], body: "Block".into(), reference: false, geometry: u64::MAX, threads: Vec::new() }],
             group: Arc::new(Group { object: view, kind: ObjectKind::View, items: vec![stroke] }),
             boundary: None,
-            model_centre: Vec2::new(50.0, 25.0),
+            frame_centre: Vec2::new(50.0, 25.0),
             why: None,
         }
     }

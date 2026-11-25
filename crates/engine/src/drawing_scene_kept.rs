@@ -98,7 +98,7 @@ pub(super) fn from_file(d: &Drawing, bytes: &[u8]) -> Kept {
     let gone: Arc<ModelState> = Arc::default();
     let kept = |saved: SheetView| -> Option<(u64, Entry)> {
         let view = d.resolve_view(saved.view).ok().filter(|view| view.flat.is_none() && digest(view) == saved.resolved)?;
-        let frame = crate::drawing_view::frame_at(view.basis, view.scale.value, saved.model_centre, Vec2::ZERO, super::CMD).ok()?;
+        let frame = crate::drawing_view::frame_at(view.basis, view.scale.value, saved.frame_centre, Vec2::ZERO, super::CMD).ok()?;
         let shows = saved.shows.into_iter().map(|b| (b.path, b.body, b.reference, b.geometry, b.threads)).collect();
         let drawn = Drawn {
             group: Some(saved.group),
@@ -106,7 +106,7 @@ pub(super) fn from_file(d: &Drawing, bytes: &[u8]) -> Kept {
             stats: None,
             boundary: saved.boundary,
             frame: Some(frame),
-            centre: saved.model_centre,
+            centre: saved.frame_centre,
             owners: None,
             why: saved.why,
             hatches: Vec::new(),
@@ -136,7 +136,7 @@ pub(super) fn saved(d: &Drawing, id: u64, entry: &Entry, now: &SourceKey) -> Opt
         shows: now.0.iter().map(shown).collect(),
         group: group.clone(),
         boundary: drawn.boundary,
-        model_centre: drawn.centre,
+        frame_centre: drawn.centre,
         why: drawn.why.clone(),
     })
 }

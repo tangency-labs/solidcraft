@@ -34,9 +34,9 @@ pub struct SheetView {
     /// Its lines, centred on the view.
     pub group: Arc<Group>,
     pub boundary: Option<Aabb2>,
-    /// The middle of the model's box on the view's plane: with the view's own plane and scale, the
-    /// frame its lines were drawn through.
-    pub model_centre: Vec2,
+    /// The point of the view's plane (model mm) its frame put at the view's centre: with the view's
+    /// own plane and scale, the frame its lines were drawn through.
+    pub frame_centre: Vec2,
     /// What it says beside its lines.
     pub why: Option<String>,
 }
@@ -122,6 +122,6 @@ impl SheetView {
         let finite = |p: Vec2| p.x.is_finite() && p.y.is_finite();
         let boundary = self.boundary.is_none_or(|b| finite(b.min) && finite(b.max));
         let side = Vec2::new(MAX_SIDE_MM, MAX_SIDE_MM);
-        finite(self.model_centre) && boundary && Scene::new(side, vec![Group::clone(&self.group)]).validate().is_ok()
+        finite(self.frame_centre) && boundary && Scene::new(side, vec![Group::clone(&self.group)]).validate().is_ok()
     }
 }

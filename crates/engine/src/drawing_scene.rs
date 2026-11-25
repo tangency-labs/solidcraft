@@ -831,8 +831,9 @@ struct Drawn {
     boundary: Option<Aabb2>,
     /// The frame its lines were drawn through, for its dimensions.
     frame: Option<ViewFrame>,
-    /// The point of the view's plane its frame puts at the view's centre (the middle of the model's
-    /// box): with the view's plane and scale, the frame again, for lines kept in the design's file.
+    /// The point of the view's plane its frame puts at the view's centre
+    /// ([`crate::drawing_view::frame_centre`]): with the view's plane and scale, the frame again, for
+    /// lines kept in the design's file.
     centre: Vec2,
     /// What drew each item of `group`, for [`line_at`].
     owners: Option<Arc<Owners>>,
@@ -1068,7 +1069,7 @@ fn draw(
                 stats: Some(lines.stats),
                 boundary,
                 frame: Some(frame),
-                centre: extents.model.center(),
+                centre: crate::drawing_view::frame_centre(view, &extents.model),
                 owners,
                 why: says,
                 hatches,
@@ -3833,10 +3834,11 @@ fn shows_now(
     SourceKey::of(shown.entry(choice).or_insert_with_key(|choice| sessions.drawing(choice).and_then(|(from, _)| crate::drawing_view::shown(from))))
 }
 
-/// Each drawing's lines for the design's file to keep ([`solidcraft_io::SheetLines`]): the views of
-/// the drawing open and of those closed that are current ([`kept::saved`]), and, for a drawing not
-/// opened since the design was, the lines its file kept, as they came. Nothing is drawn: a view not
-/// up to date is left out. A copy made to save the session has the session's ([`Cache::saving`]).
+/// Each drawing's lines for the design's file to keep ([`solidcraft_io::SheetLines`]): the views
+/// that are current ([`kept::saved`]) of the drawing open, of those another Sheet tile shows
+/// ([`Cache::parked`]) and of those closed, and, for a drawing not opened since the design was, the
+/// lines its file kept, as they came. Nothing is drawn: a view not up to date is left out. A copy
+/// made to save the session has the session's ([`Cache::saving`]).
 pub(crate) fn sheet_lines(s: &Session) -> Arc<Vec<(u64, SheetLines)>> {
     let cache = &s.drawing_scenes;
     if let Some(saving) = &cache.saving {
@@ -3848,7 +3850,13 @@ pub(crate) fn sheet_lines(s: &Session) -> Arc<Vec<(u64, SheetLines)>> {
     let mut shown = BTreeMap::new();
     let mut lines = Vec::new();
     for d in &s.doc.drawings {
-        let views = if cache.drawing == Some(d.id) { Some(&cache.views) } else { cache.kept.of(d.id).map(|kept| &kept.views) };
+        let views = if cache.drawing == Some(d.id) {
+            Some(&cache.views)
+        } else if let Some(parked) = cache.parked.get(&d.id) {
+            Some(&parked.views)
+        } else {
+            cache.kept.of(d.id).map(|kept| &kept.views)
+        };
         let Some(views) = views else {
             if let Some(bytes) = cache.filed.get(&d.id) {
                 lines.push((d.id, SheetLines::Kept(bytes.clone())));
