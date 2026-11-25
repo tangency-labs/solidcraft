@@ -293,8 +293,8 @@ fn a_view_with_nothing_to_measure_is_listed() {
     assert_eq!(of_kind(&reply, "nothing_shown"), [named("view", &view)], "{reply}");
 }
 
-/// A view of a configuration row the design no longer has shows nothing, and nor do the views that
-/// follow it: each is listed, saying why (#13048).
+/// A view of a configuration row the design no longer has is lost, and so are the views that follow
+/// it: each is listed as lost, saying why (#13048).
 #[test]
 fn a_view_of_a_deleted_configuration_row_is_listed() {
     let (mut s, _, [front, top], _) = crate::drawing_scene::tests::configured_front_and_top();
@@ -305,8 +305,8 @@ fn a_view_of_a_deleted_configuration_row_is_listed() {
     let reply = checked(&mut s, json!({}));
     let mut views = vec![named("view", &json!(ids::encode(front))), named("view", &json!(ids::encode(top)))];
     views.sort();
-    assert_eq!(of_kind(&reply, "nothing_shown"), views, "{reply}");
-    let whys: Vec<&Value> = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "nothing_shown").map(|f| &f["why"]).collect();
+    assert_eq!((of_kind(&reply, "lost"), of_kind(&reply, "nothing_shown")), (views, vec![]), "{reply}");
+    let whys: Vec<&Value> = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "lost").map(|f| &f["why"]).collect();
     assert_eq!(whys, [&json!("the configuration it draws is no longer in the design"); 2], "{reply}");
 }
 
@@ -315,9 +315,10 @@ fn object_of(kind: CheckedKind, id: u64) -> CheckedObject {
 }
 
 /// Every status a reference can have gives its own kind, or none when it is found and measured,
-/// and a view that can't be drawn is listed with why.
+/// and a view that can't be drawn, is lost or draws nothing is listed with why.
 #[test]
 fn each_status_gives_its_kind() {
+    use crate::drawing_view::Unmeasured;
     let cases = [
         (Status::Ok, None),
         (Status::Overridden, Some(FindingKind::Overridden)),
@@ -337,6 +338,11 @@ fn each_status_gives_its_kind() {
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
     assert!(view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new() }).is_none());
+    for (why, kind) in [(Unmeasured::SourceGone, FindingKind::Lost), (Unmeasured::NothingChosen, FindingKind::NothingShown)] {
+        let view = ViewState { view: 9, status: ViewStatus::Placeholder(why), stats: None, why: None, label: None, hatches: Vec::new() };
+        let finding = view_finding(7, &view).unwrap();
+        assert_eq!((finding.kind, finding.why), (kind, why.to_string()), "{why:?}");
+    }
 }
 
 /// A note on the chamfer's edge is lost with it; a note on the sheet reads no model.

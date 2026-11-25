@@ -144,7 +144,8 @@ const WINDOW_PICTURE_PIXELS: u64 = 16 << 20;
 pub enum Status {
     /// Its lines are in the scene.
     Drawn,
-    /// It has nothing to measure, so it draws nothing: the sheet page shows its placeholder.
+    /// It has nothing to measure, so it draws nothing: the sheet page shows its placeholder. It is
+    /// lost when that is because a reference it saved is no longer in the design ([`Unmeasured::lost`]).
     Placeholder(Unmeasured),
     /// It can't be drawn yet, or its lines are more than a paper scene holds: why. The sheet's
     /// other views are drawn all the same.
@@ -156,6 +157,7 @@ impl Status {
     pub fn name(&self) -> &'static str {
         match self {
             Status::Drawn => "drawn",
+            Status::Placeholder(why) if why.lost() => "lost",
             Status::Placeholder(_) => "placeholder",
             Status::Failed(_) => "failed",
         }
@@ -981,7 +983,7 @@ fn draw(
         return draw_flat(s, id, view, of);
     }
     // What the view chooses to show ([`crate::drawing_view::measured`]), and its reference parts' reach.
-    let measured = crate::drawing_view::measured(shown, view).map(|(set, extents)| {
+    let measured = crate::drawing_view::measured(&s.doc, shown, view).map(|(set, extents)| {
         let around = crate::drawing_view::shows(&set, &view.basis, &extents, view.reference_shown_percent);
         (set, extents, around)
     });
@@ -2727,9 +2729,10 @@ pub struct ViewStanding {
     pub view: u64,
     pub sheet: u64,
     /// `current`, `out_of_date` (not drawn yet, or drawn from another model or with other settings
-    /// than it has now), `placeholder` or `failed`.
+    /// than it has now), `placeholder`, `lost` (a placeholder because a reference it saved is gone)
+    /// or `failed`.
     pub status: &'static str,
-    /// Why, for a placeholder or a failed view.
+    /// Why, for a placeholder, a lost or a failed view.
     pub reason: Option<String>,
 }
 
@@ -3723,7 +3726,7 @@ impl PictureJob {
             let fail = |why: String| (grid, why);
             let scene = scene.map_err(fail)?;
             let shown = crate::drawing_view::shown(&copy);
-            let pictures = view_pictures(&shown, ticket.view, &resolved, Vec2::ZERO).map_err(|e| fail(reason(e)))?;
+            let pictures = view_pictures(&copy.doc, &shown, ticket.view, &resolved, Vec2::ZERO).map_err(|e| fail(reason(e)))?;
             let source = ticket.picture.source;
             let (_, wanted) = pictures.into_iter().find(|(s, _)| *s == source).ok_or_else(|| fail("its view no longer draws it".into()))?;
             let mut rows = PictureRows::new(&scene, &wanted, &grid, GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height }).map_err(fail)?;

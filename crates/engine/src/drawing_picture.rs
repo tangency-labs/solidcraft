@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use solidcore_record::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::view::ResolvedView;
-use solidcraft_doc::ids;
+use solidcraft_doc::{Document, ids};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::{Item, Picture, Pictures};
@@ -118,11 +118,12 @@ pub(crate) struct ViewPicture {
 }
 
 /// View `id`'s pictures, resolved as `view` and centred on `centre`, by source, bottom first: of the
-/// bodies it shows of `shown`, placed as its lines are ([`crate::drawing_view::measured`]), each with
-/// the bodies it draws ([`drawn_bodies`]). None when it has nothing to measure, when it is a flat
-/// pattern view or a section view (each draws only lines), or when its lines say why it isn't drawn
-/// ([`crate::drawing_view::not_drawable_apart`]).
+/// bodies it shows of `shown`, drawn from `doc`, placed as its lines are
+/// ([`crate::drawing_view::measured`]), each with the bodies it draws ([`drawn_bodies`]). None when it
+/// has nothing to measure, when it is a flat pattern view or a section view (each draws only lines),
+/// or when its lines say why it isn't drawn ([`crate::drawing_view::not_drawable_apart`]).
 pub(crate) fn view_pictures(
+    doc: &Document,
     shown: &std::result::Result<ShownSet, Unmeasured>,
     id: u64,
     view: &ResolvedView,
@@ -131,7 +132,7 @@ pub(crate) fn view_pictures(
     if shown.is_err() || view.flat.is_some() || view.cut.is_some() || crate::drawing_view::not_drawable_apart(view).is_some() {
         return Ok(Vec::new());
     }
-    let Ok((chosen, extents)) = crate::drawing_view::measured(shown, view) else { return Ok(Vec::new()) };
+    let Ok((chosen, extents)) = crate::drawing_view::measured(doc, shown, view) else { return Ok(Vec::new()) };
     let frame = ortho(&crate::drawing_view::view_frame(view, &extents.model, centre, CMD)?);
     let pictures = view_parts(&chosen, Styles::from(view));
     let count = pictures.len();
@@ -237,7 +238,7 @@ impl<'a> ViewPictures<'a> {
         let (mut pictures, mut spent) = (BTreeMap::new(), BTreeMap::new());
         let shown = crate::drawing_view::shown(s);
         for (id, view, centre) in crate::drawing_scene::views_on(d, sheet)? {
-            for (source, picture) in view_pictures(&shown, id, &view, centre)? {
+            for (source, picture) in view_pictures(&s.doc, &shown, id, &view, centre)? {
                 spent.entry(id).or_default();
                 if pictures.insert(source, picture).is_some() {
                     return Err(bad(CMD, format!("view {}: its picture's number is another's", ids::encode(id))));

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.sheet_page.lost": "Lost: {reason}"
+  },
+  "ar": {
+    "ui.sheet_page.lost": "مفقود: {reason}"
+  },
+  "he": {
+    "ui.sheet_page.lost": "אבד: {reason}"
+  },
+  "ja": {
+    "ui.sheet_page.lost": "失われました: {reason}"
+  },
+  "vi": {
+    "ui.sheet_page.lost": "Bị mất: {reason}"
+  },
+  "zh": {
+    "ui.sheet_page.lost": "已丢失：{reason}"
+  },
+  "de": {
+    "ui.sheet_page.lost": "Verloren: {reason}"
+  },
+  "ko": {
+    "ui.sheet_page.lost": "유실됨: {reason}"
+  }
+}

@@ -3555,7 +3555,8 @@ fn a_view_draws_what_it_shows() {
     let (lo, hi, _) = reach(&left);
     assert!((lo.x - 145.0).abs() < 1e-6 && (hi.x - 155.0).abs() < 1e-6, "its middle on its centre: {lo:?} {hi:?}");
 
-    // The record allows a choice no occurrence is left in; a deleted one comes to the same.
+    // The record allows a choice no occurrence is left in. Its occurrence is still in the design, so
+    // the view isn't lost: a deleted one is ([`a_view_of_deleted_occurrences_is_lost_until_they_come_back`]).
     let mut d = (**s.drawing("test").unwrap()).clone();
     let at = d.views.iter().position(|v| v.id == view).unwrap();
     Arc::make_mut(&mut d.views[at]).settings.occurrences = Some(vec![vec![first]].into());
@@ -3563,8 +3564,53 @@ fn a_view_draws_what_it_shows() {
     s.doc_mut().put_drawing(Arc::new(d));
     let scene = built(&s, sheet);
     assert_eq!(scene.views[0].status, Status::Placeholder(Unmeasured::NothingChosen));
+    assert_eq!(scene.views[0].status.name(), "placeholder");
     assert!(group(&scene.scene).is_none(), "left out, the sheet still draws");
-    assert!(Unmeasured::NothingChosen.to_string().contains("may have been deleted"));
+}
+
+/// A view whose chosen occurrences are all deleted is lost, and `drawing.status` says so and why,
+/// with other bodies left in the design and with none. Undoing the deletes draws it again.
+#[test]
+fn a_view_of_deleted_occurrences_is_lost_until_they_come_back() {
+    let (mut s, [first, second]) = two_cubes();
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let p = json!({"sheet": ids::encode(sheet), "scale": "1:1", "position_mm": [150, 150], "source": {"occurrences": [[second]]}});
+    run(&mut s, "drawing.view.base", p);
+    let says = |s: &mut Session| {
+        let status = settled(s, sheet).views[0].status.clone();
+        let reply = status_of(s).0;
+        (status, reply["views"][0]["status"].clone(), reply["views"][0]["reason"].clone())
+    };
+    let lost = (Status::Placeholder(Unmeasured::SourceGone), json!("lost"), json!(Unmeasured::SourceGone.to_string()));
+    assert_eq!(says(&mut s).1, json!("current"));
+    in_the_model(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    assert_eq!(says(&mut s), lost, "another body left");
+    in_the_model(&mut s, "selection.delete", json!({"occurrences": [first]}));
+    assert_eq!(says(&mut s), lost, "no body left");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(says(&mut s), lost, "the other back");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(says(&mut s).1, json!("current"), "its own back");
+}
+
+/// A view of a part that is in the design but has no bodies has nothing to draw, and isn't lost: the
+/// part it chose is still there.
+#[test]
+fn a_view_of_an_empty_part_is_a_placeholder_not_lost() {
+    let (mut s, _) = two_cubes();
+    nest(&mut s, 0);
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "scale": "1:1", "position_mm": [150, 150]}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    // Written into the record: `drawing.view.edit` refuses a choice that draws nothing.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let at = d.views.iter().position(|v| v.id == view).unwrap();
+    Arc::make_mut(&mut d.views[at]).settings.occurrences = Some(vec![vec![5000]].into());
+    s.doc_mut().put_drawing(Arc::new(d));
+    assert_eq!(settled(&mut s, sheet).views[0].status, Status::Placeholder(Unmeasured::NothingChosen));
+    assert_eq!(status_of(&mut s).1.get(&view).map(String::as_str), Some("placeholder"));
 }
 
 /// An object of a scene with `[min, max]` as its box: a view's boundary, or another object's bounds.

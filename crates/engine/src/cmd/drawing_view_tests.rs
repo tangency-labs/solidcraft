@@ -2422,8 +2422,9 @@ fn a_copied_view_keeps_what_it_shows() {
 }
 
 /// Deleting an occurrence never refuses the drawing. A `hide` path to it goes quiet, a `source` path
-/// to it with another left draws the other, and one with none left is a placeholder that says why;
-/// undoing the delete brings the lines back. The file still reads with the paths in it.
+/// to it with another left draws the other and says how many are gone, and one with none left is
+/// lost and says why; undoing the delete brings the lines back. The file still reads with the paths
+/// in it.
 #[test]
 fn a_deleted_occurrence_leaves_the_views_that_named_it() {
     let (mut s, hides, [first, second]) = two_cubes_drawn();
@@ -2437,8 +2438,11 @@ fn a_deleted_occurrence_leaves_the_views_that_named_it() {
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     assert!((width(&mut s, hides) - 10.0).abs() < 1e-6);
     assert!((width(&mut s, on_both) - 10.0).abs() < 1e-6);
+    let partly = json!("1 of the 2 occurrences it draws is no longer in the design");
+    assert_eq!(scene_entry(&mut s, on_both), (json!("drawn"), partly));
     let gone = inspect_view(&mut s, on_second);
-    assert_eq!((gone["extents"]["status"].as_str(), gone["extents"]["provenance"].as_str()), (Some("placeholder"), Some("nothing_chosen")), "{gone}");
+    assert_eq!((gone["extents"]["status"].as_str(), gone["extents"]["provenance"].as_str()), (Some("placeholder"), Some("source_gone")), "{gone}");
+    assert_eq!(scene_entry(&mut s, on_second), (json!("lost"), json!("the occurrences it draws are no longer in the design")));
     assert_eq!(gone["settings"]["occurrences"]["value"], json!([[second]]), "the path stays, for an undo: {gone}");
     let d = s.drawing("test").unwrap();
     assert_eq!(&Drawing::from_json(&d.to_json().unwrap()).unwrap(), &**d);
@@ -2663,8 +2667,8 @@ fn an_exploded_view_is_never_shaded() {
     assert!((width(&mut s, above) - 70.0).abs() < 1e-6);
 }
 
-/// Deleting an exploded view never refuses the drawing: a view that named it is a placeholder that
-/// says why, its choice stays for an undo, and undoing the delete draws it exploded again.
+/// Deleting an exploded view never refuses the drawing: a view that named it is lost and says why,
+/// its choice stays for an undo, and undoing the delete draws it exploded again.
 #[test]
 fn a_deleted_exploded_view_leaves_the_views_that_named_it() {
     let (mut s, view, _, apart) = exploded_pair();
@@ -2680,11 +2684,11 @@ fn a_deleted_exploded_view_leaves_the_views_that_named_it() {
         "{gone}"
     );
     assert_eq!(gone["settings"]["exploded"]["value"], json!({"view": apart}), "the choice stays, for an undo: {gone}");
-    // The sheet is drawn too, the view as its placeholder.
+    // The sheet is drawn too, the view as its placeholder, lost.
     let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
     let scene = run(&mut s, "drawing.scene", json!({"sheet": sheet}));
     let drawn = scene["views"].as_array().and_then(|views| views.iter().find(|v| v["view"] == json!(ids::encode(view))));
-    assert_eq!(drawn.map(|v| v["status"].clone()), Some(json!("placeholder")), "{scene}");
+    assert_eq!(drawn.map(|v| v["status"].clone()), Some(json!("lost")), "{scene}");
     let d = s.drawing("test").unwrap();
     assert_eq!(&Drawing::from_json(&d.to_json().unwrap()).unwrap(), &**d);
     run(&mut s, "drawing.close", json!({}));
@@ -2763,8 +2767,8 @@ fn a_view_of_a_row_draws_it_and_leaves_the_design() {
     assert!((width(&mut s, front) - 60.0).abs() < 1e-6 && (width(&mut s, active) - 60.0).abs() < 1e-6);
 }
 
-/// Deleting a row never refuses the drawing: a view that drew it is a placeholder that says why, and
-/// so are the views that follow it; its choice stays, for an undo, and undoing the delete draws the row
+/// Deleting a row never refuses the drawing: a view that drew it is lost and says why, and so are
+/// the views that follow it; its choice stays, for an undo, and undoing the delete draws the row
 /// again, as the row comes back with its id (#13048).
 #[test]
 fn a_deleted_configuration_row_leaves_the_views_that_named_it() {
@@ -2780,7 +2784,7 @@ fn a_deleted_configuration_row_leaves_the_views_that_named_it() {
     assert_eq!(gone["settings"]["configuration"]["value"], json!({"row": long}), "the choice stays, for an undo: {gone}");
     assert_eq!(gone["settings"]["configuration"].get("drawn"), Some(&Value::Null), "it draws no row: {gone}");
     for view in [front, right, top] {
-        assert_eq!(scene_entry(&mut s, view), (json!("placeholder"), json!(NO_ROW)), "{view}");
+        assert_eq!(scene_entry(&mut s, view), (json!("lost"), json!(NO_ROW)), "{view}");
     }
     let d = s.drawing("test").unwrap();
     assert_eq!(&Drawing::from_json(&d.to_json().unwrap()).unwrap(), &**d);
@@ -3856,7 +3860,7 @@ fn drawn_lines(s: &Session, id: u64) -> (ShownSet, Extents, crate::drawing_view:
     use crate::drawing_view::{CHORD_MM, LineRequest, PreparedBodies};
     let view = s.drawing("test").unwrap().resolve_view(id).unwrap();
     let shown = crate::drawing_view::shown(s);
-    let (set, extents) = crate::drawing_view::measured(&shown, &view).unwrap();
+    let (set, extents) = crate::drawing_view::measured(&s.doc, &shown, &view).unwrap();
     let frame = crate::drawing_view::frame(view.basis, view.scale.value, &extents.model, Vec2::ZERO, "test").unwrap();
     let request = LineRequest {
         shows: extents.model,
@@ -3929,7 +3933,7 @@ fn copies_of_a_part_are_cut_apart() {
     let groups = |id: u64| {
         let view = s.drawing("test").unwrap().resolve_view(id).unwrap();
         let shown = crate::drawing_view::shown(&s);
-        let (set, _) = crate::drawing_view::measured(&shown, &view).unwrap();
+        let (set, _) = crate::drawing_view::measured(&s.doc, &shown, &view).unwrap();
         let placed = crate::mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
         placed.iter().map(|p| p.group).collect::<BTreeSet<_>>().len()
     };
@@ -3972,7 +3976,7 @@ fn a_line_that_keeps_none_of_the_parts_shows_the_placeholder() {
     let (mut s, [front, ..]) = three_views();
     let cut = section_of(&mut s, front, SectionKind::Full, &[[-40.0, 0.0], [40.0, 0.0]], ArrowSide::Right);
     let view = s.drawing("test").unwrap().resolve_view(cut).unwrap();
-    assert_eq!(crate::drawing_view::measured(&crate::drawing_view::shown(&s), &view).err(), Some(Unmeasured::CutAway));
+    assert_eq!(crate::drawing_view::measured(&s.doc, &crate::drawing_view::shown(&s), &view).err(), Some(Unmeasured::CutAway));
     let reply = inspect_view(&mut s, cut);
     assert_eq!(reply["extents"]["provenance"], json!("cut_away"), "{reply}");
 }
@@ -5033,7 +5037,7 @@ fn front_section(s: Session, points: &[[f64; 2]]) -> (Session, u64) {
 fn drawn_hatches(s: &Session, id: u64) -> (ShownSet, Vec<crate::drawing_view::BodyHatch>) {
     let view = s.drawing("test").unwrap().resolve_view(id).unwrap();
     let shown = crate::drawing_view::shown(s);
-    let (set, extents) = crate::drawing_view::measured(&shown, &view).unwrap();
+    let (set, extents) = crate::drawing_view::measured(&s.doc, &shown, &view).unwrap();
     let frame = crate::drawing_view::frame(view.basis, view.scale.value, &extents.model, Vec2::ZERO, "test").unwrap();
     let hatching = crate::drawing_view::hatches(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value);
     assert_eq!(hatching.refused, vec![], "every cut body is hatched");

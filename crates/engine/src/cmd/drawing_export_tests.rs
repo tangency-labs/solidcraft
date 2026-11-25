@@ -196,8 +196,8 @@ fn a_failed_view_is_named_and_nothing_is_written() {
 
 /// A view of a configuration row is exported as the row builds it (#13048): nothing has drawn it before
 /// the export, so its copy is made for the export, on an automatic drawing and on a deferred one. A
-/// view of a row the design no longer has, and the view that follows it, are placeholders that say
-/// why, and the sheet is written all the same.
+/// view of a row the design no longer has, and the view that follows it, are lost and say why, and
+/// the sheet is written all the same, as it draws them.
 #[test]
 fn a_view_of_a_configuration_row_exports_as_the_row_builds_it() {
     let (mut s, sheet, [front, _], _) = crate::drawing_scene::tests::configured_front_and_top();
@@ -225,7 +225,7 @@ fn a_view_of_a_configuration_row_exports_as_the_row_builds_it() {
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
     let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
     let why = json!("the configuration it draws is no longer in the design");
-    assert_eq!(statuses(&reply), vec![(json!("placeholder"), why); 2], "{reply}");
+    assert_eq!(statuses(&reply), vec![(json!("lost"), why); 2], "{reply}");
     assert_eq!(reply["svg"].as_str().map(str::as_bytes), Some(scene_svg(&s, sheet).as_slice()));
 }
 

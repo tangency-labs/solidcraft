@@ -86,8 +86,9 @@ impl JsonSchema for SheetPathSegResult {
     }
 }
 
-/// One view on the sheet: `drawn`, `placeholder` (nothing to measure, so no lines) or `failed`,
-/// with why. A drawn view can say why too, as a note does: its position names joints that are gone.
+/// One view on the sheet: `drawn`, `placeholder` (nothing to measure, so no lines), `lost` (a
+/// placeholder because the occurrences, exploded view or configuration row it saved are no longer in
+/// the design) or `failed`, with why. A drawn view can say why too, as a note does: its position names joints that are gone.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SheetSceneView {
     pub view: String,
@@ -366,7 +367,7 @@ pub struct DrawingRebuildResult {
     pub param_warnings: Vec<String>,
 }
 
-/// One view: `current`, `out_of_date`, `placeholder` or `failed`, with why for the last two.
+/// One view: `current`, `out_of_date`, `placeholder`, `lost` or `failed`, with why for the last three.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ViewStatusResult {
     pub view: String,

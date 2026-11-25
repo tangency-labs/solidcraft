@@ -21,8 +21,8 @@
 //!   (D29). Nothing here
 //!   reaches the design, undo or a file: print and export are always white.
 //! - **A view's state shows in words and shape**, never colour alone (D26): needs update (dashed),
-//!   nothing to draw (dotted) and can't be drawn (a cross), each with its words beside the view's
-//!   boundary.
+//!   nothing to draw (dotted), lost (dotted: what it saved is gone) and can't be drawn (a cross),
+//!   each with its words beside the view's boundary.
 //! - **Hover and selection** look as they do in a sketch: what the pointer is over, and what is
 //!   selected, is drawn in the accent colour, with no box round it.
 
@@ -1002,13 +1002,13 @@ fn waiting_views(
     waiting
 }
 
-/// What is said beside a view: why it draws nothing, and whether it needs an update (D26's
-/// "Needs update"). Nothing for a
-/// view drawn and current.
+/// What is said beside a view: why it draws nothing, or that it is lost, and whether it needs an
+/// update (D26's "Needs update"). Nothing for a view drawn and current.
 pub(crate) fn words(status: &Status, out_of_date: bool) -> Vec<String> {
     let mut words = Vec::new();
     match status {
         Status::Drawn => {}
+        Status::Placeholder(why) if why.lost() => words.push(solidcraft_ui_text::format("ui.sheet_page.lost", &[("reason", &why.to_string())])),
         Status::Placeholder(why) => words.push(solidcraft_ui_text::format("ui.sheet_page.placeholder", &[("reason", &why.to_string())])),
         Status::Failed(why) => words.push(solidcraft_ui_text::format("ui.sheet_page.failed", &[("reason", why)])),
     }

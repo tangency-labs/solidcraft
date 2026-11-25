@@ -20,7 +20,7 @@ use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind};
 use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::drawing_view::{Exploded, Pose, StudyStep, ViewConfiguration};
-use solidcraft_doc::{MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, ids};
+use solidcraft_doc::{Document, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, ids};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame};
 use solidcraft_geom::paper::line::LineGroup;
@@ -71,8 +71,11 @@ pub enum Unmeasured {
     NoBodies,
     /// The bodies of the assembly can't be placed.
     NotPlaced,
-    /// The view's `source` and `hide` leave nothing, as when the occurrences it drew were deleted.
+    /// The view's `source` and `hide` leave nothing, though the occurrences it chose are still in the
+    /// design.
     NothingChosen,
+    /// Every occurrence the view's `source` chose is no longer in the design.
+    SourceGone,
     /// The exploded view it draws is no longer in the design.
     NoExplodedView,
     /// Its joints can't be driven to the position it draws.
@@ -99,6 +102,7 @@ impl Unmeasured {
             Unmeasured::NoBodies => "no_bodies",
             Unmeasured::NotPlaced => "not_placed",
             Unmeasured::NothingChosen => "nothing_chosen",
+            Unmeasured::SourceGone => "source_gone",
             Unmeasured::NoExplodedView => "no_exploded_view",
             Unmeasured::NotPosed => "not_posed",
             Unmeasured::NoConfiguration => "no_configuration",
@@ -106,6 +110,12 @@ impl Unmeasured {
             Unmeasured::NoFlat => "no_flat",
             Unmeasured::CutAway => "cut_away",
         }
+    }
+
+    /// Whether a reference the view saved is no longer in the design: the occurrences it chose, its
+    /// exploded view or its configuration row. Such a view is `lost` ([`crate::drawing_scene::Status::name`]).
+    pub fn lost(self) -> bool {
+        matches!(self, Unmeasured::SourceGone | Unmeasured::NoExplodedView | Unmeasured::NoConfiguration)
     }
 }
 
@@ -118,7 +128,8 @@ impl fmt::Display for Unmeasured {
             ),
             Unmeasured::NoBodies => f.write_str("the view's source has no bodies"),
             Unmeasured::NotPlaced => f.write_str("the assembly's bodies can't be placed"),
-            Unmeasured::NothingChosen => write!(f, "{NOTHING_CHOSEN}: the occurrences it chose may have been deleted"),
+            Unmeasured::NothingChosen => f.write_str(NOTHING_CHOSEN),
+            Unmeasured::SourceGone => f.write_str("the occurrences it draws are no longer in the design"),
             Unmeasured::NoExplodedView => f.write_str("the exploded view it draws is no longer in the design"),
             Unmeasured::NotPosed => f.write_str("its position can't be placed"),
             Unmeasured::NoConfiguration => f.write_str("the configuration it draws is no longer in the design"),
@@ -462,8 +473,9 @@ pub fn gone_joints(s: &Session, view: &ResolvedView) -> Vec<u64> {
 
 /// What the sheet says beside saved view `view`, drawn from `s` (#13048), as a drawn note says why:
 /// that its configuration row rebuilds with `failing` features that the design builds ([`ViewCopy`]),
-/// and that its position names joints or a motion study `s`'s design no longer has. With none of its
-/// joints left, or its study gone, it draws the design's placement.
+/// that its position names joints or a motion study `s`'s design no longer has, and how many of the
+/// occurrences it chose are gone. With none of its joints left, or its study gone, it draws the
+/// design's placement; with every occurrence it chose gone, it is lost ([`measured`]).
 pub fn state_reason(s: &Session, view: &ResolvedView, failing: &[String]) -> Option<String> {
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     let configuration = match view.configuration.value {
@@ -479,10 +491,13 @@ pub fn state_reason(s: &Session, view: &ResolvedView, failing: &[String]) -> Opt
             .filter(|gone| *gone > 0)
             .map(|gone| format!("its position names {gone} joint{} the design no longer has", plural(gone))),
     };
-    match (configuration, position) {
-        (Some(configuration), Some(position)) => Some(format!("{configuration}; {position}")),
-        (configuration, position) => configuration.or(position),
-    }
+    let (gone, of) = gone_sources(&s.doc, view);
+    let source = (gone > 0 && gone < of).then(|| {
+        let is = if gone == 1 { "is" } else { "are" };
+        format!("{gone} of the {of} occurrences it draws {is} no longer in the design")
+    });
+    let says: Vec<String> = [configuration, position, source].into_iter().flatten().collect();
+    (!says.is_empty()).then(|| says.join("; "))
 }
 
 /// What saved view `view` draws from `sessions`: every body its session places ([`shown`]), or why
@@ -622,15 +637,23 @@ pub fn no_model_edges(view: &View) -> Option<&'static str> {
     matches!(view.kind, ViewKind::Flat { .. }).then_some(why)
 }
 
-/// What saved view `view` shows of `shown`, with its extents on its plane, or why there's nothing to
-/// measure: the one rule its boundary, its fitted scale and its lines are worked out by.
+/// What saved view `view` shows of `shown`, drawn from `doc`'s design, with its extents on its plane,
+/// or why there's nothing to measure: the one rule its boundary, its fitted scale and its lines are
+/// worked out by. A view that draws nothing because every occurrence it chose was deleted is lost
+/// ([`Unmeasured::SourceGone`]), whatever else the design still has.
 pub fn measured<'a>(
+    doc: &Document,
     shown: &'a std::result::Result<ShownSet, Unmeasured>,
     view: &ResolvedView,
 ) -> std::result::Result<(Cow<'a, ShownSet>, Extents), Unmeasured> {
-    let set = shown.as_ref().map_err(|why| *why)?.of_view(view);
+    let lost_or = |why| if source_gone(doc, view) { Unmeasured::SourceGone } else { why };
+    let set = match shown {
+        Ok(shown) => shown.of_view(view),
+        Err(Unmeasured::NoBodies) => return Err(lost_or(Unmeasured::NoBodies)),
+        Err(why) => return Err(*why),
+    };
     if set.bodies.is_empty() {
-        return Err(Unmeasured::NothingChosen);
+        return Err(lost_or(Unmeasured::NothingChosen));
     }
     // Only a full section is cut so far ([`not_cut_yet`]): the others measure their bodies whole.
     let set = match &view.cut {
@@ -639,6 +662,20 @@ pub fn measured<'a>(
     };
     let extents = measure(&set, &view.basis)?;
     Ok((set, extents))
+}
+
+/// Saved view `view`'s `source` paths that name no occurrence of `doc`'s design now
+/// ([`Document::placement_frame`] refuses them), and how many paths it has: none of none when it
+/// draws every body. Undo brings a deleted occurrence back with its id, so the paths stay saved.
+fn gone_sources(doc: &Document, view: &ResolvedView) -> (usize, usize) {
+    let paths = view.occurrences.value.as_deref().unwrap_or_default();
+    (paths.iter().filter(|path| doc.placement_frame(path).is_err()).count(), paths.len())
+}
+
+/// Whether every occurrence saved view `view` chose is gone from `doc`'s design.
+fn source_gone(doc: &Document, view: &ResolvedView) -> bool {
+    let (gone, of) = gone_sources(doc, view);
+    of > 0 && gone == of
 }
 
 /// What a full section view along `cut` shows of `set`: each model body cut by the line's plane, the
@@ -825,8 +862,11 @@ pub fn on_sheet_from(sessions: &mut ViewSessions, drawing: &Drawing, id: u64, cm
         return flat_on_sheet(drawing, id, &flat(sessions.placed, of, cmd), cmd);
     }
     let centre = drawing.view_centre(id).map_err(|e| bad(cmd, e.to_string()))?;
-    let shown = shown_by(sessions, &view);
-    let measured = measured(&shown, &view).map(|(set, e)| (e, shows(&set, &view.basis, &e, view.reference_shown_percent)));
+    // Measured on the session it draws from, whose design says which of its occurrences are gone.
+    let measured = sessions.of(&view).and_then(|from| {
+        let shown = shown(from);
+        measured(&from.doc, &shown, &view).map(|(set, e)| (e, shows(&set, &view.basis, &e, view.reference_shown_percent)))
+    });
     placed(&view, measured, centre, cmd)
 }
 

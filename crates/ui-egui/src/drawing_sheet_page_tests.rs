@@ -2501,7 +2501,7 @@ fn a_single_sheet_sketch_is_painted_when_its_last_step_finishes() {
 }
 
 /// A view's state is in words beside it: one whose settings changed says it needs an update until it
-/// is drawn again, and one with nothing to show says why.
+/// is drawn again, and one with nothing to show or one that is lost says why.
 #[test]
 fn a_views_state_is_in_words() {
     let (mut h, front) = plate_sheet();
@@ -2518,10 +2518,13 @@ fn a_views_state_is_in_words() {
     let p = page(&mut h);
     assert!(p["views"].as_array().unwrap().iter().all(|v| v["out_of_date"] == false), "{p}");
 
-    // A view with nothing to draw, or one that can't be drawn, says why, out of date or not.
+    // A view with nothing to draw, one that is lost, or one that can't be drawn, says why, out of date
+    // or not.
     use solidcraft_engine::drawing_view::Unmeasured;
     let nothing = words(&Status::Placeholder(Unmeasured::NothingChosen), false);
     assert_eq!(nothing, [format!("Nothing to draw: {}", Unmeasured::NothingChosen)]);
+    let lost = words(&Status::Placeholder(Unmeasured::SourceGone), true);
+    assert_eq!(lost, [format!("Lost: {}", Unmeasured::SourceGone), "Needs update".to_string()]);
     let failed = words(&Status::Failed("too many lines".into()), true);
     assert_eq!(failed, ["Can't draw this view: too many lines", "Needs update"]);
     assert!(words(&Status::Drawn, false).is_empty());
