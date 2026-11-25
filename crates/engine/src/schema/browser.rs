@@ -93,6 +93,14 @@ pub struct RepairDone {
     pub modelling: bool,
     /// Its volume, mm³, when it is a closed solid.
     pub volume: Option<f64>,
+    /// The tolerance-scale defects SMLib's check fails that were healed first (edges shorter
+    /// than their tolerance, sliver faces between coincident edges, curve pieces of no length),
+    /// in a line; face indices in the rest of the report are the healed part's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healed: Option<String>,
+    /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_failed: Option<String>,
 }
 
 /// What `body.repair` returns.
@@ -115,6 +123,60 @@ pub struct RepairResult {
     /// How long the feature took to evaluate, in milliseconds.
     pub ms: Option<f64>,
     pub repair: RepairDone,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Remove a body's history (#18698): the features that built only this body go, and a base
+/// feature holds its B-rep as it is. Features that also build other bodies stay. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct RemoveHistoryParams {
+    /// The body (its name).
+    pub body: String,
+}
+
+/// A feature that worked before Remove History and fails after it, with why.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemoveHistoryBroken {
+    /// The feature's name.
+    pub feature: String,
+    /// Why it fails now.
+    pub error: String,
+}
+
+/// What `body.remove_history` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemoveHistoryResult {
+    /// The base feature's id.
+    pub feature: u64,
+    /// The base feature's name.
+    pub name: String,
+    /// The features that went: those that built only this body, and the sketches only they used.
+    pub removed: Vec<String>,
+    /// Features that built this body and stay, because they also build or change other bodies.
+    pub kept: Vec<String>,
+    /// The Remove feature added before the base when kept features still build the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove: Option<String>,
+    /// The body's faces after (the same as before).
+    pub faces: usize,
+    /// The body's edges after (the same as before).
+    pub edges: usize,
+    /// The body's vertices after (the same as before).
+    pub vertices: usize,
+    /// The body's volume before, in mm³.
+    pub volume_before: f64,
+    /// The body's volume after, in mm³ (the same as before, within the kernel's accuracy).
+    pub volume_after: f64,
+    /// Features that worked before and now fail: a reference the base feature's faces do not keep.
+    pub broken: Vec<RemoveHistoryBroken>,
+    /// References to the body's faces (sketch attachments, face appearances, print faces) that
+    /// could not move to the base feature's faces, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1632,13 +1694,11 @@ pub enum FlipAxis {
 }
 
 /// How a redefined sketch is attached to its plane: `exact_face` (to a face of a body, which it
-/// follows), `sheet_face` (to a face of a sheet part) or `fixed` (where it is: an origin,
-/// construction or explicit plane).
+/// follows) or `fixed` (where it is: an origin, construction or explicit plane).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RedefineAttachment {
     ExactFace,
-    SheetFace,
     Fixed,
 }
 
