@@ -1,31 +1,30 @@
-//! What the sheet scene's provider keeps of a drawing once it closes: each view's last lines, how the
-//! view drew them and what they showed, and each dimension's last reading, so the drawing opened
-//! again starts from them, each note's of a view, which rides with them, and, for the drawing closed
-//! last, each view's pictures' last pixels, shown stale until drawn again. No world state is held, so a
-//! closed drawing keeps no model. The pictures are only in memory, never saved; the views' lines are
-//! also kept in the design's file ([`solidcraft_io::SheetView`]): a drawing opened from it starts from
-//! them as from lines kept in memory ([`from_file`], [`saved`]).
+//! What the sheet scene's provider keeps of a drawing once it closes: each view's and each
+//! dimension's (or note's) entry as it was, all it drew and what that was drawn from, with its world
+//! state let go, so a closed drawing keeps no model; for the drawing closed last, each view's
+//! pictures' last pixels too, shown stale until drawn again. The drawing opened again starts from
+//! them. The pictures are only in memory, never saved; the views' lines are also kept in the
+//! design's file ([`solidcraft_io::SheetView`]): a drawing opened from it starts from them as from
+//! lines kept in memory ([`from_file`], [`saved`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use solidcraft_doc::ModelState;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_io::{SheetView, ShownBody};
 
-use super::{
-    Annotation, Drawn, DrawnDimension, DrawnFill, DrawnSketch, Lettering, Pixels, SketchContext, SourceInputs, SourceKey, Status, ThreadInfo, Vec2,
-};
+use super::{DimensionEntry, Drawn, DrawnFill, DrawnSketch, Entry, SketchContext, SourceInputs, SourceKey, Status, ThreadInfo, Vec2};
 
 /// Each closed drawing's last lines, by drawing.
 #[derive(Default)]
 pub(super) struct KeptLines(BTreeMap<u64, Kept>);
 
-/// A closed drawing's last lines: its views' and its dimensions', by id.
+/// A closed drawing's last lines: its views' and its dimensions' entries, by id.
 #[derive(Clone, Default)]
 pub(super) struct Kept {
-    pub(super) views: BTreeMap<u64, KeptView>,
-    pub(super) dimensions: BTreeMap<u64, KeptDimension>,
+    pub(super) views: BTreeMap<u64, Entry>,
+    pub(super) dimensions: BTreeMap<u64, DimensionEntry>,
     pub(super) sketches: BTreeMap<u64, KeptSketch>,
     pub(super) fills: BTreeMap<u64, KeptFill>,
 }
@@ -47,23 +46,16 @@ pub(super) struct KeptFill {
     pub(super) drawn: DrawnFill,
 }
 
-/// A view's last lines: drawn as `view` drew, from a world state that showed `shows`.
-#[derive(Clone)]
-pub(super) struct KeptView {
-    pub(super) view: ResolvedView,
-    pub(super) drawn: Drawn,
-    pub(super) shows: Option<Arc<SourceKey>>,
-    pub(super) pixels: BTreeMap<u64, Pixels>,
-}
-
-/// A dimension's last reading, or a note's: of `record`, on its view's drawing `view_serial`, with
-/// `lettering`.
-#[derive(Clone)]
-pub(super) struct KeptDimension {
-    pub(super) record: Annotation,
-    pub(super) view_serial: u64,
-    pub(super) lettering: Lettering,
-    pub(super) drawn: DrawnDimension,
+impl Kept {
+    /// The entries of a drawing closing, kept whole but drawn from a world state that has gone, as
+    /// [`super::Cache::redraw`]'s are: so they hold no model, and each is out of date once taken back.
+    /// Its sketches and fills, which hold no world state, are the caller's to add.
+    pub(super) fn closing(mut views: BTreeMap<u64, Entry>, mut dimensions: BTreeMap<u64, DimensionEntry>) -> Kept {
+        let gone: Arc<ModelState> = Arc::default();
+        views.values_mut().for_each(|view| view.state = gone.clone());
+        dimensions.values_mut().for_each(|dimension| dimension.state = gone.clone());
+        Kept { views, dimensions, ..Kept::default() }
+    }
 }
 
 impl KeptLines {
@@ -103,7 +95,8 @@ impl KeptLines {
 /// is asked as of any kept lines ([`super::keep_what_shows_the_same`]). Their lines name no body
 /// (picking draws them again, [`super::line_at`]); their dimensions are read again.
 pub(super) fn from_file(d: &Drawing, bytes: &[u8]) -> Kept {
-    let kept = |saved: SheetView| -> Option<(u64, KeptView)> {
+    let gone: Arc<ModelState> = Arc::default();
+    let kept = |saved: SheetView| -> Option<(u64, Entry)> {
         let view = d.resolve_view(saved.view).ok().filter(|view| view.flat.is_none() && digest(view) == saved.resolved)?;
         let frame = crate::drawing_view::frame_at(view.basis, view.scale.value, saved.model_centre, Vec2::ZERO, super::CMD).ok()?;
         let shows = saved.shows.into_iter().map(|b| (b.path, b.body, b.reference, b.geometry, b.threads)).collect();
@@ -118,15 +111,17 @@ pub(super) fn from_file(d: &Drawing, bytes: &[u8]) -> Kept {
             why: saved.why,
             hatches: Vec::new(),
         };
-        Some((saved.view, KeptView { view, drawn, shows: Some(Arc::new(SourceKey(shows))), pixels: BTreeMap::new() }))
+        let shows = Some(Arc::new(SourceKey(shows)));
+        Some((saved.view, Entry { state: gone.clone(), shows, view, drawn, marks: Vec::new(), serial: 0, pixels: BTreeMap::new() }))
     };
     Kept { views: solidcraft_io::sheet_views(bytes).into_iter().filter_map(kept).collect(), ..Kept::default() }
 }
 
-/// View `id` of `d` as its file keeps it, when it is current: drawn as `d` draws it now, from a model
-/// that showed `now`. A flat pattern view's lines are quick to draw again, and aren't kept.
-pub(super) fn saved(d: &Drawing, id: u64, view: &ResolvedView, drawn: &Drawn, shows: Option<&SourceKey>, now: &SourceKey) -> Option<SheetView> {
-    let current = view.flat.is_none() && shows == Some(now) && d.resolve_view(id).ok().as_ref() == Some(view);
+/// View `id` of `d` as its file keeps it, when its entry is current: drawn as `d` draws it now, from a
+/// model that showed `now`. A flat pattern view's lines are quick to draw again, and aren't kept.
+pub(super) fn saved(d: &Drawing, id: u64, entry: &Entry, now: &SourceKey) -> Option<SheetView> {
+    let Entry { view, drawn, shows, .. } = entry;
+    let current = view.flat.is_none() && shows.as_deref() == Some(now) && d.resolve_view(id).ok().as_ref() == Some(view);
     let (true, Status::Drawn, Some(group), Some(_)) = (current, &drawn.status, &drawn.group, drawn.frame) else { return None };
     let shown = |(path, body, reference, geometry, threads): &(Vec<u64>, String, bool, u64, Vec<ThreadInfo>)| ShownBody {
         path: path.clone(),
