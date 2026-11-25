@@ -807,20 +807,17 @@ fn change_sheet_text(app: &mut SolveApp, target: SheetText, typed: &str) -> Resu
                 .map_err(|err| shown_error("drawing.dimension.edit", &err))
         }
         SheetText::TitleCell { sheet, cell } => {
+            use crate::drawing_workspace::title_block::{shown_cells, typed_over};
             // As the sheet shows the cell now, and the value a typed text hides.
-            let read = app.run("drawing.inspect", json!({}))?;
-            let shown = read["sheets"]
-                .as_array()
-                .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
-                .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.as_str())))
-                .cloned()
-                .unwrap_or_default();
-            if shown["text"].as_str() == Some(typed) || (typed.is_empty() && shown["value"].is_null()) {
-                return Ok(read);
+            let shown = shown_cells(app, sheet)?.into_iter().find(|c| c["name"].as_str() == Some(cell.as_str())).unwrap_or_default();
+            let own = shown["value"].as_str().or(shown["text"].as_str()).unwrap_or_default();
+            let now = shown["value"].is_string().then(|| shown["text"].as_str()).flatten();
+            let wanted = typed_over(own, typed);
+            if wanted == now {
+                return Ok(shown);
             }
-            let own = typed.is_empty() || shown["value"].as_str() == Some(typed);
             let mut texts = serde_json::Map::new();
-            texts.insert(cell, if own { serde_json::Value::Null } else { json!(typed) });
+            texts.insert(cell, wanted.map_or(serde_json::Value::Null, |text| json!(text)));
             app.run("drawing.sheet.set", json!({"sheet": encode(sheet), "title_block_overrides": texts}))
                 .map_err(|err| shown_error("drawing.sheet.set", &err))
         }

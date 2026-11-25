@@ -20,6 +20,7 @@ pub(crate) mod note;
 mod panels;
 pub(crate) mod placement;
 pub(crate) mod print;
+pub(crate) mod title_block;
 
 use panels::Tool;
 
@@ -43,6 +44,8 @@ pub struct State {
     shown_for: Option<u64>,
     selection_seen: Option<u64>,
     add_sheet: Option<panels::AddSheet>,
+    /// The Title Block window, while it is open.
+    title_block: Option<title_block::Draft>,
     rename_sheet: Option<u64>,
     sheet_menu: Option<SheetMenu>,
     delete_sheet: Option<(u64, u64, u64)>,
@@ -104,6 +107,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.shown_for = None;
         app.drawing_workspace.selection_seen = None;
         app.drawing_workspace.add_sheet = None;
+        app.drawing_workspace.title_block = None;
         app.drawing_workspace.rename_sheet = None;
         app.drawing_workspace.sheet_menu = None;
         app.drawing_workspace.delete_sheet = None;
@@ -294,6 +298,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     let open = app.drawing_workspace.settings_open
         || app.drawing_workspace.options.is_some()
         || app.drawing_workspace.add_sheet.is_some()
+        || app.drawing_workspace.title_block.is_some()
         || app.drawing_workspace.first_sheet.is_some();
     app.drawing_workspace.settings_open = false;
     app.drawing_workspace.sheet_menu = None;
@@ -308,6 +313,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.shown_for = None;
     app.drawing_workspace.add_sheet = None;
+    app.drawing_workspace.title_block = None;
     app.drawing_workspace.first_sheet = None;
     app.drawing_workspace.settings = None;
     open
@@ -523,12 +529,8 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
     if !matches!(cell.kind, CellKind::Text(_)) {
         return false;
     }
-    let Ok(read) = app.run("drawing.inspect", serde_json::json!({})) else { return false };
-    let text = read["sheets"]
-        .as_array()
-        .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
-        .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.name.as_str())))
-        .and_then(|c| c["text"].as_str().map(str::to_owned));
+    let Ok(cells) = title_block::shown_cells(app, sheet) else { return false };
+    let text = cells.iter().find(|c| c["name"].as_str() == Some(cell.name.as_str())).and_then(|c| c["text"].as_str().map(str::to_owned));
     let Some(text) = text.filter(|text| !text.contains('\n')) else { return false };
     let title = cell.label.as_ref().map_or(cell.name.as_str(), |label| label.text.as_str()).to_owned();
     let mut overrides = serde_json::Map::new();
@@ -1097,6 +1099,7 @@ pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     first_sheet::show_picker(app, ctx);
     show_sheet_menu(app, ctx);
     show_delete_sheet(app, ctx);
+    title_block::show(app, ctx);
     if app
         .drawing_workspace
         .add_sheet
@@ -2175,6 +2178,34 @@ mod tests {
         crate::context_menu::pick(&mut h.app, "Delete").unwrap();
         h.frames(4);
         assert!(h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(note).is_none(), "the menu's Delete deletes it");
+    }
+
+    /// The sheet's Title block row in the Browser opens the title block's window on a double-click,
+    /// as a view's row opens its options. Esc closes it, and so does leaving Drawing.
+    #[test]
+    fn the_title_block_row_opens_the_title_block_window() {
+        use serde_json::json;
+        use solidcraft_engine::doc::ids::encode;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = true;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(8);
+        let sheet = encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+        let row = format!("drawing:browser:sheet:{sheet}:title-block");
+        h.step(&json!({"click": {"handle": row}, "double": true})).unwrap();
+        h.frames(4);
+        assert!(title_block::is_open(&h.app), "the row's double-click opens the window");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(3);
+        assert!(!title_block::is_open(&h.app), "Esc closes it");
+        h.step(&json!({"click": {"handle": row}, "double": true})).unwrap();
+        h.frames(4);
+        assert!(title_block::is_open(&h.app));
+        enter(&mut h.app, false).unwrap();
+        assert!(!title_block::is_open(&h.app), "leaving Drawing closes it");
     }
 
     #[test]

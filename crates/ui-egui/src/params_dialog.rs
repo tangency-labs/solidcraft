@@ -1013,7 +1013,7 @@ fn change(app: &mut SolveApp, d: &mut ParamsDialog, params: Value) -> Result<(),
 /// Run `steps` as one gesture: all of them or none, and one undo step for all. A refused step
 /// takes back the ones before it; afterwards only the design before the first step stays in the
 /// undo history, so one Undo takes the whole paste or fill back.
-fn run_as_one(app: &mut SolveApp, steps: &[(&str, Value)]) -> Result<(), String> {
+pub(crate) fn run_as_one(app: &mut SolveApp, steps: &[(&str, Value)]) -> Result<(), String> {
     let before = app.session.doc.clone();
     let undo = app.session.undo.len();
     for (index, (command, params)) in steps.iter().enumerate() {

@@ -789,14 +789,17 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::drawing_workspace::edit_object(app, kind, hit.object);
         }
     }
-    // A text cell of the title block likewise: what it shows is typed where it is.
+    // A text cell of the title block likewise: what it shows is typed where it is. Anywhere else on
+    // the block (its projection symbol, a logo, a value on several lines, the lines between cells)
+    // opens the block's window, which lists every cell.
     if owns_tools
         && response.double_clicked()
         && !placing
         && !hit.is_some_and(|hit| drawing.has_object(hit.object) || hit.kind == ObjectKind::PartsList)
         && let (Some(point), Some(at)) = (on_paper, response.interact_pointer_pos())
+        && !crate::drawing_workspace::edit_title_cell(app, sheet, point, at)
     {
-        crate::drawing_workspace::edit_title_cell(app, sheet, point, at);
+        crate::drawing_workspace::title_block::open_on(app, sheet, point);
     }
     if owns_tools {
         crate::dim_view::show_sheet_editor(app, ui.ctx());
