@@ -65,6 +65,7 @@ pub const DOCUMENTED: &[&str] = &[
     "drawing.print",
     "drawing.sketch.create",
     "drawing.table.edit",
+    "drawing.view.auxiliary",
     "drawing.view.detail",
     "edit.checkpoint",
     "edit.restore_checkpoint",
@@ -427,12 +428,15 @@ mod tests {
         );
     }
 
-    /// The ribbon's Detail View, kept as its planned entry for its artwork, shows the tool's help.
+    /// The ribbon's Detail View and Auxiliary View, kept as their planned entries for their artwork,
+    /// show their tools' help.
     #[test]
     fn a_planned_ribbon_entry_shows_its_working_commands_help() {
         crate::i18n::install();
-        assert_eq!(help("drawing.view.detail.planned"), help("drawing.view.detail"));
-        assert!(help("drawing.view.detail").is_some());
+        for working in ["drawing.view.detail", "drawing.view.auxiliary"] {
+            assert_eq!(help(&format!("{working}.planned")), help(working));
+            assert!(help(working).is_some(), "{working}");
+        }
     }
 
     #[test]

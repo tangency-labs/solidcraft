@@ -168,7 +168,7 @@ impl Picked {
     }
 
     /// The edge, or the outline's face: both are named by the body, the index and the path.
-    fn edge(&self) -> Value {
+    pub(super) fn edge(&self) -> Value {
         json!({"body": self.body, "index": self.index(), "path": self.path})
     }
 
@@ -176,7 +176,7 @@ impl Picked {
         json!({"centre": {"body": self.body, "index": self.index()}, "path": self.path})
     }
 
-    fn is_outline(&self) -> bool {
+    pub(super) fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
     }
 
@@ -261,7 +261,8 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
 }
 
 /// The line under `point`, picked: on a drawn view, an edge of a body or the outline of its curved face.
-fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
+/// The Auxiliary View tool picks its line with it too.
+pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
     let Some(hit) = drawing_scene::line_at(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
     let of = match hit.source {
         Source::Edge { edge, .. } => Of::Edge(edge),

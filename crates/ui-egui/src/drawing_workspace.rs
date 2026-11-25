@@ -11,6 +11,7 @@ use crate::SolveApp;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use solidcraft_theme::Tokens;
 
+pub(crate) mod auxiliary;
 pub(crate) mod browser;
 pub(crate) mod detail;
 pub(crate) mod dimension;
@@ -34,6 +35,7 @@ pub struct State {
     note: Option<note::Draft>,
     view_edit: Option<panels::ViewEdit>,
     detail: Option<detail::Draft>,
+    auxiliary: Option<auxiliary::Draft>,
     export: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
     dimension_hover: Option<dimension::Hover>,
@@ -98,6 +100,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.note = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
+        app.drawing_workspace.auxiliary = None;
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.dimension_hover = None;
         app.drawing_workspace.dimension_edit = None;
@@ -268,6 +271,10 @@ pub(crate) fn placing_detail(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Detail)
 }
 
+pub(crate) fn placing_auxiliary(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Auxiliary)
+}
+
 pub(crate) fn placing_note(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Note(None))
 }
@@ -303,6 +310,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.note = None;
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.export = None;
+    app.drawing_workspace.auxiliary = None;
     app.drawing_workspace.dimension = None;
     app.drawing_workspace.dimension_hover = None;
     app.drawing_workspace.dimension_edit = None;
@@ -403,6 +411,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
     let command = match id {
         "drawing.view.base.planned" => "drawing.view.base",
         "drawing.view.projected.planned" => "drawing.view.projected",
+        "drawing.view.auxiliary.planned" => "drawing.view.auxiliary",
         "drawing.dimension" => "drawing.dimension.add",
         "drawing.note" => "drawing.note.add",
         "drawing.parts_list" => "drawing.table.add",
@@ -1292,6 +1301,10 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else if app.drawing_workspace.options == Some(Tool::Detail) {
         if detail::panel(app, ui) {
+            close_panel(app);
+        }
+    } else if placing_auxiliary(app) {
+        if auxiliary::panel(app, ui) {
             close_panel(app);
         }
     } else if app.drawing_workspace.options == Some(Tool::Export) {

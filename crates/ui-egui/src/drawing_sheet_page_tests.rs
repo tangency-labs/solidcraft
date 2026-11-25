@@ -1018,6 +1018,82 @@ fn added_dimension(h: &mut Harness, before: &[u64]) -> Value {
     h.app.run("drawing.dimension.inspect", json!({"dimension": solidcraft_engine::doc::ids::encode(id)})).unwrap()
 }
 
+/// The Auxiliary View tool, as the sheet's other tools: a click on a line of a view picks it, and a
+/// click beside it places the view square to it there, lined up with its parent, in one undo step.
+/// On the plate's sheet (front 1:2 at 140, 180) the front view's left side is the line x = 115; the
+/// view square to it, folded left, is the plate's 40 × 10 mm end lined up a 20 mm gap past it, about
+/// (75, 180), so a click at (50, 180) puts it there. The tool is put away.
+#[test]
+fn auxiliary_view_tool_places_a_view_square_to_a_picked_edge() {
+    use solidcraft_engine::doc::drawing::view::{ViewKind, ViewPlace};
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let entry = "drawing.view.auxiliary.planned";
+    assert!(!crate::toolbar::coming_soon(&h.app, solidcraft_engine::find_command(entry).unwrap()), "the ribbon's entry is a working tool");
+    assert!(crate::drawing_workspace::start(&mut h.app, entry));
+    h.frames(4);
+    assert!(crate::drawing_workspace::placing_auxiliary(&h.app));
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|view| view.id).collect();
+    click_paper(&mut h, 115.0, 180.0);
+    assert!(crate::drawing_workspace::auxiliary::has_pick(&h.app), "the front view's left side is picked");
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().views.len(), before.len(), "nothing is made at the pick");
+    click_paper(&mut h, 50.0, 180.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let made: Vec<_> = drawing.views.iter().filter(|view| !before.contains(&view.id)).collect();
+    assert_eq!(made.len(), 1, "one view is made");
+    let ViewKind::Auxiliary { parent, toward } = &made[0].kind else { panic!("{:?}", made[0].kind) };
+    assert_eq!((*parent, *toward), (front, [-1.0, 0.0]), "folded left of the front view");
+    let ViewPlace::At([x, y]) = made[0].place else { panic!("{:?}", made[0].place) };
+    assert!((x - 50.0).abs() < 1e-6 && (y - 180.0).abs() < 1e-6, "lined up, where the click was: {x}, {y}");
+    assert!(!crate::drawing_workspace::placing_auxiliary(&h.app), "the tool is put away");
+    let id = made[0].id;
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().view(id).is_none(), "one Undo takes it away");
+}
+
+/// The Auxiliary View tool makes nothing it shouldn't: the hole's circle is no straight edge, and the
+/// command's own words say so; empty paper holds no line; Esc after a pick puts the tool away. The
+/// views and the undo steps stay as they were.
+#[test]
+fn auxiliary_view_tool_refuses_and_cancels_without_making_anything() {
+    let (mut h, _) = holed_plate_dimensioning();
+    crate::drawing_workspace::close_panel(&mut h.app);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.view.auxiliary.planned"));
+    h.frames(4);
+    let views = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().views.len();
+    let (count, undo) = (views(&h), h.app.session.undo.len());
+    let status = |h: &Harness| h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    click_paper(&mut h, 143.0, 180.0);
+    assert!(status(&h).contains("isn't straight"), "{}", status(&h));
+    assert!(!crate::drawing_workspace::auxiliary::has_pick(&h.app), "a refused line is not picked");
+    click_paper(&mut h, 300.0, 150.0);
+    assert_eq!(status(&h), solidcraft_ui_text::tr("ui.drawing_auxiliary.pick_line"));
+    assert!(!crate::drawing_workspace::auxiliary::has_pick(&h.app), "empty paper picks nothing");
+    click_paper(&mut h, 115.0, 180.0);
+    assert!(crate::drawing_workspace::auxiliary::has_pick(&h.app));
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::placing_auxiliary(&h.app), "Esc puts the tool away");
+    assert!(!crate::drawing_workspace::auxiliary::has_pick(&h.app), "and drops its pick");
+    assert_eq!((views(&h), h.app.session.undo.len()), (count, undo), "nothing was made");
+}
+
+/// The view moves only along its side's line, from where it lines up and never nearer its parent;
+/// across the picked line it takes the other side, whichever the command's own side is.
+#[test]
+fn an_auxiliary_view_moves_only_along_its_side() {
+    use crate::drawing_workspace::auxiliary::{Side, place_along, side_for};
+    let up = Side { toward: Vec2::new(0.0, 1.0), centre: Vec2::new(10.0, 40.0), low: Vec2::new(-5.0, -3.0), high: Vec2::new(5.0, 3.0) };
+    assert_eq!(place_along(up, Vec2::new(13.0, 70.0)), Vec2::new(10.0, 70.0), "along its side only");
+    assert_eq!(place_along(up, Vec2::new(13.0, 25.0)), up.centre, "never nearer its parent than lined up");
+    assert_eq!(place_along(up, Vec2::new(f64::NAN, f64::NAN)), up.centre, "a pointer that is no point keeps it lined up");
+    let down = Side { toward: Vec2::new(0.0, -1.0), centre: Vec2::new(10.0, -40.0), ..up };
+    let picked = Vec2::new(10.0, 0.0);
+    assert_eq!(side_for(&[up, down], picked, Vec2::new(-30.0, 1.0)), up);
+    assert_eq!(side_for(&[up, down], picked, Vec2::new(-30.0, -1.0)), down);
+    assert_eq!(side_for(&[down, up], picked, Vec2::new(-30.0, 1.0)), up, "the command's own side may be either");
+}
+
 /// With the Dimension tool in hand, the edge under the pointer is found before any click, to be
 /// shaded as a sketch shades the curve under the pointer: a straight edge, a circle, nothing over
 /// empty paper. It is the edge a click then picks, and it goes when the tool is put down.

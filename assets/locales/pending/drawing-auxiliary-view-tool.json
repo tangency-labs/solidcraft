@@ -1,0 +1,58 @@
+{
+  "en": {
+    "help.drawing.view.auxiliary": "Draws a view square to a slanted edge or face, lined up beside the view that shows it as a line. Use it to show a sloped face at its true size and shape.",
+    "ui.drawing_auxiliary.pick_line": "Click on a line of a view",
+    "ui.drawing_auxiliary.step_pick": "Click a straight edge in a view, or the line of a flat face the view sees edge-on.",
+    "ui.drawing_auxiliary.step_place": "Move to either side of the line, then click where the view goes.",
+    "ui.drawing_auxiliary.title": "Auxiliary View"
+  },
+  "ar": {
+    "help.drawing.view.auxiliary": "يرسم مسقطًا عموديًا على حافة أو وجه مائل، محاذيًا بجانب المسقط الذي يُظهره كخط. استخدمه لإظهار وجه مائل بحجمه وشكله الحقيقيين.",
+    "ui.drawing_auxiliary.pick_line": "انقر على خط من مسقط",
+    "ui.drawing_auxiliary.step_pick": "انقر حافة مستقيمة في مسقط، أو خط وجه مستوٍ يراه المسقط من حافته.",
+    "ui.drawing_auxiliary.step_place": "تحرّك إلى أحد جانبي الخط، ثم انقر حيث يوضع المسقط.",
+    "ui.drawing_auxiliary.title": "مسقط مساعد"
+  },
+  "de": {
+    "help.drawing.view.auxiliary": "Zeichnet eine Ansicht senkrecht zu einer schrägen Kante oder Fläche, ausgerichtet neben der Ansicht, die sie als Linie zeigt. Für schräge Flächen in wahrer Größe und Form.",
+    "ui.drawing_auxiliary.pick_line": "Auf eine Linie einer Ansicht klicken",
+    "ui.drawing_auxiliary.step_pick": "In einer Ansicht auf eine gerade Kante klicken oder auf die Linie einer ebenen Fläche, die die Ansicht als Kante sieht.",
+    "ui.drawing_auxiliary.step_place": "Auf eine Seite der Linie gehen, dann klicken, wo die Ansicht hinkommt.",
+    "ui.drawing_auxiliary.title": "Hilfsansicht"
+  },
+  "he": {
+    "help.drawing.view.auxiliary": "משרטט מבט הניצב לקצה או לפאה משופעים, מיושר לצד המבט שמציג אותם כקו. השתמשו בו כדי להציג פאה משופעת בגודלה ובצורתה האמיתיים.",
+    "ui.drawing_auxiliary.pick_line": "לחצו על קו של מבט",
+    "ui.drawing_auxiliary.step_pick": "לחצו על קצה ישר במבט, או על הקו של פאה מישורית שהמבט רואה מהצד.",
+    "ui.drawing_auxiliary.step_place": "זוזו לאחד מצדי הקו, ואז לחצו היכן שהמבט יוצב.",
+    "ui.drawing_auxiliary.title": "מבט עזר"
+  },
+  "ja": {
+    "help.drawing.view.auxiliary": "傾斜した辺または面に垂直なビューを、それを線として表示するビューの横に揃えて描きます。傾斜面を実形・実寸で表示するときに使います。",
+    "ui.drawing_auxiliary.pick_line": "ビューの線をクリックしてください",
+    "ui.drawing_auxiliary.step_pick": "ビュー内の直線の辺、またはビューで線として見える平面の線をクリックします。",
+    "ui.drawing_auxiliary.step_place": "線のどちらかの側へ移動し、ビューを置く位置をクリックします。",
+    "ui.drawing_auxiliary.title": "補助投影図"
+  },
+  "ko": {
+    "help.drawing.view.auxiliary": "기울어진 모서리나 면에 수직인 뷰를, 그것을 선으로 보여 주는 뷰 옆에 정렬해 그립니다. 경사면을 실제 크기와 모양으로 보여 줄 때 사용합니다.",
+    "ui.drawing_auxiliary.pick_line": "뷰의 선을 클릭하세요",
+    "ui.drawing_auxiliary.step_pick": "뷰에서 직선 모서리를 클릭하거나, 뷰에서 선으로 보이는 평면의 선을 클릭합니다.",
+    "ui.drawing_auxiliary.step_place": "선의 한쪽으로 이동한 다음 뷰를 놓을 곳을 클릭합니다.",
+    "ui.drawing_auxiliary.title": "보조 투상도"
+  },
+  "vi": {
+    "help.drawing.view.auxiliary": "Vẽ một hình chiếu vuông góc với cạnh hoặc mặt nghiêng, thẳng hàng bên cạnh hình chiếu thể hiện nó thành một đường. Dùng để thể hiện mặt nghiêng đúng kích thước và hình dạng thật.",
+    "ui.drawing_auxiliary.pick_line": "Hãy bấm vào một đường của hình chiếu",
+    "ui.drawing_auxiliary.step_pick": "Bấm vào một cạnh thẳng trong hình chiếu, hoặc vào đường của một mặt phẳng mà hình chiếu nhìn thấy từ cạnh.",
+    "ui.drawing_auxiliary.step_place": "Di chuyển sang một bên của đường, rồi bấm vào chỗ đặt hình chiếu.",
+    "ui.drawing_auxiliary.title": "Hình chiếu phụ"
+  },
+  "zh": {
+    "help.drawing.view.auxiliary": "绘制垂直于倾斜边或面的视图，并与将其显示为直线的视图对齐放在旁边。用于显示斜面的实际大小和形状。",
+    "ui.drawing_auxiliary.pick_line": "请单击视图中的线",
+    "ui.drawing_auxiliary.step_pick": "单击视图中的直边，或视图中侧看为直线的平面。",
+    "ui.drawing_auxiliary.step_place": "移到直线的任意一侧，然后单击放置视图的位置。",
+    "ui.drawing_auxiliary.title": "辅助视图"
+  }
+}
