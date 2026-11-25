@@ -27,7 +27,8 @@ pub(super) struct ApplyTemplate {
     /// The template picked: a built-in's name or a template file's path.
     chosen: Option<String>,
     /// The dry run of a template: its name or path, the revision it was asked at, and the reply or
-    /// the engine's refusal. Asked again only when the choice or the revision changes.
+    /// the engine's refusal. Asked again when the choice or the revision changes, or a file is picked
+    /// again.
     answer: Option<(String, u64, Result<Value, String>)>,
 }
 
@@ -117,7 +118,10 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let owner = form.owner;
         pick_template_file(app, move |app, path| {
             if let Some(form) = app.drawing_workspace.apply_template.as_mut().filter(|form| form.owner == owner) {
+                // A file picked is read again, even at the same path: it may have been put right since.
+                // A built-in can't change, so it keeps its answer.
                 form.chosen = Some(path);
+                form.answer = None;
             }
         });
     }

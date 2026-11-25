@@ -2778,6 +2778,7 @@ mod tests {
         assert!(h.dir.join("Old.scdwg").is_file());
         assert_eq!(status(&h), solidcraft_ui_text::format("drawing.template_saved_as_scdwg", &[("name", "Old.scdwg")]));
 
+        h.app.run("drawing.sheet.set", json!({"sheet": sheet, "size": SheetSize::Standard(PaperSize::A4)})).unwrap();
         std::fs::write(h.dir.join("notes.json"), r#"{"notes":[]}"#).unwrap();
         let doc = h.app.session.doc.clone();
         drawing_menu(&mut h, "Apply Drawing Template");
@@ -2791,6 +2792,18 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc), "nothing changes");
         let template_types = vec!["scdwg", "json"];
         assert_eq!(*offered.borrow(), [vec!["scdwg"], template_types.clone(), template_types.clone(), template_types], "save offers .scdwg");
+
+        // The broken file put right and picked again at the same path, with the design unchanged: it
+        // is read again, so its dry run replaces the message and Apply restyles the drawing.
+        std::fs::copy(h.dir.join("Bracket template.scdwg"), h.dir.join("notes.json")).unwrap();
+        *next.borrow_mut() = choose("notes.json");
+        h.step(&json!({"click":{"handle":"drawing:template:file"}})).unwrap();
+        h.frames(4);
+        assert!(crate::scenario::rect_of("dialog:report:drawing_template_error").is_none(), "the old message is gone");
+        assert!(h.widget(&changes).is_some(), "the put-right file's dry run shows");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3), "Apply restyles the drawing from it");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
