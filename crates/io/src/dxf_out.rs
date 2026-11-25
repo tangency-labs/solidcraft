@@ -3622,6 +3622,16 @@ mod tests {
         );
     }
 
+    /// A profile styles an AutoCAD 2000 file's layers, so release 12 with a profile is refused by
+    /// name, not written without the styles.
+    #[test]
+    fn a_dxf_profile_in_release_12_is_refused_by_name() {
+        let neutral = DxfExportProfile::neutral();
+        let output = DxfOutput { version: DxfVersion::R12, profile: Some(&neutral), ..DxfOutput::default() };
+        let refused = write_dxf_file_as(&flat_with_every_role(), output).unwrap_err().to_string();
+        assert!(refused.contains("a DXF profile in release 12"), "{refused}");
+    }
+
     #[test]
     fn a_dxf_profile_that_cannot_be_used_is_refused_and_says_why() {
         use serde_json::json;
@@ -3956,7 +3966,9 @@ mod tests {
         for (shape, kind) in [(ellipse, "ELLIPSE"), (spline, "SPLINE"), (polyline, "LWPOLYLINE"), (long, "MTEXT")] {
             let mut file = mixed_file();
             file.push(file.default_layer(), shape, None).unwrap();
-            let error = write_dxf_file_as(&file, DxfOutput { units: DxfUnits::Millimetres, version: DxfVersion::R12, profile: None }).unwrap_err().to_string();
+            let error = write_dxf_file_as(&file, DxfOutput { units: DxfUnits::Millimetres, version: DxfVersion::R12, profile: None })
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("DXF entity 6") && error.contains(&format!("not in DXF R12: {kind}")), "{error}");
         }
     }
