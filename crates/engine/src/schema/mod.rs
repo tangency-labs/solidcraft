@@ -72,6 +72,7 @@ pub mod diagnostics;
 pub mod drawing;
 pub mod drawing_balloon;
 pub mod drawing_break;
+pub mod drawing_centre_circle;
 pub mod drawing_centre_line;
 pub mod drawing_centre_mark;
 pub mod drawing_check;

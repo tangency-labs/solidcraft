@@ -1209,6 +1209,12 @@ impl<'a> Lookup<'a> {
         Ok((radius, points, found.exact))
     }
 
+    /// How near two points on the body `edge` is on must be to be one ([`surface_tolerance`]).
+    pub(super) fn tolerance(&self, edge: &ModelEdge) -> std::result::Result<f64, Status> {
+        let (i, _) = self.body(&edge.body, edge.origin_feature, &edge.path)?;
+        self.state.bodies.get(i).map(surface_tolerance).ok_or_else(|| Status::lost("its body no longer exists"))
+    }
+
     /// The circle or arc that `piece` of `found` is, as the view through `basis` sees it face on:
     /// its radius, and its centre and its start, middle and end in the design's frame. Read exactly
     /// from the body, in the view's plane through the edge, so the points are the edge's.

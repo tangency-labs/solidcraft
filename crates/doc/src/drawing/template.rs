@@ -82,6 +82,7 @@ pub fn check(template: &Drawing) -> Result<()> {
         (!template.balloons.is_empty(), "balloons"),
         (!template.centre_marks.is_empty(), "centre marks"),
         (!template.centre_lines.is_empty(), "centre lines"),
+        (!template.centre_circles.is_empty(), "centre circles"),
         (template.revisions.ids().next().is_some(), "revision rows"),
         (template.sheets.iter().any(|sheet| sheet.documents.is_some()), "a sheet that documents a component"),
         (!template.sheet_images.is_empty(), "images placed on its sheets"),
@@ -126,6 +127,7 @@ pub fn from_drawing(drawing: &Drawing) -> Result<Drawing> {
     template.balloons.clear();
     template.centre_marks.clear();
     template.centre_lines.clear();
+    template.centre_circles.clear();
     template.sheet_images.clear();
     template.drop_unused_images();
     Arc::make_mut(&mut template.properties).remove(crate::metadata::PART_NUMBER);

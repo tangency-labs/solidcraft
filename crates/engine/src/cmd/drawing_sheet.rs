@@ -112,6 +112,7 @@ fn listed(on: &OnSheet) -> String {
         kind("note", &on.notes),
         kind("centre mark", &on.centre_marks),
         kind("centre line", &on.centre_lines),
+        kind("centre circle", &on.centre_circles),
         kind("sheet sketch", &on.sketches),
         kind("sheet fill", &on.fills),
     ]

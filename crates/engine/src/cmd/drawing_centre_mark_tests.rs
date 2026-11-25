@@ -443,3 +443,238 @@ fn centre_annotations_do_not_read_or_reuse_host_geometry_for_another_design() {
     assert!(restored.scene.groups.iter().any(|g| g.object == mark_id));
     assert!(restored.scene.groups.iter().any(|g| g.object == line_id));
 }
+
+const CIRCLE_ADD: &str = "drawing.center_circle.add";
+const CIRCLE_INSPECT: &str = "drawing.center_circle.inspect";
+
+/// A 100 x 10 x 100 plate with holes of radius 4 through it, one cut each, at `holes` (x, z), and
+/// a front view that sees every hole face-on. Answers each hole's front rim edge, in hole order.
+fn plate(holes: &[[f64; 2]]) -> (Session, u64, Vec<usize>) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 100, "body_name": "Plate"}));
+    for (i, [x, z]) in holes.iter().enumerate() {
+        let name = format!("Hole {}", i + 1);
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 4, "height": 12, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": name}),
+        );
+    }
+    let state = s.model.state();
+    let mesh = state.body("Plate").unwrap().mesh();
+    let rims = holes
+        .iter()
+        .map(|[x, z]| {
+            let centre = Vec3::new(*x, 0.0, *z);
+            mesh.edges.iter().position(|line| line.iter().all(|p| (p.dist(centre) - 4.0).abs() < 1e-6)).unwrap()
+        })
+        .collect();
+    run(&mut s, "drawing.create", json!({}));
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let id = d.allocate_id(&mut ids::IdSource::seeded(19942)).unwrap();
+    let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
+    d.add_views([Arc::new(View {
+        id,
+        sheet,
+        kind: ViewKind::Base { source, view: ViewDirection::Named(NamedView::Front) },
+        place: ViewPlace::At([200.0, 150.0]),
+        settings: ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() },
+        reference_shown_percent: 0.0,
+        label: None,
+    })]);
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    (s, id, rims)
+}
+
+/// `n` holes evenly round a 30 mm radius about (50, 50), the first at `from` degrees.
+fn bolt_circle(n: usize, from: f64) -> Vec<[f64; 2]> {
+    (0..n).map(|i| (from + 360.0 * i as f64 / n as f64).to_radians()).map(|a| [50.0 + 30.0 * a.cos(), 50.0 + 30.0 * a.sin()]).collect()
+}
+
+fn circle_params(view: u64, rims: &[usize]) -> Value {
+    let holes: Vec<Value> = rims.iter().map(|edge| json!({"body": "Plate", "index": edge})).collect();
+    json!({"view": ids::encode(view), "holes": holes, "overshoot_mm": 2.0})
+}
+
+#[test]
+fn a_pitch_circle_goes_through_its_holes_and_follows_them() {
+    for n in [3, 4, 6] {
+        let (mut s, view, rims) = plate(&bolt_circle(n, 15.0));
+        let before = s.drawing("test").unwrap().to_json().unwrap();
+        let added = run(&mut s, CIRCLE_ADD, circle_params(view, &rims));
+        assert_eq!(added["status"], "ok", "{n}: {added}");
+        assert!((added["radius_mm"].as_f64().unwrap() - 30.0).abs() < 1e-9, "{n}: {added}");
+        let centre = &added["centre"];
+        assert!((centre[0].as_f64().unwrap() - 50.0).abs() < 1e-9 && (centre[2].as_f64().unwrap() - 50.0).abs() < 1e-9, "{centre}");
+        assert_eq!(added["holes"].as_array().unwrap().len(), n);
+        let circle = added["circle"].clone();
+        assert_eq!(run(&mut s, "drawing.center_circle.edit", json!({"circle": circle, "overshoot_mm": 3.0}))["changed"], json!(["overshoot_mm"]));
+        run(&mut s, "drawing.center_circle.remove", json!({"circle": circle}));
+        assert!(s.execute(CIRCLE_INSPECT, &json!({"circle": circle})).is_err());
+        for _ in 0..3 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    }
+    // A hole made larger keeps the circle; a hole deleted leaves it lost until the undo.
+    let (mut s, view, rims) = plate(&bolt_circle(4, 0.0));
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    let list = run(&mut s, "parameters.list", json!({"filter": "feature"}));
+    let size = list["parameters"].as_array().unwrap().iter().find(|p| p["value"].as_f64() == Some(4.0)).unwrap()["name"].clone();
+    run(&mut s, "parameters.change", json!({"name": size, "expression": "5 mm"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let changed = run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}));
+    assert_eq!(changed["status"], "ok", "{changed}");
+    let radii: Vec<f64> = changed["holes"].as_array().unwrap().iter().map(|h| h["radius_mm"].as_f64().unwrap()).collect();
+    assert!(radii.iter().any(|r| (r - 5.0).abs() < 1e-9) && radii.iter().any(|r| (r - 4.0).abs() < 1e-9), "{radii:?}");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": "Hole 2"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let lost = run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}));
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert!(lost.get("centre").is_none());
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}))["status"], "ok");
+}
+
+#[test]
+fn a_pitch_circle_is_refused_unless_every_centre_is_on_it() {
+    let mut off = bolt_circle(4, 0.0);
+    off[2][0] -= 0.1;
+    let line = [[20.0, 50.0], [50.0, 50.0], [80.0, 50.0]];
+    for (holes, why) in [(off, "off it"), (line.to_vec(), "one line")] {
+        let (mut s, view, rims) = plate(&holes);
+        let before = s.drawing("test").unwrap().to_json().unwrap();
+        let refused = s.execute(CIRCLE_ADD, &circle_params(view, &rims)).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+        assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    }
+}
+
+#[test]
+fn a_pitch_circle_needs_its_holes_face_on_and_sound_input() {
+    let (mut s, view, rims) = plate(&bolt_circle(4, 45.0));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let refuse = |s: &mut Session, params: Value, why: &str| {
+        let refused = s.execute(CIRCLE_ADD, &params).unwrap_err().to_string();
+        assert!(refused.contains(why), "{why}: {refused}");
+    };
+    refuse(&mut s, circle_params(view, &rims[..2]), "3 to 1024 holes");
+    refuse(&mut s, circle_params(view, &[]), "3 to 1024 holes");
+    refuse(&mut s, circle_params(view, &vec![rims[0]; 1025]), "3 to 1024 holes");
+    refuse(&mut s, circle_params(view, &[rims[0], rims[1], rims[0]]), "twice");
+    for overshoot in [-1.0, 1e9] {
+        let mut params = circle_params(view, &rims);
+        params["overshoot_mm"] = json!(overshoot);
+        refuse(&mut s, params, "overshoot");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    // The top view sees every hole edge-on: no circle.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let top = d.allocate_id(&mut ids::IdSource::seeded(19943)).unwrap();
+    let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
+    d.add_views([Arc::new(View {
+        id: top,
+        sheet,
+        kind: ViewKind::Base { source, view: ViewDirection::Named(NamedView::Top) },
+        place: ViewPlace::At([200.0, 50.0]),
+        settings: ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() },
+        reference_shown_percent: 0.0,
+        label: None,
+    })]);
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(s.execute(CIRCLE_ADD, &circle_params(top, &rims)).is_err());
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+#[test]
+fn a_pitch_circle_draws_one_chain_circle_and_a_radial_line_per_hole() {
+    use solidcore_record::Seg2;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let (mut s, view, rims) = plate(&bolt_circle(4, 45.0));
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let id = ids::decode(circle.as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    // The view draws on its job: wait for it, so the circle is resolved on the view as drawn.
+    crate::drawing_scene::extract(&mut s, sheet).unwrap();
+    let drawing = s.drawing("test").unwrap().clone();
+    crate::drawing_scene::settle(&mut s, &drawing);
+    let scene = crate::drawing_scene::extract(&mut s, sheet).unwrap();
+    let group = scene.scene.groups.iter().find(|g| g.object == id).unwrap_or_else(|| panic!("not drawn: {:?}", scene.annotation_failures));
+    assert_eq!(group.kind, ObjectKind::CentreLine);
+    let paths: Vec<_> = group
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Stroke { path, pattern: Some(_), .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let round: Vec<_> = paths.iter().flatten().filter(|seg| matches!(seg, Seg2::Arc { .. })).collect();
+    assert!(
+        matches!(round.as_slice(), [Seg2::Arc { radius, sweep, .. }] if (radius - 30.0).abs() < 1e-9 && (sweep - std::f64::consts::TAU).abs() < 1e-12),
+        "{round:?}"
+    );
+    let Seg2::Arc { center, .. } = round[0] else { panic!("{round:?}") };
+    let radial: Vec<_> = paths.iter().flatten().filter_map(|seg| if let Seg2::Line { a, b } = seg { Some((*a, *b)) } else { None }).collect();
+    assert_eq!(radial.len(), 4, "{radial:?}");
+    for (a, b) in radial {
+        // 2 x (hole radius 4 + overshoot 2), along the line from the circle's centre.
+        assert!((a.dist(b) - 12.0).abs() < 1e-9, "{a:?} {b:?}");
+        assert!((b - a).cross(a - *center).abs() < 1e-6 * a.dist(*center), "radial: {a:?} {b:?} about {center:?}");
+    }
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let deleted = run(&mut s, "selection.delete", json!({"items": [{"type": "drawing", "drawing": drawing, "object": circle}]}));
+    assert_eq!(deleted["centre_circles"], json!([circle]));
+    assert!(s.execute(CIRCLE_INSPECT, &json!({"circle": circle})).is_err());
+}
+
+/// A hole on a pitch circle has no cross of its own, but someone can still add one with the centre
+/// mark tool: the two are separate annotations, both are drawn, and removing either keeps the other.
+#[test]
+fn a_hole_on_a_pitch_circle_can_still_take_its_own_centre_mark() {
+    let (mut s, view, rims) = plate(&bolt_circle(4, 45.0));
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let mark = run(&mut s, ADD, json!({"view": ids::encode(view), "edge": {"body": "Plate", "index": rims[0]}, "overshoot_mm": 2.0}))["mark"].clone();
+    let id = |v: &Value| ids::decode(v.as_str().unwrap()).unwrap();
+    let (circle_id, mark_id) = (id(&circle), id(&mark));
+    // The view draws on its job: wait for it, then say which of the two the sheet shows.
+    let drawn = |s: &mut Session| {
+        let sheet = s.drawing("test").unwrap().sheets[0].id;
+        crate::drawing_scene::extract(s, sheet).unwrap();
+        let drawing = s.drawing("test").unwrap().clone();
+        crate::drawing_scene::settle(s, &drawing);
+        let scene = crate::drawing_scene::extract(s, sheet).unwrap();
+        [circle_id, mark_id].map(|object| scene.scene.groups.iter().any(|g| g.object == object))
+    };
+    assert_eq!(drawn(&mut s), [true, true], "the circle and the hole's own cross");
+    run(&mut s, "drawing.center_circle.remove", json!({"circle": circle}));
+    assert_eq!(drawn(&mut s), [false, true], "removing the circle keeps the cross");
+    assert_eq!(run(&mut s, INSPECT, json!({"mark": mark}))["status"], "ok");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, REMOVE, json!({"mark": mark}));
+    assert_eq!(drawn(&mut s), [true, false], "removing the cross keeps the circle");
+    assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}))["status"], "ok");
+}
+
+#[test]
+fn copying_a_view_copies_its_pitch_circle() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    let original = run(&mut s, CIRCLE_ADD, circle_params(view, &rims));
+    let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": ids::encode(view), "sheet": sheet}));
+    let copied = run(&mut s, "drawing.view.inspect", json!({"view": copy["view"]}))["centre_circles"][0].clone();
+    assert_ne!(copied, original["circle"]);
+    assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": copied}))["record"]["holes"], original["record"]["holes"]);
+    run(&mut s, "drawing.sheet.delete", json!({"sheet": sheet, "contents": "delete"}));
+    assert!(s.execute(CIRCLE_INSPECT, &json!({"circle": copied})).is_err());
+    assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": original["circle"]}))["status"], "ok");
+}

@@ -215,6 +215,8 @@ pub struct SelectionDeleteResult {
     pub centre_marks: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub centre_lines: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centre_circles: Option<Vec<String>>,
     /// The names of the features that would fail (or now fail) to rebuild without what went,
     /// also those after a rolled-back marker.
     pub would_fail: Vec<String>,

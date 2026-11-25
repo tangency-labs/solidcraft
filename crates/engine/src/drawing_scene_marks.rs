@@ -1,5 +1,5 @@
-//! Manual centre marks and lines on a sheet. References are resolved from the current model; a
-//! lost reference has no strokes and remains inspectable through its command.
+//! Manual centre marks, lines and pitch circles on a sheet. References are resolved from the current
+//! model; a lost reference has no strokes and remains inspectable through its command.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,7 +41,8 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
     let view_ids: BTreeSet<_> = frames.keys().copied().collect();
     let marks: Vec<_> = drawing.centre_marks.iter().filter(|mark| view_ids.contains(&mark.view)).collect();
     let lines: Vec<_> = drawing.centre_lines.iter().filter(|line| view_ids.contains(&line.view)).collect();
-    if marks.is_empty() && lines.is_empty() {
+    let circles: Vec<_> = drawing.centre_circles.iter().filter(|circle| view_ids.contains(&circle.view)).collect();
+    if marks.is_empty() && lines.is_empty() && circles.is_empty() {
         return Vec::new();
     }
     let wanted: Vec<_> = marks.iter().map(|mark| mark.id).collect();
@@ -100,6 +101,36 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
         };
         groups.push(Mark { object: line.id, view: line.view, kind: ObjectKind::CentreLine, group, why });
     }
+    let wanted_circles: Vec<_> = circles.iter().map(|circle| circle.id).collect();
+    let resolved_circles = s.doc.resolve_centre_circles(&s.model, drawing, &wanted_circles);
+    for (i, circle) in circles.into_iter().enumerate() {
+        let result = if let Some(apart) = crate::drawing_view::unsupported_centre_view(drawing, circle.view) {
+            Err(format!("centre annotations on {apart} are not supported yet"))
+        } else {
+            match (frames.get(&circle.view), &resolved_circles) {
+                (Some((frame, at)), Ok(found)) => match found.get(i) {
+                    Some(found) => match &found.circle {
+                        Some(round) => {
+                            let paper = |p| frame.to_paper(p) + *at;
+                            let scale = frame.scale().factor();
+                            let holes: Vec<_> = round.holes.iter().map(|(centre, radius)| (paper(*centre), radius * scale)).collect();
+                            circle_group(circle.id, paper(round.centre), round.radius_mm * scale, &holes, circle.overshoot_mm)
+                                .map_err(|e| e.to_string())
+                        }
+                        None => Err(missing(found.status.clone())),
+                    },
+                    None => Err("centre circle resolution returned no result".into()),
+                },
+                (_, Err(e)) => Err(e.to_string()),
+                _ => Err("its view has no frame".into()),
+            }
+        };
+        let (group, why) = match result {
+            Ok(group) => (Some(group), None),
+            Err(why) => (None, Some(why)),
+        };
+        groups.push(Mark { object: circle.id, view: circle.view, kind: ObjectKind::CentreLine, group, why });
+    }
     groups
 }
 
@@ -119,6 +150,13 @@ pub(super) fn unframed(drawing: &Drawing, view: u64) -> Vec<Mark> {
             group: None,
             why: Some(why.clone()),
         }))
+        .chain(drawing.centre_circles.iter().filter(|circle| circle.view == view).map(|circle| Mark {
+            object: circle.id,
+            view,
+            kind: ObjectKind::CentreLine,
+            group: None,
+            why: Some(why.clone()),
+        }))
         .collect()
 }
 
@@ -129,12 +167,30 @@ pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64) -> Resul
     Ok(Group { object: id, kind: ObjectKind::CentreMark, items })
 }
 
+/// A pitch circle on paper: the circle through the holes' centres, started at the first hole, and a
+/// radial line through each hole that runs `overshoot` past it. Points and radii are paper mm.
+fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overshoot: f64) -> Result<Group> {
+    let first = holes.first().ok_or_else(|| bad(CMD, "a centre circle has no holes"))?.0;
+    let round = solidcore_record::Seg2::Arc { center: centre, radius, start: (first - centre).angle(), sweep: std::f64::consts::TAU };
+    let mut items = vec![Item::Stroke { path: vec![round], closed: true, width_mm: WIDTH_MM, pattern: Some(chain(0.0)) }];
+    for (at, hole) in holes {
+        let out = (*at - centre).normalized().ok_or_else(|| bad(CMD, "a hole of a centre circle sits at its centre"))? * *hole;
+        let line = drawing_centre_mark::centre_line(*at - out, *at + out, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
+        items.push(stroke(line));
+    }
+    Ok(Group { object: id, kind: ObjectKind::CentreLine, items })
+}
+
 fn stroke(line: solidcore_record::Seg2) -> Item {
+    Item::Stroke { path: vec![line], closed: false, width_mm: WIDTH_MM, pattern: Some(chain(line.length() / 2.0)) }
+}
+
+/// The chain line's dashes, with the middle of a long dash `at` millimetres along the path.
+fn chain(at: f64) -> Dashes {
     let long = 3.6;
     let lengths_mm = vec![long, 0.54, 0.18, 0.54];
-    let period = lengths_mm.iter().sum();
-    let phase_mm = (long / 2.0 - line.length() / 2.0).rem_euclid(period);
-    Item::Stroke { path: vec![line], closed: false, width_mm: WIDTH_MM, pattern: Some(Dashes { lengths_mm, phase_mm }) }
+    let period: f64 = lengths_mm.iter().sum();
+    Dashes { lengths_mm, phase_mm: (long / 2.0 - at).rem_euclid(period) }
 }
 
 /// Apply the same sheet obstacles to manual and automatic centre strokes at assembly time.

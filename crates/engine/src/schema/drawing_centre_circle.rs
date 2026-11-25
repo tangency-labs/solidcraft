@@ -1,0 +1,94 @@
+//! Command contracts for pitch circles: a centre line circle through several holes.
+
+use super::drawing_dimension::{CandidateResult, EdgeParam};
+use super::drawing_view::ViewIdParam;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::borrow::Cow;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CircleId(pub u64);
+
+impl<'de> Deserialize<'de> for CircleId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::String(s) => solidcraft_doc::ids::decode(&s).map(CircleId).ok_or_else(|| D::Error::custom("must be a centre circle id")),
+            _ => Err(D::Error::custom("must be a centre circle id")),
+        }
+    }
+}
+
+impl JsonSchema for CircleId {
+    fn schema_name() -> Cow<'static, str> {
+        "DrawingCentreCircleId".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "Centre circle id, in lowercase Crockford base32", "type": "string", "pattern": "^[0-9a-hjkmnp-tv-z]{13}$"})
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct AddParams {
+    pub view: ViewIdParam,
+    /// Each hole's circular rim edge, three or more.
+    pub holes: Vec<EdgeParam>,
+    pub overshoot_mm: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CircleParams {
+    pub circle: CircleId,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct EditParams {
+    pub circle: CircleId,
+    pub overshoot_mm: f64,
+}
+
+/// A hole the circle goes through: its centre in the design frame and its radius.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HoleResult {
+    pub centre: [f64; 3],
+    pub radius_mm: f64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CircleResult {
+    pub circle: String,
+    pub view: String,
+    pub record: Value,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centre: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<HoleResult>,
+    pub exact: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<CandidateResult>,
+    /// Why its view no longer draws a referenced part, when changed after the annotation was added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChangeResult {
+    pub circle: String,
+    pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

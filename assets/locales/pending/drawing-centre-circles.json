@@ -1,0 +1,56 @@
+{
+  "en": {
+    "cmd.drawing.center_circle.add": "Add Center Circle",
+    "cmd.drawing.center_circle.edit": "Edit Center Circle",
+    "cmd.drawing.center_circle.inspect": "Inspect Center Circle",
+    "cmd.drawing.center_circle.remove": "Remove Center Circle"
+  },
+  "ar": {
+    "cmd.drawing.center_circle.add": "إضافة دائرة المركز",
+    "cmd.drawing.center_circle.edit": "تعديل دائرة المركز",
+    "cmd.drawing.center_circle.inspect": "فحص دائرة المركز",
+    "cmd.drawing.center_circle.remove": "إزالة دائرة المركز"
+  },
+  "he": {
+    "cmd.drawing.center_circle.add": "הוספת מעגל מרכז",
+    "cmd.drawing.center_circle.edit": "עריכת מעגל מרכז",
+    "cmd.drawing.center_circle.inspect": "בדיקת מעגל מרכז",
+    "cmd.drawing.center_circle.remove": "הסרת מעגל מרכז"
+  },
+  "ja": {
+    "cmd.drawing.center_circle.add": "中心円を追加",
+    "cmd.drawing.center_circle.edit": "中心円を編集",
+    "cmd.drawing.center_circle.inspect": "中心円を確認",
+    "cmd.drawing.center_circle.remove": "中心円を削除"
+  },
+  "vi": {
+    "cmd.drawing.center_circle.add": "Thêm đường tròn tâm",
+    "cmd.drawing.center_circle.edit": "Sửa đường tròn tâm",
+    "cmd.drawing.center_circle.inspect": "Kiểm tra đường tròn tâm",
+    "cmd.drawing.center_circle.remove": "Xóa đường tròn tâm"
+  },
+  "zh": {
+    "cmd.drawing.center_circle.add": "添加中心圆",
+    "cmd.drawing.center_circle.edit": "编辑中心圆",
+    "cmd.drawing.center_circle.inspect": "检查中心圆",
+    "cmd.drawing.center_circle.remove": "移除中心圆"
+  },
+  "en-GB": {
+    "cmd.drawing.center_circle.add": "Add Centre Circle",
+    "cmd.drawing.center_circle.edit": "Edit Centre Circle",
+    "cmd.drawing.center_circle.inspect": "Inspect Centre Circle",
+    "cmd.drawing.center_circle.remove": "Remove Centre Circle"
+  },
+  "de": {
+    "cmd.drawing.center_circle.add": "Lochkreis hinzufügen",
+    "cmd.drawing.center_circle.edit": "Lochkreis bearbeiten",
+    "cmd.drawing.center_circle.inspect": "Lochkreis prüfen",
+    "cmd.drawing.center_circle.remove": "Lochkreis entfernen"
+  },
+  "ko": {
+    "cmd.drawing.center_circle.add": "중심원 추가",
+    "cmd.drawing.center_circle.edit": "중심원 편집",
+    "cmd.drawing.center_circle.inspect": "중심원 검사",
+    "cmd.drawing.center_circle.remove": "중심원 제거"
+  }
+}
