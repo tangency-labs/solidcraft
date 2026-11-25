@@ -329,7 +329,38 @@ pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
 }
 
 pub fn can_open_options(id: &str) -> bool {
-    Tool::for_command(id).is_some() || matches!(id, "drawing.sheet.add" | "drawing.sheet.set")
+    Tool::for_command(id).is_some() || matches!(id, "drawing.sheet.add" | "drawing.sheet.set") || runs_for_the_sheet(id)
+}
+
+/// Planned ribbon ids whose click runs a working command on the open drawing (#18995). The ids
+/// stay planned, so a script calls the real commands; the click passes what the page knows.
+fn runs_for_the_sheet(id: &str) -> bool {
+    matches!(id, "drawing.view.flat_pattern" | "drawing.dimension.from_model.planned")
+}
+
+/// Runs `id`'s command: Flat Pattern View on the sheet shown, Model Dimensions on the view
+/// selected on it. A refusal, or what Model Dimensions added, goes on the status line.
+fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
+    let encode = solidcraft_engine::doc::ids::encode;
+    if id == "drawing.view.flat_pattern" {
+        if let Err(why) = app.run("drawing.view.flat", serde_json::json!({"sheet": active_sheet(app).map(encode)})) {
+            app.set_status(why, true);
+        }
+        return;
+    }
+    let Some(view) = crate::drawing_sheet_page::selected_drawing_view(app) else {
+        app.set_status(app.tr("ui.drawing_ribbon.select_view_first").to_string(), true);
+        return;
+    };
+    match app.run("drawing.dimension.from_model", serde_json::json!({"view": encode(view)})) {
+        Ok(reply) => {
+            let count = |list: &str| reply[list].as_array().map_or(0, Vec::len).to_string();
+            let text = app.tr("ui.drawing_ribbon.model_dimensions_added");
+            let text = text.replace("{added}", &count("added")).replace("{skipped}", &count("skipped"));
+            app.set_status(text, false);
+        }
+        Err(why) => app.set_status(why, true),
+    }
 }
 
 /// Dismiss the current Drawing inspector without touching source or drawing data.
@@ -445,7 +476,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         return false;
     }
     let command = match id {
-        "drawing.view.base.planned" => "drawing.view.base",
+        "drawing.view.base.planned" | "drawing.view.pictorial" => "drawing.view.base",
         "drawing.view.projected.planned" => "drawing.view.projected",
         "drawing.dimension" => "drawing.dimension.add",
         "drawing.note" => "drawing.note.add",
@@ -463,6 +494,11 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             app.drawing_workspace.placement = placement::Placement::new(app);
             app.drawing_workspace.options = Some(Tool::Base);
         }
+        "drawing.view.pictorial" => {
+            app.drawing_workspace.placement = placement::Placement::pictorial(app);
+            app.drawing_workspace.options = Some(Tool::Base);
+        }
+        _ if runs_for_the_sheet(id) => run_for_the_sheet(app, id),
         _ => app.drawing_workspace.options = Tool::for_command(id),
     }
     true
@@ -1937,6 +1973,111 @@ mod tests {
             assert!(crate::toolbar::coming_soon(&h.app, spec), "{id} opens nothing yet: faded, coming soon");
         }
         assert_eq!(h.app.tr_by_id("ui.drawing_ribbon.planned"), "Coming soon");
+    }
+
+    /// The ribbon's Pictorial View is Base View's placement looking isometric (#18995): a click on
+    /// the sheet places the view `drawing.view.base` makes with `view: "iso"`, and Esc ends it.
+    #[test]
+    fn pictorial_view_opens_base_view_placement_looking_isometric() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(6);
+        let spec = solidcraft_engine::find_command("drawing.view.pictorial").unwrap();
+        assert!(!crate::toolbar::coming_soon(&h.app, spec), "Pictorial View is drawn as a working tool, not faded");
+        assert!(start(&mut h.app, "drawing.view.pictorial"));
+        h.frames(4);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Base));
+        assert!(placing_view(&h.app));
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let at = [paper.left() + paper.width() * 0.35, paper.center().y];
+        h.step(&json!({"move": at})).unwrap();
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(4);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(!placing_view(&h.app));
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+        assert_eq!(drawing.views.len(), 1, "one click places one view");
+        let placed = h.app.run("drawing.view.inspect", json!({"view": solidcraft_engine::doc::ids::encode(drawing.views[0].id)})).unwrap();
+        let iso = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"iso","scale":"1:1","position_mm":[300,200]})).unwrap();
+        let iso = h.app.run("drawing.view.inspect", json!({"view": iso["view"]})).unwrap();
+        assert_eq!((&placed["kind"], &placed["direction"]), (&iso["kind"], &iso["direction"]), "{placed}");
+        // Scripts call the real command: the ribbon id stays planned and refuses.
+        assert!(h.app.run("drawing.view.pictorial", json!({})).is_err());
+    }
+
+    /// The ribbon's Flat Pattern View and Model Dimensions run their commands (#18995): Model
+    /// Dimensions on the view selected on the sheet, saying what it added, and Flat Pattern View on the
+    /// sheet shown. Each is one undo step; a refusal goes on the status line and changes nothing.
+    #[test]
+    fn flat_pattern_and_model_dimensions_buttons_run_their_commands() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        let status = |h: &Harness| h.app.status.clone().map(|(text, _, error)| (text, error));
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let top = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"top","scale":"1:1","position_mm":[150,150]})).unwrap();
+        let top = solidcraft_engine::doc::ids::decode(top["view"].as_str().unwrap()).unwrap();
+        h.app.ui.tab = "DRAWING ANNOTATE".into();
+        h.frames(4);
+        for id in ["drawing.view.flat_pattern", "drawing.dimension.from_model.planned"] {
+            let spec = solidcraft_engine::find_command(id).unwrap();
+            assert!(!crate::toolbar::coming_soon(&h.app, spec), "{id} is drawn as a working tool, not faded");
+        }
+        let dimensions = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+
+        crate::test_support::click(&mut h, "button:drawing.dimension.from_model.planned");
+        assert_eq!(status(&h), Some((h.app.tr("ui.drawing_ribbon.select_view_first").to_string(), true)), "nothing selected");
+        assert_eq!(dimensions(&h), 0);
+        let drawing = h.app.session.open_drawing.unwrap();
+        h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Drawing { drawing, object: top }]})).unwrap();
+        crate::test_support::click(&mut h, "button:drawing.dimension.from_model.planned");
+        assert_eq!(dimensions(&h), 2, "the top view shows the box's length and width: {:?}", h.app.status);
+        let said = h.app.tr("ui.drawing_ribbon.model_dimensions_added").replace("{added}", "2").replace("{skipped}", "1");
+        assert_eq!(status(&h), Some((said, false)), "its height is left out");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(dimensions(&h), 0, "in one undo step");
+
+        let views = h.app.session.drawing("drawing.inspect").unwrap().views.len();
+        assert!(start(&mut h.app, "drawing.view.flat_pattern"));
+        assert!(status(&h).is_some_and(|(_, error)| error), "a box has no flat pattern: {:?}", h.app.status);
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().views.len(), views, "nothing changes");
+        // Scripts call the real commands: the ribbon ids stay planned and refuse.
+        for id in ["drawing.view.flat_pattern", "drawing.dimension.from_model.planned"] {
+            assert!(h.app.run(id, json!({})).is_err(), "{id}");
+        }
+
+        // A sheet-metal plate, as `drawing.view.flat`'s own tests make it.
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+        h.app.run("sheet.manage_rules", rule).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sheet.flange", json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
+        h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(6);
+        let flats = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            let sheet = drawing.sheets[0].id;
+            drawing.views.iter().filter(|view| matches!(view.kind, ViewKind::Flat { .. }) && view.sheet == sheet).count()
+        };
+        h.app.status = None;
+        crate::test_support::click(&mut h, "button:drawing.view.flat_pattern");
+        assert_eq!(flats(&h), 1, "a flat pattern view on the sheet shown: {:?}", h.app.status);
+        assert!(status(&h).is_none_or(|(_, error)| !error), "{:?}", h.app.status);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(flats(&h), 0, "in one undo step");
     }
 
     /// A drawing's views and notes are picked, selected all, cleared and deleted with the model's

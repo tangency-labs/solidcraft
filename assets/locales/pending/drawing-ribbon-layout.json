@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.drawing_ribbon.model_dimensions_added": "Model Dimensions: {added} added, {skipped} left out.",
+    "ui.drawing_ribbon.select_view_first": "Select a view on the sheet first."
+  },
+  "ar": {
+    "ui.drawing_ribbon.model_dimensions_added": "أبعاد النموذج: أُضيف {added}، وتُرك {skipped}.",
+    "ui.drawing_ribbon.select_view_first": "حدّد مسقطًا على الورقة أولًا."
+  },
+  "de": {
+    "ui.drawing_ribbon.model_dimensions_added": "Modellmaße: {added} hinzugefügt, {skipped} ausgelassen.",
+    "ui.drawing_ribbon.select_view_first": "Wählen Sie zuerst eine Ansicht auf dem Blatt aus."
+  },
+  "he": {
+    "ui.drawing_ribbon.model_dimensions_added": "מידות מודל: נוספו {added}, הושמטו {skipped}.",
+    "ui.drawing_ribbon.select_view_first": "יש לבחור מבט בגיליון תחילה."
+  },
+  "ja": {
+    "ui.drawing_ribbon.model_dimensions_added": "モデル寸法: {added} 件を追加、{skipped} 件を除外しました。",
+    "ui.drawing_ribbon.select_view_first": "先にシート上のビューを選択してください。"
+  },
+  "ko": {
+    "ui.drawing_ribbon.model_dimensions_added": "모델 치수: {added}개 추가, {skipped}개 제외.",
+    "ui.drawing_ribbon.select_view_first": "먼저 시트에서 뷰를 선택하세요."
+  },
+  "vi": {
+    "ui.drawing_ribbon.model_dimensions_added": "Kích thước mô hình: đã thêm {added}, bỏ qua {skipped}.",
+    "ui.drawing_ribbon.select_view_first": "Hãy chọn một hình chiếu trên tờ trước."
+  },
+  "zh": {
+    "ui.drawing_ribbon.model_dimensions_added": "模型尺寸：已添加 {added} 个，略过 {skipped} 个。",
+    "ui.drawing_ribbon.select_view_first": "请先在图纸上选择一个视图。"
+  }
+}

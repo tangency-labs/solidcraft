@@ -48,7 +48,8 @@ impl Tool {
 
     pub(super) fn for_command(id: &str) -> Option<Self> {
         match id {
-            "drawing.view.base" | "drawing.view.base.planned" => Some(Self::Base),
+            // Pictorial View is Base View's placement, looking isometric (#18995).
+            "drawing.view.base" | "drawing.view.base.planned" | "drawing.view.pictorial" => Some(Self::Base),
             "drawing.view.projected" | "drawing.view.projected.planned" => Some(Self::Projected),
             "drawing.view.edit" => Some(Self::Edit(None)),
             "drawing.dimension" => Some(Self::Dimension(None)),
