@@ -134,6 +134,8 @@ pub(super) fn waiting(s: &Session) -> bool {
 /// The decode of the first image waiting, beside the window.
 pub(super) struct ImageJob {
     request: u64,
+    /// The drawing open when it was asked for: [`super::finish`] takes it into that drawing's cache.
+    drawing: u64,
     source: u64,
     named: u64,
     from: ImageFrom,
@@ -146,6 +148,13 @@ pub(super) struct ImageDone {
     decoded: Result<SheetImage, String>,
 }
 
+impl ImageDone {
+    /// The drawing its job was asked for on.
+    pub(super) fn drawing(&self) -> u64 {
+        self.job.drawing
+    }
+}
+
 /// Asks for the decode of the first image waiting: the latest request from now on. None when none
 /// waits, or it is the one being made (its bands are [`step`]'s).
 pub(super) fn job(s: &mut Session) -> Option<ImageJob> {
@@ -154,9 +163,10 @@ pub(super) fn job(s: &mut Session) -> Option<ImageJob> {
         return None;
     }
     let grid = first.grid.ok()?;
+    let drawing = s.open_drawing?;
     let request = REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     s.drawing_scenes.requested = Some(request);
-    Some(ImageJob { request, source: first.source, named: first.named, from: first.from, grid })
+    Some(ImageJob { request, drawing, source: first.source, named: first.named, from: first.from, grid })
 }
 
 impl ImageJob {
@@ -194,12 +204,12 @@ pub(super) fn finish(s: &mut Session, done: ImageDone) -> bool {
 }
 
 /// Makes bands of the first image waiting until `spent` says so, its decode done here first when no
-/// job has done it, and says whether one still waits. An image being made for anything else is
-/// dropped. Its rows are handed on only once whole.
-pub(super) fn step(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
+/// job has done it (`Next::Images`). An image being made for anything else is dropped. Its rows are
+/// handed on only once whole.
+pub(super) fn step(s: &mut Session, spent: &mut dyn FnMut() -> bool) {
     let Some(first) = missing(s).into_iter().next() else {
         s.drawing_scenes.imaging = None;
-        return false;
+        return;
     };
     if !s.drawing_scenes.imaging.as_ref().is_some_and(|i| i.is_for(&first)) {
         s.drawing_scenes.imaging = None;
@@ -208,7 +218,7 @@ pub(super) fn step(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
         }
     }
     let cache = &mut s.drawing_scenes;
-    let Some(imaging) = cache.imaging.as_mut() else { return waiting(s) };
+    let Some(imaging) = cache.imaging.as_mut() else { return };
     let (width, height) = (imaging.grid.width, imaging.grid.height);
     let band = u32::try_from((BAND_PIXELS / u64::from(width).max(1)).max(1)).unwrap_or(u32::MAX);
     let made = loop {
@@ -222,14 +232,13 @@ pub(super) fn step(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
             Err(why) => break Err(why),
         }
         if y1 < height && spent() {
-            return true;
+            return;
         }
     };
-    let Some(Imaging { source, from, grid, rows, .. }) = cache.imaging.take() else { return false };
+    let Some(Imaging { source, from, grid, rows, .. }) = cache.imaging.take() else { return };
     let rows = made.map(|()| Arc::from(rows));
     cache.images.insert(source, ImagePixels { from, grid, rows });
     cache.serial = cache.serial.wrapping_add(1);
-    waiting(s)
 }
 
 /// The page's pictures of the images of the sheet shown, and whether one waits for its pixels: not

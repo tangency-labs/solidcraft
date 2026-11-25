@@ -3007,8 +3007,8 @@ const PICTURE_STEP: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Does the provider's next piece of work on the sheet last extracted (`Next`), and says whether more
 /// is waiting: a short piece of work for the UI's tick, one view's projection, one read of a view's
-/// dimensions, one fill or sketch, or a picture's bands for about [`PICTURE_STEP`]. Text that waits
-/// for its font is no work for it: [`extract`] sets it, and its answer says so
+/// dimensions, one fill or sketch, or an image's or a picture's bands for about [`PICTURE_STEP`].
+/// Text that waits for its font is no work for it: [`extract`] sets it, and its answer says so
 /// ([`SheetView::waiting_for_fonts`]).
 pub fn step(s: &mut Session) -> bool {
     let started = web_time::Instant::now();
@@ -3030,6 +3030,8 @@ fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
         Next::Dimensions(stale) => step_dimensions(s, &d, &on, &state, stale),
         Next::Fills => step_fill(s, &d),
         Next::Sketches => step_sketch(s, &d),
+        // Its decode is [`begin`]'s job beside the window, done here first with none in hand.
+        Next::Images => images::step(s, spent),
         // [`begin`]'s job beside the window; done here first with none in hand, as on the web.
         Next::PictureSetup(waiting) => {
             if let Some(job) = picture_job(s, waiting, &state) {
@@ -3123,6 +3125,9 @@ enum Next<'a> {
     Fills,
     /// The first sketch out of date on the sheet ([`step_sketch`]).
     Sketches,
+    /// The first image on the sheet without its pixels: its decode, then its rows' bands
+    /// ([`images::step`]).
+    Images,
     /// The setup of the first picture out of date ([`waiting_picture`]).
     PictureSetup((u64, Picture, DrawnFrom)),
     /// More bands of the picture being drawn, the first out of date.
@@ -3143,6 +3148,9 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, ResolvedView, Vec2
     }
     if sketches_waiting(s, d) {
         return Some(Next::Sketches);
+    }
+    if images::waiting(s) {
+        return Some(Next::Images);
     }
     let (view, picture, from) = waiting_picture(s, on, state)?;
     let drawing = |p: &Picturing| p.view == view && p.source == picture.source && p.from.same(&from);
@@ -3173,11 +3181,12 @@ enum Worked {
 }
 
 impl Job {
-    /// The view whose lines this works out, or none for a picture's setup: for a log line.
+    /// The view whose lines this works out, or none for a picture's setup or an image's decode: for
+    /// a log line.
     pub fn view(&self) -> Option<u64> {
         match &self.0 {
             Work::View(job) => Some(job.ticket.view),
-            Work::Picture(_) => None,
+            Work::Picture(_) | Work::Image(_) => None,
         }
     }
 
@@ -3321,14 +3330,16 @@ pub(crate) mod copy_panics {
 }
 
 /// Asks for the work [`step`] would do next that takes long, to do beside the window: the first view
-/// out of date on the sheet last extracted or, once its dimensions are read too, the setup of the
-/// first picture out of date. None when nothing such is waiting (a picture set up draws its bands in
-/// [`step`]), or while a deferred drawing holds. One request per drawing: asking for that drawing
-/// again replaces its earlier request, without cancelling another visible drawing's work.
+/// out of date on the sheet last extracted or, once its dimensions are read too, the decode of the
+/// first image waiting, then the setup of the first picture out of date. None when nothing such is
+/// waiting (an image decoded and a picture set up draw their bands in [`step`]), or while a deferred
+/// drawing holds. One request per drawing: asking for that drawing again replaces its earlier
+/// request, without cancelling another visible drawing's work.
 pub fn begin(s: &mut Session) -> Option<Job> {
     let (d, on, state) = drawable(s)?;
     match next(s, &d, &on, &state)? {
         Next::View(id, view) => Some(Job(Work::View(job_for(s, &d, id, view.clone(), state)))),
+        Next::Images => images::job(s).map(|job| Job(Work::Image(job))),
         Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(job))),
         Next::Dimensions(_) | Next::Fills | Next::Sketches | Next::Bands => None,
     }
@@ -3363,6 +3374,7 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
     let drawing = match &done.0 {
         Worked::View(done) => done.ticket.drawing,
         Worked::Picture(done) => done.ticket.drawing,
+        Worked::Image(done) => done.drawing(),
     };
     let previous = s.open_drawing;
     if previous != Some(drawing) {

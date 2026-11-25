@@ -6889,6 +6889,7 @@ fn next_kind(s: &mut Session) -> Option<&'static str> {
         Next::Dimensions(_) => "dimensions",
         Next::Fills => "fills",
         Next::Sketches => "sketches",
+        Next::Images => "images",
         Next::PictureSetup(_) => "picture setup",
         Next::Bands => "bands",
     })
@@ -6902,12 +6903,16 @@ fn taken(s: &mut Session) -> Vec<&'static str> {
         let Some(kind) = next_kind(s) else { return kinds };
         match begin(s) {
             Some(job) => {
-                let handed = if matches!(job.0, Work::View(_)) { "view" } else { "picture setup" };
+                let handed = match job.0 {
+                    Work::View(_) => "view",
+                    Work::Picture(_) => "picture setup",
+                    Work::Image(_) => "images",
+                };
                 assert_eq!(handed, kind, "begin hands out the next work");
                 assert!(finish(s, job.run()));
             }
             None => {
-                assert!(matches!(kind, "dimensions" | "fills" | "sketches" | "bands"), "begin hands out no {kind} work");
+                assert!(matches!(kind, "dimensions" | "fills" | "sketches" | "images" | "bands"), "begin hands out no {kind} work");
                 step(s);
             }
         }
@@ -6943,6 +6948,20 @@ fn begin_and_step_take_the_work_in_one_order() {
     assert!(answer.stale.is_empty() && !answer.stale_dimensions.is_empty() && answer.drawing_pictures, "a dimension and the picture wait");
     assert!(!answer.stale_fills.is_empty() && !answer.stale_sketches.is_empty(), "a fill and a sketch wait");
     assert_eq!(taken(&mut s), ["dimensions", "fills", "sketches", "picture setup", "bands"]);
+}
+
+/// An image placed beside a shaded view takes its turn before the view's picture ([`Next::Images`],
+/// #18413): its decode is [`begin`]'s job and its rows are [`step`]'s, then the picture is set up.
+#[test]
+fn an_image_takes_its_turn_before_the_pictures() {
+    let folder = crate::tests::Folder::new("page-image-order");
+    let (mut s, sheet, _) = shaded_front([200.0, 150.0]);
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(taken(&mut s), ["view", "picture setup", "bands"]);
+    place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "dpi": DEFAULT_DPI / 2.0}));
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(taken(&mut s), ["images", "picture setup", "bands"]);
 }
 
 /// A view of lines hands no picture, nothing waits for one, and no bodies are read for pictures.
@@ -7171,6 +7190,68 @@ fn a_logo_never_takes_a_views_picture_source() {
     let view = picture_of(&answer, 1);
     let logo = answer.pictures.iter().find(|p| p.source != 1).unwrap();
     assert!(view.grid != logo.grid, "{:?}", brief(&answer.pictures));
+}
+
+/// Drives the provider as the window does, with each job [`begin`] hands out run on another thread
+/// and taken, and a [`step`] when it has none, until nothing waits: how many jobs had no view.
+fn jobs_without_a_view(s: &mut Session) -> usize {
+    let started = std::time::Instant::now();
+    let mut count = 0;
+    loop {
+        if let Some(job) = begin(s) {
+            count += usize::from(job.view().is_none());
+            let done = std::thread::spawn(move || job.run()).join().unwrap();
+            assert!(finish(s, done), "the job asked for last is taken");
+        } else if !step(s) {
+            return count;
+        }
+        assert!(started.elapsed().as_secs() < 120, "the sheet never settled");
+    }
+}
+
+/// An image's decode is a job beside the window in its turn of the provider's work, after the views'
+/// lines: [`begin`] hands it out once, a job of no view, and [`finish`] takes it; its rows are then
+/// [`step`]'s. Once they are made, nothing is asked for.
+#[test]
+fn an_images_decode_is_a_job_beside_the_window() {
+    let folder = crate::tests::Folder::new("page-image-job");
+    let (mut s, sheet, _) = front_and_top();
+    let placed = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    extract(&mut s, sheet).unwrap();
+    // The views are lines only, so the one job of no view is the image's decode.
+    assert_eq!(jobs_without_a_view(&mut s), 1);
+    let answer = extract(&mut s, sheet).unwrap();
+    let picture = picture_of(&answer, placed);
+    assert!(picture.rows.is_some() && !picture.stale && picture.why.is_none(), "{:?}", brief(std::slice::from_ref(picture)));
+    assert!(!answer.drawing_pictures && begin(&mut s).is_none() && !step(&mut s), "nothing waits");
+}
+
+/// An image's decode asked for on one live drawing is taken into that drawing's pixels after another
+/// drawing's page has been shown, as its views' jobs are, and the drawing open stays the other one.
+#[test]
+fn an_images_decode_finishes_in_its_own_drawings_cache() {
+    let folder = crate::tests::Folder::new("page-image-two-drawings");
+    let (mut s, [(first, first_sheet), (second, second_sheet)]) = two_live_drawing_pages();
+    s.open_drawing = Some(first);
+    let placed = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), first_sheet, [10.0, 20.0, 60.0, 45.0]);
+    extract(&mut s, first_sheet).unwrap();
+    let started = std::time::Instant::now();
+    let decode = loop {
+        match begin(&mut s) {
+            Some(job) if job.view().is_none() => break job,
+            Some(job) => assert!(finish(&mut s, job.run())),
+            None => assert!(step(&mut s), "the image's decode is asked for before the sheet settles"),
+        }
+        assert!(started.elapsed().as_secs() < 120, "the sheet never settled");
+    };
+    let done = decode.run();
+    s.open_drawing = Some(second);
+    extract(&mut s, second_sheet).unwrap();
+    assert!(finish(&mut s, done), "the other drawing's page keeps this request");
+    assert_eq!(s.open_drawing, Some(second), "taking it leaves the drawing open as it was");
+    s.open_drawing = Some(first);
+    let answer = settled(&mut s, first_sheet);
+    assert!(picture_of(&answer, placed).rows.is_some(), "{:?}", brief(&answer.pictures));
 }
 
 /// Shaded with its edges, a view draws its picture and over it the exact lines its line style
