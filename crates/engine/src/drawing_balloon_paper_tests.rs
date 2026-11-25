@@ -13,7 +13,7 @@ fn balloon(at: [f64; 2]) -> Balloon {
 
 /// `balloon` showing `item`, in the built-in font, in English.
 fn drawn(balloon: &Balloon, item: Option<&str>, tip: Option<Vec2>) -> OnPaper {
-    balloon_group(balloon, item, tip, LINE_MM, &PaperFonts::new("", "en", true))
+    balloon_group(balloon, item, RADIUS_MM, tip, LINE_MM, &PaperFonts::new("", "en", true))
 }
 
 fn arrow_mm() -> f64 {
@@ -91,9 +91,22 @@ fn a_balloons_size_is_the_circle_it_draws() {
     let lettering = PaperFonts::new("", "en", true);
     for item in [None, Some("1"), Some("12.34.56"), Some("999990"), Some("\u{378}")] {
         let circle = circle_of(&drawn(&balloon([30.0, 20.0]), item, None).group);
-        assert_eq!(circle, Loop2::circle(Vec2::new(30.0, 20.0), size(item, &lettering)).segs, "{item:?}");
+        assert_eq!(circle, Loop2::circle(Vec2::new(30.0, 20.0), one_size(item, &lettering)).segs, "{item:?}");
     }
-    assert!(size(Some("12.34.56"), &lettering) > RADIUS_MM);
+    assert!(one_size(Some("12.34.56"), &lettering) > RADIUS_MM);
+}
+
+/// A list's one size is its widest number's, and a balloon on it is drawn at that size; a size less
+/// than its own number needs never shrinks it (#13067).
+#[test]
+fn a_balloon_is_drawn_at_its_lists_size() {
+    let lettering = PaperFonts::new("", "en", true);
+    let wide = one_size(["1", "12.34.56", "2"], &lettering);
+    assert_eq!(wide, one_size(Some("12.34.56"), &lettering));
+    assert_eq!(one_size(None, &lettering), RADIUS_MM);
+    let on = |item: &str, size: f64| circle_of(&balloon_group(&balloon([0.0, 0.0]), Some(item), size, None, LINE_MM, &lettering).group);
+    assert_eq!(on("1", wide), Loop2::circle(Vec2::ZERO, wide).segs);
+    assert_eq!(on("12.34.56", RADIUS_MM), Loop2::circle(Vec2::ZERO, wide).segs);
 }
 
 /// A lost balloon keeps its circle and number with no leader; one with no row keeps an empty circle
@@ -208,7 +221,7 @@ fn none_and_one() {
 /// the corners, and every balloon is a gap clear of the view.
 #[test]
 fn neighbours_never_overlap_anywhere_at_the_corners_too() {
-    let radius = size(Some("10.12.3"), &PaperFonts::new("", "en", true));
+    let radius = one_size(Some("10.12.3"), &PaperFonts::new("", "en", true));
     assert!(radius > RADIUS_MM, "{radius}");
     let around = plate_view();
     let mut tips = Vec::new();

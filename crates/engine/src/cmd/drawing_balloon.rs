@@ -30,7 +30,7 @@ use solidcraft_sketch::PaperFonts;
 use super::CommandSpec;
 use super::drawing_dimension::{Slot, repair_reference, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
-use crate::drawing_balloon_paper::{MAX_FRAMED, RADIUS_MM, frame, size};
+use crate::drawing_balloon_paper::{MAX_FRAMED, frame, one_size};
 use crate::drawing_scene::{ViewEdge, ViewEdges, row_why, view_edges};
 use crate::drawing_view::{CHORD_MM, ViewSessions};
 use crate::params::bad;
@@ -212,9 +212,9 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let chosen: Vec<&Candidate> = picked.iter().filter_map(|(at, _)| candidates.get(*at)).collect();
     let tips: Vec<Vec2> = chosen.iter().map(|c| c.tip).collect();
-    // Every place has room for the widest of the circles the sheet will draw round these numbers.
+    // Every place has room for the list's one size once these join it: the sheet draws them all at it.
     let lettering = PaperFonts::new(&record.font, &record.language, true);
-    let widest = picked.iter().map(|(_, item)| size(Some(item), &lettering)).fold(RADIUS_MM, f64::max);
+    let widest = one_size(numbered.iter().copied().chain(picked.iter().map(|(_, item)| item.as_str())), &lettering);
     let framed = frame(&tips, shown.boundary, widest, GAP_MM).map_err(|why| bad(AUTO, why))?;
     let warnings: Vec<String> = framed.warning().into_iter().collect();
     check_drawn(&record, view, chosen.iter().map(|c| c.path.as_slice()), AUTO)?;

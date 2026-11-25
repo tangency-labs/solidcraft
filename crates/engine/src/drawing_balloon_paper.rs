@@ -2,7 +2,8 @@
 //! at its place, with a leader from where its arrow ends now to the circle's rim, ending in a
 //! dimension's arrowhead. Its number is set in the drawing's lettering by the dimension's text rule
 //! ([`Text::set`]), at a dimension's cap height. The circle is [`RADIUS_MM`] in radius, or more when
-//! its number needs it, a gap clear of the number's corners.
+//! its number needs it, a gap clear of the number's corners. Every balloon on a parts list is one
+//! size, the size its widest number needs ([`one_size`]).
 //!
 //! A lost balloon keeps its circle and number where they are, with no leader, as a lost note keeps
 //! its text. One with no row to read keeps an empty circle. A balloon is centred on its view, as the
@@ -46,10 +47,11 @@ impl Framed {
     }
 }
 
-/// The radius of the circle round `item` (none when it has no row to read), set in `lettering`: the
-/// circle the sheet draws ([`balloon_group`]), so automatic balloons are spaced by what is drawn.
-pub(crate) fn size(item: Option<&str>, lettering: &PaperFonts) -> f64 {
-    radius(number(item, lettering).half)
+/// The one radius of balloons showing `items`, set in `lettering`: the radius the widest of their
+/// numbers needs, and never less than [`RADIUS_MM`]. The sheet draws every balloon on a parts list
+/// at its list's size ([`balloon_group`]), and automatic balloons are spaced by it.
+pub(crate) fn one_size<'a>(items: impl IntoIterator<Item = &'a str>, lettering: &PaperFonts) -> f64 {
+    items.into_iter().map(|item| radius(number(Some(item), lettering).half)).fold(RADIUS_MM, f64::max)
 }
 
 /// A balloon's number set in `lettering` at a dimension's cap height.
@@ -64,11 +66,12 @@ fn radius(half: Vec2) -> f64 {
 }
 
 /// `balloon` showing `item` (none when it has no row to read), at its place from its view's centre,
-/// in lines `line_mm` wide, its leader ending at `tip` when its edge was found: its group.
-pub fn balloon_group(balloon: &Balloon, item: Option<&str>, tip: Option<Vec2>, line_mm: f64, lettering: &PaperFonts) -> OnPaper {
+/// `size` in radius (its list's [`one_size`]; never less than its own number needs), in lines
+/// `line_mm` wide, its leader ending at `tip` when its edge was found: its group.
+pub fn balloon_group(balloon: &Balloon, item: Option<&str>, size: f64, tip: Option<Vec2>, line_mm: f64, lettering: &PaperFonts) -> OnPaper {
     let centre = Vec2::new(balloon.at[0], balloon.at[1]);
     let text = number(item, lettering);
-    let radius = radius(text.half);
+    let radius = radius(text.half).max(size);
     let mut items = vec![Item::Stroke { path: Loop2::circle(centre, radius).segs, closed: true, width_mm: line_mm, pattern: None }];
     let mut why = text.why;
     if let Some(tip) = tip {

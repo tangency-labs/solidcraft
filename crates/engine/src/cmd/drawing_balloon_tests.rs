@@ -8,6 +8,7 @@ use solidcraft_geom::table::BALLOONED;
 use solidcraft_sketch::PaperFonts;
 
 use super::*;
+use crate::drawing_balloon_paper::RADIUS_MM;
 use crate::drawing_scene::tests::in_the_model;
 use crate::schema::tests::conforms;
 
@@ -1183,11 +1184,12 @@ fn auto_balloons_with_wide_numbers_do_not_touch() {
     assert_eq!(added.len(), 8, "{reply}");
     assert_eq!(added[0]["item"], json!("1"), "the first balloon has the narrow number: {reply}");
     let fonts = PaperFonts::new("", "en", true);
-    // Each circle as the sheet draws it: one arc round its centre.
+    // Each circle as the sheet draws it, at the list's one size: one arc round its centre.
+    let size = one_size(added.iter().filter_map(|a| a["item"].as_str()), &fonts);
     let circles: Vec<(Vec2, f64)> = added
         .iter()
         .map(|a| {
-            let on = crate::drawing_balloon_paper::balloon_group(&saved_balloon(&s, a), a["item"].as_str(), None, 0.25, &fonts);
+            let on = crate::drawing_balloon_paper::balloon_group(&saved_balloon(&s, a), a["item"].as_str(), size, None, 0.25, &fonts);
             let circle = on.group.items.iter().find_map(|i| match i {
                 Item::Stroke { closed: true, path, .. } => match path.as_slice() {
                     [Seg2::Arc { center, radius, .. }] => Some((*center, *radius)),
@@ -1198,7 +1200,7 @@ fn auto_balloons_with_wide_numbers_do_not_touch() {
             circle.unwrap_or_else(|| panic!("a circle: {:?}", on.group))
         })
         .collect();
-    assert!(circles.iter().filter(|(_, r)| *r > RADIUS_MM + 1e-6).count() == 7, "seven wide circles: {circles:?}");
+    assert!(size > RADIUS_MM + 1e-6 && circles.iter().all(|(_, r)| (r - size).abs() < 1e-9), "eight wide circles: {circles:?}");
     for (i, (a, ra)) in circles.iter().enumerate() {
         for (b, rb) in &circles[i + 1..] {
             assert!(a.dist(*b) >= ra + rb + GAP_MM - 1e-6, "{a:?} {ra} and {b:?} {rb} touch");
@@ -1209,4 +1211,41 @@ fn auto_balloons_with_wide_numbers_do_not_touch() {
         let nearest = Vec2::new(at.x.clamp(around.min.x, around.max.x), at.y.clamp(around.min.y, around.max.y));
         assert!(at.dist(nearest) - r >= GAP_MM - 1e-6, "{at:?} {r} reaches the view {around:?}");
     }
+}
+
+/// Every balloon on a parts list is one size: the size its widest number needs (#13067). Three posts,
+/// numbered from 999 990 but the first set to 1, on two lists. Balloon Each Part numbers all three on
+/// the first list, and the sheet draws the "1" balloon as wide as the six-digit ones. A balloon
+/// placed by hand on the first list takes the same size; one on the second list, which reads only
+/// "1", keeps the least size. The window's provider draws the sheet as a build does.
+#[test]
+fn automatic_balloons_are_one_size() {
+    let made: Vec<(String, [f64; 3])> = (0..3).map(|k| (format!("Post {k}"), [8.0 * k as f64, 0.0, 0.0])).collect();
+    let made: Vec<(&str, [f64; 3], [f64; 3], &[[f64; 3]])> = made.iter().map(|(name, at)| (name.as_str(), [6.0, 6.0, 20.0], *at, &[][..])).collect();
+    let (mut s, view, placed) = parts(&made);
+    let (first, second) = (list(&mut s, json!({})), list(&mut s, json!({})));
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    s.execute("drawing.close", &json!({})).unwrap();
+    s.execute("assembly.bom.renumber", &json!({"levels": "flat", "start": 999_990})).unwrap();
+    s.execute("assembly.bom.item.set", &json!({"row": "999990", "item": 1, "locked": true})).unwrap();
+    s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+    let reply = run(&mut s, AUTO, json!({"view": ids::encode(view), "parts_list": first}));
+    let added: Vec<String> = reply["added"].as_array().unwrap().iter().map(|a| a["balloon"].as_str().unwrap().to_string()).collect();
+    assert_eq!(added.len(), 3, "{reply}");
+    assert_eq!(reply["added"][0]["item"], json!("1"), "{reply}");
+    let post = placed[0][0];
+    let by_hand = |s: &mut Session, list: &str| {
+        let edge = json!({"point": [3, 0, 0], "path": [post]});
+        run(s, ADD, json!({"view": ids::encode(view), "edge": edge, "at": [0, 60], "parts_list": list}))["balloon"].as_str().unwrap().to_string()
+    };
+    let (on_first, on_second) = (by_hand(&mut s, &first), by_hand(&mut s, &second));
+    let radius = |s: &mut Session, balloon: &str| circle_of(&on_sheet(s, balloon).0).1.as_f64().unwrap();
+    let wide = radius(&mut s, &added[1]);
+    assert!(wide > RADIUS_MM + 1e-6, "{wide}");
+    for balloon in added.iter().chain([&on_first]) {
+        assert!((radius(&mut s, balloon) - wide).abs() < 1e-9, "{balloon} is the list's size");
+    }
+    assert!((radius(&mut s, &on_second) - RADIUS_MM).abs() < 1e-9, "the other list keeps its own size");
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    assert_eq!(*settled(&mut s, sheet).scene, built(&s, sheet), "as a build draws it");
 }

@@ -1375,7 +1375,23 @@ fn drawn_balloons(
     let on: Vec<(u64, u64)> = balloons.iter().map(|balloon| (balloon.id, balloon.view)).collect();
     let read = read_with(s, sessions, d, &on, solidcraft_doc::Document::resolve_balloons);
     let records: Vec<&Balloon> = balloons.iter().map(|balloon| balloon.as_ref()).collect();
-    let rows = balloon_rows(d, &records, |source| s.source_design(d, source));
+    // Every balloon on the drawing that reads one of their lists, read with them, so each list is drawn
+    // at one size whichever of its balloons are drawn now (#13067).
+    let wanted: BTreeSet<u64> = records.iter().map(|balloon| balloon.id).collect();
+    let by_list = d.balloons_by_list();
+    let lists: BTreeSet<u64> = records.iter().filter_map(|balloon| d.parts_list_for(balloon).ok().map(|(list, _)| list)).collect();
+    let others = lists.iter().filter_map(|list| by_list.get(list)).flatten().filter(|balloon| !wanted.contains(&balloon.id));
+    let all: Vec<&Balloon> = records.iter().copied().chain(others.copied()).collect();
+    let mut rows = balloon_rows(d, &all, |source| s.source_design(d, source));
+    let mut numbers: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+    for row in &rows {
+        if let (Some(list), Some(item)) = (row.list(), row.item()) {
+            numbers.entry(list).or_default().push(item);
+        }
+    }
+    let sizes: BTreeMap<u64, f64> =
+        numbers.into_iter().map(|(list, items)| (list, crate::drawing_balloon_paper::one_size(items, lettering))).collect();
+    rows.truncate(records.len());
     let one = |(at, (balloon, row)): (usize, (&Balloon, RowRead))| {
         let unread = || dimension::Status::Unmeasurable(format!("balloon {} can't be read", ids::encode(balloon.id)));
         let resolved = read.as_ref().ok().and_then(|all| all.get(at));
@@ -1401,7 +1417,8 @@ fn drawn_balloons(
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return DrawnDimension { row: Some(row), ..base } };
         let tip = resolved.point.map(|p| frame.to_paper(p));
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
-        let paper = crate::drawing_balloon_paper::balloon_group(balloon, row.item(), tip, LineKind::Thin.width_mm(group), lettering);
+        let size = row.list().and_then(|list| sizes.get(&list)).copied().unwrap_or(crate::drawing_balloon_paper::RADIUS_MM);
+        let paper = crate::drawing_balloon_paper::balloon_group(balloon, row.item(), size, tip, LineKind::Thin.width_mm(group), lettering);
         let why = base.why.clone().or(paper.why);
         DrawnDimension { row: Some(row), group: Some(Arc::new(paper.group)), fonts: paper.fonts, why, pending: paper.pending, ..base }
     };
