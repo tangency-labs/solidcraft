@@ -5,17 +5,25 @@
 //! device draws with (a 32-bit float buffer, reversed, where it has one) and with the 24-bit
 //! fallback. Skipped, with the reason printed, without a GPU adapter (`SOLIDCRAFT_REQUIRE_GPU=1`
 //! makes that a failure).
+// Test helpers outside #[test] functions print what they skip or measure; clippy.toml
+// `allow-print-in-tests` covers only #[test] functions and #[cfg(test)] code.
+#![allow(clippy::print_stderr)]
 
 use serde_json::json;
 use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::geom::Mesh;
-use solidcraft_engine::render::{Camera, Rgb, Scene, SceneLine, SceneMesh, StandardView};
 use solidcraft_engine::view::{self, Guides};
 use solidcraft_geom::prelude::*;
-use solidcraft_gpu::GpuError;
-use solidcraft_gpu::capture::{self, Capturer};
+use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine, SceneMesh, StandardView};
+use solidcraft_viewport_gpu::GpuError;
+use solidcraft_viewport_gpu::capture::{self, Capturer};
 use std::sync::{Arc, OnceLock};
+
+/// The adapter policy the app's environment names (`SOLIDCRAFT_GPU`).
+fn policy() -> solidcraft_viewport_gpu::select::Policy {
+    solidcraft_gpu::env::policy().unwrap_or_else(|e| panic!("{e}"))
+}
 
 fn or_skip(c: Result<&'static Capturer, &'static GpuError>) -> Option<&'static Capturer> {
     match c {
@@ -30,9 +38,10 @@ fn or_skip(c: Result<&'static Capturer, &'static GpuError>) -> Option<&'static C
 
 /// The device's own depth, then the 24-bit fallback (the same device kind, its own instance).
 fn capturers() -> Vec<(&'static str, &'static Capturer)> {
-    static FALLBACK: OnceLock<solidcraft_gpu::Result<Capturer>> = OnceLock::new();
-    let Some(own) = or_skip(capture::shared()) else { return Vec::new() };
-    let Some(fallback) = or_skip(FALLBACK.get_or_init(|| Capturer::headless_with_depth(wgpu::TextureFormat::Depth24PlusStencil8)).as_ref()) else {
+    static FALLBACK: OnceLock<solidcraft_viewport_gpu::Result<Capturer>> = OnceLock::new();
+    let Some(own) = or_skip(capture::shared(policy())) else { return Vec::new() };
+    let Some(fallback) = or_skip(FALLBACK.get_or_init(|| Capturer::headless_with_depth(policy(), wgpu::TextureFormat::Depth24PlusStencil8)).as_ref())
+    else {
         return Vec::new();
     };
     eprintln!("GPU: {}, depth {:?} and {:?}", own.adapter_name(), own.depth_format(), fallback.depth_format());
@@ -40,7 +49,7 @@ fn capturers() -> Vec<(&'static str, &'static Capturer)> {
 }
 
 fn reversed(c: &Capturer) -> bool {
-    solidcraft_gpu::view::reversed_depth(Some(c.depth_format()))
+    solidcraft_viewport_gpu::view::reversed_depth(Some(c.depth_format()))
 }
 
 /// RGBA pixels as `[r, g, b, a]`.
@@ -61,7 +70,7 @@ fn session(script: &[(&str, serde_json::Value)]) -> Session {
 }
 
 fn picture(c: &Capturer, s: &Session, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
-    c.rgba(&view::scene_with_guides(s, cam, None, Guides { grid: false, axes: false }).unwrap(), cam, w, h).unwrap()
+    c.rgba(&view::scene_with_guides(s, cam, &[], Guides { grid: false, axes: false }).unwrap(), cam, w, h).unwrap()
 }
 
 fn differing(a: &[u8], b: &[u8]) -> usize {
@@ -150,7 +159,7 @@ fn sheet(tilt: f64) -> Mesh {
 /// A front view of `mesh` with `lines`, as part of a design of `radius`, 40 mm high on 200 px.
 /// `section`: with a section that cuts nothing shown, so the section's own passes draw the faces.
 fn front(mesh: Mesh, lines: Vec<SceneLine>, radius: f64, fov: f64, section: bool) -> (Scene, Camera) {
-    let clip = section.then_some((Vec3::X, 1e3));
+    let clip = section.then_some((Vec3::X, 1e3)).into_iter().collect();
     let scene = Scene { meshes: vec![SceneMesh::solid(Arc::new(mesh), Rgb(160, 165, 175))], lines, radius, clip, ..Default::default() };
     let mut cam = Camera { distance: if fov > 0.0 { 25.0 / (fov * 0.5).tan() } else { 62.5 }, fov, ..Default::default() };
     cam.set_view(StandardView::Front);
@@ -193,8 +202,8 @@ fn an_edge_on_a_face_draws_whole_at_any_angle() {
 
 /// A selected edge's highlight from `a` to `b` on a face of normal `n`, in a highlight scene of
 /// its own: a 3 px core in a 6 px halo (`GpuScene::lifted_line`).
-fn highlight(a: Vec3, b: Vec3, n: Vec3) -> solidcraft_gpu::view::GpuScene {
-    let mut sc = solidcraft_gpu::view::GpuScene::default();
+fn highlight(a: Vec3, b: Vec3, n: Vec3) -> solidcraft_viewport_gpu::view::GpuScene {
+    let mut sc = solidcraft_viewport_gpu::view::GpuScene::default();
     let red = sc.color([255, 0, 0, 255]);
     sc.lifted_line(a.to_f32(), b.to_f32(), red, 6.0, [n.to_f32(), n.to_f32()]);
     sc
@@ -278,7 +287,7 @@ fn an_edge_just_behind_a_face_stays_hidden_on_a_large_design() {
 /// this runs on (D3D12, Vulkan, Metal) has `Depth32FloatStencil8`.
 #[test]
 fn the_device_draws_with_float_depth_where_it_has_it() {
-    let Some(c) = or_skip(capture::shared()) else { return };
+    let Some(c) = or_skip(capture::shared(policy())) else { return };
     eprintln!("GPU: {}, depth {:?}", c.adapter_name(), c.depth_format());
     let float = c.depth_format() == wgpu::TextureFormat::Depth32FloatStencil8;
     assert_eq!(float, reversed(c));
@@ -592,7 +601,7 @@ fn touching_caps_are_hatched_apart_and_keep_their_hatch() {
         let by_part = c.rgba(&Scene { grid: Vec::new(), ..view::scene(&s, &cam).unwrap() }, &cam, w, h).unwrap();
         let (la, lb) = (hatch_seen(&by_part, w, &a), hatch_seen(&by_part, w, &b));
         assert_ne!(la, lb, "{mode} depth: the touching caps look alike");
-        let expect = |hatch: solidcraft_engine::render::hatch::Hatch| hatch.turned();
+        let expect = |hatch: solidcraft_viewport::hatch::Hatch| hatch.turned();
         assert_eq!((la.1, lb.1), (expect(first[0]), expect(first[1])), "{mode} depth: the caps' angles");
         let one = c.rgba(&Scene { grid: Vec::new(), part_hatch: None, ..view::scene(&s, &cam).unwrap() }, &cam, w, h).unwrap();
         let (oa, ob) = (hatch_seen(&one, w, &a), hatch_seen(&one, w, &b));
@@ -663,7 +672,7 @@ fn a_visible_edge_beside_a_face_seen_edge_on_has_no_hidden_copy() {
                 let scene =
                     Scene { meshes: vec![SceneMesh::solid(Arc::new(mesh.clone()), Rgb(160, 165, 175))], lines, radius: 40.0, ..Default::default() };
                 let hidden = |keep: &dyn Fn(&(Vec3, Vec3, [Vec3; 2])) -> bool| {
-                    let mut sc = solidcraft_gpu::view::GpuScene::default();
+                    let mut sc = solidcraft_viewport_gpu::view::GpuScene::default();
                     let col = sc.color([0, 255, 0, 255]);
                     for e in edges.iter().filter(|e| keep(e)) {
                         sc.hidden_line(e.0.to_f32(), e.1.to_f32(), col, 1.0);
@@ -743,6 +752,120 @@ fn a_shaft_in_its_bore_leaves_the_hubs_cap_whole() {
             }
             let total: usize = shown.iter().sum();
             assert!(total <= 12, "{mode} depth, fov {fov}: the shaft shows through the hub's cap, px per view {shown:?}");
+        }
+    }
+}
+
+/// A post standing on a plate, cut through by a section: the post's cut is its own (blue) cap
+/// down to the plate, whichever body came first. The post's bottom, seen through the cut, and the
+/// plate's top are the same plane; the plate's top showed through in patches, and with the post
+/// made first its cap took the plate's colour (the plate's bottom lies behind it).
+#[test]
+fn a_body_standing_on_another_keeps_its_own_cap() {
+    let plate = ("solid.box", json!({"length": 80, "width": 50, "height": 10, "body_name": "Plate"}));
+    let post = ("solid.cylinder", json!({"radius": 12, "height": 40, "base": [20, 25, 10], "body_name": "Post"}));
+    let colours = [
+        ("appearance.assign", json!({"bodies": ["Plate"], "appearance": "ABS - Red"})),
+        ("appearance.assign", json!({"bodies": ["Post"], "appearance": "ABS - Blue"})),
+        ("inspect.section", json!({"plane": {"origin": [0, 25, 0], "normal": [0, -1, 0]}})),
+    ];
+    for post_first in [false, true] {
+        let mut script = if post_first { vec![post.clone(), plate.clone()] } else { vec![plate.clone(), post.clone()] };
+        script.extend(colours.iter().cloned());
+        let s = session(&script);
+        for (mode, c) in capturers() {
+            for fov in [0.0, 0.6] {
+                let mut cam = view::home_camera(&s).unwrap();
+                cam.fov = fov;
+                // The session's section (`scene_with_guides` takes its own).
+                let scene = view::scene(&s, &cam).unwrap();
+                let img = c.rgba(&scene, &cam, 400, 400).unwrap();
+                let vp = cam.view_proj(1.0, scene.radius);
+                // The post's cut, 1–4 mm above the plate (a pixel is about 0.4 mm).
+                let mut wrong = Vec::new();
+                for x in (10..=30).map(f64::from) {
+                    for z in [11.0, 12.0, 13.0, 14.0] {
+                        let q = vp.apply(Vec3::new(x, 25.0, z));
+                        let (px, py) = (((q[0] / q[3] + 1.0) * 200.0) as usize, ((1.0 - q[1] / q[3]) * 200.0) as usize);
+                        let p = pixels(&img).nth(py * 400 + px).unwrap();
+                        if i16::from(p[2]) <= i16::from(p[0]) + 25 {
+                            wrong.push(((x, z), p));
+                        }
+                    }
+                }
+                assert!(wrong.is_empty(), "{mode} depth, fov {fov}, post first {post_first}: not the post's cap at {wrong:?}");
+            }
+        }
+    }
+}
+
+/// The same tie seen into the cut at an angle (#4622 review): two boxes of one footprint stacked
+/// as separate bodies, and the post on its plate. Each body's cut is its own cap down to the face
+/// it stands on, whichever body came first: the upper body's underside, seen through the cut, and
+/// the lower body's top are the same plane.
+#[test]
+fn a_body_standing_on_another_keeps_its_own_cap_seen_at_an_angle() {
+    struct Case {
+        lower: (&'static str, serde_json::Value),
+        upper: (&'static str, serde_json::Value),
+        section: serde_json::Value,
+        camera: (Vec3, f64, f64, f64),
+        /// Points on the upper body's cut, and on the lower body's.
+        upper_cut: Vec<Vec3>,
+        lower_cut: Vec<Vec3>,
+    }
+    let grid = |xs: std::ops::RangeInclusive<i32>, y: f64, zs: &[f64]| -> Vec<Vec3> {
+        xs.flat_map(|x| zs.iter().map(move |z| Vec3::new(f64::from(x), y, *z))).collect()
+    };
+    let cases = [
+        Case {
+            lower: ("solid.box", json!({"length": 40, "width": 30, "height": 4, "corner": [-20, -15, 0], "body_name": "Lower"})),
+            upper: ("solid.box", json!({"length": 40, "width": 30, "height": 4, "corner": [-20, -15, 4], "body_name": "Upper"})),
+            section: json!({"plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}),
+            camera: (Vec3::new(0.0, 0.0, 4.0), 3.4, 0.35, 40.0),
+            upper_cut: grid(-9..=9, 0.0, &[4.8, 5.6, 6.4, 7.2]),
+            lower_cut: grid(-9..=9, 0.0, &[0.8, 1.6, 2.4, 3.2]),
+        },
+        Case {
+            lower: ("solid.box", json!({"length": 80, "width": 50, "height": 10, "body_name": "Lower"})),
+            upper: ("solid.cylinder", json!({"radius": 12, "height": 40, "base": [20, 25, 10], "body_name": "Upper"})),
+            section: json!({"plane": {"origin": [0, 25, 0], "normal": [0, -1, 0]}}),
+            camera: (Vec3::new(30.0, 25.0, 12.0), 0.25, 0.4, 90.0),
+            upper_cut: grid(10..=30, 25.0, &[11.0, 12.0, 13.0, 14.0]),
+            lower_cut: grid(12..=48, 25.0, &[3.0, 5.0, 7.0]),
+        },
+    ];
+    for case in &cases {
+        for upper_first in [false, true] {
+            let mut script = if upper_first { vec![case.upper.clone(), case.lower.clone()] } else { vec![case.lower.clone(), case.upper.clone()] };
+            script.push(("appearance.assign", json!({"bodies": ["Lower"], "appearance": "ABS - Red"})));
+            script.push(("appearance.assign", json!({"bodies": ["Upper"], "appearance": "ABS - Blue"})));
+            script.push(("inspect.section", case.section.clone()));
+            let s = session(&script);
+            for (mode, c) in capturers() {
+                for fov in [0.0, 0.6] {
+                    let mut cam = view::home_camera(&s).unwrap();
+                    (cam.target, cam.yaw, cam.pitch, cam.distance, cam.fov) = (case.camera.0, case.camera.1, case.camera.2, case.camera.3, fov);
+                    // Without the origin's axes: the Z axis runs through the samples at x = 0.
+                    let scene = view::scene_with_guides(&s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+                    let img = c.rgba(&scene, &cam, 400, 400).unwrap();
+                    let vp = cam.view_proj(1.0, scene.radius);
+                    let at = |p: Vec3| {
+                        let q = vp.apply(p);
+                        let (x, y) = ((q[0] / q[3] + 1.0) * 200.0, (1.0 - q[1] / q[3]) * 200.0);
+                        assert!((0.0..400.0).contains(&x) && (0.0..400.0).contains(&y), "fov {fov}: {p:?} is out of the picture");
+                        pixels(&img).nth(y as usize * 400 + x as usize)
+                    };
+                    let blue = |p: [u8; 4]| i16::from(p[2]) > i16::from(p[0]) + 25;
+                    let wrong: Vec<_> = case.upper_cut.iter().filter_map(|p| at(*p).filter(|q| !blue(*q)).map(|q| (p.x, p.z, q))).collect();
+                    assert!(wrong.is_empty(), "{mode} depth, fov {fov}, upper first {upper_first}: not the upper body's cap at {wrong:?}");
+                    let wrong: Vec<_> = case.lower_cut.iter().filter_map(|p| at(*p).filter(|q| blue(*q)).map(|q| (p.x, p.z, q))).collect();
+                    assert!(
+                        wrong.is_empty(),
+                        "{mode} depth, fov {fov}, upper first {upper_first}: the upper body's colour on the lower cut at {wrong:?}"
+                    );
+                }
+            }
         }
     }
 }

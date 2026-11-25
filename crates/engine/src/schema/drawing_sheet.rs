@@ -42,11 +42,11 @@ fn orientation<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
     }
 }
 
-/// A title block's definition, as `TitleBlock` reads it, `"built-in"` for the built-in block, or
+/// A title block's definition, as `TitleBlock` reads it, `"built-in"` for the built-in block, `"compact"` for its 49 mm form without the ISO 7200 row, or
 /// `null` for none.
 fn title_block<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
-    if !v.is_null() && v.as_str() != Some("built-in") {
+    if !v.is_null() && !matches!(v.as_str(), Some("built-in" | "compact")) {
         serde_json::from_value::<solidcraft_geom::title_block::TitleBlock>(v.clone())
             .map_err(|e| serde::de::Error::custom(whole(format!("`title_block`: {e}"))))?;
     }
@@ -59,16 +59,6 @@ fn number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
         Some(x) => Ok(Some(x)),
         None => Err(serde::de::Error::custom("must be a number")),
     }
-}
-
-/// A line group by its wide line, as `LineGroup` reads it, or `null` for the drawing's.
-fn line_group<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    let v = Value::deserialize(d)?;
-    if !v.is_null() && serde_json::from_value::<solidcraft_geom::paper::line::LineGroup>(v.clone()).is_err() {
-        let names = solidcraft_geom::paper::line::LineGroup::NAMES.join(", ");
-        return Err(serde::de::Error::custom(whole(format!("`line_group` is one of {names}, or null"))));
-    }
-    Ok(Some(v))
 }
 
 /// What a sheet documents: `{source, component?}`, or `null` for nothing.
@@ -166,7 +156,7 @@ pub struct SheetSettings {
     pub orientation: Option<String>,
     /// Its title block: a definition (`size_mm`, `outline_line_mm`, `cell_line_mm`, `cells`) that
     /// sits on the drawing border's lower-right corner and must fit inside it, `"built-in"` for the
-    /// built-in block, or `null` for none.
+    /// built-in block, `"compact"` for its 49 mm form without the ISO 7200 row, or `null` for none.
     #[serde(default, deserialize_with = "title_block", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
     pub title_block: Option<Value>,
@@ -176,9 +166,8 @@ pub struct SheetSettings {
     pub dpi: Option<f64>,
     /// The ISO 128 line group its views are drawn in, by its wide line: `"0.25"`, `"0.35"`,
     /// `"0.5"`, `"0.7"`, `"1"`, `"1.4"` or `"2"`; `null` for the drawing's. A view may choose another.
-    #[serde(default, deserialize_with = "line_group", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
-    pub line_group: Option<Value>,
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub line_group: Option<Option<super::drawing_view::LineGroupParam>>,
     /// The component it documents, `{"source": id, "component": id}` (component 0, the
     /// default, is the design itself), or `null` for none.
     #[serde(default, deserialize_with = "documents", skip_serializing_if = "Option::is_none")]
@@ -190,7 +179,10 @@ pub struct SheetSettings {
     #[schemars(with = "Map<String, Value>")]
     pub excluded: Option<Map<String, Value>>,
     /// Text shown in place of its title block cells' values, by cell name (each a text cell of
-    /// its block): `{cell: text}`, merged into the ones it has; `null` for a cell drops its
+    /// its block; the built-in block's are `title`, `identification_number`, `created_by`,
+    /// `approved_by`, `date_of_issue`, `sheet`, `material`, `finish`, `mass`, `legal_owner`,
+    /// `general_tolerances`, and ISO 7200's `scale`, `document_type`, `document_status`,
+    /// `language`, `revision` and `department`): `{cell: text}`, merged into the ones it has; `null` for a cell drops its
     /// override, `null` for all of them drops them all. The values are still worked out, and
     /// `drawing.inspect` shows them beside.
     #[serde(default, deserialize_with = "overrides", skip_serializing_if = "Option::is_none")]

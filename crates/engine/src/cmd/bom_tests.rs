@@ -202,6 +202,51 @@ fn csv_quotes_every_field_and_json_writes_the_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A field that a spreadsheet would run as a formula gets a `'` first, so it opens as text
+/// (#12728). A count stays a number.
+#[test]
+fn a_csv_field_a_spreadsheet_would_run_opens_as_text() {
+    let dir = scratch("formula");
+    let mut s = assembly();
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "part_number": "=1+1", "description": "-5 mm shim", "revision": "@A"}));
+    let csv = dir.join("bom.csv");
+    run(&mut s, "assembly.bom", json!({"path": csv}));
+    let text = std::fs::read_to_string(&csv).unwrap();
+    assert!(text.contains("\n\"1\",\"'=1+1\",\"'-5 mm shim\",\"'@A\",\"3\",\"Plate\",\"Default\",\"\"\n"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A configuration row that suppresses the pin's only feature switches the pin off: it leaves the
+/// rows and the CSV, `show_suppressed_parts` lists it as placed, and the other row brings it back.
+#[test]
+fn a_part_a_configuration_switches_off_leaves_the_bill_of_materials() {
+    let dir = scratch("switched-off");
+    let mut s = assembly();
+    let pin = s.doc.find_component("Pin").unwrap();
+    let cylinder = s.doc.features.iter().find(|f| f.component == pin).map(|f| f.name.clone()).unwrap();
+    run(&mut s, "config.configure", json!({"features": [cylinder]}));
+    run(&mut s, "config.row", json!({"name": "No pins", "values": {format!("suppress:{cylinder}"): true}}));
+    let plate = ("PL-100".to_string(), "Plate".to_string(), 3);
+    let pins = ("PN-040".to_string(), "Pin".to_string(), 2);
+    let csv = dir.join("bom.csv");
+    let header = "\"item\",\"part_number\",\"description\",\"revision\",\"count\",\"definition\",\"material\",\"quantity\"\n\
+                  \"1\",\"PL-100\",\"Plate, 3 mm\",\"B\",\"3\",\"Plate\",\"Default\",\"\"\n";
+    let pin_line = "\"2\",\"PN-040\",\"Pin 4 x 30\",\"\",\"2\",\"Pin\",\"Default\",\"\"\n";
+    for (row, listed) in [("No pins", false), ("Default", true)] {
+        run(&mut s, "config.activate", json!({"row": row}));
+        let r = run(&mut s, "assembly.bom", json!({"path": csv}));
+        let want = if listed { vec![plate.clone(), pins.clone()] } else { vec![plate.clone()] };
+        assert_eq!((summary(&r), &r["show_suppressed_parts"]), (want, &json!(false)), "{row}: {r}");
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(text, if listed { format!("{header}{pin_line}") } else { header.to_string() }, "{row}");
+        let shown = run(&mut s, "assembly.bom", json!({"show_suppressed_parts": true}));
+        assert_eq!((summary(&shown), &shown["show_suppressed_parts"]), (vec![plate.clone(), pins.clone()], &json!(true)), "{row}: {shown}");
+        // The hinge places the pin, so it is a row of its own in the first level either way.
+        assert_eq!(summary(&run(&mut s, "assembly.bom", json!({"levels": "top"})))[1], (String::new(), "Hinge".into(), 2), "{row}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn standard_parts_carry_a_part_number_that_follows_a_resize() {
     let mut s = Session::default();
@@ -820,12 +865,15 @@ fn an_occurrence_type_is_one_undo_step_is_saved_and_evaluates_nothing() {
         assert_eq!(occurrence_type(&back, "Gearbox:1"), Some(solidcraft_doc::BomType::Purchased), "{format}");
         assert_eq!(typed(&run(&mut back, "assembly.bom", json!({}))), typed(&run(&mut s, "assembly.bom", json!({}))), "{format}");
     }
-    // In the file: on that occurrence only, with the change listed as pending.
+    // In the file: on that occurrence only. The change is part of design format 59 (folded for
+    // 0.45.0-rc.1), so the file is written at 59 or later and no longer lists it as pending.
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("machine.json")).unwrap()).unwrap();
     let occurrences = saved["occurrences"].as_array().unwrap();
     let with_type: Vec<&str> = occurrences.iter().filter(|o| o.get("bom_type").is_some()).map(|o| o["name"].as_str().unwrap()).collect();
     assert_eq!(with_type, ["Gearbox:1"]);
-    assert!(saved["format_pending"].as_array().unwrap().contains(&json!("occurrence-bom-type")), "{}", saved["format_pending"]);
+    let format = saved["format"].as_str().and_then(solidcraft_doc::format::version_of);
+    assert!(format.is_some_and(|n| n >= 59), "{}", saved["format"]);
+    assert!(!saved["format_pending"].as_array().is_some_and(|names| names.contains(&json!("occurrence-bom-type"))), "{}", saved["format_pending"]);
     // A damaged word is refused as the design opens, never read as another type.
     let mut damaged = saved.clone();
     let i = occurrences.iter().position(|o| o.get("bom_type").is_some()).unwrap();
@@ -1320,8 +1368,9 @@ fn the_bill_of_materials_and_the_physical_properties_weigh_one_measurement() {
     assert_eq!(body.volume().map(f64::to_bits), body.clone().volume().map(f64::to_bits), "a clone shares the measurement");
 }
 
-/// One pin modelled two ways, as a cylinder and as a revolved rectangle: tessellated differently,
-/// measured a little apart, still one part with one mass. A pin 0.1% wider is another part.
+/// One pin modelled two ways, as a cylinder and as a revolved rectangle: one part with one mass.
+/// The kernel measures a body on its exact surfaces (`smlib::measure`), and both pins have the same
+/// cylinder and planes, so they measure exactly alike. A pin 0.1% wider is another part.
 #[test]
 fn equal_parts_modelled_apart_have_one_mass() {
     let mut s = Session::default();
@@ -1341,8 +1390,7 @@ fn equal_parts_modelled_apart_have_one_mass() {
         run(s, "component.properties", json!({"component": name}))["total"]["mass_g"].as_f64().unwrap()
     };
     let (cylinder, revolved) = (pin(&mut s, "Pin A", false, 7.0), pin(&mut s, "Pin B", true, 7.0));
-    let apart = (cylinder - revolved).abs() / cylinder;
-    assert!(apart > 0.0 && apart <= bom::MEASURE_ACCURACY, "measured {apart} apart");
+    assert_eq!(cylinder.to_bits(), revolved.to_bits(), "{cylinder} g as a cylinder, {revolved} g revolved");
     let r = run(&mut s, "assembly.bom", json!({"mass": true}));
     assert_eq!(r["rows"].as_array().map(Vec::len), Some(1), "{r}");
     assert!(r["rows"][0]["mass_g"].as_f64().is_some(), "one mass for both: {r}");
@@ -1508,6 +1556,7 @@ fn assembly_bom_presents_the_typed_rows() {
         (json!({"levels": "all", "show_purchased_contents": true}), Request { purchased_contents: true, ..all }),
         (json!({"levels": "all", "show_purchased_contents": true, "mass": true}), Request { purchased_contents: true, mass: true, ..all }),
         (json!({"levels": "all", "group_by": ["definition"]}), Request { group: Group::Definition, ..all }),
+        (json!({"levels": "all", "show_suppressed_parts": true}), Request { suppressed_parts: true, ..all }),
     ];
     let mut numbered_frame = frame();
     run(&mut numbered_frame, "component.metadata.set", json!({"component": "Frame", "part_number": "FR-1"}));

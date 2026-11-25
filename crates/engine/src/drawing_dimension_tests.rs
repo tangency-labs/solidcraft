@@ -12,12 +12,12 @@ use solidcraft_doc::appearance::face_index_at;
 use solidcraft_doc::drawing::dimension::{
     Candidate, Dimension, DimensionKind, LabelKind, MAX_CANDIDATES, ModelEdge, ModelFace, ModelPoint, Resolved, Silhouette, Status, TextPlace,
 };
+use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing::{Drawing, Source, Units};
 use solidcraft_doc::drawing_view::{Looking, ViewDirection, ViewOverrides};
 use solidcraft_doc::ids::IdSource;
 use solidcraft_doc::naming::{edge_names, face_names};
-use solidcraft_geom::drawing_measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, Sheet};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide};
 use solidcraft_geom::prelude::*;
@@ -52,14 +52,22 @@ fn boxed() -> Fixture {
     let a3 = Sheet::standard(PaperSize::A3, Orientation::Landscape);
     let mut d = Drawing::new("Box", "en", "Sheet 1", a3, None, &BTreeSet::new(), &mut ids).unwrap();
     let source = d.allocate_id(&mut ids).unwrap();
-    d.sources.push(Source { id: source });
+    d.sources.push(Source { id: source, path: None });
     let sheet = d.sheets[0].id;
     let (front, right) = (d.allocate_id(&mut ids).unwrap(), d.allocate_id(&mut ids).unwrap());
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
     let base = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Front) };
     let side = ViewKind::Projected { parent: front, side: ProjectedSide::Right };
     d.add_views([
-        Arc::new(View { id: front, sheet, kind: base, place: ViewPlace::At([150.0, 150.0]), settings: half, reference_shown_percent: 0.0 }),
+        Arc::new(View {
+            id: front,
+            sheet,
+            kind: base,
+            place: ViewPlace::At([150.0, 150.0]),
+            settings: half,
+            reference_shown_percent: 0.0,
+            label: None,
+        }),
         Arc::new(View {
             id: right,
             sheet,
@@ -67,6 +75,7 @@ fn boxed() -> Fixture {
             place: ViewPlace::Aligned(300.0),
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
+            label: None,
         }),
     ]);
     d.validate().unwrap();
@@ -135,6 +144,7 @@ impl Fixture {
             decimals: 2,
             override_text,
             last_good: None,
+            from_model: None,
         })]);
         self.d.validate().unwrap();
         id
@@ -690,7 +700,7 @@ fn a_spheres_size_reads_on_its_contour_where_its_faces_are() {
     let kind = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Top) };
     let place = ViewPlace::At([300.0, 230.0]);
     let settings = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
-    f.d.add_views([Arc::new(View { id: top, sheet, kind, place, settings, reference_shown_percent: 0.0 })]);
+    f.d.add_views([Arc::new(View { id: top, sheet, kind, place, settings, reference_shown_percent: 0.0, label: None })]);
     let from_above = f.add(top, sphere(&cap), None);
     let r = f.resolve(from_above);
     assert!(matches!(&r.status, Status::Unmeasurable(why) if why.contains("contour in this view isn't on it")), "{r:?}");
@@ -869,6 +879,6 @@ fn base_view(f: &mut Fixture, direction: ViewDirection, at: [f64; 2]) -> u64 {
     let (sheet, source) = (f.d.sheets[0].id, f.d.sources[0].id);
     let kind = ViewKind::Base { source, view: direction };
     let settings = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
-    f.d.add_views([Arc::new(View { id, sheet, kind, place: ViewPlace::At(at), settings, reference_shown_percent: 0.0 })]);
+    f.d.add_views([Arc::new(View { id, sheet, kind, place: ViewPlace::At(at), settings, reference_shown_percent: 0.0, label: None })]);
     id
 }

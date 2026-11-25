@@ -3,7 +3,7 @@
 //! OpenType (CFF) cubic Béziers are cubic control splines, both exact. A glyph's counters (the
 //! holes of A, B, 8…) are loops inside its outline; profile detection makes them holes.
 //!
-//! The default font is embedded (Liberation Sans, SIL OFL 1.1; see `assets/fonts/liberation-sans/OFL.txt` and
+//! The default font is embedded (Liberation Sans, SIL OFL 1.1; see `crates/sketch/assets/fonts/liberation-sans/OFL.txt` and
 //! ATTRIBUTION.md); [`crate::fonts`] finds others by file path or installed family name. [`TextMetrics`] measures
 //! text by the rule that draws it. A line with right-to-left characters (Arabic, Hebrew…) is ordered by the
 //! Unicode bidirectional algorithm and shaped with the font's own rules, so letters join and marks sit where the font
@@ -17,7 +17,7 @@ use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 
-use crate::fonts::{FontData, font_data_styled};
+use crate::fonts::{FontData, font_data_saved, font_data_styled};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
 
@@ -57,6 +57,15 @@ impl Outline {
         self.push(Seg2::Conic { a, apex, b, w: 1.0 });
         self.cur = to;
     }
+    /// Closes the last loop if the font left it open. ttf-parser calls `close` before each new contour
+    /// but not after a CFF2 glyph's last one (CFF2 has no `endchar`), so that loop would miss its
+    /// closing line: a paper scene refuses the glyph, and sketch text loses the edge.
+    fn finish(&mut self) {
+        if self.loops.last().is_some_and(|l| !l.is_empty()) {
+            let s = self.start;
+            self.line(s);
+        }
+    }
     fn cubic(&mut self, c1: Vec2, c2: Vec2, to: Vec2) {
         let (a, b) = (self.cur, to);
         let chord = b - a;
@@ -70,19 +79,6 @@ impl Outline {
         }
         self.push(Seg2::Cubic { p0: a, p1: c1, p2: c2, p3: b });
         self.cur = to;
-    }
-}
-
-/// An outline piece as sketch geometry: a quadratic is the conic of rho 0.5, a cubic its control spline. None for
-/// the pieces [`Outline`] doesn't make.
-fn link_geom(seg: Seg2) -> Option<LinkGeom> {
-    match seg {
-        Seg2::Line { a, b } => Some(LinkGeom::Line(a, b)),
-        Seg2::Conic { a, apex, b, .. } => Some(LinkGeom::Conic { a, apex, b, rho: 0.5 }),
-        Seg2::Cubic { p0, p1, p2, p3 } => {
-            Some(LinkGeom::Spline { pts: vec![p0, p1, p2, p3], control: true, degree: 3, periodic: false, nurbs: None })
-        }
-        Seg2::Arc { .. } | Seg2::Bezier { .. } => None,
     }
 }
 
@@ -139,6 +135,40 @@ impl TextAlign {
     }
 }
 
+/// Where a text's block of lines sits up and down against its anchor (`at`, or its path).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextVerticalAlign {
+    /// The first line's baseline runs through the anchor.
+    #[default]
+    Baseline,
+    /// The tops of the first line's capitals are at the anchor.
+    Top,
+    /// The block is centred on it: halfway between the first line's capital tops and the last
+    /// line's baseline.
+    Middle,
+    /// The bottom of the last line's descenders (the tails of g, p and y) is at the anchor.
+    Bottom,
+}
+
+impl TextVerticalAlign {
+    fn is_baseline(&self) -> bool {
+        *self == TextVerticalAlign::Baseline
+    }
+
+    /// How far up (mm) every baseline moves for a block of `lines` lines at capital height
+    /// `height`, `pitch` apart, whose descenders reach `descent` below a baseline.
+    fn shift(self, lines: usize, height: f64, pitch: f64, descent: f64) -> f64 {
+        let below = lines.saturating_sub(1) as f64 * pitch;
+        match self {
+            TextVerticalAlign::Baseline => 0.0,
+            TextVerticalAlign::Top => -height,
+            TextVerticalAlign::Middle => (below - height) / 2.0,
+            TextVerticalAlign::Bottom => below + descent,
+        }
+    }
+}
+
 /// How a text is set: the style of its font, where its lines sit, the space between its letters
 /// and lines, and the sketch curve its baseline follows (instead of the straight line from `at`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -149,6 +179,8 @@ pub struct TextStyle {
     pub italic: bool,
     #[serde(default, skip_serializing_if = "TextAlign::is_left")]
     pub align: TextAlign,
+    #[serde(default, skip_serializing_if = "TextVerticalAlign::is_baseline")]
+    pub vertical_align: TextVerticalAlign,
     /// Extra space between letters (mm; negative brings them closer).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub letter_spacing: f64,
@@ -166,7 +198,16 @@ pub struct TextStyle {
 
 impl Default for TextStyle {
     fn default() -> Self {
-        TextStyle { bold: false, italic: false, align: TextAlign::Left, letter_spacing: 0.0, line_spacing: 1.0, path: None, reverse: false }
+        TextStyle {
+            bold: false,
+            italic: false,
+            align: TextAlign::Left,
+            vertical_align: TextVerticalAlign::Baseline,
+            letter_spacing: 0.0,
+            line_spacing: 1.0,
+            path: None,
+            reverse: false,
+        }
     }
 }
 
@@ -321,6 +362,12 @@ impl<'a> TextMetrics<'a> {
         Ok(own * self.line_spacing)
     }
 
+    /// How far (mm) the font's descenders reach below a baseline at a capital height of `height` mm (none when the
+    /// font gives no descender below it).
+    pub fn descent(&self, height: f64) -> Result<f64> {
+        Ok((-f64::from(self.face.descender())).max(0.0) * self.scale(height)?)
+    }
+
     /// The width (mm) of one line at a capital height of `height` mm, as it is drawn: from its first glyph's origin to
     /// the end of its last glyph's advance. A line break in it is a character like any other.
     pub fn line_width(&self, line: &str, height: f64) -> Result<f64> {
@@ -371,6 +418,7 @@ impl<'a> TextMetrics<'a> {
         let map = Box::new(|x: f32, y: f32| Vec2::new(f64::from(x), f64::from(y)));
         let mut ob = Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, map };
         let _ = self.face.outline_glyph(id, &mut ob);
+        ob.finish();
         ob.loops.retain(|l| !l.is_empty());
         ob.loops
     }
@@ -488,25 +536,63 @@ pub fn text_geometry_styled(
     style: &TextStyle,
     path: Option<&[Vec2]>,
 ) -> Result<Vec<LinkGeom>> {
+    check_text(text, at, height, angle, style)?;
+    let (data, slant) = font_data_styled(font, style.bold, style.italic)?;
+    lay_text(&data, slant, text, at, height, angle, style, path)
+}
+
+/// [`text_geometry_styled`] for a text saved in a design: when this computer lacks its font or
+/// its bold face, it is set in what is here instead, with a note saying so ([`font_data_saved`],
+/// #19230).
+pub fn saved_text_geometry(
+    font: Option<&str>,
+    text: &str,
+    at: Vec2,
+    height: f64,
+    angle: f64,
+    style: &TextStyle,
+    path: Option<&[Vec2]>,
+) -> Result<(Vec<LinkGeom>, Option<String>)> {
+    check_text(text, at, height, angle, style)?;
+    let ((data, slant), note) = font_data_saved(font, style.bold, style.italic)?;
+    Ok((lay_text(&data, slant, text, at, height, angle, style, path)?, note))
+}
+
+/// The numbers of a text, checked before its font is looked for: finding an installed font can
+/// mean reading its folders.
+fn check_text(text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) -> Result<()> {
     if text.chars().count() > MAX_TEXT_CHARS {
         return Err(SketchError::TooLarge);
     }
-    // The numbers first: finding an installed font can mean reading its folders.
     check_height(height)?;
     if !(angle.is_finite() && at.is_finite()) {
         return Err(SketchError::Invalid("the text's place and angle must be finite".into()));
     }
-    check_spacing(style)?;
-    let (data, slant) = font_data_styled(font, style.bold, style.italic)?;
-    let metrics = TextMetrics::new(&data, style)?;
+    check_spacing(style)
+}
+
+/// The outlines of `text` set in the face `data` (`slant`: slanted, as the font has no italic).
+#[allow(clippy::too_many_arguments)]
+fn lay_text(
+    data: &FontData,
+    slant: bool,
+    text: &str,
+    at: Vec2,
+    height: f64,
+    angle: f64,
+    style: &TextStyle,
+    path: Option<&[Vec2]>,
+) -> Result<Vec<LinkGeom>> {
+    let metrics = TextMetrics::new(data, style)?;
     let (k, pitch) = (metrics.scale(height)?, metrics.line_pitch(height)?);
     let shear = if slant { SLANT_DEG.to_radians().tan() } else { 0.0 };
     let along = path.map(|pts| Path::new(pts, style.reverse)).transpose()?;
     let anchor = along.as_ref().map(|p| p.anchor(style.align)).unwrap_or(0.0);
     let (sin, cos) = angle.sin_cos();
+    let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
     let mut out = Vec::new();
     for (row, line) in text.split('\n').enumerate() {
-        let base_y = -(row as f64) * pitch;
+        let base_y = lift - (row as f64) * pitch;
         let laid = metrics.laid_out(line, k);
         let start = style.align.start(laid.width);
         for Glyph { id: gid, x, advance, rise, .. } in laid.glyphs {
@@ -528,7 +614,8 @@ pub fn text_geometry_styled(
             });
             let mut ob = Outline { loops: Vec::new(), start: origin, cur: origin, map };
             let _ = metrics.face.outline_glyph(gid, &mut ob);
-            out.extend(ob.loops.into_iter().flatten().filter_map(link_geom));
+            ob.finish();
+            out.extend(ob.loops.iter().flatten().filter_map(LinkGeom::from_seg));
             // A font can give a glyph any number of points: stop where the link would be refused anyway.
             if out.len() > MAX_LINK_ENTITIES {
                 return Err(SketchError::TooLarge);
@@ -654,7 +741,23 @@ impl Sketch {
         let LinkSource::Text { text, at, height, angle, font, style, .. } = src else {
             return Err(SketchError::Invalid("not a text".into()));
         };
-        let path = match &style.path {
+        let path = self.text_path(style)?;
+        text_geometry_styled(font.as_deref(), text, *at, *height, *angle, style, path.as_deref())
+    }
+
+    /// [`Sketch::text_source_geometry`] for a text saved in the design: set in what this computer
+    /// has when it lacks the text's font, with a note saying so ([`saved_text_geometry`], #19230).
+    pub fn saved_text_source_geometry(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Option<String>)> {
+        let LinkSource::Text { text, at, height, angle, font, style, .. } = src else {
+            return Err(SketchError::Invalid("not a text".into()));
+        };
+        let path = self.text_path(style)?;
+        saved_text_geometry(font.as_deref(), text, *at, *height, *angle, style, path.as_deref())
+    }
+
+    /// The points of the curve a text runs along, if it runs along one.
+    fn text_path(&self, style: &TextStyle) -> Result<Option<Vec<Vec2>>> {
+        Ok(match &style.path {
             None => None,
             Some(id) => {
                 let ci = self.curve_index(id).ok_or_else(|| SketchError::Invalid(format!("the text's path `{id}` is not a curve of this sketch")))?;
@@ -665,8 +768,7 @@ impl Sketch {
                 }
                 Some(self.polyline(ci))
             }
-        };
-        text_geometry_styled(font.as_deref(), text, *at, *height, *angle, style, path.as_deref())
+        })
     }
 }
 
@@ -711,7 +813,7 @@ mod tests {
 
     #[test]
     fn a_font_file_gives_the_same_outlines_and_unknown_fonts_are_errors() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/liberation-sans/LiberationSans-Regular.ttf");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/liberation-sans/LiberationSans-Regular.ttf");
         let by_file = text_geometry_in(Some(&path.to_string_lossy()), "A7_L", Vec2::ZERO, 8.0, 0.0).unwrap();
         assert_eq!(by_file, text_geometry("A7_L", Vec2::ZERO, 8.0, 0.0).unwrap());
         let e = text_geometry_in(Some("No Such Family 12345"), "A", Vec2::ZERO, 8.0, 0.0).unwrap_err().to_string();
@@ -725,9 +827,44 @@ mod tests {
         ttf_parser::OutlineBuilder::curve_to(&mut ob, 0.0, 10.0, 10.0, 10.0, 10.0, 0.0);
         // A cubic with its controls on the chord is a line.
         ttf_parser::OutlineBuilder::curve_to(&mut ob, 7.0, 0.0, 3.0, 0.0, 0.0, 0.0);
-        let out: Vec<LinkGeom> = ob.loops.into_iter().flatten().filter_map(link_geom).collect();
+        let out: Vec<LinkGeom> = ob.loops.iter().flatten().filter_map(LinkGeom::from_seg).collect();
         assert_eq!(out.len(), 2);
         assert!(matches!(&out[0], LinkGeom::Spline { pts, control: true, degree: 3, .. } if pts.len() == 4));
         assert!(matches!(out[1], LinkGeom::Line(..)));
+    }
+
+    /// A CFF2 glyph's last contour comes without `close` (#20813): walking it ends with its closing
+    /// line all the same, and a contour the font did close gets nothing more.
+    #[test]
+    fn a_glyphs_last_contour_is_closed_when_the_font_leaves_it_open() {
+        use ttf_parser::OutlineBuilder as _;
+        let new = || Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))) };
+        // A "1" as Noto Sans CJK JP's CFF2 gives it: two closed contours walked the way ttf-parser
+        // walks them, the first closed by the second's move, the last never closed.
+        let mut ob = new();
+        ob.move_to(0.0, 0.0);
+        ob.line_to(10.0, 0.0);
+        ob.line_to(10.0, 10.0);
+        ob.close();
+        ob.move_to(95.0, 0.0);
+        ob.line_to(453.0, 0.0);
+        ob.line_to(453.0, 33.0);
+        ob.line_to(95.0, 33.0);
+        ob.finish();
+        assert_eq!(ob.loops.len(), 2);
+        for l in &ob.loops {
+            let ends: Vec<_> = l.iter().map(|s| (s.start(), s.end())).collect();
+            assert!(ends.windows(2).all(|w| w[0].1 == w[1].0), "{l:?}");
+            assert_eq!(ends.last().map(|e| e.1), ends.first().map(|e| e.0), "the loop ends where it starts: {l:?}");
+        }
+        assert_eq!(ob.loops[1].len(), 4, "the closing line is added once");
+        // Closed by the font: unchanged.
+        let mut ob = new();
+        ob.move_to(0.0, 0.0);
+        ob.line_to(10.0, 0.0);
+        ob.line_to(10.0, 10.0);
+        ob.close();
+        ob.finish();
+        assert_eq!(ob.loops[0].len(), 3);
     }
 }
