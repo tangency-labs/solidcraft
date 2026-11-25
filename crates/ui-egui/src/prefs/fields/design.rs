@@ -73,6 +73,11 @@ macro_rules! design_preferences {
             joint_moving_first: bool = false, PAGE_DESIGN => check_id_help("settings.joint_moving_first", "settings.joint_moving_first_help");
             /// Decimals shown for lengths and angles.
             length_decimals: u8 = 2, PAGE_DESIGN;
+            /// The decimals masses are shown with, a minimum (`display_units::mass_number`), at most
+            /// as many as a mass shows (#4866).
+            mass_decimals: u8 = 2, PAGE_DESIGN, accept(0..=solidcraft_engine::doc::display_units::MAX_DECIMALS);
+            /// The unit masses are shown in: one of `mass_units` (`g`, `kg` or `lb`, #4866).
+            mass_unit: String = "kg".into(), PAGE_DESIGN;
             /// A saved design's tab and its Browser top row are named after its file, so a Save As or a
             /// renamed file shows (#7267). Off: both show the name stored in the design, as before.
             names_from_file: bool = true, PAGE_DESIGN => check_id("settings.names_from_file");
@@ -91,10 +96,6 @@ macro_rules! design_preferences {
             /// The most parameters Down arrow lists in an empty expression box (#9246): fewer keeps the
             /// list light in a large design.
             parameter_list_rows: u16 = 50, PAGE_DESIGN;
-            /// The unit masses are shown in (`g`, `kg` or `lb`, #4866) and its decimals, a minimum
-            /// (`display_units::mass_number`).
-            mass_unit: String = "kg".into(), PAGE_DESIGN;
-            mass_decimals: u8 = 2, PAGE_DESIGN;
             /// The template new drawings of a part start from: a part's built-in, by name (ISO A3 when not set,
             /// or set to one this version doesn't have for a part), or a template file's path (#22120).
             part_drawing_template: String = template::default_for(false).into(), PAGE_DESIGN;

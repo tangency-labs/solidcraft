@@ -1,6 +1,6 @@
 //! New-design defaults, with inline precision specimens.
 use super::*;
-use solidcraft_engine::doc::expr;
+use solidcraft_engine::doc::{display_units, expr};
 
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
@@ -75,7 +75,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ui_kit::settings_precision_sample(ui, &format!("{:.*}°", usize::from(app.preferences.angle_decimals.min(6)), 45.0));
                 });
                 ui_kit::row(ui, app.tr("ui.mass_unit"), |ui| {
-                    let units: Vec<&str> = expr::UNITS.iter().filter(|(_, kind, _)| *kind == expr::Kind::Mass).map(|(name, ..)| *name).collect();
+                    let units = mass_units();
                     // Another saved unit shows as kilograms, as `show_mass` reads it.
                     let default = units.iter().position(|u| *u == expr::Kind::Mass.default_unit()).unwrap_or(0);
                     let mut selected = units.iter().position(|u| *u == app.preferences.mass_unit).unwrap_or(default);
@@ -89,7 +89,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ui_kit::row(ui, app.tr("ui.mass_decimals"), |ui| {
                     ui.scope(|ui| {
                         ui.spacing_mut().interact_size.x = t.space_24 * 2.0 + t.space_8;
-                        let response = ui_kit::whole_number_field(ui, &mut app.preferences.mass_decimals, 0..=6, "");
+                        // Up to what `ui.prefs` accepts, so drawing the page never changes a saved value.
+                        let response = ui_kit::whole_number_field(ui, &mut app.preferences.mass_decimals, 0..=display_units::MAX_DECIMALS, "");
                         crate::scenario::publish_target("prefs:mass_decimals", response.rect);
                     });
                     ui.add_space(t.space_6);
