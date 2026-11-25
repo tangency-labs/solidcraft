@@ -54,7 +54,8 @@
 //! that reads a sheet ([`as_shown`]) reads those and lists the views and their dimensions out of date.
 //!
 //! [`hit`] says which of a scene's objects is under a point of the sheet, the one rule for picking
-//! there: the sheet page's hover and `drawing.scene.hit`.
+//! there: the sheet page's hover and `drawing.scene.hit`. [`fill_profile_at`] says which profile of a
+//! sheet sketch a fill picked at a point takes, from the sketch's profiles searched once.
 //!
 //! The provider's work comes in one order (`Next`): a view out of date, then dimensions, then the
 //! sheet's fills and sketches, then a picture's setup, then its bands. The long kinds can also be
@@ -112,6 +113,7 @@ use crate::title_block_text::{self, CellText, Set};
 use crate::{EngineError, Result, Session};
 
 pub mod fill;
+pub use fill::{NO_FILL_REGION, UNCERTIFIED_FILL_REGION, fill_profile_at};
 #[path = "drawing_scene_kept.rs"]
 mod kept;
 use kept::{Kept, KeptFill, KeptLines, KeptSketch};
@@ -2154,6 +2156,9 @@ pub struct Cache {
     sketches: BTreeMap<u64, SketchEntry>,
     fills: BTreeMap<u64, FillEntry>,
     fill_regions: BTreeMap<u64, FillRegionEntry>,
+    /// The profiles of the sketch a fill was last picked in ([`fill_profile_at`]): one sketch, as a
+    /// Fill tool works in one.
+    fill_pick: Option<fill::PickEntry>,
     /// Metadata only: refresh once per document Arc, without evaluating expressions.
     source: Option<(Arc<Document>, Arc<SourceInputs>)>,
     context: Option<(Arc<Drawing>, Arc<SketchContext>)>,
@@ -2185,6 +2190,9 @@ pub struct Cache {
     fill_solves: usize,
     #[cfg(test)]
     fill_expansions: usize,
+    /// Profile searches for fill picks, for tests: a pick searches only after an edit.
+    #[cfg(test)]
+    fill_searches: usize,
     /// Picture bands drawn, for tests: a step draws as many as its budget allows.
     #[cfg(test)]
     bands: usize,

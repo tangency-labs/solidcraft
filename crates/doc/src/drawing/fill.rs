@@ -13,7 +13,7 @@ use solidcore_record::{Region2, Vec2};
 use solidcraft_geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::services::profile::MAX_FAMILIES;
-use solidcraft_sketch::{CurveKind, Profile, find_profiles_checked};
+use solidcraft_sketch::{CurveKind, Profile, find_profiles_checked, profile_at_point};
 
 use super::hatch::{MAX_DESCRIPTION_CHARS, MAX_NAME_BYTES, Pattern};
 use super::{Drawing, Owner, require};
@@ -99,6 +99,39 @@ pub struct SheetFillProfiles {
     pub profiles: Vec<SheetFillProfile>,
     /// Profiles without certified complete source-curve coverage are not picks.
     pub uncertified: usize,
+    /// Every profile the search found, certified or not, for [`SheetFillProfiles::at`]; each keeps
+    /// its sampled loops once a point is tested against it.
+    searched: Vec<Profile>,
+    /// For each of `searched`, its place in `profiles`; None when it is uncertified.
+    certified: Vec<Option<usize>>,
+}
+
+/// What a point of a sheet sketch picks to fill ([`SheetFillProfiles::at`]).
+#[derive(Clone, Copy, Debug)]
+pub enum FillPick<'a> {
+    /// The certified profile that holds the point.
+    Profile(&'a SheetFillProfile),
+    /// The profile that holds the point has no certified whole-curve boundary, so no fill can keep it.
+    Uncertified,
+    /// No closed profile holds the point, or the point isn't a finite number.
+    Nothing,
+}
+
+impl SheetFillProfiles {
+    /// The profile point `p` picks: the innermost of the search's profiles that holds it, by
+    /// [`profile_at_point`]'s rule, certified or not, so a point in a region that can't be filled never
+    /// picks the one round it. The profiles are the faces of the sketch's curves, so an interior point
+    /// lies in one; the smallest area decides only within the sampling tolerance of a shared boundary.
+    pub fn at(&self, p: Vec2) -> FillPick<'_> {
+        if !p.is_finite() {
+            return FillPick::Nothing;
+        }
+        let Some(found) = profile_at_point(&self.searched, p) else { return FillPick::Nothing };
+        match self.certified.get(found).copied().flatten().and_then(|at| self.profiles.get(at)) {
+            Some(profile) => FillPick::Profile(profile),
+            None => FillPick::Uncertified,
+        }
+    }
 }
 
 fn invalid(message: impl std::fmt::Display) -> DocError {
@@ -233,10 +266,9 @@ pub(super) fn check_drawing(drawing: &Drawing) -> Result<()> {
         pattern.pattern.validate().map_err(|e| invalid(format!("pattern {}: {e}", ids::encode(pattern.id))))?;
     }
     for fill in &drawing.fills {
-        let owner = drawing.sheet_sketch(fill.sketch).map(|sketch| sketch.owner);
-        require(owner.is_some(), || named(drawing, fill, "owning sheet sketch does not exist"))?;
-        // Its region would go on paper unscaled and unplaced: model millimetres, not paper.
-        require(!matches!(owner, Some(Owner::View(_))), || named(drawing, fill, "not supported yet: a fill on a view sketch"))?;
+        if let Some(why) = drawing.fill_refusal(fill.sketch) {
+            return Err(DocError::Invalid(named(drawing, fill, why)));
+        }
         crate::profile_refs::validate_whole(std::slice::from_ref(&fill.boundary))?;
         check_region(&fill.last_region).map_err(|e| invalid(named(drawing, fill, e)))?;
         if let FillPaint::Hatch { pattern, pen_width_mm } = &fill.paint {
@@ -324,17 +356,29 @@ impl Drawing {
     }
 
     pub fn sheet_fill_profiles(&self, design: &Document, sketch: u64) -> Result<SheetFillProfiles> {
-        let profiles = self.fill_profiles(design, sketch)?;
-        let mut certified = Vec::new();
-        let mut uncertified = 0usize;
-        for profile in profiles {
-            if let Some((outer, holes)) = profile.whole_curve_boundaries() {
-                certified.push(SheetFillProfile { boundary: WholeProfileBoundary { outer, holes }, region: profile.region });
-            } else {
-                uncertified += 1;
-            }
+        let searched = self.fill_profiles(design, sketch)?;
+        let mut profiles = Vec::new();
+        let mut certified = Vec::with_capacity(searched.len());
+        for profile in &searched {
+            certified.push(profile.whole_curve_boundaries().map(|(outer, holes)| {
+                let at = profiles.len();
+                profiles.push(SheetFillProfile { boundary: WholeProfileBoundary { outer, holes }, region: profile.region.clone() });
+                at
+            }));
         }
-        Ok(SheetFillProfiles { profiles: certified, uncertified })
+        let uncertified = certified.iter().filter(|at| at.is_none()).count();
+        Ok(SheetFillProfiles { profiles, uncertified, searched, certified })
+    }
+
+    /// Why sketch `sketch` can hold no fill, or None when it can: the one rule every fill keeps
+    /// (`check_drawing`) and a fill pick asks before it searches.
+    pub fn fill_refusal(&self, sketch: u64) -> Option<&'static str> {
+        match self.sheet_sketch(sketch).map(|record| record.owner) {
+            None => Some("owning sheet sketch does not exist"),
+            // Its region would go on paper unscaled and unplaced: model millimetres, not paper.
+            Some(Owner::View(_)) => Some("not supported yet: a fill on a view sketch"),
+            Some(Owner::Sheet(_)) => None,
+        }
     }
 
     pub fn sheet_fill_region(&self, design: &Document, sketch: u64, boundary: &WholeProfileBoundary) -> Result<Region2> {

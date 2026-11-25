@@ -16,6 +16,15 @@ Call `drawing.fill.profiles` with its exact encoded sketch ID. Its
 `uncertified` counts profiles that cannot supply that identity.
 An incomplete profile search refuses the inspection instead of offering guesses.
 
+A Fill tool picks by a point instead. The engine's `fill_profile_at` takes the
+innermost closed profile under a paper point: in a ring between a rectangle and
+a circle, the ring, not the rectangle round it. It answers with the same
+complete boundary. It refuses with "No closed region here." where no closed
+profile holds the point, and names a region whose edges are only pieces of
+curves. A view's sketch holds no fill yet, and is refused in the same words as
+`drawing.sketch.fill` uses. The sketch is searched once and kept until an edit
+changes it, so the tool may ask on every pointer move.
+
 Copy one complete boundary into `drawing.sketch.fill`. For example, replace the
 IDs and boundary below with values returned by inspection:
 
@@ -74,6 +83,14 @@ Use a saved pattern by ID, with an explicit physical pen width:
   "boundary": {"outer": ["<curve ID>"], "holes": []},
   "paint": {"kind": "hatch", "pattern": "<encoded pattern ID>", "pen_width_mm": 0.25}
 }
+```
+
+Or name a built-in. The fill then imports it as a new snapshot, in the fill's
+own history step: one undo removes both, and a refused fill keeps neither. The
+reply names the new snapshot's ID as any hatch's.
+
+```json
+{"kind": "builtin_hatch", "pattern": "lines_45", "pen_width_mm": 0.25}
 ```
 
 The current bounded generator admits line polygons with disjoint interior polygon

@@ -1987,6 +1987,39 @@ fn sheet_fill_refusals_are_atomic_and_retired_ids_are_not_reused() {
 }
 
 #[test]
+fn a_built_in_hatch_fill_imports_its_pattern_in_the_fills_one_undo_step() {
+    use solidcraft_doc::drawing::hatch::Pattern;
+    let (mut s, _, _, made, boundary) = sheet_fill_fixture(true);
+    // A refused fill keeps no snapshot: a zero pen, then a boundary that drops the hole.
+    for request in [
+        json!({"sketch":made["sketch"],"boundary":boundary,"paint":{"kind":"builtin_hatch","pattern":"lines_45","pen_width_mm":0.0}}),
+        json!({"sketch":made["sketch"],"boundary":{"outer":boundary["outer"],"holes":[]},"paint":{"kind":"builtin_hatch","pattern":"lines_45","pen_width_mm":0.25}}),
+    ] {
+        let before = s.doc.clone();
+        let history = (s.undo.len(), s.redo.len());
+        refused(&mut s, "drawing.sketch.fill", request);
+        assert!(Arc::ptr_eq(&before, &s.doc));
+        assert_eq!((s.undo.len(), s.redo.len()), history);
+    }
+    let undo = s.undo.len();
+    let request = json!({"sketch":made["sketch"],"boundary":boundary,"paint":{"kind":"builtin_hatch","pattern":"lines_45","pen_width_mm":0.25}});
+    let result = run(&mut s, "drawing.sketch.fill", request);
+    assert_eq!(s.undo.len(), undo + 1, "the import and the fill are one undo step");
+    let filled = open_one(&s);
+    let [snapshot] = filled.patterns.as_slice() else { panic!("not one new snapshot: {:?}", filled.patterns) };
+    assert_eq!(snapshot.pattern, Pattern::lines_45());
+    let paint = &result["fills"][0]["paint"];
+    assert_eq!((paint["kind"].as_str(), paint["pattern"].as_str()), (Some("hatch"), Some(ids::encode(snapshot.id).as_str())));
+    assert_eq!(filled.fills[0].id, ids::decode(result["fills"][0]["fill"].as_str().unwrap()).unwrap());
+    run(&mut s, "edit.undo", json!({}));
+    let undone = open_one(&s);
+    assert!(undone.fills.is_empty() && undone.patterns.is_empty(), "one undo takes back the fill and its snapshot");
+    run(&mut s, "edit.redo", json!({}));
+    let redone = open_one(&s);
+    assert_eq!((redone.fills.len(), redone.patterns.as_slice()), (1, filled.patterns.as_slice()));
+}
+
+#[test]
 fn sheet_fill_commands_have_checked_schemas_and_hostile_requests_do_not_publish() {
     use crate::schema::drawing_fill::{Patterns, Readings};
     use crate::schema::tests::conforms;

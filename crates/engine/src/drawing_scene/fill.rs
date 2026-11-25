@@ -1,14 +1,18 @@
 //! Pure paper emission of resolved drawing-owned fills (W38d).
 //! D6 clips hatch centre-lines and dot centres; explicit physical pen width
 //! paints lines and filled circular dots. No zero becomes a degenerate stroke.
+//! And the region a fill picked at a point of a sheet sketch takes ([`fill_profile_at`]).
+
+use std::sync::Arc;
 
 use solidcore_record::{Seg2, Vec2};
-use solidcraft_doc::drawing::{Drawing, FillPaint, ResolvedSketchFill};
+use solidcraft_doc::drawing::{Drawing, FillPaint, FillPick, ResolvedSketchFill, SheetFillProfile, SheetFillProfiles};
 use solidcraft_doc::ids;
 use solidcraft_geom::paper::{GridItem, Group, Item, MAX_RECORDS, ObjectKind, Piece, Scene};
 use solidcraft_kernel::services::profile::Mark;
 
-use crate::Result;
+use super::{SketchContext, SourceInputs};
+use crate::{EngineError, Result, Session};
 
 fn dot_item(at: Vec2, width: f64) -> std::result::Result<Item, String> {
     let region = solidcraft_kernel::services::profile::dot_region(at, width)
@@ -97,4 +101,54 @@ pub fn paper_group(drawing: &Drawing, resolved: &ResolvedSketchFill) -> Result<G
     }
     Scene::new(Vec2::new(1.0, 1.0), vec![group.clone()]).validate().map_err(|e| error(e.to_string()))?;
     Ok(group)
+}
+
+/// What a fill pick says where no closed region holds the point.
+pub const NO_FILL_REGION: &str = "No closed region here.";
+
+/// What a fill pick says in a region whose edges are not whole curves.
+pub const UNCERTIFIED_FILL_REGION: &str = "This region can't be filled: its edges are not whole curves.";
+
+/// One sketch's profile search for fill picks, kept in the sheet's cache and keyed as its strokes are.
+pub(super) struct PickEntry {
+    sketch: u64,
+    source: Arc<SourceInputs>,
+    context: Arc<SketchContext>,
+    profiles: std::result::Result<Arc<SheetFillProfiles>, String>,
+}
+
+/// The profile of sheet sketch `sketch`, of the drawing open, that a fill picked at `point_mm` on
+/// paper takes ([`SheetFillProfiles::at`]): the innermost profile that holds the point, with the
+/// complete boundary `drawing.sketch.fill` saves and the region it paints. The sketch's profiles
+/// are searched once for its drawing as it is, kept in the sheet's cache and keyed as its strokes
+/// are, so a Fill tool may ask on every hover: it searches again only after an edit. Refused, in
+/// the engine's words, for a sketch that can hold no fill ([`Drawing::fill_refusal`]: a view's, or
+/// one that is gone), a search the sketch's curves refuse, a region whose edges are not whole
+/// curves ([`UNCERTIFIED_FILL_REGION`]), and a point in no closed region or not a finite number
+/// ([`NO_FILL_REGION`]).
+pub fn fill_profile_at(s: &mut Session, sketch: u64, point_mm: Vec2) -> Result<SheetFillProfile> {
+    let d = s.drawing(super::CMD)?.clone();
+    if let Some(why) = d.fill_refusal(sketch) {
+        return Err(EngineError::Other(why.into()));
+    }
+    let (source, context) = s.drawing_scenes.sketch_inputs(&s.doc, &d);
+    let cache = &mut s.drawing_scenes;
+    let entry = match cache.fill_pick.take() {
+        Some(entry) if entry.sketch == sketch && Arc::ptr_eq(&entry.source, &source) && Arc::ptr_eq(&entry.context, &context) => entry,
+        _ => {
+            #[cfg(test)]
+            {
+                cache.fill_searches += 1;
+            }
+            let profiles = d.sheet_fill_profiles(&s.doc, sketch).map(Arc::new).map_err(|e| e.to_string());
+            PickEntry { sketch, source, context, profiles }
+        }
+    };
+    let profiles = entry.profiles.clone();
+    cache.fill_pick = Some(entry);
+    match profiles.map_err(EngineError::Other)?.at(point_mm) {
+        FillPick::Profile(profile) => Ok(profile.clone()),
+        FillPick::Uncertified => Err(EngineError::Other(UNCERTIFIED_FILL_REGION.into())),
+        FillPick::Nothing => Err(EngineError::Other(NO_FILL_REGION.into())),
+    }
 }

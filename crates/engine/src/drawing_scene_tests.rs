@@ -5884,6 +5884,89 @@ fn sheet_sketches_and_fills_are_listed_where_drawn_and_a_click_reaches_the_view_
     }
 }
 
+/// A sheet sketch's rectangle round a circle, and an open corner of lines beside them.
+fn ring_disc_and_corner(s: &mut Session, sheet: u64) -> u64 {
+    let made = run(s, "drawing.sketch.create", json!({"owner":ids::encode(sheet)}));
+    run(s, "sketch.rectangle.two_point", json!({"p0":[15,10],"p1":[55,30]}));
+    run(s, "sketch.circle.center", json!({"center":[35,20],"radius":5}));
+    run(s, "sketch.line", json!({"points":[[60,10],[80,10],[80,30]],"infer":false}));
+    run(s, "sketch.finish", json!({}));
+    ids::decode(made["sketch"].as_str().unwrap()).unwrap()
+}
+
+/// A Fill tool's pick (#19046) takes the innermost closed profile under the point: the ring between
+/// the rectangle and the circle, or the disc inside it, never the whole rectangle round both. Its
+/// boundary is the one `drawing.sketch.fill` saves, in one undo step, with the region the pick
+/// shows. The sketch is searched once and kept for every pick until an edit changes it; a view's
+/// move is not one.
+#[test]
+fn a_fill_pick_takes_the_innermost_profile_under_the_point_and_searches_once() {
+    use crate::schema::drawing_fill::Boundary;
+    use solidcraft_doc::drawing::SheetFillProfile;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let sketch = ring_disc_and_corner(&mut s, sheet);
+    let ring = fill_profile_at(&mut s, sketch, Vec2::new(20.0, 15.0)).unwrap();
+    let disc = fill_profile_at(&mut s, sketch, Vec2::new(35.0, 20.0)).unwrap();
+    let circle = std::f64::consts::PI * 25.0;
+    assert_eq!((ring.boundary.outer.len(), ring.boundary.holes.len(), disc.boundary.holes.len()), (4, 1, 0));
+    assert!((ring.region.area() - (800.0 - circle)).abs() < 1e-6, "the ring, not the rectangle: {}", ring.region.area());
+    assert!((disc.region.area() - circle).abs() < 1e-6, "{}", disc.region.area());
+    assert_eq!(ring.boundary.holes[0], disc.boundary.outer, "the ring's hole is the disc's edge");
+    let listed = run(&mut s, "drawing.fill.profiles", json!({"sketch":ids::encode(sketch)}));
+    let reading = |profile: &SheetFillProfile| serde_json::to_value(Boundary::from(profile.boundary.clone())).unwrap();
+    assert!(listed["fill_profiles"]["boundaries"].as_array().unwrap().contains(&reading(&ring)), "{listed}");
+    assert_eq!(fill_profile_at(&mut s, sketch, Vec2::new(54.0, 29.0)).unwrap().boundary, ring.boundary);
+    run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"place":{"at":[200,150]}}}));
+    assert_eq!(fill_profile_at(&mut s, sketch, Vec2::new(36.0, 21.0)).unwrap().boundary, disc.boundary);
+    assert_eq!(s.drawing_scenes.fill_searches, 1, "picks and a view's move search the sketch once");
+    run(&mut s, "drawing.sketch.edit", json!({"sketch":ids::encode(sketch)}));
+    run(&mut s, "sketch.circle.center", json!({"center":[100,30],"radius":3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let added = fill_profile_at(&mut s, sketch, Vec2::new(100.0, 30.0)).unwrap();
+    assert!((added.region.area() - std::f64::consts::PI * 9.0).abs() < 1e-6, "an edit is searched again");
+    assert_eq!(s.drawing_scenes.fill_searches, 2);
+    let ring = fill_profile_at(&mut s, sketch, Vec2::new(20.0, 15.0)).unwrap();
+    let undo = s.undo.len();
+    let fill = w38d_create_fill(&mut s, sketch, &reading(&ring), json!({"kind":"solid"}));
+    assert_eq!(s.undo.len(), undo + 1);
+    assert_eq!(s.drawing("test").unwrap().sheet_fill(fill).unwrap().last_region, ring.region, "the fill paints what the pick showed");
+}
+
+/// A fill pick refuses, in the engine's own words, where no fill can go: off every closed profile
+/// (beside an open corner, far away, at a point that isn't a number), in a region whose edges are
+/// pieces of curves, in a view's sketch and in no sketch. A view's sketch is refused by
+/// `drawing.sketch.fill` in the same words.
+#[test]
+fn a_fill_pick_refuses_open_profiles_crossing_curves_view_sketches_and_hostile_points() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let sketch = ring_disc_and_corner(&mut s, sheet);
+    let why = |s: &mut Session, sketch: u64, p: Vec2| fill_profile_at(s, sketch, p).unwrap_err().to_string();
+    for p in [Vec2::new(75.0, 15.0), Vec2::new(300.0, 30.0), Vec2::new(f64::NAN, 20.0), Vec2::new(f64::INFINITY, 0.0)] {
+        assert_eq!(why(&mut s, sketch, p), NO_FILL_REGION, "{p:?}");
+    }
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(sheet)}));
+    let crossed = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[100,250],"p1":[140,270]}));
+    run(&mut s, "sketch.line", json!({"points":[[95,260],[145,260]],"infer":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let listed = run(&mut s, "drawing.fill.profiles", json!({"sketch":ids::encode(crossed)}));
+    let choices = &listed["fill_profiles"];
+    assert!(choices["boundaries"].as_array().unwrap().is_empty() && choices["uncertified"].as_u64() > Some(0), "{listed}");
+    assert_eq!(why(&mut s, crossed, Vec2::new(120.0, 265.0)), UNCERTIFIED_FILL_REGION, "never the rectangle round it");
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(front)}));
+    let on_view = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let words = "not supported yet: a fill on a view sketch";
+    assert_eq!(why(&mut s, on_view, Vec2::new(5.0, 5.0)), words);
+    let boundary = run(&mut s, "drawing.fill.profiles", json!({"sketch":ids::encode(on_view)}))["fill_profiles"]["boundaries"][0].clone();
+    let before = s.doc.clone();
+    let refused = s.execute("drawing.sketch.fill", &json!({"sketch":ids::encode(on_view),"boundary":boundary,"paint":{"kind":"solid"}}));
+    assert!(refused.unwrap_err().to_string().contains(words));
+    assert!(Arc::ptr_eq(&before, &s.doc));
+    assert_eq!(why(&mut s, sheet, Vec2::new(20.0, 15.0)), "owning sheet sketch does not exist");
+}
+
 #[test]
 fn sheet_fill_provider_failed_source_is_cached_and_draws_no_retained_fill() {
     let (mut s, drawing, sheet, sketch, _) = w38d_scene_fixture();
