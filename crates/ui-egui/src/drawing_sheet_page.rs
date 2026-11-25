@@ -564,6 +564,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicked = response.clicked() && !response.double_clicked();
         crate::drawing_workspace::dimension::on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, clicked);
     }
+    let placing_centre_marks = crate::drawing_workspace::placing_centre_marks(app);
+    if placing_centre_marks && let Some(point) = on_paper {
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::centre_marks::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
     // With the tool in hand a double-click on a placed dimension's text edits it where it is, as
     // the sketch's Dimension tool does, and the tool stays in hand; anywhere else it changes nothing.
     if response.double_clicked()
@@ -572,7 +577,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || crate::drawing_workspace::placing_detail(app);
+    let placing = placing || placing_note || placing_dimension || placing_centre_marks || crate::drawing_workspace::placing_detail(app);
     view_tools::Canvas { at, painter: &painter, response: &response, drawing: &drawing, sheet, objects: &view.objects, free: free_area(app, canvas) }
         .show(app, ui, placing);
     view_tools::box_select(app, ui, &painter, &response, at, &drawing, &view.objects, canvas, box_free && !placing);

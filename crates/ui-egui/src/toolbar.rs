@@ -2826,9 +2826,11 @@ pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
         }
         // Escape as in the model: the tool or drag under way first, then the selection.
         if drawing && k == Key::Escape {
-            // As in a sketch: the first Esc drops the Dimension tool's picks, the next leaves it.
+            // As in a sketch: the first Esc drops the Dimension or Centre Mark tool's picks, the next
+            // leaves it.
             if cancel_unfinished(app)
                 || crate::drawing_workspace::dimension::clear_picks(app)
+                || crate::drawing_workspace::centre_marks::clear_picks(app)
                 || crate::drawing_workspace::escape_panel(app)
                 || crate::drawing_sheet_page::clear_view_selection(app)
             {

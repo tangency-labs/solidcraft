@@ -1,0 +1,88 @@
+{
+  "en": {
+    "ui.drawing_centre_tool.circle": "{count} holes: a pitch circle through them.",
+    "ui.drawing_centre_tool.line": "2 holes: a center mark on each and a center line between them.",
+    "ui.drawing_centre_tool.mark": "1 hole: a center mark.",
+    "ui.drawing_centre_tool.none": "No holes picked yet.",
+    "ui.drawing_centre_tool.one_view": "Pick holes in one view: this hole is in another view.",
+    "ui.drawing_centre_tool.overshoot": "Overshoot",
+    "ui.drawing_centre_tool.pick": "Click holes in one drawing view. 1 hole makes a center mark, 2 a center line, 3 or more a pitch circle.",
+    "ui.drawing_panel.centre_mark": "Center Mark"
+  },
+  "ar": {
+    "ui.drawing_centre_tool.circle": "{count} ثقوب: دائرة خطوة تمر بها.",
+    "ui.drawing_centre_tool.line": "ثقبان: علامة مركز على كل منهما وخط مركز بينهما.",
+    "ui.drawing_centre_tool.mark": "ثقب واحد: علامة مركز.",
+    "ui.drawing_centre_tool.none": "لم يتم اختيار أي ثقب بعد.",
+    "ui.drawing_centre_tool.one_view": "اختر الثقوب في عرض واحد: هذا الثقب في عرض آخر.",
+    "ui.drawing_centre_tool.overshoot": "التجاوز",
+    "ui.drawing_centre_tool.pick": "انقر على الثقوب في عرض رسم واحد. ثقب واحد يضيف علامة مركز، وثقبان خط مركز، وثلاثة أو أكثر دائرة خطوة.",
+    "ui.drawing_panel.centre_mark": "علامة المركز"
+  },
+  "he": {
+    "ui.drawing_centre_tool.circle": "{count} חורים: מעגל קידוח שעובר דרכם.",
+    "ui.drawing_centre_tool.line": "2 חורים: סימון מרכז על כל אחד וקו מרכז ביניהם.",
+    "ui.drawing_centre_tool.mark": "חור אחד: סימון מרכז.",
+    "ui.drawing_centre_tool.none": "עדיין לא נבחרו חורים.",
+    "ui.drawing_centre_tool.one_view": "בחרו חורים בתצוגה אחת: החור הזה בתצוגה אחרת.",
+    "ui.drawing_centre_tool.overshoot": "חריגה",
+    "ui.drawing_centre_tool.pick": "לחצו על חורים בתצוגת שרטוט אחת. חור אחד יוצר סימון מרכז, שניים קו מרכז, שלושה או יותר מעגל קידוח.",
+    "ui.drawing_panel.centre_mark": "סימון מרכז"
+  },
+  "ja": {
+    "ui.drawing_centre_tool.circle": "穴{count}個: それらを通るピッチ円。",
+    "ui.drawing_centre_tool.line": "穴2つ: それぞれに中心マークと、その間の中心線。",
+    "ui.drawing_centre_tool.mark": "穴1つ: 中心マーク。",
+    "ui.drawing_centre_tool.none": "まだ穴が選択されていません。",
+    "ui.drawing_centre_tool.one_view": "穴は1つのビューで選択してください。この穴は別のビューにあります。",
+    "ui.drawing_centre_tool.overshoot": "はみ出し",
+    "ui.drawing_centre_tool.pick": "1つの図面ビューで穴をクリックします。穴1つで中心マーク、2つで中心線、3つ以上でピッチ円になります。",
+    "ui.drawing_panel.centre_mark": "中心マーク"
+  },
+  "vi": {
+    "ui.drawing_centre_tool.circle": "{count} lỗ: một vòng tròn bước đi qua chúng.",
+    "ui.drawing_centre_tool.line": "2 lỗ: một dấu tâm trên mỗi lỗ và một đường tâm giữa chúng.",
+    "ui.drawing_centre_tool.mark": "1 lỗ: một dấu tâm.",
+    "ui.drawing_centre_tool.none": "Chưa chọn lỗ nào.",
+    "ui.drawing_centre_tool.one_view": "Hãy chọn các lỗ trong một hình chiếu: lỗ này ở hình chiếu khác.",
+    "ui.drawing_centre_tool.overshoot": "Phần nhô",
+    "ui.drawing_centre_tool.pick": "Nhấp vào các lỗ trong một hình chiếu. 1 lỗ tạo dấu tâm, 2 lỗ tạo đường tâm, 3 lỗ trở lên tạo vòng tròn bước.",
+    "ui.drawing_panel.centre_mark": "Dấu tâm"
+  },
+  "zh": {
+    "ui.drawing_centre_tool.circle": "{count} 个孔：一个穿过它们的节圆。",
+    "ui.drawing_centre_tool.line": "2 个孔：每个孔一个中心标记，以及它们之间的中心线。",
+    "ui.drawing_centre_tool.mark": "1 个孔：一个中心标记。",
+    "ui.drawing_centre_tool.none": "尚未选择孔。",
+    "ui.drawing_centre_tool.one_view": "请在一个视图中选择孔：此孔在另一个视图中。",
+    "ui.drawing_centre_tool.overshoot": "超出量",
+    "ui.drawing_centre_tool.pick": "在一个图纸视图中单击孔。1 个孔生成中心标记，2 个生成中心线，3 个或更多生成节圆。",
+    "ui.drawing_panel.centre_mark": "中心标记"
+  },
+  "en-GB": {
+    "ui.drawing_centre_tool.line": "2 holes: a centre mark on each and a centre line between them.",
+    "ui.drawing_centre_tool.mark": "1 hole: a centre mark.",
+    "ui.drawing_centre_tool.pick": "Click holes in one drawing view. 1 hole makes a centre mark, 2 a centre line, 3 or more a pitch circle.",
+    "ui.drawing_panel.centre_mark": "Centre Mark"
+  },
+  "de": {
+    "ui.drawing_centre_tool.circle": "{count} Bohrungen: ein Lochkreis durch sie.",
+    "ui.drawing_centre_tool.line": "2 Bohrungen: je eine Mittelpunktmarkierung und eine Mittellinie dazwischen.",
+    "ui.drawing_centre_tool.mark": "1 Bohrung: eine Mittelpunktmarkierung.",
+    "ui.drawing_centre_tool.none": "Noch keine Bohrungen gewählt.",
+    "ui.drawing_centre_tool.one_view": "Wählen Sie Bohrungen in einer Ansicht: Diese Bohrung liegt in einer anderen Ansicht.",
+    "ui.drawing_centre_tool.overshoot": "Überstand",
+    "ui.drawing_centre_tool.pick": "Klicken Sie Bohrungen in einer Zeichnungsansicht an. 1 Bohrung ergibt eine Mittelpunktmarkierung, 2 eine Mittellinie, 3 oder mehr einen Lochkreis.",
+    "ui.drawing_panel.centre_mark": "Mittelpunktmarkierung"
+  },
+  "ko": {
+    "ui.drawing_centre_tool.circle": "구멍 {count}개: 구멍을 지나는 피치원.",
+    "ui.drawing_centre_tool.line": "구멍 2개: 각 구멍의 중심 마크와 그 사이의 중심선.",
+    "ui.drawing_centre_tool.mark": "구멍 1개: 중심 마크.",
+    "ui.drawing_centre_tool.none": "아직 선택한 구멍이 없습니다.",
+    "ui.drawing_centre_tool.one_view": "구멍은 뷰 하나에서 선택하세요. 이 구멍은 다른 뷰에 있습니다.",
+    "ui.drawing_centre_tool.overshoot": "돌출 길이",
+    "ui.drawing_centre_tool.pick": "도면 뷰 하나에서 구멍을 클릭하세요. 구멍 1개는 중심 마크, 2개는 중심선, 3개 이상은 피치원을 만듭니다.",
+    "ui.drawing_panel.centre_mark": "중심 마크"
+  }
+}

@@ -490,6 +490,95 @@ fn dimension_tool_escape_drops_picks_then_the_tool() {
     assert!(!crate::drawing_workspace::placing_dimension(&h.app));
 }
 
+/// The plate with four Ø3 holes on a 12 mm circle about its middle, seen face on in the front view
+/// and in a second front view below it, at (140, 80). On paper (1:2) the front view's hole centres
+/// are 3 mm from (140, 180), each rim a circle of radius 0.75: [`RIMS`] are a point on each. The
+/// Centre Mark tool is on.
+fn bolt_circle_plate() -> (Harness, String) {
+    let (mut h, front) = plate_sheet();
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    for (i, (x, z)) in [(56, 10), (50, 16), (44, 10), (50, 4)].into_iter().enumerate() {
+        let cut = json!({"radius": 1.5, "height": 100, "base": [x, -10, z], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": format!("Hole {i}")});
+        h.app.run("solid.cylinder", cut).unwrap();
+    }
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 80]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    (h, front)
+}
+
+/// A point on each front-view hole's rim, on paper, as [`bolt_circle_plate`] lays them out.
+const RIMS: [(f32, f32); 4] = [(143.75, 180.0), (140.75, 183.0), (137.75, 180.0), (140.75, 177.0)];
+
+/// The open drawing's centre marks, lines and circles, counted.
+fn centre_records(h: &Harness) -> (usize, usize, usize) {
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    (drawing.centre_marks.len(), drawing.centre_lines.len(), drawing.centre_circles.len())
+}
+
+/// Four holes picked in one view make one pitch circle on OK, in one undo step, and the tool stays
+/// in hand for the next holes.
+#[test]
+fn centre_mark_tool_makes_a_pitch_circle_from_four_picked_holes() {
+    use crate::drawing_workspace::centre_marks::{apply, picked, result};
+    let (mut h, _) = bolt_circle_plate();
+    assert!(crate::drawing_workspace::placing_centre_marks(&h.app));
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(picked(&h.app), 4, "each click picks a hole");
+    assert_eq!(result(&h.app).as_deref(), Some("4 holes: a pitch circle through them."));
+    assert_eq!(centre_records(&h), (0, 0, 0), "picking adds nothing yet");
+    apply(&mut h.app);
+    h.frames(2);
+    assert_eq!(centre_records(&h), (0, 0, 1), "OK adds one pitch circle");
+    assert_eq!(picked(&h.app), 0, "and the tool starts again");
+    assert!(crate::drawing_workspace::placing_centre_marks(&h.app), "still in hand");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes it all back");
+}
+
+/// One hole makes a centre mark and two make a mark on each and a centre line between them. A click
+/// on a picked hole drops it (a double-click picks it once), and a hole in another view is not taken.
+#[test]
+fn centre_mark_tool_makes_a_mark_or_a_line_and_drops_a_hole_clicked_again() {
+    use crate::drawing_workspace::centre_marks::{apply, picked};
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    assert_eq!(picked(&h.app), 1, "the second click of a double-click is not the tool's, as in the Dimension tool");
+    // Wait out the double-click time.
+    h.frames(30);
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    assert_eq!(picked(&h.app), 0, "a second click on a hole drops it");
+    h.frames(30);
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1 - 100.0);
+    assert_eq!(picked(&h.app), 1, "the same hole in the view below is not taken");
+    apply(&mut h.app);
+    assert_eq!(centre_records(&h), (1, 0, 0), "one hole: a centre mark");
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    apply(&mut h.app);
+    assert_eq!(centre_records(&h), (3, 1, 0), "two holes: a mark on each and a centre line");
+}
+
+/// Esc drops the tool's picks first and keeps the tool, as in a sketch; the next Esc leaves it.
+#[test]
+fn centre_mark_tool_escape_drops_picks_then_the_tool() {
+    use crate::drawing_workspace::centre_marks::picked;
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
+    assert_eq!(picked(&h.app), 1);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert_eq!(picked(&h.app), 0);
+    assert!(crate::drawing_workspace::placing_centre_marks(&h.app), "the tool stays on");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(!crate::drawing_workspace::placing_centre_marks(&h.app));
+}
+
 /// Paper millimetres (`x`, `y`) of the A3 sheet on screen.
 fn on_screen(x: f64, y: f64) -> [f32; 2] {
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();

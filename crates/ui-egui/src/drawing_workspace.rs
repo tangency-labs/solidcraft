@@ -12,6 +12,7 @@ use crate::ui_kit::{self, Container, Edge, Surface};
 use solidcraft_theme::Tokens;
 
 pub(crate) mod browser;
+pub(crate) mod centre_marks;
 pub(crate) mod detail;
 pub(crate) mod dimension;
 pub(crate) mod export;
@@ -38,6 +39,7 @@ pub struct State {
     dimension: Option<dimension::Draft>,
     dimension_hover: Option<dimension::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
+    centre_marks: Option<centre_marks::Draft>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
     shown_for: Option<u64>,
@@ -89,6 +91,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.dimension_hover = None;
         app.drawing_workspace.dimension_edit = None;
+        app.drawing_workspace.centre_marks = None;
         app.drawing_workspace.shown_for = None;
         app.drawing_workspace.selection_seen = None;
         app.drawing_workspace.add_sheet = None;
@@ -166,6 +169,10 @@ pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Dimension(None))
 }
 
+pub(crate) fn placing_centre_marks(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::CentreMark)
+}
+
 /// The Drawing tool that does on a sheet what the sketch tool `command` does in a sketch, if
 /// there is one: it starts from that tool's key, so the key learnt in a sketch works here.
 pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
@@ -196,6 +203,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension = None;
     app.drawing_workspace.dimension_hover = None;
     app.drawing_workspace.dimension_edit = None;
+    app.drawing_workspace.centre_marks = None;
     app.drawing_workspace.shown_for = None;
     app.drawing_workspace.add_sheet = None;
     app.drawing_workspace.first_sheet = None;
@@ -1072,6 +1080,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else if placing_dimension(app) {
         dimension::panel(app, ui);
+    } else if placing_centre_marks(app) {
+        centre_marks::panel(app, ui);
     } else if let Some(Tool::Dimension(Some(placed))) = app.drawing_workspace.options {
         if panels::dimension_editor(app, ui, placed) {
             close_panel(app);
@@ -1389,6 +1399,7 @@ mod tests {
         for (tab, id, tool) in [
             ("DRAWING LAYOUT", "drawing.view.base.planned", Tool::Base),
             ("DRAWING ANNOTATE", "drawing.dimension", Tool::Dimension(None)),
+            ("DRAWING ANNOTATE", "drawing.centre_mark", Tool::CentreMark),
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
             ("DRAWING PARTS", "drawing.parts_list", Tool::PartsList(None)),
             ("DRAWING REVIEW", "drawing.export", Tool::Export),

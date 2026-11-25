@@ -51,6 +51,7 @@ pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen,
     !matches!(app.viewport.nav, Some(crate::viewport::NavMode::Pan | crate::viewport::NavMode::Zoom))
         && !drawing_workspace::placing_view(app)
         && !drawing_workspace::placing_note(app)
+        && !drawing_workspace::placing_centre_marks(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)

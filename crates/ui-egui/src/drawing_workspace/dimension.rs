@@ -60,10 +60,10 @@ pub(crate) struct Picked {
     body: String,
     index: usize,
     path: Vec<u64>,
-    shape: Shape,
+    pub(super) shape: Shape,
     /// Its stroke on paper, as the view drew it when it was picked: the draft ends with the
     /// revision, so it never outlives a moved view.
-    stroke: Vec<Seg2>,
+    pub(super) stroke: Vec<Seg2>,
 }
 
 /// What a picked edge is on paper, read from the stroke the view draws for it.
@@ -150,7 +150,12 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
 }
 
 impl Picked {
-    fn edge(&self) -> Value {
+    /// Whether `other` is this edge, of the same body at the same place.
+    pub(super) fn same_edge(&self, other: &Picked) -> bool {
+        self.body == other.body && self.index == other.index && self.path == other.path
+    }
+
+    pub(super) fn edge(&self) -> Value {
         json!({"body": self.body, "index": self.index, "path": self.path.iter().copied().map(ids::encode).collect::<Vec<_>>()})
     }
 
@@ -228,7 +233,7 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
 }
 
 /// The edge under `point`, picked: on a drawn view, an edge of a body (not a silhouette).
-fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
+pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
     let Some(hit) = drawing_scene::line_at(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
     let Source::Edge { edge, .. } = hit.source else { return Ok(None) };
     Ok(Some((hit.view, Picked { body: hit.body.body, index: edge, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path })))
@@ -255,7 +260,7 @@ fn preview(app: &mut SolveApp, draft: &Draft, at: Vec2) -> Option<Preview> {
 }
 
 /// Paints a picked edge's stroke, so the picks show.
-fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
+pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
     let stroke = egui::Stroke::new(2.5, Tokens::get().accent);
     if let Shape::Straight([a, b]) = shape {
         painter.line_segment([at.screen(a), at.screen(b)], stroke);
@@ -268,8 +273,9 @@ fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]
 }
 
 /// The edge a click at `point` would pick, kept while the pointer rests there. None once the picks
-/// are complete, where a click places the dimension instead.
-fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
+/// are complete, where a click places the dimension instead. The Centre Mark tool shares it: one
+/// tool is in hand at a time, and closing either clears it.
+pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
     if !more {
         app.drawing_workspace.dimension_hover = None;
         return None;
@@ -305,9 +311,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         match (&mut draft, hit) {
             // A first pick, or another edge of the same view as the first.
             (None, Some((view, picked))) => draft = Some(Draft { sheet, revision, view, picks: vec![picked], preview: None }),
-            (Some(d), Some((view, picked)))
-                if view == d.view && !d.picks.iter().any(|p| p.body == picked.body && p.index == picked.index && p.path == picked.path) =>
-            {
+            (Some(d), Some((view, picked))) if view == d.view && !d.picks.iter().any(|p| p.same_edge(&picked)) => {
                 d.picks.push(picked);
                 d.preview = None;
             }
@@ -327,9 +331,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     // the curve under the pointer: an edge of the picked view that is not picked yet.
     let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
     if let Some((view, edge)) = hovered(app, at, sheet, point, band, more)
-        && draft
-            .as_ref()
-            .is_none_or(|d| view == d.view && !d.picks.iter().any(|p| p.body == edge.body && p.index == edge.index && p.path == edge.path))
+        && draft.as_ref().is_none_or(|d| view == d.view && !d.picks.iter().any(|p| p.same_edge(&edge)))
     {
         paint_pick(painter, at, edge.shape, &edge.stroke);
     }
