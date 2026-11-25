@@ -34,7 +34,8 @@ impl JsonSchema for CircleId {
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
     pub view: ViewIdParam,
-    /// Each hole's circular rim edge, three or more.
+    /// Each hole's circular rim edge: three or more for a pitch circle, one or more for the
+    /// centre marks the holes make.
     pub holes: Vec<EdgeParam>,
     pub overshoot_mm: f64,
 }
@@ -83,6 +84,16 @@ pub struct CircleResult {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// What `drawing.center_marks.from_holes` made from the picked holes, and the new records' ids.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MadeResult {
+    /// `mark` for one hole, `line` for two (a mark on each and a centre line), `circle` for more.
+    pub made: String,
+    pub marks: Vec<String>,
+    pub lines: Vec<String>,
+    pub circles: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

@@ -1,16 +1,19 @@
 //! Commands for pitch circles: a centre line circle through three or more holes in one view,
-//! with a radial centre line through each hole.
+//! with a radial centre line through each hole. Also the centre mark tool's one command, which
+//! makes what the picked holes make: a mark, a line between two marks, or a pitch circle.
 
 use super::CommandSpec;
 use super::drawing_dimension::status_words;
 use super::drawing_view::{centre_warning, check_drawn};
 use crate::params::bad;
-use crate::schema::drawing_centre_circle::{AddParams, ChangeResult, CircleParams, CircleResult, EditParams, HoleResult};
+use crate::schema::drawing_centre_circle::{AddParams, ChangeResult, CircleParams, CircleResult, EditParams, HoleResult, MadeResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
-use solidcraft_doc::drawing::centre_circle::{CentreCircle, MAX_CIRCLE_HOLES, MIN_CIRCLE_HOLES};
-use solidcraft_doc::drawing::dimension::Status;
+use solidcraft_doc::drawing::centre_circle::{CentreCircle, MAX_CIRCLE_HOLES, MIN_CIRCLE_HOLES, names_a_hole_twice};
+use solidcraft_doc::drawing::centre_line::CentreLine;
+use solidcraft_doc::drawing::centre_mark::CentreMark;
+use solidcraft_doc::drawing::dimension::{CornerPick, Status};
 use solidcraft_doc::ids;
 use std::sync::Arc;
 
@@ -18,6 +21,7 @@ const ADD: &str = "drawing.center_circle.add";
 const EDIT: &str = "drawing.center_circle.edit";
 const INSPECT: &str = "drawing.center_circle.inspect";
 const REMOVE: &str = "drawing.center_circle.remove";
+const FROM_HOLES: &str = "drawing.center_marks.from_holes";
 const ADD_CONTRACT: TypedContract<AddParams> = TypedContract::new();
 const EDIT_CONTRACT: TypedContract<EditParams> = TypedContract::new();
 const CIRCLE_CONTRACT: TypedContract<CircleParams> = TypedContract::new();
@@ -52,6 +56,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CIRCLE_CONTRACT)
         .output(output_schema_for::<ChangeResult>)
         .params("circle: id → removed circle. One undo step."),
+    CommandSpec::new(FROM_HOLES, "Add Center Marks from Holes", crate::checked!("drawing.center_marks.from_holes", from_holes))
+        .icon("new")
+        .in_drawing()
+        .doc_only()
+        .contract(&ADD_CONTRACT)
+        .output(output_schema_for::<MadeResult>)
+        .params("view: saved view id; holes: 1 to 1024 rim edge picks, each a circle seen face-on; overshoot_mm: how far each centre line runs past its hole on paper → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -60,37 +71,115 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if !(MIN_CIRCLE_HOLES..=MAX_CIRCLE_HOLES).contains(&request.holes.len()) {
         return Err(bad(ADD, format!("a centre circle goes through {MIN_CIRCLE_HOLES} to {MAX_CIRCLE_HOLES} holes")));
     }
-    let record = s.drawing(ADD)?.clone();
+    let made = add_through_holes(s, ADD, &request)?;
+    let id = made.circles.first().map(|circle| circle.id).ok_or_else(|| bad(ADD, "no centre circle was made"))?;
+    answer(s, ADD, id)
+}
+
+/// The centre mark tool's command: scripts and agents make what the tool makes.
+fn from_holes(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: AddParams = crate::schema::read(FROM_HOLES, p)?;
+    if !(1..=MAX_CIRCLE_HOLES).contains(&request.holes.len()) {
+        return Err(bad(FROM_HOLES, format!("pick 1 to {MAX_CIRCLE_HOLES} holes")));
+    }
+    let made = add_through_holes(s, FROM_HOLES, &request)?;
+    let kind = if !made.circles.is_empty() {
+        "circle"
+    } else if !made.lines.is_empty() {
+        "line"
+    } else {
+        "mark"
+    };
+    let (marks, lines, circles) = made.ids();
+    let encode = |ids: Vec<u64>| ids.into_iter().map(ids::encode).collect();
+    let reply = MadeResult { made: kind.into(), marks: encode(marks), lines: encode(lines), circles: encode(circles) };
+    serde_json::to_value(reply).map_err(EngineError::from)
+}
+
+/// The records one edit adds.
+#[derive(Clone, Default)]
+struct Made {
+    marks: Vec<Arc<CentreMark>>,
+    lines: Vec<Arc<CentreLine>>,
+    circles: Vec<Arc<CentreCircle>>,
+}
+
+impl Made {
+    fn ids(&self) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+        (
+            self.marks.iter().map(|mark| mark.id).collect(),
+            self.lines.iter().map(|line| line.id).collect(),
+            self.circles.iter().map(|circle| circle.id).collect(),
+        )
+    }
+}
+
+/// Adds what the holes make, in one edit: one hole a centre mark, two a mark on each and a centre
+/// line between their centres, three or more a pitch circle. Every record is resolved against
+/// the model first, and nothing is added unless all of them are.
+fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<Made> {
+    let circle = request.holes.len() >= MIN_CIRCLE_HOLES;
+    let record = s.drawing(cmd)?.clone();
     let view = request.view.0;
-    record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
-    crate::drawing_view::check_centre_view(&record, view, "centre circles", ADD)?;
+    record.view(view).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(view))))?;
+    crate::drawing_view::check_centre_view(&record, view, if circle { "centre circles" } else { "centre marks" }, cmd)?;
     let holes = request
         .holes
         .iter()
-        .map(|hole| s.doc.edge_reference(&s.model, &hole.pick, &hole.path).map_err(|e| bad(ADD, e.to_string())))
+        .map(|hole| s.doc.edge_reference(&s.model, &hole.pick, &hole.path).map_err(|e| bad(cmd, e.to_string())))
         .collect::<Result<Vec<_>>>()?;
-    check_drawn(&record, view, holes.iter().map(|hole| hole.path.as_slice()), ADD)?;
-    let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
-    let circle = CentreCircle { id, view, holes, overshoot_mm: request.overshoot_mm };
-    let mut probe = (*record).clone();
-    probe.add_centre_circles([Arc::new(circle.clone())]);
-    probe.validate().map_err(|e| bad(ADD, e.to_string()))?;
-    let result = s
-        .doc
-        .resolve_centre_circles(&s.model, &probe, &[id])
-        .map_err(|e| bad(ADD, e.to_string()))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| bad(ADD, "the centre circle could not be resolved"))?;
-    if !matches!(&result.status, Status::Ok) {
-        let (status, why, _) = status_words(result.status);
-        return Err(bad(ADD, why.unwrap_or_else(|| format!("the reference is {status}"))));
+    check_drawn(&record, view, holes.iter().map(|hole| hole.path.as_slice()), cmd)?;
+    if names_a_hole_twice(&holes) {
+        return Err(bad(cmd, "it names a hole twice"));
     }
-    s.edit_drawing(ADD, |d| {
-        d.add_centre_circles([Arc::new(circle)]);
+    // A centre line joins the holes' centres, which it saves as points of its own.
+    let centres = match request.holes.as_slice() {
+        [a, b] => {
+            let centre = |hole: &crate::schema::drawing_dimension::EdgeParam| {
+                s.doc.corner_reference(&s.model, &CornerPick::Centre(hole.pick.clone()), &hole.path).map_err(|e| bad(cmd, e.to_string()))
+            };
+            Some((centre(a)?, centre(b)?))
+        }
+        _ => None,
+    };
+    let overshoot_mm = request.overshoot_mm;
+    let mut probe = (*record).clone();
+    let mut made = Made::default();
+    if circle {
+        let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
+        made.circles.push(Arc::new(CentreCircle { id, view, holes, overshoot_mm }));
+        probe.add_centre_circles(made.circles.clone());
+    } else {
+        for edge in holes {
+            let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
+            let mark = Arc::new(CentreMark { id, view, edge, overshoot_mm });
+            probe.add_centre_marks([mark.clone()]);
+            made.marks.push(mark);
+        }
+        if let Some((a, b)) = centres {
+            let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
+            made.lines.push(Arc::new(CentreLine { id, view, a, b, overshoot_mm }));
+            probe.add_centre_lines(made.lines.clone());
+        }
+    }
+    probe.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    let (marks, lines, circles) = made.ids();
+    let mut statuses = Vec::with_capacity(marks.len() + lines.len() + circles.len());
+    statuses.extend(s.doc.resolve_centre_marks(&s.model, &probe, &marks).map_err(|e| bad(cmd, e.to_string()))?.into_iter().map(|r| r.status));
+    statuses.extend(s.doc.resolve_centre_lines(&s.model, &probe, &lines).map_err(|e| bad(cmd, e.to_string()))?.into_iter().map(|r| r.status));
+    statuses.extend(s.doc.resolve_centre_circles(&s.model, &probe, &circles).map_err(|e| bad(cmd, e.to_string()))?.into_iter().map(|r| r.status));
+    if let Some(status) = statuses.into_iter().find(|status| !matches!(status, Status::Ok)) {
+        let (status, why, _) = status_words(status);
+        return Err(bad(cmd, why.unwrap_or_else(|| format!("the reference is {status}"))));
+    }
+    let added = made.clone();
+    s.edit_drawing(cmd, |d| {
+        d.add_centre_marks(added.marks);
+        d.add_centre_lines(added.lines);
+        d.add_centre_circles(added.circles);
         Ok(())
     })?;
-    answer(s, ADD, id)
+    Ok(made)
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {

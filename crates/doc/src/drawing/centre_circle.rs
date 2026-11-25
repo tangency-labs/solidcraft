@@ -127,6 +127,12 @@ fn circle_through(points: &[Vec2], tol: f64) -> std::result::Result<(Vec2, f64),
     }
 }
 
+/// Whether `holes` names one hole twice: the same edge of the same body, on the same occurrence.
+pub fn names_a_hole_twice(holes: &[ModelEdge]) -> bool {
+    let distinct: BTreeSet<_> = holes.iter().map(|e| (&e.body, e.origin_feature, &e.name, &e.path)).collect();
+    distinct.len() != holes.len()
+}
+
 impl Drawing {
     pub fn add_centre_circles(&mut self, circles: impl IntoIterator<Item = Arc<CentreCircle>>) {
         self.centre_circles.add(circles);
@@ -147,8 +153,7 @@ impl Drawing {
                 format!("a centre circle goes through {MIN_CIRCLE_HOLES} to {MAX_CIRCLE_HOLES} holes")
             })?;
             circle.holes.iter().try_for_each(check_edge)?;
-            let distinct: BTreeSet<_> = circle.holes.iter().map(|e| (&e.body, e.origin_feature, &e.name, &e.path)).collect();
-            require(distinct.len() == circle.holes.len(), || "it names a hole twice".into())?;
+            require(!names_a_hole_twice(&circle.holes), || "it names a hole twice".into())?;
             require(circle.overshoot_mm.is_finite() && (0.0..=MAX_SIDE_MM).contains(&circle.overshoot_mm), || {
                 format!("its paper overshoot is 0 to {MAX_SIDE_MM} mm")
             })

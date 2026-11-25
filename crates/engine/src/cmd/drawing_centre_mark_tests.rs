@@ -678,3 +678,69 @@ fn copying_a_view_copies_its_pitch_circle() {
     assert!(s.execute(CIRCLE_INSPECT, &json!({"circle": copied})).is_err());
     assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": original["circle"]}))["status"], "ok");
 }
+
+const FROM_HOLES: &str = "drawing.center_marks.from_holes";
+
+/// The centre mark tool's one command: holes picked in one view make a centre mark (1 hole), a
+/// centre mark on each and a centre line between them (2), or a pitch circle (3 or more), each as
+/// one undo step. One hole a pitch circle already holds still gets its own mark.
+#[test]
+fn picked_holes_make_a_mark_a_line_or_a_pitch_circle_in_one_step() {
+    let (mut s, view, rims) = plate(&bolt_circle(4, 45.0));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let cases: [(&[usize], &str, [usize; 3]); 4] =
+        [(&rims[..1], "mark", [1, 0, 0]), (&rims[..2], "line", [3, 1, 0]), (&rims, "circle", [3, 1, 1]), (&rims[2..3], "mark", [4, 1, 1])];
+    for (holes, made, counts) in cases {
+        let steps = s.undo.len();
+        let reply = run(&mut s, FROM_HOLES, circle_params(view, holes));
+        assert_eq!(reply["made"], made, "{} holes: {reply}", holes.len());
+        let d = s.drawing("test").unwrap();
+        assert_eq!([d.centre_marks.len(), d.centre_lines.len(), d.centre_circles.len()], counts, "{} holes", holes.len());
+        assert_eq!(s.undo.len(), steps + 1, "{} holes: one undo step", holes.len());
+        for mark in reply["marks"].as_array().unwrap() {
+            assert_eq!(run(&mut s, INSPECT, json!({"mark": mark}))["status"], "ok", "{reply}");
+        }
+        for line in reply["lines"].as_array().unwrap() {
+            assert_eq!(run(&mut s, "drawing.center_line.inspect", json!({"line": line}))["status"], "ok", "{reply}");
+        }
+        for circle in reply["circles"].as_array().unwrap() {
+            let found = run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}));
+            assert!((found["radius_mm"].as_f64().unwrap() - 30.0).abs() < 1e-9, "{found}");
+        }
+    }
+    for _ in 0..4 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+#[test]
+fn picked_holes_are_refused_with_nothing_changed() {
+    let mut off = bolt_circle(4, 0.0);
+    off[2][0] -= 0.1;
+    let (mut s, view, rims) = plate(&off);
+    let state = s.model.state();
+    // The plate's bottom front edge, a straight one.
+    let straight =
+        state.body("Plate").unwrap().mesh().edges.iter().position(|line| line.iter().all(|p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9)).unwrap();
+    let before = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+    let refuse = |s: &mut Session, params: Value, why: &str| {
+        let refused = s.execute(FROM_HOLES, &params).unwrap_err().to_string();
+        assert!(refused.contains(why), "{why}: {refused}");
+        assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), before, "{why}");
+    };
+    refuse(&mut s, circle_params(view, &[]), "1 to 1024 holes");
+    refuse(&mut s, circle_params(view, &vec![rims[0]; 1025]), "1 to 1024 holes");
+    refuse(&mut s, circle_params(view, &[rims[0], rims[0]]), "twice");
+    refuse(&mut s, circle_params(view, &[rims[0], rims[1], rims[0]]), "twice");
+    refuse(&mut s, circle_params(view, &rims), "off it");
+    for overshoot in [-1.0, 1e9] {
+        let mut params = circle_params(view, &rims[..1]);
+        params["overshoot_mm"] = json!(overshoot);
+        refuse(&mut s, params, "overshoot");
+    }
+    // A straight edge is no hole: whatever the words, nothing is added.
+    assert!(s.execute(FROM_HOLES, &circle_params(view, &[straight])).is_err());
+    assert!(s.execute(FROM_HOLES, &circle_params(view, &[rims[0], straight])).is_err());
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), before);
+}
