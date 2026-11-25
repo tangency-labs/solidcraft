@@ -3860,7 +3860,7 @@ fn drawn_lines(s: &Session, id: u64) -> (ShownSet, Extents, crate::drawing_view:
     use crate::drawing_view::{CHORD_MM, LineRequest, PreparedBodies};
     let view = s.drawing("test").unwrap().resolve_view(id).unwrap();
     let shown = crate::drawing_view::shown(s);
-    let (set, extents) = crate::drawing_view::measured(&s.doc, &shown, &view).unwrap();
+    let (set, extents) = crate::drawing_view::measured(&crate::drawing_view::DesignPaths::of(&s.doc), &shown, &view).unwrap();
     let frame = crate::drawing_view::frame(view.basis, view.scale.value, &extents.model, Vec2::ZERO, "test").unwrap();
     let request = LineRequest {
         shows: extents.model,
@@ -3933,7 +3933,7 @@ fn copies_of_a_part_are_cut_apart() {
     let groups = |id: u64| {
         let view = s.drawing("test").unwrap().resolve_view(id).unwrap();
         let shown = crate::drawing_view::shown(&s);
-        let (set, _) = crate::drawing_view::measured(&s.doc, &shown, &view).unwrap();
+        let (set, _) = crate::drawing_view::measured(&crate::drawing_view::DesignPaths::of(&s.doc), &shown, &view).unwrap();
         let placed = crate::mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
         placed.iter().map(|p| p.group).collect::<BTreeSet<_>>().len()
     };
@@ -3976,7 +3976,10 @@ fn a_line_that_keeps_none_of_the_parts_shows_the_placeholder() {
     let (mut s, [front, ..]) = three_views();
     let cut = section_of(&mut s, front, SectionKind::Full, &[[-40.0, 0.0], [40.0, 0.0]], ArrowSide::Right);
     let view = s.drawing("test").unwrap().resolve_view(cut).unwrap();
-    assert_eq!(crate::drawing_view::measured(&s.doc, &crate::drawing_view::shown(&s), &view).err(), Some(Unmeasured::CutAway));
+    assert_eq!(
+        crate::drawing_view::measured(&crate::drawing_view::DesignPaths::of(&s.doc), &crate::drawing_view::shown(&s), &view).err(),
+        Some(Unmeasured::CutAway)
+    );
     let reply = inspect_view(&mut s, cut);
     assert_eq!(reply["extents"]["provenance"], json!("cut_away"), "{reply}");
 }
@@ -5037,7 +5040,7 @@ fn front_section(s: Session, points: &[[f64; 2]]) -> (Session, u64) {
 fn drawn_hatches(s: &Session, id: u64) -> (ShownSet, Vec<crate::drawing_view::BodyHatch>) {
     let view = s.drawing("test").unwrap().resolve_view(id).unwrap();
     let shown = crate::drawing_view::shown(s);
-    let (set, extents) = crate::drawing_view::measured(&s.doc, &shown, &view).unwrap();
+    let (set, extents) = crate::drawing_view::measured(&crate::drawing_view::DesignPaths::of(&s.doc), &shown, &view).unwrap();
     let frame = crate::drawing_view::frame(view.basis, view.scale.value, &extents.model, Vec2::ZERO, "test").unwrap();
     let hatching = crate::drawing_view::hatches(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value);
     assert_eq!(hatching.refused, vec![], "every cut body is hatched");

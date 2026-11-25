@@ -107,8 +107,8 @@ use solidcraft_viewport::surface::OpaqueSurface;
 use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
-    CHORD_MM, Choice, LineRequest, MIN_MODEL_CHORD_MM, PreparedBodies, Shown, ShownSet, Stats, Styles, Unmeasured, ViewSessions, copy_for,
-    paper_lines,
+    CHORD_MM, Choice, DesignPaths, LineRequest, MIN_MODEL_CHORD_MM, PreparedBodies, Shown, ShownSet, Stats, Styles, Unmeasured, ViewSessions,
+    copy_for, paper_lines,
 };
 use crate::params::bad;
 use crate::title_block_text::{self, CellText, Set};
@@ -608,12 +608,14 @@ pub fn build(s: &Session, drawing: &Drawing, sheet: u64) -> Result<SheetScene> {
     let mut owners = Vec::new();
     let drawn = on.iter().map(|(id, view, centre)| {
         let choice = sessions.choice(view);
+        // Its occurrence paths, walked at most once for the sheet ([`ViewSessions::design`]).
+        let design = sessions.design(&choice);
         let drawn = match sessions.drawing(&choice) {
             Ok((from, failing)) => {
                 let shown = shown.entry(choice.clone()).or_insert_with(|| crate::drawing_view::shown(from));
-                draw(from, failing, shown, prepared.entry(choice.clone()).or_default(), *id, view)
+                draw(from, &design, failing, shown, prepared.entry(choice.clone()).or_default(), *id, view)
             }
-            Err(why) => draw(s, &[], &Err(why), &mut PreparedBodies::default(), *id, view),
+            Err(why) => draw(s, &design, &[], &Err(why), &mut PreparedBodies::default(), *id, view),
         };
         owners.extend(drawn.owners.clone().map(|of| (*id, choice, of)));
         (*id, *centre, drawn)
@@ -964,8 +966,9 @@ impl Lettering {
     }
 }
 
-/// View `id`, drawing as `view` does, of the bodies `shown` holds, from `s`, where its configuration
-/// row fails to build `failing` features the design builds: its lines, the hidden ones too
+/// View `id`, drawing as `view` does, of the bodies `shown` holds, from `s`, whose occurrence paths
+/// `design` holds, where its configuration row fails to build `failing` features the design builds:
+/// its lines, the hidden ones too
 /// when its style draws them, sampled at
 /// [`CHORD_MM`] on paper, or coarser past 100:1, where that would ask the mesh for chords finer than
 /// [`MIN_MODEL_CHORD_MM`]; centred on the view ([`assemble`] moves them to its centre). Lines past
@@ -973,6 +976,7 @@ impl Lettering {
 /// The bodies its exact lines need come from `prepared`, as the sheet's other views left them.
 fn draw(
     s: &Session,
+    design: &DesignPaths,
     failing: &[String],
     shown: &std::result::Result<ShownSet, Unmeasured>,
     prepared: &mut PreparedBodies,
@@ -983,7 +987,7 @@ fn draw(
         return draw_flat(s, id, view, of);
     }
     // What the view chooses to show ([`crate::drawing_view::measured`]), and its reference parts' reach.
-    let measured = crate::drawing_view::measured(&s.doc, shown, view).map(|(set, extents)| {
+    let measured = crate::drawing_view::measured(design, shown, view).map(|(set, extents)| {
         let around = crate::drawing_view::shows(&set, &view.basis, &extents, view.reference_shown_percent);
         (set, extents, around)
     });
@@ -991,7 +995,7 @@ fn draw(
     let boundary = crate::drawing_view::placed(view, placing, Vec2::ZERO, CMD).ok().map(|placed| placed.boundary);
     // A section view also says which of its parts it draws uncut.
     let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
-    let why = match (crate::drawing_view::state_reason(s, view, failing), uncut) {
+    let why = match (crate::drawing_view::state_reason(s, design, view, failing), uncut) {
         (Some(state), Some(uncut)) => Some(format!("{state}; {uncut}")),
         (state, uncut) => state.or(uncut),
     };
@@ -2189,6 +2193,9 @@ pub struct Cache {
     context: Option<(Arc<Drawing>, Arc<SketchContext>)>,
     /// The shown set of the world state views were last drawn from, worked out once for it.
     shown: Option<(Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>)>,
+    /// The occurrence paths of the design as it is ([`design`]): walked at most once per edit for
+    /// every view job and reason that checks a view's saved parts against it.
+    design: Option<DesignPaths>,
     last: Option<Assembled>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
@@ -3243,6 +3250,8 @@ struct ViewJob {
     ticket: Ticket,
     /// The cache's shown set, reused when it is for the copy's world state.
     shown: Option<ShownFor>,
+    /// The cache's occurrence paths of the design ([`design`]), reused when the copy is of that design.
+    design: Option<DesignPaths>,
 }
 
 /// What a job was asked from: its request, the view as it resolved, and the session's world state,
@@ -3274,7 +3283,7 @@ struct ViewDone {
 impl ViewJob {
     /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread.
     fn run(self) -> ViewDone {
-        let ViewJob { copy, refused, later, placed, drawing, ticket, shown } = self;
+        let ViewJob { copy, refused, later, placed, drawing, ticket, shown, design } = self;
         // A view of another configuration: its copy, made here ([`copy_for`]). A panic while it is made
         // fails the view, as `Session::execute` fails a command, and the view is then up to date: its
         // job isn't asked for again until the design changes.
@@ -3302,8 +3311,10 @@ impl ViewJob {
             (None, Some((was, shown))) if Arc::ptr_eq(&was, &state) => shown,
             _ => crate::drawing_view::shown(&copy),
         };
-        // One view a job, so nothing it prepares is lent to another.
-        let mut drawn = draw(&copy, &failing, &shown, &mut PreparedBodies::default(), ticket.view, &ticket.resolved);
+        // One view a job, so nothing it prepares is lent to another; a copy of another state walks its
+        // own design's occurrences.
+        let design = design.filter(|design| design.is_of(&copy.doc)).unwrap_or_else(|| DesignPaths::of(&copy.doc));
+        let mut drawn = draw(&copy, &design, &failing, &shown, &mut PreparedBodies::default(), ticket.view, &ticket.resolved);
         if panicked {
             drawn.status = Status::Failed(COPY_PANICKED.into());
         }
@@ -3387,8 +3398,9 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: ResolvedView, state
             Err(why) => (designed(s), Some(why), None, None),
         }
     };
+    let design = Some(design(s));
     let ticket = Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, lettering };
-    ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown }
+    ViewJob { copy, refused, later, placed, drawing: d.clone(), ticket, shown, design }
 }
 
 /// Takes a job's work into the cache when it is for its latest request and nothing it was asked from
@@ -3466,6 +3478,19 @@ pub(crate) fn designed(s: &Session) -> Session {
     copy
 }
 
+/// The occurrence paths of `s`'s design as it is, kept by the cache while the design is the same, so
+/// the sheet page walks them at most once per edit however many views it draws or catches up.
+fn design(s: &mut Session) -> DesignPaths {
+    match &s.drawing_scenes.design {
+        Some(design) if design.is_of(&s.doc) => design.clone(),
+        _ => {
+            let design = DesignPaths::of(&s.doc);
+            s.drawing_scenes.design = Some(design.clone());
+            design
+        }
+    }
+}
+
 /// Reads the dimensions and notes of `stale` (`Next::Dimensions`) on the first view that has any,
 /// through its frame.
 fn step_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, ResolvedView, Vec2)], state: &Arc<ModelState>, stale: Vec<Annotation>) {
@@ -3539,9 +3564,10 @@ fn set_waiting_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, ResolvedView
 /// Each is worked out only when a view drawing it is behind. A view of another configuration is left
 /// behind: its copy evaluates the design, which only its job does ([`Job::run`]).
 fn keep_what_shows_the_same(s: &mut Session, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
-    // Each with what it says now: a joint deleted may leave its picture as it was. A view whose row
-    // fails to build features is of another configuration, which is left behind.
-    let says = |view: &ResolvedView| crate::drawing_view::state_reason(s, view, &[]);
+    // Each with what it says now: a joint or a part deleted may leave its picture as it was. A view
+    // whose row fails to build features is of another configuration, which is left behind.
+    let design = design(s);
+    let says = |view: &ResolvedView| crate::drawing_view::state_reason(s, &design, view, &[]);
     // Each by the key of the session it draws from, so a view of the active row is the design's.
     let behind: Vec<(u64, Choice, Option<String>)> = {
         let sessions = ViewSessions::new(s);
@@ -3726,7 +3752,7 @@ impl PictureJob {
             let fail = |why: String| (grid, why);
             let scene = scene.map_err(fail)?;
             let shown = crate::drawing_view::shown(&copy);
-            let pictures = view_pictures(&copy.doc, &shown, ticket.view, &resolved, Vec2::ZERO).map_err(|e| fail(reason(e)))?;
+            let pictures = view_pictures(&DesignPaths::of(&copy.doc), &shown, ticket.view, &resolved, Vec2::ZERO).map_err(|e| fail(reason(e)))?;
             let source = ticket.picture.source;
             let (_, wanted) = pictures.into_iter().find(|(s, _)| *s == source).ok_or_else(|| fail("its view no longer draws it".into()))?;
             let mut rows = PictureRows::new(&scene, &wanted, &grid, GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height }).map_err(fail)?;

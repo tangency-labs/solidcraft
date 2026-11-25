@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use solidcore_record::{Plane, Vec2};
 use solidcraft_doc::config::RowKey;
@@ -317,12 +317,14 @@ pub struct ViewSessions<'a> {
     /// Whether the design still matches its active row ([`ViewSessions::matches`]).
     matches: OnceCell<bool>,
     copies: BTreeMap<Choice, std::result::Result<ViewCopy, Unmeasured>>,
+    /// The occurrence paths of each session its views draw from ([`ViewSessions::design`]).
+    designs: BTreeMap<Choice, DesignPaths>,
 }
 
 impl<'a> ViewSessions<'a> {
     /// The views' sessions, where `placed` is the design as it places its parts.
     pub fn new(placed: &'a Session) -> ViewSessions<'a> {
-        ViewSessions { placed, matches: OnceCell::new(), copies: BTreeMap::new() }
+        ViewSessions { placed, matches: OnceCell::new(), copies: BTreeMap::new(), designs: BTreeMap::new() }
     }
 
     /// The key of the session saved view `view` draws from: what it draws ([`Choice::of`]), less a row
@@ -356,6 +358,19 @@ impl<'a> ViewSessions<'a> {
         let placed = self.placed;
         let copy = self.copies.entry(choice.clone()).or_insert_with(|| copy_for(placed, choice));
         copy.as_ref().map(|copy| (&copy.session, copy.failing.as_slice())).map_err(|why| *why)
+    }
+
+    /// The occurrence paths of the session the views whose key is `choice` draw from
+    /// ([`ViewSessions::drawing`]), or of the design when its copy can't be made: one [`DesignPaths`]
+    /// for each, so one read walks each design's occurrences at most once, however many views ask.
+    pub fn design(&mut self, choice: &Choice) -> DesignPaths {
+        if let Some(design) = self.designs.get(choice) {
+            return design.clone();
+        }
+        let placed = self.placed;
+        let design = DesignPaths::of(self.drawing(choice).map_or(&placed.doc, |(from, _)| &from.doc));
+        self.designs.insert(choice.clone(), design.clone());
+        design
     }
 
     /// How many copies it made.
@@ -474,9 +489,9 @@ pub fn gone_joints(s: &Session, view: &ResolvedView) -> Vec<u64> {
 /// What the sheet says beside saved view `view`, drawn from `s` (#13048), as a drawn note says why:
 /// that its configuration row rebuilds with `failing` features that the design builds ([`ViewCopy`]),
 /// that its position names joints or a motion study `s`'s design no longer has, and how many of the
-/// occurrences it chose are gone. With none of its joints left, or its study gone, it draws the
+/// occurrences it chose are gone from `design`, `s`'s. With none of its joints left, or its study gone, it draws the
 /// design's placement; with every occurrence it chose gone, it is lost ([`measured`]).
-pub fn state_reason(s: &Session, view: &ResolvedView, failing: &[String]) -> Option<String> {
+pub fn state_reason(s: &Session, design: &DesignPaths, view: &ResolvedView, failing: &[String]) -> Option<String> {
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     let configuration = match view.configuration.value {
         ViewConfiguration::Row(id) if !failing.is_empty() => {
@@ -491,7 +506,7 @@ pub fn state_reason(s: &Session, view: &ResolvedView, failing: &[String]) -> Opt
             .filter(|gone| *gone > 0)
             .map(|gone| format!("its position names {gone} joint{} the design no longer has", plural(gone))),
     };
-    let (gone, of) = gone_sources(&s.doc, view);
+    let (gone, of) = gone_sources(design, view);
     let source = (gone > 0 && gone < of).then(|| {
         let is = if gone == 1 { "is" } else { "are" };
         format!("{gone} of the {of} occurrences it draws {is} no longer in the design")
@@ -637,16 +652,16 @@ pub fn no_model_edges(view: &View) -> Option<&'static str> {
     matches!(view.kind, ViewKind::Flat { .. }).then_some(why)
 }
 
-/// What saved view `view` shows of `shown`, drawn from `doc`'s design, with its extents on its plane,
-/// or why there's nothing to measure: the one rule its boundary, its fitted scale and its lines are
-/// worked out by. A view that draws nothing because every occurrence it chose was deleted is lost
+/// What saved view `view` shows of `shown`, drawn from `design`, with its extents on its plane, or why
+/// there's nothing to measure: the one rule its boundary, its fitted scale and its lines are worked
+/// out by. A view that draws nothing because every occurrence it chose was deleted is lost
 /// ([`Unmeasured::SourceGone`]), whatever else the design still has.
 pub fn measured<'a>(
-    doc: &Document,
+    design: &DesignPaths,
     shown: &'a std::result::Result<ShownSet, Unmeasured>,
     view: &ResolvedView,
 ) -> std::result::Result<(Cow<'a, ShownSet>, Extents), Unmeasured> {
-    let lost_or = |why| if source_gone(doc, view) { Unmeasured::SourceGone } else { why };
+    let lost_or = |why| if source_gone(design, view) { Unmeasured::SourceGone } else { why };
     let set = match shown {
         Ok(shown) => shown.of_view(view),
         Err(Unmeasured::NoBodies) => return Err(lost_or(Unmeasured::NoBodies)),
@@ -664,17 +679,116 @@ pub fn measured<'a>(
     Ok((set, extents))
 }
 
-/// Saved view `view`'s `source` paths that name no occurrence of `doc`'s design now
-/// ([`Document::placement_frame`] refuses them), and how many paths it has: none of none when it
-/// draws every body. Undo brings a deleted occurrence back with its id, so the paths stay saved.
-fn gone_sources(doc: &Document, view: &ResolvedView) -> (usize, usize) {
-    let paths = view.occurrences.value.as_deref().unwrap_or_default();
-    (paths.iter().filter(|path| doc.placement_frame(path).is_err()).count(), paths.len())
+/// A design as a view's saved occurrence paths are checked against it (#4892 gap 10): the paths it
+/// places now ([`Document::placements`], the walk [`shown`] already makes), walked the first time a
+/// view asks and shared by every clone. One read of a drawing keeps one for each session its views
+/// draw from ([`ViewSessions::design`]), and the sheet page's provider one for the design as it is, so
+/// a design is walked once per read and once per edit, then each path is one look-up.
+#[derive(Clone)]
+pub struct DesignPaths {
+    doc: Arc<Document>,
+    placed: Arc<OnceLock<Placed>>,
 }
 
-/// Whether every occurrence saved view `view` chose is gone from `doc`'s design.
-fn source_gone(doc: &Document, view: &ResolvedView) -> bool {
-    let (gone, of) = gone_sources(doc, view);
+/// The occurrence paths a design places, as far as its walk went.
+struct Placed {
+    paths: HashSet<Vec<u64>>,
+    /// The walk stopped at a limit ([`solidcraft_doc::MAX_PLACEMENTS`] placements, or a branch past
+    /// [`solidcraft_doc::MAX_PLACEMENT_DEPTH`] levels) before it reached every placement.
+    cut_short: bool,
+}
+
+impl DesignPaths {
+    /// `doc`'s, walked when first asked.
+    pub fn of(doc: &Arc<Document>) -> DesignPaths {
+        DesignPaths { doc: doc.clone(), placed: Arc::default() }
+    }
+
+    /// Whether it is `doc`'s: the same design, not one changed since.
+    pub fn is_of(&self, doc: &Arc<Document>) -> bool {
+        Arc::ptr_eq(&self.doc, doc)
+    }
+
+    /// Whether occurrence path `path` places nothing in the design now. `[]`, the design itself,
+    /// always does. A path a walk cut short didn't reach is unknown, not gone: a view of it keeps its
+    /// status and never reads lost, as a wrong "lost" is worse than none.
+    fn gone(&self, path: &[u64]) -> bool {
+        let placed = self.placed();
+        !path.is_empty() && !placed.paths.contains(path) && !placed.cut_short
+    }
+
+    /// Whether the walk stopped at a limit before it reached every placement.
+    #[cfg(test)]
+    pub(crate) fn cut_short(&self) -> bool {
+        self.placed().cut_short
+    }
+
+    /// The paths it places, walked the first time: the whole walk in one pass, or, when the design is
+    /// past the walk's limits, the paths [`Document::placements`] reaches, as the display does.
+    fn placed(&self) -> &Placed {
+        self.placed.get_or_init(|| {
+            #[cfg(test)]
+            walks::record();
+            let (placements, cut_short) = match self.doc.all_placements_within(0) {
+                Some(all) => (all, false),
+                None => (self.doc.placements(), true),
+            };
+            #[cfg(test)]
+            let (placements, cut_short) = walks::capped(placements, cut_short);
+            Placed { paths: placements.into_iter().map(|(_, path, _)| path).collect(), cut_short }
+        })
+    }
+}
+
+/// How many times [`DesignPaths`] walked a design on this thread, for tests: once for one read, and
+/// at most once for one edit. And a cap on the walk, so a test can stop it at its limit with a small
+/// design.
+#[cfg(test)]
+pub(crate) mod walks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WALKS: Cell<usize> = const { Cell::new(0) };
+        static CAP: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn record() {
+        WALKS.with(|w| w.set(w.get() + 1));
+    }
+
+    pub(crate) fn take() -> usize {
+        WALKS.with(|w| w.replace(0))
+    }
+
+    /// Walks on this thread stop after `cap` placements, the design's own first, as a walk past
+    /// `MAX_PLACEMENTS` stops; `None` lifts it.
+    pub(crate) fn cap(cap: Option<usize>) {
+        CAP.with(|c| c.set(cap));
+    }
+
+    /// `placements` stopped at the cap, and whether the walk was cut short.
+    pub(crate) fn capped<T>(mut placements: Vec<T>, cut_short: bool) -> (Vec<T>, bool) {
+        match CAP.with(Cell::get) {
+            Some(cap) if placements.len() > cap => {
+                placements.truncate(cap);
+                (placements, true)
+            }
+            _ => (placements, cut_short),
+        }
+    }
+}
+
+/// Saved view `view`'s `source` paths that place nothing in `design` now, and how many paths it has:
+/// none of none when it draws every body. Undo brings a deleted occurrence back with its id, so the
+/// paths stay saved.
+fn gone_sources(design: &DesignPaths, view: &ResolvedView) -> (usize, usize) {
+    let paths = view.occurrences.value.as_deref().unwrap_or_default();
+    (paths.iter().filter(|path| design.gone(path)).count(), paths.len())
+}
+
+/// Whether every occurrence saved view `view` chose is gone from `design`.
+fn source_gone(design: &DesignPaths, view: &ResolvedView) -> bool {
+    let (gone, of) = gone_sources(design, view);
     of > 0 && gone == of
 }
 
@@ -863,9 +977,10 @@ pub fn on_sheet_from(sessions: &mut ViewSessions, drawing: &Drawing, id: u64, cm
     }
     let centre = drawing.view_centre(id).map_err(|e| bad(cmd, e.to_string()))?;
     // Measured on the session it draws from, whose design says which of its occurrences are gone.
+    let design = sessions.design(&sessions.choice(&view));
     let measured = sessions.of(&view).and_then(|from| {
         let shown = shown(from);
-        measured(&from.doc, &shown, &view).map(|(set, e)| (e, shows(&set, &view.basis, &e, view.reference_shown_percent)))
+        measured(&design, &shown, &view).map(|(set, e)| (e, shows(&set, &view.basis, &e, view.reference_shown_percent)))
     });
     placed(&view, measured, centre, cmd)
 }

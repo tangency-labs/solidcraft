@@ -1414,7 +1414,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     let mut fitted = false;
     if view.settings.scale.is_none() {
         let room = Room::on(crate::drawing_view::sheet(&staged, sheet, BASE)?, BASE)?;
-        let measured = crate::drawing_view::measured(&s.doc, &shown, &resolved).ok();
+        let measured = crate::drawing_view::measured(&crate::drawing_view::DesignPaths::of(&s.doc), &shown, &resolved).ok();
         fitted = measured.is_some();
         view.settings.scale = Some(match measured {
             Some((set, extents)) => {

@@ -3613,6 +3613,67 @@ fn a_view_of_an_empty_part_is_a_placeholder_not_lost() {
     assert_eq!(status_of(&mut s).1.get(&view).map(String::as_str), Some("placeholder"));
 }
 
+/// Many views of one assembly check their chosen parts against it, and its occurrences are walked
+/// once for them all: once for a read of the sheet, and at most once for the sheet page after an
+/// edit, not once a view.
+#[test]
+fn the_views_of_a_sheet_walk_its_designs_occurrences_once() {
+    let (mut s, [first, second]) = two_cubes();
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    for x in [60, 140, 220, 300] {
+        let p = json!({"sheet": ids::encode(sheet), "scale": "1:1", "position_mm": [x, 150], "source": {"occurrences": [[first], [second]]}});
+        run(&mut s, "drawing.view.base", p);
+    }
+    settled(&mut s, sheet);
+    in_the_model(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    crate::drawing_view::walks::take();
+    let partly = "1 of the 2 occurrences it draws is no longer in the design";
+    let paged = settled(&mut s, sheet);
+    assert!(paged.views.len() == 4 && paged.views.iter().all(|v| v.why.as_deref() == Some(partly)), "{:?}", paged.views);
+    assert!(crate::drawing_view::walks::take() <= 1, "the sheet page, after the edit");
+    let read = built(&s, sheet);
+    assert!(read.views.iter().all(|v| v.why.as_deref() == Some(partly)), "{:?}", read.views);
+    assert_eq!(crate::drawing_view::walks::take(), 1, "one read of the sheet");
+}
+
+/// A walk of the design stopped at its limit never reached some placements, so a path it didn't
+/// find is unknown, not gone: a view of it keeps its status and is never lost, and no reason counts
+/// it. The limit here is a test cap of two placements, below the design's four.
+#[test]
+fn a_path_past_a_walk_cut_short_is_unknown_not_lost() {
+    let (mut s, [first, second]) = two_cubes();
+    nest(&mut s, 0);
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let mut views = Vec::new();
+    for (x, source) in [(60, json!([[first]])), (140, json!([[first], [second]])), (220, json!([[first]]))] {
+        let p = json!({"sheet": ids::encode(sheet), "scale": "1:1", "position_mm": [x, 150], "source": {"occurrences": source}});
+        views.push(ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap());
+    }
+    let (inside, both, empty) = (views[0], views[1], views[2]);
+    // The empty part's occurrence, written into the record: `drawing.view.edit` refuses a choice that
+    // draws nothing.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let at = d.views.iter().position(|v| v.id == empty).unwrap();
+    Arc::make_mut(&mut d.views[at]).settings.occurrences = Some(vec![vec![5000]].into());
+    s.doc_mut().put_drawing(Arc::new(d));
+    let view = |read: &SheetScene, id: u64| read.views.iter().find(|v| v.view == id).map(|v| (v.status.clone(), v.why.clone()));
+    // The design's own placement and the first cube's are walked; the second cube's and the empty
+    // part's are past the cap.
+    crate::drawing_view::walks::cap(Some(2));
+    assert!(crate::drawing_view::DesignPaths::of(&s.doc).cut_short(), "the walk stopped at the cap");
+    let read = built(&s, sheet);
+    assert_eq!(view(&read, inside), Some((Status::Drawn, None)), "inside the walk and there: current");
+    assert_eq!(view(&read, both), Some((Status::Drawn, None)), "the second cube, unknown, isn't counted as gone");
+    assert_eq!(view(&read, empty), Some((Status::Placeholder(Unmeasured::NothingChosen), None)), "unknown, so not lost");
+    crate::drawing_view::walks::cap(None);
+    assert!(!crate::drawing_view::DesignPaths::of(&s.doc).cut_short(), "the whole walk");
+    let read = built(&s, sheet);
+    assert_eq!(view(&read, empty), Some((Status::Placeholder(Unmeasured::NothingChosen), None)), "the empty part is there");
+    assert_eq!(view(&read, both), Some((Status::Drawn, None)));
+}
+
 /// An object of a scene with `[min, max]` as its box: a view's boundary, or another object's bounds.
 fn object_at(object: u64, kind: ObjectKind, min: [f64; 2], max: [f64; 2]) -> SheetObject {
     let b = Aabb2 { min: Vec2::from(min), max: Vec2::from(max) };
