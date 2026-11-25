@@ -430,7 +430,8 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     } else {
         rows.push(("Mass", crate::prefs::show_mass(app, number(total, "mass_g"))));
         if let Some(mass) = v["physical_override"]["mass"].as_f64() {
-            rows.push(("Mass override", format!("{mass:.3} kg")));
+            // The override is in kilograms; it shows as the Mass row does.
+            rows.push(("Mass override", crate::prefs::show_mass(app, mass * 1000.0)));
         }
         rows.push(("Volume", crate::prefs::show_mm(app, number(total, "volume_mm3"), 3)));
     }
@@ -650,6 +651,13 @@ mod tests {
             h.frames(2);
             assert!(h.widget(shown).is_some(), "{grams} g in {unit} at {decimals} places reads {shown}");
         }
+        // A component's mass override (kilograms) follows the same setting.
+        (h.app.preferences.mass_unit, h.app.preferences.mass_decimals) = ("g".into(), 1);
+        let mut overridden = measured(9420.0);
+        overridden["physical_override"] = json!({"mass": 2.5});
+        h.app.menu.props = Some(("Motor".into(), overridden));
+        h.frames(2);
+        assert!(h.widget("2500.0 g").is_some(), "the 2.5 kg override in grams");
         assert_eq!(crate::prefs::show_mass(&h.app, f64::NAN), "—", "a mass that isn't a number");
     }
 
