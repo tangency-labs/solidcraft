@@ -749,6 +749,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicks = crate::drawing_workspace::dimension::Clicks::of_frame(response.clicked(), response.double_clicked());
         crate::drawing_workspace::dimension::on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, clicks);
     }
+    let placing_balloon = owns_tools && crate::drawing_workspace::placing_balloon(app);
+    if placing_balloon && let Some(point) = on_paper {
+        // As the Dimension tool's: the second click of a double-click is not one of the tool's.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::balloon::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
     // With the tool in hand a double-click on a placed dimension's text edits it where it is, as
     // the sketch's Dimension tool does, and the tool stays in hand; anywhere else it changes nothing.
     if response.double_clicked()
@@ -757,7 +763,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing = placing || placing_note || placing_dimension || placing_balloon || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,
@@ -799,6 +805,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             ObjectKind::View => Some("view"),
             ObjectKind::Dimension => Some("dimension"),
             ObjectKind::Note => Some("note"),
+            ObjectKind::Balloon => Some("balloon"),
             ObjectKind::PartsList => Some("parts_list"),
             _ => None,
         };

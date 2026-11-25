@@ -1362,6 +1362,153 @@ fn dimension_tool_escape_drops_picks_then_the_tool() {
     assert!(!crate::drawing_workspace::placing_dimension(&h.app));
 }
 
+/// A plate 100 × 80 × 20 mm in component Part, placed once, seen face on in a 1:2 front view centred
+/// at (140, 180) on A3, with a parts list, in the Drawing workspace: on paper the plate's bottom edge
+/// is y = 175 from x = 115 to 165. The harness and Part's occurrence.
+fn ballooned_plate() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    let part = h.app.run("component.create", json!({"name": "Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape", "dpi": 300}})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
+    h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    (h, part)
+}
+
+/// The Balloon tool points a balloon at the part whose edge is clicked: the first click picks the
+/// edge, the next places the balloon there in one undo step, numbered by its part's row in the parts
+/// list. The tool stays in hand for the next one; Esc drops a pick first, then leaves the tool, as
+/// the Dimension tool's does.
+#[test]
+fn balloon_tool_points_a_balloon_at_the_part_clicked_and_stays_in_hand() {
+    let (mut h, part) = ballooned_plate();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.balloon"));
+    h.frames(4);
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Balloon");
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 125.0, 175.0);
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().balloons.is_empty(), "the first click picks the edge and places nothing");
+    assert!(crate::drawing_workspace::balloon::has_pick(&h.app));
+    click_paper(&mut h, 100.0, 150.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    assert_eq!(drawing.balloons.len(), 1, "the second click places one");
+    let balloon = drawing.balloons[0].clone();
+    assert_eq!(balloon.edge.path, [part], "it numbers the part whose edge was clicked");
+    assert_eq!(balloon.view, drawing.views[0].id);
+    let centre = drawing.view_centre(balloon.view).unwrap();
+    let [x, y] = balloon.at;
+    assert!((x - (100.0 - centre.x)).abs() < 1.0 && (y - (150.0 - centre.y)).abs() < 1.0, "its centre is where the click was: {:?}", balloon.at);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    let read = h.app.run("drawing.balloon.inspect", json!({"balloon": solidcraft_engine::doc::ids::encode(balloon.id)})).unwrap();
+    assert_eq!((&read["status"], &read["row_status"], &read["item"]), (&json!("ok"), &json!("ok"), &json!("1")), "{read}");
+    assert!(!crate::drawing_workspace::balloon::has_pick(&h.app), "the tool starts again");
+    assert!(crate::drawing_workspace::placing_balloon(&h.app), "and stays in hand for the next balloon");
+
+    click_paper(&mut h, 125.0, 175.0);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::balloon::has_pick(&h.app), "the first Esc drops the pick");
+    assert!(crate::drawing_workspace::placing_balloon(&h.app), "and keeps the tool");
+    click_paper(&mut h, 100.0, 120.0);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().balloons.len(), 1, "with no pick, a click on empty paper adds nothing");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::placing_balloon(&h.app), "the next Esc leaves the tool");
+}
+
+/// A balloon numbers a part placed as a component. On a body of the design itself the place is
+/// refused with the engine's reason on the status line, nothing is added and the pick is dropped.
+#[test]
+fn a_balloon_on_the_designs_own_body_is_refused_and_says_why() {
+    let (mut h, _) = plate_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.balloon"));
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 125.0, 175.0);
+    assert!(crate::drawing_workspace::balloon::has_pick(&h.app), "the plate's bottom edge is picked");
+    click_paper(&mut h, 100.0, 150.0);
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().balloons.is_empty(), "nothing is added");
+    assert_eq!(h.app.session.undo.len(), undo);
+    let said = h.app.status.clone().map(|(text, _, error)| (text, error));
+    assert!(said.as_ref().is_some_and(|(text, error)| *error && text.contains("placed as a component")), "{said:?}");
+    assert!(!crate::drawing_workspace::balloon::has_pick(&h.app), "the pick is dropped");
+    assert!(crate::drawing_workspace::placing_balloon(&h.app), "the tool stays in hand");
+}
+
+/// A balloon's panel: selecting the balloon alone shows it, with the number its parts list gives it.
+/// With two lists it reads none until one is chosen, and OK chooses it in one undo step. The menu's
+/// Edit Balloon opens the same panel, and Delete and Ctrl+Z take the balloon away and back, as for
+/// anything on the sheet.
+#[test]
+fn a_balloons_panel_shows_its_number_and_chooses_its_parts_list() {
+    use crate::drawing_workspace::balloon::number_shown;
+    let (mut h, part) = ballooned_plate();
+    let encode = solidcraft_engine::doc::ids::encode;
+    h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let lists: Vec<u64> = drawing
+        .tables
+        .iter()
+        .filter(|table| matches!(table.kind, solidcraft_engine::doc::drawing::table::Kind::PartsList(_)))
+        .map(|table| table.id)
+        .collect();
+    assert_eq!(lists.len(), 2);
+    // On the plate's bottom front edge, its centre at (140 - 40, 180 - 30) on paper.
+    let params = json!({"view": encode(drawing.views[0].id), "edge": {"point": [50, 0, 0], "path": [part]}, "at": [-40, -30]});
+    let added = h.app.run("drawing.balloon.add", params).unwrap();
+    let balloon = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let read = |h: &mut Harness| h.app.run("drawing.balloon.inspect", json!({"balloon": encode(balloon)})).unwrap();
+    let named = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon).map(|b| b.parts_list);
+    assert_eq!(read(&mut h)["row_status"], "no_list", "two lists: it reads none until it names one");
+
+    h.step(&json!({"click": on_screen(100.0, 150.0)})).unwrap();
+    h.frames(4);
+    assert!(crate::drawing_workspace::inspector_visible(&h.app), "the selected balloon's options show");
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Balloon");
+    assert_eq!(number_shown(&h.app), Some(None), "no number to show yet");
+    h.step(&json!({"click": {"handle": "drawing:balloon:parts_list"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Parts list 1 · Sheet 1"})).unwrap();
+    h.frames(2);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(named(&h), Some(lists.first().copied()), "OK names the list chosen");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert_eq!(read(&mut h)["item"], "1", "{}", read(&mut h));
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "OK closes the panel");
+
+    h.step(&json!({"click": on_screen(100.0, 150.0), "button": "right"})).unwrap();
+    h.frames(3);
+    let rows: Vec<String> = crate::context_menu::describe(&h.app)["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["label"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(&rows[..2], ["Edit Balloon", "Delete"], "{rows:?}");
+    crate::context_menu::pick(&mut h.app, "Edit Balloon").unwrap();
+    h.frames(3);
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Balloon", "Edit opens its options");
+    assert_eq!(number_shown(&h.app), Some(Some("1".to_owned())), "with its number");
+
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(4);
+    assert_eq!(named(&h), None, "Delete takes the selected balloon away");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(2);
+    assert_eq!(named(&h), Some(lists.first().copied()), "Ctrl+Z brings it back");
+}
+
 /// A dimension's record without its id: two placed alike have the same one.
 fn record_of(read: &Value) -> Value {
     let mut record = read["record"].clone();

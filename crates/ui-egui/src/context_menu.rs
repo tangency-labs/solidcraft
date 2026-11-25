@@ -1109,6 +1109,8 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
+        } else if drawing.balloons.by_id(*one).is_some() {
+            v.push(act("ui.drawingEdit", "Edit Balloon", "edit").with(object));
         }
     }
     if !chosen.is_empty() {

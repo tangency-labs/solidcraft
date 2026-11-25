@@ -116,10 +116,10 @@ pub(crate) struct Picked {
     body: String,
     of: Of,
     path: Vec<u64>,
-    shape: Shape,
+    pub(super) shape: Shape,
     /// Its stroke on paper, as the view drew it when it was picked: the draft ends with the
     /// revision, so it never outlives a moved view.
-    stroke: Vec<Seg2>,
+    pub(super) stroke: Vec<Seg2>,
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
@@ -224,7 +224,7 @@ impl Picked {
     }
 
     /// The edge, or the outline's face: both are named by the body, the index and the path.
-    fn edge(&self) -> Value {
+    pub(super) fn edge(&self) -> Value {
         json!({"body": self.body, "index": self.index(), "path": self.path})
     }
 
@@ -232,7 +232,7 @@ impl Picked {
         json!({"centre": {"body": self.body, "index": self.index()}, "path": self.path})
     }
 
-    fn is_outline(&self) -> bool {
+    pub(super) fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
     }
 
@@ -350,7 +350,8 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
 }
 
 /// The line under `point`, picked: on a drawn view, an edge of a body or the outline of its curved face.
-fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
+/// The Balloon tool picks its edge with it too.
+pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
     let Some(hit) = drawing_scene::line_at(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
     let of = match hit.source {
         Source::Edge { edge, .. } => Of::Edge(edge),
@@ -437,7 +438,7 @@ pub(crate) fn place_preview(app: &mut SolveApp) -> bool {
 }
 
 /// Paints a picked edge's stroke, so the picks show.
-fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
+pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
     let stroke = egui::Stroke::new(2.5, Tokens::get().accent);
     if let Shape::Straight([a, b]) = shape {
         painter.line_segment([at.screen(a), at.screen(b)], stroke);
@@ -450,8 +451,9 @@ fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]
 }
 
 /// The edge a click at `point` would pick, kept while the pointer rests there. None once the picks
-/// are complete, where a click places the dimension instead.
-fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
+/// are complete, where a click places the dimension instead. The Balloon tool shades its edge with it too:
+/// one tool is in hand at a time, so they share the one hover.
+pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
     if !more {
         app.drawing_workspace.dimension_hover = None;
         return None;

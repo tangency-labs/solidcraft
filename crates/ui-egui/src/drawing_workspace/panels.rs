@@ -33,6 +33,7 @@ pub(super) enum Tool {
     Dimension(Option<u64>),
     Note(Option<u64>),
     PartsList(Option<u64>),
+    Balloon(Option<u64>),
     Export,
     Detail,
 }
@@ -42,7 +43,7 @@ impl Tool {
     pub(super) fn object(self) -> Option<u64> {
         match self {
             Self::Base | Self::Projected | Self::Export | Self::Detail => None,
-            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::PartsList(object) => object,
+            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::PartsList(object) | Self::Balloon(object) => object,
         }
     }
 
@@ -55,6 +56,7 @@ impl Tool {
             "drawing.dimension" => Some(Self::Dimension(None)),
             "drawing.note" => Some(Self::Note(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
+            "drawing.balloon" => Some(Self::Balloon(None)),
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail),
             _ => None,
@@ -69,6 +71,7 @@ impl Tool {
             Self::Dimension(_) => tr!("ui.drawing_panel.dimension"),
             Self::Note(_) => tr!("ui.drawing_panel.note"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
+            Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
             Self::Export => tr!("ui.drawing_export.title"),
             Self::Detail => tr!("ui.drawing_detail.title"),
         }
@@ -138,7 +141,7 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Export | Tool::Detail => {}
+        Tool::Note(_) | Tool::Balloon(_) | Tool::Export | Tool::Detail => {}
         Tool::PartsList(table) => parts_list(ui, drawing, sheet, table, &app.session.doc.name),
     }
 }

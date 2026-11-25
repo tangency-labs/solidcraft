@@ -11,6 +11,7 @@ use crate::SolveApp;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use solidcraft_theme::Tokens;
 
+pub(crate) mod balloon;
 pub(crate) mod browser;
 pub(crate) mod detail;
 pub(crate) mod dimension;
@@ -39,6 +40,8 @@ pub struct State {
     dimension: Option<dimension::Draft>,
     dimension_hover: Option<dimension::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
+    balloon: Option<balloon::Draft>,
+    balloon_edit: Option<balloon::Edit>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
     shown_for: Option<u64>,
@@ -105,6 +108,8 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.dimension_hover = None;
         app.drawing_workspace.dimension_edit = None;
+        app.drawing_workspace.balloon = None;
+        app.drawing_workspace.balloon_edit = None;
         app.drawing_workspace.shown_for = None;
         app.drawing_workspace.selection_seen = None;
         app.drawing_workspace.add_sheet = None;
@@ -319,6 +324,16 @@ pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Dimension(None))
 }
 
+pub(crate) fn placing_balloon(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Balloon(None))
+}
+
+/// Drops the picks of the tool in hand, Dimension's or Balloon's, and keeps the tool: the first Esc, as
+/// in a sketch. Whether there were any.
+pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
+    dimension::clear_picks(app) || balloon::clear_picks(app)
+}
+
 /// The Drawing tool that does on a sheet what the sketch tool `command` does in a sketch, if
 /// there is one: it starts from that tool's key, so the key learnt in a sketch works here.
 pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
@@ -404,6 +419,8 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension = None;
     app.drawing_workspace.dimension_hover = None;
     app.drawing_workspace.dimension_edit = None;
+    app.drawing_workspace.balloon = None;
+    app.drawing_workspace.balloon_edit = None;
     app.drawing_workspace.shown_for = None;
     app.drawing_workspace.add_sheet = None;
     app.drawing_workspace.first_sheet = None;
@@ -422,7 +439,7 @@ pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
     close_panel(app)
 }
 
-/// The one view, dimension or note selected shows its options in the right panel, where a tool
+/// The one view, dimension, note or balloon selected shows its options in the right panel, where a tool
 /// shows its own, and they go when it is no longer the selection. A tool in hand, the sheet's
 /// settings or a panel opened another way stays as it is; the panel closed by hand stays closed
 /// until the selection changes.
@@ -446,18 +463,8 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     if ours {
         close_panel(app);
     }
-    let kind = one.and_then(|object| {
-        let drawing = app.session.drawing("drawing.inspect").ok()?;
-        if drawing.view(object).is_some() {
-            Some("view")
-        } else if drawing.dimension(object).is_some() {
-            Some("dimension")
-        } else if drawing.notes.by_id(object).is_some() {
-            Some("note")
-        } else {
-            None
-        }
-    });
+    // A parts list's options open from a double-click only.
+    let kind = one.and_then(|object| editable_kind(app.session.drawing("drawing.inspect").ok()?, object)).filter(|kind| *kind != "parts_list");
     if let (Some(object), Some(kind)) = (one, kind) {
         edit_object(app, kind, object);
         app.drawing_workspace.shown_for = Some(object);
@@ -518,6 +525,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.dimension" => "drawing.dimension.add",
         "drawing.note" => "drawing.note.add",
         "drawing.parts_list" => "drawing.table.add",
+        "drawing.balloon" => "drawing.balloon.add",
         command => command,
     };
     if !prepare_editor(app, command) {
@@ -571,18 +579,7 @@ pub(crate) fn hide_body_in_view(app: &mut SolveApp, view: u64, body: solidcraft_
 /// Edit object `object` of the open drawing, as a double-click on it at `at` does (the menu's Edit,
 /// with `at` where the menu was opened).
 pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
-    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return };
-    let kind = if drawing.view(object).is_some() {
-        "view"
-    } else if drawing.dimension(object).is_some() {
-        "dimension"
-    } else if drawing.notes.by_id(object).is_some() {
-        "note"
-    } else if drawing.tables.by_id(object).is_some() {
-        "parts_list"
-    } else {
-        return;
-    };
+    let Some(kind) = app.session.drawing("drawing.inspect").ok().and_then(|drawing| editable_kind(drawing, object)) else { return };
     // A dimension's or a note's text is edited where it is drawn; the menu has no pointer on it,
     // so the box opens where the menu was opened.
     // From a row of the browser there is no place on the sheet to put the box: its options open.
@@ -675,23 +672,35 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
     true
 }
 
+/// What `object` of `drawing` is, as [`edit_object`] names it: one whose options the panel shows. A
+/// table is named a parts list, as its options are.
+fn editable_kind(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64) -> Option<&'static str> {
+    if drawing.view(object).is_some() {
+        Some("view")
+    } else if drawing.dimension(object).is_some() {
+        Some("dimension")
+    } else if drawing.notes.by_id(object).is_some() {
+        Some("note")
+    } else if drawing.balloons.by_id(object).is_some() {
+        Some("balloon")
+    } else if drawing.tables.by_id(object).is_some() {
+        Some("parts_list")
+    } else {
+        None
+    }
+}
+
 pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
     let (command, receiver) = match kind {
         "view" => ("drawing.view.edit", "view"),
         "dimension" => ("drawing.dimension.edit", "dimension"),
         "note" => ("drawing.note.edit", "note"),
+        "balloon" => ("drawing.balloon.edit", "balloon"),
         "parts_list" => ("drawing.table.edit", "table"),
         _ => return,
     };
     let Ok(drawing) = app.session.drawing(command) else { return };
-    let exists = match kind {
-        "view" => drawing.view(object).is_some(),
-        "dimension" => drawing.dimension(object).is_some(),
-        "note" => drawing.notes.by_id(object).is_some(),
-        "parts_list" => drawing.tables.by_id(object).is_some(),
-        _ => false,
-    };
-    if !exists {
+    if editable_kind(drawing, object) != Some(kind) {
         return;
     }
     let params = serde_json::Value::Object(serde_json::Map::from_iter([
@@ -705,6 +714,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "view" => Tool::Edit(Some(object)),
         "dimension" => Tool::Dimension(Some(object)),
         "note" => Tool::Note(Some(object)),
+        "balloon" => Tool::Balloon(Some(object)),
         "parts_list" => Tool::PartsList(Some(object)),
         _ => return,
     };
@@ -1436,6 +1446,12 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         if panels::dimension_editor(app, ui, placed) {
             close_panel(app);
         }
+    } else if placing_balloon(app) {
+        balloon::panel(app, ui);
+    } else if let Some(Tool::Balloon(Some(placed))) = app.drawing_workspace.options {
+        if balloon::editor(app, ui, placed) {
+            close_panel(app);
+        }
     } else if let Some(tool) = app.drawing_workspace.options {
         panels::tool_body(app, ui, tool);
         if panels::footer(ui, tool) {
@@ -1993,6 +2009,7 @@ mod tests {
             ("DRAWING ANNOTATE", "drawing.dimension", Tool::Dimension(None)),
             ("DRAWING ANNOTATE", "drawing.note", Tool::Note(None)),
             ("DRAWING PARTS", "drawing.parts_list", Tool::PartsList(None)),
+            ("DRAWING PARTS", "drawing.balloon", Tool::Balloon(None)),
             ("DRAWING REVIEW", "drawing.export", Tool::Export),
         ] {
             close_panel(&mut h.app);
