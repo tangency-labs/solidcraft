@@ -569,7 +569,7 @@ pub enum CandidateResult {
 /// One of a chain's or a set's members as the model has it now.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MemberResult {
-    /// Model millimetres.
+    /// Model millimetres: an ordinate set's negative for a target before its origin.
     pub value: f64,
     pub text: String,
 }
@@ -611,7 +611,7 @@ pub struct DimensionResult {
     /// Why it failed, is lost or is unmeasurable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    /// What it reads: model millimetres, or degrees for an angle; a chain's overall, a set's farthest target.
+    /// What it reads: model millimetres, or degrees for an angle; a chain's overall, how far a set's farthest target is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
     /// Whether a measured line leaves the view's plane, so the view shows it shorter.

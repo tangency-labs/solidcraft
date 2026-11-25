@@ -720,7 +720,9 @@ fn a_set_edit_is_counted_before_any_target_is_looked_up() {
 /// x = 10, 30 and 60 (z = 15), read horizontally: 0, 10, 30 and 60, in target order, its value the
 /// farthest, below the box as a chain from the origin to its last target would be. A target in line with its origin reads 0, as the origin shows. It follows a model
 /// edit: the hole at 30 moved to 40 reads 40. It keeps a set's rules, with 1 to 64 targets, so its
-/// last target can't be taken out.
+/// last target can't be taken out. A target before its origin reads negative (#15539): from the
+/// hole at 30, the holes read -20, 0 and 30, and a set wholly before its origin reads negative too;
+/// a model edit that moves a target across its origin changes its sign.
 #[test]
 fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     let (mut s, view) = front_view();
@@ -746,10 +748,16 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     };
     assert_eq!(read(&set), ["0.00", "10.00", "30.00", "60.00"]);
     assert_eq!(set["record"]["offset_mm"], json!(-10.0), "{set}");
+    // From the middle hole, on the #13052 plate: the one before it reads negative, itself 0.
+    let middle = add(&mut s, view, json!({"ordinate": {"origin": h30, "targets": [h10, h30, h60], "direction": "horizontal"}}));
+    assert_eq!((middle["status"].as_str(), read(&middle)), (Some("ok"), vec!["-20.00".to_string(), "0.00".into(), "30.00".into()]), "{middle}");
+    let values = middle["members"].as_array().unwrap().iter().map(|m| m["value"].as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(values.iter().zip([-20.0, 0.0, 30.0]).all(|(v, x)| (v - x).abs() < 1e-9) && values.len() == 3, "{values:?}");
+    assert!((middle["value"].as_f64().unwrap() - 30.0).abs() < 1e-9, "how far the farthest is: {middle}");
     let id = set["dimension"].clone();
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "timeline.edit", json!({"feature": "H30", "set": {"base": [40, -1, 15]}}));
-    run(&mut s, "drawing.open", drawing);
+    run(&mut s, "drawing.open", drawing.clone());
     // Picked again: the edit may number the edges anew.
     let at = |s: &Session, x: f64| json!({"centre": {"body": "Box", "index": round_index(s, [x, 0.0, 15.0], 3.0)}});
     let (h10, h40, far) = (at(&s, 10.0), at(&s, 40.0), at(&s, 60.0));
@@ -775,18 +783,24 @@ fn an_ordinate_set_reads_each_hole_and_follows_a_model_edit() {
     for (p, why) in [
         (ordinate(&corner, json!([])), "an ordinate set has 1 to 64 targets"),
         (ordinate(&corner, Value::Array(vec![nowhere.clone(); 65])), "an ordinate set has 1 to 64 targets"),
-        // The line runs toward the target farthest from the origin, so a set with targets on both sides of
-        // its origin has one before it, whatever their order.
-        (ordinate(&h40, json!([h10, far])), "a target lies before its origin along the line"),
     ] {
         let e = refused(&mut s, p.clone());
         assert!(e.contains(why), "{p}: {e}");
     }
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    // Targets on both sides of its origin, whatever their order: the one before it reads negative.
+    assert_eq!(read(&run(&mut s, ADD, ordinate(&h40, json!([h10, far])))), ["-30.00", "20.00"]);
     // One target is a set: beside its origin's 0.
     assert_eq!(read(&run(&mut s, ADD, ordinate(&corner, json!([h10])))), ["10.00"]);
-    // Its line runs towards that target, whichever side of the origin it is on.
-    assert_eq!(read(&run(&mut s, ADD, ordinate(&far, json!([h10])))), ["50.00"]);
+    // Its line runs right whichever side the target is on: one before its origin reads negative.
+    let before_it = run(&mut s, ADD, ordinate(&far, json!([h40])));
+    assert_eq!(read(&before_it), ["-20.00"]);
+    // The hole at 40 moved past the one at 60 crosses its origin: it reads positive.
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.edit", json!({"feature": "H30", "set": {"base": [75, -1, 15]}}));
+    run(&mut s, "drawing.open", drawing);
+    let crossed = run(&mut s, INSPECT, json!({"dimension": before_it["dimension"]}));
+    assert_eq!((crossed["status"].as_str(), read(&crossed)), (Some("ok"), vec!["15.00".to_string()]), "{crossed}");
 }
 
 /// A model edit that moves a target before its origin, or into line with it, leaves the set in the

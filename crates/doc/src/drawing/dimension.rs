@@ -18,7 +18,8 @@
 //! - **Baseline** (W41, #13052): from one origin to each of its targets along one line, as the view
 //!   shows them, each dimension stacked above the last on paper, nearest first.
 //! - **Ordinate** (W41, #13052): the same distances, each shown as a number at the end of a leader
-//!   from its target, the origin's as 0, with no dimension lines.
+//!   from its target, the origin's as 0, with no dimension lines. A target before the origin reads
+//!   negative (#15539): the line runs right, or up when it is upright, as its layout runs it.
 //! - **Cylinder** (W20b): a whole cylinder's diameter between its two silhouettes, on a view that
 //!   doesn't look along its axis (a face, [`ModelFace`]).
 //! - **Sphere** (R2b): a sphere's size on any view (a face, [`ModelFace`]): SØ, its diameter, when
@@ -106,9 +107,13 @@ pub enum LabelKind {
 }
 
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
-/// `decimals`. The one rule for a dimension's text and a view's measurements.
+/// `decimals`. The one rule for a dimension's text and a view's measurements. A length that reads
+/// zero at those decimals reads `0`, never `-0`: an ordinate a hair before its origin is at it.
 pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> String {
-    let length = || length_number(value, units, decimals);
+    let length = || {
+        let number = length_number(value, units, decimals);
+        if number.parse::<f64>() == Ok(0.0) { length_number(0.0, units, decimals) } else { number }
+    };
     match kind {
         LabelKind::Length => length(),
         LabelKind::Angle => format!("{:.*}°", usize::from(decimals), value.to_degrees()),
@@ -611,8 +616,9 @@ pub struct Resolved {
     /// whether it is drawn as a diameter or a radius.
     pub label: Option<LabelKind>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its
-    /// order, each as it reads and its text: empty unless measured, and for other kinds. `measured`
-    /// is then the chain's overall, or the set's farthest target.
+    /// order, each as it reads and its text (an ordinate set's with a sign): empty unless measured,
+    /// and for other kinds. `measured` is then the chain's overall, or how far the set's farthest
+    /// target is.
     pub members: Vec<Member>,
     /// Every name it measures was found by exact history, each as one edge.
     pub exact: bool,
@@ -1088,7 +1094,7 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| length_number(m.value, units, d.decimals);
+        let length = |m: Measured| reading_label(LabelKind::Length, m.value, units, d.decimals);
         let number = measured.zip(label).map(|(m, kind)| reading_label(kind, m.value, units, d.decimals));
         let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
         Resolved {
@@ -1153,9 +1159,11 @@ impl<'a> Lookup<'a> {
                 let exact = found.iter().all(|(_, exact)| *exact);
                 let points: Vec<Vec3> = found.into_iter().map(|(p, _)| p).collect();
                 let (origin, targets) = points.split_first().ok_or_else(|| Status::Unmeasurable("a set has no origin".into()))?;
-                let set = measure::from_origin(basis, *origin, targets, *direction).map_err(unmeasurable)?;
-                // An ordinate shows a target in line with its origin as 0; a baseline set has no line for it.
                 let baseline = matches!(d.kind, DimensionKind::Baseline { .. });
+                // An ordinate set reads a target before its origin as negative, a baseline set refuses it.
+                let kind = if baseline { SetKind::Baseline } else { SetKind::Ordinate };
+                let set = measure::from_origin(basis, *origin, targets, *direction, kind).map_err(unmeasurable)?;
+                // An ordinate shows a target in line with its origin as 0; a baseline set has no line for it.
                 if baseline && set.members.iter().any(|m| m.value <= solidcraft_geom::EPS) {
                     return Err(Status::Unmeasurable("a target in line with its origin has no distance to dimension".into()));
                 }

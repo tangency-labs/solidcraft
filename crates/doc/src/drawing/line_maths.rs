@@ -33,10 +33,15 @@ impl LineCoords {
     /// its points are. A view's paper map only scales and shifts, so its plane's directions are
     /// paper's. None when there is no direction (an aligned line whose ends meet).
     pub fn forward(direction: LinearDirection, seen: Vec2) -> Option<LineCoords> {
-        let dir = measure::axis(direction, seen).ok()?;
+        measure::axis(direction, seen).ok().map(LineCoords::turned)
+    }
+
+    /// The line along unit `dir`, turned to run right, or up when it is upright: the one turn every
+    /// line on paper takes, so an ordinate set's positive side is the way its line runs.
+    pub fn turned(dir: Vec2) -> LineCoords {
         let forward = if dir.x.abs() > 1e-9 { dir.x > 0.0 } else { dir.y > 0.0 };
         let unit = if forward { dir } else { -dir };
-        Some(LineCoords { unit, normal: unit.perp() })
+        LineCoords { unit, normal: unit.perp() }
     }
 
     /// How far `p` is along the line, from the paper's origin.

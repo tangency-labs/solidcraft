@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::dimension::SetKind;
+use super::line_maths::LineCoords;
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::EPS;
 use solidcraft_geom::drawing_view::{Invalid, PARALLEL};
@@ -130,13 +132,19 @@ pub struct FromOrigin {
 }
 
 /// The distances from `origin` to each of `targets` (model points) on the view through `basis`,
-/// along one line as the view shows it, as a baseline or an ordinate set reads them. Projected, as
-/// a chain reads. The line is `direction` as [`linear`] takes it: aligned runs from the origin to
-/// the last target, and the others run toward the target farthest from the origin along them, so
-/// the targets' order doesn't change what the set reads. Targets come in any order and two may
-/// read the same; one before the origin along the line is refused, one in line with it reads 0,
-/// and a set whose targets are all in line with its origin is refused.
-pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: LinearDirection) -> Result<FromOrigin> {
+/// along one line as the view shows it, as a `set` of that kind reads them. Projected, as a chain
+/// reads. Targets come in any order and two may read the same; one in line with the origin reads 0,
+/// and a set whose targets are all in line with its origin is refused. The line is `direction` as
+/// [`linear`] takes it, aligned running from the origin to the last target:
+/// - a baseline set's other lines run toward the target farthest from the origin along them, so the
+///   targets' order doesn't change what it reads, and a target before the origin is refused: its
+///   members are lengths;
+/// - an ordinate set's line is turned to run right, or up when it is upright, as its paper layout
+///   runs it ([`LineCoords::turned`]), and a target before the origin reads negative (#15539), one in
+///   line with it 0, never -0.
+///
+/// The farthest is the target farthest from the origin either way, its value that distance.
+pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: LinearDirection, set: SetKind) -> Result<FromOrigin> {
     let Some(last) = targets.last() else { return Err(Invalid("a set has no targets")) };
     validate_plane(basis).map_err(|_| Invalid("a view's basis is finite and orthonormal"))?;
     let points = std::iter::once(&origin).chain(targets);
@@ -146,9 +154,10 @@ pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: Lin
         Vec2::new(d.dot(basis.x), d.dot(basis.y))
     };
     let axis = axis(direction, shown(*last))?;
-    let line = match direction {
-        LinearDirection::Aligned => axis,
-        _ => {
+    let line = match (set, direction) {
+        (SetKind::Ordinate, _) => LineCoords::turned(axis).unit,
+        (SetKind::Baseline, LinearDirection::Aligned) => axis,
+        (SetKind::Baseline, _) => {
             let far = targets.iter().map(|t| shown(*t).dot(axis)).fold(0.0, |a: f64, b| if b.abs() > a.abs() { b } else { a });
             require(far.abs() > EPS, "a set's targets all lie in line with its origin along the line")?;
             if far < 0.0 { -axis } else { axis }
@@ -159,11 +168,21 @@ pub fn from_origin(basis: &Plane, origin: Vec3, targets: &[Vec3], direction: Lin
         .map(|target| {
             let d = *target - origin;
             let value = shown(*target).dot(line);
-            require(value >= -EPS, "a target lies before its origin along the line")?;
-            Ok(Measured { value: value.max(0.0), foreshortened: out_of_plane(basis, d) })
+            let value = match set {
+                SetKind::Baseline => {
+                    require(value >= -EPS, "a target lies before its origin along the line")?;
+                    value.max(0.0)
+                }
+                // In line within noise is the origin's own place: 0, and never -0.
+                SetKind::Ordinate if value.abs() <= EPS => 0.0,
+                SetKind::Ordinate => value,
+            };
+            Ok(Measured { value, foreshortened: out_of_plane(basis, d) })
         })
         .collect::<Result<Vec<_>>>()?;
-    let farthest = members.iter().copied().reduce(|a, b| if b.value > a.value { b } else { a }).ok_or(Invalid("a set has no targets"))?;
+    let farthest = members.iter().map(|m| Measured { value: m.value.abs(), ..*m }).reduce(|a, b| if b.value > a.value { b } else { a });
+    let farthest = farthest.ok_or(Invalid("a set has no targets"))?;
+    require(farthest.value > 0.0, "a set's targets all lie in line with its origin along the line")?;
     Ok(FromOrigin { members, farthest })
 }
 

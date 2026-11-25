@@ -6,6 +6,7 @@ use solidcraft_geom::drawing_view::{NamedView, basis_looking};
 use AngleFrom::{Edge, ModelAxis};
 use LinearDirection::{Aligned, Along, Horizontal, Vertical};
 use Reading::{Projected, True};
+use SetKind::{Baseline, Ordinate};
 
 /// Paper x along X, y along Z.
 fn front() -> Plane {
@@ -200,36 +201,84 @@ fn a_set_reads_each_target_from_its_origin() {
     let values = |set: FromOrigin| set.members.iter().map(|m| m.value).collect::<Vec<_>>();
     let at = |x: f64, z: f64| Vec3::new(x, 0.0, z);
     let holes = [at(30.0, 15.0), at(10.0, 15.0), at(60.0, 15.0)];
-    let set = from_origin(&front(), Vec3::ZERO, &holes, Horizontal).unwrap();
+    let set = from_origin(&front(), Vec3::ZERO, &holes, Horizontal, Baseline).unwrap();
     assert_eq!(set.farthest, Measured { value: 60.0, foreshortened: false });
     assert_eq!(values(set), [30.0, 10.0, 60.0]);
     let column = [at(30.0, 5.0), at(30.0, 25.0), at(0.0, 40.0), at(60.0, 0.0)];
-    assert_eq!(values(from_origin(&front(), Vec3::ZERO, &column, Horizontal).unwrap()), [30.0, 30.0, 0.0, 60.0]);
+    assert_eq!(values(from_origin(&front(), Vec3::ZERO, &column, Horizontal, Baseline).unwrap()), [30.0, 30.0, 0.0, 60.0]);
     // From the right-hand end, the line runs left: the same distances.
-    let from_right = from_origin(&front(), at(60.0, 0.0), &[at(30.0, 15.0), at(0.0, 15.0)], Horizontal).unwrap();
+    let from_right = from_origin(&front(), at(60.0, 0.0), &[at(30.0, 15.0), at(0.0, 15.0)], Horizontal, Baseline).unwrap();
     assert_eq!(values(from_right), [30.0, 60.0]);
-    assert_eq!(values(from_origin(&front(), Vec3::ZERO, &[at(0.0, 30.0), at(0.0, 10.0)], Vertical).unwrap()), [30.0, 10.0]);
-    let slope = from_origin(&front(), Vec3::ZERO, &[at(3.0, 4.0), at(6.0, 8.0)], Aligned).unwrap();
+    assert_eq!(values(from_origin(&front(), Vec3::ZERO, &[at(0.0, 30.0), at(0.0, 10.0)], Vertical, Baseline).unwrap()), [30.0, 10.0]);
+    let slope = from_origin(&front(), Vec3::ZERO, &[at(3.0, 4.0), at(6.0, 8.0)], Aligned, Baseline).unwrap();
     assert!(values(slope).iter().zip([5.0, 10.0]).all(|(v, w)| close(*v, w)));
     // Aligned runs from the origin to the last target, whichever way the others lie.
-    assert_eq!(values(from_origin(&front(), Vec3::ZERO, &[at(10.0, 0.0), at(0.0, 10.0)], Aligned).unwrap()), [0.0, 10.0]);
-    let behind = from_origin(&front(), Vec3::ZERO, &[Vec3::new(10.0, 7.0, 0.0), at(20.0, 0.0)], Horizontal).unwrap();
+    assert_eq!(values(from_origin(&front(), Vec3::ZERO, &[at(10.0, 0.0), at(0.0, 10.0)], Aligned, Baseline).unwrap()), [0.0, 10.0]);
+    let behind = from_origin(&front(), Vec3::ZERO, &[Vec3::new(10.0, 7.0, 0.0), at(20.0, 0.0)], Horizontal, Baseline).unwrap();
     assert_eq!(behind.members.iter().map(|m| m.foreshortened).collect::<Vec<_>>(), [true, false]);
-    refused(from_origin(&front(), Vec3::ZERO, &[], Horizontal), "no targets");
-    refused(from_origin(&front(), Vec3::ZERO, &[at(-5.0, 0.0), at(20.0, 0.0)], Horizontal), "before its origin");
+    refused(from_origin(&front(), Vec3::ZERO, &[], Horizontal, Baseline), "no targets");
+    refused(from_origin(&front(), Vec3::ZERO, &[at(-5.0, 0.0), at(20.0, 0.0)], Horizontal, Baseline), "before its origin");
     // The line runs toward the farthest target, whatever the order: one in line with the origin
     // reads 0 wherever it comes, the origin itself among them, and noise on it changes nothing.
     let reads = |set: FromOrigin, want: [f64; 3]| values(set).iter().zip(want).all(|(v, w)| (v - w).abs() <= 1e-9);
     for in_line in [at(0.0, 5.0), Vec3::ZERO, at(-1e-12, 5.0), at(1e-12, 5.0)] {
         let left = [at(-10.0, 0.0), at(-20.0, 0.0), in_line];
-        assert!(reads(from_origin(&front(), Vec3::ZERO, &left, Horizontal).unwrap(), [10.0, 20.0, 0.0]), "{in_line:?} last");
+        assert!(reads(from_origin(&front(), Vec3::ZERO, &left, Horizontal, Baseline).unwrap(), [10.0, 20.0, 0.0]), "{in_line:?} last");
         let first = [in_line, at(-10.0, 0.0), at(-20.0, 0.0)];
-        assert!(reads(from_origin(&front(), Vec3::ZERO, &first, Horizontal).unwrap(), [0.0, 10.0, 20.0]), "{in_line:?} first");
+        assert!(reads(from_origin(&front(), Vec3::ZERO, &first, Horizontal, Baseline).unwrap(), [0.0, 10.0, 20.0]), "{in_line:?} first");
     }
-    refused(from_origin(&front(), Vec3::ZERO, &[at(0.0, 5.0), Vec3::ZERO], Horizontal), "all lie in line with its origin");
-    refused(from_origin(&front(), Vec3::ZERO, &[at(10.0, 0.0), Vec3::ZERO], Aligned), "one point in this view");
-    refused(from_origin(&front(), Vec3::ZERO, &[at(f64::NAN, 0.0), at(20.0, 0.0)], Horizontal), "model point");
-    refused(from_origin(&front(), Vec3::ZERO, &[at(10.0, 0.0)], Along(Vec2::ZERO)), "direction to measure along");
+    refused(from_origin(&front(), Vec3::ZERO, &[at(0.0, 5.0), Vec3::ZERO], Horizontal, Baseline), "all lie in line with its origin");
+    refused(from_origin(&front(), Vec3::ZERO, &[at(10.0, 0.0), Vec3::ZERO], Aligned, Baseline), "one point in this view");
+    refused(from_origin(&front(), Vec3::ZERO, &[at(f64::NAN, 0.0), at(20.0, 0.0)], Horizontal, Baseline), "model point");
+    refused(from_origin(&front(), Vec3::ZERO, &[at(10.0, 0.0)], Along(Vec2::ZERO), Baseline), "direction to measure along");
+}
+
+/// An ordinate set reads each target's distance with a sign (#15539): from the hole at x = 30, holes
+/// at 10, 30 and 60 read -20, 0 and 30, in any order, the farthest 30 away. Its line runs right, up,
+/// or along its direction turned so: a set wholly before its origin reads negative, one after it as
+/// a baseline set does. A target in line with the origin, or within noise of it, reads 0, never -0;
+/// a set whose targets are all in line with its origin is refused, and so is a hostile point.
+#[test]
+fn an_ordinate_set_reads_targets_before_its_origin_as_negative() {
+    let values = |set: &FromOrigin| set.members.iter().map(|m| m.value).collect::<Vec<_>>();
+    let at = |x: f64, z: f64| Vec3::new(x, 0.0, z);
+    let plate = from_origin(&front(), at(30.0, 15.0), &[at(10.0, 15.0), at(30.0, 15.0), at(60.0, 15.0)], Horizontal, Ordinate).unwrap();
+    assert_eq!(values(&plate), [-20.0, 0.0, 30.0]);
+    assert_eq!(plate.farthest, Measured { value: 30.0, foreshortened: false });
+    let shuffled = from_origin(&front(), at(30.0, 15.0), &[at(60.0, 15.0), at(10.0, 15.0)], Horizontal, Ordinate).unwrap();
+    assert_eq!(values(&shuffled), [30.0, -20.0]);
+    // The farther side decides nothing: the farthest is 50 away, before the origin.
+    let left_far = from_origin(&front(), at(40.0, 0.0), &[at(-10.0, 0.0), at(60.0, 0.0)], Horizontal, Ordinate).unwrap();
+    assert_eq!((values(&left_far), left_far.farthest.value), (vec![-50.0, 20.0], 50.0));
+    // Wholly before the origin, right or down of it: negative. After it: a baseline set's numbers.
+    assert_eq!(values(&from_origin(&front(), at(60.0, 0.0), &[at(30.0, 15.0), at(0.0, 15.0)], Horizontal, Ordinate).unwrap()), [-30.0, -60.0]);
+    assert_eq!(values(&from_origin(&front(), at(0.0, 30.0), &[at(0.0, 10.0)], Vertical, Ordinate).unwrap()), [-20.0]);
+    let after = [at(30.0, 15.0), at(10.0, 15.0), at(60.0, 15.0)];
+    assert_eq!(
+        values(&from_origin(&front(), Vec3::ZERO, &after, Horizontal, Ordinate).unwrap()),
+        values(&from_origin(&front(), Vec3::ZERO, &after, Horizontal, Baseline).unwrap())
+    );
+    // Along a direction pointing left, the line still runs right; aligned runs to the last target, turned.
+    assert_eq!(
+        values(&from_origin(&front(), Vec3::ZERO, &[at(-10.0, 0.0), at(20.0, 0.0)], Along(Vec2::new(-2.0, 0.0)), Ordinate).unwrap()),
+        [-10.0, 20.0]
+    );
+    let aligned = from_origin(&front(), Vec3::ZERO, &[at(3.0, 4.0), at(-6.0, -8.0)], Aligned, Ordinate).unwrap();
+    assert!(values(&aligned).iter().zip([5.0, -10.0]).all(|(v, w)| close(*v, w)), "{aligned:?}");
+    // At the origin, a hair either side of it, or a -0 coordinate: 0, with a plus sign.
+    for in_line in [Vec3::ZERO, at(0.0, 5.0), at(-1e-12, 5.0), at(1e-12, 5.0), Vec3::new(-0.0, 3.0, -0.0)] {
+        let set = from_origin(&front(), Vec3::ZERO, &[in_line, at(-20.0, 0.0)], Horizontal, Ordinate).unwrap();
+        assert!(set.members[0].value == 0.0 && set.members[0].value.is_sign_positive(), "{in_line:?}: {set:?}");
+    }
+    let tiny = from_origin(&front(), Vec3::ZERO, &[at(-1e-6, 0.0)], Horizontal, Ordinate).unwrap();
+    assert!(tiny.members[0].value < 0.0, "a micron before the origin is still before it: {tiny:?}");
+    let huge = from_origin(&front(), at(1e12, 0.0), &[at(-1e12, 0.0)], Horizontal, Ordinate).unwrap();
+    assert_eq!(values(&huge), [-2e12]);
+    refused(from_origin(&front(), Vec3::ZERO, &[], Horizontal, Ordinate), "no targets");
+    refused(from_origin(&front(), Vec3::ZERO, &[at(0.0, 5.0), Vec3::ZERO], Horizontal, Ordinate), "all lie in line with its origin");
+    refused(from_origin(&front(), Vec3::ZERO, &[at(10.0, 0.0), Vec3::ZERO], Aligned, Ordinate), "one point in this view");
+    refused(from_origin(&front(), Vec3::ZERO, &[at(f64::NAN, 0.0)], Horizontal, Ordinate), "model point");
+    refused(from_origin(&front(), Vec3::ZERO, &[at(10.0, 0.0)], Along(Vec2::ZERO), Ordinate), "direction to measure along");
 }
 
 /// A cylinder along X seen from the front has its silhouettes above and below its axis, and so does
@@ -395,10 +444,21 @@ fn measurements_seeded_never_panic_and_keep_their_rules() {
             }
         }
         for direction in [Horizontal, Vertical, Aligned, Along(along)] {
-            if let Ok(set) = from_origin(&basis, a, &[b, c, d], direction) {
+            let baseline = from_origin(&basis, a, &[b, c, d], direction, Baseline);
+            if let Ok(set) = &baseline {
                 sets += 1;
                 assert!(set.members.iter().all(|m| m.value.is_finite() && m.value >= 0.0), "case {case}: {set:?}");
                 assert!(set.members.iter().all(|m| m.value <= set.farthest.value) && set.members.contains(&set.farthest), "case {case}: {set:?}");
+            }
+            // An ordinate set reads the same distances with a sign, never -0, the farthest either way.
+            if let Ok(set) = from_origin(&basis, a, &[b, c, d], direction, Ordinate) {
+                assert!(set.members.iter().all(|m| m.value.is_finite() && (m.value != 0.0 || m.value.is_sign_positive())), "case {case}: {set:?}");
+                assert!(set.members.iter().all(|m| m.value.abs() <= set.farthest.value), "case {case}: {set:?}");
+                assert!(set.members.iter().any(|m| m.value.abs() == set.farthest.value), "case {case}: {set:?}");
+                if let Ok(unsigned) = &baseline {
+                    let same = set.members.iter().zip(&unsigned.members).all(|(m, u)| (m.value.abs() - u.value).abs() <= EPS);
+                    assert!(same, "case {case}: {set:?} against {unsigned:?}");
+                }
             }
         }
         for from in [AngleFrom::Horizontal, AngleFrom::Vertical, ModelAxis(c - d), Edge(c, d)] {
