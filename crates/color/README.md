@@ -9,7 +9,7 @@ through `srgb`, so a change to the rule is one change. Shaders can't call Rust a
 copies.
 
 Colours as text live here once too: `hex` reads and writes `#rrggbb` and `#rrggbbaa` for theme
-files, the colour field, 3MF files and appearance replies.
+files, the colour field, 3MF files, appearance replies and the colours commands take.
 
 ## API
 
