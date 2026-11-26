@@ -17,6 +17,7 @@ use solidcraft_engine::{
         table::{BALLOONED, Heading, Table},
     },
 };
+use solidcraft_kernel::points::point_distance;
 use solidcraft_theme::Tokens;
 
 use super::close_panel;
@@ -211,7 +212,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     }
 }
 
-/// The corner of `space` nearest `point`, if it is within `band`.
+/// The corner of `space` nearest `point`, if it is within `band`. The distance is the kernel's
+/// ([`point_distance`] in the sheet's plane); a point it refuses is near no corner.
 fn snap(space: Aabb2, point: Vec2, band: f64) -> Option<(Corner, Vec2)> {
     [
         (Corner::TopLeft, Vec2::new(space.min.x, space.max.y)),
@@ -220,7 +222,7 @@ fn snap(space: Aabb2, point: Vec2, band: f64) -> Option<(Corner, Vec2)> {
         (Corner::BottomRight, Vec2::new(space.max.x, space.min.y)),
     ]
     .into_iter()
-    .map(|(corner, at)| (corner, at, (at.x - point.x).hypot(at.y - point.y)))
+    .filter_map(|(corner, at)| Some((corner, at, point_distance([at.x, at.y, 0.0], [point.x, point.y, 0.0]).ok()?.value)))
     .filter(|(_, _, distance)| *distance <= band)
     .min_by(|a, b| a.2.total_cmp(&b.2))
     .map(|(corner, at, _)| (corner, at))
