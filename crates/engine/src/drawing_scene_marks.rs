@@ -300,10 +300,13 @@ pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64) -> Resul
 /// radial line through each hole that runs `overshoot` past it. Points and radii are paper mm.
 fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overshoot: f64) -> Result<Group> {
     let first = holes.first().ok_or_else(|| bad(CMD, "a centre circle has no holes"))?.0;
-    let round = solidcore_record::Seg2::Arc { center: centre, radius, start: (first - centre).angle(), sweep: std::f64::consts::TAU };
+    let start = solidcraft_kernel::planar::direction_angle([centre.x, centre.y], [first.x, first.y]);
+    let round = solidcore_record::Seg2::Arc { center: centre, radius, start, sweep: std::f64::consts::TAU };
     let mut items = vec![Item::Stroke { path: vec![round], closed: true, width_mm: WIDTH_MM, pattern: Some(chain(0.0)) }];
     for (at, hole) in holes {
-        let out = (*at - centre).normalized().ok_or_else(|| bad(CMD, "a hole of a centre circle sits at its centre"))? * *hole;
+        let unit = solidcraft_kernel::planar::unit_between([centre.x, centre.y], [at.x, at.y])
+            .ok_or_else(|| bad(CMD, "a hole of a centre circle sits at its centre"))?;
+        let out = Vec2::from(unit) * *hole;
         let line = drawing_centre_mark::centre_line(*at - out, *at + out, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
         items.push(stroke(line));
     }

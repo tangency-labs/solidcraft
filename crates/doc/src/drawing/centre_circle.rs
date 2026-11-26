@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::{affine, planar};
 
 use super::by_id::Record;
 use super::dimension::{Lookup, ModelEdge, Status, check_edge};
@@ -111,20 +112,24 @@ enum Off {
 fn circle_through(points: &[Vec2], tol: f64) -> std::result::Result<(Vec2, f64), Off> {
     let a = *points.first().ok_or(Off::Line)?;
     let farthest = |key: &dyn Fn(Vec2) -> f64| points.iter().copied().max_by(|p, q| key(*p).total_cmp(&key(*q))).ok_or(Off::Line);
-    let b = farthest(&|p| p.dist(a))? - a;
-    let along = b.normalized().ok_or(Off::Line)?;
-    let c = farthest(&|p| along.cross(p - a).abs())? - a;
-    let d = 2.0 * b.cross(c);
-    if along.cross(c).abs() <= tol || d == 0.0 {
+    let b = farthest(&|p| p.dist(a))?;
+    let along = planar::unit_between([a.x, a.y], [b.x, b.y]).ok_or(Off::Line)?;
+    let c = farthest(&|p| off_line(a, along, p).abs())?;
+    if off_line(a, along, c).abs() <= tol {
         return Err(Off::Line);
     }
-    // The circumcentre of 0, b and c, then moved back by a.
-    let u = Vec2::new(c.y * b.len2() - b.y * c.len2(), b.x * c.len2() - c.x * b.len2()) / d;
-    let (centre, radius) = (a + u, u.len());
+    let (centre, radius, _) = planar::three_point_circle([a.x, a.y], [b.x, b.y], [c.x, c.y]).ok_or(Off::Line)?;
+    let centre = Vec2::from(centre);
     match points.iter().map(|p| (p.dist(centre) - radius).abs()).enumerate().find(|(_, off)| !(*off <= tol)) {
         Some((i, off)) => Err(Off::Circle(i, off)),
         None => Ok((centre, radius)),
     }
+}
+
+/// How far `p` stands off the line through `a` along the unit `along`, positive on its left: the
+/// distance from `a` along the line's left normal.
+fn off_line(a: Vec2, along: [f64; 2], p: Vec2) -> f64 {
+    affine::distance_along([a.x, a.y, 0.0], [-along[1], along[0], 0.0], [p.x, p.y, 0.0])
 }
 
 /// Whether `holes` names one hole twice: the same edge of the same body, on the same occurrence.
