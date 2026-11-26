@@ -36,7 +36,8 @@ pub struct ButtonSize {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelSize {
     pub buttons: Vec<ButtonSize>,
-    /// The last button is the panel's gallery of small cells.
+    /// The last button is the small-icon ribbon's gallery, which stays while the large buttons go
+    /// to the drop-down. Off: any gallery is an ordinary last button, the first to go.
     pub gallery: bool,
 }
 
@@ -61,9 +62,9 @@ impl Plan {
         Self { fit: Fit::More, shown: 0, widths: Vec::new(), gallery: false }
     }
 
-    /// The gallery is on the toolbar: with at least one large button, or on its own.
+    /// The gallery is on the toolbar: with at least one large button, or on its own (`shown` 1).
     pub fn gallery_shown(&self) -> bool {
-        self.gallery && self.fit == Fit::Buttons && (self.shown >= 2 || self.widths.len() == 1)
+        self.gallery && self.fit == Fit::Buttons && self.shown >= 1
     }
 
     /// The widths of the buttons on the toolbar, in order (the gallery last).
@@ -177,8 +178,10 @@ fn shrink(panels: &[PanelSize], room: f32) -> Option<Vec<Plan>> {
         let pick = candidates().filter(|(_, p)| !p.gallery_shown() || p.shown > 2).max_by(most).or_else(|| candidates().max_by(most));
         let (i, _) = pick?;
         if let Some(p) = plans.get_mut(i) {
+            // The last large button goes before the gallery does: the gallery alone, then collapsed.
+            let gallery_alone = p.gallery && p.shown == 2 && p.widths.len() > 1;
             p.shown = p.shown.saturating_sub(1).max(1);
-            if p.shown == 1 {
+            if p.shown == 1 && !gallery_alone {
                 p.fit = Fit::Collapsed;
             }
         }
@@ -682,7 +685,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_rows: &mut dyn FnMut(
                 let width = gallery_width(g.cells.len(), labels, row.small_icons);
                 buttons.push(ButtonSize { width, min_width: width });
             }
-            PanelSize { buttons, gallery: !g.cells.is_empty() }
+            PanelSize { buttons, gallery: row.small_icons && !g.cells.is_empty() }
         })
         .collect();
     // The exit group follows the last group and always keeps its room, so it stays reachable at
@@ -722,7 +725,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_rows: &mut dyn FnMut(
         let button_widths = plan.visible();
         let drawn = if collapsed { 0 } else { button_widths.len() };
         // The gallery keeps its place while large buttons go to the drop-down.
-        let cells = !collapsed && plan.gallery_shown();
+        let cells = !collapsed && (plan.gallery_shown() || (!group.cells.is_empty() && drawn == plan.widths.len()));
         let large_drawn = drawn.saturating_sub(usize::from(cells));
         // Buttons narrower than the group's minimum width (a one-button group) are centred.
         let buttons_width = button_widths.iter().take(drawn).sum::<f32>() + drawn.saturating_sub(1) as f32 * BUTTON_GAP;

@@ -129,7 +129,7 @@ fn constraint_gallery_stays_fixed_and_hands_all_cells_to_the_menu_together() {
             ButtonSize { width: BUTTON_MAX_WIDTH, min_width: BUTTON_MIN_WIDTH },
             ButtonSize { width: GALLERY_WIDTH, min_width: GALLERY_WIDTH },
         ],
-        gallery: true,
+        gallery: false,
     }];
     let minimum = panel_width(&[BUTTON_MIN_WIDTH, GALLERY_WIDTH]) + PANEL_GAP;
     let narrow = fit(&panels, minimum);
@@ -137,6 +137,19 @@ fn constraint_gallery_stays_fixed_and_hands_all_cells_to_the_menu_together() {
     assert_eq!(narrow[0].widths, [BUTTON_MIN_WIDTH, GALLERY_WIDTH]);
     let collapsed = fit(&panels, minimum - 1.0);
     assert_eq!((collapsed[0].fit, collapsed[0].shown), (Fit::Collapsed, 1));
+}
+
+/// The standard ribbon's constraint gallery is the panel's last button, as before #6165: it goes
+/// to the drop-down before any large button does.
+#[test]
+fn standard_gallery_goes_before_the_large_buttons() {
+    let large = ButtonSize { width: BUTTON_MIN_WIDTH, min_width: BUTTON_MIN_WIDTH };
+    let gallery = ButtonSize { width: GALLERY_WIDTH, min_width: GALLERY_WIDTH };
+    let panels = vec![PanelSize { buttons: vec![large, large, large, gallery], gallery: false }];
+    let full = used(&panels.iter().map(Plan::full).collect::<Vec<_>>());
+    let short = fit(&panels, full - 1.0);
+    assert_eq!((short[0].shown, short[0].gallery_shown()), (3, false));
+    assert_eq!(short[0].visible(), [BUTTON_MIN_WIDTH; 3]);
 }
 
 /// #6165: a panel keeps its gallery and one large button while its other large buttons go to
@@ -160,7 +173,13 @@ fn galleries_stay_while_large_buttons_go_to_the_drop_down() {
     let tight = fit(&panels, room);
     assert_eq!((tight[0].shown, tight[0].gallery_shown()), (2, true));
     assert_eq!(tight[1].fit, Fit::Collapsed);
-    // Shorter still: the gallery goes, and the panel collapses.
+    // Shorter still: the last large button goes, and the gallery stays on its own.
+    let alone = fit(&panels, room - 1.0);
+    assert_eq!((alone[0].fit, alone[0].shown, alone[0].gallery_shown()), (Fit::Buttons, 1, true));
+    assert_eq!(alone[0].visible(), [width]);
+    // Narrower than the gallery: the panel collapses.
+    let room = panel_width(&[width]) + COLLAPSED_WIDTH + 2.0 * PANEL_GAP;
+    assert_eq!(fit(&panels, room)[0].fit, Fit::Buttons);
     assert_eq!(fit(&panels, room - 1.0)[0].fit, Fit::Collapsed);
 }
 

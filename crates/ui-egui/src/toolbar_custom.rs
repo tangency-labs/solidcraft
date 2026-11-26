@@ -59,7 +59,8 @@ impl ToolbarCustom {
     }
 
     pub fn prefs(&self) -> Value {
-        let mut value = json!({"version": 4, "panels": self.panels, "small": self.small, "quick_access": self.quick_access, "app_bar": self.app_bar.to_value()});
+        let mut value =
+            json!({"version": 4, "panels": self.panels, "small": self.small, "quick_access": self.quick_access, "app_bar": self.app_bar.to_value()});
         if let Some(object) = value.as_object_mut() {
             for (key, value) in &self.extra {
                 object.entry(key.clone()).or_insert_with(|| value.clone());
@@ -75,7 +76,8 @@ impl ToolbarCustom {
             .into_iter()
             .flatten()
             .filter(|(key, value)| {
-                !matches!(key.as_str(), "version" | "panels" | "small" | "gallery_buttons" | "quick_access" | "app_bar") && (current || !value.is_array())
+                !matches!(key.as_str(), "version" | "panels" | "small" | "gallery_buttons" | "quick_access" | "app_bar")
+                    && (current || !value.is_array())
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
@@ -276,7 +278,9 @@ pub fn buttons(app: &SolveApp, tab: &str, panel: &str, cmds: &[&'static CommandS
             let mut out: Vec<_> = cmds.iter().take(promoted).copied().collect();
             if app.preferences.ribbon_small_icons {
                 for c in crate::workspace::grid(tab, panel, true).iter().filter_map(|id| solidcraft_engine::find_command(id)) {
-                    if !out.iter().any(|o| o.id == c.id) {
+                    // Construction-line commands stay hidden while their preference is off, as in `cmds`.
+                    let hidden = !app.preferences.sketch_construction_lines && solidcraft_engine::cmd::construction_line_mode(c.id).is_some();
+                    if !hidden && !out.iter().any(|o| o.id == c.id) {
                         out.push(c);
                     }
                 }
@@ -296,11 +300,13 @@ pub fn gallery_cells(app: &SolveApp, tab: &str, panel: &str, shown: &[&'static C
     cells
 }
 
-/// Show a command's button small (a gallery cell) or large on a tab.
+/// Show a command's button small (a gallery cell) or large on a tab, against the default of the
+/// panel it is on now (its home panel when it is not on the toolbar).
 pub fn set_small(app: &mut SolveApp, tab: &str, id: &str, small: bool) {
     let k = format!("{WORKSPACE}/{tab}/{id}");
     let (small_icons, pinned) = (app.preferences.ribbon_small_icons, app.preferences.pinned_constraints_in_grid);
-    let default = home_panel(tab, id).is_some_and(|panel| small_by_default(tab, panel, id, small_icons, pinned));
+    let panel = pinned_on(app, tab, id).or_else(|| home_panel(app, tab, id));
+    let default = panel.is_some_and(|panel| small_by_default(tab, panel, id, small_icons, pinned));
     if small == default {
         app.toolbar_custom.small.remove(&k);
     } else {
@@ -414,9 +420,6 @@ pub fn reorder(app: &mut SolveApp, tab: &str, id: &str, panel: &str, before: Opt
     // becomes a full-size button.
     let into_gallery = before.is_some_and(|b| in_gallery(app, tab, panel, b));
     let from_gallery = pinned_on(app, tab, id).is_some_and(|from| in_gallery(app, tab, from, id));
-    if into_gallery || from_gallery {
-        set_small(app, tab, id, into_gallery);
-    }
     if let Some(from) = pinned_on(app, tab, id) {
         let mut ids = own(app, tab, from);
         ids.retain(|x| x != id);
@@ -427,6 +430,10 @@ pub fn reorder(app: &mut SolveApp, tab: &str, id: &str, panel: &str, before: Opt
     let at = before.and_then(|b| ids.iter().position(|x| x == b)).unwrap_or(ids.len());
     ids.insert(at, id.to_string());
     app.toolbar_custom.panels.insert(key(tab, panel), ids);
+    // After the move, so the size is measured against the panel it was dropped on.
+    if into_gallery || from_gallery {
+        set_small(app, tab, id, into_gallery);
+    }
 }
 
 /// The pin icon of a drop-down row: pin the command, or remove it when it is pinned.
