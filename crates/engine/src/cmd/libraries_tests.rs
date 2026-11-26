@@ -968,3 +968,74 @@ fn library_apply_and_material_assign_copy_a_material_by_one_rule() {
     assert!(from_file.origin.is_none() && from_library.origin.is_some());
     assert_eq!(solidcraft_doc::UserMaterial { origin: None, ..from_library }, from_file);
 }
+
+/// `library.entry.favorite` checks a star and echoes it for the app: only an entry the session's
+/// libraries can use is starred, any star can go, and at most 256 material entries are starred. An
+/// appearance's star carries its look, as `appearance.favorite` gives it. `library.entry.list`
+/// marks a starred material entry. Nothing in the design changes.
+#[test]
+fn library_entry_favorite_checks_a_star_and_echoes_it() {
+    use solidcraft_io::library::{MAX_FAVORITES, Picks};
+    let mut shop = shop("sc-picks-favorite");
+    let (steel, blue) = (shop.steel["entry"].clone(), shop.blue["entry"].clone());
+    let s = &mut shop.s;
+    let doc = Arc::clone(&s.doc);
+    let starred = s.execute("library.entry.favorite", &json!({"entry": steel, "favorite": true})).unwrap();
+    assert_eq!(starred, json!({"entry": steel, "kind": "material", "favorite": true}));
+    let look = s.execute("library.entry.favorite", &json!({"entry": blue, "favorite": true})).unwrap();
+    let favorite_look = s.execute("appearance.favorite", &json!({"look": {"name": "Shop blue", "color": [20, 40, 200]}, "favorite": true})).unwrap();
+    assert_eq!((&look["kind"], &look["look"]), (&json!("appearance"), &favorite_look["look"]), "the Appearance panel's own star, by its look");
+    let gone = s.execute("library.entry.favorite", &json!({"entry": "user.gone/material-x", "favorite": false})).unwrap();
+    assert_eq!(gone, json!({"entry": "user.gone/material-x", "kind": null, "favorite": false}), "any star can go");
+    for (p, why) in [
+        (json!({"entry": "user.gone/material-x", "favorite": true}), "can't be starred"),
+        (json!({"entry": "user.shop/material-nothing", "favorite": true}), "can't be starred"),
+        (json!({"entry": "Shop steel", "favorite": true}), "<library id>/<entry id>"),
+        (json!({"entry": steel}), "favorite"),
+    ] {
+        let e = s.execute("library.entry.favorite", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    let full = (0..MAX_FAVORITES).map(|i| format!("user.shop/material-{i}")).collect();
+    s.library_picks = Arc::new(Picks { favorites: full, ..Default::default() });
+    let e = s.execute("library.entry.favorite", &json!({"entry": steel, "favorite": true})).unwrap_err().to_string();
+    assert!(e.contains("at most 256"), "{e}");
+    assert!(s.execute("library.entry.favorite", &json!({"entry": blue, "favorite": true})).is_ok(), "a look's star is the Render library's");
+    assert!(Arc::ptr_eq(&doc, &s.doc), "a star changes nothing in the design");
+
+    s.library_picks = Arc::new(Picks { favorites: [steel.as_str().unwrap().to_string()].into(), ..Default::default() });
+    let listed = s.execute("library.entry.list", &json!({"library": "user.shop"})).unwrap();
+    let marked: Vec<(Value, Value)> = listed["entries"].as_array().unwrap().iter().map(|e| (e["id"].clone(), e["favorite"].clone())).collect();
+    assert!(marked.contains(&(steel.clone(), json!(true))) && marked.contains(&(blue.clone(), Value::Null)), "{marked:?}");
+}
+
+/// `library.entry.picks` lists every kept pick with whether it can be used now, the same words as
+/// `library.entry.status`: one whose place is gone, whose entry was removed or whose library is
+/// still being read is listed with why, never left out.
+#[test]
+fn library_entry_picks_lists_every_pick_with_its_state() {
+    use solidcraft_io::library::{Picks, Place, PlaceRow};
+    let mut shop = shop("sc-picks-list");
+    let (steel, blue, folder) = (shop.steel.clone(), shop.blue.clone(), shop.folder.clone());
+    let s = &mut shop.s;
+    let id = |v: &Value| v["entry"].as_str().unwrap().to_string();
+    let favorites = [id(&steel), "user.gone/material-x".to_string()].into();
+    let recent = [id(&blue), id(&steel)].into();
+    s.library_picks = Arc::new(Picks { favorites, recent });
+    let state = |p: &Value| (p["entry"].clone(), p["state"].clone());
+    let picks = s.execute("library.entry.picks", &json!({})).unwrap();
+    let favorites: Vec<_> = picks["favorites"].as_array().unwrap().iter().map(state).collect();
+    assert_eq!(favorites, [(json!("user.gone/material-x"), json!("library_not_listed")), (steel["entry"].clone(), json!("usable"))]);
+    assert_eq!((&picks["favorites"][1]["kind"], &picks["favorites"][1]["name"]), (&json!("material"), &json!("Shop steel")));
+    assert!(picks["favorites"][0]["why"].is_string(), "{picks}");
+    assert_eq!(picks["recent"][0]["entry"], blue["entry"], "newest first");
+
+    s.execute("library.entry.remove", &json!({"entry": steel["entry"], "revision": steel["revision"]})).unwrap();
+    let picks = s.execute("library.entry.picks", &json!({})).unwrap();
+    assert_eq!(picks["favorites"][1]["state"], json!("entry_missing"));
+    s.libraries = Arc::clone(&with_places(vec![PlaceRow { place: Place::Library(folder), read_only: false }]).libraries);
+    let picks = s.execute("library.entry.picks", &json!({})).unwrap();
+    let recent: Vec<_> = picks["recent"].as_array().unwrap().iter().map(state).collect();
+    assert_eq!(recent, [(blue["entry"].clone(), json!("library_unavailable")), (steel["entry"].clone(), json!("library_unavailable"))]);
+    assert!(s.execute("library.entry.picks", &json!({"extra": 1})).is_err());
+}

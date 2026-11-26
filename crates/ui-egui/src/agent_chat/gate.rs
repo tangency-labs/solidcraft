@@ -159,6 +159,7 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.tools"
                 | "doc.info"
                 | "library.entry.status"
+                | "library.entry.picks"
         )
 }
 
@@ -516,6 +517,7 @@ mod tests {
         assert_eq!(exec("library.entry.list", json!({"library": "user.shop"})), Verdict::Run { change: false });
         // Comparing the design's copies with their entries, and updating them, write no library.
         assert_eq!(exec("library.entry.status", json!({})), Verdict::Run { change: false });
+        assert_eq!(exec("library.entry.picks", json!({})), Verdict::Run { change: false });
         assert_eq!(exec("library.entry.update", json!({"all": true})), Verdict::Run { change: true });
     }
 

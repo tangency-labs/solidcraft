@@ -6,16 +6,17 @@
 use super::CommandSpec;
 use crate::schema::libraries::{
     LibraryApplied, LibraryApplyParams, LibraryCopiesStatus, LibraryCopiesUpdated, LibraryCreateParams, LibraryEntriesListed, LibraryEntryAddParams,
-    LibraryEntryCopyParams, LibraryEntryEditParams, LibraryEntryListParams, LibraryEntryRemoveParams, LibraryEntryStatusParams,
-    LibraryEntryUpdateParams, LibraryExportParams, LibraryExported, LibraryInspectParams, LibraryInspected, LibraryPlaceChange,
-    LibraryPlacesAddParams, LibraryPlacesListParams, LibraryPlacesListed, LibraryPlacesRefreshParams, LibraryPlacesRefreshed,
-    LibraryPlacesRemoveParams, LibraryPlacesSetParams, LibraryTargets, LibraryWritten, ListedEntry, ListedLibrary, ListedPlace,
+    LibraryEntryCopyParams, LibraryEntryEditParams, LibraryEntryFavoriteParams, LibraryEntryFavorited, LibraryEntryListParams,
+    LibraryEntryPicksParams, LibraryEntryRemoveParams, LibraryEntryStatusParams, LibraryEntryUpdateParams, LibraryExportParams, LibraryExported,
+    LibraryInspectParams, LibraryInspected, LibraryPick, LibraryPicksListed, LibraryPlaceChange, LibraryPlacesAddParams, LibraryPlacesListParams,
+    LibraryPlacesListed, LibraryPlacesRefreshParams, LibraryPlacesRefreshed, LibraryPlacesRemoveParams, LibraryPlacesSetParams, LibraryTargets,
+    LibraryWritten, ListedEntry, ListedLibrary, ListedPlace,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session, params::bad};
 use serde_json::{Value, json};
 use solidcraft_io::catalog::{Catalog, Definition};
-use solidcraft_io::library::{self, Libraries, Library, Place, PlaceEdit, PlaceRow, RowState, Scanned, Status};
+use solidcraft_io::library::{self, Libraries, Library, Located, Place, PlaceEdit, PlaceRow, RowState, Scanned, Status};
 use solidcraft_io::vfs::{self, Remote};
 
 const INSPECT_CONTRACT: TypedContract<LibraryInspectParams> = TypedContract::new();
@@ -34,6 +35,8 @@ const ENTRY_REMOVE_CONTRACT: TypedContract<LibraryEntryRemoveParams> = TypedCont
 const ENTRY_COPY_CONTRACT: TypedContract<LibraryEntryCopyParams> = TypedContract::new();
 const ENTRY_STATUS_CONTRACT: TypedContract<LibraryEntryStatusParams> = TypedContract::new();
 const ENTRY_UPDATE_CONTRACT: TypedContract<LibraryEntryUpdateParams> = TypedContract::new();
+const ENTRY_FAVORITE_CONTRACT: TypedContract<LibraryEntryFavoriteParams> = TypedContract::new();
+const ENTRY_PICKS_CONTRACT: TypedContract<LibraryEntryPicksParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("library.inspect", "Inspect Local Library", crate::checked!("library.inspect", inspect)).icon("inspect").noundo().doc_only()
@@ -96,10 +99,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ENTRY_STATUS_CONTRACT)
         .output(output_schema_for::<LibraryCopiesStatus>)
         .params("materials?: [design material names], looks? (default: true without materials) → copies: [{kind, name, targets?, entry, revision, state, changed_here_too?, current_revision?, why?}], each design material and look copied from a library (material.assign / appearance.assign with entry); state up_to_date | changed_here | out_of_date | entry_missing | library_unavailable | library_not_listed | receipt_damaged; reads no files"),
-    CommandSpec::new("library.entry.update", "Update from Library", crate::checked!("library.entry.update", super::library_copy::update)).icon("refresh").enabled(super::not_in_sketch)
+    CommandSpec::new("library.entry.update", "Update from Library", crate::checked!("library.entry.update", super::library_copy::update)).icon("update").enabled(super::not_in_sketch)
         .contract(&ENTRY_UPDATE_CONTRACT)
         .output(output_schema_for::<LibraryCopiesUpdated>)
         .params("materials?: [design material names], looks?: [entry ids], all?: bool, discard_changes? false: each copy takes its entry's current values and receipt in one undo step; names, bodies and uses stay; a copy changed in this design needs discard_changes; one whose entry can't be used is refused with why"),
+    CommandSpec::new("library.entry.favorite", "Star Library Entry", crate::checked!("library.entry.favorite", entry_favorite)).icon("star").noundo().doc_only()
+        .contract(&ENTRY_FAVORITE_CONTRACT)
+        .output(output_schema_for::<LibraryEntryFavorited>)
+        .params("entry: id, favorite: bool → entry, kind, favorite, look? (an appearance's, as appearance.favorite gives it); only a usable entry is starred, any star can go; at most 256 material stars; the app keeps them (a material's in library_favorites, an appearance's in render_library_favorites); no document change"),
+    CommandSpec::new("library.entry.picks", "List Starred and Recent Library Entries", crate::checked!("library.entry.picks", entry_picks)).icon("list").noundo().doc_only()
+        .contract(&ENTRY_PICKS_CONTRACT)
+        .output(output_schema_for::<LibraryPicksListed>)
+        .params("→ favorites: [{entry, kind, name, state, why}] (starred material entries), recent: [...] (entries copied into a design, newest first); state usable | entry_missing | library_unavailable | library_not_listed; none is left out; reads no files"),
 ];
 
 impl LibraryTargets {
@@ -393,11 +404,62 @@ fn entry_list(s: &mut Session, p: &Value) -> Result<Value> {
                 name: entry.map(|e| e.definition.name().to_string()),
                 file: listed.file(),
                 why: listed.entry().err().map(ToString::to_string),
+                favorite: entry.is_some_and(|e| matches!(e.definition, Definition::Material(_)) && s.library_picks.favorites.contains(&e.id)),
             }
         })
         .collect();
     let available = *status == Status::Available;
     reply(cmd, LibraryEntriesListed { library: request.library, available, why: unavailable(status), entries, param_warnings: Vec::new() })
+}
+
+/// Checks a star and echoes it; the app keeps it. An appearance's star is the Render library's, by
+/// its look, so the reply carries the look as `appearance.favorite` gives it.
+fn entry_favorite(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.entry.favorite";
+    let request: LibraryEntryFavoriteParams = parse(cmd, p)?;
+    super::library_copy::entry_id(cmd, &request.entry)?;
+    let entry = match s.libraries.locate(&request.entry) {
+        Located::Usable(entry) => Some(entry),
+        _ if !request.favorite => None,
+        other => {
+            let why = super::library_copy::located(&other).1.unwrap_or_default();
+            return Err(bad(cmd, format!("library entry {} can't be starred: {why}", request.entry)));
+        }
+    };
+    let look = match entry.map(|e| &e.definition) {
+        Some(Definition::Appearance(look)) => Some(super::inspect::look_json(&look.to_look())),
+        _ => None,
+    };
+    let starred = &s.library_picks.favorites;
+    if request.favorite && look.is_none() && !starred.contains(&request.entry) && starred.len() >= library::MAX_FAVORITES {
+        return Err(bad(cmd, format!("at most {} library entries are starred; take a star away first", library::MAX_FAVORITES)));
+    }
+    let kind = entry.map(|e| library::Kind::of(&e.definition).name().to_string());
+    reply(cmd, LibraryEntryFavorited { entry: request.entry, kind, favorite: request.favorite, look, param_warnings: Vec::new() })
+}
+
+/// The user's picks as the session holds them, each with whether it can be used now.
+fn entry_picks(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.entry.picks";
+    let _: LibraryEntryPicksParams = parse(cmd, p)?;
+    let pick = |id: &String| {
+        let found = s.libraries.locate(id);
+        let (state, why) = super::library_copy::located(&found);
+        let entry = match found {
+            Located::Usable(entry) => Some(entry),
+            _ => None,
+        };
+        LibraryPick {
+            entry: id.clone(),
+            kind: entry.map(|e| library::Kind::of(&e.definition).name().to_string()),
+            name: entry.map(|e| e.definition.name().to_string()),
+            state: state.into(),
+            why,
+        }
+    };
+    let favorites = s.library_picks.favorites.iter().map(pick).collect();
+    let recent = s.library_picks.recent.iter().map(pick).collect();
+    reply(cmd, LibraryPicksListed { favorites, recent, param_warnings: Vec::new() })
 }
 
 fn entry_add(s: &mut Session, p: &Value) -> Result<Value> {

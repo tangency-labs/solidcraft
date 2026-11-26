@@ -12,7 +12,7 @@
 //! stays in its library's list as refused with its reason.
 use crate::catalog::{Definition, Entry, LibraryLook, LibraryMaterial, Provenance, identifier, text};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::ErrorKind;
 use std::sync::Arc;
 
@@ -65,6 +65,38 @@ pub enum Place {
 
 /// The most places a user's list holds, My Library apart.
 pub const MAX_PLACES: usize = 64;
+
+/// The most material entries a user stars, and the most copies kept as recent: the Render
+/// library's own caps for its favourites and recents.
+pub const MAX_FAVORITES: usize = 256;
+pub const MAX_RECENT: usize = 32;
+
+/// The user's library picks (#12982), by qualified entry id, across every library: the material
+/// entries starred, and the entries copied into a design (either kind), newest first. The app
+/// keeps them in its preferences and gives every session this value; without the app there are
+/// none. A starred appearance entry is one of the Render library's favourites instead, by its look,
+/// so the Appearance panel and the Render library show one list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picks {
+    pub favorites: BTreeSet<String>,
+    pub recent: VecDeque<String>,
+}
+
+impl Picks {
+    /// Whether `id` can be kept as a pick: a qualified entry id, `<library id>/<entry id>`. An entry
+    /// that can't be read today stays kept: its place may only be offline.
+    pub fn keeps(id: &str) -> bool {
+        solidcraft_doc::library_origin::entry_parts(id).is_some()
+    }
+    /// `id` was copied into a design just now: it goes first, once, and the oldest past the cap go.
+    pub fn copied(recent: &mut VecDeque<String>, id: &str) {
+        if Self::keeps(id) {
+            recent.retain(|old| old != id);
+            recent.push_front(id.to_string());
+            recent.truncate(MAX_RECENT);
+        }
+    }
+}
 
 /// Why `path` can't be a place's folder, from its text alone: a place is a whole folder path, on
 /// this computer or a network share, never empty, relative (read from wherever SolidCraft started)
@@ -245,7 +277,8 @@ impl Kind {
             Self::Appearance => "appearances",
         }
     }
-    fn of(definition: &Definition) -> Self {
+    /// The kind of an entry with `definition`.
+    pub fn of(definition: &Definition) -> Self {
         match definition {
             Definition::Material(_) => Self::Material,
             Definition::Appearance(_) => Self::Appearance,

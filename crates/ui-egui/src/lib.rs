@@ -143,6 +143,7 @@ mod kit_gallery_tests;
 #[cfg(test)]
 mod kit_host_tests;
 mod length_input;
+mod library_picks;
 mod library_places;
 #[cfg(test)]
 mod library_places_tests;
@@ -2284,6 +2285,11 @@ impl SolveApp {
             // A library write read its library again: the app keeps that.
             Ok(v) if library_places::writes(id) => {
                 library_places::adopt(self);
+                Ok(v)
+            }
+            // And the user's library picks: a star, and a copy of a library entry.
+            Ok(v) if library_picks::takes(id) => {
+                library_picks::command(self, id, &v);
                 Ok(v)
             }
             // The view navigator is the app's too.
@@ -4689,6 +4695,7 @@ impl SolveApp {
         }
         prefs::apply(self, ctx);
         library_places::sync(self, ctx);
+        library_picks::sync(self);
         control_switch::tick(self, ctx.input(|i| i.time), Some(ctx));
         self.apply_look(ctx);
         self.publish_tab_accent(ctx);

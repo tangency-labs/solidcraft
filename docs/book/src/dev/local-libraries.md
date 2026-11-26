@@ -285,6 +285,23 @@ copy gets the new look. A copy changed in the design needs `discard_changes: tru
 can't be compared is refused with the reason; nothing changes then. A design without receipts is
 unchanged, and the last release keeps the receipts it doesn't know and saves them back.
 
+### Starred and recent entries
+
+```json
+{"command":"library.entry.favorite","params":{"entry":"user.shop/material-steel","favorite":true}}
+{"command":"library.entry.picks","params":{}}
+```
+
+The user's picks are the app's, per user and never the design's. `library.entry.favorite` stars an
+entry the session's libraries can use, or takes any star away, and the app keeps it: a material's
+star in `library_favorites` (at most 256), by its id; an appearance's in `render_library_favorites`,
+by its look, as `appearance.favorite` keeps one, so the Appearance panel and the Render library show
+one list. Every entry copied into a design with `entry` goes first in `library_recent` (at most 32).
+`library.entry.picks` lists the starred material entries and the recent ones, each with its state as
+`library.entry.status` words it; one that can't be used now (its place is offline, say) is listed
+with why, never left out or forgotten. `library.entry.list` marks a starred material entry
+`favorite: true`. Without the app (the CLI, a headless MCP server) nothing is kept.
+
 ## Scope
 
 The catalog carries the document's scalar/opaque `Look` and engineering-card values.

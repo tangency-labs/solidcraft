@@ -2,10 +2,10 @@ use serde_json::{Value, json};
 
 use super::{
     LibraryApplied, LibraryApplyParams, LibraryCopiesStatus, LibraryCopiesUpdated, LibraryCreateParams, LibraryEntriesListed, LibraryEntryAddParams,
-    LibraryEntryCopyParams, LibraryEntryEditParams, LibraryEntryListParams, LibraryEntryRemoveParams, LibraryEntryStatusParams,
-    LibraryEntryUpdateParams, LibraryExportParams, LibraryExported, LibraryInspectParams, LibraryInspected, LibraryPlaceChange,
-    LibraryPlacesAddParams, LibraryPlacesListParams, LibraryPlacesListed, LibraryPlacesRefreshParams, LibraryPlacesRefreshed,
-    LibraryPlacesRemoveParams, LibraryPlacesSetParams, LibraryWritten,
+    LibraryEntryCopyParams, LibraryEntryEditParams, LibraryEntryFavoriteParams, LibraryEntryFavorited, LibraryEntryListParams,
+    LibraryEntryPicksParams, LibraryEntryRemoveParams, LibraryEntryStatusParams, LibraryEntryUpdateParams, LibraryExportParams, LibraryExported,
+    LibraryInspectParams, LibraryInspected, LibraryPicksListed, LibraryPlaceChange, LibraryPlacesAddParams, LibraryPlacesListParams,
+    LibraryPlacesListed, LibraryPlacesRefreshParams, LibraryPlacesRefreshed, LibraryPlacesRemoveParams, LibraryPlacesSetParams, LibraryWritten,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -45,6 +45,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<LibraryEntryCopyParams>(), &["entry", "to"]);
     assert_keys(input_schema_for::<LibraryEntryStatusParams>(), &["looks", "materials"]);
     assert_keys(input_schema_for::<LibraryEntryUpdateParams>(), &["all", "discard_changes", "looks", "materials"]);
+    assert_keys(input_schema_for::<LibraryEntryFavoriteParams>(), &["entry", "favorite"]);
+    assert_keys(input_schema_for::<LibraryEntryPicksParams>(), &[]);
 }
 
 #[test]
@@ -180,6 +182,7 @@ fn library_write_commands_reply_with_their_schemas() {
 fn library_copy_commands_reply_with_their_schemas() {
     use solidcraft_io::library::{Libraries, Place, PlaceRow, scan};
     let (status, updated) = (output_schema_for::<LibraryCopiesStatus>(), output_schema_for::<LibraryCopiesUpdated>());
+    let (favorited, picks) = (output_schema_for::<LibraryEntryFavorited>(), output_schema_for::<LibraryPicksListed>());
     let folder = solidcraft_io::vfs::temp_dir().join(format!("sc-library-copy-schema-{}", std::process::id())).to_string_lossy().into_owned();
     let _ = std::fs::remove_dir_all(&folder);
     let row = PlaceRow { place: Place::Library(folder.clone()), read_only: false };
@@ -200,6 +203,10 @@ fn library_copy_commands_reply_with_their_schemas() {
         ("library.entry.status", json!({"materials": ["Shop steel"], "looks": true}), &status),
         ("library.entry.update", json!({"all": true}), &updated),
         ("library.entry.update", json!({"materials": ["Shop steel"], "looks": [look["entry"]], "discard_changes": false}), &updated),
+        ("library.entry.favorite", json!({"entry": material["entry"], "favorite": true}), &favorited),
+        ("library.entry.favorite", json!({"entry": look["entry"], "favorite": true}), &favorited),
+        ("library.entry.favorite", json!({"entry": "user.gone/material-x", "favorite": false}), &favorited),
+        ("library.entry.picks", json!({}), &picks),
     ] {
         let r = run(&mut s, id, p);
         let schema = schema.as_value();

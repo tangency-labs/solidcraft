@@ -542,6 +542,10 @@ pub struct ListedEntry {
     pub file: String,
     /// Why it can't be used.
     pub why: Option<String>,
+    /// A material entry the user starred (`library.entry.favorite`); absent otherwise. A starred
+    /// appearance is a Render library favourite, by its look.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
 }
 
 /// Say whether each of this design's copies of library entries is up to date, compared with the
@@ -648,6 +652,68 @@ pub struct UpdatedCopy {
     pub revision: String,
     /// Whether its values changed; false when it was up to date already.
     pub updated: bool,
+}
+
+/// Star a library entry, or take its star away. A material entry's star is kept in the user's
+/// library favourites; an appearance entry's in the Render library's favourites, by its look, as
+/// `appearance.favorite` keeps one. The app keeps both; nothing in the design changes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryEntryFavoriteParams {
+    /// The entry's id, `<library id>/<entry id>`. Only an entry the session's libraries can use is
+    /// starred; any star can be taken away.
+    pub entry: String,
+    /// true to star it, false to take the star away.
+    pub favorite: bool,
+}
+
+/// What `library.entry.favorite` echoes, for the app to keep.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LibraryEntryFavorited {
+    pub entry: String,
+    /// `material` or `appearance`; none when the entry can't be read (only a material's star is
+    /// kept by its id).
+    pub kind: Option<String>,
+    pub favorite: bool,
+    /// An appearance entry's look, as `appearance.favorite` gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<crate::schema::appearance::LookReply>")]
+    pub look: Option<Value>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// List the user's starred material entries and the entries copied into a design most recently,
+/// each with whether the session's libraries can use it now. Reads no files.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryEntryPicksParams {}
+
+/// What `library.entry.picks` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LibraryPicksListed {
+    /// The starred material entries, by id.
+    pub favorites: Vec<LibraryPick>,
+    /// The entries copied into a design (`material.assign`, `appearance.assign` with `entry`),
+    /// newest first.
+    pub recent: Vec<LibraryPick>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One kept pick. One that can't be used now is listed with why, never left out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LibraryPick {
+    pub entry: String,
+    /// `material` or `appearance`, when the entry can be used.
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    /// `usable`, `entry_missing`, `library_unavailable` or `library_not_listed`, as
+    /// `library.entry.status` words them.
+    pub state: String,
+    pub why: Option<String>,
 }
 
 #[cfg(test)]

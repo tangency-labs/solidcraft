@@ -1760,12 +1760,16 @@ impl Snapshot {
         // Library places change through their commands, not the dialog: Cancel keeps them too.
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
+        let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
+        let library_recent = std::mem::take(&mut app.preferences.library_recent);
         app.preferences = self.prefs;
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
         app.preferences.library_places = library_places;
         app.preferences.my_library_folder = my_library_folder;
+        app.preferences.library_favorites = library_favorites;
+        app.preferences.library_recent = library_recent;
         app.plugin_themes.signature = None;
         crate::plugins::sync_policy(app);
         self.panel_visibility.restore(app);
@@ -1838,6 +1842,8 @@ impl Snapshot {
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
+            held.library_favorites.clone_from(&app.preferences.library_favorites);
+            held.library_recent.clone_from(&app.preferences.library_recent);
             held == app.preferences
         };
         same_prefs
@@ -1878,6 +1884,8 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
+    prefs.library_favorites.clone_from(&app.preferences.library_favorites);
+    prefs.library_recent.clone_from(&app.preferences.library_recent);
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -3554,6 +3562,19 @@ fn places_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<Vec<so
         .collect())
 }
 
+/// A list of strings as preferences hold it: an item of another type (a newer version's, or a hand
+/// edit) is left out alone, so the others are kept. `migrate` checks each string.
+fn strings_that_read<'de, D: serde::Deserializer<'de>, C: FromIterator<String>>(saved: D) -> Result<C, D::Error> {
+    let saved = Vec::<serde_json::Value>::deserialize(saved)?;
+    Ok(saved
+        .into_iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(text) => Some(text),
+            _ => None,
+        })
+        .collect())
+}
+
 /// Shared action for the Preferences button and `ui.prefs`.
 pub(super) fn forget_stand_up(app: &mut SolveApp) {
     app.preferences.stand_up_answers.clear();
@@ -4176,6 +4197,11 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
     p.render_library_recent = p.render_library_recent.into_iter().filter(valid_resource).take(32).collect();
+    {
+        use solidcraft_engine::io::library::{MAX_FAVORITES, MAX_RECENT, Picks};
+        p.library_favorites = p.library_favorites.into_iter().filter(|id| Picks::keeps(id)).take(MAX_FAVORITES).collect();
+        p.library_recent = p.library_recent.into_iter().filter(|id| Picks::keeps(id)).take(MAX_RECENT).collect();
+    }
     if !p.joint_rotation_coarse.is_finite() || !(0.001..=180.0).contains(&p.joint_rotation_coarse) {
         p.joint_rotation_coarse = 10.0;
     }
@@ -4424,6 +4450,19 @@ fn prepare_preferences(
                 asked_places = Some(rows);
             } else if k != "theme_options" {
                 o.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    // The picks asked for, read strictly as the places are: a saved file's reader (`strings_that_read`,
+    // `migrate`) leaves out a row that is no entry id and cuts a long list; a request is refused instead.
+    {
+        use solidcraft_engine::io::library::{MAX_FAVORITES, MAX_RECENT, Picks};
+        for (key, cap) in [("library_favorites", MAX_FAVORITES), ("library_recent", MAX_RECENT)] {
+            let Some(value) = p.get(key) else { continue };
+            let rows =
+                value.as_array().filter(|rows| rows.len() <= cap).ok_or_else(|| format!("`{key}` must be an array of at most {cap} entry ids"))?;
+            if let Some(i) = rows.iter().position(|row| !row.as_str().is_some_and(Picks::keeps)) {
+                return Err(format!("`{key}[{i}]` must be a library entry id, `<library id>/<entry id>`"));
             }
         }
     }
@@ -8082,6 +8121,49 @@ mod tests {
         let built_in_row = solidcraft_engine::io::library::PlaceRow { place: solidcraft_engine::io::library::Place::BuiltIn, read_only: true };
         app.preferences.library_places.push(built_in_row);
         super::set(&mut app, &json!({"length_decimals": 3})).unwrap();
+    }
+
+    /// The starred and recent library entries are saved and read back and survive every page reset.
+    /// A row that is no entry id (empty, no `/`, upper case, over 64 bytes a part, not a string) is
+    /// dropped alone, and each list is cut at its cap on load; `ui.prefs` refuses such a list instead.
+    #[test]
+    fn library_picks_survive_a_save_page_resets_and_a_row_that_is_no_entry_id() {
+        use serde_json::json;
+        use solidcraft_engine::io::library::{MAX_FAVORITES, MAX_RECENT};
+        let long = format!("user.shop/{}", "a".repeat(200));
+        let saved = json!({
+            "length_decimals": 4,
+            "library_favorites": ["user.shop/material-steel", "", "material-steel", "User.Shop/material-steel", long, 5, null],
+            "library_recent": ["user.shop/appearance-blue", 7, "user.shop/material-steel"],
+        });
+        let p = super::lenient(&saved);
+        assert_eq!(p.length_decimals, 4);
+        assert_eq!(p.library_favorites.iter().map(String::as_str).collect::<Vec<_>>(), ["user.shop/material-steel"]);
+        assert_eq!(p.library_recent, ["user.shop/appearance-blue", "user.shop/material-steel"], "the order is kept");
+        let many = |n: usize| (0..n).map(|i| format!("user.shop/material-{i}")).collect::<Vec<_>>();
+        let p = super::lenient(&json!({"library_favorites": many(MAX_FAVORITES + 1), "library_recent": many(MAX_RECENT + 1)}));
+        assert_eq!((p.library_favorites.len(), p.library_recent.len()), (MAX_FAVORITES, MAX_RECENT));
+        assert_eq!(p.library_recent.front().map(String::as_str), Some("user.shop/material-0"), "the newest are kept");
+
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        super::set(&mut app, &json!({"library_favorites": ["user.shop/material-steel"], "library_recent": ["user.shop/appearance-blue"]})).unwrap();
+        for (asked, why) in [
+            (json!({"library_favorites": ["user.shop/material-iron", "material-iron"]}), "`library_favorites[1]`"),
+            (json!({"library_recent": [7]}), "`library_recent[0]`"),
+            (json!({"library_recent": many(MAX_RECENT + 1)}), "at most"),
+        ] {
+            let err = super::set(&mut app, &asked).unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+        }
+        assert_eq!(app.preferences.library_favorites.iter().map(String::as_str).collect::<Vec<_>>(), ["user.shop/material-steel"], "nothing changed");
+        for page in 0..super::PAGES.len() {
+            super::reset_preferences(&mut app.preferences, page);
+        }
+        let saved = app.prefs();
+        let mut other = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        other.load_prefs(&saved);
+        assert_eq!(other.preferences.library_favorites.iter().map(String::as_str).collect::<Vec<_>>(), ["user.shop/material-steel"]);
+        assert_eq!(other.preferences.library_recent, ["user.shop/appearance-blue"]);
     }
 
     /// My Library is the `libraries` folder in SolidCraft's data folder, or none without one.
