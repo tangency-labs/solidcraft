@@ -11,13 +11,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::ids;
-use solidcraft_geom::revision::{Field, ModelVersion, RevisionRecord, RevisionRow, Tag};
+use solidcraft_geom::revision::{Cloud, CloudOn, DEFAULT_CLOUD_ARC_MM, Field, ModelVersion, RevisionRecord, RevisionRow, Tag};
 
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::drawing_revision::{
-    ReviseParams, RevisionAddParams, RevisionDeleteParams, RevisionEditParams, RevisionsResult, RowResult, RowSet, TagAddParams, TagDeleteParams,
-    TagEditParams, TagResult, VersionResult,
+    CloudAddParams, CloudDeleteParams, CloudEditParams, CloudResult, ReviseParams, RevisionAddParams, RevisionDeleteParams, RevisionEditParams,
+    RevisionsResult, RowResult, RowSet, TagAddParams, TagDeleteParams, TagEditParams, TagResult, VersionResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -34,6 +34,12 @@ const TAG_EDIT: &str = "drawing.revision.tag.edit";
 const TAG_EDIT_CONTRACT: TypedContract<TagEditParams> = TypedContract::new();
 const TAG_DELETE: &str = "drawing.revision.tag.delete";
 const TAG_DELETE_CONTRACT: TypedContract<TagDeleteParams> = TypedContract::new();
+const CLOUD_ADD: &str = "drawing.revision.cloud.add";
+const CLOUD_ADD_CONTRACT: TypedContract<CloudAddParams> = TypedContract::new();
+const CLOUD_EDIT: &str = "drawing.revision.cloud.edit";
+const CLOUD_EDIT_CONTRACT: TypedContract<CloudEditParams> = TypedContract::new();
+const CLOUD_DELETE: &str = "drawing.revision.cloud.delete";
+const CLOUD_DELETE_CONTRACT: TypedContract<CloudDeleteParams> = TypedContract::new();
 const REVISE: &str = "drawing.revise";
 const REVISE_CONTRACT: TypedContract<ReviseParams> = TypedContract::new();
 
@@ -66,6 +72,27 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TAG_DELETE_CONTRACT)
         .output(output_schema_for::<RevisionsResult>)
         .params("tag: a tag's id → as tag.add. A row's delete leaves its tags, showing the revision they had; a sheet's delete takes the tags on it."),
+    CommandSpec::new(CLOUD_ADD, "Add Revision Cloud", crate::checked!("drawing.revision.cloud.add", cloud_add))
+        .icon("new")
+        .in_drawing()
+        .doc_only()
+        .contract(&CLOUD_ADD_CONTRACT)
+        .output(output_schema_for::<RevisionsResult>)
+        .params("row: a row's id; sheet: id or name, or view: a view's id (one of the two); points: [[x, y], ...]: the outline's corners, 3 to 200, in paper millimetres from the sheet's lower-left corner, or from the view's centre for a cloud that moves with its view; arc_mm?: each arc's chord, about, 1 to 50 (default 10) → {cloud, rows, next, clouds: [{cloud, row, sheet?, view?, points, arc_mm, shows, lost}]}. A closed outline of arcs bulging outward. One undo step."),
+    CommandSpec::new(CLOUD_EDIT, "Edit Revision Cloud", crate::checked!("drawing.revision.cloud.edit", cloud_edit))
+        .icon("edit")
+        .in_drawing()
+        .doc_only()
+        .contract(&CLOUD_EDIT_CONTRACT)
+        .output(output_schema_for::<RevisionsResult>)
+        .params("cloud: a cloud's id; set: {points?, arc_mm?} → as cloud.add. What it is on stays: a cloud on another sheet or view is a new one. One undo step, none when nothing changes."),
+    CommandSpec::new(CLOUD_DELETE, "Delete Revision Cloud", crate::checked!("drawing.revision.cloud.delete", cloud_delete))
+        .icon("delete")
+        .in_drawing()
+        .doc_only()
+        .contract(&CLOUD_DELETE_CONTRACT)
+        .output(output_schema_for::<RevisionsResult>)
+        .params("cloud: a cloud's id → as cloud.add. A row's delete leaves its clouds, showing the revision they had; a sheet's or a view's delete takes the clouds on it."),
     CommandSpec::new(REVISE, "Issue Revision", crate::checked!("drawing.revise", revise))
         .icon("new")
         .in_drawing()
@@ -86,7 +113,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<RevisionsResult>)
-        .params("row: a row's id → {row, rows, next, tags_lost?: the revision tags bound to it, which keep the revision they showed}. Its revision is not given out again. One undo step."),
+        .params("row: a row's id → {row, rows, next, tags_lost?, clouds_lost?: the revision tags and clouds bound to it, which keep the revision they showed}. Its revision is not given out again. One undo step."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -156,7 +183,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RevisionDeleteParams = crate::schema::read(DELETE, p)?;
     let id = request.row.0;
     let lost = s.edit_drawing(DELETE, |d| Arc::make_mut(&mut d.revisions).delete(id).map_err(|e| bad(DELETE, e.to_string())))?;
-    answer(s, DELETE, RevisionsResult { row: Some(ids::encode(id)), tags_lost: lost.into_iter().map(ids::encode).collect(), ..Default::default() })
+    let encoded = |list: Vec<u64>| list.into_iter().map(ids::encode).collect();
+    answer(
+        s,
+        DELETE,
+        RevisionsResult { row: Some(ids::encode(id)), tags_lost: encoded(lost.tags), clouds_lost: encoded(lost.clouds), ..Default::default() },
+    )
 }
 
 fn tag_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -202,6 +234,67 @@ fn tag_delete(s: &mut Session, p: &Value) -> Result<Value> {
     answer(s, TAG_DELETE, RevisionsResult { tag: Some(ids::encode(id)), ..Default::default() })
 }
 
+fn cloud_add(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: CloudAddParams = crate::schema::read(CLOUD_ADD, p)?;
+    let id = s.drawing(CLOUD_ADD)?.clone().allocate_id(&mut s.ids).map_err(|e| bad(CLOUD_ADD, e.to_string()))?;
+    s.edit_drawing(CLOUD_ADD, |d| {
+        let on = match (&request.sheet, request.view) {
+            (Some(named), None) => CloudOn::Sheet(crate::drawing_scene::sheet_id(d, named, CLOUD_ADD)?),
+            (None, Some(view)) => CloudOn::View(view.0),
+            _ => return Err(bad(CLOUD_ADD, "a cloud is on a sheet or in a view: give one of `sheet` and `view`")),
+        };
+        let arc_mm = request.arc_mm.unwrap_or(DEFAULT_CLOUD_ARC_MM);
+        // The record knows a view only by its id: the drawing's rules check that it is one of its views.
+        Arc::make_mut(&mut d.revisions).add_cloud(request.row.0, id, on, request.points, arc_mm).map_err(|e| bad(CLOUD_ADD, e.to_string()))
+    })?;
+    answer(s, CLOUD_ADD, RevisionsResult { cloud: Some(ids::encode(id)), ..Default::default() })
+}
+
+fn cloud_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: CloudEditParams = crate::schema::read(CLOUD_EDIT, p)?;
+    let id = request.cloud.0;
+    let set = request.set;
+    let change = |cloud: &mut Cloud| {
+        if let Some(points) = set.points {
+            cloud.points = points;
+        }
+        cloud.arc_mm = set.arc_mm.unwrap_or(cloud.arc_mm);
+    };
+    s.edit_drawing(CLOUD_EDIT, |d| Arc::make_mut(&mut d.revisions).edit_cloud(id, change).map_err(|e| bad(CLOUD_EDIT, e.to_string())))?;
+    answer(s, CLOUD_EDIT, RevisionsResult { cloud: Some(ids::encode(id)), ..Default::default() })
+}
+
+fn cloud_delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: CloudDeleteParams = crate::schema::read(CLOUD_DELETE, p)?;
+    let id = request.cloud.0;
+    s.edit_drawing(CLOUD_DELETE, |d| Arc::make_mut(&mut d.revisions).delete_cloud(id).map_err(|e| bad(CLOUD_DELETE, e.to_string())))?;
+    answer(s, CLOUD_DELETE, RevisionsResult { cloud: Some(ids::encode(id)), ..Default::default() })
+}
+
+/// Every cloud of `record`: what the revision commands and `drawing.inspect` list.
+pub(super) fn clouds(record: &RevisionRecord) -> Vec<CloudResult> {
+    let cloud = |c: &Cloud| {
+        let shows = match record.cloud_text(c) {
+            TagText::Revision(text) | TagText::Override(text) | TagText::Lost(text) => text,
+        };
+        let (sheet, view) = match c.on {
+            CloudOn::Sheet(id) => (Some(ids::encode(id)), None),
+            CloudOn::View(id) => (None, Some(ids::encode(id))),
+        };
+        CloudResult {
+            cloud: ids::encode(c.id),
+            row: ids::encode(c.row),
+            sheet,
+            view,
+            points: c.points.clone(),
+            arc_mm: c.arc_mm,
+            shows,
+            lost: c.lost.is_some(),
+        }
+    };
+    record.clouds().iter().map(cloud).collect()
+}
+
 /// Every tag of `record`: what the revision commands and `drawing.inspect` list.
 pub(super) fn tags(record: &RevisionRecord) -> Vec<TagResult> {
     let tag = |t: &Tag| {
@@ -245,7 +338,14 @@ fn row<'a>(record: &'a RevisionRecord, id: u64, cmd: &str) -> Result<&'a Revisio
 /// `reply` with the drawing's rows and its next revision, as every revision command answers.
 fn answer(s: &Session, cmd: &str, reply: RevisionsResult) -> Result<Value> {
     let record = &s.drawing(cmd)?.revisions;
-    let reply = RevisionsResult { rows: rows(record), next: record.next_revision(None), issued: issued(record), tags: tags(record), ..reply };
+    let reply = RevisionsResult {
+        rows: rows(record),
+        next: record.next_revision(None),
+        issued: issued(record),
+        tags: tags(record),
+        clouds: clouds(record),
+        ..reply
+    };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 

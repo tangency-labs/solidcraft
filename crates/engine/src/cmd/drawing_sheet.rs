@@ -108,6 +108,7 @@ fn listed(on: &OnSheet) -> String {
         kind("balloon", &on.balloons),
         kind("image", &on.images),
         kind("revision tag", &on.tags),
+        kind("revision cloud", &on.clouds),
         kind("table", &on.tables),
         kind("note", &on.notes),
         kind("centre mark", &on.centre_marks),

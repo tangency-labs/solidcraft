@@ -407,6 +407,20 @@ fn a_balloon_off_the_paper_is_listed() {
     assert_eq!(of_kind(&reply, "outside_sheet"), [named("balloon", &balloon)], "{reply}");
 }
 
+/// A revision cloud off the paper is outside the sheet, as a tag is: one in a view moves with it, so
+/// moving its view far enough takes it off. One on the paper isn't listed.
+#[test]
+fn a_revision_cloud_off_the_paper_is_listed() {
+    let (mut s, view, _, _) = assembly();
+    let row = run(&mut s, "drawing.revision.add", json!({}))["row"].clone();
+    let points = json!([[-20, -10], [20, -10], [20, 10], [-20, 10]]);
+    let cloud = run(&mut s, "drawing.revision.cloud.add", json!({"row": row, "view": view, "points": points}))["cloud"].clone();
+    assert!(of_kind(&checked(&mut s, json!({})), "outside_sheet").is_empty());
+    run(&mut s, "drawing.revision.cloud.edit", json!({"cloud": cloud, "set": {"points": [[1000, 0], [1040, 0], [1040, 20], [1000, 20]]}}));
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "outside_sheet"), [named("revision_cloud", &cloud)], "{reply}");
+}
+
 /// A deferred drawing whose model moved on lists its view's balloon as out of date, as a balloon, as
 /// it does a held view's dimension.
 #[test]

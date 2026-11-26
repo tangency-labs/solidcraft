@@ -142,6 +142,9 @@ drawing.properties.remove         a drawing: its tests in crates/engine/src/cmd/
 drawing.properties.set            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revise                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.add              a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.revision.cloud.add        a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.revision.cloud.delete     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.revision.cloud.edit       a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.delete           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.edit             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.add          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs

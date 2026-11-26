@@ -7,6 +7,8 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::drawing_view::ViewIdParam;
+
 /// A revision row, by its id as `drawing.inspect` lists it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RowIdParam(pub u64);
@@ -193,6 +195,100 @@ pub struct TagDeleteParams {
     pub tag: TagIdParam,
 }
 
+/// A revision cloud, by its id as `drawing.inspect` lists it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CloudIdParam(pub u64);
+
+impl<'de> Deserialize<'de> for CloudIdParam {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::String(s) => {
+                solidcraft_doc::ids::decode(&s).map(CloudIdParam).ok_or_else(|| serde::de::Error::custom("must be a revision cloud's id"))
+            }
+            _ => Err(serde::de::Error::custom("must be a revision cloud's id")),
+        }
+    }
+}
+
+impl JsonSchema for CloudIdParam {
+    fn schema_name() -> Cow<'static, str> {
+        "RevisionCloudId".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "A revision cloud's id: 13 characters of lowercase Crockford base32.", "type": "string", "pattern": "^[0-9a-hjkmnp-tv-z]{13}$"})
+    }
+}
+
+/// What `drawing.revision.cloud.add` takes: a row, and exactly one of `sheet` and `view`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CloudAddParams {
+    pub row: RowIdParam,
+    /// The sheet, by id or name: the points are paper millimetres from its lower-left corner.
+    #[serde(default, deserialize_with = "tag_sheet", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub sheet: Option<String>,
+    /// The view: the points are paper millimetres from its centre, and the cloud moves with it.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ViewIdParam")]
+    pub view: Option<ViewIdParam>,
+    /// The outline's corners, 3 to 200, either way round, never crossing itself.
+    pub points: Vec<[f64; 2]>,
+    /// How long each arc's chord is, about: 1 to 50 mm (default 10).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub arc_mm: Option<f64>,
+}
+
+/// A cloud's outline and arc size: each left out stays as it is. What it is on stays: a new place is a new cloud.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CloudSet {
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<[f64; 2]>")]
+    pub points: Option<Vec<[f64; 2]>>,
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub arc_mm: Option<f64>,
+}
+
+/// What `drawing.revision.cloud.edit` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CloudEditParams {
+    pub cloud: CloudIdParam,
+    pub set: CloudSet,
+}
+
+/// What `drawing.revision.cloud.delete` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CloudDeleteParams {
+    pub cloud: CloudIdParam,
+}
+
+/// One revision cloud.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CloudResult {
+    pub cloud: String,
+    pub row: String,
+    /// The sheet it is on, or its view's: one of the two.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    pub points: Vec<[f64; 2]>,
+    pub arc_mm: f64,
+    /// Its row's revision, or, its row deleted, the revision it had.
+    pub shows: String,
+    /// Its row was deleted.
+    pub lost: bool,
+}
+
 /// One revision tag.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TagResult {
@@ -250,6 +346,15 @@ pub struct RevisionsResult {
     /// The tags a deleted row leaves showing the revision they had, marked lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags_lost: Vec<String>,
+    /// The cloud added, changed or deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<String>,
+    /// Every revision cloud on the drawing's sheets and views.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clouds: Vec<CloudResult>,
+    /// The clouds a deleted row leaves showing the revision they had, marked lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clouds_lost: Vec<String>,
     /// A revision in letters with a letter the lettering skips, kept as typed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,

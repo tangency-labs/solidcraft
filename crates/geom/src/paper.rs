@@ -164,6 +164,9 @@ pub enum ObjectKind {
     Balloon,
     /// A revision tag's triangle and the revision in it, on the sheet.
     RevisionTag,
+    /// A revision cloud: a closed outline of arcs round what a revision changed, on the sheet or in
+    /// a view.
+    RevisionCloud,
     /// A sheet-owned sketch's printable curves.
     Sketch,
     /// A drawing-owned sketch fill, solid or expanded hatch marks.
@@ -189,6 +192,7 @@ impl ObjectKind {
             ObjectKind::ViewLabel => "VIEW_LABEL",
             ObjectKind::Balloon => "BALLOON",
             ObjectKind::RevisionTag => "REVISION_TAG",
+            ObjectKind::RevisionCloud => "REVISION_CLOUD",
             ObjectKind::Sketch => "SKETCH",
             ObjectKind::Fill => "FILL",
         }
@@ -211,7 +215,7 @@ impl ObjectKind {
             },
             ObjectKind::PartsList | ObjectKind::RevisionTable => 4,
             ObjectKind::Fill => 4,
-            ObjectKind::Sketch | ObjectKind::RevisionTag => 5,
+            ObjectKind::Sketch | ObjectKind::RevisionTag | ObjectKind::RevisionCloud => 5,
             ObjectKind::TitleBlock => 6,
         }
     }

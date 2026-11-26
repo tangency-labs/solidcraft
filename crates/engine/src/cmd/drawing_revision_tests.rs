@@ -425,3 +425,194 @@ fn a_revision_tag_draws_on_its_sheet() {
     run(&mut s, TAG_DELETE, json!({"tag": tag}));
     assert!(drawn(&scene(&mut s, &other)).is_empty());
 }
+
+/// A 40 x 20 mm outline, its lower-left corner at `[x, y]`.
+fn outline(x: f64, y: f64) -> Value {
+    json!([[x, y], [x + 40.0, y], [x + 40.0, y + 20.0], [x, y + 20.0]])
+}
+
+/// The first corner of each arc of the scene's group for `cloud`, in order round it.
+fn cloud_starts(reply: &Value, cloud: &Value) -> Vec<(f64, f64)> {
+    let groups = reply["scene"]["groups"].as_array().unwrap();
+    // A paper scene names its groups' objects by number.
+    let object = json!(ids::decode(cloud.as_str().unwrap()).unwrap());
+    let group = groups.iter().find(|g| g["object"] == object && g["kind"] == "revision_cloud").unwrap_or_else(|| panic!("{reply}"));
+    let item = &group["items"][0];
+    assert_eq!((&item["kind"], &item["closed"]), (&json!("stroke"), &json!(true)), "{item}");
+    let start = |seg: &Value| {
+        let (c, r, t) = (&seg["center"], seg["radius"].as_f64().unwrap(), seg["start"].as_f64().unwrap());
+        (c[0].as_f64().unwrap() + r * t.cos(), c[1].as_f64().unwrap() + r * t.sin())
+    };
+    item["path"].as_array().unwrap().iter().map(start).collect()
+}
+
+/// A revision cloud on a sheet is listed, edited, saved, undone and deleted; a row's delete leaves
+/// it showing the revision it had. Each command is one undo step, and an edit that changes nothing
+/// is none.
+#[test]
+fn a_revision_cloud_sits_on_a_sheet_and_shows_its_row() {
+    let mut s = drawing_session();
+    let row = add(&mut s, json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let steps = s.undo.len();
+    let added = run(&mut s, CLOUD_ADD, json!({"row": row, "sheet": sheet, "points": outline(100.0, 50.0)}));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let cloud = added["cloud"].as_str().unwrap().to_string();
+    assert_eq!(
+        added["clouds"],
+        json!([{"cloud": cloud, "row": row, "sheet": sheet, "points": outline(100.0, 50.0), "arc_mm": 10.0, "shows": "1", "lost": false}]),
+        "{added}"
+    );
+    assert_eq!(listed(&mut s)["clouds"][0]["cloud"], json!(cloud));
+
+    let edited = run(&mut s, CLOUD_EDIT, json!({"cloud": cloud, "set": {"points": outline(10.0, 10.0), "arc_mm": 5.0}}));
+    assert_eq!((&edited["clouds"][0]["points"], &edited["clouds"][0]["arc_mm"]), (&outline(10.0, 10.0), &json!(5.0)), "{edited}");
+    let steps = s.undo.len();
+    run(&mut s, CLOUD_EDIT, json!({"cloud": cloud, "set": {"arc_mm": 5.0}}));
+    assert_eq!(s.undo.len(), steps, "nothing changed, no step");
+
+    let d = s.drawing("test").unwrap().clone();
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap(), *d);
+
+    let gone = run(&mut s, DELETE, json!({"row": row}));
+    assert_eq!(gone["clouds_lost"], json!([cloud]), "{gone}");
+    assert_eq!((&gone["clouds"][0]["shows"], &gone["clouds"][0]["lost"]), (&json!("1"), &json!(true)), "{gone}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(listed(&mut s)["clouds"][0]["lost"], json!(false), "undo binds it again");
+
+    let deleted = run(&mut s, CLOUD_DELETE, json!({"cloud": cloud}));
+    assert_eq!(deleted.get("clouds"), None, "{deleted}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(listed(&mut s)["clouds"][0]["cloud"], json!(cloud), "undo brings it back");
+}
+
+/// A cloud on a sheet draws there, in the thin line after the sheet's tags and under the title
+/// block, starting on its first corner; the scene lists it. A cloud in a view stands from the view's
+/// centre: it moves with the view, and the view's delete takes it. A sheet's delete counts its
+/// clouds and takes them with `contents: delete`.
+#[test]
+fn a_revision_cloud_draws_on_its_sheet_and_moves_with_its_view() {
+    let mut s = drawing_session();
+    let row = add(&mut s, json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let on_sheet = run(&mut s, CLOUD_ADD, json!({"row": row, "sheet": sheet, "points": outline(100.0, 50.0)}))["cloud"].clone();
+    let tag = run(&mut s, TAG_ADD, json!({"row": row, "sheet": sheet, "at": [300.0, 50.0]}))["tag"].clone();
+    let scene = |s: &mut Session| s.execute("drawing.scene", &json!({"sheet": sheet})).unwrap();
+
+    let reply = scene(&mut s);
+    assert_eq!(reply["clouds"], json!([{"cloud": on_sheet, "drawn": true}]), "{reply}");
+    assert_eq!(reply["tags"], json!([{"tag": tag, "drawn": true}]), "{reply}");
+    let starts = cloud_starts(&reply, &on_sheet);
+    assert_eq!(starts.len(), 12, "4 + 2 + 4 + 2 chords of 10 mm");
+    for (k, (x, y)) in [(100.0, 50.0), (110.0, 50.0), (120.0, 50.0), (130.0, 50.0), (140.0, 50.0)].into_iter().enumerate() {
+        assert!((starts[k].0 - x).abs() < 1e-9 && (starts[k].1 - y).abs() < 1e-9, "arc {k}: {:?}", starts[k]);
+    }
+    let groups = reply["scene"]["groups"].as_array().unwrap();
+    let at = groups.iter().position(|g| g["kind"] == "revision_cloud").unwrap();
+    assert_eq!(groups[at - 1]["kind"], "revision_tag", "the sheet's tags, then its clouds");
+    assert_eq!(groups[at + 1]["kind"], "title_block", "the clouds go under the title block");
+    assert!(reply["objects"].as_array().unwrap().iter().any(|o| o["object"] == on_sheet && o["kind"] == "revision_cloud"), "a hit finds it");
+
+    let view = s.execute("drawing.view.base", &json!({"sheet": sheet, "position_mm": [200, 150]})).unwrap()["view"].clone();
+    let in_view = run(&mut s, CLOUD_ADD, json!({"row": row, "view": view, "points": outline(-20.0, -10.0)}))["cloud"].clone();
+    assert_eq!(listed(&mut s)["clouds"][1]["view"], view);
+    run(&mut s, EDIT, json!({"row": row, "set": {"revision": "B"}}));
+    assert_eq!(listed(&mut s)["clouds"][1]["shows"], "B", "it lists under revision B");
+    assert_eq!(scene(&mut s)["clouds"][1], json!({"cloud": in_view, "drawn": true}));
+    let first = |s: &mut Session| cloud_starts(&scene(s), &in_view)[0];
+    assert_eq!(first(&mut s), (180.0, 140.0), "from the view's centre");
+    s.execute("drawing.view.edit", &json!({"view": view, "set": {"place": {"at": [230.0, 150.0]}}})).unwrap();
+    assert_eq!(first(&mut s), (210.0, 140.0), "moved with its view by 30 mm");
+
+    let d = s.drawing("test").unwrap().clone();
+    let pick = json!({"type": "drawing", "drawing": ids::encode(d.id), "object": view});
+    s.execute("selection.delete", &json!({"items": [pick]})).unwrap();
+    let left = listed(&mut s)["clouds"].clone();
+    assert_eq!(left.as_array().map(Vec::len), Some(1), "{left}");
+    assert_eq!(left[0]["cloud"], on_sheet);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let other = s.execute("drawing.sheet.add", &json!({"name": "Other"})).unwrap()["sheet"].clone();
+    let on_other = run(&mut s, CLOUD_ADD, json!({"row": row, "sheet": "Other", "points": outline(0.0, 0.0)}))["cloud"].clone();
+    let held = s.execute("drawing.sheet.delete", &json!({"sheet": other})).unwrap_err().to_string();
+    assert!(held.contains("revision cloud"), "{held}");
+    s.execute("drawing.sheet.delete", &json!({"sheet": other, "contents": "delete"})).unwrap();
+    let left: Vec<Value> = listed(&mut s)["clouds"].as_array().unwrap().iter().map(|c| c["cloud"].clone()).collect();
+    assert_eq!(left, [on_sheet, in_view], "the other sheet's cloud {on_other} went with it");
+}
+
+/// What a cloud is on, its row and its outline are checked: each refusal leaves the drawing and
+/// the undo steps as they were.
+#[test]
+fn hostile_revision_clouds_are_refused() {
+    let mut s = drawing_session();
+    let row = add(&mut s, json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let cloud = run(&mut s, CLOUD_ADD, json!({"row": row, "sheet": sheet, "points": outline(0.0, 0.0)}))["cloud"].clone();
+    for bad in [
+        json!({"row": row, "points": outline(0.0, 0.0)}),
+        json!({"row": row, "sheet": sheet, "view": "0000000000000", "points": outline(0.0, 0.0)}),
+        json!({"row": row, "view": "0000000000000", "points": outline(0.0, 0.0)}),
+        json!({"row": row, "view": ids::encode(12345), "points": outline(0.0, 0.0)}),
+        json!({"row": row, "sheet": "no such", "points": outline(0.0, 0.0)}),
+        json!({"row": "0000000000000", "sheet": sheet, "points": outline(0.0, 0.0)}),
+        json!({"row": row, "sheet": sheet, "points": [[0.0, 0.0], [10.0, 0.0]]}),
+        json!({"row": row, "sheet": sheet, "points": [[0.0, 0.0], [1e300, 0.0], [0.0, 10.0]]}),
+        json!({"row": row, "sheet": sheet, "points": [[0.0, 0.0], [20.0, 20.0], [20.0, 0.0], [0.0, 30.0]]}),
+        json!({"row": row, "sheet": sheet, "points": outline(0.0, 0.0), "arc_mm": 0.5}),
+        json!({"row": row, "sheet": sheet, "points": outline(0.0, 0.0), "arc_mm": 51.0}),
+        json!({"row": row, "sheet": sheet, "points": [[0.0, 0.0], [2600.0, 0.0], [2600.0, 2600.0], [0.0, 2600.0]], "arc_mm": 1.0}),
+        json!({"row": row, "sheet": sheet}),
+    ] {
+        refused(&mut s, CLOUD_ADD, bad);
+    }
+    refused(&mut s, CLOUD_EDIT, json!({"cloud": cloud, "set": {"points": [[0.0, 0.0]]}}));
+    refused(&mut s, CLOUD_EDIT, json!({"cloud": cloud, "set": {"arc_mm": -1.0}}));
+    refused(&mut s, CLOUD_EDIT, json!({"cloud": "0000000000000", "set": {"arc_mm": 5.0}}));
+    refused(&mut s, CLOUD_DELETE, json!({"cloud": "0000000000000"}));
+    // 0 is never an id, so the cases above are refused before any lookup. Ids spelled right that
+    // name nothing: the drawing's one row's and one cloud's id plus one.
+    let next = |id: &str| ids::encode(ids::decode(id).unwrap().checked_add(1).unwrap_or(1));
+    let (no_row, no_cloud) = (next(&row), next(cloud.as_str().unwrap()));
+    let e = refused(&mut s, CLOUD_ADD, json!({"row": no_row, "sheet": sheet, "points": outline(0.0, 0.0)}));
+    assert!(e.contains("no row has that id"), "{e}");
+    for (id, p) in [(CLOUD_EDIT, json!({"cloud": no_cloud, "set": {"arc_mm": 5.0}})), (CLOUD_DELETE, json!({"cloud": no_cloud}))] {
+        let e = refused(&mut s, id, p.clone());
+        assert!(e.contains("no cloud has that id"), "{p}: {e}");
+    }
+}
+
+/// A hostile value in each slot of each cloud command's parameters: never a panic, and the drawing
+/// keeps its rules.
+#[test]
+fn hostile_cloud_params_never_panic() {
+    let mut s = drawing_session();
+    let row = add(&mut s, json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let cloud = run(&mut s, CLOUD_ADD, json!({"row": row, "sheet": sheet, "points": outline(0.0, 0.0)}))["cloud"].clone();
+    let add_slots = ["", "/row", "/sheet", "/points", "/points/0", "/points/0/0", "/arc_mm"];
+    let set_slots = ["", "/cloud", "/set", "/set/points", "/set/points/2", "/set/points/2/1", "/set/arc_mm"];
+    let calls = [
+        (CLOUD_ADD, json!({"row": row, "sheet": sheet, "points": outline(0.0, 0.0), "arc_mm": 5.0}), &add_slots[..]),
+        (CLOUD_ADD, json!({"row": row, "view": "0000000000001", "points": outline(0.0, 0.0)}), &["/view"][..]),
+        (CLOUD_EDIT, json!({"cloud": cloud, "set": {"points": outline(0.0, 0.0), "arc_mm": 5.0}}), &set_slots[..]),
+        (CLOUD_DELETE, json!({"cloud": cloud}), &["", "/cloud"][..]),
+    ];
+    let mut values = crate::tests::hostile_values();
+    values.extend([Value::Array(vec![json!([1, 2]); 1000]), json!([1e308, 0]), json!("x".repeat(600))]);
+    let mut internal = Vec::new();
+    for (cmd, template, slots) in calls {
+        for (slot, value) in slots.iter().flat_map(|slot| values.iter().map(move |value| (slot, value))) {
+            let mut p = template.clone();
+            if let Some(place) = p.pointer_mut(slot) {
+                *place = value.clone();
+            }
+            let mut copy = s.scratch();
+            if let Err(crate::EngineError::Internal(_, msg)) = copy.execute(cmd, &p) {
+                internal.push(format!("{cmd} {p}: {msg}"));
+            }
+            copy.doc.drawings.iter().for_each(|d| d.validate().unwrap());
+        }
+    }
+    assert!(internal.is_empty(), "cloud commands panicked:\n{}", internal.join("\n"));
+}

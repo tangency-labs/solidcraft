@@ -135,6 +135,31 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     refusal(&v)
 }
 
+/// A revision cloud's sides are measured by the drawing, each rule at its bound: a side under
+/// 0.1 mm, and more than 10,000 arcs (4 sides of 2500 mm in 1 mm arcs are 10,000; sides of
+/// 2500.6 mm round to 10,004).
+#[test]
+fn a_revision_clouds_sides_are_measured_at_their_bounds() {
+    let mut d = bare();
+    let mut id_source = IdSource::seeded(7083);
+    let row = d.allocate_id(&mut id_source).unwrap();
+    Arc::make_mut(&mut d.revisions).add(None, row).unwrap();
+    let sheet = CloudOn::Sheet(d.sheets[0].id);
+    let mut cloud = |points: Vec<[f64; 2]>, arc_mm: f64| {
+        let mut with = d.clone();
+        let id = with.allocate_id(&mut id_source).unwrap();
+        Arc::make_mut(&mut with.revisions).add_cloud(row, id, sheet, points, arc_mm).unwrap();
+        with.validate().map_err(|e| e.to_string())
+    };
+    let short = cloud(vec![[0.0, 0.0], [0.09, 0.0], [0.0, 30.0]], 10.0).unwrap_err();
+    assert!(short.contains("a cloud's corners are at least 0.1 mm apart"), "{short}");
+    assert_eq!(cloud(vec![[0.0, 0.0], [0.1, 0.0], [0.0, 30.0]], 10.0), Ok(()));
+    let square = |side: f64| vec![[0.0, 0.0], [side, 0.0], [side, side], [0.0, side]];
+    assert_eq!(cloud(square(2500.0), 1.0), Ok(()));
+    let many = cloud(square(2500.6), 1.0).unwrap_err();
+    assert!(many.contains("a cloud draws at most 10,000 arcs: make its arcs longer"), "{many}");
+}
+
 /// A drawing reads back as it was saved, and save, open and save again writes the same bytes, as
 /// does another run from the same seed. The file holds each field under the record's name for it,
 /// ids as their 13 characters, and no counter.

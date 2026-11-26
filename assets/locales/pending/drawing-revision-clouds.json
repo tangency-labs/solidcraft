@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.drawing_revision_cloud_add": "Add Revision Cloud",
+    "cmd.drawing_revision_cloud_edit": "Edit Revision Cloud",
+    "cmd.drawing_revision_cloud_delete": "Delete Revision Cloud"
+  },
+  "ar": {
+    "cmd.drawing_revision_cloud_add": "إضافة سحابة مراجعة",
+    "cmd.drawing_revision_cloud_edit": "تحرير سحابة المراجعة",
+    "cmd.drawing_revision_cloud_delete": "حذف سحابة المراجعة"
+  },
+  "de": {
+    "cmd.drawing_revision_cloud_add": "Revisionswolke hinzufügen",
+    "cmd.drawing_revision_cloud_edit": "Revisionswolke bearbeiten",
+    "cmd.drawing_revision_cloud_delete": "Revisionswolke löschen"
+  },
+  "he": {
+    "cmd.drawing_revision_cloud_add": "הוספת ענן גרסה",
+    "cmd.drawing_revision_cloud_edit": "עריכת ענן גרסה",
+    "cmd.drawing_revision_cloud_delete": "מחיקת ענן גרסה"
+  },
+  "ja": {
+    "cmd.drawing_revision_cloud_add": "リビジョンクラウドを追加",
+    "cmd.drawing_revision_cloud_edit": "リビジョンクラウドを編集",
+    "cmd.drawing_revision_cloud_delete": "リビジョンクラウドを削除"
+  },
+  "ko": {
+    "cmd.drawing_revision_cloud_add": "리비전 구름 추가",
+    "cmd.drawing_revision_cloud_edit": "리비전 구름 편집",
+    "cmd.drawing_revision_cloud_delete": "리비전 구름 삭제"
+  },
+  "vi": {
+    "cmd.drawing_revision_cloud_add": "Thêm đám mây sửa đổi",
+    "cmd.drawing_revision_cloud_edit": "Sửa đám mây sửa đổi",
+    "cmd.drawing_revision_cloud_delete": "Xóa đám mây sửa đổi"
+  },
+  "zh": {
+    "cmd.drawing_revision_cloud_add": "添加版本云线",
+    "cmd.drawing_revision_cloud_edit": "编辑版本云线",
+    "cmd.drawing_revision_cloud_delete": "删除版本云线"
+  }
+}

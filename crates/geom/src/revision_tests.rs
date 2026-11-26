@@ -136,10 +136,10 @@ fn deleting_a_row_reports_its_tags_which_keep_what_they_showed() {
     // A tag follows its row's revision as it is retyped.
     record.set(one, Field::Revision, "1A").unwrap();
     assert_eq!(record.tag_text(&record.tags()[0]), TagText::Revision("1A".into()));
-    assert_eq!(record.delete(two).unwrap(), [b, c]);
+    assert_eq!(record.delete(two).unwrap().tags, [b, c]);
     assert_eq!(shown(&record), [TagText::Revision("1A".into()), TagText::Lost("2".into()), TagText::Lost("2*".into())]);
     assert_eq!(record.tags().len(), 3, "never removed");
-    assert_eq!(record.delete(one).unwrap(), [a]);
+    assert_eq!(record.delete(one).unwrap().tags, [a]);
     assert_eq!(add_tag(&mut record, one), Err(Invalid("no row has that id")));
     assert_eq!(record.tags()[0].size_mm, 8.3);
     record.validate().unwrap();
@@ -306,4 +306,90 @@ fn a_tags_edit_keeps_its_rules() {
     assert_eq!(record.add_tag(row, fresh(), 77, [f64::INFINITY, 0.0]), Err(Invalid("a tag is on paper")));
     record.delete_tag(tag).unwrap();
     assert!(record.tags().is_empty());
+}
+
+const BOX: [[f64; 2]; 4] = [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]];
+
+/// A cloud's rules, each at its bounds: the corners, paper, the arc size, the least area, a
+/// crossing outline, what it is on, its row and its id. The drawing measures its sides and its arcs.
+#[test]
+fn a_clouds_rules_hold_at_their_bounds() {
+    let mut record = RevisionRecord::default();
+    let row = add(&mut record, None).unwrap();
+    let mut try_add = |points: &[[f64; 2]], arc_mm: f64| record.add_cloud(row, fresh(), CloudOn::Sheet(7), points.to_vec(), arc_mm);
+    assert_eq!(try_add(&BOX[..2], 10.0), Err(Invalid("a cloud's outline has 3 to 200 corners")));
+    assert_eq!(try_add(&BOX[..3], 10.0), Ok(()));
+    let ring =
+        |n: usize| (0..n).map(|k| Vec2::from_angle(k as f64 * std::f64::consts::TAU / n as f64) * 100.0).map(|p| [p.x, p.y]).collect::<Vec<_>>();
+    assert_eq!(try_add(&ring(200), 1.0), Ok(()));
+    assert_eq!(try_add(&ring(201), 1.0), Err(Invalid("a cloud's outline has 3 to 200 corners")));
+    assert_eq!(try_add(&[[0.0, 0.0], [f64::NAN, 0.0], [0.0, 5.0]], 10.0), Err(Invalid("a cloud is on paper")));
+    assert_eq!(try_add(&[[0.0, 0.0], [5000.1, 0.0], [0.0, 5.0]], 10.0), Err(Invalid("a cloud is on paper")));
+    for (arc_mm, ok) in [(0.99, false), (1.0, true), (50.0, true), (50.01, false), (f64::NAN, false), (f64::INFINITY, false)] {
+        let added = try_add(&BOX, arc_mm);
+        assert_eq!(added.is_ok(), ok, "{arc_mm}: {added:?}");
+    }
+    // A sliver 100 mm long closes 50 mm² per mm of height: 0.019 mm high is 0.95 mm².
+    assert_eq!(try_add(&[[0.0, 0.0], [100.0, 0.0], [50.0, 0.019]], 10.0), Err(Invalid("a cloud closes at least 1 mm²")));
+    assert_eq!(try_add(&[[0.0, 0.0], [100.0, 0.0], [50.0, 0.0200001]], 10.0), Ok(()));
+    assert_eq!(try_add(&[[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]], 10.0), Err(Invalid("a cloud closes at least 1 mm²")));
+    // Its first side, y = x, and its third, (20, 0) to (0, 30), cross at (12, 12); it closes 100 mm².
+    let bow_tie = [[0.0, 0.0], [20.0, 20.0], [20.0, 0.0], [0.0, 30.0]];
+    assert_eq!(try_add(&bow_tie, 10.0), Err(Invalid("a cloud's outline never crosses itself")));
+    assert_eq!(record.add_cloud(row, fresh(), CloudOn::View(0), BOX.to_vec(), 10.0), Err(Invalid("a cloud is on a sheet or a view")));
+    assert_eq!(record.add_cloud(fresh(), fresh(), CloudOn::Sheet(7), BOX.to_vec(), 10.0), Err(Invalid("no row has that id")));
+    assert_eq!(record.add_cloud(row, row, CloudOn::Sheet(7), BOX.to_vec(), 10.0), Err(Invalid("that id is taken")));
+    record.validate().unwrap();
+}
+
+/// A row's delete leaves its clouds showing the revision they had. An edit keeps a cloud's rules.
+/// A cloud's id is its own. A record with clouds round-trips, and one with none writes none.
+#[test]
+fn a_rows_delete_leaves_its_clouds_and_edits_keep_their_rules() {
+    let mut record = RevisionRecord::default();
+    let one = add(&mut record, None).unwrap();
+    let two = add(&mut record, None).unwrap();
+    assert!(serde_json::to_value(&record).unwrap().get("clouds").is_none(), "none written while there are none");
+    let (a, b) = (fresh(), fresh());
+    record.add_cloud(one, a, CloudOn::Sheet(7), BOX.to_vec(), 10.0).unwrap();
+    record.add_cloud(two, b, CloudOn::View(8), BOX.to_vec(), 5.0).unwrap();
+    assert_eq!(record.add_tag(one, a, 77, [0.0, 0.0]), Err(Invalid("that id is taken")));
+    assert_eq!(record.add(None, b), Err(Invalid("that id is taken")));
+    assert_eq!(record.cloud_text(&record.clouds()[1]), TagText::Revision("2".into()));
+    let lost = record.delete(two).unwrap();
+    assert_eq!((lost.tags, lost.clouds), (vec![], vec![b]));
+    assert_eq!(record.cloud_text(&record.clouds()[1]), TagText::Lost("2".into()));
+    record.validate().unwrap();
+    // An edit that breaks a rule leaves the cloud as it was.
+    assert_eq!(record.edit_cloud(a, |c| c.points.truncate(2)), Err(Invalid("a cloud's outline has 3 to 200 corners")));
+    assert_eq!(record.clouds()[0].points.len(), 4);
+    record.edit_cloud(a, |c| c.arc_mm = 20.0).unwrap();
+    assert_eq!(record.edit_cloud(9, |_| {}), Err(Invalid("no cloud has that id")));
+    let json = serde_json::to_value(&record).unwrap();
+    assert_eq!(json["clouds"][1]["on"], json!({"view": crate::ids::encode(8)}));
+    let back: RevisionRecord = serde_json::from_value(json).unwrap();
+    assert_eq!(back, record);
+    record.delete_clouds(&[a]);
+    assert_eq!(record.delete_cloud(a), Err(Invalid("no cloud has that id")));
+    record.delete_cloud(b).unwrap();
+    assert!(record.clouds().is_empty());
+}
+
+/// Random corners, crossing or not, of any size and arc size: the rules decide without a panic. The
+/// arcs of those kept are the drawing's paper code's, fuzzed there.
+#[test]
+fn fuzzed_clouds_never_panic_the_rules() {
+    use crate::bspline::tests::Lcg;
+    let mut rng = Lcg(0xc10d);
+    const NUMBERS: [f64; 8] = [0.0, -1.0, 1e-300, 0.05, 4999.0, 5001.0, f64::NAN, f64::INFINITY];
+    let mut kept = 0;
+    for round in 0..3000 {
+        let n = [0, 1, 2, 3, 4, 7, 50, 201][round % 8];
+        let number = |rng: &mut Lcg| if round % 5 == 0 { NUMBERS[(rng.unit() * 8.0) as usize % 8] } else { rng.unit() * 100.0 };
+        let points: Vec<[f64; 2]> = (0..n).map(|_| [number(&mut rng), number(&mut rng)]).collect();
+        let arc_mm = [0.5, 1.0, 10.0, 50.0, f64::NAN][round % 5];
+        let cloud = Cloud { id: 1, row: 2, on: CloudOn::View(3), points, arc_mm, lost: None };
+        kept += usize::from(cloud.check().is_ok());
+    }
+    assert!(kept > 0, "some outlines are kept");
 }

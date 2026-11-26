@@ -55,6 +55,7 @@ impl JsonSchema for SheetPaperScene {
                 ObjectKind::Fill,
                 ObjectKind::Sketch,
                 ObjectKind::RevisionTag,
+                ObjectKind::RevisionCloud,
                 ObjectKind::TitleBlock,
             ],
             true,
@@ -225,6 +226,16 @@ pub struct SheetSceneBalloon {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SheetSceneTag {
     pub tag: String,
+    pub drawn: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// One revision cloud on the sheet or in one of its views: whether its outline is in the scene, with
+/// why not.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SheetSceneCloud {
+    pub cloud: String,
     pub drawn: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -469,6 +480,9 @@ pub struct SheetSceneResult {
     /// Each revision tag on the sheet, in the drawing's order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<SheetSceneTag>,
+    /// Each revision cloud on the sheet and in its views, in the drawing's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clouds: Vec<SheetSceneCloud>,
     /// The views, dimensions, notes, balloons and sketches a deferred drawing shows as they last were.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub out_of_date: Vec<String>,

@@ -554,6 +554,7 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
             "next": d.revisions.next_revision(None),
             "issued": super::drawing_revision::issued(&d.revisions),
             "tags": super::drawing_revision::tags(&d.revisions),
+            "clouds": super::drawing_revision::clouds(&d.revisions),
         },
     }))
 }

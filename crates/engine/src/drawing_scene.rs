@@ -7,7 +7,7 @@
 //! ([`Drawing::label_text`]), and the dimensions, notes and balloons of those views
 //! ([`crate::drawing_dimension_paper`], [`crate::drawing_note_paper`], [`crate::drawing_balloon_paper`]); centre marks and lines; the sheet's parts lists and revision
 //! tables, each where its record places it, with its words, read with the title block's text
-//! ([`crate::drawing_table_paper`]); the notes and revision tags on the sheet itself
+//! ([`crate::drawing_table_paper`]); the notes, revision tags and revision clouds on the sheet itself
 //! ([`crate::drawing_revision_paper`]); then its title block's logos, lines and projection symbol, in
 //! the drawing's projection ([`title_block_paper`]), with its labels and values set on them
 //! ([`title_block_text`]). Within a band, groups paint in the order they join: views by id, their
@@ -96,6 +96,7 @@ use solidcraft_geom::paper::text::{Font, TextRun, font_in};
 use solidcraft_geom::paper::{Clip, DrawnFor, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, ObjectKind, Picture, Scene, check_path};
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid, PixelGridError};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::revision::{Cloud, CloudOn};
 use solidcraft_geom::{Aabb2, ArcMap};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_render::job::MAX_PICTURE_PIXEL_TESTS;
@@ -289,6 +290,14 @@ pub struct TagState {
     pub why: Option<String>,
 }
 
+/// One revision cloud on a sheet or in one of its views: whether it is in the scene, with why not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloudState {
+    pub cloud: u64,
+    pub drawn: bool,
+    pub why: Option<String>,
+}
+
 /// Where one object of a sheet's scene sits on paper, for picking and marking it. Beside the scene,
 /// not in it, so no writer sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -387,6 +396,8 @@ pub struct SheetScene {
     pub tables: Vec<TableState>,
     /// Each revision tag on the sheet, in the drawing's order.
     pub tags: Vec<TagState>,
+    /// Each revision cloud on the sheet and in its views, in the drawing's order.
+    pub clouds: Vec<CloudState>,
     /// The views, dimensions, notes, balloons, sketches and fills a deferred drawing shows as they last
     /// were ([`as_shown`]), each with its kind as the scene knew it, so no reader works the kind out again
     /// from the id.
@@ -444,6 +455,8 @@ pub struct SheetView {
     pub tables: Vec<TableState>,
     /// Each revision tag on the sheet, in the drawing's order, as it last was.
     pub tags: Vec<TagState>,
+    /// Each revision cloud on the sheet and in its views, in the drawing's order, as it last was.
+    pub clouds: Vec<CloudState>,
     /// A title block's, a dimension's, a note's, a balloon's or a table's text waits for the search for a font to fall back to: the
     /// page extracts again on its next tick, and the text is set once the search has answered.
     pub waiting_for_fonts: bool,
@@ -668,6 +681,7 @@ pub fn build(s: &Session, drawing: &Drawing, sheet: u64) -> Result<SheetScene> {
     let fills = std::mem::take(&mut assembly.fills);
     let sketches = std::mem::take(&mut assembly.sketches);
     let tags = std::mem::take(&mut assembly.tags);
+    let clouds = std::mem::take(&mut assembly.clouds);
     let annotation_failures = std::mem::take(&mut assembly.annotation_failures);
     let (scene, views, objects, dimensions, notes, balloons) = assembly.finish()?;
     // Drawn at once, so nothing is as it last was.
@@ -676,7 +690,22 @@ pub fn build(s: &Session, drawing: &Drawing, sheet: u64) -> Result<SheetScene> {
     // parts apart has its copy's, as the sheet shows them.
     let state_of = |choice: &Choice| Some(shown.get(choice)?.as_ref().ok()?.state.clone());
     let drawn = owners.into_iter().filter(|(id, ..)| in_scene(&views, *id)).filter_map(|(_, choice, of)| Some((state_of(&choice)?, of))).collect();
-    Ok(SheetScene { scene, views, objects, dimensions, notes, balloons, tables, tags, annotation_failures, out_of_date, drawn, sketches, fills })
+    Ok(SheetScene {
+        scene,
+        views,
+        objects,
+        dimensions,
+        notes,
+        balloons,
+        tables,
+        tags,
+        clouds,
+        annotation_failures,
+        out_of_date,
+        drawn,
+        sketches,
+        fills,
+    })
 }
 
 /// Sheet `sheet` of `d`, the drawing open, as a command reads it: drawn at once ([`build`]), or for a
@@ -713,6 +742,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
         balloons,
         tables,
         tags: shown.tags,
+        clouds: shown.clouds,
         annotation_failures: shown.annotation_failures,
         out_of_date,
         drawn,
@@ -1377,13 +1407,21 @@ pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Sce
 }
 
 /// The notes on sheet `sheet` of `d`, by id, each with its fields read for that sheet, then its
-/// revision tags, in the drawing's order, all set in `lettering` in its line group's thin lines; and
+/// revision tags, then its revision clouds and those of its views, in the drawing's order, all set in
+/// `lettering` in its line group's thin lines; and
 /// whether a text waits for a font to fall back to, which only the window's sheet leaves to the
 /// search's thread (`wait` false).
 fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait: bool) -> (Vec<SheetText>, bool) {
     let on: Vec<&Arc<Note>> = d.notes.iter().filter(|note| note.anchor == Anchor::Sheet(sheet)).collect();
     let tags: Vec<_> = d.revisions.tags().iter().filter(|tag| tag.sheet == sheet).collect();
-    let Some(at) = d.sheets.iter().position(|one| one.id == sheet).filter(|_| !on.is_empty() || !tags.is_empty()) else {
+    // A view's clouds stand from its centre, so they move with it.
+    let origin = |cloud: &Cloud| match cloud.on {
+        CloudOn::Sheet(id) => (id == sheet).then_some(Vec2::ZERO),
+        CloudOn::View(view) => d.view(view).filter(|v| v.sheet == sheet).and_then(|_| d.view_centre(view).ok()),
+    };
+    let clouds: Vec<_> = d.revisions.clouds().iter().filter_map(|cloud| Some((cloud, origin(cloud)?))).collect();
+    let marked = !on.is_empty() || !tags.is_empty() || !clouds.is_empty();
+    let Some(at) = d.sheets.iter().position(|one| one.id == sheet).filter(|_| marked) else {
         return (Vec::new(), false);
     };
     let line_mm = LineKind::Thin.width_mm(d.sheets.get(at).and_then(|one| one.line_group).unwrap_or(d.line_group));
@@ -1393,7 +1431,7 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
         pending |= paper.pending;
         SheetText { object, group: paper.group, fonts: paper.fonts, why: paper.why }
     };
-    let mut texts = Vec::with_capacity(on.len() + tags.len());
+    let mut texts = Vec::with_capacity(on.len() + tags.len() + clouds.len());
     if !on.is_empty() {
         let state = s.model.state();
         let read = title_block_text::read(s, &mut Tree::new(&s.doc, &state), d, at, on.iter().map(|note| &note.content));
@@ -1402,6 +1440,9 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
     for tag in tags {
         let shows = crate::drawing_revision_paper::shows(&d.revisions, tag);
         texts.push(set(tag.id, crate::drawing_revision_paper::tag_group(tag, &shows, line_mm, &fonts)));
+    }
+    for (cloud, origin) in clouds {
+        texts.push(set(cloud.id, crate::drawing_revision_paper::cloud_group(cloud, origin, line_mm)));
     }
     (texts, pending)
 }
@@ -1569,6 +1610,7 @@ struct Assembly {
     gap_checks: usize,
     balloons: Vec<BalloonState>,
     tags: Vec<TagState>,
+    clouds: Vec<CloudState>,
     sketches: Vec<SketchState>,
     fills: Vec<FillState>,
 }
@@ -1649,7 +1691,8 @@ impl Assembly {
         }
     }
 
-    /// Adds `texts`, the sheet's own notes and revision tags, after the views' dimensions and notes.
+    /// Adds `texts`, the sheet's own notes, revision tags and revision clouds, after the views'
+    /// dimensions and notes.
     /// One that would take the scene past a paper scene's limits is left out and says why.
     fn add_sheet_texts(&mut self, texts: &[SheetText]) {
         for one in texts {
@@ -1671,6 +1714,7 @@ impl Assembly {
             };
             match kind {
                 ObjectKind::RevisionTag => self.tags.push(TagState { tag: one.object, drawn, why }),
+                ObjectKind::RevisionCloud => self.clouds.push(CloudState { cloud: one.object, drawn, why }),
                 _ => self.notes.push(NoteState { note: one.object, view: None, status: dimension::Status::Ok, drawn, why }),
             }
         }
@@ -1918,7 +1962,7 @@ fn assemble<D: Borrow<Drawn>>(
     let records = records.saturating_add(alone.font_records_beyond(&scene.fonts));
     let (states, around, beside, placed) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeMap::new());
     let (dimensions, notes, balloons) = (Vec::new(), Vec::new(), Vec::new());
-    let (tags, sketches, fills) = (Vec::new(), Vec::new(), Vec::new());
+    let (tags, clouds, sketches, fills) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut assembly = Assembly {
         scene,
         groups,
@@ -1933,6 +1977,7 @@ fn assemble<D: Borrow<Drawn>>(
         notes,
         balloons,
         tags,
+        clouds,
         sketches,
         fills,
         annotation_failures: Vec::new(),
@@ -2452,7 +2497,7 @@ struct Assembled {
     lettering: Lettering,
     cells: Vec<CellText>,
     text: Arc<Set>,
-    /// The sheet's own notes and revision tags, set with its block.
+    /// The sheet's own notes, revision tags and revision clouds, set with its block.
     notes: Arc<Vec<SheetText>>,
     /// Its views' labels, set with its block.
     labels: Arc<Vec<SetLabel>>,
@@ -2807,7 +2852,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let (stale_dimensions, stale_notes, stale_balloons) = (of(ObjectKind::Dimension), of(ObjectKind::Note), of(ObjectKind::Balloon));
     let waiting_for_fonts = pending || handed_back || !cache.waiting_dimensions(&d, &on, &state, &lettering, revision).is_empty();
     let inputs = cache.inputs(&d, record, &on);
-    let (scene, views, objects, dimensions, notes_drawn, balloons, table_states, tags, sketches, fills, annotation_failures, generation) =
+    let (scene, views, objects, dimensions, notes_drawn, balloons, table_states, tags, clouds, sketches, fills, annotation_failures, generation) =
         match cache.last.take() {
             // Text set while a font was looked for can differ with the same cells and faces.
             Some(last)
@@ -2832,6 +2877,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                     answer.balloons,
                     answer.tables,
                     answer.tags,
+                    answer.clouds,
                     answer.sketches,
                     answer.fills,
                     answer.annotation_failures,
@@ -2867,6 +2913,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 let fills = std::mem::take(&mut assembly.fills);
                 let sketches = std::mem::take(&mut assembly.sketches);
                 let tags = std::mem::take(&mut assembly.tags);
+                let clouds = std::mem::take(&mut assembly.clouds);
                 let annotation_failures = std::mem::take(&mut assembly.annotation_failures);
                 let (scene, views, objects, dimensions, notes, balloons) = assembly.finish()?;
                 let generation = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -2879,6 +2926,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                     balloons,
                     table_states,
                     tags,
+                    clouds,
                     sketches,
                     fills,
                     annotation_failures,
@@ -2901,6 +2949,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         stale_balloons,
         tables: table_states,
         tags,
+        clouds,
         waiting_for_fonts,
         annotation_failures,
         sketches,
