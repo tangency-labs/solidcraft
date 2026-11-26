@@ -13,7 +13,7 @@ use serde_json::Value;
 use solidcraft_doc::drawing::centre_circle::{CentreCircle, MAX_CIRCLE_HOLES, MIN_CIRCLE_HOLES, names_a_hole_twice};
 use solidcraft_doc::drawing::centre_line::CentreLine;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
-use solidcraft_doc::drawing::dimension::{CornerPick, Status};
+use solidcraft_doc::drawing::dimension::{CornerPick, Reference, Status};
 use solidcraft_doc::ids;
 use std::sync::Arc;
 
@@ -128,7 +128,7 @@ fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<
         .iter()
         .map(|hole| s.doc.edge_reference(&s.model, &hole.pick, &hole.path).map_err(|e| bad(cmd, e.to_string())))
         .collect::<Result<Vec<_>>>()?;
-    check_drawn(&record, view, holes.iter().map(|hole| hole.path.as_slice()), cmd)?;
+    check_drawn(&record, view, holes.iter().map(Reference::Edge), cmd)?;
     if names_a_hole_twice(&holes) {
         return Err(bad(cmd, "it names a hole twice"));
     }
@@ -245,7 +245,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         }),
         exact: r.exact,
         candidates,
-        warnings: centre_warning(d, circle.view, circle.holes.iter().map(|hole| hole.path.as_slice())),
+        warnings: centre_warning(d, circle.view, circle.holes.iter().map(Reference::Edge)),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(EngineError::from)

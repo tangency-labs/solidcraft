@@ -508,6 +508,7 @@ fn plate(holes: &[[f64; 2]]) -> (Session, u64, Vec<usize>) {
         place: ViewPlace::At([200.0, 150.0]),
         settings: ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() },
         reference_shown_percent: 0.0,
+        centre_marks: None,
         label: None,
     })]);
     d.validate().unwrap();
@@ -614,6 +615,7 @@ fn a_pitch_circle_needs_its_holes_face_on_and_sound_input() {
         place: ViewPlace::At([200.0, 50.0]),
         settings: ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() },
         reference_shown_percent: 0.0,
+        centre_marks: None,
         label: None,
     })]);
     d.validate().unwrap();
