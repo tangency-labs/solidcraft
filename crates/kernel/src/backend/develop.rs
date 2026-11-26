@@ -8,7 +8,9 @@ use solidcore_ops::develop::{BendOps as _, LapOps as _, Rigid2Ops as _, Rigid3Op
 use solidcore_record::brep::Curve;
 use solidcore_record::develop::{Anchor, Bead, BeadForm, BeadOutline, Bend, Development, Lap, Rigid2, Rigid3, Sheet, Surface};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::develop::{BeadAgainst, BeadRefusal, ContourRefusal, Develop, Folded, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
+use solidcraft_kernel_api::develop::{
+    BeadAgainst, BeadRefusal, ContourRefusal, Develop, Folded, JointRefusal, PanelRefusal, ProfileFrame, Refusal, RuleRefusal,
+};
 
 use super::Solidcore;
 
@@ -132,6 +134,27 @@ impl Develop for Solidcore {
 
     fn tear_slit(&self, from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]> {
         ops::tear_slit(from, to, depth, ends, at, outline, place)
+    }
+
+    fn anchor_past_outer_sharp(&self, toward_material: bool, angle: f64, thickness: f64) -> f64 {
+        ops::anchor_past_outer_sharp(toward_material, angle, thickness)
+    }
+
+    fn profile_frame(&self, anchor: &Anchor, toward_material: bool, angle: f64, thickness: f64, outline: &Loop2) -> ProfileFrame {
+        let f = ops::profile_frame(anchor, toward_material, angle, thickness, outline);
+        ProfileFrame { origin: f.origin, x: f.x, y: f.y, depth: f.depth, height: f.height }
+    }
+
+    fn profile_tilt(&self, normal: Vec3, panel: Vec3) -> f64 {
+        ops::profile_tilt(normal, panel)
+    }
+
+    fn edge_fractions(&self, a: Vec2, b: Vec2, anchor: &Anchor, along: [f64; 2]) -> Option<[f64; 2]> {
+        ops::edge_fractions(a, b, anchor, along)
+    }
+
+    fn shift_along(&self, from: &Anchor, to: &Anchor) -> f64 {
+        ops::shift_along(from, to)
     }
 
     fn curve_through(&self, points: &[Vec2]) -> Vec<Seg2> {
