@@ -393,8 +393,12 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     app.drawing_workspace.selection_seen = one;
     let state = &app.drawing_workspace;
     let ours = state.shown_for.is_some() && state.options.and_then(Tool::object) == state.shown_for;
-    let free =
-        !state.settings_open && state.add_sheet.is_none() && state.first_sheet.is_none() && state.placement.is_none() && state.options.is_none();
+    let free = !state.settings_open
+        && state.add_sheet.is_none()
+        && state.apply_template.is_none()
+        && state.first_sheet.is_none()
+        && state.placement.is_none()
+        && state.options.is_none();
     if !ours && !free {
         app.drawing_workspace.shown_for = None;
         return;
@@ -2858,6 +2862,27 @@ mod tests {
 
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3));
+    }
+
+    /// A view picked while Apply Drawing Template is open leaves the window open: the view's panel
+    /// waits, as it does for the other windows, instead of opening in the window's place.
+    #[test]
+    fn picking_a_view_keeps_apply_drawing_template_open() {
+        use serde_json::json;
+
+        let mut h = drawing_open(json!({}));
+        let made = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[175,140]})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        drawing_menu(&mut h, "Apply Drawing Template");
+        assert!(h.app.drawing_workspace.apply_template.is_some());
+
+        let drawing = the_drawing(&h).id;
+        h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Drawing { drawing, object: view }]})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Drawing { drawing, object: view }]);
+        assert!(h.app.drawing_workspace.apply_template.is_some(), "the window stays open");
+        assert_eq!(h.app.drawing_workspace.options, None, "no view panel takes its place");
     }
 
     /// Save as Drawing Template writes the open drawing to the `.scdwg` file the save picker names, as
