@@ -467,6 +467,21 @@ its provenance, not its place.
 - **Elsewhere:** library location, library path.
 - **For translators:** a place on a disk or a drive; not a place in a design.
 
+### library receipt
+
+What a design's copy of a *library entry* keeps about where it came from: the library, the entry,
+the entry's revision then, and a hash of the values copied.
+
+The design owns the copy; the receipt only lets SolidCraft say whether the library has a newer
+revision or the copy was changed in the design, and update the copy. A copy from a library file
+(`library.apply`) has no receipt.
+
+- **In SolidCraft:** `solidcraft_doc::library_origin::LibraryOrigin`, the `origin` key of a design
+  material and of a look; `library.entry.status`, `library.entry.update`.
+- **Don't use:** link (a design's link to another file is something else), reference, source.
+- **Elsewhere:** library link, catalog origin.
+- **For translators:** a note of where a copy came from; not a shop receipt or a payment.
+
 ### master spline
 
 One tooth left out, or one space filled, in a shaft spline, so that the hub goes on in one position only.

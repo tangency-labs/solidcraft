@@ -65,6 +65,7 @@ pub use format_offsets::whole_profile_selection_from_value;
 pub use inline_params::Defined;
 pub mod joints;
 pub mod json_layout;
+pub mod library_origin;
 mod lineage;
 pub mod metadata;
 pub mod midsurface;

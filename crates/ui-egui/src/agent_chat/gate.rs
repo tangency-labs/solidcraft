@@ -158,6 +158,7 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "library.entry.status"
         )
 }
 
@@ -513,6 +514,9 @@ mod tests {
         // Nothing named: the command alone, as before.
         assert_eq!(exec("library.entry.remove", json!({})), Verdict::Ask("library.entry.remove".into()));
         assert_eq!(exec("library.entry.list", json!({"library": "user.shop"})), Verdict::Run { change: false });
+        // Comparing the design's copies with their entries, and updating them, write no library.
+        assert_eq!(exec("library.entry.status", json!({})), Verdict::Run { change: false });
+        assert_eq!(exec("library.entry.update", json!({"all": true})), Verdict::Run { change: true });
     }
 
     /// Every registered `file.*` and `doc.*` command asks, so a new one cannot slip through by

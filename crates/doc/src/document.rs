@@ -7014,6 +7014,9 @@ pub struct UserMaterial {
     pub name: String,
     /// Density (g/cm³).
     pub density: f64,
+    /// The library entry it was copied from, when a command copied it from one (`library.entry.status`).
+    #[serde(default, deserialize_with = "crate::library_origin::read", skip_serializing_if = "crate::library_origin::unsaved")]
+    pub origin: Option<crate::library_origin::LibraryOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<crate::appearance::Look>,
     /// Candidate engineering data; independent of assigned mass density and optics.

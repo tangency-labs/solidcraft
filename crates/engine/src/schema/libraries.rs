@@ -544,6 +544,112 @@ pub struct ListedEntry {
     pub why: Option<String>,
 }
 
+/// Say whether each of this design's copies of library entries is up to date, compared with the
+/// libraries the session holds. Reads no files and changes nothing.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryEntryStatusParams {
+    /// Only these design materials, by name (at most 1000), each one copied from a library.
+    /// Default: every design material copied from a library.
+    #[serde(default)]
+    pub materials: Option<Vec<String>>,
+    /// Also the looks on bodies, faces and components copied from a library. Default: true, or
+    /// false when `materials` is given.
+    #[serde(default)]
+    pub looks: Option<bool>,
+}
+
+/// What `library.entry.status` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LibraryCopiesStatus {
+    /// Every copy asked about: the design materials, then each look copied from a library once
+    /// with the number of bodies, faces and components that show it.
+    pub copies: Vec<LibraryCopy>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One copy of a library entry in the design, and how it compares with the entry now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LibraryCopy {
+    /// `material` (a design material) or `appearance` (a look on bodies, faces or components).
+    pub kind: String,
+    /// The design material's name, or the look's.
+    pub name: String,
+    /// How many bodies, faces and components show the look (looks only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<usize>,
+    /// The entry it was copied from, as its receipt says; none when the receipt was damaged.
+    pub entry: Option<String>,
+    /// The entry's revision when it was copied.
+    pub revision: Option<String>,
+    /// `up_to_date`; `changed_here` (changed in this design since it was copied); `out_of_date`
+    /// (the library has a newer revision); `entry_missing` (its library is used but no longer
+    /// has it); `library_unavailable`; `library_not_listed` (no listed place holds its library);
+    /// or `receipt_damaged` (the file held a receipt in a shape no receipt has, so it isn't trusted).
+    pub state: String,
+    /// For `out_of_date`: whether the copy was changed in this design too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_here_too: Option<bool>,
+    /// The entry's revision now, when its library has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<String>,
+    /// Why it can't be compared with its entry, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// Replace copies' values with their library entries' current ones, in one undo step. A copy
+/// changed in this design is replaced only with `discard_changes`; one whose entry can't be read
+/// is refused with the reason.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryEntryUpdateParams {
+    /// Design materials copied from a library, by name (at most 1000). Their names, bodies and
+    /// uses stay.
+    #[serde(default)]
+    pub materials: Vec<String>,
+    /// Looks copied from a library, by the entry's id (at most 1000): every body, face and
+    /// component that shows a copy of it gets the entry's look now.
+    #[serde(default)]
+    pub looks: Vec<String>,
+    /// Every copy in the design. Default: false.
+    #[serde(default)]
+    pub all: bool,
+    /// Replace the changes made in this design too. Default: false, so a copy changed here is refused.
+    #[serde(default)]
+    pub discard_changes: bool,
+}
+
+/// What `library.entry.update` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LibraryCopiesUpdated {
+    /// Every copy asked about, updated or already up to date.
+    pub copies: Vec<UpdatedCopy>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One copy `library.entry.update` looked at.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UpdatedCopy {
+    /// `material` or `appearance`.
+    pub kind: String,
+    /// The design material's name, or the look's.
+    pub name: String,
+    /// How many bodies, faces and components show the look (looks only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<usize>,
+    /// The entry it is a copy of.
+    pub entry: String,
+    /// The entry's revision the copy holds now.
+    pub revision: String,
+    /// Whether its values changed; false when it was up to date already.
+    pub updated: bool,
+}
+
 #[cfg(test)]
 #[path = "libraries_tests.rs"]
 mod tests;

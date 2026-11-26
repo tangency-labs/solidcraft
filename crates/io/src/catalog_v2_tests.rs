@@ -44,7 +44,13 @@ fn rich() -> Catalog {
     look.name = "Original opaque study".into();
     look.pbr = Some(PbrParameters::new(1.0, 0.3, 1.5).unwrap());
     doc.appearances.bodies.insert("Body1".into(), look.clone());
-    doc.user_materials.push(UserMaterial { name: "Original candidate".into(), density: 0.8, appearance: Some(look), physical_card: Some(card()) });
+    doc.user_materials.push(UserMaterial {
+        name: "Original candidate".into(),
+        origin: None,
+        density: 0.8,
+        appearance: Some(look),
+        physical_card: Some(card()),
+    });
     Catalog::from_document(&doc, "user.test", "Original v2 fixture", Default::default()).unwrap()
 }
 
@@ -106,6 +112,7 @@ fn a_version_2_card_keeps_its_revision_through_a_catalog() {
     let mut doc = Document::default();
     doc.user_materials.push(UserMaterial {
         name: "Original printed candidate".into(),
+        origin: None,
         density: 1.24,
         appearance: None,
         physical_card: Some(card.clone()),
@@ -156,7 +163,13 @@ fn rich_export_bounds_retained_definitions_before_whole_catalog_encoding() {
     let record = ValidatedCard::from_value(&v).unwrap();
     let mut doc = Document::default();
     for i in 0..64 {
-        doc.user_materials.push(UserMaterial { name: format!("Candidate {i}"), density: 0.8, appearance: None, physical_card: Some(record.clone()) });
+        doc.user_materials.push(UserMaterial {
+            name: format!("Candidate {i}"),
+            origin: None,
+            density: 0.8,
+            appearance: None,
+            physical_card: Some(record.clone()),
+        });
     }
     assert!(Catalog::from_document(&doc, "user.test", "Original large fixture", Default::default()).unwrap_err().to_string().contains("4 MiB"));
 }

@@ -144,7 +144,7 @@ It is supplied metadata, not verified permission or a publisher signature. URLs 
 fetched. The default `LicenseRef-User-Provided` does not claim that user data is openly
 licensed. No external art/data is bundled in this slice. Catalog provenance/revisions stay
 in the catalog: values are copied into existing `Look`/`UserMaterial` records without a
-persistent catalog-origin/update receipt. Card source records and property conditions
+receipt (a copy from a listed library keeps one: see Copies and receipts). Card source records and property conditions
 belong to the card and are copied exactly. Resource embedding and explicit update
 links remain separate work.
 
@@ -256,6 +256,34 @@ would take the library past a limit in the table above. Every path follows the n
 design's links follow. After a write the library is read again, as a scan reads it, so the next
 command sees the write. The writes are in the plugins' "file" group, and the in-app Assistant asks
 before each one.
+
+### Copies and receipts
+
+```json
+{"command":"material.assign","params":{"bodies":["Body1"],"entry":"user.shop/material-steel"}}
+{"command":"appearance.assign","params":{"bodies":["Body1"],"entry":"user.shop/appearance-blue"}}
+{"command":"library.entry.status","params":{}}
+{"command":"library.entry.update","params":{"materials":["Steel"],"looks":["user.shop/appearance-blue"]}}
+```
+
+`material.assign` and `appearance.assign` take `entry`, an entry of a listed library, in place of a
+material name or the look keys. The entry's values are copied into the design in the same undo step,
+with a receipt: the library, the entry, its revision and a hash of the values copied. The design
+owns the copy, so it opens and computes the same without the library. One of the 14 materials
+SolidCraft has always had (Steel, ABS Plastic, ...) is named, never copied. The same entry again
+reuses its copy; another material of that name is refused.
+
+`library.entry.status` lists each copy with a receipt (design materials, then each look once with
+its number of targets) and compares it with its entry as the session holds it now, reading no files:
+`up_to_date`, `changed_here` (edited in the design), `out_of_date` (a newer revision, with
+`changed_here_too`), `entry_missing`, `library_unavailable` (while its place is read or can't be),
+`library_not_listed` or `receipt_damaged`. A rename isn't a change: the values hash leaves names out.
+
+`library.entry.update` replaces copies' values with their entries' current ones in one undo step (or
+`all: true`). A material keeps its name and bodies; every body, face and component showing a look's
+copy gets the new look. A copy changed in the design needs `discard_changes: true`, and a copy that
+can't be compared is refused with the reason; nothing changes then. A design without receipts is
+unchanged, and the last release keeps the receipts it doesn't know and saves them back.
 
 ## Scope
 

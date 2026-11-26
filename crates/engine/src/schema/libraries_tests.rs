@@ -1,10 +1,11 @@
 use serde_json::{Value, json};
 
 use super::{
-    LibraryApplied, LibraryApplyParams, LibraryCreateParams, LibraryEntriesListed, LibraryEntryAddParams, LibraryEntryCopyParams,
-    LibraryEntryEditParams, LibraryEntryListParams, LibraryEntryRemoveParams, LibraryExportParams, LibraryExported, LibraryInspectParams,
-    LibraryInspected, LibraryPlaceChange, LibraryPlacesAddParams, LibraryPlacesListParams, LibraryPlacesListed, LibraryPlacesRefreshParams,
-    LibraryPlacesRefreshed, LibraryPlacesRemoveParams, LibraryPlacesSetParams, LibraryWritten,
+    LibraryApplied, LibraryApplyParams, LibraryCopiesStatus, LibraryCopiesUpdated, LibraryCreateParams, LibraryEntriesListed, LibraryEntryAddParams,
+    LibraryEntryCopyParams, LibraryEntryEditParams, LibraryEntryListParams, LibraryEntryRemoveParams, LibraryEntryStatusParams,
+    LibraryEntryUpdateParams, LibraryExportParams, LibraryExported, LibraryInspectParams, LibraryInspected, LibraryPlaceChange,
+    LibraryPlacesAddParams, LibraryPlacesListParams, LibraryPlacesListed, LibraryPlacesRefreshParams, LibraryPlacesRefreshed,
+    LibraryPlacesRemoveParams, LibraryPlacesSetParams, LibraryWritten,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -42,6 +43,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<LibraryEntryEditParams>(), &["definition", "entry", "provenance", "revision"]);
     assert_keys(input_schema_for::<LibraryEntryRemoveParams>(), &["entry", "revision"]);
     assert_keys(input_schema_for::<LibraryEntryCopyParams>(), &["entry", "to"]);
+    assert_keys(input_schema_for::<LibraryEntryStatusParams>(), &["looks", "materials"]);
+    assert_keys(input_schema_for::<LibraryEntryUpdateParams>(), &["all", "discard_changes", "looks", "materials"]);
 }
 
 #[test]
@@ -168,5 +171,40 @@ fn library_write_commands_reply_with_their_schemas() {
     );
     check("library.entry.copy", json!({"entry": added["entry"], "to": "user.shop"}), &written);
     check("library.entry.remove", json!({"entry": edited["entry"], "revision": edited["revision"]}), &written);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The copy commands reply as their output schemas say, in Warn without warnings: a library material
+/// and look copied into the design, their status, and an update.
+#[test]
+fn library_copy_commands_reply_with_their_schemas() {
+    use solidcraft_io::library::{Libraries, Place, PlaceRow, scan};
+    let (status, updated) = (output_schema_for::<LibraryCopiesStatus>(), output_schema_for::<LibraryCopiesUpdated>());
+    let folder = solidcraft_io::vfs::temp_dir().join(format!("sc-library-copy-schema-{}", std::process::id())).to_string_lossy().into_owned();
+    let _ = std::fs::remove_dir_all(&folder);
+    let row = PlaceRow { place: Place::Library(folder.clone()), read_only: false };
+    let scans = [std::sync::Arc::new(scan(&row.place))];
+    let libraries = Libraries::new(std::sync::Arc::new(scan(&Place::BuiltIn)), None, vec![row], &scans, &[]);
+    let mut s = Session { param_check: ParamCheck::Warn, libraries: std::sync::Arc::new(libraries), ..Session::default() };
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run(&mut s, "library.create", json!({"place": folder, "name": "Shop"}));
+    let steel = json!({"kind": "material", "value": {"name": "Shop steel", "density_g_cm3": 7.85}});
+    let material = run(&mut s, "library.entry.add", json!({"library": "user.shop", "definition": steel}));
+    let blue = json!({"kind": "appearance", "value": {"name": "Shop blue", "color": [20, 40, 200], "opacity": 1.0}});
+    let look = run(&mut s, "library.entry.add", json!({"library": "user.shop", "definition": blue}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "material.assign", json!({"bodies": ["Body1"], "entry": material["entry"]}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Body1"], "entry": look["entry"]}));
+    for (id, p, schema) in [
+        ("library.entry.status", json!({}), &status),
+        ("library.entry.status", json!({"materials": ["Shop steel"], "looks": true}), &status),
+        ("library.entry.update", json!({"all": true}), &updated),
+        ("library.entry.update", json!({"materials": ["Shop steel"], "looks": [look["entry"]], "discard_changes": false}), &updated),
+    ] {
+        let r = run(&mut s, id, p);
+        let schema = schema.as_value();
+        assert!(conforms(schema, schema, &r), "{id}: {r} doesn't match {schema}");
+        assert!(r.get("param_warnings").is_none(), "{id}: {r}");
+    }
     let _ = std::fs::remove_dir_all(&folder);
 }

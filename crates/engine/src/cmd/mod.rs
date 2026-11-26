@@ -193,6 +193,7 @@ pub(crate) mod inspect;
 mod interference;
 pub(crate) mod joints;
 mod libraries;
+mod library_copy;
 pub mod mass_properties;
 mod material_properties;
 mod materials;

@@ -32,7 +32,7 @@ fn a_version_1_card_keeps_its_exact_bytes() {
         r#"{"temperature_k":293.15,"moisture_dry_basis_kg_kg":null,"strain_rate_per_s":null,"state":"synthetic"}}]}"#
     );
     assert_eq!(serde_json::to_string(&saved).unwrap(), bytes);
-    let material = crate::UserMaterial { name: "Fixture".into(), density: 0.6, appearance: None, physical_card: Some(saved) };
+    let material = crate::UserMaterial { name: "Fixture".into(), density: 0.6, appearance: None, physical_card: Some(saved), origin: None };
     assert_eq!(crate::LinkedBodyProperties::fingerprint(&material).unwrap(), "0801faaf6098a2222a35c9f99f30f634eaf059eacc5cdd95d9b4b9fc14f9f6c7");
 }
 

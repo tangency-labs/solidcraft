@@ -477,6 +477,7 @@ fn physical_catalog_import_respects_design_cap_and_builtin_names_without_partial
     for i in 0..solidcraft_doc::MAX_USER_MATERIALS {
         s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
             name: format!("Existing {i}"),
+            origin: None,
             density: 1.0,
             appearance: None,
             physical_card: None,
@@ -697,4 +698,273 @@ fn a_read_only_place_takes_no_write_and_listing_entries_reads_no_files() {
     });
     assert_eq!(listed.unwrap()["entries"], json!([]));
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A design with the body Specimen in the component Part, and the user's library Shop at a writable
+/// place, holding the material Shop steel (with a look) and the look Shop blue. The folder goes
+/// when it is dropped.
+struct Shop {
+    s: Session,
+    folder: String,
+    steel: Value,
+    blue: Value,
+    component: u64,
+}
+impl Drop for Shop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+const STEEL: &str = r#"{"kind": "material", "value": {"name": "Shop steel", "density_g_cm3": 7.85, "appearance": {"name": "Grey", "color": [90, 90, 90], "opacity": 1.0}}}"#;
+const BLUE: &str = r#"{"kind": "appearance", "value": {"name": "Shop blue", "color": [20, 40, 200], "opacity": 1.0}}"#;
+fn shop(name: &str) -> Shop {
+    use solidcraft_io::library::{Place, PlaceRow};
+    let folder = local_folder(name);
+    let _ = std::fs::remove_dir_all(&folder);
+    let mut s = with_scanned(vec![PlaceRow { place: Place::Library(folder.clone()), read_only: false }]);
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run("library.create", json!({"place": folder, "name": "Shop"}));
+    let definition = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+    let steel = run("library.entry.add", json!({"library": "user.shop", "definition": definition(STEEL)}));
+    let blue = run("library.entry.add", json!({"library": "user.shop", "definition": definition(BLUE)}));
+    let component = run("component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run("solid.box", json!({"body_name": "Specimen", "length": 10, "width": 10, "height": 10}));
+    s.mark_saved();
+    Shop { s, folder, steel, blue, component }
+}
+/// Points on Specimen's top face and on one of its sides.
+fn top_and_side(s: &Session) -> (Value, Value) {
+    let bounds = s.model.state().body("Specimen").unwrap().mesh().bounds();
+    let (x, y, z) = ((bounds.min.x + bounds.max.x) * 0.5, (bounds.min.y + bounds.max.y) * 0.5, (bounds.min.z + bounds.max.z) * 0.5);
+    (json!({"body": "Specimen", "point": [x, y, bounds.max.z]}), json!({"body": "Specimen", "point": [bounds.min.x, y, z]}))
+}
+fn copies(s: &mut Session, p: Value) -> Vec<Value> {
+    let r = s.execute("library.entry.status", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    r["copies"].as_array().cloned().unwrap_or_default()
+}
+fn states(s: &mut Session) -> Vec<(String, String)> {
+    let state = |c: &Value| (c["kind"].as_str().unwrap_or_default().to_string(), c["state"].as_str().unwrap_or_default().to_string());
+    copies(s, json!({})).iter().map(state).collect()
+}
+fn pair(kind: &str, state: &str) -> (String, String) {
+    (kind.to_string(), state.to_string())
+}
+
+/// `material.assign` with `entry` copies a library material into the design with its receipt and
+/// assigns it, in one undo step; the same entry again reuses the copy. One of the 14 old built-in
+/// materials is named, never copied. The receipt's values hash is io's one rule, on both sides.
+#[test]
+fn a_library_material_is_copied_with_its_receipt_and_assigned_in_one_undo_step() {
+    use solidcraft_io::library::Located;
+    let mut shop = shop("sc-copies-material");
+    let (s, id) = (&mut shop.s, shop.steel["entry"].clone());
+    let undo = s.undo.len();
+    let r = s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": id})).unwrap();
+    assert_eq!(r, json!({"bodies": ["Specimen"], "material": "Shop steel", "entry": id, "reused": false}));
+    assert_eq!(s.undo.len(), undo + 1, "the copy and the assignment are one step");
+    let copy = s.doc.user_materials[0].clone();
+    let origin = copy.origin.clone().unwrap();
+    assert_eq!((origin.library(), origin.entry(), origin.revision()), ("user.shop", id.as_str().unwrap(), shop.steel["revision"].as_str().unwrap()));
+    let Located::Usable(entry) = s.libraries.locate(origin.entry()) else { panic!("the entry is usable") };
+    assert_eq!(origin.values(), entry.definition.values_hash().unwrap());
+    assert_eq!(Definition::material_values_hash(&copy).unwrap(), origin.values(), "a fresh copy hashes as its entry");
+    assert_eq!(copy.appearance.as_ref().map(|l| (l.name.as_str(), l.color)), Some(("Grey", [90, 90, 90])));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc.user_materials.is_empty() && !s.doc.materials.contains_key("Specimen"), "undo takes both back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    let again = s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": id})).unwrap();
+    assert_eq!((again["reused"].clone(), s.doc.user_materials.len()), (json!(true), 1));
+
+    // An old built-in material is named; a curated card is copied with the built-in library's receipt.
+    let steel = s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": "solidcraft.builtin/material-steel"})).unwrap();
+    assert_eq!(steel, json!({"bodies": ["Specimen"], "material": "Steel", "entry": "solidcraft.builtin/material-steel"}));
+    assert_eq!(s.doc.user_materials.len(), 1, "an old built-in material isn't copied");
+    let card = s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": "solidcraft.builtin/material-1-4016"})).unwrap();
+    assert_eq!((card["material"].clone(), card["reused"].clone()), (json!("1.4016"), json!(false)));
+    let curated = s.doc.user_materials.iter().find(|m| m.name == "1.4016").and_then(|m| m.origin.clone()).unwrap();
+    assert_eq!(curated.library(), "solidcraft.builtin");
+
+    // A design material of the same name with other values is never overwritten.
+    s.execute("material.create", &json!({"name": "Bench steel", "density_g_cm3": 7.0})).unwrap();
+    let bench = json!({"kind": "material", "value": {"name": "Bench steel", "density_g_cm3": 7.85}});
+    let bench = s.execute("library.entry.add", &json!({"library": "user.shop", "definition": bench})).unwrap();
+    let before = (Arc::clone(&s.doc), s.undo.len());
+    for (p, why) in [
+        (json!({"bodies": ["Specimen"], "entry": bench["entry"]}), "choose a new name explicitly"),
+        (json!({"bodies": ["Specimen"], "entry": shop.blue["entry"]}), "appearance.assign takes it"),
+        (json!({"bodies": ["Specimen"], "entry": "user.shop/material-nothing"}), "can't be used"),
+        (json!({"bodies": ["Specimen"], "entry": "Shop steel"}), "<library id>/<entry id>"),
+        (json!({"bodies": ["Specimen"], "entry": 5}), "<library id>/<entry id>"),
+        (json!({"bodies": ["Specimen"], "entry": id, "material": "Steel"}), "not both"),
+        (json!({"bodies": ["Nobody"], "entry": "solidcraft.builtin/material-1-4057"}), "existing bodies"),
+    ] {
+        let e = s.execute("material.assign", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    assert!(Arc::ptr_eq(&before.0, &s.doc) && before.1 == s.undo.len(), "a refusal changes nothing");
+}
+
+/// `appearance.assign` with `entry` puts the library look, with its receipt, on a body, a face and
+/// a component, in place of the look keys.
+#[test]
+fn a_library_look_goes_on_bodies_faces_and_components_with_its_receipt() {
+    let mut shop = shop("sc-copies-look");
+    let (component, id, steel) = (shop.component, shop.blue["entry"].clone(), shop.steel["entry"].clone());
+    let blue_revision = shop.blue["revision"].clone();
+    let s = &mut shop.s;
+    let (top, _) = top_and_side(s);
+    let p = json!({"bodies": ["Specimen"], "faces": [top], "components": ["Part"], "entry": id});
+    let r = s.execute("appearance.assign", &p).unwrap();
+    assert_eq!(r["entry"], id);
+    let look = s.doc.appearances.bodies["Specimen"].clone();
+    assert_eq!((look.name.as_str(), look.color, look.origin.as_ref().map(|o| o.entry())), ("Shop blue", [20, 40, 200], id.as_str()));
+    assert_eq!(look.origin.as_ref().map(|o| o.revision()), blue_revision.as_str());
+    assert_eq!((&s.doc.appearances.faces[0].look, &s.doc.appearances.components[&component]), (&look, &look));
+    let before = Arc::clone(&s.doc);
+    for (p, why) in [
+        (json!({"bodies": ["Specimen"], "entry": id, "color": [1, 2, 3]}), "not both"),
+        (json!({"bodies": ["Specimen"], "entry": steel}), "material.assign takes it"),
+        (json!({"bodies": ["Specimen"], "entry": 5}), "<library id>/<entry id>"),
+    ] {
+        let e = s.execute("appearance.assign", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    assert!(Arc::ptr_eq(&before, &s.doc), "a wrong `entry` never clears a look");
+}
+
+/// `library.entry.status` compares each copy with its entry as the session's libraries hold it now,
+/// by revision and by the values hash: up to date, changed here, out of date (and whether changed
+/// here too), entry missing, library unavailable, library not listed and receipt damaged. It reads
+/// no files and changes nothing.
+#[test]
+fn library_entry_status_says_how_each_copy_compares_with_its_entry() {
+    use solidcraft_io::library::{Place, PlaceRow};
+    let mut shop = shop("sc-copies-status");
+    let (steel, blue, folder) = (shop.steel.clone(), shop.blue.clone(), shop.folder.clone());
+    let s = &mut shop.s;
+    let (top, _) = top_and_side(s);
+    s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": steel["entry"]})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": ["Specimen"], "faces": [top], "entry": blue["entry"]})).unwrap();
+    let doc = Arc::clone(&s.doc);
+    let listed = copies(s, json!({}));
+    let up_to_date = json!({
+        "kind": "material", "name": "Shop steel", "entry": steel["entry"], "revision": steel["revision"],
+        "state": "up_to_date", "current_revision": steel["revision"],
+    });
+    assert_eq!(listed[0], up_to_date);
+    assert_eq!((&listed[1]["kind"], &listed[1]["targets"], &listed[1]["state"]), (&json!("appearance"), &json!(2), &json!("up_to_date")));
+    assert!(Arc::ptr_eq(&doc, &s.doc), "status changes nothing");
+    assert_eq!(copies(s, json!({"materials": ["Shop steel"]})).len(), 1, "naming materials leaves the looks out");
+    assert!(s.execute("library.entry.status", &json!({"materials": ["Nothing"]})).is_err());
+
+    // A rename keeps the receipt and the hash; a changed value reads as changed here.
+    s.execute("material.edit", &json!({"material": "Shop steel", "name": "Bench steel"})).unwrap();
+    assert_eq!(states(s), [pair("material", "up_to_date"), pair("appearance", "up_to_date")], "a rename isn't a change");
+    s.execute("material.edit", &json!({"material": "Bench steel", "density_g_cm3": 7.0})).unwrap();
+    assert_eq!(states(s), [pair("material", "changed_here"), pair("appearance", "up_to_date")]);
+
+    // The library moves on: the look wasn't changed here, the material was.
+    let darker = json!({"kind": "appearance", "value": {"name": "Shop blue", "color": [10, 20, 150], "opacity": 1.0}});
+    let edited = s.execute("library.entry.edit", &json!({"entry": blue["entry"], "revision": blue["revision"], "definition": darker})).unwrap();
+    let firmer: Value = serde_json::from_str(&STEEL.replace("7.85", "7.9")).unwrap();
+    let steel2 = s.execute("library.entry.edit", &json!({"entry": steel["entry"], "revision": steel["revision"], "definition": firmer})).unwrap();
+    let listed = copies(s, json!({}));
+    assert_eq!((&listed[0]["state"], &listed[0]["changed_here_too"]), (&json!("out_of_date"), &json!(true)), "{listed:?}");
+    assert_eq!((&listed[1]["state"], &listed[1]["changed_here_too"]), (&json!("out_of_date"), &json!(false)), "{listed:?}");
+    assert_eq!((&listed[0]["current_revision"], &listed[1]["current_revision"]), (&steel2["revision"], &edited["revision"]));
+
+    s.execute("library.entry.remove", &json!({"entry": steel["entry"], "revision": steel2["revision"]})).unwrap();
+    assert_eq!(states(s)[0], pair("material", "entry_missing"));
+    // While its place is still being read, the library is unavailable, never guessed missing.
+    let row = PlaceRow { place: Place::Library(folder.clone()), read_only: false };
+    let shop_libraries = Arc::clone(&s.libraries);
+    s.libraries = Arc::clone(&with_places(vec![row]).libraries);
+    assert_eq!(states(s), [pair("material", "library_unavailable"), pair("appearance", "library_unavailable")]);
+    s.libraries = Arc::clone(&Session::default().libraries);
+    assert_eq!(states(s), [pair("material", "library_not_listed"), pair("appearance", "library_not_listed")]);
+    s.libraries = shop_libraries;
+
+    // A receipt a file held in another shape is reported, not trusted.
+    let damaged: solidcraft_doc::UserMaterial = serde_json::from_value(json!({"name": "Odd", "density": 1.0, "origin": "user.shop/x"})).unwrap();
+    s.doc_mut().user_materials.push(damaged);
+    let odd = copies(s, json!({"materials": ["Odd"]}));
+    assert_eq!((&odd[0]["state"], &odd[0]["entry"]), (&json!("receipt_damaged"), &Value::Null), "{odd:?}");
+}
+
+/// `library.entry.update` brings copies up to date in one undo step: a material's values and receipt
+/// change while its name and bodies stay, and every target of a look changes. A copy changed in
+/// this design is replaced only with `discard_changes`; one that can't be compared is refused.
+#[test]
+fn library_entry_update_brings_copies_up_to_date_and_keeps_changes_made_here_unless_told() {
+    let mut shop = shop("sc-copies-update");
+    let (steel, blue) = (shop.steel.clone(), shop.blue.clone());
+    let s = &mut shop.s;
+    let (top, side) = top_and_side(s);
+    s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": steel["entry"]})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": ["Specimen"], "faces": [top, side], "entry": blue["entry"]})).unwrap();
+
+    let before = (Arc::clone(&s.doc), s.undo.len(), s.revision);
+    let r = s.execute("library.entry.update", &json!({"all": true})).unwrap();
+    let updated: Vec<Value> = r["copies"].as_array().unwrap().iter().map(|c| c["updated"].clone()).collect();
+    assert_eq!(updated, [json!(false), json!(false)], "{r}");
+    assert!(Arc::ptr_eq(&before.0, &s.doc) && (before.1, before.2) == (s.undo.len(), s.revision), "nothing to do changes nothing");
+
+    let darker = json!({"kind": "appearance", "value": {"name": "Shop blue", "color": [10, 20, 150], "opacity": 1.0}});
+    let edited = s.execute("library.entry.edit", &json!({"entry": blue["entry"], "revision": blue["revision"], "definition": darker})).unwrap();
+    let r = s.execute("library.entry.update", &json!({"looks": [blue["entry"]]})).unwrap();
+    let expected =
+        json!([{"kind": "appearance", "name": "Shop blue", "targets": 3, "entry": blue["entry"], "revision": edited["revision"], "updated": true}]);
+    assert_eq!(r["copies"], expected);
+    let a = &s.doc.appearances;
+    let looks = [&a.bodies["Specimen"], &a.faces[0].look, &a.faces[1].look];
+    let new =
+        |l: &&solidcraft_doc::appearance::Look| l.color == [10, 20, 150] && l.origin.as_ref().map(|o| o.revision()) == edited["revision"].as_str();
+    assert!(looks.iter().all(new), "{looks:?}");
+    assert_eq!(s.undo.len(), before.1 + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.appearances, before.0.appearances, "one step takes every target back");
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    s.execute("material.edit", &json!({"material": "Shop steel", "density_g_cm3": 7.0})).unwrap();
+    let held = Arc::clone(&s.doc);
+    let e = s.execute("library.entry.update", &json!({"materials": ["Shop steel"]})).unwrap_err().to_string();
+    assert!(e.contains("discard_changes"), "{e}");
+    assert!(Arc::ptr_eq(&held, &s.doc), "a change made here is never replaced by accident");
+    s.execute("library.entry.update", &json!({"materials": ["Shop steel"], "discard_changes": true})).unwrap();
+    let copy = &s.doc.user_materials[0];
+    assert_eq!((copy.name.as_str(), copy.density, s.doc.materials["Specimen"].as_str()), ("Shop steel", 7.85, "Shop steel"));
+    assert_eq!(states(s), [pair("material", "up_to_date"), pair("appearance", "up_to_date")]);
+
+    s.execute("library.entry.remove", &json!({"entry": steel["entry"], "revision": steel["revision"]})).unwrap();
+    for (p, why) in [
+        (json!({"all": true}), "can't be updated"),
+        (json!({"looks": ["user.shop/appearance-nothing"]}), "no look in the design was copied"),
+        (json!({"materials": ["Nothing"]}), "defines no material"),
+        (json!({}), "give `materials`, `looks` or `all: true`"),
+    ] {
+        let e = s.execute("library.entry.update", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{p}: {e}");
+    }
+}
+
+/// `library.apply` from a file and `material.assign` from a listed library copy a material by one
+/// rule: the same values. The file's copy keeps no receipt (a file isn't one of the session's
+/// libraries); the library's copy does.
+#[test]
+fn library_apply_and_material_assign_copy_a_material_by_one_rule() {
+    let mut shop = shop("sc-copies-apply");
+    let file = File::new();
+    let c = catalog();
+    file.write(&c);
+    let mut applied = Session { libraries: Arc::clone(&shop.s.libraries), ..Default::default() };
+    applied.execute("solid.box", &json!({"body_name": "Specimen", "length": 10, "width": 10, "height": 10})).unwrap();
+    apply_entry(&mut applied, &file, &c.entries[1], json!({"bodies": ["Specimen"]})).unwrap();
+    let s = &mut shop.s;
+    let timber = serde_json::to_value(&c.entries[1].definition).unwrap();
+    let entry = s.execute("library.entry.add", &json!({"library": "user.shop", "definition": timber})).unwrap();
+    s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": entry["entry"]})).unwrap();
+    let from_file = applied.doc.user_materials[0].clone();
+    let from_library = s.doc.user_materials[0].clone();
+    assert!(from_file.origin.is_none() && from_library.origin.is_some());
+    assert_eq!(solidcraft_doc::UserMaterial { origin: None, ..from_library }, from_file);
 }

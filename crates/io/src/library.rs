@@ -23,6 +23,8 @@ pub const FORMAT: &str = "solidcraft-library-folder/1";
 const FORMAT_FAMILY: &str = "solidcraft-library-folder/";
 /// The id of the built-in library.
 pub const BUILT_IN_ID: &str = "solidcraft.builtin";
+/// Where the built-in library's 14 old materials come from: doc's `MATERIALS` table.
+const OLD_MATERIALS: &str = "assets/materials/library.rs";
 
 /// How much one scan reads, at most. A limit reached is a [`Reason::OverLimit`], never a
 /// shorter list.
@@ -713,6 +715,30 @@ impl Set {
     }
 }
 
+/// The name of one of the 14 materials SolidCraft has always had (doc's `MATERIALS`, Steel, ABS
+/// Plastic, ...), when `entry` is its built-in library entry. A design names those materials and
+/// never copies them, so they keep their meaning in every design.
+pub fn built_in_material(entry: &Entry) -> Option<&str> {
+    let built_in = entry.id.split_once('/').is_some_and(|(library, _)| library == BUILT_IN_ID);
+    match &entry.definition {
+        Definition::Material(material) if built_in && entry.provenance.source_url.as_deref() == Some(OLD_MATERIALS) => Some(&material.name),
+        _ => None,
+    }
+}
+
+/// Where an entry id stands in a session's libraries: what `library.entry.status` and
+/// `library.entry.picks` report. Nothing is guessed: while a place that might hold the library
+/// can't be read, the library is unavailable, not missing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Located<'a> {
+    Usable(&'a Entry),
+    /// Its library is used but has no usable entry of that id, and why, when the library has
+    /// entries that can't be read (one of them may be it).
+    EntryMissing(Option<String>),
+    LibraryUnavailable(String),
+    LibraryNotListed,
+}
+
 /// What the libraries of a session come from: the built-in library, My Library and the user's
 /// places in their order, how far each place's scan has got, and the set merged from the scans.
 /// Only real scans enter the set: a place still scanning is listed, not made up.
@@ -774,6 +800,52 @@ impl Libraries {
     pub fn set(&self) -> &Set {
         &self.set
     }
+    /// Where the entry `id` (`<library id>/<entry id>`) stands ([`Located`]).
+    pub fn locate(&self, id: &str) -> Located<'_> {
+        let Some((library_id, _)) = id.split_once('/') else { return Located::LibraryNotListed };
+        let mut unavailable = None;
+        for (library, status) in self.set.libraries().filter(|(l, _)| l.id() == Some(library_id)) {
+            match status {
+                Status::Available => {
+                    let usable = library.entries.iter().find_map(|l| l.state.as_ref().ok().filter(|e| e.id == id));
+                    let refused = library.entries.iter().filter(|l| l.state.is_err()).count();
+                    return match usable {
+                        Some(entry) => Located::Usable(entry),
+                        None => Located::EntryMissing(
+                            (refused > 0).then(|| format!("{refused} entries of {} can't be read; it may be one of them", library.shown_at())),
+                        ),
+                    };
+                }
+                Status::Unavailable(why) => {
+                    unavailable.get_or_insert_with(|| format!("the library at {} {why}", library.shown_at()));
+                }
+            }
+        }
+        if let Some(why) = unavailable {
+            return Located::LibraryUnavailable(why);
+        }
+        // Not found: a place or a library that couldn't be read may still hold it.
+        let mut statuses = self.set.libraries().map(|(_, status)| status);
+        for scan in self.set.places() {
+            if let Status::Unavailable(why) = scan.status() {
+                return Located::LibraryUnavailable(format!("{} {why}", scan.place().path().unwrap_or("the built-in library")));
+            }
+            for library in scan.libraries() {
+                if let (None, Some(Status::Unavailable(why))) = (library.id(), statuses.next()) {
+                    return Located::LibraryUnavailable(format!("the library at {} {why}", library.shown_at()));
+                }
+            }
+        }
+        for (row, state) in self.places() {
+            let path = row.place.path().unwrap_or_default();
+            match state {
+                RowState::Scanned => {}
+                RowState::Scanning => return Located::LibraryUnavailable(format!("{path} is still being read")),
+                RowState::NotScanned(why) => return Located::LibraryUnavailable(format!("{path} couldn't be read: {why}")),
+            }
+        }
+        Located::LibraryNotListed
+    }
     /// The place listed at `path`, My Library included, however the folder is spelled.
     pub fn listed(&self, path: &str) -> Option<&PlaceRow> {
         self.my_library.iter().chain(&self.rows).find(|r| r.place.path().is_some_and(|p| place_key(p) == place_key(path)))
@@ -832,7 +904,7 @@ fn built_in() -> Library {
             let definition = appearance::material_look(name).as_ref().map(LibraryLook::from_look).transpose().map(|appearance| {
                 Definition::Material(LibraryMaterial { name: name.to_string(), density_g_cm3: density, appearance, physical_card: None })
             });
-            listed(name, Kind::Material, format!("material-{}", slug(name)), definition, from("assets/materials/library.rs"))
+            listed(name, Kind::Material, format!("material-{}", slug(name)), definition, from(OLD_MATERIALS))
         })
         .collect();
     let looks = appearance::LIBRARY
