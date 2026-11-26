@@ -1,0 +1,8 @@
+{
+  "en": {
+    "ui.drawing_panel.assembled": "Assembled",
+    "ui.drawing_panel.exploded": "Exploded view",
+    "ui.drawing_panel.exploded_missing": "Missing exploded view",
+    "ui.drawing_panel.same_as_parent": "Same as parent"
+  }
+}
