@@ -413,9 +413,6 @@ crates/doc/src/sheet_surface_fold.rs:runs dot
 crates/doc/src/sheet_surface_fold.rs:simple dot
 crates/doc/src/sheet_surface_fold.rs:solid_of normalized
 crates/doc/src/sheet_surface_fold.rs:wall atan2,cross,dot,normalized
-crates/doc/src/sheet_surface_perforation.rs:Zone::bent_hole cross
-crates/doc/src/sheet_surface_perforation.rs:Zone::coords dot
-crates/doc/src/sheet_surface_perforation.rs:Zone::new dot,normalized
 crates/doc/src/sheet_surface_shadow.rs:Reader::fold cross,dot,normalized
 crates/doc/src/sheet_surface_shadow.rs:Reader::into cross,normalized
 crates/doc/src/sheet_surface_shadow.rs:Reader::lean dot
