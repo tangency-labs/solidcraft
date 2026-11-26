@@ -394,6 +394,25 @@ fn each_kind_of_line_is_stroked_in_its_colour() {
     assert!(colours(Lines::Black).is_empty());
 }
 
+/// A note's words are filled in the text colour as real text too, not only as outlines: the fill
+/// colour is set before the text is (#18989). With `Lines::Black` no colour is set.
+#[test]
+fn real_text_is_filled_in_the_text_colour() {
+    use solidcraft_sketch::{TextStyle, paper_text};
+    let (runs, fonts) = paper_text("HOLE A", None, "", p(20.0, 30.0), 3.5, 0.0, &TextStyle::default()).unwrap().unwrap();
+    let sheet = Scene {
+        fonts,
+        ..Scene::new(p(210.0, 297.0), vec![Group { object: 1, kind: ObjectKind::Note, items: runs.into_iter().map(Item::Text).collect() }])
+    };
+    let painted = |lines| ops(&content(&paper_pdf_pages_with(&[sheet.prepare().unwrap()], &PdfOptions::default(), lines, None).unwrap().0));
+    let kinds = painted(Lines::Kinds);
+    let first_text = kinds.iter().position(|(op, _)| op == "Tj").expect("real text");
+    let fill = kinds[..first_text].iter().rev().find(|(op, _)| op == "rg").expect("a fill colour before the text");
+    let want = SheetLines::LIGHT.text.map(|v| f64::from(v) / 255.0);
+    assert!(fill.1.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{:?} is not {want:?}", fill.1);
+    assert!(!painted(Lines::Black).iter().any(|(op, _)| op == "rg" || op == "RG"));
+}
+
 /// A page under 3 pt a side, a title over 1,000 characters and a date past the year 9999 are
 /// refused.
 #[test]
