@@ -1079,10 +1079,11 @@ fn auxiliary_view_tool_refuses_and_cancels_without_making_anything() {
 }
 
 /// The view moves only along its side's line, from where it lines up and never nearer its parent;
-/// across the picked line it takes the other side, whichever the command's own side is.
+/// across the picked line it takes the other side, whichever the command's own side is. The
+/// projector runs from the picked point along the side, to level with the view's centre.
 #[test]
 fn an_auxiliary_view_moves_only_along_its_side() {
-    use crate::drawing_workspace::auxiliary::{Side, place_along, side_for};
+    use crate::drawing_workspace::auxiliary::{Side, place_along, projector_foot, side_for};
     let up = Side { toward: Vec2::new(0.0, 1.0), centre: Vec2::new(10.0, 40.0), low: Vec2::new(-5.0, -3.0), high: Vec2::new(5.0, 3.0) };
     assert_eq!(place_along(up, Vec2::new(13.0, 70.0)), Vec2::new(10.0, 70.0), "along its side only");
     assert_eq!(place_along(up, Vec2::new(13.0, 25.0)), up.centre, "never nearer its parent than lined up");
@@ -1092,6 +1093,8 @@ fn an_auxiliary_view_moves_only_along_its_side() {
     assert_eq!(side_for(&[up, down], picked, Vec2::new(-30.0, 1.0)), up);
     assert_eq!(side_for(&[up, down], picked, Vec2::new(-30.0, -1.0)), down);
     assert_eq!(side_for(&[down, up], picked, Vec2::new(-30.0, 1.0)), up, "the command's own side may be either");
+    assert_eq!(projector_foot(Vec2::new(10.0, 0.0), up, Vec2::new(10.0, 70.0)), Vec2::new(10.0, 70.0), "the projector reaches the view's centre");
+    assert_eq!(projector_foot(Vec2::new(2.0, 0.0), up, Vec2::new(10.0, 70.0)), Vec2::new(2.0, 70.0), "it stays square to the line, off the centre");
 }
 
 /// With the Dimension tool in hand, the edge under the pointer is found before any click, to be

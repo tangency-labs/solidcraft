@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use solidcore_record::Vec2;
 use solidcraft_engine::doc::drawing::view::ViewKind;
 use solidcraft_engine::doc::ids;
-use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::affine;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -53,17 +53,23 @@ fn tr(id: &'static str) -> &'static str {
     solidcraft_ui_text::tr(id)
 }
 
+/// How far `point` stands from `origin` along the unit `direction`, on the sheet, through the
+/// kernel ([`affine::distance_along`] in the sheet's plane).
+fn along(origin: Vec2, direction: Vec2, point: Vec2) -> f64 {
+    affine::distance_along([origin.x, origin.y, 0.0], [direction.x, direction.y, 0.0], [point.x, point.y, 0.0])
+}
+
 /// The side of the line picked at `at` that `point` is on: the first of `sides` (the command's own)
 /// on its half, the other across the line.
 pub(crate) fn side_for(sides: &[Side; 2], at: Vec2, point: Vec2) -> Side {
     let [own, other] = *sides;
-    if (point - at).dot(own.toward) >= 0.0 { own } else { other }
+    if along(at, own.toward, point) >= 0.0 { own } else { other }
 }
 
 /// Where the view's centre goes on `side` for the pointer at `point`: along the side from where it
 /// lines up, never nearer its parent than that.
 pub(crate) fn place_along(side: Side, point: Vec2) -> Vec2 {
-    side.centre + side.toward * (point - side.centre).dot(side.toward).max(0.0)
+    side.centre + side.toward * along(side.centre, side.toward, point).max(0.0)
 }
 
 /// The view the command makes on side `toward` of the pick (its own side when `None`), on a scratch
@@ -116,12 +122,18 @@ fn picked(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Option<Draf
     }
 }
 
+/// Where the projector from the line picked at `from` ends: along `side` from there, level with the
+/// view's centre at `place`, so it stays square to the line.
+pub(crate) fn projector_foot(from: Vec2, side: Side, place: Vec2) -> Vec2 {
+    from + side.toward * along(from, side.toward, place)
+}
+
 /// Draws the view's boundary centred at `place`, and the projector from the picked line square to it.
 fn paint(painter: &egui::Painter, at: OnScreen, from: Vec2, side: Side, place: Vec2) {
     let t = Tokens::get();
     let (a, b) = (at.screen(place + side.low), at.screen(place + side.high));
     painter.rect_stroke(egui::Rect::from_two_pos(a, b), 0.0, Stroke::new(1.5, t.accent), egui::StrokeKind::Middle);
-    let foot = from + side.toward * (place - from).dot(side.toward);
+    let foot = projector_foot(from, side, place);
     painter.line_segment([at.screen(from), at.screen(foot)], Stroke::new(1.0, t.accent.gamma_multiply(0.45)));
 }
 
