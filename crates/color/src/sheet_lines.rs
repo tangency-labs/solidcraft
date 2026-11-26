@@ -1,7 +1,7 @@
 //! The colours a drawing sheet draws each kind of line in (#18989).
 
 /// A drawing sheet's colour for each kind of line beside its one ink, as sRGB bytes: hidden lines
-/// magenta, centre lines red, dimension and leader lines green, their words blue (Cam's pick on
+/// magenta, centre lines red, dimension and leader lines green, their words blue (option 1 on
 /// #18989). Each set stays apart from its ink and paper for every colour vision mode, so no mode
 /// changes it (`colour_vision_tests`). The line type (ISO 128-20: dashed, chain, continuous) still
 /// tells each kind apart; the colour is a second cue.

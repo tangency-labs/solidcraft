@@ -22,7 +22,7 @@ const fn icon_primary(rgb: [u8; 3]) -> Color32 {
 }
 
 /// A drawing sheet's line colours as tokens, in `PaperLine` order. A note's words take the dimension
-/// text's colour and its leader the dimension lines' (Cam's pick on #18989), so its slot is the text's.
+/// text's colour and its leader the dimension lines' (option 1 on #18989), so its slot is the text's.
 const fn sheet_lines(lines: SheetLines) -> [Color32; 5] {
     let [hidden, centre, line, text] = lines.all();
     [icon_primary(hidden), icon_primary(centre), icon_primary(line), icon_primary(text), icon_primary(text)]

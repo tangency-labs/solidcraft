@@ -941,7 +941,7 @@ pub enum PaperLine {
     Dimension,
     /// Dimension text.
     DimensionText,
-    /// Note text and leaders.
+    /// Note text, in the dimension text's colour (a note's leader takes the dimension lines').
     Note,
 }
 
