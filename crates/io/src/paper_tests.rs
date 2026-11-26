@@ -135,7 +135,8 @@ fn an_empty_sheet_is_all_paper() {
 }
 
 /// Each kind of mark has its role (#18989): a view's dashes by their pattern (two lengths, a hidden
-/// line; more, a chain line), an annotation's words apart from its lines, the rest the ink.
+/// line; more, a chain line), an annotation's words apart from its lines, centre marks and lines
+/// centre, the rest the ink.
 #[test]
 fn every_kind_of_mark_has_its_line_role() {
     use LineRole::{Centre, Hidden, Ink, Line, Text};
@@ -147,6 +148,8 @@ fn every_kind_of_mark_has_its_line_role() {
         (ObjectKind::Note, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::Balloon, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::ViewLabel, [Ink, Ink, Ink, Ink, Ink, Text, Ink]),
+        (ObjectKind::CentreMark, [Centre, Centre, Centre, Centre, Centre, Text, Ink]),
+        (ObjectKind::CentreLine, [Centre, Centre, Centre, Centre, Centre, Text, Ink]),
     ] {
         let got = [solid, two, four, six, Shape::Fill, Shape::Text, Shape::Picture].map(|shape| line_role(kind, shape));
         assert_eq!(got, roles, "{kind:?}");

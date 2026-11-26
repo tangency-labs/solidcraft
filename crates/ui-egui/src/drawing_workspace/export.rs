@@ -28,6 +28,8 @@ pub(crate) struct ExportForm {
     pub(crate) all_sheets: bool,
     /// A PDF or SVG with every line black, not each kind of line in its colour.
     pub(crate) black_lines: bool,
+    /// A PDF whose text is glyph outlines, not real text.
+    pub(crate) text_outlines: bool,
 }
 
 /// Whether the format's file shows the lines' colours: a PDF or SVG does; the panel's PNG is grey
@@ -50,6 +52,9 @@ pub(crate) fn params(form: ExportForm, sheet: Option<u64>) -> Value {
     };
     if form.black_lines && shows_line_colours(format) {
         params["lines"] = json!("black");
+    }
+    if format == "pdf" && form.text_outlines {
+        params["text"] = json!("outlines");
     }
     params
 }
@@ -98,6 +103,11 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             let r = ui_kit::choice_row(ui, tr("ui.drawing_export.sheets"), "drawing:export:sheets", &mut pages, &options);
             crate::scenario::publish_handle("drawing:export:sheets", r.rect.center());
             form.all_sheets = pages == 1;
+            let mut text = usize::from(form.text_outlines);
+            let options = [tr("ui.drawing_export.text_real"), tr("ui.drawing_export.text_outlines")];
+            let r = ui_kit::choice_row(ui, tr("ui.drawing_export.text"), "drawing:export:text", &mut text, &options);
+            crate::scenario::publish_handle("drawing:export:text", r.rect.center());
+            form.text_outlines = text == 1;
             let note = if form.all_sheets && sheets > 1 { "ui.drawing_export.pdf_pages" } else { "ui.drawing_export.pdf_note" };
             ui_kit::text(ui, tr(note), ui_kit::Text::Note(note));
         } else {
@@ -165,7 +175,7 @@ mod tests {
         h.step(&json!({"click":{"handle":"button:drawing.export"}})).unwrap();
         h.frames(4);
         assert_eq!(h.app.drawing_workspace.options, Some(super::super::Tool::Export));
-        h.app.drawing_workspace.export = Some(ExportForm { format: 0, all_sheets: true, black_lines: false });
+        h.app.drawing_workspace.export = Some(ExportForm { format: 0, all_sheets: true, ..Default::default() });
         h.frames(2);
         let dir = h.dir.clone();
         h.app.services.pick_save = Some(Box::new(move |name, extensions| {
@@ -186,7 +196,7 @@ mod tests {
     fn each_choice_names_its_sheets_and_format() {
         let sheet = Some(7);
         let id = ids::encode(7);
-        let form = |format, all_sheets| ExportForm { format, all_sheets, black_lines: false };
+        let form = |format, all_sheets| ExportForm { format, all_sheets, ..Default::default() };
         assert_eq!(params(form(0, true), sheet), json!({"format": "pdf"}));
         assert_eq!(params(form(0, false), sheet), json!({"format": "pdf", "sheet": id}));
         assert_eq!(params(form(1, true), sheet), json!({"format": "svg", "sheet": id}), "svg is one sheet");
@@ -197,5 +207,8 @@ mod tests {
         assert_eq!(black(0), json!({"format": "pdf", "lines": "black"}));
         assert_eq!(black(1), json!({"format": "svg", "sheet": id, "lines": "black"}));
         assert_eq!((black(2), black(3)), (json!({"format": "png", "sheet": id}), json!({"format": "dxf", "sheet": id})));
+        let outlines = ExportForm { text_outlines: true, ..form(0, true) };
+        assert_eq!(params(outlines, sheet), json!({"format": "pdf", "text": "outlines"}), "the old outline text, asked for");
+        assert_eq!(params(ExportForm { format: 1, ..outlines }, sheet), json!({"format": "svg", "sheet": id}), "text is for pdf");
     }
 }

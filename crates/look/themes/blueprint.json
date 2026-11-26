@@ -2,6 +2,7 @@
   "order": 120,
   "provenance": "Original SolidCraft theme",
   "base": "dark",
+  "accepts_accent": true,
   "colors": {
     "accent": "#66ddff",
     "accent_soft": "#153c60",
@@ -145,13 +146,8 @@
       "#f1f6ff",
       "#f1f6ff",
       "#f1f6ff",
+      "#f1f6ff",
       "#f1f6ff"
-    ],
-    "paper_lines": [
-      "#1e1e1e",
-      "#1e1e1e",
-      "#1e1e1e",
-      "#1e1e1e"
     ],
     "preview_add": "#a9def2",
     "preview_cut": "#ff968d55",

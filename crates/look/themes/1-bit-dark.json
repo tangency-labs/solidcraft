@@ -27,17 +27,19 @@
     "paper_dark": "#000000",
     "paper_ink": "#000000",
     "paper_dark_ink": "#ffffff",
-    "paper_dark_lines": [
-      "#ffffff",
-      "#ffffff",
-      "#ffffff",
-      "#ffffff"
-    ],
     "paper_lines": [
       "#000000",
       "#000000",
       "#000000",
+      "#000000",
       "#000000"
+    ],
+    "paper_dark_lines": [
+      "#ffffff",
+      "#ffffff",
+      "#ffffff",
+      "#ffffff",
+      "#ffffff"
     ],
     "bend_up": "#ffffff",
     "body": "#000000",
@@ -109,6 +111,7 @@
     "hover": "#000000",
     "hover_edge": "#ffffff",
     "hover_edge_halo": "#000000",
+    "hover_edge_lit": "#ffffff",
     "hover_profile": "#ffffff",
     "hover_profile_edge": "#000000",
     "icon": "#ffffff",

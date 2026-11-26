@@ -21,10 +21,11 @@ const fn icon_primary(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
-/// A drawing sheet's line colours as tokens, in [`SheetLines::all`]'s order.
-const fn sheet_lines(lines: SheetLines) -> [Color32; 4] {
+/// A drawing sheet's line colours as tokens, in `PaperLine` order. A note's words take the dimension
+/// text's colour and its leader the dimension lines' (Cam's pick on #18989), so its slot is the text's.
+const fn sheet_lines(lines: SheetLines) -> [Color32; 5] {
     let [hidden, centre, line, text] = lines.all();
-    [icon_primary(hidden), icon_primary(centre), icon_primary(line), icon_primary(text)]
+    [icon_primary(hidden), icon_primary(centre), icon_primary(line), icon_primary(text), icon_primary(text)]
 }
 impl Tokens {
     pub const fn light() -> Tokens {
@@ -183,6 +184,7 @@ impl Tokens {
             sel_edge_rim: Color32::from_rgb(127, 191, 255),
             hover_edge: Color32::from_rgb(0, 0, 0),
             hover_edge_halo: Color32::from_rgb(203, 203, 203),
+            hover_edge_lit: Color32::from_rgb(255, 128, 0),
             hover_face_lift: 40,
             sel_profile: Color32::from_rgb(26, 84, 167),
             sel_profile_edge: Color32::from_rgb(47, 109, 198),
@@ -217,6 +219,7 @@ impl Tokens {
             navigator_hover: Color32::from_rgb(190, 220, 252),
             viewport_top: Color32::from_rgb(240, 243, 247),
             viewport_bottom: Color32::from_rgb(203, 210, 221),
+            viewport_middle: None,
             grid: Color32::from_rgb(196, 202, 212),
             grid_major: Color32::from_rgb(170, 178, 190),
             body_selected: Color32::from_rgb(110, 170, 235),
@@ -310,7 +313,12 @@ impl Tokens {
             paper_prussian_blue_ink: Color32::from_rgb(0xD6, 0xE3, 0xEC),
             paper_dark: Color32::from_rgb(0x2B, 0x2F, 0x36),
             paper_dark_ink: Color32::from_rgb(0xD9, 0xDD, 0xE3),
-            // As the paper writers draw them (solidcraft_color::SheetLines).
+            // Hidden, centre, dimension, dimension text and note (`PaperLine`) on a white and a
+            // dark sheet (#18989), as the paper writers draw them (`solidcraft_color::SheetLines`):
+            // magenta, red, green, blue, and the note in the dimension text's blue. Every pair, the
+            // ink too, stays apart (CIEDE2000 10 or more) for normal vision and each colour vision
+            // simulation (`colour_vision_tests`), so no mode changes them. The white set is the
+            // print colours too; a blueprint sheet keeps its one white ink.
             paper_lines: sheet_lines(SheetLines::LIGHT),
             paper_dark_lines: sheet_lines(SheetLines::DARK),
             interference: Color32::from_rgb(235, 45, 40),

@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::drawing_scene::{
-    SheetSceneBalloon, SheetSceneDimension, SheetSceneFill, SheetSceneNote, SheetSceneSketch, SheetSceneTable, SheetSceneView,
+    SheetAnnotationFailure, SheetSceneBalloon, SheetSceneDimension, SheetSceneFill, SheetSceneNote, SheetSceneSketch, SheetSceneTable, SheetSceneView,
 };
 use super::drawing_sheet::sheet_ref;
 
@@ -45,6 +45,10 @@ pub struct ExportParams {
     /// blue paper, a grey or black and white PNG and a DXF are one ink either way.
     #[serde(default)]
     pub lines: ExportLines,
+    /// PDF only: how its text is written (text when not given).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ExportText")]
+    pub text: Option<ExportText>,
 }
 
 /// Print the whole open drawing: its PDF, written to a file or returned.
@@ -128,6 +132,27 @@ impl From<ExportColour> for solidcraft_io::paper::PngColour {
             ExportColour::BlackWhite => Self::BlackWhite,
             ExportColour::Rgb => Self::Rgb,
             ExportColour::Transparent => Self::Transparent,
+        }
+    }
+}
+
+/// How a sheet PDF carries its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportText {
+    /// Real text in an embedded font, with a map back to Unicode: it looks as outlines do, and a
+    /// viewer selects, searches and copies it.
+    #[default]
+    Text,
+    /// Glyph outlines only, as earlier versions wrote: the file holds no text.
+    Outlines,
+}
+
+impl From<ExportText> for solidcraft_io::paper::PdfText {
+    fn from(text: ExportText) -> Self {
+        match text {
+            ExportText::Text => Self::Text,
+            ExportText::Outlines => Self::Outlines,
         }
     }
 }
@@ -219,6 +244,9 @@ pub struct ExportResult {
     /// Each note on the sheet or its views, as `drawing.scene` reports it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<SheetSceneNote>,
+    /// Centre annotations omitted and why, as `drawing.scene` reports them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotation_failures: Vec<SheetAnnotationFailure>,
     /// Each balloon of a view on the sheet, as `drawing.scene` reports it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub balloons: Vec<SheetSceneBalloon>,

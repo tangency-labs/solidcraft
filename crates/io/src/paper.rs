@@ -15,7 +15,7 @@ mod png;
 mod svg;
 
 pub use dxf::{DxfReport, paper_dxf};
-pub use pdf::{PdfOptions, PdfPictures, PdfReport, paper_pdf, paper_pdf_pages, paper_pdf_pages_with};
+pub use pdf::{PdfOptions, PdfPictures, PdfReport, PdfText, paper_pdf, paper_pdf_pages, paper_pdf_pages_with};
 pub use png::{DPI, MAX_PICTURE_DPI, MAX_POINTS, PICTURE_DPI, PngColour, PngOptions, PngReport, paper_png, paper_png_with};
 pub use svg::{SvgReport, paper_svg, paper_svg_on};
 
@@ -121,6 +121,12 @@ pub fn line_role(kind: ObjectKind, shape: Shape) -> LineRole {
         ObjectKind::Dimension | ObjectKind::Note | ObjectKind::Balloon => match shape {
             Shape::Text => LineRole::Text,
             Shape::Stroke { .. } | Shape::Fill => LineRole::Line,
+            Shape::Picture => LineRole::Ink,
+        },
+        // Centre marks and centre lines, drawn solid or as chain lines.
+        ObjectKind::CentreMark | ObjectKind::CentreLine => match shape {
+            Shape::Stroke { .. } | Shape::Fill => LineRole::Centre,
+            Shape::Text => LineRole::Text,
             Shape::Picture => LineRole::Ink,
         },
         // A view label's words; a detail view's outline and the rest stay ink.
