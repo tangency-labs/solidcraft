@@ -360,6 +360,7 @@ mod tests {
             corner_relief_size: 0.0,
             relief_width: 2.0,
             relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
         };
         let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
         let top = -(50.0 + PI - 3.0);
