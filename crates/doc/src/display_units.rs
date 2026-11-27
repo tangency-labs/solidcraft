@@ -160,7 +160,7 @@ pub fn format_number(x: f64, decimals: u8, f: &NumberFormat) -> Result<Shown> {
 /// A mass in grams in `unit` (a mass unit of the expressions: `g`, `kg` or `lb`), without the unit's name. The
 /// decimals are a minimum: a mass under one unit gets the places that show two significant digits, up to 8, so
 /// 1.29 g in kilograms at 2 decimals reads "0.0013". It rounds as [`format_value`] does (a decimal half to even) and,
-/// like it, refuses a unit that isn't a mass unit and more than 8 decimals.
+/// like it, refuses a unit that isn't a mass unit; more than 8 decimals show as 8.
 pub fn mass_number(grams: f64, unit: &str, decimals: u8) -> Result<String> {
     let value = expr::unit_info(unit).map_or(grams, |(_, scale)| grams / scale);
     let readable = if value != 0.0 && value.abs() < 1.0 { 1.0 - value.abs().log10().floor() } else { 0.0 };
