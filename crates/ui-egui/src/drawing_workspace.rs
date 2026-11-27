@@ -348,13 +348,12 @@ pub fn can_open_options(id: &str) -> bool {
 }
 
 /// Dismiss the current Drawing inspector without touching source or drawing data. The Drawing
-/// Settings window is not the inspector: it stays beside it, and closes itself when Drawing, its
-/// tab or its drawing goes.
+/// Settings and Apply Drawing Template windows are not the inspector: they stay beside it and
+/// beside each other, and each closes itself when Drawing, its tab or its drawing goes.
 pub fn close_panel(app: &mut SolveApp) -> bool {
     let open = app.drawing_workspace.settings_open
         || app.drawing_workspace.options.is_some()
         || app.drawing_workspace.add_sheet.is_some()
-        || app.drawing_workspace.apply_template.is_some()
         || app.drawing_workspace.first_sheet.is_some();
     app.drawing_workspace.settings_open = false;
     app.drawing_workspace.sheet_menu = None;
@@ -370,7 +369,6 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.shown_for = None;
     app.drawing_workspace.add_sheet = None;
-    app.drawing_workspace.apply_template = None;
     app.drawing_workspace.first_sheet = None;
     app.drawing_workspace.settings = None;
     open
@@ -379,13 +377,13 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
 /// Esc with the panel open: a tool's or a double-click's panel closes (true), and the selection
 /// stays for the next Esc. The panel that shows the selected object's options is not a step of its
 /// own: Esc clears the selection, as in a sketch, and the panel goes with it. With no panel open,
-/// Esc closes the Drawing Settings window.
+/// Esc closes a window: Apply Drawing Template first, then Drawing Settings.
 pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
     let state = &app.drawing_workspace;
     if state.shown_for.is_some() && state.options.and_then(Tool::object) == state.shown_for {
         return false;
     }
-    close_panel(app) || app.drawing_workspace.drawing_settings.take().is_some()
+    close_panel(app) || app.drawing_workspace.apply_template.take().is_some() || app.drawing_workspace.drawing_settings.take().is_some()
 }
 
 /// The one view, dimension or note selected shows its options in the right panel, where a tool
@@ -2688,6 +2686,27 @@ mod tests {
         h.step(&json!({"key": "Escape"})).unwrap();
         h.frames(2);
         assert_eq!(open_drawing_settings(&h), None, "a second Esc closes the window");
+    }
+
+    /// Apply Drawing Template is a window of its own too: opening it leaves Drawing Settings open,
+    /// and opening Drawing Settings leaves it open, in either order.
+    #[test]
+    fn drawing_settings_and_apply_drawing_template_stay_open_together() {
+        let mut h = drawing_open(serde_json::json!({}));
+        let drawing = Some((h.app.session.uid, the_drawing(&h).id));
+        for order in [["Drawing Settings", "Apply Drawing Template"], ["Apply Drawing Template", "Drawing Settings"]] {
+            for item in order {
+                drawing_menu(&mut h, item);
+            }
+            assert_eq!(open_drawing_settings(&h), drawing, "Drawing Settings stays open, opened {order:?}");
+            assert!(h.app.drawing_workspace.apply_template.is_some(), "Apply Drawing Template stays open, opened {order:?}");
+            // Leaving Drawing closes both.
+            enter(&mut h.app, false).unwrap();
+            enter(&mut h.app, true).unwrap();
+            h.frames(3);
+            assert_eq!(open_drawing_settings(&h), None);
+            assert!(h.app.drawing_workspace.apply_template.is_none());
+        }
     }
 
     /// `ui.start` of `drawing.set` (the palette's and agents' way) opens the window. It belongs to the
