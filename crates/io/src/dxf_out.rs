@@ -984,16 +984,26 @@ pub struct DxfOutput<'a> {
 /// Write owned geometry (in millimetres) as `output` says. The lengths are scaled to the unit
 /// once, before the checks, so the checks certify what is written; the header, the extents and
 /// the linetype patterns are in the same unit. [`write_dxf_file`] is the default.
+///
+/// The kind of file says how it is scaled, never the unit. A file with a producer plan is checked
+/// by its plan in every unit, so its shapes are only scaled. Any other file is copied through the
+/// writer's shape checks. Millimetres need no copy.
 pub fn write_dxf_file_as(file: &DxfFile<DxfShape>, output: DxfOutput) -> Result<String> {
     if output.profile.is_some() && file.compatibility.is_none() {
         return Err(IoError::Invalid("a DXF profile styles the flat pattern's roles only".into()));
     }
+    let k = 1.0 / output.units.mm_per_unit();
     let scaled;
-    let file = if output.units == DxfUnits::Millimetres {
-        file
-    } else {
-        scaled = file.translated_scaled(Vec2::ZERO, 1.0 / output.units.mm_per_unit())?;
-        &scaled
+    let file = match file.compatibility {
+        _ if output.units == DxfUnits::Millimetres => file,
+        Some(budget) => {
+            scaled = export_compatibility::scaled(file, budget, k)?;
+            &scaled
+        }
+        None => {
+            scaled = file.translated_scaled(Vec2::ZERO, k)?;
+            &scaled
+        }
     };
     match (output.version, file.compatibility) {
         (DxfVersion::R12, _) if output.profile.is_some() => Err(IoError::Invalid("not supported yet: a DXF profile in release 12".into())),
@@ -3745,6 +3755,42 @@ mod tests {
         let output = DxfOutput { version: DxfVersion::R12, profile: Some(&neutral), ..DxfOutput::default() };
         let refused = write_dxf_file_as(&flat_with_every_role(), output).unwrap_err().to_string();
         assert!(refused.contains("a DXF profile in release 12"), "{refused}");
+    }
+
+    /// A file with a producer plan is checked by its plan in every unit, as in millimetres. An
+    /// unclamped B-spline, which the plan admits on CUT but the general writer's copy refuses,
+    /// writes in inches as it does in millimetres; a shape the plan refuses is refused in both.
+    #[test]
+    fn a_planned_file_is_checked_by_its_plan_in_every_unit() {
+        let unclamped = DxfShape::Spline {
+            degree: 2,
+            knots: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            ctrl: vec![Vec2::ZERO, Vec2::new(10.0, 20.0), Vec2::new(30.0, 20.0), Vec2::new(40.0, 0.0)],
+            weights: None,
+        };
+        let mut file = DxfFile::for_flat_pattern_export(1, 0, 0).unwrap();
+        let cut = file.declare_layer("CUT", 4, DxfLinetype::Continuous, None).unwrap();
+        file.push(cut, unclamped, None).unwrap();
+        // The general writer's copy refuses this spline, so the inch file must not be made by it.
+        assert!(file.translated_scaled(Vec2::ZERO, 1.0 / 25.4).is_err());
+        let inches = DxfOutput { units: DxfUnits::Inches, ..DxfOutput::default() };
+        let (mm, inch) = (entities(&write_dxf_file(&file).unwrap()), entities(&write_dxf_file_as(&file, inches).unwrap()));
+        assert_eq!((mm.len(), inch.len()), (1, 1));
+        // Degree, counts and knots have no unit; the control points are the millimetre ones over 25.4.
+        for code in [71, 72, 73, 40] {
+            assert_eq!(values(&mm[0], code), values(&inch[0], code), "group {code}");
+        }
+        for code in [10, 20] {
+            let want: Vec<f64> = values(&mm[0], code).iter().map(|v| v / 25.4).collect();
+            assert!(near(&values(&inch[0], code), &want), "group {code}: {:?} vs {want:?}", values(&inch[0], code));
+        }
+        // A circle on BEND_UP, which the plan keeps for lines, is refused in both units alike.
+        let mut wrong = DxfFile::for_flat_pattern_export(0, 1, 0).unwrap();
+        let bend = wrong.declare_layer("BEND_UP", 1, DxfLinetype::Dashed, None).unwrap();
+        wrong.push(bend, DxfShape::Circle { c: Vec2::ZERO, r: 1.0 }, None).unwrap();
+        let refused = |output: DxfOutput<'_>| write_dxf_file_as(&wrong, output).unwrap_err().to_string();
+        assert!(refused(DxfOutput::default()).contains("declared producer"));
+        assert_eq!(refused(inches), refused(DxfOutput::default()));
     }
 
     #[test]
