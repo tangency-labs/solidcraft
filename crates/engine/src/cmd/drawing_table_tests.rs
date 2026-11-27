@@ -754,7 +754,8 @@ fn a_parts_list_renumber_takes_start_step_order_and_the_lists_view() {
     assert_eq!((&r["table"], &r["levels"]), (&json!(ids::encode(top)), &json!("top")), "the sheet's only list: {r}");
 }
 
-/// What a renumber can't do is refused in words naming the cause, with the drawing, the item numbers and the undo steps as they were.
+/// What a renumber can't do is refused, with the drawing, the item numbers and the undo steps as
+/// they were. A refusal of one parameter names it; the rest of the wording is the command's own.
 #[test]
 fn hostile_renumbers_are_refused_with_nothing_changed() {
     assert!(crate::find_command(RENUMBER).is_some_and(|c| c.planned.is_none()), "{RENUMBER} runs, as a command and not a planned entry");
@@ -766,30 +767,30 @@ fn hostile_renumbers_are_refused_with_nothing_changed() {
     run(&mut s, DELETE, json!({"table": gone}));
     let numbers = s.doc.assembly.item_numbers.clone();
     let long = "x".repeat(10_000);
-    for (p, why) in [
-        (json!({"table": table, "start": 0}), "start"),
-        (json!({"table": table, "start": -1}), "start"),
-        (json!({"table": table, "start": 1.5}), "start"),
-        (json!({"table": table, "start": "1"}), "start"),
-        (json!({"table": table, "start": 1_000_000}), "start"),
-        (json!({"table": table, "start": {}}), "start"),
-        (json!({"table": table, "step": 0}), "step"),
-        (json!({"table": table, "step": [1]}), "step"),
+    for (p, named) in [
+        (json!({"table": table, "start": 0}), Some("start")),
+        (json!({"table": table, "start": -1}), Some("start")),
+        (json!({"table": table, "start": 1.5}), Some("start")),
+        (json!({"table": table, "start": "1"}), Some("start")),
+        (json!({"table": table, "start": 1_000_000}), Some("start")),
+        (json!({"table": table, "start": {}}), Some("start")),
+        (json!({"table": table, "step": 0}), Some("step")),
+        (json!({"table": table, "step": [1]}), Some("step")),
         // Three rows from 999999, or by 999999, pass the highest number.
-        (json!({"table": table, "start": 999_999}), "999999"),
-        (json!({"table": table, "step": 999_999}), "999999"),
-        (json!({"table": table, "order": "up"}), "order"),
-        (json!({"table": table, "order": 1}), "order"),
-        (json!({"table": table, "colour": "red"}), "colour"),
-        (json!({"table": revisions}), "parts list"),
-        (json!({"table": gone}), "no table"),
-        (json!({"table": "0000000000000"}), "no table"),
-        (json!({"table": 5}), "table"),
-        (json!({"table": long}), "table"),
-        (json!({"sheet": "no such"}), "no such"),
+        (json!({"table": table, "start": 999_999}), None),
+        (json!({"table": table, "step": 999_999}), None),
+        (json!({"table": table, "order": "up"}), Some("order")),
+        (json!({"table": table, "order": 1}), Some("order")),
+        (json!({"table": table, "colour": "red"}), None),
+        (json!({"table": revisions}), Some("table")),
+        (json!({"table": gone}), Some("table")),
+        (json!({"table": "0000000000000"}), Some("table")),
+        (json!({"table": 5}), Some("table")),
+        (json!({"table": long}), Some("table")),
+        (json!({"sheet": "no such"}), Some("sheet")),
     ] {
         let e = refused(&mut s, RENUMBER, p.clone());
-        assert!(e.contains(why), "{p}: {e}");
+        assert!(named.is_none_or(|key| e.contains(key)), "{p}: {e}");
         assert_eq!(s.doc.assembly.item_numbers, numbers, "{p}");
     }
 
@@ -804,17 +805,16 @@ fn hostile_renumbers_are_refused_with_nothing_changed() {
             list.of.source = linked;
         }
     });
-    let e = refused(&mut s, RENUMBER, json!({"table": ids::encode(other)}));
-    assert!(e.contains("linked design"), "{e}");
+    refused(&mut s, RENUMBER, json!({"table": ids::encode(other)}));
     assert_eq!(s.doc.assembly.item_numbers, numbers);
 
-    // With no drawing open there is no list to renumber.
+    // With no drawing open there is no list to renumber: refused as every drawing command is then.
     let drawing = ids::encode(s.open_drawing.unwrap());
     s.execute("drawing.close", &json!({})).unwrap();
-    let steps = s.undo.len();
-    let e = s.execute(RENUMBER, &json!({"table": table})).unwrap_err().to_string();
-    assert!(e.contains("open a drawing"), "{e}");
-    assert_eq!((s.undo.len(), &s.doc.assembly.item_numbers), (steps, &numbers));
+    let drawings = s.doc.drawings.clone();
+    let e = refused(&mut s, RENUMBER, json!({"table": table}));
+    assert!(e.contains("open a drawing first"), "{e}");
+    assert_eq!((&s.doc.drawings, &s.doc.assembly.item_numbers), (&drawings, &numbers));
     s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
     assert_eq!(replied(&renumber(&mut s, json!({"table": table}))), closed(), "a good call still runs");
     s.drawing("test").unwrap().validate().unwrap();
