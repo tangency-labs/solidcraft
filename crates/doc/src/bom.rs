@@ -39,7 +39,7 @@ use crate::{BomType, Component, DocError, Document, MAX_PLACEMENT_DEPTH, MAX_PLA
 mod numbers;
 mod quantity;
 
-pub use numbers::{ItemNumber, ItemNumbers, MAX_ITEM, Numbering, Order, number, record};
+pub use numbers::{ItemNumber, ItemNumbers, MAX_ITEM, Numbering, Order, number, put_back, record, renumbered_views};
 pub use quantity::{Amount, Quantity, Uncounted, amount};
 
 /// A bill of materials view, saved by the word commands use for it.
