@@ -1644,6 +1644,63 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
     Ok((exact, notes))
 }
 
+/// Names for flat STEP export by placed body name and persistent face reference.
+pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+/// Resolve face references on the exported bodies before writing anything.
+pub fn export_named_step(
+    state: &ModelState,
+    bodies: &[String],
+    names: &StepFaceNames,
+    name: &str,
+    meta: &Metadata,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    export_step_bodies(&selected(state, bodies)?, name, meta, Some(names))
+}
+
+fn export_step_bodies(
+    selected: &[&solidcraft_doc::ModelBody],
+    name: &str,
+    meta: &Metadata,
+    names: Option<&StepFaceNames>,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let (bodies, notes) = exact_bodies(selected, "STEP")?;
+    let header = step_header(format!("{name}.step"), meta);
+    let exported: Vec<_> =
+        bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
+    let Some(names) = names else {
+        return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes));
+    };
+    let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let mut resolved = std::collections::BTreeMap::new();
+    for (body, wanted) in names {
+        let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
+        let placed = bodies.get(index).ok_or(IoError::Empty)?;
+        let refs = solidcraft_doc::naming::face_names(placed);
+        let mut seen = std::collections::BTreeSet::new();
+        for (face, reference) in refs.iter().enumerate() {
+            if let Some(label) = wanted.get(reference) {
+                if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
+                    return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
+                }
+                resolved.insert((index, face), label.as_str());
+            }
+        }
+        if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
+            return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
+        }
+    }
+    let out = solidcraft_kernel::step_export_bodies_with_face_names(&exported, &header, |body, face| {
+        resolved.get(&(body, face)).copied().unwrap_or_default().to_owned()
+    })?;
+    for ((body, face), label) in resolved {
+        if out.face_ids.get(body).and_then(|ids| ids.get(face)).copied().unwrap_or(0) == 0 {
+            return Err(IoError::Invalid(format!("STEP face names: the face named {label} belongs to no exported shell")));
+        }
+    }
+    Ok((out.text.into_bytes(), notes))
+}
+
 /// The OBJ export of the given bodies of a model (all when `bodies` is empty): the mesh file
 /// and the material library beside it, with the colour of each body. `mtl_name` is the name
 /// the `mtllib` line writes (the library's file name beside the mesh file).
@@ -1986,12 +2043,7 @@ pub fn export_with_parts_noted(
             let meshes: Vec<(String, Mesh)> = items.into_iter().map(|(b, m)| (b.name.clone(), m)).collect();
             (obj(&meshes).into_bytes(), notes)
         }
-        Format::Step => {
-            let (exact, notes) = exact_bodies(&sel, "STEP")?;
-            let bs: Vec<solidcraft_kernel::ExportBody> =
-                exact.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
-            (solidcraft_kernel::step_export_bodies(&bs, &step_header(format!("{name}.step"), meta))?.into_bytes(), notes)
-        }
+        Format::Step => export_step_bodies(&sel, name, meta, None)?,
         Format::Iges => {
             let (exact, notes) = exact_bodies(&sel, "IGES")?;
             let bs: Vec<solidcraft_kernel::ExportBody> =
@@ -3030,6 +3082,15 @@ mod tests {
         }
         let text = String::from_utf8(export(&st, &[], Format::Step, "t").unwrap()).unwrap();
         assert!(text.contains("CLOSED_SHELL") && text.contains(&solid), "{solid}");
+
+        let solid_body = st.bodies.iter().find(|b| b.name == solid).unwrap();
+        let face = solidcraft_doc::naming::face_names(solid_body)[0].clone();
+        let names = [(solid.clone(), [(face.clone(), "outer".to_string())].into())].into();
+        let (bytes, notes) = export_named_step(&st, &[], &names, "t", &Metadata::default()).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
+        assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
+        let names = [(mesh, [(face, "outer".to_string())].into())].into();
+        assert!(export_named_step(&st, &[], &names, "t", &Metadata::default()).is_err());
     }
 
     #[test]
