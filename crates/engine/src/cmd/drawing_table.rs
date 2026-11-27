@@ -44,6 +44,8 @@ const INSPECT: &str = "drawing.table.inspect";
 const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
 const RENUMBER: &str = "drawing.parts_list.renumber";
 const RENUMBER_CONTRACT: TypedContract<RenumberParams> = TypedContract::new();
+/// Why Renumber can't run on a drawing with no parts list: the ribbon's tooltip and the command's refusal.
+const NO_PARTS_LIST: &str = "the drawing has no parts list: place one first";
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(ADD, "Add Table", crate::checked!("drawing.table.add", add)).begins_edit()
@@ -94,6 +96,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(RENUMBER, "Renumber", crate::checked!("drawing.parts_list.renumber", renumber))
         .icon("bom")
         .in_drawing()
+        .enabled(has_parts_list)
         .doc_only()
         .contract(&RENUMBER_CONTRACT)
         .output(output_schema_for::<RenumberResult>)
@@ -158,6 +161,15 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(DeleteResult { table: ids::encode(id), balloons }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// Renumber is offered while the open drawing has a parts list on any sheet (`in_drawing` refuses
+/// first when no drawing is open).
+fn has_parts_list(s: &Session) -> std::result::Result<(), String> {
+    match s.drawing(RENUMBER).map(|d| d.only_parts_list(None)) {
+        Ok(Err(lists)) if lists.is_empty() => Err(NO_PARTS_LIST.into()),
+        _ => Ok(()),
+    }
+}
+
 fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RenumberParams = crate::schema::read(RENUMBER, p)?;
     let how = super::bom::renumbering(p, Order::Item, RENUMBER)?;
@@ -171,7 +183,7 @@ fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
         None => record.only_parts_list(sheet).map_err(|lists| {
             let named: Vec<String> = lists.iter().map(|id| ids::encode(*id)).collect();
             match named.as_slice() {
-                [] => bad(RENUMBER, "the drawing has no parts list: place one first"),
+                [] => bad(RENUMBER, NO_PARTS_LIST),
                 _ => bad(RENUMBER, format!("give `table`: the drawing has parts lists {}", named.join(", "))),
             }
         })?,

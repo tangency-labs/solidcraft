@@ -820,6 +820,25 @@ fn hostile_renumbers_are_refused_with_nothing_changed() {
     s.drawing("test").unwrap().validate().unwrap();
 }
 
+/// Renumber is greyed, saying why, while the drawing has no parts list, and a call is refused with
+/// the same words and nothing changed; a parts list on a sheet turns it on again.
+#[test]
+fn renumber_is_greyed_while_the_drawing_has_no_parts_list() {
+    let (mut s, list, _) = gapped();
+    let spec = crate::find_command(RENUMBER).unwrap();
+    assert_eq!(spec.allowed(&s), Ok(()), "a drawing with a parts list");
+    run(&mut s, DELETE, json!({"table": ids::encode(list)}));
+    let why = spec.allowed(&s).unwrap_err();
+    assert!(why.contains("no parts list"), "{why}");
+    let numbers = s.doc.assembly.item_numbers.clone();
+    let e = refused(&mut s, RENUMBER, json!({}));
+    assert!(e.contains(&why), "{e}");
+    assert_eq!(s.doc.assembly.item_numbers, numbers);
+    let sheet = sheet_of(&s);
+    run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(spec.allowed(&s), Ok(()), "a parts list placed again");
+}
+
 /// A programmatic renumber does its work in the call and opens nothing: no sketch, sheet sketch or edit waits for input after it.
 #[test]
 fn a_programmatic_renumber_opens_no_dialog() {
