@@ -222,6 +222,25 @@ impl DxfFile<DxfShape> {
     }
 }
 
+/// A planned file in another unit: each shape with its lengths times `k` ([`DxfShape::scaled`]),
+/// on the same layers in the same order. Its plan checks the copy as [`write`] checks a millimetre
+/// file, so the unit never changes what is accepted. The copy is no larger than the file, whose
+/// layers and entities the plan already caps.
+pub(super) fn scaled(file: &DxfFile<DxfShape>, budget: Budget, k: f64) -> Result<DxfFile<DxfShape>> {
+    let mut copy = DxfFile::with_export_budget(budget)?;
+    let mut layers = Vec::new();
+    layers.try_reserve_exact(file.layers().len()).map_err(|_| invalid("layer remap allocation failed"))?;
+    for layer in file.layers() {
+        layers.push(copy.declare_layer(layer.name(), layer.color(), layer.linetype(), layer.weight())?);
+    }
+    for entity in file.entities() {
+        let layer = layers.get(file.layer_index(entity.layer())?).copied().ok_or_else(|| invalid("missing layer remap"))?;
+        let source_text = entity.source_text().map(|source| source.transformed(Vec2::ZERO, k)).transpose()?;
+        copy.push_with_source(layer, entity.geometry().scaled(k), entity.weight(), source_text)?;
+    }
+    Ok(copy)
+}
+
 /// Write a producer's file. The file is checked under its contract as it stands, with its
 /// standard layers; a flat pattern's `profile` then says what each of those layers is written as
 /// (nothing for a role that is off, whose entities are left out too). Without a profile every
