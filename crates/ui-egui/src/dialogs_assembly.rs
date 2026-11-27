@@ -211,6 +211,8 @@ pub enum Asm {
         shown: Vec<Mesh>,
         /// The picks the result is for.
         of: Vec<Sel>,
+        /// The diameter, length and flip the result, or the check under way, is for.
+        asked: (String, String, bool),
         check: Option<Check>,
     },
     /// Motion Trace: a picked point's path, previewed; OK keeps it as a 3D sketch spline.
@@ -542,6 +544,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 result: None,
                 shown: Vec::new(),
                 of: Vec::new(),
+                asked: Default::default(),
                 check: None,
             },
             vec![SelInput::new("Circular edge", EDGES, false), SelInput::new("Bodies to ignore", BODIES, true)],
@@ -2369,7 +2372,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 interference_rows(app, host, r);
             }
         }
-        Asm::SocketReach { diameter, length, flip, result, shown, of, check } => {
+        Asm::SocketReach { diameter, length, flip, result, shown, of, asked, check } => {
             let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
@@ -2389,12 +2392,18 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             }
             enter |= host.show([Field::expr("diameter", "Diameter", diameter, ""), Field::expr("length", "Length", length, "")]);
             enter |= host.show([Field::toggle("flip", "Flip", flip)]);
+            // A result for other picks, another diameter, length or side is not this socket's:
+            // dropped with its shapes, so the dialog never shows it beside inputs it wasn't for.
+            let stale = result.is_some() && (*of != picked || *asked != (diameter.clone(), length.clone(), *flip));
+            if stale {
+                (*result, *shown) = (None, Vec::new());
+            }
             let mut action = false;
             let label = if let Some(started) = check.as_ref().map(|c| c.started) {
                 let seconds = ((crate::now_ms() - started) / 1000.0).floor().max(0.0);
                 host.show([Field::hint("socket_reach_running", &tr!("dialog.computing", seconds = &format!("{seconds:.0}")))]);
                 tr!("ui.cancel")
-            } else if result.is_some() && *of != picked {
+            } else if stale {
                 tr!("dialog.compute_again")
             } else {
                 tr!("dialog.compute")
@@ -2405,6 +2414,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     *check = None;
                 } else {
                     (*result, *shown) = (None, Vec::new());
+                    *asked = (diameter.clone(), length.clone(), *flip);
                     *check = Some(socket_reach(app, inputs, diameter, length, *flip));
                 }
                 host.request_frame_after(std::time::Duration::ZERO);
@@ -2498,9 +2508,13 @@ fn socket_reach_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
     }
     let list = |key: &str| r[key].as_array().map_or(Vec::new(), |a| a.iter().collect::<Vec<&Value>>());
     let (blocked, unchecked) = (list("blocked"), list("unchecked"));
-    if blocked.is_empty() && unchecked.is_empty() {
-        host.show([Field::hint("socket_reach_clear", &tr!("dialog.socket_reach_clear"))]);
-        return;
+    if blocked.is_empty() {
+        // Clear only as the check says so; with bodies left unchecked it says so instead.
+        if r["clear"].as_bool() == Some(true) {
+            host.show([Field::hint("socket_reach_clear", &tr!("dialog.socket_reach_clear"))]);
+        } else if !unchecked.is_empty() {
+            host.show([Field::warning("socket_reach_incomplete", &tr!("dialog.socket_reach_incomplete"))]);
+        }
     }
     for (i, b) in blocked.iter().enumerate() {
         let from = crate::prefs::show_mm(app, b["from_mm"].as_f64().unwrap_or(0.0), 1);
