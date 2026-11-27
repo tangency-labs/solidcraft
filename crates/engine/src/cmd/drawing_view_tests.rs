@@ -5044,9 +5044,10 @@ fn moving_a_section_views_line_moves_its_cut() {
     assert!(sides.is_subset(&visible) && hatched == BTreeSet::from([-1, 1]), "{visible:?} {hatched:?}");
 }
 
-/// A section view's new line is checked as a new section's is, by its own kind's rules, and only a
-/// section view takes one. A full line made a half one keeps its first segment, so the view
-/// projected from the section stays as it is; an upright line turns the section, and that view
+/// A section view's new line is checked as a new section's is, by the same rule, and only a section
+/// view takes one. A full line moved along its own way keeps the cut's direction, so the view
+/// projected from the section stays as it is; a kind not cut yet (#22799 refuses it when a section
+/// is made) is refused, and the line stays; an upright line turns the section, and that view
 /// follows. The same line again is no step. A line breaking a rule, or made by hostile input, is
 /// refused whole, naming the command, and so is a line for a base or a projected view. Once the
 /// parent is deleted, taking the section with it, there is no view to move.
@@ -5057,16 +5058,17 @@ fn a_section_views_new_line_is_checked_as_a_new_one_is() {
     let across = cutting("full", json!([[-10.0, 10.0], [110.0, 10.0]]), "right");
     let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": across, "place": {"at": [100.0, 250.0]}}));
     let (_, child) = create(&mut s, PROJECTED, json!({"parent": ids::encode(cut), "side": "right"}));
-    let half = cutting("half", json!([[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]]), "right");
-    let edited = edit_view(&mut s, cut, json!({"line": half}));
+    let along = cutting("full", json!([[-40.0, 10.0], [50.0, 10.0]]), "right");
+    let edited = edit_view(&mut s, cut, json!({"line": along}));
     assert_eq!((&edited["changed"], &edited["followers"]), (&json!(["line"]), &json!([])), "{edited}");
-    let points = vec![Vec2::new(-40.0, 10.0), Vec2::new(50.0, 10.0), Vec2::new(50.0, 30.0)];
-    let expected = CuttingLine::new(SectionKind::Half, points, ArrowSide::Right).unwrap();
-    assert_eq!(saved(&s, cut).kind, ViewKind::Section { parent: front, line: expected });
-    let sheet = s.drawing("test").unwrap().sheets[0].id;
-    let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
-    let state = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(cut))).unwrap().clone();
-    assert_eq!(state["reason"], json!("not supported yet: a half section"), "{state}");
+    let expected = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-40.0, 10.0), Vec2::new(50.0, 10.0)], ArrowSide::Right).unwrap();
+    assert_eq!(saved(&s, cut).kind, ViewKind::Section { parent: front, line: expected.clone() });
+    let steps = s.undo.len();
+    let half = cutting("half", json!([[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]]), "right");
+    let refused = edit_refused(&mut s, cut, json!({"line": half}));
+    assert!(refused.contains("not supported yet: a half section") && refused.contains(EDIT), "{refused}");
+    assert_eq!(saved(&s, cut).kind, ViewKind::Section { parent: front, line: expected }, "the line stays");
+    assert_eq!(s.undo.len(), steps, "a refused line is no step");
     let standing = cutting("full", json!([[50.0, -10.0], [50.0, 30.0]]), "right");
     let turned = edit_view(&mut s, cut, json!({"line": standing.clone()}));
     assert_eq!((&turned["changed"], &turned["followers"]), (&json!(["line"]), &json!([ids::encode(child)])), "{turned}");

@@ -1290,10 +1290,14 @@ pub struct CuttingLineParam {
 }
 
 impl CuttingLineParam {
-    /// The line as the drawing saves it, by its one checker ([`CuttingLine::new`]): the rule a new
-    /// section view and a moved cut both keep.
-    pub fn line(&self) -> solidcraft_doc::Result<CuttingLine> {
-        CuttingLine::new(self.kind.0, self.points.iter().map(|point| point.0).collect(), self.arrows.0)
+    /// The line as the drawing saves it, or why it is refused: the one rule a new section view and
+    /// a moved cut both keep. A kind not cut yet ([`crate::drawing_view::not_cut_yet_kind`]) is
+    /// refused first, then the shape by [`CuttingLine::new`].
+    pub fn line(&self) -> std::result::Result<CuttingLine, String> {
+        if let Some(why) = crate::drawing_view::not_cut_yet_kind(self.kind.0) {
+            return Err(why.to_string());
+        }
+        CuttingLine::new(self.kind.0, self.points.iter().map(|point| point.0).collect(), self.arrows.0).map_err(|e| e.to_string())
     }
 }
 

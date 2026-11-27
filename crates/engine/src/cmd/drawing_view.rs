@@ -317,7 +317,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "place?: {at: [x, y]} (default: where the projected view looking its way would sit, lined up with its parent, its boundary 20 mm past the parent's: away from the arrows in third angle, towards them in first) → {view, sheet: its parent's, scale: its parent's, boundary_mm, letter, outside?}. A view of the parent's model cut along the line, looking the arrows' way; ",
             "its scale and display settings follow its parent. Only full sections are supported so far; ",
             "half, offset, aligned and shaded section views are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
-            "drawing.view.edit's set.line moves the cut. One undo step; ",
+            "drawing.view.edit's set.line moves the cut, checked as a new line is. One undo step; ",
             "the design is unchanged.",
         )),
     CommandSpec::new(STANDARD, "Standard Views", crate::checked!("drawing.view.standard", standard)).begins_edit()
@@ -954,7 +954,7 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
         let ViewKind::Section { line: cut, .. } = &mut view.kind else {
             return Err(bad(EDIT, format!("only a section view has a cutting line, and this {what} view has none")));
         };
-        *cut = line.line().map_err(|e| bad(EDIT, e.to_string()))?;
+        *cut = line.line().map_err(|e| bad(EDIT, e))?;
     }
     if let Some(place) = set.place {
         view.place = place.0;
@@ -2009,10 +2009,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     let record = s.drawing(SECTION)?.clone();
     let (parent, sheet) = find(&record, request.parent.0, SECTION).map(|v| (v.id, v.sheet))?;
     record.can_project_from(parent).map_err(|e| bad(SECTION, e.to_string()))?;
-    if let Some(why) = crate::drawing_view::not_cut_yet_kind(request.line.kind.0) {
-        return Err(bad(SECTION, why));
-    }
-    let line = request.line.line().map_err(|e| bad(SECTION, e.to_string()))?;
+    let line = request.line.line().map_err(|e| bad(SECTION, e))?;
     let side = line.side(record.projection);
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(SECTION, e.to_string()))?;
     let parent_centre = record.view_centre(parent).map_err(|e| bad(SECTION, e.to_string()))?;
