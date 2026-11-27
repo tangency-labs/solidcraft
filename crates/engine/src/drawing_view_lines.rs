@@ -53,6 +53,9 @@ pub struct Piece {
     pub path: Vec<Seg2>,
     /// How closely `path` follows the true projected curve, on paper.
     pub accuracy: CurveAccuracy,
+    /// The exact lines couldn't tell whether it is seen, so it is drawn visible (counted in
+    /// [`Made::uncertain`]). The mesh projection always tells.
+    pub uncertain: bool,
 }
 
 /// A view's lines, and what made them.
@@ -289,12 +292,14 @@ fn meshed(
             let visibility = if *is_hidden { Visibility::Hidden } else { Visibility::Visible };
             match arc.and_then(|a| on_arc(a, points, only, near, join)) {
                 Some((part, whole)) => {
-                    Piece { visibility, path: vec![frame.seg_to_paper(&part)], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } }
+                    let accuracy = if whole { CurveAccuracy::Analytic } else { sampled };
+                    Piece { visibility, path: vec![frame.seg_to_paper(&part)], accuracy, uncertain: false }
                 }
                 None => Piece {
                     visibility,
                     path: points.windows(2).filter_map(|w| Some(frame.seg_to_paper(&Seg2::Line { a: *w.first()?, b: *w.get(1)? }))).collect(),
                     accuracy: sampled,
+                    uncertain: false,
                 },
             }
         };
@@ -361,7 +366,7 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
         let pieces = lines.threads.iter().filter(move |t| t.reference == reference).flat_map(|t| &t.pieces);
         pieces.filter(move |p| p.visibility == visibility).filter_map(move |p| {
             let width_mm = if p.stroke == ThreadStroke::Limit { width_mm } else { thin_mm.min(width_mm) };
-            Some((stroke(&Piece { visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic }, width_mm)?, None))
+            Some((stroke(&Piece { visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic, uncertain: false }, width_mm)?, None))
         })
     };
     let painted = |reference: bool, visibility: Visibility, width_mm: f64| {
@@ -632,7 +637,7 @@ mod tests {
     }
 
     fn piece(visibility: Visibility, path: Vec<Seg2>) -> Piece {
-        Piece { visibility, path, accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 } }
+        Piece { visibility, path, accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 }, uncertain: false }
     }
 
     /// Each visible piece is one stroke of the view's kind, 0.5 mm wide; a whole circle and a run

@@ -276,7 +276,8 @@ impl Calls<'_> {
             let Some(Ok(lines)) = exact.drawn.get_mut(i) else { continue };
             let mut pieces = Vec::with_capacity(line.pieces.len());
             for piece in line.pieces {
-                let Some(visibility) = shown_as(piece.visibility, piece.covered, hidden, &mut exact.covered, &mut exact.uncertain) else {
+                let Some((visibility, uncertain)) = shown_as(piece.visibility, piece.covered, hidden, &mut exact.covered, &mut exact.uncertain)
+                else {
                     continue;
                 };
                 // An edge seen end on is a point on the lines that meet at its ends, so `hlr` gives it
@@ -288,7 +289,7 @@ impl Calls<'_> {
                 };
                 for (run, chorded) in runs {
                     let (path, accuracy) = on_paper(&run, piece.accuracy, self.frame, self.request.chord_mm, chorded);
-                    pieces.push(Piece { visibility, path, accuracy });
+                    pieces.push(Piece { visibility, path, accuracy, uncertain });
                 }
             }
             if !pieces.is_empty() {
@@ -370,10 +371,11 @@ fn inside(seg: &Seg2, area: &Aabb2) -> bool {
     }
 }
 
-/// How the view draws a piece `hlr` sees at `visibility`, or `None` when it doesn't: a `covered`
-/// piece is drawn by another (counted in `covered_count`), a hidden one only when `hidden` lines are
-/// asked for, and an uncertain one as visible (counted in `uncertain`).
-fn shown_as(visibility: Visibility, covered: bool, hidden: bool, covered_count: &mut usize, uncertain: &mut usize) -> Option<Visibility> {
+/// How the view draws a piece `hlr` sees at `visibility`, and whether that is because `hlr` couldn't
+/// tell, or `None` when it doesn't draw it: a `covered` piece is drawn by another (counted in
+/// `covered_count`), a hidden one only when `hidden` lines are asked for, and an uncertain one as
+/// visible, flagged (counted in `uncertain`).
+fn shown_as(visibility: Visibility, covered: bool, hidden: bool, covered_count: &mut usize, uncertain: &mut usize) -> Option<(Visibility, bool)> {
     if covered {
         *covered_count += 1;
         return None;
@@ -382,9 +384,9 @@ fn shown_as(visibility: Visibility, covered: bool, hidden: bool, covered_count: 
         Visibility::Hidden if !hidden => None,
         Visibility::Uncertain => {
             *uncertain += 1;
-            Some(Visibility::Visible)
+            Some((Visibility::Visible, true))
         }
-        v => Some(v),
+        v => Some((v, false)),
     }
 }
 
@@ -711,20 +713,20 @@ mod tests {
         if clockwise { (b, c + Vec2::new(5.0, 5.0), a) } else { (a, c + Vec2::new(5.0, 5.0), b) }
     }
 
-    /// An uncertain piece is drawn as a visible stroke and counted; a covered piece is left out and
-    /// counted; a hidden piece is drawn only when hidden lines are asked for. Tested here on the
-    /// pieces' values, because no body drawn exact can leave `hlr` uncertain through commands: a
-    /// freeform face, the one cause, sends its body to the mesh first.
+    /// An uncertain piece is drawn as a visible stroke, flagged and counted; a covered piece is left
+    /// out and counted; a hidden piece is drawn only when hidden lines are asked for; no other piece
+    /// is flagged. Tested here on the pieces' values, because no body drawn exact can leave `hlr`
+    /// uncertain through commands: a freeform face, the one cause, sends its body to the mesh first.
     #[test]
     fn an_uncertain_piece_is_drawn_visible_and_counted() {
         use Visibility::{Hidden, Uncertain, Visible};
         let (mut covered, mut uncertain) = (0, 0);
         let mut drawn = |visibility, is_covered, hidden| shown_as(visibility, is_covered, hidden, &mut covered, &mut uncertain);
-        assert_eq!(drawn(Uncertain, false, false), Some(Visible));
-        assert_eq!(drawn(Uncertain, false, true), Some(Visible));
-        assert_eq!(drawn(Hidden, false, true), Some(Hidden));
+        assert_eq!(drawn(Uncertain, false, false), Some((Visible, true)));
+        assert_eq!(drawn(Uncertain, false, true), Some((Visible, true)));
+        assert_eq!(drawn(Hidden, false, true), Some((Hidden, false)));
         assert_eq!(drawn(Hidden, false, false), None);
-        assert_eq!(drawn(Visible, false, false), Some(Visible));
+        assert_eq!(drawn(Visible, false, false), Some((Visible, false)));
         assert_eq!(drawn(Visible, true, true), None);
         assert_eq!((covered, uncertain), (1, 2));
     }

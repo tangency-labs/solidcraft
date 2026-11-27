@@ -1489,6 +1489,10 @@ pub struct PieceResult {
     pub visibility: &'static str,
     pub path: Vec<PathSegResult>,
     pub accuracy: AccuracyResult,
+    /// `true` when the exact lines couldn't tell whether the piece is seen, so it is drawn visible
+    /// (counted in `status.uncertain_pieces`); left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
 }
 
 /// A segment of a piece in paper millimetres: a line, or an arc from `start` sweeping `sweep`

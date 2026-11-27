@@ -1565,6 +1565,43 @@ fn chords_and_accuracy_checks_out_of_range_are_refused() {
     snap(&mut s, json!({"view": "iso", "scale": "1:1", "max_error_mm": 0.01}));
 }
 
+/// Each uncertain piece says so in the reply, and no other piece does. No design reaches one through
+/// commands (see `an_uncertain_piece_is_drawn_visible_and_counted`), so one line's pieces are given
+/// as the exact lines make them: visible, uncertain (drawn visible) and hidden. Only the second has
+/// `uncertain`, and the reply's schema takes it. The block's own snapshot, drawn exact, has none.
+#[test]
+fn each_uncertain_piece_says_so_in_the_reply() {
+    let mut s = block();
+    let shown = crate::drawing_view::shown(&s).unwrap();
+    let line = |a: f64| vec![solidcore_record::Seg2::Line { a: Vec2::new(a, 0.0), b: Vec2::new(a + 10.0, 0.0) }];
+    let piece = |visibility, a, uncertain| crate::drawing_view::Piece { visibility, path: line(a), accuracy: CurveAccuracy::Analytic, uncertain };
+    let pieces = vec![piece(Visibility::Visible, 0.0, false), piece(Visibility::Visible, 10.0, true), piece(Visibility::Hidden, 20.0, false)];
+    let one = crate::drawing_view::ViewLine {
+        shown: 0,
+        reference: false,
+        source: solidcraft_kernel::hlr::Source::Edge { edge: 0, tangent: false },
+        pieces,
+    };
+    let drawn = Lines {
+        lines: vec![one],
+        threads: Vec::new(),
+        covered: 0,
+        model_chord_mm: 0.01,
+        stats: crate::drawing_view::Stats::default(),
+        made: crate::drawing_view::Made { uncertain: 1, ..Default::default() },
+    };
+    let reply = serde_json::to_value(line_results(&shown, &drawn)).unwrap();
+    let flags: Vec<Option<&Value>> = reply[0]["pieces"].as_array().unwrap().iter().map(|p| p.get("uncertain")).collect();
+    assert_eq!(flags, [None, Some(&json!(true)), None], "{reply}");
+    assert_eq!(reply[0]["pieces"][1]["visibility"], "visible", "{reply}");
+    let schema = output_schema_for::<Vec<LineResult>>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    let shot = snap(&mut s, json!({"view": "front", "scale": "1:2", "visual_style": "visible_hidden"}));
+    assert_eq!(shot["status"]["uncertain_pieces"], 0, "{shot}");
+    let all: Vec<&Value> = shot["lines"].as_array().unwrap().iter().flat_map(|l| l["pieces"].as_array().unwrap()).collect();
+    assert!(!all.is_empty() && all.iter().all(|p| p.get("uncertain").is_none()), "{shot}");
+}
+
 /// A stadium of cubic segments, two straight sides and four quarter circles, extruded 20: seen from
 /// the front, its straight sides meet its round ends at tangent edges, drawn, and saying they are
 /// tangent, only when the view shows tangent edges. (The kernel marks a join smooth only between
