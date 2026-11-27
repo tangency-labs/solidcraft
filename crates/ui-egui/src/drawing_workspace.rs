@@ -403,7 +403,6 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     let ours = state.shown_for.is_some() && state.options.and_then(Tool::object) == state.shown_for;
     let free = !state.settings_open
         && state.add_sheet.is_none()
-        && state.apply_template.is_none()
         && state.first_sheet.is_none()
         && state.placement.is_none()
         && state.options.is_none();
@@ -3030,7 +3029,7 @@ mod tests {
     }
 
     /// A view picked while Apply Drawing Template is open leaves the window open: the view's panel
-    /// waits, as it does for the other windows, instead of opening in the window's place.
+    /// opens beside it, as it does beside Drawing Settings.
     #[test]
     fn picking_a_view_keeps_apply_drawing_template_open() {
         use serde_json::json;
@@ -3047,7 +3046,7 @@ mod tests {
         h.frames(3);
         assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Drawing { drawing, object: view }]);
         assert!(h.app.drawing_workspace.apply_template.is_some(), "the window stays open");
-        assert_eq!(h.app.drawing_workspace.options, None, "no view panel takes its place");
+        assert_eq!(h.app.drawing_workspace.options.and_then(Tool::object), Some(view), "the view's panel opens beside the window");
     }
 
     /// Save as Drawing Template writes the open drawing to the `.scdwg` file the save picker names, as
