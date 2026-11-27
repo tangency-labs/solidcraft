@@ -1819,7 +1819,7 @@ mod tests {
                 metadata = metadata
             )
         };
-        // These values come from the authored inch coordinates, not write_dxf.
+        // These values come from the authored inch coordinates, not from the writer.
         let expected = vec![Geom2::Line(Vec2::new(25.4, 50.8), Vec2::new(50.8, 25.4)), Geom2::Point(Vec2::new(0.0, 25.4))];
         assert_eq!(read_dxf(&drawing("")).unwrap(), expected);
         for raw in ["-3", "-2", "-1", "0", "50", "211"] {

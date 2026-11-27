@@ -236,6 +236,32 @@ fn a_spline_cut_out_is_the_splines_it_was() {
     assert!((areas[0] - plate).abs() < 1e-6, "{areas:?} {plate}");
 }
 
+/// Choosing inches never turns a good export into a refusal: a flat pattern with a spline edge
+/// (curves: exact) is written in both units, entity for entity, and the inch file's numbers are
+/// the millimetre file's over 25.4, to the file's 1e-9 grid.
+#[test]
+fn a_spline_cut_out_writes_in_inches_what_it_writes_in_millimetres() {
+    let points = json!([[20, 15], [40, 45], [65, 40], [85, 20]]);
+    let mut s = plate_with(&[("sketch.spline.fit_point", json!({"points": points})), ("sketch.line", json!({"points": [[85, 20], [20, 15]]}))]);
+    let mm = export(&mut s, json!({"curves": "exact"}));
+    let inches = export(&mut s, json!({"curves": "exact", "units": "inches"}));
+    assert_eq!(header_var(&inches, "$INSUNITS"), "1");
+    let (mm_es, in_es) = (entities(&mm), entities(&inches));
+    assert!(count(&mm_es, "SPLINE") > 0, "{:?}", mm_es.iter().map(|e| &e.0).collect::<Vec<_>>());
+    assert_eq!(mm_es.len(), in_es.len());
+    for (m, i) in mm_es.iter().zip(&in_es) {
+        assert_eq!((&m.0, &m.2), (&i.0, &i.2), "the files must hold the same entities on the same layers in the same order");
+        // The reader gives both files back in millimetres; over 25.4 they are the files' own numbers.
+        let (want, got) = (lengths(&m.1), lengths(&i.1));
+        assert_eq!(want.len(), got.len(), "{}", m.0);
+        assert!(want.iter().zip(&got).all(|(a, b)| ((a - b) / 25.4).abs() <= 1e-9), "{}: {want:?} vs {got:?}", m.0);
+        // A spline's degree, knots and weights have no unit: the same in both files.
+        if let (DxfShape::Spline { degree, knots, weights, .. }, DxfShape::Spline { degree: d, knots: k, weights: w, .. }) = (&m.1, &i.1) {
+            assert_eq!((degree, knots, weights), (d, k, w));
+        }
+    }
+}
+
 #[test]
 fn a_g4_blend_cut_out_is_one_spline_of_degree_nine_and_closes() {
     // Three sides of a 20 × 20 square, closed on the right by a G4 blend from (40, 20) to (40, 40):
