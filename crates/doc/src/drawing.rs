@@ -80,6 +80,7 @@ pub mod dimension;
 pub mod fields;
 mod fill;
 pub mod fold;
+pub mod gost;
 pub mod hatch;
 pub mod image;
 pub mod line_maths;

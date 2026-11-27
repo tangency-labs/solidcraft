@@ -1,0 +1,168 @@
+//! GOST (ESKD) sheet formats (#20015): GOST 2.104-2006's frame and its two drawing title blocks,
+//! Form 1 for a drawing's first sheet and Form 2a for its later ones, as values of geom's border and
+//! title block types. The GOST built-in templates ([`super::template::BUILT_INS`]) are made from them.
+//!
+//! Every size is from the standard's figures (its text gives none): the frame 20 mm from the sheet's
+//! edge on the left, for binding, and 5 mm elsewhere; Form 1 185 x 55 mm and Form 2a 185 x 15 mm, so
+//! both are as wide as an upright A4's frame. The lines are GOST 2.303's: the outline and the frame a
+//! 0.5 mm main line, the thinnest it allows, and the lines inside a thin line half as wide. Only then
+//! does a 2.5 mm caption fit a 5 mm row on the outline by the cell text rule.
+//!
+//! The figures draw some inner lines as main lines; a block has one inner width, so here they are all
+//! thin. The captions are typed Russian (a cell's text is the drawing's own data, not a message), set
+//! at GOST 2.304's sizes: 2.5 mm, and 1.8 mm in the change table's heading row, where a wider size
+//! leaves "Лист" and "Дата" no room. "Изм." is wider than its 7 mm column at 1.8 mm too: it is shown
+//! whole and noted, until a narrow GOST lettering font comes. The graphs GOST draws outside the block
+//! (19 to 23 and 26, turned, and 31 and 32 under the frame) aren't here.
+
+use solidcraft_geom::cell::{Content, Fit, Format, HAlign, Part, Source};
+use solidcraft_geom::drawing_sheet::{CentringMarkStart, DrawingBorderProfile, GridRule, LabelSides, Margins};
+use solidcraft_geom::title_block::{Cell, CellKind, TextCell, TitleBlock};
+use solidcore_record::Vec2;
+
+/// The frame's line and the blocks' outlines: GOST 2.303's thinnest main line.
+const MAIN_LINE_MM: f64 = 0.5;
+/// The lines inside a block: a thin line, half the main line.
+const THIN_LINE_MM: f64 = 0.25;
+/// GOST 2.304's lettering sizes the blocks use: its smallest (in the change table's heading row) and
+/// the one above it.
+const SMALLEST_MM: f64 = 1.8;
+const SMALL_MM: f64 = 2.5;
+/// The left part's columns, from the block's left edge: graph 14 (Изм.), 15 (Лист), 16 (№ докум.),
+/// 17 (Подп.) and 18 (Дата) in the change table, 7, 10, 23, 15 and 10 mm wide. A signatory row joins
+/// the first two for graph 10, the role.
+const COLUMNS: [f64; 6] = [-185.0, -178.0, -168.0, -145.0, -130.0, -120.0];
+/// The change table's columns by name, and the heading row's captions.
+const CHANGE_COLUMNS: [(&str, &str); 5] =
+    [("number", "Изм."), ("sheet", "Лист"), ("document", "№ докум."), ("signature", "Подп."), ("date", "Дата")];
+/// Form 1's signatory rows, top to bottom, by name and graph 10's caption. The fourth has none, for
+/// a role the drawing's own.
+const SIGNATORIES: [(&str, &str); 6] = [
+    ("developed", "Разраб."),
+    ("checked", "Пров."),
+    ("technical_check", "Т.контр."),
+    ("spare", ""),
+    ("standards_check", "Н.контр."),
+    ("approved", "Утв."),
+];
+/// A row of the left part.
+const ROW_MM: f64 = 5.0;
+
+/// GOST 2.104's frame: 20 mm on the left, 5 mm elsewhere, drawn in a main line, with no reference
+/// fields, zone labels, size label, centring or trimming marks.
+pub fn border() -> DrawingBorderProfile {
+    DrawingBorderProfile {
+        margins: Margins { left_mm: 20.0, right_mm: 5.0, top_mm: 5.0, bottom_mm: 5.0 },
+        filing_margin: false,
+        drawing_border_line_mm: MAIN_LINE_MM,
+        grid: GridRule::None,
+        skip_i_and_o: true,
+        label_sides: LabelSides::Iso,
+        zone_labels: false,
+        grid_border_mm: 0.0,
+        centring_mark_mm: None,
+        centring_mark_start: CentringMarkStart::SheetEdge,
+        trimming_mark_mm: None,
+    }
+}
+
+fn field(source: Source, key: &str) -> Part {
+    Part::Field { source, key: key.into(), format: Format::default() }
+}
+
+/// A text cell `name` at `rect_mm` showing `parts`, `cap_mm` high, without a label: a GOST caption
+/// is a cell of its own.
+fn cell(name: String, rect_mm: [f64; 4], cap_mm: f64, align: HAlign, fit: Fit, parts: Vec<Part>) -> Cell {
+    Cell { name, rect_mm, label: None, kind: CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None }) }
+}
+
+/// `words` as typed parts: none for no words.
+fn typed(words: &str) -> Vec<Part> {
+    if words.is_empty() { Vec::new() } else { vec![Part::Text(words.into())] }
+}
+
+/// A caption: `words` centred, `cap_mm` high.
+fn caption(name: String, rect_mm: [f64; 4], cap_mm: f64, words: &str) -> Cell {
+    cell(name, rect_mm, cap_mm, HAlign::Centre, Fit::default(), typed(words))
+}
+
+/// The change table, its heading row with its top edge at `heading_top` and `rows` rows above it, the
+/// lowest numbered 1: graphs 14 to 18, empty for a change's own entries.
+fn change_table(rows: usize, heading_top: f64) -> Vec<Cell> {
+    let columns = || CHANGE_COLUMNS.iter().zip(COLUMNS.windows(2));
+    let mut cells = Vec::with_capacity(5 * (rows + 1));
+    for row in (1..=rows).rev() {
+        let y0 = heading_top + (row - 1) as f64 * ROW_MM;
+        for ((name, _), x) in columns() {
+            cells.push(caption(format!("change_{row}_{name}"), [x[0], y0, x[1], y0 + ROW_MM], SMALL_MM, ""));
+        }
+    }
+    for ((name, words), x) in columns() {
+        cells.push(caption(format!("change_{name}_heading"), [x[0], heading_top - ROW_MM, x[1], heading_top], SMALLEST_MM, words));
+    }
+    cells
+}
+
+/// GOST 2.104's Form 1, for a drawing's first sheet: on the left the change table (four rows and its
+/// heading) over six signatory rows, each a role, a name, a signature and a date; on the right graphs 2
+/// (the designation, the drawing's number), 1 (the name, the component's), 3 (the material, on a part's
+/// drawing only: `assembly` leaves it empty), 4 (the letter, three cells), 5 (the mass), 6 (the scale),
+/// 7 and 8 (the sheet and the count) and 9 (the organisation). The developer's name and date and the
+/// checker's name come from the newest revision; the other entries start empty, to be typed.
+pub fn form_1(assembly: bool) -> TitleBlock {
+    use HAlign::{Centre, Left};
+    use Source::{Component, Drawing, Revision, Sheet};
+    let mut cells = change_table(4, 35.0);
+    let reads = |row: &str, column: &str| match (row, column) {
+        ("developed", "name") => vec![field(Revision, "designer")],
+        ("developed", "date") => vec![field(Revision, "date")],
+        ("checked", "name") => vec![field(Revision, "checker")],
+        _ => Vec::new(),
+    };
+    for (at, (row, role)) in SIGNATORIES.into_iter().enumerate() {
+        let y1 = 30.0 - at as f64 * ROW_MM;
+        let (y0, x) = (y1 - ROW_MM, COLUMNS);
+        cells.push(cell(format!("{row}_role"), [x[0], y0, x[2], y1], SMALL_MM, Left, Fit::default(), typed(role)));
+        for (column, x0, x1) in [("name", x[2], x[3]), ("signature", x[3], x[4]), ("date", x[4], x[5])] {
+            cells.push(cell(format!("{row}_{column}"), [x0, y0, x1, y1], SMALL_MM, Left, Fit::default(), reads(row, column)));
+        }
+    }
+    let wrap = Fit { wrap: true, ..Fit::default() };
+    let material = if assembly { Vec::new() } else { vec![field(Component, "material")] };
+    let mut right = vec![
+        cell("identification_number".into(), [-120.0, 40.0, 0.0, 55.0], 5.0, Centre, Fit::default(), vec![field(Drawing, "number")]),
+        cell("title".into(), [-120.0, 15.0, -50.0, 40.0], 5.0, Centre, wrap, vec![field(Component, "name")]),
+        cell("material".into(), [-120.0, 0.0, -50.0, 15.0], 3.5, Centre, wrap, material),
+        caption("letter_heading".into(), [-50.0, 35.0, -35.0, 40.0], SMALL_MM, "Лит."),
+        caption("mass_heading".into(), [-35.0, 35.0, -18.0, 40.0], SMALL_MM, "Масса"),
+        caption("scale_heading".into(), [-18.0, 35.0, 0.0, 40.0], SMALL_MM, "Масштаб"),
+    ];
+    // Graph 4 has a cell for each letter; one 2.5 mm letter fits the 5 mm column inside its padding.
+    for (letter, x0) in [(1, -50.0), (2, -45.0), (3, -40.0)] {
+        right.push(caption(format!("letter_{letter}"), [x0, 20.0, x0 + 5.0, 35.0], SMALL_MM, ""));
+    }
+    right.extend([
+        // 2.5 mm, as a mass with its unit ("0.27 kg") is wider at 3.5 mm than the 17 mm column.
+        cell("mass".into(), [-35.0, 20.0, -18.0, 35.0], SMALL_MM, Centre, Fit::default(), vec![field(Component, "mass")]),
+        cell("scale".into(), [-18.0, 20.0, 0.0, 35.0], 3.5, Centre, Fit::default(), vec![field(Sheet, "scale")]),
+        cell("sheet".into(), [-50.0, 15.0, -30.0, 20.0], SMALL_MM, Left, Fit::default(), vec![Part::Text("Лист ".into()), field(Sheet, "number")]),
+        cell("sheet_count".into(), [-30.0, 15.0, 0.0, 20.0], SMALL_MM, Left, Fit::default(), vec![Part::Text("Листов ".into()), field(Sheet, "count")]),
+        cell("legal_owner".into(), [-50.0, 0.0, 0.0, 15.0], 3.5, Centre, wrap, vec![field(Drawing, "organization")]),
+    ]);
+    cells.extend(right);
+    TitleBlock { size_mm: Vec2::new(185.0, 55.0), outline_line_mm: MAIN_LINE_MM, cell_line_mm: THIN_LINE_MM, cells }
+}
+
+/// GOST 2.104's Form 2a, for a drawing's later sheets: the change table (two rows and its heading) on
+/// the left, graph 2 (the designation, the drawing's number) and graph 7 (the sheet, under its
+/// caption) on the right.
+pub fn form_2a() -> TitleBlock {
+    let mut cells = change_table(2, 5.0);
+    let number = vec![field(Source::Drawing, "number")];
+    cells.push(cell("identification_number".into(), [-120.0, 0.0, -10.0, 15.0], 5.0, HAlign::Centre, Fit::default(), number));
+    // 1.8 mm, as "Лист" at 2.5 mm is wider than the 10 mm column inside its padding.
+    cells.push(caption("sheet_heading".into(), [-10.0, 8.0, 0.0, 15.0], SMALLEST_MM, "Лист"));
+    let sheet = vec![field(Source::Sheet, "number")];
+    cells.push(cell("sheet".into(), [-10.0, 0.0, 0.0, 8.0], 3.5, HAlign::Centre, Fit::default(), sheet));
+    TitleBlock { size_mm: Vec2::new(185.0, 15.0), outline_line_mm: MAIN_LINE_MM, cell_line_mm: THIN_LINE_MM, cells }
+}

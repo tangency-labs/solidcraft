@@ -42,11 +42,10 @@ fn orientation<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
     }
 }
 
-/// A title block's definition, as `TitleBlock` reads it, `"built-in"` for the built-in block, `"compact"` for its 49 mm form without the ISO 7200 row, or
-/// `null` for none.
+/// A title block's definition, as `TitleBlock` reads it, a block's name (`template::named_block`), or `null` for none.
 fn title_block<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
-    if !v.is_null() && !matches!(v.as_str(), Some("built-in" | "compact")) {
+    if !v.is_null() && !v.as_str().is_some_and(|name| solidcraft_doc::drawing::template::named_block(name).is_some()) {
         serde_json::from_value::<solidcraft_geom::title_block::TitleBlock>(v.clone())
             .map_err(|e| serde::de::Error::custom(whole(format!("`title_block`: {e}"))))?;
     }
@@ -156,7 +155,8 @@ pub struct SheetSettings {
     pub orientation: Option<String>,
     /// Its title block: a definition (`size_mm`, `outline_line_mm`, `cell_line_mm`, `cells`) that
     /// sits on the drawing border's lower-right corner and must fit inside it, `"built-in"` for the
-    /// built-in block, `"compact"` for its 49 mm form without the ISO 7200 row, or `null` for none.
+    /// built-in block, `"compact"` for its 49 mm form without the ISO 7200 row, `"gost-form-1"` for
+    /// GOST 2.104's Form 1 (a part's), `"gost-form-2a"` for its Form 2a, or `null` for none.
     #[serde(default, deserialize_with = "title_block", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
     pub title_block: Option<Value>,

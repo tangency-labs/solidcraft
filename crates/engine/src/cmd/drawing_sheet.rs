@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent};
+use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent, template};
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_sheet::{Orientation, SheetSize};
-use solidcraft_geom::title_block::{self, TitleBlock};
+use solidcraft_geom::title_block::TitleBlock;
 
 use super::CommandSpec;
 use crate::params::{bad, num, str_};
@@ -38,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SheetsResult>)
         .params(
             "after?: a sheet (id or name; default the last); name?; size?: {standard: a3} or {custom: {sides_mm: [w, h]}}; \
-             orientation?: landscape|portrait; title_block?: a definition, \"built-in\" or null; dpi?: 25..2400; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's (each defaulting to the sheet it follows); documents?: {source: id, \
+             orientation?: landscape|portrait; title_block?: a definition, \"built-in\", \"compact\", \"gost-form-1\" or \"gost-form-2a\" (as drawing.sheet.set) or null; dpi?: 25..2400; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's (each defaulting to the sheet it follows); documents?: {source: id, \
              component: id (0 the design)}; excluded?: {count?, print?}; title_block_overrides?: {cell: text} (none of these unless given) → sheet: the new sheet's id, sheets. \
              One undo step.",
         ),
@@ -49,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SET)
         .output(output_schema_for::<SheetsResult>)
         .params(
-            "sheet: id or name; name?, size?, orientation?, title_block?: a definition, \"built-in\" or \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision and department; its general tolerances empty) or null \
+            "sheet: id or name; name?, size?, orientation?, title_block?: a definition, \"built-in\", \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision and department; its general tolerances empty), \"gost-form-1\" (GOST 2.104's Form 1, a part's, for a first sheet) or \"gost-form-2a\" (its Form 2a, for a later sheet), or null \
              (a new block keeps the overrides of the text cells it still has), dpi?, line_group?: the ISO 128 line group its views are drawn in \
              (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), or null for the drawing's; \
              documents?: {source: id, component: id (0 the design)} or null; excluded?: {count?, print?}; title_block_overrides?: {cell: text, shown in place of \
@@ -145,8 +145,7 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
     let lost = match p.get("title_block") {
         None => Vec::new(),
         Some(Value::Null) => sheet.set_title_block(None),
-        Some(Value::String(name)) if name == "built-in" => sheet.set_title_block(Some(title_block::default_block())),
-        Some(Value::String(name)) if name == "compact" => sheet.set_title_block(Some(title_block::compact_block())),
+        Some(Value::String(name)) if let Some(block) = template::named_block(name) => sheet.set_title_block(Some(block)),
         Some(block) => {
             let block = serde_json::from_value::<TitleBlock>(block.clone()).map_err(|e| bad(cmd, format!("`title_block`: {e}")))?;
             sheet.set_title_block(Some(block))
