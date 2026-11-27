@@ -15445,6 +15445,62 @@ fn a_panels_header_search_takes_the_titles_place_and_holds_its_action() {
     assert!(c.tab_strip.is_some() && c.header_content.is_none(), "a group keeps its tabs; the panel draws the box in its body");
 }
 
+/// Three panels search at once and the middle one is refused (#19042): it names an action its panel
+/// does not declare. The other two still take their box and hide their action, the refused one
+/// changes nothing, and the refusal is still reported. The refused panel is the middle one in both
+/// the opening order and the name order, so a stop at the first refusal leaves a panel behind.
+#[test]
+fn one_refused_header_search_does_not_stop_the_other_panels() {
+    let (mut h, _) = review_cohort_host(|spec| {
+        if spec.kind.0 == "fixture.application" {
+            spec.features.multi_instance = true;
+        }
+    });
+    let create = fixture_controller_binding(&h.probe, false, Ownership::Application).create;
+    h.runtime
+        .register(
+            PanelKind::new("fixture.application").unwrap(),
+            ControllerBinding {
+                ownership: Ownership::Application,
+                create: Box::new(move |instance, owner| {
+                    let action = ControlId::new(if instance.id.0 == "b" { "other" } else { "pulse" })?;
+                    let search = std::rc::Rc::new(std::cell::RefCell::new(Some(HeaderSearch { action, open: Some(60.0) })));
+                    Ok(Box::new(SearchingController { inner: create(instance, owner)?, search }))
+                }),
+            },
+        )
+        .unwrap();
+    let size = Size { width: 320.0, height: 300.0 };
+    h.dispatch(vec![
+        fixture_open("fixture.application", "a", "a", Zone::Left, 0).unwrap(),
+        fixture_open("fixture.application", "b", "b", Zone::Right, 1).unwrap(),
+        fixture_open("fixture.application", "c", "c", Zone::Left, 2).unwrap(),
+        Mutation::SetSize { section: section("a"), size },
+        Mutation::SetSize { section: section("b"), size },
+        Mutation::SetSize { section: section("c"), size },
+    ])
+    .unwrap();
+    let mut raw = RawPanelHost::new(h, 1.0);
+    let card = |raw: &mut RawPanelHost, instance: &str| {
+        raw.frame(Vec::new(), false);
+        raw.frame(Vec::new(), false);
+        raw.host.frame().unwrap().layout.sections.iter().find(|card| card.instance.0 == instance).unwrap().clone()
+    };
+    let pulse = |c: &HostSection| c.actions.iter().any(|(action, _)| action.0 == "pulse");
+    for instance in ["a", "b", "c"] {
+        let c = card(&mut raw, instance);
+        assert!(c.header_content.is_none() && pulse(&c), "{instance}: the title and the action before any search is applied");
+    }
+    let refused = raw.host.apply_header_searches(&raw.content.runtime);
+    assert_eq!(refused.unwrap_err().rule, Rule::Capability, "the refusal is reported");
+    for instance in ["a", "c"] {
+        let c = card(&mut raw, instance);
+        assert!(c.header_content.is_some() && !pulse(&c), "{instance}: applied beside the refused panel");
+    }
+    let c = card(&mut raw, "b");
+    assert!(c.header_content.is_none() && pulse(&c), "b: the refused panel changes nothing");
+}
+
 #[test]
 fn pop_out_browser_draws_after_the_main_browser_without_replacing_its_rows() {
     use crate::semantic_content::{self, ContentOwner, ContentRequest};

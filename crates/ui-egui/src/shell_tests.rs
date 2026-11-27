@@ -2212,6 +2212,27 @@ fn the_search_specimen_opens_its_box_in_the_header_or_the_first_row() {
     }
 }
 
+/// The `search` specimen ignores case on both sides: the rows are "Item 1" to "Item 6", and a query
+/// with other capitals ("iTEm 3") still keeps "Item 3" while every other row goes.
+#[test]
+fn the_search_specimen_ignores_case_in_the_query_and_the_row_names() {
+    use crate::scenario::handle_at;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    crate::panel_runtime::enable_host_specimen(&mut h.app, "search").unwrap();
+    h.frames(3);
+    let p = handle_at("specimen-0:magnifier").unwrap();
+    assert_eq!(h.call("ui.click", json!({"x": p.x, "y": p.y}))["ok"], true);
+    h.frames(2);
+    h.call("ui.text", json!({"text": "iTEm 3"}));
+    h.frames(2);
+    assert!(handle_at("specimen-0:search").is_some(), "the box is still open");
+    for n in 1..=6 {
+        let row = handle_at(&format!("specimen-0:item:{n}"));
+        assert_eq!(row.is_some(), n == 3, "\"iTEm 3\": only \"Item 3\" stays, not row {n}");
+    }
+}
+
 /// A right-to-left language and a very long query in mixed scripts: the box stays inside its card,
 /// the field inside the box, and the query stops at the panel's limit.
 #[test]
