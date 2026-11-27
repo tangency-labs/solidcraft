@@ -2927,8 +2927,11 @@ mod tests {
     #[test]
     fn dragging_a_sheet_row_reorders_the_sheets_in_one_undo_step() {
         let (mut h, [a, b, c]) = three_sheets();
-        select_sheet(&mut h.app, b);
-        h.frames(2);
+        // As a person does: a click on B's row opens B in the Sheet view. Setting only the page's
+        // sheet doesn't last, since the Sheet view shows its own sheet (C, the last added) each frame.
+        h.step(&serde_json::json!({"click":{"handle":sheet_row(b)}})).unwrap();
+        h.frames(3);
+        assert_eq!(active_sheet(&h.app), Some(b), "the click opens B");
         let steps = h.app.session.undo.len();
         drag_row(&mut h, &sheet_row(c), &sheet_row(a));
         assert_eq!(sheet_ids(&h), [c, a, b]);
