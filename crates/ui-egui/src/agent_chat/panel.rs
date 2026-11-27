@@ -2246,16 +2246,47 @@ fn took_line(ui: &mut egui::Ui, stamp: &times::Stamp) {
 /// visible button, on the whole message area, beside the composer's own text menu.
 /// The area stays hover-only so partial text selection keeps working, so the menu opens on a
 /// right-click released over it rather than on a click the response itself would report.
+/// With text selected, the menu first offers Copy for just that text (#10882). The right-click
+/// keeps the selection, and the menu holds the text it opened with, since the press on the item
+/// ends the selection before the click is reported.
 #[cfg(not(target_arch = "wasm32"))]
 fn copy_message_menu(ui: &egui::Ui, response: &egui::Response, n: usize, text: &str) {
     solidcraft_ui_registry::publish_rect(&format!("agent_chat:msg:{n}"), response.rect);
+    // Read the selection as the menu opens: a later click on a row ends it.
+    let opened = ui
+        .input(|i| i.pointer.button_released(egui::PointerButton::Secondary) && i.pointer.interact_pos().is_some_and(|p| response.rect.contains(p)));
+    let selection_id = response.id.with("selection");
+    if opened {
+        let selected = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().selected_text();
+        ui.data_mut(|d| {
+            if let Some(selected) = selected {
+                d.insert_temp(selection_id, selected);
+            } else {
+                d.remove::<String>(selection_id);
+            }
+        });
+    }
     if !ui_kit::Menu::context_active(response) {
         return;
     }
+    let selected: Option<String> = ui.data(|d| d.get_temp(selection_id));
+    let mut items = Vec::with_capacity(2);
+    if selected.is_some() {
+        let mut item = ui_kit::Item::action("copy_selection", tr("ui.agent_chat_copy"), "copy");
+        item.aliases.push(format!("agent_chat:copy_selection_menu:{n}"));
+        items.push(item);
+    }
     let mut item = ui_kit::Item::action("copy_message", tr("ui.agent_chat_copy_message"), "copy");
     item.aliases.push(format!("agent_chat:copy_menu:{n}"));
-    if ui_kit::Menu::context_items(response, &[item]).is_some() {
-        ui.ctx().copy_text(text.to_owned());
+    items.push(item);
+    let copy = match ui_kit::Menu::context_items(response, &items) {
+        Some(picked) if picked.id == "copy_selection" => selected,
+        Some(_) => Some(text.to_owned()),
+        None => None,
+    };
+    if let Some(copy) = copy {
+        ui.data_mut(|d| d.remove::<String>(selection_id));
+        ui.ctx().copy_text(copy);
     }
 }
 
