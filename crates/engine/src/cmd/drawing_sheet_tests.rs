@@ -294,6 +294,12 @@ fn a_sheets_title_block_by_command() {
     // So does the older, compact one (#20126).
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "compact"}));
     assert_eq!(sheets(&s)[1].title_block, Some(solidcraft_geom::title_block::compact_block()));
+    // And GOST 2.104's Form 2a and Form 1 (#20015), for a new sheet too; a name there is none of is refused.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "gost-form-2a"}));
+    assert_eq!(sheets(&s)[1].title_block, Some(solidcraft_doc::drawing::gost::form_2a()));
+    run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-1"}));
+    assert_eq!(sheets(&s)[2].title_block, Some(solidcraft_doc::drawing::gost::form_1(false)));
+    unchanged(&mut s, json!({"sheet": "Sheet 1", "title_block": "gost-form-3"}), "`title_block`");
 }
 
 /// A view a new block covers is listed with the ones the drawing space leaves out, and nothing

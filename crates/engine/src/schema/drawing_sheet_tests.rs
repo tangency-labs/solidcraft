@@ -34,6 +34,7 @@ fn strict_keeps_todays_errors() {
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "excluded": {"cuont": true}})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "excluded": []})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": 5})),
+        ("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "gost-form-3"})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": {"size_mm": [180, 54], "colour": "red"}})),
         ("drawing.sheet.reorder", json!({"sheets": "all"})),
         ("drawing.sheet.reorder", json!({"sheets": [5]})),

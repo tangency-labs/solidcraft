@@ -325,3 +325,24 @@ fn the_sheet_page_follows_the_drawings_fields() {
     assert_eq!(serde_json::to_string(&*after.scene).unwrap(), serde_json::to_string(&build(&s, &d, sheet).unwrap().scene).unwrap());
     find(&runs(&s, sheet), "Tangency Labs");
 }
+
+/// A GOST drawing (#20015) sets Form 1's Russian captions in the drawing font, which has Cyrillic, and reads its
+/// fields as the ISO block does (graph 7 the sheet's number, graph 8 the count). Nothing is refused. The one note is
+/// "Изм.": at 1.8 mm, GOST 2.304's smallest size, it is wider than its 7 mm column leaves inside the cell padding, so
+/// it is shown whole and noted, until a narrow GOST font comes.
+#[test]
+fn a_gost_drawing_sets_its_russian_captions() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let made = run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    assert_eq!(made["language"], json!("ru"));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let drawn = runs(&s, sheet);
+    for caption in ["Изм.", "№ докум.", "Подп.", "Дата", "Разраб.", "Пров.", "Т.контр.", "Н.контр.", "Утв.", "Лит.", "Масса", "Масштаб", "Лист 1", "Листов 1"] {
+        find(&drawn, caption);
+    }
+    let noted: Vec<(Value, Value)> = cells(&mut s).into_iter().filter(|c| !c["notes"].is_null()).map(|c| (c["name"].clone(), c["notes"].clone())).collect();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].0, json!("change_number_heading"), "{noted:?}");
+    assert!(noted[0].1.to_string().contains("width"), "{noted:?}");
+}

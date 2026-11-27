@@ -3,7 +3,7 @@ use solidcraft_geom::drawing_sheet::SheetSize;
 use solidcraft_geom::title_block;
 
 use super::*;
-use crate::drawing::Sheet;
+use crate::drawing::{Sheet, gost};
 use crate::drawing::tests::plate;
 
 fn made(name: &str) -> Drawing {
@@ -33,8 +33,9 @@ fn note(d: &Drawing) -> Option<&str> {
 #[test]
 fn every_built_in_is_a_template_on_its_paper() {
     let mut seen = BTreeSet::new();
-    assert_eq!(BUILT_INS.len(), 10);
-    for &name in BUILT_INS {
+    let iso: Vec<&str> = BUILT_INS.iter().copied().filter(|name| name.starts_with("iso-")).collect();
+    assert_eq!(iso.len(), 10);
+    for name in iso {
         let d = made(name);
         check(&d).unwrap();
         assert_eq!(d.sheets.len(), 1, "{name}");
@@ -260,4 +261,177 @@ fn a_template_drops_centre_annotations_with_their_views() {
         check(drawing).unwrap();
     }
     assert_eq!((d.centre_marks.len(), d.centre_lines.len()), (1, 1), "the source drawing is unchanged");
+}
+
+/// The GOST built-ins (#20015): each size for a part and for an assembly, in Russian, on GOST 2.104's frame with its
+/// Form 1 and nothing typed over a cell. A4 stands upright, as 2.104 5.3 puts the block along its short side; the
+/// others lie flat. An assembly's Form 1 reads no material (graph 3 is for part drawings). Each is the same bytes
+/// every time and fits its sheet. A name with no kind, another size or another case is none.
+#[test]
+fn every_gost_built_in_is_a_template_on_its_frame() {
+    assert_eq!(BUILT_INS.len(), 20);
+    for size in ["a4", "a3", "a2", "a1", "a0"] {
+        for kind in ["part", "assembly"] {
+            let name = format!("gost-{size}-{kind}");
+            assert!(BUILT_INS.contains(&name.as_str()), "{name}");
+            let d = made(&name);
+            check(&d).unwrap();
+            assert_eq!(d.sheets.len(), 1, "{name}");
+            let sheet = &d.sheets[0];
+            let SheetSize::Standard(paper) = sheet.sheet.size else { panic!("{name}: a standard size") };
+            assert_eq!(serde_json::to_value(paper).unwrap(), serde_json::json!(size), "{name}");
+            let upright = if size == "a4" { Orientation::Portrait } else { Orientation::Landscape };
+            assert_eq!((sheet.sheet.orientation, &sheet.border), (upright, &Some(gost::border())), "{name}");
+            assert_eq!(sheet.title_block, Some(gost::form_1(kind == "assembly")), "{name}: Form 1");
+            assert!(sheet.title_block_overrides.is_empty(), "{name}");
+            sheet.title_block_layout().unwrap().unwrap();
+            assert_eq!((d.language.as_str(), d.name.clone()), ("ru", format!("GOST {}", size.to_uppercase())), "{name}");
+            assert_eq!((title(&name), assembly(&name)), (Some(d.name.clone()), Some(kind == "assembly")), "{name}");
+            assert_eq!(d.to_json().unwrap(), made(&name).to_json().unwrap(), "{name}: the same bytes");
+        }
+    }
+    for name in ["gost-a3", "gost-a5-part", "gost-A3-part", "gost-a3-parts", "gost-", "GOST-a3-part"] {
+        assert!(built_in(name).is_none() && title(name).is_none() && assembly(name).is_none(), "{name}");
+    }
+}
+
+/// The cell `name` of `block`, as `[x0, y0, x1, y1]` from its lower-right corner.
+fn cell_at(block: &TitleBlock, name: &str) -> [f64; 4] {
+    block.cells.iter().find(|cell| cell.name == name).unwrap_or_else(|| panic!("no cell {name}")).rect_mm
+}
+
+/// The words cell `name` of `block` prints as written.
+fn words(block: &TitleBlock, name: &str) -> String {
+    let cell = block.cells.iter().find(|cell| cell.name == name).unwrap_or_else(|| panic!("no cell {name}"));
+    let CellKind::Text(text) = &cell.kind else { panic!("{name} shows text") };
+    text.content.0.iter().map(|part| if let Part::Text(text) = part { text.as_str() } else { "" }).collect()
+}
+
+/// GOST 2.104-2006's Form 1 (185 x 55 mm) and Form 2a (185 x 15 mm), cell for cell as its figures give them: the
+/// change table and the signatures in 5 mm rows on the left, graphs 1 to 9 on the right. The cells tile each block,
+/// so every line of the figure is drawn. Their outlines are 0.5 mm and their inner lines 0.25 mm, GOST 2.303's
+/// thinnest main line and its half: then a 2.5 mm caption fits a 5 mm row on the outline by the cell text rule, as it
+/// wouldn't in ISO's 0.7 and 0.35 mm lines. Each block fits the frame of every GOST size, an upright A4's exactly.
+#[test]
+fn gost_forms_are_cell_for_cell_its_figures() {
+    use solidcore_record::Vec2;
+    let tiled = |block: &TitleBlock| block.cells.iter().map(|c| (c.rect_mm[2] - c.rect_mm[0]) * (c.rect_mm[3] - c.rect_mm[1])).sum::<f64>();
+    for assembly in [false, true] {
+        let form = gost::form_1(assembly);
+        form.validate().unwrap();
+        assert_eq!((form.size_mm, form.outline_line_mm, form.cell_line_mm, form.cells.len()), (Vec2::new(185.0, 55.0), 0.5, 0.25, 63));
+        assert_eq!(tiled(&form), 185.0 * 55.0, "no gap and no overlap");
+        let figure = [
+            ("change_4_number", [-185.0, 50.0, -178.0, 55.0]),
+            ("change_1_date", [-130.0, 35.0, -120.0, 40.0]),
+            ("change_number_heading", [-185.0, 30.0, -178.0, 35.0]),
+            ("change_sheet_heading", [-178.0, 30.0, -168.0, 35.0]),
+            ("change_document_heading", [-168.0, 30.0, -145.0, 35.0]),
+            ("change_signature_heading", [-145.0, 30.0, -130.0, 35.0]),
+            ("change_date_heading", [-130.0, 30.0, -120.0, 35.0]),
+            ("developed_role", [-185.0, 25.0, -168.0, 30.0]),
+            ("developed_name", [-168.0, 25.0, -145.0, 30.0]),
+            ("developed_signature", [-145.0, 25.0, -130.0, 30.0]),
+            ("developed_date", [-130.0, 25.0, -120.0, 30.0]),
+            ("approved_role", [-185.0, 0.0, -168.0, 5.0]),
+            ("identification_number", [-120.0, 40.0, 0.0, 55.0]),
+            ("title", [-120.0, 15.0, -50.0, 40.0]),
+            ("material", [-120.0, 0.0, -50.0, 15.0]),
+            ("letter_heading", [-50.0, 35.0, -35.0, 40.0]),
+            ("mass_heading", [-35.0, 35.0, -18.0, 40.0]),
+            ("scale_heading", [-18.0, 35.0, 0.0, 40.0]),
+            ("letter_1", [-50.0, 20.0, -45.0, 35.0]),
+            ("letter_3", [-40.0, 20.0, -35.0, 35.0]),
+            ("mass", [-35.0, 20.0, -18.0, 35.0]),
+            ("scale", [-18.0, 20.0, 0.0, 35.0]),
+            ("sheet", [-50.0, 15.0, -30.0, 20.0]),
+            ("sheet_count", [-30.0, 15.0, 0.0, 20.0]),
+            ("legal_owner", [-50.0, 0.0, 0.0, 15.0]),
+        ];
+        for (name, rect) in figure {
+            assert_eq!(cell_at(&form, name), rect, "{name}");
+        }
+        let captions = [
+            ("change_number_heading", "Изм."),
+            ("change_sheet_heading", "Лист"),
+            ("change_document_heading", "№ докум."),
+            ("change_signature_heading", "Подп."),
+            ("change_date_heading", "Дата"),
+            ("developed_role", "Разраб."),
+            ("checked_role", "Пров."),
+            ("technical_check_role", "Т.контр."),
+            ("standards_check_role", "Н.контр."),
+            ("approved_role", "Утв."),
+            ("letter_heading", "Лит."),
+            ("mass_heading", "Масса"),
+            ("scale_heading", "Масштаб"),
+            ("sheet", "Лист "),
+            ("sheet_count", "Листов "),
+        ];
+        for (name, caption) in captions {
+            assert_eq!(words(&form, name), caption, "{name}");
+        }
+        let material = form.cells.iter().find(|cell| cell.name == "material").map(|cell| &cell.kind);
+        let reads = matches!(material, Some(CellKind::Text(text)) if !text.content.0.is_empty());
+        assert_eq!(reads, !assembly, "graph 3 reads the material on a part drawing only");
+    }
+    let form = gost::form_2a();
+    form.validate().unwrap();
+    assert_eq!((form.size_mm, form.outline_line_mm, form.cell_line_mm, form.cells.len()), (Vec2::new(185.0, 15.0), 0.5, 0.25, 18));
+    assert_eq!(tiled(&form), 185.0 * 15.0, "no gap and no overlap");
+    for (name, rect) in [
+        ("change_2_number", [-185.0, 10.0, -178.0, 15.0]),
+        ("change_1_date", [-130.0, 5.0, -120.0, 10.0]),
+        ("change_number_heading", [-185.0, 0.0, -178.0, 5.0]),
+        ("identification_number", [-120.0, 0.0, -10.0, 15.0]),
+        ("sheet_heading", [-10.0, 8.0, 0.0, 15.0]),
+        ("sheet", [-10.0, 0.0, 0.0, 8.0]),
+    ] {
+        assert_eq!(cell_at(&form, name), rect, "{name}");
+    }
+    assert_eq!((words(&form, "change_number_heading"), words(&form, "sheet_heading")), ("Изм.".to_string(), "Лист".to_string()));
+    // ISO's lines would leave a 2.5 mm caption on the outline no room: 5 - 0.7 / 2 - 0.35 / 2 - 2 < 2.5.
+    let mut iso_lines = gost::form_1(false);
+    (iso_lines.outline_line_mm, iso_lines.cell_line_mm) = (0.7, 0.35);
+    assert!(iso_lines.validate().is_err());
+    // The frame of every GOST size holds both blocks, an upright A4's to the millimetre.
+    let papers = [(PaperSize::A4, Orientation::Portrait), (PaperSize::A3, Orientation::Portrait)]
+        .into_iter()
+        .chain([PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0].map(|size| (size, Orientation::Landscape)));
+    for (size, orientation) in papers {
+        let frame = gost::border().layout(&drawing_sheet::Sheet::standard(size, orientation)).unwrap();
+        for block in [gost::form_1(false), gost::form_2a()] {
+            let placed = block.layout(&frame).unwrap();
+            if size == PaperSize::A4 {
+                assert_eq!(placed.outline.min.x, frame.drawing_border.min.x, "A4: the block is as wide as the frame");
+            }
+        }
+    }
+}
+
+/// GOST 2.104's frame: 20 mm on the left for binding and 5 mm elsewhere, its line a 0.5 mm main line, with no
+/// reference fields, zone labels, size label, centring or trimming marks.
+#[test]
+fn the_gost_frame_is_20_mm_on_the_left_and_5_elsewhere() {
+    use solidcore_record::Vec2;
+    let profile = gost::border();
+    profile.validate().unwrap();
+    let frame = profile.layout(&drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape)).unwrap();
+    assert_eq!((frame.drawing_border.min, frame.drawing_border.max), (Vec2::new(20.0, 5.0), Vec2::new(415.0, 292.0)));
+    assert_eq!(frame.drawing_border_line_mm, 0.5);
+    assert!(frame.columns.is_empty() && frame.rows.is_empty() && frame.frame_labels().is_empty());
+    assert!(frame.centring_marks.is_empty() && frame.trimming_marks.is_empty());
+}
+
+/// A sheet's title block by name (`drawing.sheet.add` and `drawing.sheet.set`): the built-in and compact ISO blocks
+/// and GOST's Form 1 and Form 2a, a part's Form 1. Another name is none.
+#[test]
+fn a_title_block_by_name() {
+    assert_eq!(named_block("built-in"), Some(title_block::default_block()));
+    assert_eq!(named_block("compact"), Some(title_block::compact_block()));
+    assert_eq!(named_block("gost-form-1"), Some(gost::form_1(false)));
+    assert_eq!(named_block("gost-form-2a"), Some(gost::form_2a()));
+    for name in ["gost-form-2", "gost-form-1a", "GOST-form-1", "builtin", ""] {
+        assert_eq!(named_block(name), None, "{name}");
+    }
 }

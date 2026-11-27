@@ -124,7 +124,7 @@ fn the_template_list_matches_its_output_schema() {
     let schema = schema.as_value();
     let r = s.execute("drawing.template.list", &json!({})).unwrap();
     assert!(conforms(schema, schema, &r) && r.get("param_warnings").is_none(), "{r} doesn't match {schema}");
-    assert_eq!(r["templates"].as_array().map(Vec::len), Some(10));
+    assert_eq!(r["templates"].as_array().map(Vec::len), Some(20), "ISO and GOST A4 to A0, for a part and for an assembly");
     s.param_check = ParamCheck::Strict;
     assert!(s.execute("drawing.template.list", &json!({"kind": "part"})).is_err());
 }
