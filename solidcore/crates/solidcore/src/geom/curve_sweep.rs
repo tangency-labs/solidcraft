@@ -10,6 +10,7 @@
 //! surfaces and splits the faces with them.
 
 use crate::geom::vector3d::{Point3, Vec3};
+use crate::math::det;
 use crate::math::HALF_PI;
 
 /// The sine of the smallest angle the sweep direction may make with a face's tangent plane at
@@ -209,10 +210,10 @@ pub fn arc_beziers(
     }
     // The arc's own frame: x to the start, y a quarter turn on about k.
     let y = k.cross(x);
-    let at = |t: f64, r: f64| center + (x * t.cos() + y * t.sin()) * r;
+    let at = |t: f64, r: f64| center + (x * det::cos(t) + y * det::sin(t)) * r;
     let pieces = (angle.abs() / HALF_PI - 1e-9).ceil().max(1.0);
     let h = angle / (2.0 * pieces);
-    let w = h.cos();
+    let w = det::cos(h);
     let weighted = |p: Point3, w: f64| [p.x * w, p.y * w, p.z * w, w];
     let mut out = Vec::new();
     let mut t0 = 0.0;
@@ -413,6 +414,7 @@ pub fn loop_turn(points: &[Point3], dir: Vec3) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
     use crate::math::{PI, TWO_PI};
 
     fn sample(at: Point3, feet: &[(Point3, Vec3)]) -> Sample {
@@ -463,7 +465,8 @@ mod tests {
             Err(SweepRefusal::AlongFace)
         );
         // Tilted half a degree off the face still runs along it; two degrees cuts across.
-        let tilt = |deg: f64| Vec3::new(0.0, deg.to_radians().cos(), deg.to_radians().sin());
+        let tilt =
+            |deg: f64| Vec3::new(0.0, det::cos(deg.to_radians()), det::sin(deg.to_radians()));
         assert_eq!(
             sweep_direction(&flat, Some(tilt(0.5))),
             Err(SweepRefusal::AlongFace)
@@ -498,9 +501,10 @@ mod tests {
     fn the_cutoff_is_where_a_crossing_moves_57_times_an_error() {
         // 1 / sin 1° = 57.30: an error e square to the face moves the crossing by e / sin(angle).
         assert!((1.0 / ALONG_FACE - 57.298_688_498_550_18).abs() < 1e-9);
-        assert!((ALONG_FACE - 1.0_f64.to_radians().sin()).abs() < 1e-17);
+        assert!((ALONG_FACE - det::sin(1.0_f64.to_radians())).abs() < 1e-17);
         let flat = [sample(Vec3::ZERO, &[(Vec3::ZERO, Vec3::Z)])];
-        let tilt = |deg: f64| Vec3::new(0.0, deg.to_radians().cos(), deg.to_radians().sin());
+        let tilt =
+            |deg: f64| Vec3::new(0.0, det::cos(deg.to_radians()), det::sin(deg.to_radians()));
         assert_eq!(
             sweep_direction(&flat, Some(tilt(0.99))),
             Err(SweepRefusal::AlongFace)
@@ -600,7 +604,7 @@ mod tests {
         }
         // Ends: the start, then three quarter turns on about k (right hand).
         let end = point(pieces.last().unwrap(), 1.0);
-        let want = c + (Vec3::X * (1.5 * PI).cos() + ku.cross(Vec3::X) * (1.5 * PI).sin()) * r;
+        let want = c + (Vec3::X * det::cos(1.5 * PI) + ku.cross(Vec3::X) * det::sin(1.5 * PI)) * r;
         assert!(end.distance(want) < 1e-12);
         assert!(point(&pieces[0], 0.0).distance(start) < 1e-12);
         assert!(arc_beziers(start, c, k, TWO_PI + 0.1).is_none());
@@ -727,7 +731,7 @@ mod tests {
             (0..=8)
                 .map(|i| {
                     let t = sign * TWO_PI * f64::from(i) / 8.0;
-                    Vec3::new(0.005 * t.cos(), 0.005 * t.sin(), 0.0)
+                    Vec3::new(0.005 * det::cos(t), 0.005 * det::sin(t), 0.0)
                 })
                 .collect()
         };
