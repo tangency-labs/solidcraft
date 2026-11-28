@@ -2087,11 +2087,6 @@ fn fixed_param(p: &Value, cmd: &str) -> Result<bool> {
 }
 
 fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
-    revolve_with_plane(s, p, None)
-}
-
-/// Edit Feature can replay its own saved plane without picking it again.
-pub(super) fn revolve_with_plane(s: &mut Session, p: &Value, saved_plane: Option<&PlaneRef>) -> Result<Value> {
     let cmd = "solid.revolve";
     // A planar body face revolves like a profile (its edges projected into a sketch on it).
     let (sketch, face_profile, face_body) = match p.get("face").and_then(vec3) {
@@ -2114,15 +2109,25 @@ pub(super) fn revolve_with_plane(s: &mut Session, p: &Value, saved_plane: Option
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
-    let (to, plane) = match (saved_plane, p.get("to")) {
-        (Some(plane), _) => (None, Some(plane.clone())),
-        (None, None) => (None, None),
-        (None, Some(v)) if v.get("face").is_some() && vec3(v).is_none() => {
+    let (to, plane) = match p.get("to") {
+        None => (None, None),
+        // The plane as `timeline.inspect` shows it ({type: construction, feature: N} and the
+        // other saved forms), kept as saved: it is already in the author's frame.
+        Some(v) if v.get("type").is_some() => {
+            let plane: PlaneRef = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("`to` is not a plane: {e}")))?;
+            if let PlaneRef::Construction { feature, .. } = &plane
+                && s.doc.feature(feature.0).is_none()
+            {
+                return Err(bad(cmd, format!("`to`: no construction plane with id {}", feature.0)));
+            }
+            (None, Some(plane))
+        }
+        Some(v) if v.get("face").is_some() && vec3(v).is_none() => {
             let plane = super::sketch::face::capture(s, v, cmd)?;
             super::sketch::face::capture_positions(s, &plane)?;
             (None, Some(plane))
         }
-        (None, Some(v)) => match vec3(v) {
+        Some(v) => match vec3(v) {
             Some(p) => (Some(RevolveTo::Point(FacePick(p))), None),
             None if crate::params::revolve_to_plane_form(v) => {
                 let plane = plane_param(s, Some(v), cmd)?;

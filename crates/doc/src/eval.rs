@@ -14030,12 +14030,37 @@ fn feature_tools_with_constructor(
                 },
             )?;
             if let Some(crate::RevolveTo::Plane(target)) = to {
+                // A deleted plane leaves nothing to name it by, so the error says it is gone.
+                if let PlaneRef::Construction { feature, .. } = target
+                    && doc.feature(feature.0).is_none()
+                {
+                    return Err(DocError::Invalid("revolve to plane: the plane it turns to was deleted; pick another plane".into()));
+                }
                 let name = match target {
-                    PlaneRef::Construction { feature, .. } => doc.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| feature.to_string()),
+                    PlaneRef::Construction { feature, .. } => doc.feature(feature.0).map(|f| f.name.clone()).unwrap_or_default(),
                     PlaneRef::Origin { name } => name.clone(),
                     PlaneRef::Face { name: Some(name), .. } => name.clone(),
                     _ => "To Object".to_string(),
                 };
+                // Turning to a plane replaces the angle, so an option that only an angle can
+                // use is refused by name, not dropped.
+                let ignored = if *symmetric {
+                    Some("symmetric")
+                } else if angle2.is_some() {
+                    Some("angle2")
+                } else if *convention != crate::RevolveConvention::SketchNormal {
+                    Some("convention legacy_axis_start")
+                } else if !*join_profile_arcs {
+                    Some("join_profile_arcs false")
+                } else {
+                    None
+                };
+                if let Some(option) = ignored {
+                    return Err(DocError::Invalid(format!("revolve to plane `{name}`: {option} isn't supported with a plane target")));
+                }
+                if val(vals, angle, Kind::Angle)? < 0.0 {
+                    return Err(DocError::Invalid(format!("revolve to plane `{name}`: a negative angle isn't supported with a plane target")));
+                }
                 let resolve = || {
                     if let Some(anchor) = crate::face_anchor::plane_face_anchor(target) {
                         let framed = crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?;
@@ -19488,12 +19513,25 @@ fn revolve_to_plane(ss: &SolvedSketch, regions: &[Region2], (origin, axis): (Vec
             .ok_or_else(|| DocError::Invalid("the starting profile lies in the target plane".into()))?;
         let toward = normal * -start.signum();
         let (a, b) = (toward.dot(radial), toward.dot(tangent));
-        if a.hypot(b) <= 1e-9 {
+        let turn = a.hypot(b);
+        if turn <= 1e-9 {
             return Err(misses());
         }
         let sweep = b.atan2(a).rem_euclid(std::f64::consts::TAU);
         if !(1e-6..std::f64::consts::TAU - 1e-9).contains(&sweep) {
-            return Err(misses());
+            // The turn to the extremum is below what the builder resolves. If any point of the
+            // profile reaches the plane by then (its toward-distance, f at the start plus its
+            // radius times the gain `turn - a` of the best turn, is not negative), the plane
+            // is nearer the profile than the builder resolves; otherwise it is out of reach.
+            let reached = points().any(|p| {
+                let gain = (p - pivot).dot(radial) * (turn - a);
+                -start.signum() * target.height(p) + gain >= -1e-9
+            });
+            return Err(if reached {
+                DocError::Invalid("the plane is too close to the profile to build the thin solid between them".into())
+            } else {
+                misses()
+            });
         }
         let tool = build(sweep)?;
         // The sweep did reach the plane, so a part the cut leaves empty is a plane nearer the

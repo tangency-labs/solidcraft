@@ -1132,7 +1132,6 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         join_profile_arcs: bool,
         /// To Object: turn until the face, vertex or point here, or end the solid in a plane.
-
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<RevolveTo>,
     },

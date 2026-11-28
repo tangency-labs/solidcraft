@@ -4,7 +4,7 @@ use std::f64::consts::PI;
 
 use serde_json::{Value, json};
 
-use crate::Session;
+use crate::{EngineError, Session};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
@@ -263,12 +263,10 @@ fn revolve_to_its_sketch_plane_reports_that_the_profile_lies_in_the_plane() {
     let mut s = Session::default();
     revolve_stop_profile(&mut s);
     let before = s.doc.to_json();
-    let error = s.execute("solid.revolve", &revolve_stop_params(json!("XZ"))).unwrap_err().to_string();
+    let error = s.execute("solid.revolve", &revolve_stop_params(json!("XZ"))).unwrap_err();
     assert!(
-        error.contains("plane")
-            && (error.contains("profile") || error.contains("sketch"))
-            && (error.contains("lies") || error.contains("already") || error.contains("coincident")),
-        "{error}"
+        matches!(&error, EngineError::Other(text) if text == "revolve to plane `XZ`: the starting profile lies in the target plane"),
+        "{error:?}"
     );
     assert_eq!(s.doc.to_json(), before);
     assert!(s.model.state().bodies.is_empty());
@@ -321,13 +319,24 @@ fn invalid_revolve_stop_planes_leave_the_design_unchanged() {
     revolve_stop_profile(&mut s);
     let before = s.doc.to_json();
     let error = s.execute("solid.revolve", &revolve_stop_params(json!("BeyondReach"))).expect_err("the plane is outside every swept radius");
-    assert!(error.to_string().contains("BeyondReach"), "{error}");
+    assert!(
+        matches!(&error, EngineError::Other(text) if text == "revolve to plane `BeyondReach`: the plane is out of reach for the revolved profile"),
+        "{error:?}"
+    );
     assert_eq!(s.doc.to_json(), before);
 
-    for to in ["UnknownPlane", "XZ"] {
-        assert!(s.execute("solid.revolve", &revolve_stop_params(json!(to))).is_err(), "To {to} must be refused");
-        assert_eq!(s.doc.to_json(), before, "To {to} changed the design");
-    }
+    let unknown = s.execute("solid.revolve", &revolve_stop_params(json!("UnknownPlane"))).unwrap_err();
+    assert!(
+        matches!(&unknown, EngineError::BadParams { cmd, msg } if cmd == "solid.revolve" && msg.starts_with("`plane`: no plane `UnknownPlane`")),
+        "{unknown:?}"
+    );
+    assert_eq!(s.doc.to_json(), before, "To UnknownPlane changed the design");
+    let coincident = s.execute("solid.revolve", &revolve_stop_params(json!("XZ"))).unwrap_err();
+    assert!(
+        matches!(&coincident, EngineError::Other(text) if text == "revolve to plane `XZ`: the starting profile lies in the target plane"),
+        "{coincident:?}"
+    );
+    assert_eq!(s.doc.to_json(), before, "To XZ changed the design");
     assert!(s.execute("construct.plane.offset", &json!({"base": "XZ", "offset": "NaN", "name": "Invalid"})).is_err());
     assert_eq!(s.doc.to_json(), before);
 }
@@ -419,9 +428,12 @@ fn revolve_to_a_plane_within_tolerance_of_the_profile_says_so_alike() {
         let mut s = Session::default();
         run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": offset, "name": "P"}));
         revolve_stop_profile(&mut s);
-        let error = s.execute("solid.revolve", &revolve_stop_params(json!("P"))).expect_err("the plane holds the profile").to_string();
-        assert!(!error.contains("out of reach"), "offset {offset}: {error}");
-        errors.push(error);
+        let error = s.execute("solid.revolve", &revolve_stop_params(json!("P"))).expect_err("the plane holds the profile");
+        assert!(
+            matches!(&error, EngineError::Other(text) if text == "revolve to plane `P`: the starting profile lies in the target plane"),
+            "offset {offset}: {error:?}"
+        );
+        errors.push(error.to_string());
     }
     assert!(errors.iter().all(|e| e == &errors[0]), "{errors:?}");
 }
@@ -708,10 +720,15 @@ fn hostile_revolve_stops_are_refused() {
     let mut built = Session::default();
     fence_beside_profile(&mut built);
     let before = built.doc.to_json();
-    for to in [json!({"face": [1e300, 0.0, 0.0]}), json!({"face": [500.0, 500.0, 500.0]}), json!("NoSuchPlane")] {
+    for (to, text) in [
+        (json!({"face": [1e300, 0.0, 0.0]}), "face point must be three finite world coordinates"),
+        (json!({"face": [500.0, 500.0, 500.0]}), "the selected planar face no longer exists; choose another face or an explicit fixed plane"),
+        (json!("NoSuchPlane"), "`plane`: no plane `NoSuchPlane` (a plane is "),
+    ] {
         let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
         let loaded = s.doc.to_json();
         let error = s.execute("solid.revolve", &revolve_stop_params(to.clone())).unwrap_err();
+        assert!(matches!(&error, EngineError::BadParams { cmd, msg } if cmd == "solid.revolve" && msg.starts_with(text)), "{to}: {error:?}");
         assert_eq!(s.doc.to_json(), loaded, "{to} changed the design: {error}");
         assert_eq!(loaded, before, "{to}: reloaded design drifted");
     }
@@ -2083,4 +2100,145 @@ fn a_cut_to_a_cylinder_on_both_sides_of_the_profile_ends_on_the_side_picked() {
             assert!((removed - want).abs() < 1e-6, "extend {extend}, pick y {pick_y}: removed {removed}, want {want}");
         }
     }
+}
+
+/// The plane `timeline.inspect` shows is accepted again as `to`.
+#[test]
+fn revolve_accepts_the_to_plane_that_inspect_shows() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 2, "name": "Stop"}));
+    revolve_stop_profile(&mut s);
+    run(&mut s, "solid.revolve", revolve_stop_params(json!("Stop")));
+    let shown = run(&mut s, "timeline.inspect", json!({"feature": "Revolve1"}))["definition"]["to"].clone();
+    assert_eq!(shown, json!({"type": "construction", "feature": 1}));
+    let mut again = revolve_stop_params(shown);
+    again["body_name"] = json!("C");
+    run(&mut s, "solid.revolve", again);
+    let want = revolve_to_offset_plane_volume(2.0, 5.0, 8.0);
+    for name in ["B", "C"] {
+        let volume = body(&mut s, name)["volume_mm3"].as_f64().unwrap();
+        assert!((volume - want).abs() < want * EXACT, "{name}: got {volume}, expected {want}");
+    }
+    // A plane that is not there is refused by name of the problem, not built.
+    let error = s.execute("solid.revolve", &revolve_stop_params(json!({"type": "construction", "feature": 999}))).unwrap_err();
+    assert!(matches!(&error, EngineError::BadParams { msg, .. } if msg == "`to`: no construction plane with id 999"), "{error:?}");
+}
+
+fn revolve_with_stop() -> (Session, Value) {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 2, "name": "Stop"}));
+    revolve_stop_profile(&mut s);
+    let id = run(&mut s, "solid.revolve", revolve_stop_params(json!("Stop")))["feature"].clone();
+    (s, id)
+}
+
+/// An edit that keeps the plane runs through the same checks as the command itself: the host's
+/// policy and the parameter contract both apply.
+#[test]
+fn redefining_a_revolve_that_keeps_its_plane_obeys_policy_and_schema() {
+    let (mut s, id) = revolve_with_stop();
+    let kept = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["to"].clone();
+    let redefine =
+        |s: &mut Session, params: Value| s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.revolve", "params": params}));
+    // Unchecked, the plane stays and the body is rebuilt.
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.revolve", "params": revolve_stop_params(kept.clone())}));
+    let want = revolve_to_offset_plane_volume(2.0, 5.0, 8.0);
+    let volume = body(&mut s, "B")["volume_mm3"].as_f64().unwrap();
+    assert!((volume - want).abs() < want * EXACT, "got {volume}, expected {want}");
+
+    let before = s.doc.to_json();
+    s.set_command_check(Some(std::sync::Arc::new(
+        |cmd: &str, _: &Value, _: &Session| {
+            if cmd == "solid.revolve" { Err("revolves are not allowed here".to_string()) } else { Ok(()) }
+        },
+    )));
+    let error = redefine(&mut s, revolve_stop_params(kept.clone())).unwrap_err();
+    assert!(
+        matches!(&error, EngineError::Refused { cmd, reason } if cmd == "solid.revolve" && reason == "revolves are not allowed here"),
+        "{error:?}"
+    );
+    assert_eq!(s.doc.to_json(), before);
+    s.set_command_check(None);
+
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let mut wrong = revolve_stop_params(kept);
+    wrong["operation"] = json!(7);
+    let error = redefine(&mut s, wrong).unwrap_err();
+    assert!(matches!(&error, EngineError::BadParams { cmd, msg } if cmd == "solid.revolve" && msg.contains("operation")), "{error:?}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The half-space box reaches twice the body's size plus its height over the plane, and the
+/// build limit is 1e7: a plane 4e6 above a small profile is out of reach (the turn never gets
+/// there), while one 6e6 above it is out of range, which the refusal says with the limit.
+#[test]
+fn the_half_space_reach_limit_follows_the_height_over_the_plane() {
+    for (offset, text) in [
+        (4e6, "revolve to plane `P`: the plane is out of reach for the revolved profile"),
+        (6e6, "revolve to plane `P`: the plane is out of range (it must be less than 10000000 mm from the profile)"),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": offset, "name": "P"}));
+        revolve_stop_profile(&mut s);
+        let error = s.execute("solid.revolve", &revolve_stop_params(json!("P"))).unwrap_err();
+        assert!(matches!(&error, EngineError::Other(message) if message == text), "offset {offset}: {error:?}");
+    }
+}
+
+/// A turn to the plane too small to build is a plane too near the profile, not one out of reach.
+#[test]
+fn revolve_to_a_plane_grazing_the_profile_says_too_close_and_a_far_one_out_of_reach() {
+    let mut s = Session::default();
+    revolve_stop_profile(&mut s);
+    let before = s.doc.to_json();
+    // Through the profile's outer edge, 1e-7 off the plane x = 8: only a sliver turns through it.
+    let near = s.execute("solid.revolve", &revolve_stop_params(json!({"origin": [8, 0, 0], "normal": [1, 1e-7, 0]}))).unwrap_err();
+    assert!(
+        matches!(&near, EngineError::Other(text) if text.ends_with("the plane is too close to the profile to build the thin solid between them")),
+        "{near:?}"
+    );
+    let far = s.execute("solid.revolve", &revolve_stop_params(json!({"origin": [9, 0, 0], "normal": [1, 0, 0]}))).unwrap_err();
+    assert!(matches!(&far, EngineError::Other(text) if text.ends_with("the plane is out of reach for the revolved profile")), "{far:?}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// Turning to a plane replaces the angle, so each option only an angle can use is refused by
+/// name; a plane target never drops one silently.
+#[test]
+fn revolve_to_a_plane_refuses_each_option_it_would_ignore() {
+    for (extra, text) in [
+        (json!({"direction": "symmetric"}), "symmetric isn't supported with a plane target"),
+        (json!({"symmetric": true}), "symmetric isn't supported with a plane target"),
+        (json!({"angle2": "40 deg"}), "angle2 isn't supported with a plane target"),
+        (json!({"angle": "-90 deg"}), "a negative angle isn't supported with a plane target"),
+        (json!({"convention": "legacy_axis_start"}), "convention legacy_axis_start isn't supported with a plane target"),
+        (json!({"join_profile_arcs": false}), "join_profile_arcs false isn't supported with a plane target"),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 2, "name": "Stop"}));
+        revolve_stop_profile(&mut s);
+        let before = s.doc.to_json();
+        let mut params = revolve_stop_params(json!("Stop"));
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            params[key] = value.clone();
+        }
+        let error = s.execute("solid.revolve", &params).unwrap_err();
+        assert!(matches!(&error, EngineError::Other(message) if *message == format!("revolve to plane `Stop`: {text}")), "{extra}: {error:?}");
+        assert_eq!(s.doc.to_json(), before, "{extra} changed the design");
+    }
+    // An edit that sets one on a feature that has a plane is refused the same way.
+    let (mut s, id) = revolve_with_stop();
+    let before = s.doc.to_json();
+    let error = s.execute("timeline.edit", &json!({"feature": id, "set": {"symmetric": true}})).unwrap_err();
+    assert!(error.to_string().contains("symmetric isn't supported with a plane target"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A plane deleted from under its revolve is reported as deleted, not as an id.
+#[test]
+fn a_deleted_revolve_plane_is_reported_by_what_it_was_not_by_id() {
+    let (mut s, _) = revolve_with_stop();
+    let deleted = run(&mut s, "timeline.delete", json!({"feature": "Stop"}));
+    let error = deleted["failing"][0]["error"].as_str().unwrap_or_default().to_string();
+    assert_eq!(error, "revolve to plane: the plane it turns to was deleted; pick another plane", "{deleted}");
 }
