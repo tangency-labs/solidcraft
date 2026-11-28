@@ -2731,6 +2731,85 @@ mod tests {
         );
     }
 
+    /// A face whose frame is given in closed form along an edge: its unit normal, outward
+    /// direction and second fundamental form at a point (#23840 tests).
+    struct Given<G: FnMut(Vec3) -> FaceFrame>(G);
+    impl<G: FnMut(Vec3) -> FaceFrame> CrossFace for Given<G> {
+        fn frame(&mut self, at: Vec3, _tangent: Vec3) -> Option<FaceFrame> {
+            Some((self.0)(at))
+        }
+    }
+
+    /// The angle (degrees) between the surface's normal at `(u, w)` and `n`, either sense, by
+    /// central differences.
+    fn normal_off(s: &Surface, u: f64, w: f64, n: Vec3) -> f64 {
+        let h = 1e-6;
+        let (du, dv) = domain(s);
+        let at = |a: f64, b: f64| eval(s, a.clamp(du[0], du[1]), b.clamp(dv[0], dv[1]));
+        let su = (at(u + h, w) - at(u - h, w)) / (2.0 * h);
+        let sv = (at(u, w + h) - at(u, w - h)) / (2.0 * h);
+        let m = su.cross(sv);
+        (m.cross(n).length() / (m.length() * n.length()))
+            .asin()
+            .to_degrees()
+    }
+
+    /// The first u-curve and the first v-curve both G1 (#23840), the network the square
+    /// [0, 10]^2 with its far curves z = 2 t^2 rising from the plane z = 0. With `c` = 0 both
+    /// faces are that plane; with `c` = 0.01 the face beside the first v-curve is the saddle
+    /// z = c x y over x < 0, tangent to the plane at the corner but bending differently there
+    /// (its II(t, b) is c / (1 + c^2 y^2) where the plane's is 0). The last u-curve then starts
+    /// along the saddle's slope, dz/dx = 10 c at (0, 10).
+    fn both_ways(c: f64) -> Surface {
+        let plane = Given(|_: Vec3| FaceFrame {
+            normal: v(0.0, 0.0, 1.0),
+            outward: v(0.0, 1.0, 0.0),
+            form: [0.0; 3],
+        });
+        let saddle = Given(move |at: Vec3| {
+            let norm = (1.0 + (c * at.y).powi(2)).sqrt();
+            FaceFrame {
+                normal: v(-c * at.y, 0.0, 1.0) / norm,
+                outward: v(1.0, 0.0, c * at.y) / norm,
+                form: [0.0, c / (norm * norm), 0.0],
+            }
+        });
+        let u0 = NetworkCurve {
+            curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+            condition: Some((Continuity::G1, Box::new(plane) as Box<dyn CrossFace>)),
+        };
+        let v0 = NetworkCurve {
+            curve: Box::new(F(|t: f64| v(0.0, 10.0 * t, 0.0))),
+            condition: Some((Continuity::G1, Box::new(saddle) as Box<dyn CrossFace>)),
+        };
+        // the far curves meet at (10, 10, 2 + 100 c)
+        let u1 = curve(move |t: f64| v(10.0 * t, 10.0, 100.0 * c * t + 2.0 * t * t));
+        let v1 = curve(move |t: f64| v(10.0, 10.0 * t, (2.0 + 100.0 * c) * t * t));
+        built(vec![u0, u1], vec![v0, v1])
+    }
+
+    /// G1 on a curve and a cross curve that meet at a corner (#23840): the surface leaves both
+    /// faces tangent to them, within the kernel's angle tolerance (0.5°), all along both
+    /// edges; where the faces bend alike at the corner, exactly to the fit.
+    #[test]
+    fn conditions_on_both_ways_leave_both_faces_tangent() {
+        for (c, within) in [(0.0, 0.01), (0.01, 0.5)] {
+            let s = both_ways(c);
+            let (du, dv) = domain(&s);
+            for k in 0..=40 {
+                let f = f64::from(k) / 40.0;
+                let (u, w) = (du[0] + (du[1] - du[0]) * f, dv[0] + (dv[1] - dv[0]) * f);
+                // along the first u-curve the plane's normal; along the first v-curve the saddle's
+                let p = eval(&s, u, dv[0]);
+                let off_u = normal_off(&s, u, dv[0], v(0.0, 0.0, 1.0));
+                assert!(off_u < within, "c = {c}: {off_u}° off the plane at {p:?}");
+                let q = eval(&s, du[0], w);
+                let off_v = normal_off(&s, du[0], w, v(-c * q.y, 0.0, 1.0));
+                assert!(off_v < within, "c = {c}: {off_v}° off the saddle at {q:?}");
+            }
+        }
+    }
+
     /// Networks that can't be built are refused, naming the curves; none panics.
     #[test]
     fn bad_networks_are_refused() {
