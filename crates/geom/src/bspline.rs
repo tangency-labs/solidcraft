@@ -695,25 +695,11 @@ impl NurbsSurface {
     }
 }
 
-fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], [lo, hi]: [f64; 2]) -> SplineResult<(Vec<f64>, Vec<HPoint>)> {
-    let (Some(&start), Some(&end)) = (knots.get(p), knots.get(ctrl.len())) else { return invalid("invalid curve domain") };
-    if !lo.is_finite() || !hi.is_finite() || lo < start || hi > end || lo >= hi {
-        return invalid("curve restriction must be a nonempty interval inside its domain");
-    }
-    let (mut knots, mut ctrl) = (knots.to_vec(), ctrl.to_vec());
-    for x in [lo, hi] {
-        for _ in 0..=p {
-            if knots.iter().filter(|&&k| k == x).count() > p {
-                break;
-            }
-            (knots, ctrl) = insert_knot(p, &knots, &ctrl, x)?;
-        }
-    }
-    let first = knots.iter().position(|&k| k == lo).ok_or_else(|| SplineError::Invalid("missing curve restriction start".into()))?;
-    let last = knots.iter().rposition(|&k| k == hi).ok_or_else(|| SplineError::Invalid("missing curve restriction end".into()))? + 1;
-    let count = (last - first).checked_sub(p + 1).ok_or_else(|| SplineError::Invalid("invalid restricted knot count".into()))?;
-    let row = ctrl.get(first..first + count).ok_or_else(|| SplineError::Invalid("invalid restricted control count".into()))?.to_vec();
-    Ok((knots[first..last].to_vec(), row))
+fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> SplineResult<(Vec<f64>, Vec<HPoint>)> {
+    let row: Vec<[f64; 4]> = ctrl.iter().map(|c| [c.x, c.y, c.z, c.w]).collect();
+    let (knots, row) =
+        solidcraft_kernel_services::parameter_line::restrict_row(p, knots, &row, range).map_err(|e| SplineError::Invalid(e.to_string()))?;
+    Ok((knots, row.into_iter().map(|[x, y, z, w]| HPoint { x, y, z, w }).collect()))
 }
 
 #[cfg(test)]

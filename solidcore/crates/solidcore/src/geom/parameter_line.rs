@@ -245,6 +245,23 @@ fn charge(remaining: &mut usize, work: usize) -> Result<()> {
     Ok(())
 }
 
+/// One homogeneous control row of degree `p` restricted exactly to `[a, b]`, with clamped
+/// knots there: the authored-row restriction of [`crate::eval::pcurve`], for the app's spline
+/// charts.
+///
+/// # Errors
+/// Malformed knots or controls, or `[a, b]` not a nonempty interval inside the domain.
+pub fn restrict_row(
+    p: usize,
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    [a, b]: [f64; 2],
+) -> Result<(Vec<f64>, Vec<[f64; 4]>)> {
+    check_knots(knots)?;
+    crate::eval::pcurve::segment_guide(p, knots, ctrl, a, b)
+        .map_err(|error| Error::Invalid(error.to_string()))
+}
+
 /// Borrow an authoritative tensor and restrict it to one straight UV segment.
 /// The result is a packed piecewise-Bezier rational curve on [0,1].
 pub fn extract<C>(
