@@ -249,6 +249,7 @@ fn combine_schema_and_the_key_check_agree() {
             "single_face_selection",
             "starts",
             "steep_flank",
+            "thread_class",
             "tip",
             "up_to",
         ],
