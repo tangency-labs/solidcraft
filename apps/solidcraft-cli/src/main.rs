@@ -624,7 +624,8 @@ fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec
 fn note_lost_references(r: &Value, lost: &mut Vec<String>) {
     let updated = r.get("updated").and_then(Value::as_array).is_some_and(|u| !u.is_empty());
     if updated && r.get("unchanged").is_some_and(Value::is_array) {
-        lost.extend(r.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+        let warnings = r.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        lost.extend(warnings.filter(|w| is_lost_reference(w)).map(str::to_string));
     }
 }
 
@@ -874,8 +875,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let reply = s.execute("file.save_as", &json!({"path": p})).map_err(|e| e.to_string())?;
         print_file_warnings(p, &reply);
     }
-    // The features the update left failing are saved failed: say so, unless asked to be quiet.
-    if saves_only && !args.iter().any(|a| a == "--quiet") && !args.iter().any(|a| a == "--allow-errors") {
+    // The features the update left failing are saved failed: say so; `--quiet` stops progress output only.
+    if saves_only && !args.iter().any(|a| a == "--allow-errors") {
         for r in &s.model.results {
             if let Some(e) = r.error.as_ref().filter(|e| lost.contains(&lost_text(&r.name, e))) {
                 solidcraft_engine::note!("warning: {}", lost_text(&r.name, e));
@@ -1179,6 +1180,13 @@ fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], po
     Ok(())
 }
 
+/// Whether a failure's text says its reference is gone (the face or edge it was built on no longer exists
+/// in the updated source). Only such a feature is exempt for a `.sc` save: any other new failure still
+/// fails the run.
+fn is_lost_reference(text: &str) -> bool {
+    solidcraft_engine::doc::reselect_parts(text).is_some() || (text.contains("no longer exists") && text.contains("reselect"))
+}
+
 /// How `component.update_links` words a feature that fails after the update: `<feature>: <error>`.
 fn lost_text(name: &str, error: &str) -> String {
     if error.starts_with(&format!("{name}: ")) { error.to_string() } else { format!("{name}: {error}") }
@@ -1196,7 +1204,7 @@ fn timeline_ok(s: &Session, skip_newer_features: bool, lost: &[String], what_now
     // skipped when the error has changed since: that failure is a different one.
     let skipped = |r: &solidcraft_engine::doc::FeatureResult| newer(r.id) || r.error.as_ref().is_some_and(|e| lost.contains(&lost_text(&r.name, e)));
     let failed: Vec<String> =
-        s.model.results.iter().filter(|r| !skipped(r)).filter_map(|r| r.error.as_ref().map(|e| format!("  {}: {e}", r.name))).collect();
+        s.model.results.iter().filter(|r| !skipped(r)).filter_map(|r| r.error.as_ref().map(|e| format!("  {}", lost_text(&r.name, e)))).collect();
     if failed.is_empty() {
         return Ok(());
     }

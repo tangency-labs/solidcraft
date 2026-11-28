@@ -225,3 +225,92 @@ fn run_update_links_saves_design_when_chamfer_loses_reference_but_refuses_step_e
     let actual_volume = report["total"]["volume_mm3"].as_f64().unwrap();
     assert!((actual_volume - expected_volume).abs() < 1.0, "expected {expected_volume}, got {actual_volume}");
 }
+
+/// Builds part `A.sc` (`a_commands`) and design `B.sc` (inserts A, then `b_commands`), then edits A with
+/// `a_edit`. Returns the scratch folder, B's path and a runner for scripts.
+fn linked_pair(a_commands: Value, b_commands: Value, a_edit: Value) -> (Scratch, PathBuf) {
+    let dir = Scratch::new();
+    let part_a = dir.0.join("A.sc");
+    let design_b = dir.0.join("B.sc");
+    let go = |script: Value, name: &str, extra: &[&std::ffi::OsStr]| {
+        let path = dir.0.join(name);
+        std::fs::write(&path, script.to_string()).unwrap();
+        let out = cli().arg("run").arg(&path).args(extra).arg("--quiet").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    go(json!({ "commands": a_commands }), "a_init.json", &["--save".as_ref(), part_a.as_os_str()]);
+    let mut b = vec![json!({"command": "component.insert_design", "params": {"path": &part_a, "name": "Pin"}})];
+    b.extend(b_commands.as_array().cloned().unwrap_or_default());
+    go(json!({ "commands": b }), "b_init.json", &["--save".as_ref(), design_b.as_os_str()]);
+    go(json!({ "commands": a_edit }), "a_edit.json", &["--in".as_ref(), part_a.as_os_str(), "--save".as_ref(), part_a.as_os_str()]);
+    (dir, design_b)
+}
+
+fn update_links(dir: &Scratch, design_b: &std::path::Path, extra: &[&std::ffi::OsStr]) -> std::process::Output {
+    let path = dir.0.join("update.json");
+    std::fs::write(&path, json!({"commands": [{"command": "component.update_links", "params": {}}]}).to_string()).unwrap();
+    cli().arg("run").arg(&path).arg("--in").arg(design_b).args(extra).output().unwrap()
+}
+
+fn lost_reference_pair() -> (Scratch, PathBuf) {
+    linked_pair(
+        json!([
+            {"command": "parameters.add", "params": {"name": "step_d", "expression": "12 mm"}},
+            {"command": "solid.cylinder", "params": {"diameter": 20, "height": 20, "body_name": "SteppedPin"}},
+            {"command": "solid.cylinder", "params": {"diameter": "step_d", "height": 10, "base": [0, 0, 20], "operation": "join", "targets": ["SteppedPin"]}}
+        ]),
+        json!([{"command": "solid.chamfer", "params": {"edges": [[6, 0, 20]], "distance": 1, "body": "SteppedPin", "name": "Chamfer3"}}]),
+        json!([{"command": "parameters.change", "params": {"name": "step_d", "expression": "20 mm"}}]),
+    )
+}
+
+/// `--quiet` silences progress output only: a design saved after `component.update_links` left a feature
+/// failing for a lost reference still says so on stderr.
+#[test]
+fn quiet_save_after_update_links_still_warns_of_the_lost_reference_once() {
+    let (dir, design_b) = lost_reference_pair();
+    let saved = update_links(&dir, &design_b, &["--save".as_ref(), design_b.as_os_str(), "--quiet".as_ref()]);
+    let stderr = String::from_utf8_lossy(&saved.stderr);
+    assert!(saved.status.success(), "{stderr}");
+    // The save's own cache warning also names the feature; the lost-reference line is the one that matters.
+    let lost: Vec<&str> = stderr.lines().filter(|l| l.starts_with("warning: Chamfer3: ")).collect();
+    assert_eq!(lost.len(), 1, "--quiet hid the lost reference, or it was said twice: {stderr:?}");
+    assert!(!stderr.contains("Chamfer3: Chamfer3:"), "{stderr}");
+}
+
+/// A failing feature is listed once by name, not `Chamfer3: Chamfer3: ...`, in the run's refusal too.
+#[test]
+fn a_refused_step_export_names_the_failing_feature_once() {
+    let (dir, design_b) = lost_reference_pair();
+    let step_out = dir.0.join("B.step");
+    let refused = update_links(&dir, &design_b, &["--out".as_ref(), step_out.as_os_str()]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Chamfer3"), "{stderr}");
+    assert!(!stderr.contains("Chamfer3: Chamfer3:"), "{stderr}");
+}
+
+/// Only a lost reference is exempt when a design is saved: a feature that newly fails for another reason
+/// (here a chamfer the edited part's ledge is too narrow for) still fails the run, with --quiet too.
+#[test]
+fn a_save_after_update_links_still_fails_for_a_feature_that_fails_for_another_reason() {
+    let (dir, design_b) = linked_pair(
+        json!([
+            {"command": "parameters.add", "params": {"name": "step_d", "expression": "12 mm"}},
+            {"command": "solid.cylinder", "params": {"diameter": 20, "height": 20, "body_name": "SteppedPin"}},
+            {"command": "solid.cylinder", "params": {"diameter": "step_d", "height": 10, "base": [0, 0, 20], "operation": "join", "targets": ["SteppedPin"]}}
+        ]),
+        json!([{"command": "solid.chamfer", "params": {"edges": [[10, 0, 20]], "distance": 2, "body": "SteppedPin", "name": "Edge"}}]),
+        json!([{"command": "parameters.change", "params": {"name": "step_d", "expression": "19 mm"}}]),
+    );
+    for quiet in [false, true] {
+        let mut extra: Vec<&std::ffi::OsStr> = vec!["--save".as_ref(), design_b.as_os_str()];
+        if quiet {
+            extra.push("--quiet".as_ref());
+        }
+        let saved = update_links(&dir, &design_b, &extra);
+        let stderr = String::from_utf8_lossy(&saved.stderr);
+        assert_eq!(saved.status.code(), Some(1), "quiet={quiet}: {stderr}");
+        assert!(stderr.contains("Edge"), "quiet={quiet}: {stderr}");
+    }
+}
