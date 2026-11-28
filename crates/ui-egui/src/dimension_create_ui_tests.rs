@@ -2989,3 +2989,108 @@ fn a_dragged_dimension_editor_is_forgotten_when_the_next_opens_on_the_next_frame
         crate::dim_view::cancel();
     }
 }
+
+/// A sketch on XY with `l1` at the bottom, `l2` left, `l3` right and `l4` slanted on top, drawn
+/// last. The Dimension tool starts and each of `picks` is clicked; with `undo`, the Undo button
+/// (it runs `edit.undo` and leaves the tool on) then takes `l4` away.
+fn dimension_picked_then_undone(picks: &[[f64; 2]], undo: bool) -> Harness {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-10,0],[70,0]]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,-10],[0,70]]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[60,-10],[60,70]]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-10,60],[70,70]]})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    for p in picks {
+        h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+    }
+    if undo {
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        let sid = h.app.session.active_sketch.unwrap();
+        assert!(h.app.session.model.state().sketch(sid).unwrap().sketch.curve_index("l4").is_none(), "Undo took l4");
+    }
+    h
+}
+
+/// The dimensions of the active sketch, as the constraint each one is.
+fn sketch_dimensions(h: &Harness) -> Vec<solidcraft_engine::sketch::ConstraintKind> {
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.session.model.state().sketch(sid).unwrap().sketch.constraints.iter().filter(|c| c.param.is_some()).map(|c| c.kind.clone()).collect()
+}
+
+/// Click `l2`, type 25 into the value box it opens and press Enter.
+fn dimension_l2_by_clicks(h: &mut Harness) {
+    h.step(&json!({"click":{"world":[0, 20, 0]}})).unwrap();
+    h.step(&json!({"move":{"world":[8, 25, 0]}})).unwrap();
+    keys(h, "25");
+    h.step(&json!({"key":"Enter"})).unwrap();
+}
+
+/// The Dimension tool picked `l4` and the Undo button took it away (#23903): the lost pick is
+/// dropped, so a click on `l2`, a typed value and Enter make one length dimension on `l2` and say
+/// nothing wrong, as the same steps do without the Undo. The lost line's middle, picked
+/// as `mid:l4`, goes the same way.
+#[test]
+fn a_dimension_whose_pick_lost_its_line_to_undo_takes_the_next_line() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut failed = Vec::new();
+    for (case, picks, undo) in
+        [("control", &[][..], false), ("l4 picked", &[[10., 62.5]][..], true), ("middle of l4 picked", &[[30., 65.]][..], true)]
+    {
+        let mut h = dimension_picked_then_undone(picks, undo);
+        if undo && h.app.tool.as_ref().is_none_or(|t| !t.picks.is_empty() || !t.point_picks.is_empty()) {
+            failed.push(format!("{case}: picks left {:?}", h.app.tool.as_ref().map(|t| (&t.picks, &t.point_picks))));
+        }
+        if undo && crate::dim_view::live().is_some() {
+            failed.push(format!("{case}: the value box for the lost pick is still open"));
+        }
+        dimension_l2_by_clicks(&mut h);
+        let error = h.app.status.as_ref().filter(|s| s.2).map(|s| s.0.clone());
+        let dims = sketch_dimensions(&h);
+        let sid = h.app.session.active_sketch.unwrap();
+        let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+        let on_l2 = matches!(dims.as_slice(), [ConstraintKind::Length { l, .. }] if sk.curves[*l].id == "l2");
+        if error.is_some() || !on_l2 {
+            failed.push(format!("{case}: {dims:?}, {error:?}"));
+        }
+        crate::dim_view::cancel();
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A pick that stands is kept when the Undo button takes another line away: `l1` picked at its
+/// middle stays `mid:l1`, so `l2` picked next measures the distance from that middle to `l2`.
+#[test]
+fn a_dimension_keeps_a_midpoint_pick_whose_line_stands_after_undo() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = dimension_picked_then_undone(&[[30., 0.]], true);
+    assert_eq!(h.app.tool.as_ref().map(|t| (t.picks.clone(), t.point_picks.clone())), Some((vec!["l1".to_string()], vec![json!("mid:l1")])));
+    h.step(&json!({"click":{"world":[0, 20, 0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec!["mid:l1".to_string(), "l2".to_string()]));
+    let (_, c, sk) = crate::dim_view::draft_preview().expect("the middle and l2 make a dimension");
+    let ConstraintKind::PointLineDistance { l, .. } = c.kind else { panic!("middle to line is a distance: {:?}", c.kind) };
+    assert_eq!(sk.curves[l].id, "l2");
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    crate::dim_view::cancel();
+}
+
+/// After the Undo button took the Dimension tool's only pick away, Esc ends the tool and a
+/// right-click does what it does with a pick that stands.
+#[test]
+fn a_dimension_whose_pick_lost_its_line_to_undo_ends_on_esc_and_right_click_as_before() {
+    let mut h = dimension_picked_then_undone(&[[10., 62.5]], true);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.tool.is_none(), "Esc ends the tool");
+    let right_click = |h: &mut Harness| {
+        h.step(&json!({"click":{"world":[30, 30, 0]},"button":"right"})).unwrap();
+        h.app.tool.as_ref().map(|t| t.cmd)
+    };
+    let mut standing = dimension_picked_then_undone(&[[0., 20.]], false);
+    let mut undone = dimension_picked_then_undone(&[[10., 62.5]], true);
+    assert_eq!(right_click(&mut undone), right_click(&mut standing));
+    crate::dim_view::cancel();
+}

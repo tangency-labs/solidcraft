@@ -2238,16 +2238,25 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     let entities = matches!(mode(t.cmd), Some(Mode::Entities(_)));
     let construction = matches!(mode(t.cmd), Some(Mode::Construction));
     let aligns = t.kind == crate::tools::Kind::HorizontalVertical;
-    if !(entities || construction || aligns || matches!(t.kind, crate::tools::Kind::Pick(_))) || (t.picks.is_empty() && t.point_picks.is_empty()) {
+    let dimension = t.kind == crate::tools::Kind::Dimension;
+    if !(entities || construction || aligns || dimension || matches!(t.kind, crate::tools::Kind::Pick(_)))
+        || (t.picks.is_empty() && t.point_picks.is_empty())
+    {
         return false;
     }
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = active_sketch(app).and_then(|s| st.sketch(s)) else { return false };
-    let stands =
-        |id: &str| ss.sketch.curve_index(id).is_some() || ss.sketch.resolve_point(id).is_some() || matches!(id, "x" | "y") || id.starts_with('{');
+    // A dimension also picks a line's middle as `mid:<line>`, which stands while its line does.
+    let stands = |id: &str| {
+        ss.sketch.curve_index(id).is_some()
+            || ss.sketch.resolve_point(id).is_some()
+            || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
+            || matches!(id, "x" | "y")
+            || id.starts_with('{')
+    };
     // Horizontal and Vertical keep their first point, a point's id or a line's middle, until
-    // the second one is picked.
-    let points_dropped = aligns && {
+    // the second one is picked; a dimension keeps the middles it snapped to.
+    let points_dropped = (aligns || dimension) && {
         let before = t.point_picks.len();
         t.point_picks.retain(|point| match point {
             Value::String(id) => stands(id),
