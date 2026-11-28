@@ -1788,7 +1788,8 @@ mod tests {
     }
 
     /// A ridge between the cones `r = 10 - |z|`, chamfered to a cylinder (r 9.5): the bevel is
-    /// removed and the sharp ridge returns.
+    /// removed and the sharp ridge returns. The ring-groove heal takes it, between two turned
+    /// faces, before any round removal is asked; as a ring chamfer it would be refused.
     #[test]
     fn deleting_a_ridge_chamfer_that_is_a_cylinder_gives_the_sharp_ridge() {
         let ridge = turned(&[(0.0, -5.0), (5.0, -5.0), (9.5, -0.5), (9.5, 0.5), (5.0, 5.0), (0.0, 5.0)]);
@@ -1834,6 +1835,19 @@ mod tests {
         assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&chamfered), "{}", widest_edge_tolerance(&back));
         let e = delete_faces(&chamfered, &cylinder_faces(&chamfered)).unwrap_err().to_string();
         assert!(e.contains(NO_ROUND), "{e}");
+    }
+
+    /// A puck (r 10, 3 high) with a 2 mm top chamfer (2.8 wide) over 1 mm of wall: kind says
+    /// the cone is the chamfer and width says the wall is, so neither is removed.
+    #[test]
+    fn deleting_a_puck_chamfer_wider_than_its_wall_or_that_wall_is_refused() {
+        let puck = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 3.0).unwrap();
+        let chamfered = chamfer(&puck, &[Vec3::new(10.0, 0.0, 3.0)], 2.0).unwrap();
+        for faces in [cone_faces(&chamfered, false), cylinder_faces(&chamfered)] {
+            assert_eq!(faces.len(), 1, "{faces:?}");
+            let e = delete_faces(&chamfered, &faces).unwrap_err().to_string();
+            assert!(e.contains(NO_ROUND), "{faces:?}: {e}");
+        }
     }
 
     /// A wide hole (r 10) in a 5 mm plate with a 1 mm chamfer: the chamfer is removed.
