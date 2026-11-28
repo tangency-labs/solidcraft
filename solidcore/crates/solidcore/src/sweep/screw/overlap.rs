@@ -165,7 +165,10 @@ fn within(iv: &Extent1d, t: f64) -> f64 {
 
 /// The crossing of curve `ci` at `ti` with copy `m` pitches along the axis of curve `cj` at
 /// `tj`, polished to rounding by Newton's method in section coordinates. Where the two
-/// tangents are parallel the crossing is a touch and the solver's parameters are kept.
+/// tangents are parallel the crossing is a touch and the solver's parameters are kept. A
+/// crossing the solver found within `tol` that clamping to the curves' ends keeps from reaching
+/// rounding (flanks of neighbouring turns a hair apart) stands where its residual is within
+/// `tol`, the distance the arrangement decides crossings with.
 fn polish(
     k: &Kernel,
     frame: Frame,
@@ -173,6 +176,7 @@ fn polish(
     natural: (&Extent1d, &Extent1d),
     shift: f64,
     params: (f64, f64),
+    tol: f64,
 ) -> Result<(f64, f64)> {
     let (ci, cj) = crossing;
     let (ii, ij) = natural;
@@ -206,8 +210,8 @@ fn polish(
         ti = within(ii, ti + dti);
         tj = within(ij, tj + dtj);
     }
-    let (f, size) = residual(ti, tj)?;
-    if f.length() <= 8.0 * f64::EPSILON * (1.0 + size) {
+    let (f, _) = residual(ti, tj)?;
+    if f.length() <= tol {
         return Ok((ti, tj));
     }
     Err(bad(
@@ -306,7 +310,7 @@ pub(super) fn arrange(
     let (lo, hi) = forms.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), f| {
         (l.min(f.0), h.max(f.1))
     });
-    let by_pitch = ((hi - lo) / pitch.abs()).floor().min(turns.floor());
+    let by_pitch = ((hi - lo + tol) / pitch.abs()).floor().min(turns.floor());
     if !(by_pitch >= 1.0) {
         return Ok(None);
     }
@@ -352,6 +356,7 @@ pub(super) fn arrange(
                                 (item(&ivs, i)?, item(&ivs, j)?),
                                 shift,
                                 (sol.start.param(0)?, sol.start.param(1)?),
+                                tol,
                             )?;
                             slot(&mut params, i)?.push(ti);
                             slot(&mut params, j)?.push(tj);
@@ -556,7 +561,7 @@ impl Section {
                     let nn = s * (m2 - m);
                     let ok = match self.class(a, nn)? {
                         Class::Out => true,
-                        Class::Same => s * nn > 0,
+                        Class::Same => nn > 0,
                         Class::In | Class::Opp => false,
                     };
                     if !ok {
