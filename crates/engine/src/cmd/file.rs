@@ -1337,7 +1337,10 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         let folder = split_step::split_folder_of(path, &options)?;
         let overwrite = split_step::read_overwrite(p, cmd)?;
         let written = split_step::write(path, &options, &folder, overwrite, s.validation())?;
-        let mut out = split_step::insert_root(s, &written, str_(p, "name"), placement)?;
+        let mut out = match split_step::insert_root(s, &written, str_(p, "name"), placement) {
+            Ok(out) => out,
+            Err(e) => return Err(split_step::rollback_after(&written, e)),
+        };
         if envelope {
             // Linked insert: envelope around the placed link, when the reply names a component.
             if out.get("component").and_then(Value::as_u64).is_some() {
@@ -2070,7 +2073,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
                         open_again[key] = v.clone();
                     }
                 }
-                let mut result = open(s, &open_again)?;
+                let mut result = match open(s, &open_again) {
+                    Ok(result) => result,
+                    Err(e) => return Err(split_step::rollback_after(&written, e)),
+                };
                 split_step::annotate(&mut result, &written);
                 return Ok(result);
             }
