@@ -244,15 +244,110 @@ fn apex_point(axis: Axis, [r, z]: [f64; 2], at: Point3) -> Point3 {
     axis.origin + axis.dir * z + radial * r
 }
 
-/// Not upstream: whether `s` is a cone about `axis` that is no cylinder, a chamfer's bevel: a
-/// wall (a cylinder) or a floor (a plane) between two coaxial neighbours is no chamfer.
-fn bevel_about(s: &Surface, axis: &Axis, tol: f64) -> bool {
-    matches!(s.kind(), SurfaceKind::Cone(c) if !c.is_cylinder()) && profile_line(s, axis, tol).is_some()
+fn profile_point(axis: &Axis, p: Point3) -> [f64; 2] {
+    let rel = p - axis.origin;
+    let z = rel.dot(axis.dir);
+    [(rel - axis.dir * z).length(), z]
 }
 
-/// Not upstream: whether the apex `(r, z)` lies off the axis and, at each rail of `face`,
-/// past the rail from the neighbour across it: on the neighbour's continuation, not within it.
-fn apex_past_rails(
+/// Not upstream: a ring chamfer's rail in the `(r, z)` profile: where it is, the unit direction
+/// into the neighbour across it, and that neighbour.
+struct ProfileRail {
+    at: [f64; 2],
+    into: [f64; 2],
+    edge: EdgeId,
+    across: FaceId,
+}
+
+fn profile_rails(k: &Kernel, b: &mut Brep, face: FaceId, axis: &Axis) -> Result<Vec<ProfileRail>> {
+    let mut rails = Vec::new();
+    for edge in crate::topology::face::p4::edges(b, face, None, false, None)? {
+        let mid = edge::interval(b, edge)?.evaluate(0.5);
+        for across in edge_faces(b, edge)? {
+            if across == face {
+                continue;
+            }
+            let eu = have(
+                edge::edgeuse_of_face(b, edge, Some(across))?,
+                RemovalInput::EdgeUseOnFace,
+            )?;
+            // The face and the neighbour are surfaces of revolution about `axis`, so the rail
+            // is a circle about it: one point of it is the whole rail in the profile.
+            let options = eu2::StepOffOptions::default();
+            let at = eu2::evaluate_binormal_step_off(k, b, eu, mid, 0.0, &options)?;
+            let rel = at.point - axis.origin;
+            let out = (rel - axis.dir * rel.dot(axis.dir)).unitize_or_z();
+            rails.push(ProfileRail {
+                at: profile_point(axis, at.point),
+                into: [at.binormal.dot(out), at.binormal.dot(axis.dir)],
+                edge,
+                across,
+            });
+        }
+    }
+    Ok(rails)
+}
+
+/// Not upstream: whether the apex `(r, z)` lies off the axis and past each rail from the
+/// neighbour across it: on the neighbour's continuation, not within it.
+fn apex_past_rails(rails: &[ProfileRail], apex: [f64; 2], tol: f64) -> bool {
+    apex[0] > tol
+        && rails.iter().all(|rail| {
+            let past =
+                (apex[0] - rail.at[0]) * rail.into[0] + (apex[1] - rail.at[1]) * rail.into[1];
+            rail.at[0] > tol && past < -tol
+        })
+}
+
+/// Not upstream, a heuristic: a chamfer is narrower than the faces it lies between, a wall or
+/// a floor under a chamfer is not. Whether the profile from rail to rail is shorter than each
+/// neighbour's reach from its rail along its own profile line: to the farthest point of its
+/// other edges (their vertices and middles: exact for a straight or coaxial edge, short of it
+/// for any other, towards refusing), or to the axis when the rail is its only edge.
+fn shorter_than_neighbours(
+    k: &Kernel,
+    b: &Brep,
+    rails: &[ProfileRail],
+    axis: &Axis,
+    tol: f64,
+) -> Result<bool> {
+    let [r0, r1] = rails else {
+        return Ok(false);
+    };
+    let width = (r1.at[0] - r0.at[0]).hypot(r1.at[1] - r0.at[1]);
+    for rail in rails {
+        let mut reach: Option<f64> = None;
+        for e in crate::topology::face::p4::edges(b, rail.across, None, false, None)? {
+            if e == rail.edge {
+                continue;
+            }
+            let mid = edge::interval(b, e)?.evaluate(0.5);
+            let mut points = vec![edge_curve(b, e)?.evaluate_point(k, mid)?];
+            for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+                points.push(vertex::point(b, v)?);
+            }
+            for p in points {
+                let [r, z] = profile_point(axis, p);
+                let along = (r - rail.at[0]) * rail.into[0] + (z - rail.at[1]) * rail.into[1];
+                reach = Some(reach.map_or(along, |most| max2(most, along)));
+            }
+        }
+        let reach = match reach {
+            Some(reach) => reach,
+            None if rail.into[0] < 0.0 => rail.at[0] / -rail.into[0],
+            None => return Ok(false),
+        };
+        if width + tol >= reach {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not upstream: whether `face`, between neighbours whose profile lines meet at `apex` about
+/// `axis`, is a ring chamfer: itself about the axis, the apex past both its rails
+/// ([`apex_past_rails`]), and narrower than both neighbours ([`shorter_than_neighbours`]).
+fn chamfer_about(
     k: &Kernel,
     b: &mut Brep,
     face: FaceId,
@@ -260,39 +355,11 @@ fn apex_past_rails(
     apex: [f64; 2],
     tol: f64,
 ) -> Result<bool> {
-    if apex[0] <= tol {
+    if profile_line(face_surface(b, face)?, axis, tol).is_none() {
         return Ok(false);
     }
-    for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
-        let ivl = edge::interval(b, e)?;
-        for eu in b.edge(e)?.edgeuses.clone() {
-            if eu1::face(b, eu)?.is_none_or(|f| f == face) {
-                continue;
-            }
-            for f in [0.1, 0.35, 0.6, 0.85] {
-                let at = eu2::evaluate_binormal_step_off(
-                    k,
-                    b,
-                    eu,
-                    ivl.evaluate(f),
-                    0.0,
-                    &eu2::StepOffOptions::default(),
-                )?;
-                let rel = at.point - axis.origin;
-                let z = rel.dot(axis.dir);
-                let out = rel - axis.dir * z;
-                let r = out.length();
-                if r <= tol {
-                    return Ok(false);
-                }
-                let into = [at.binormal.dot(out) / r, at.binormal.dot(axis.dir)];
-                if (apex[0] - r) * into[0] + (apex[1] - z) * into[1] >= -tol {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-    Ok(true)
+    let rails = profile_rails(k, b, face, axis)?;
+    Ok(apex_past_rails(&rails, apex, tol) && shorter_than_neighbours(k, b, &rails, axis, tol)?)
 }
 
 /// `pE->GetFaces(sFaces)`.
@@ -639,7 +706,7 @@ impl RingFilletRemoval {
     /// Not upstream: whether `face` is a ring chamfer, decided from its geometry before any
     /// stage runs: closed rails that are not tangent ([`Self::bounded_as_ring`]) between two
     /// faces whose surfaces meet in an apex about the curved one's axis ([`coaxial_apex`]),
-    /// past both rails ([`apex_past_rails`]).
+    /// and that is a chamfer about it ([`chamfer_about`]).
     /// For a ring chamfer, `CollectRingTopology` on `scratch`, a copy standing for the B-rep,
     /// whose refusals are then the ring removal's own; `None` for any other face.
     fn ring_chamfer(
@@ -666,9 +733,7 @@ impl RingFilletRemoval {
         let Ok((axis, apex)) = coaxial_apex(s0, s1, tol_3d) else {
             return Ok(None);
         };
-        if !bevel_about(face_surface(scratch, face)?, &axis, tol_3d)
-            || !apex_past_rails(k, scratch, face, &axis, apex, tol_3d)?
-        {
+        if !chamfer_about(k, scratch, face, &axis, apex, tol_3d)? {
             return Ok(None);
         }
         let mut removal = Self::new(face, tol_3d).for_rails(RingRails::Chamfer);
@@ -824,7 +889,7 @@ impl RingFilletRemoval {
         let s1 = face_surface(b, self.tan_face(1)?)?;
         let (axis, apex) = coaxial_apex(s0, s1, self.tol_3d).map_err(refused)?;
         let face = have(self.face_to_delete, RemovalInput::FaceToDelete)?;
-        if !apex_past_rails(k, b, face, &axis, apex, self.tol_3d)? {
+        if !chamfer_about(k, b, face, &axis, apex, self.tol_3d)? {
             return Err(refused(R::NotARing));
         }
         self.axis = Some(axis);
@@ -1769,21 +1834,17 @@ mod tests {
         assert_eq!(count(&b), count(&four_sided));
     }
 
-    /// A cylinder (r 5) intersected with a cone (r 7 at z 6 to r 1 at z 9), and the cone's
-    /// face: a ring chamfer, apex `(5, 9)`, whose top (r 1) does not reach the apex circle.
+    /// A cylinder (r 20) intersected with a cone (r 66 at z 0 to r 11 at z 15), and the cone's
+    /// face: a ring chamfer (9.3 wide), apex `(20, 15)`, whose top (r 11) does not reach the
+    /// apex circle.
     fn boss_with_a_chamfer_past_its_top() -> (Kernel, Brep, FaceId) {
         let mut k = Kernel::default();
         let cylinder =
-            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0)
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 20.0, 20.0)
                 .unwrap();
-        let cone = crate::primitive::api_primitives::create_cone(
-            &mut k,
-            Point3::new(0.0, 0.0, 6.0),
-            7.0,
-            1.0,
-            3.0,
-        )
-        .unwrap();
+        let cone =
+            crate::primitive::api_primitives::create_cone(&mut k, Point3::ZERO, 66.0, 11.0, 15.0)
+                .unwrap();
         let mut b = crate::boolean::api_brep::boolean_intersection(&mut k, cylinder, cone).unwrap();
         let chamfer = crate::topology::brep::p1::faces(&b, None)
             .unwrap()
@@ -1794,7 +1855,7 @@ mod tests {
                     .unwrap()
                     .into_iter()
                     .filter_map(|e| edge::start_vertex(&b, e).unwrap())
-                    .any(|v| (vertex::point(&b, v).unwrap().z - 9.0).abs() < 1e-6);
+                    .any(|v| (vertex::point(&b, v).unwrap().z - 15.0).abs() < 1e-6);
                 top && !s.is_kind_of(Plane::TYPE).unwrap()
             })
             .unwrap();
@@ -1806,7 +1867,7 @@ mod tests {
     /// not the four-sided removal's (of a three-edged face); the B-rep is left as it was.
     #[test]
     fn a_ring_chamfer_whose_sharp_edge_is_refused_gets_the_ring_removals_refusal() {
-        // premises: a ring chamfer, apex (5, 9); the four-sided removal refuses it otherwise
+        // premises: a ring chamfer, apex (20, 15); the four-sided removal refuses it otherwise
         let (k, b, chamfer) = boss_with_a_chamfer_past_its_top();
         let tol = crate::topology::face::p2::tolerance(&b, chamfer).unwrap();
         let mut asked = b.clone_standing_for_self().unwrap();
@@ -1814,7 +1875,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let [r, z] = classified.apex.unwrap();
-        assert!((r - 5.0).abs() < 1e-9 && (z - 9.0).abs() < 1e-9, "{r} {z}");
+        assert!(
+            (r - 20.0).abs() < 1e-9 && (z - 15.0).abs() < 1e-9,
+            "{r} {z}"
+        );
         let (mut k4, mut four_sided, chamfer4) = boss_with_a_chamfer_past_its_top();
         assert_eq!(chamfer, chamfer4);
         let four_sided_refusal = crate::blend::fillet_removal::FilletRemoval::new(chamfer4, tol)
@@ -1840,39 +1904,45 @@ mod tests {
         assert_eq!(before, after);
     }
 
-    /// A plate (r 20, z 0 to 5) with a hole (r 3) countersunk along `r = z - 1` from z 4.
+    /// A plate (r 20, z 0 to 10) with a drafted hole (r 3 at z -1 to r 3.2 at z 11) countersunk
+    /// along `r = z - 1`: the wall (4.1 long) is shorter than the countersink and the bottom.
     fn countersunk_hole() -> (Kernel, Brep) {
         use crate::boolean::api_brep::boolean_difference;
         use crate::primitive::api_primitives::{create_cone, create_cylinder};
         let mut k = Kernel::default();
-        let plate = create_cylinder(&mut k, Point3::ZERO, 20.0, 5.0).unwrap();
-        let pin = create_cylinder(&mut k, Point3::new(0.0, 0.0, -1.0), 3.0, 7.0).unwrap();
-        let sink = create_cone(&mut k, Point3::new(0.0, 0.0, 3.0), 2.0, 5.0, 3.0).unwrap();
+        let plate = create_cylinder(&mut k, Point3::ZERO, 20.0, 10.0).unwrap();
+        let pin = create_cone(&mut k, Point3::new(0.0, 0.0, -1.0), 3.0, 3.2, 12.0).unwrap();
+        let sink = create_cone(&mut k, Point3::new(0.0, 0.0, 3.0), 2.0, 10.0, 8.0).unwrap();
         let holed = boolean_difference(&mut k, plate, pin).unwrap();
         let mut b = boolean_difference(&mut k, holed, sink).unwrap();
         b.set_editing_enabled(true);
         (k, b)
     }
 
-    /// A plate (r 20, top at z 6.5) under a boss (r 5) whose top is chamfered from z 7 along
-    /// `r = 5 - 2 (z - 7)`.
+    /// A plate (r 20, top at z 6.5) under a drafted boss (r 5.4 at z 0, 5 at z 20) whose top
+    /// is chamfered along `r = 7 - 2 (z - 6)`: the wall (0.4 long) is shorter than the chamfer
+    /// and the plate's top.
     fn chamfered_boss_on_a_plate() -> (Kernel, Brep) {
-        use crate::primitive::api_primitives::create_cylinder;
-        let (mut k, boss, _) = boss_with_a_chamfer_past_its_top();
+        use crate::boolean::api_brep::{boolean_intersection, boolean_union};
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        let mut k = Kernel::default();
+        let post = create_cone(&mut k, Point3::ZERO, 5.4, 5.0, 20.0).unwrap();
+        let top = create_cone(&mut k, Point3::new(0.0, 0.0, 6.0), 7.0, 1.0, 3.0).unwrap();
+        let boss = boolean_intersection(&mut k, post, top).unwrap();
         let plate = create_cylinder(&mut k, Point3::new(0.0, 0.0, 2.0), 20.0, 4.5).unwrap();
-        let mut b = crate::boolean::api_brep::boolean_union(&mut k, plate, boss).unwrap();
+        let mut b = boolean_union(&mut k, plate, boss).unwrap();
         b.set_editing_enabled(true);
         (k, b)
     }
 
-    fn wall_of_radius(b: &Brep, radius: f64) -> FaceId {
+    fn drafted_wall(b: &Brep) -> FaceId {
         let walls: Vec<FaceId> = crate::topology::brep::p1::faces(b, None)
             .unwrap()
             .into_iter()
             .filter(|&f| match face_surface(b, f).unwrap().kind() {
                 SurfaceKind::Cone(c) => {
-                    let cn = c.canonical();
-                    cn.semi_angle_deg.abs() < 1e-9 && (cn.radius - radius).abs() < 1e-9
+                    let lean = c.canonical().semi_angle_deg.abs();
+                    lean > 0.1 && lean < 5.0
                 }
                 _ => false,
             })
@@ -1881,18 +1951,22 @@ mod tests {
         walls[0]
     }
 
-    /// `wall` has closed rails that are not tangent, between coaxial neighbours, and is no
-    /// ring chamfer: refused as the four-sided removal refuses it, the B-rep left as it was.
-    fn refused_as_the_four_sided_removal_refuses_it(fixture: fn() -> (Kernel, Brep), radius: f64) {
+    /// `fixture`'s drafted wall has closed rails that are not tangent, between coaxial
+    /// neighbours wider than it, and is no ring chamfer: refused as the four-sided removal
+    /// refuses it, the B-rep left as it was.
+    fn refused_as_the_four_sided_removal_refuses_it(fixture: fn() -> (Kernel, Brep)) {
         use crate::blend::fillet_removal::{delete_fillet_face, FilletRemoval};
         let (k, b) = fixture();
-        let wall = wall_of_radius(&b, radius);
+        let wall = drafted_wall(&b);
         let tol = crate::topology::face::p2::tolerance(&b, wall).unwrap();
         let mut asked = b.clone_standing_for_self().unwrap();
         assert!(
             RingFilletRemoval::bounded_as_ring(&k, &mut asked, Some(wall), RingRails::Chamfer)
                 .unwrap()
         );
+        let axis = z_axis();
+        let rails = profile_rails(&k, &mut asked, wall, &axis).unwrap();
+        assert!(shorter_than_neighbours(&k, &asked, &rails, &axis, tol).unwrap());
         let classified = RingFilletRemoval::ring_chamfer(&k, &mut asked, wall, tol).unwrap();
         assert!(classified.is_none());
         let mut direct = RingFilletRemoval::new(wall, tol).for_rails(RingRails::Chamfer);
@@ -1923,13 +1997,88 @@ mod tests {
     /// The apex `(-1, 0)` of the hole's wall is across the axis.
     #[test]
     fn a_hole_wall_under_a_chamfer_is_no_ring_chamfer() {
-        refused_as_the_four_sided_removal_refuses_it(countersunk_hole, 3.0);
+        refused_as_the_four_sided_removal_refuses_it(countersunk_hole);
     }
 
-    /// The apex `(6, 6.5)` of the boss's wall is within the plate's top.
+    /// The apex of the boss's wall, where the chamfer's cone meets z 6.5, is within the
+    /// plate's top.
     #[test]
     fn a_boss_wall_under_a_chamfer_is_no_ring_chamfer() {
-        refused_as_the_four_sided_removal_refuses_it(chamfered_boss_on_a_plate, 5.0);
+        refused_as_the_four_sided_removal_refuses_it(chamfered_boss_on_a_plate);
+    }
+
+    /// A ridge between the cones `r = 10 - z` and `r = z + 2`, flat at z 3.5: the flat is a
+    /// plane bevel (5.5 to 6.5), a ring chamfer with apex `(6, 4)`; taken off, the ridge is sharp.
+    #[test]
+    fn a_plane_bevel_on_a_ridge_is_a_ring_chamfer() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_intersection};
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        let mut k = Kernel::default();
+        let outer = create_cone(&mut k, Point3::ZERO, 10.0, 6.0, 4.0).unwrap();
+        let inner = create_cone(&mut k, Point3::new(0.0, 0.0, -1.0), 1.0, 7.0, 6.0).unwrap();
+        let slab = create_cylinder(&mut k, Point3::new(0.0, 0.0, -2.0), 20.0, 5.5).unwrap();
+        let ridge = boolean_difference(&mut k, outer, inner).unwrap();
+        let mut b = boolean_intersection(&mut k, ridge, slab).unwrap();
+        b.set_editing_enabled(true);
+        let flat = crate::topology::brep::p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let top = crate::topology::face::p4::edges(&b, f, None, false, None)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|e| edge::start_vertex(&b, e).unwrap())
+                    .all(|v| (vertex::point(&b, v).unwrap().z - 3.5).abs() < 1e-6);
+                top && face_surface(&b, f)
+                    .unwrap()
+                    .is_kind_of(Plane::TYPE)
+                    .unwrap()
+            })
+            .unwrap();
+        let tol = crate::topology::face::p2::tolerance(&b, flat).unwrap();
+        let mut asked = b.clone_standing_for_self().unwrap();
+        let classified = RingFilletRemoval::ring_chamfer(&k, &mut asked, flat, tol)
+            .unwrap()
+            .unwrap();
+        let [r, z] = classified.apex.unwrap();
+        assert!((r - 6.0).abs() < 1e-9 && (z - 4.0).abs() < 1e-9, "{r} {z}");
+        let faces = b.face_list().len();
+        crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, flat, None).unwrap();
+        assert_eq!(b.face_list().len(), faces - 1);
+    }
+
+    /// A dovetail post (the cone `r = 4 + z / 2` under z 4) whose top edge is cut back to a
+    /// cylinder (r 5.5): the cylinder is a ring chamfer with apex `(6, 4)`; taken off, the
+    /// edge is sharp.
+    #[test]
+    fn a_cylinder_bevel_on_a_dovetail_edge_is_a_ring_chamfer() {
+        use crate::boolean::api_brep::boolean_intersection;
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        let mut k = Kernel::default();
+        let flared = create_cone(&mut k, Point3::ZERO, 4.0, 8.0, 8.0).unwrap();
+        let slab = create_cylinder(&mut k, Point3::new(0.0, 0.0, -1.0), 20.0, 5.0).unwrap();
+        let rod = create_cylinder(&mut k, Point3::new(0.0, 0.0, -1.0), 5.5, 9.0).unwrap();
+        let post = boolean_intersection(&mut k, flared, slab).unwrap();
+        let mut b = boolean_intersection(&mut k, post, rod).unwrap();
+        b.set_editing_enabled(true);
+        let bevel = crate::topology::brep::p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| match face_surface(&b, f).unwrap().kind() {
+                SurfaceKind::Cone(c) => c.canonical().radius == 5.5 && c.is_cylinder(),
+                _ => false,
+            })
+            .unwrap();
+        let tol = crate::topology::face::p2::tolerance(&b, bevel).unwrap();
+        let mut asked = b.clone_standing_for_self().unwrap();
+        let classified = RingFilletRemoval::ring_chamfer(&k, &mut asked, bevel, tol)
+            .unwrap()
+            .unwrap();
+        let [r, z] = classified.apex.unwrap();
+        assert!((r - 6.0).abs() < 1e-9 && (z - 4.0).abs() < 1e-9, "{r} {z}");
+        let faces = b.face_list().len();
+        crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, bevel, None).unwrap();
+        assert_eq!(b.face_list().len(), faces - 1);
     }
 
     fn z_axis() -> Axis {
