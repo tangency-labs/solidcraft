@@ -165,13 +165,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: {body, point} (two surface bodies of one face each, a point [x,y,z] mm on each face; the points pick the side of the other surface that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). The two surfaces must meet along one seam: more than one seam is refused. Each surface is cut where the other meets it, the kept pieces are sewn into a's body and the seam is rounded with an exact fillet. One undo step; nothing is made if the surfaces don't meet, or the ball does not fit"),
+        .params("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). The two must meet along one seam: more than one seam is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit"),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
         .contract(&SURFACE_CHAMFER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: {body, point} (two surface bodies of one face each, in either order, a point [x,y,z] mm on each face; the points pick the side of the other surface that is kept; a point the bevel would cut away is refused); distance: expr (length > 0; alone: how far back along each surface the bevel reaches; with distance2 or angle: along the reference surface); distance2?: expr (length > 0: how far back along the other surface, not the reference) or angle?: expr (strictly between 0 and 180 deg: the angle the bevel makes with the reference surface), not both; flip?: bool (default false: the reference surface is the face whose normal at the middle of the seam points most upward, +Z, whichever of a and b it is; true: the one pointing most downward, -Z; no effect with distance alone); trim?: both|first|none (as surface.fillet: both: each surface is cut back and sewn to the bevel, one body under a's name; first: only a, whatever flip says; none: the bevel alone as a new surface body); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). The two surfaces must meet along one seam: more than one seam is refused. One undo step; nothing is made if the surfaces don't meet, or the bevel does not fit"),
+        .params("a, b: {body, point} (two bodies, in either order, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the bevel runs on, as surface.fillet; not both solids; the points pick the side of the other surface or face that is kept; a point the bevel would cut away is refused); distance: expr (length > 0; alone: how far back along each surface the bevel reaches; with distance2 or angle: along the reference surface); distance2?: expr (length > 0: how far back along the other surface, not the reference) or angle?: expr (strictly between 0 and 180 deg: the angle the bevel makes with the reference surface), not both; flip?: bool (default false: the reference surface is the face whose normal at the middle of the seam points most upward, +Z, whichever of a and b it is; true: the one pointing most downward, -Z; no effect with distance alone); trim?: both|first|none (as surface.fillet: both: each surface is cut back and sewn to the bevel, one body under a's name; first: only a, whatever flip says; none: the bevel alone as a new surface body; with a solid, both and first alike cut back only the surface, and the solid is never changed); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). The two must meet along one seam: more than one seam is refused. One undo step; nothing is made if they don't meet, or the bevel does not fit"),
 ];
 
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -844,19 +844,34 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// One face of `surface.fillet`: `key` is `{body, point}`, the body a surface.
-fn fillet_face(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<FaceAt> {
+/// One face of `surface.fillet`: `key` is `{body, point}`, the body a surface or a solid (the
+/// point picks its face); with whether it is a solid.
+fn fillet_face(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<(FaceAt, bool)> {
     let side = p.get(key).ok_or_else(|| bad(cmd, format!("`{key}` must be {{body, point}}")))?;
     let body = str_(side, "body").ok_or_else(|| bad(cmd, format!("`{key}.body` must name a body")))?.to_string();
     let point =
         side.get("point").and_then(vec3).filter(|q| q.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}.point` must be [x, y, z] on the face")))?;
     match s.model.state().body(&body) {
         None => Err(bad(cmd, format!("no body `{body}`"))),
-        Some(b) if !b.body.is_surface() => {
-            Err(bad(cmd, format!("`{body}` is not a surface body: Surface Fillet rounds between surfaces (use Fillet for a solid's edges)")))
-        }
-        Some(_) => Ok(FaceAt { body: BodyName(body), point: Position(point) }),
+        Some(b) => Ok((FaceAt { body: BodyName(body), point: Position(point) }, !b.body.is_surface())),
     }
+}
+
+/// The two faces of `surface.fillet` and `surface.chamfer`: two different bodies, at least one of
+/// them a surface (the other may be a solid, whose picked face the blend rolls on).
+fn fillet_faces(s: &Session, p: &Value, cmd: &str) -> Result<(FaceAt, FaceAt)> {
+    let (a, a_solid) = fillet_face(s, p, cmd, "a")?;
+    let (b, b_solid) = fillet_face(s, p, cmd, "b")?;
+    if a.body == b.body {
+        return Err(bad(cmd, "`a` and `b` must be two different bodies"));
+    }
+    if a_solid && b_solid {
+        return Err(bad(
+            cmd,
+            format!("`{}` and `{}` are both solids: one of `a` and `b` must be a surface body (use Fillet to round a solid's edges)", a.body, b.body),
+        ));
+    }
+    Ok((a, b))
 }
 
 /// The `trim` of `surface.fillet` and `surface.chamfer`.
@@ -876,11 +891,7 @@ fn trim_param(p: &Value, cmd: &str) -> Result<FilletTrim> {
 /// `surface.chamfer`: a bevel between two surface bodies (#769).
 fn surface_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.chamfer";
-    let a = fillet_face(s, p, cmd, "a")?;
-    let b = fillet_face(s, p, cmd, "b")?;
-    if a.body == b.body {
-        return Err(bad(cmd, "`a` and `b` must be two different surface bodies"));
-    }
+    let (a, b) = fillet_faces(s, p, cmd)?;
     let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required"))?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let distance2 = optional_expr(p, "distance2", cmd)?;
@@ -914,11 +925,7 @@ fn surface_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
 /// `surface.fillet`: a rolling-ball fillet between two surface bodies (#769).
 fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.fillet";
-    let a = fillet_face(s, p, cmd, "a")?;
-    let b = fillet_face(s, p, cmd, "b")?;
-    if a.body == b.body {
-        return Err(bad(cmd, "`a` and `b` must be two different surface bodies"));
-    }
+    let (a, b) = fillet_faces(s, p, cmd)?;
     let radius = expr(p, "radius").ok_or_else(|| bad(cmd, "`radius` is required"))?;
     check_expr(s, &radius, Kind::Length, cmd, "radius")?;
     let trim = trim_param(p, cmd)?;
@@ -1446,6 +1453,153 @@ mod tests {
             let p = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 0, 5]}, "radius": 2, "trim": trim});
             s.execute("surface.fillet", &p).unwrap_or_else(|e| panic!("{trim}: {e}"));
         }
+    }
+
+    /// A 20 x 10 x 10 box (x -10..10, y 0..10, z -10..0, so its top face is z = 0) and a sheet
+    /// standing on that face, at right angles to it: in the plane x = 0, across the whole top
+    /// (y 0..10) and from z = `z0` up to z = 10.
+    fn box_and_standing_sheet(z0: f64) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [-10, 0, -10], "body_name": "Box"}));
+        // YZ sketches have u along Y and v along Z.
+        sheet(&mut s, "YZ", "S", [0.0, z0], [10.0, 10.0]);
+        s
+    }
+
+    /// The box is as it was: its volume, area and six faces.
+    fn box_unchanged(s: &Session) {
+        let st = s.world_state().unwrap();
+        let b = &st.body("Box").unwrap().body;
+        assert!(!b.is_surface() && b.face_count() == 6, "{}", b.face_count());
+        assert!((volume(s, "Box") - 2000.0).abs() < 1e-9 && (area(s, "Box") - 1000.0).abs() < 1e-9, "{} {}", volume(s, "Box"), area(s, "Box"));
+    }
+
+    /// Surface Fillet between a surface and a solid's face (#769): the sheet standing on the box's
+    /// top, radius 2, rolling on the +x side. The round is a quarter cylinder of radius 2 along the
+    /// seam (length L = 10): area (pi/2) * 2 * 10 = 10 pi. The sheet is cut back by the radius (z
+    /// 2..10, 10 x 8 = 80) and sewn to the round; the round's far edge lies on the top face, 2 from
+    /// the seam (x = 2). The box is not changed. A sheet that crosses the face (from z = -5) and
+    /// one that ends on it (from z = 0) give the same result; `first` is `both` for this pair, and
+    /// the solid may be `a` or `b`.
+    #[test]
+    fn surface_fillet_rounds_a_sheet_standing_on_a_solid_face() {
+        let round = std::f64::consts::FRAC_PI_2 * 2.0 * 10.0;
+        let sheet_at = json!({"body": "S", "point": [0, 5, 6]});
+        let top_at = json!({"body": "Box", "point": [5, 5, 0]});
+        for (z0, trim, solid_first) in
+            [(-5.0, "both", false), (0.0, "both", false), (-5.0, "first", false), (-5.0, "both", true), (-5.0, "first", true)]
+        {
+            let mut s = box_and_standing_sheet(z0);
+            let (a, b) = if solid_first { (top_at.clone(), sheet_at.clone()) } else { (sheet_at.clone(), top_at.clone()) };
+            let r = run(&mut s, "surface.fillet", json!({"a": a, "b": b, "radius": "2 mm", "trim": trim}));
+            let case = format!("z0 {z0} {trim} solid first {solid_first}: {r}");
+            box_unchanged(&s);
+            let st = s.world_state().unwrap();
+            assert_eq!(st.bodies.len(), 2, "{case}");
+            let sb = &st.body("S").unwrap().body;
+            assert!(sb.is_surface() && sb.face_count() == 2, "{case}");
+            let got = area(&s, "S");
+            assert!((got - (80.0 + round)).abs() < 1e-3, "{case}: {got} vs {}", 80.0 + round);
+            let bb = solidcraft_kernel::measure(sb).unwrap().bbox;
+            assert!(
+                bb.min.x.abs() < 1e-6 && (bb.max.x - 2.0).abs() < 1e-6 && bb.min.z.abs() < 1e-6 && (bb.max.z - 10.0).abs() < 1e-6,
+                "{case}: {bb:?}"
+            );
+            // The round is named after the faces beside it, as a solid's fillet face is.
+            let faces = run(&mut s, "model.faces", json!({"body": "S"}));
+            let names: Vec<&str> = faces["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+            assert!(names.iter().any(|n| n.contains(":blend(")), "{case}: {names:?}");
+        }
+        // None: the sheet and the box as they were, the round alone a new surface body.
+        let mut s = box_and_standing_sheet(-5.0);
+        run(&mut s, "surface.fillet", json!({"a": sheet_at, "b": top_at, "radius": 2, "trim": "none"}));
+        box_unchanged(&s);
+        assert!((area(&s, "S") - 150.0).abs() < 1e-9, "{}", area(&s, "S"));
+        let st = s.world_state().unwrap();
+        let made: Vec<_> = st.bodies.iter().filter(|b| b.name != "Box" && b.name != "S").collect();
+        assert_eq!(made.len(), 1);
+        assert!(made.iter().all(|b| b.body.is_surface() && b.body.face_count() == 1));
+        let name = made.iter().map(|b| b.name.clone()).next().unwrap();
+        assert!((area(&s, &name) - round).abs() < 1e-3, "{}", area(&s, &name));
+        // Undo brings the sheet back whole; redo and a cold reopen give the same bodies.
+        let mut s = box_and_standing_sheet(-5.0);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "S", "point": [0, 5, 6]}, "b": {"body": "Box", "point": [5, 5, 0]}, "radius": 2}));
+        let got = area(&s, "S");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "S") - 150.0).abs() < 1e-9);
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "S") - got).abs() < 1e-9);
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "S") - got).abs() < 1e-6);
+        box_unchanged(&cold);
+    }
+
+    /// A sheet crossing the box's top face at 45 degrees: the box x -10..10, y -5..5, z -10..0;
+    /// the sheet in the plane x = -z (an XZ sketch line, whose v runs along -z, extruded 10 across
+    /// y), rising to z = 5 on the -x side: 5 sqrt 2 of it above the face. On the +x side of the
+    /// face the round turns through 45 degrees (the faces meet at 135): an arc of radius 2 and
+    /// angle pi/4 along L = 10, area 5 pi, set back 2 tan(pi/8) = 2 (sqrt 2 - 1) along each face.
+    /// On the -x side (45 between the faces) it turns through 3 pi/4: area 15 pi, set back
+    /// 2 (sqrt 2 + 1). An equal chamfer of 2 on the +x side is a strip 2 * 2 sin(67.5 deg) wide.
+    #[test]
+    fn surface_fillet_and_chamfer_at_45_degrees_to_a_solid_face() {
+        let mk = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [-10, -5, -10], "body_name": "Box"}));
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "D"}));
+            run(&mut s, "sketch.line", json!({"points": [[-5, -5], [10, 10]], "ids": ["d"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "D", "curves": ["d"], "distance": 10, "direction": "symmetric", "body_name": "T"}));
+            s
+        };
+        let (pi, r2) = (std::f64::consts::PI, 2.0_f64.sqrt());
+        let up = 5.0 * r2;
+        // The points are past the farther setback: 4.5 sqrt 2 = 6.36 up the sheet, 7 along the top.
+        for (side, want) in [(7.0, (up - 2.0 * (r2 - 1.0)) * 10.0 + 5.0 * pi), (-7.0, (up - 2.0 * (r2 + 1.0)) * 10.0 + 15.0 * pi)] {
+            let mut s = mk();
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "T", "point": [-4.5, 0, 4.5]}, "b": {"body": "Box", "point": [side, 0, 0]}, "radius": 2}),
+            );
+            let got = area(&s, "T");
+            assert!((got - want).abs() < 1e-3, "side {side}: {got} vs {want}");
+            assert_eq!(s.world_state().unwrap().body("T").unwrap().body.face_count(), 2);
+            assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9 && s.world_state().unwrap().body("Box").unwrap().body.face_count() == 6);
+        }
+        let mut s = mk();
+        run(&mut s, "surface.chamfer", json!({"a": {"body": "T", "point": [-4.5, 0, 4.5]}, "b": {"body": "Box", "point": [7, 0, 0]}, "distance": 2}));
+        let want = (up - 2.0) * 10.0 + 4.0 * (3.0 * pi / 8.0).sin() * 10.0;
+        let got = area(&s, "T");
+        assert!((got - want).abs() < 1e-3, "{got} vs {want}");
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9);
+    }
+
+    /// Between a surface and a solid face, what can't be built is refused with a message and the
+    /// design is unchanged: two solids, a ball too big for the face or the sheet, a sheet
+    /// narrower than the face it stands on (its round would end partway along the seam), and a
+    /// sheet that stops short of the face.
+    #[test]
+    fn surface_fillet_to_a_solid_face_refuses_what_it_cannot_round() {
+        let mut s = box_and_standing_sheet(-5.0);
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [20, 0, 0], "body_name": "Other"}));
+        sheet(&mut s, "YZ", "Narrow", [2.0, -5.0], [8.0, 10.0]);
+        sheet(&mut s, "YZ", "Short", [0.0, 3.0], [10.0, 10.0]);
+        let before = s.doc.features.len();
+        let top = json!({"body": "Box", "point": [5, 5, 0]});
+        let refused = |s: &mut Session, p: Value, says: &str| {
+            let e = s.execute("surface.fillet", &p).expect_err(&p.to_string()).to_string();
+            assert!(e.contains(says), "{p}: {e}");
+        };
+        refused(&mut s, json!({"a": top, "b": {"body": "Other", "point": [22, 2, 4]}, "radius": 1}), "both solids");
+        refused(&mut s, json!({"a": {"body": "S", "point": [0, 5, 9]}, "b": top, "radius": 30}), "");
+        refused(&mut s, json!({"a": {"body": "Narrow", "point": [0, 5, 6]}, "b": top, "radius": 2}), "along one whole edge");
+        refused(&mut s, json!({"a": {"body": "Short", "point": [0, 5, 6]}, "b": top, "radius": 2}), "");
+        let e = s.execute("surface.chamfer", &json!({"a": top, "b": {"body": "Other", "point": [22, 2, 4]}, "distance": 1})).unwrap_err().to_string();
+        assert!(e.contains("both solids"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        box_unchanged(&s);
+        assert!((area(&s, "S") - 150.0).abs() < 1e-9);
     }
 
     /// Surface Fillet refuses what it cannot round, without changing the design.
