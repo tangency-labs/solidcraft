@@ -13,18 +13,25 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::tol;
+use solidcore::heal::stitch::p2::stitch_into_solid;
+use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{
-    boundary_properties, brep_volume, face_properties, PropertyAttributes,
+    boundary_properties, brep_mass_properties, brep_volume, face_properties, PropertyAttributes,
 };
-use solidcore::mass::integrator::{OdeIntegrator, OdeOptions, StepCounts};
+use solidcore::mass::integrator::{gamma, OdeIntegrator, OdeOptions, StepCounts};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::nurbs::math::CPoint;
+use solidcore::primitive::api_trim_ops::create_planar_faces;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::api_surfaces::create_skin_primitive;
+use solidcore::topology::brep::p1;
+use solidcore::topology::brep::p3::{
+    merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
+};
 use solidcore::topology::face::p2::{OdeIsoCurveLength, PrecisePropertyLayout, PPF_ALL};
 use solidcore::topology::Brep;
 use solidcore::Kernel;
@@ -989,4 +996,135 @@ fn a_sphere_faces_trim_integrals_cost_few_evaluations() {
     // each trim point's iso line by the 15-point rule: 3 780 (the 7-point rule took 19 404,
     // upstream's Runge-Kutta pair 23 244)
     assert!(evaluations <= 8_000, "{evaluations} iso evaluations");
+}
+
+/// A tetrahedron stitched from the four planar triangles of `v`.
+fn tetrahedron(k: &mut Kernel, v: &[Point3; 4]) -> Brep {
+    let mut combined: Option<Brep> = None;
+    for f in [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] {
+        let edges: Vec<Curve> = (0..3)
+            .map(|i| {
+                let (a, b) = (v[f[i]], v[f[(i + 1) % 3]]);
+                Curve::from(solidcore::primitive::api_curves::create_line_segment(a, b).unwrap())
+            })
+            .collect();
+        let mut facet = create_planar_faces(k, &edges).unwrap();
+        match &mut combined {
+            None => combined = Some(facet),
+            Some(acc) => {
+                acc.set_editing_enabled(true);
+                let serial = notify_serial(&mut k.context, &mut facet).unwrap();
+                let source_key = move |e| topology_ref(serial, e);
+                let facet = &facet;
+                with_kernel_callbacks(k, acc, |k, b, env| {
+                    merge_brep(k, env, b, facet, &source_key, None, None, false)
+                })
+                .unwrap();
+            }
+        }
+    }
+    let mut b = combined.unwrap();
+    let stitched = stitch_into_solid(k, &mut b).unwrap();
+    assert_eq!(stitched.lamina_edges, 0);
+    assert!(stitched.produces_a_solid);
+    b
+}
+
+/// tangency-labs/solidcore#3325: on a plane, a face's point is affine in `(u, v)` and its
+/// area element constant, so each iso-u integrand (up to the second moments' point squared
+/// times the volume element) is a polynomial of degree 3 at most in v, and its integral one
+/// of degree 4 in `(u, v)`; along a straight trim the outer integrand is of degree 4 at most.
+/// One 3-point Gauss piece, exact to degree 5, integrates each level: 3 x 3 iso evaluations
+/// a trim piece, where the adaptive rules took 7 x 15 at the least. A tetrahedron with no
+/// edge along an axis: its volume, centroid and second moments match their closed forms to
+/// rounding.
+#[test]
+fn a_planar_solid_with_straight_trims_costs_nine_iso_evaluations_a_trim_piece() {
+    let v = [
+        [1.0, 2.0, 3.0],
+        [5.0, 2.5, 3.5],
+        [2.0, 6.0, 4.0],
+        [2.5, 3.0, 8.0],
+    ];
+    let points = v.map(|p| Point3::new(p[0], p[1], p[2]));
+    let mut k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let mut b = tetrahedron(&mut k, &points);
+    let counts = [
+        p1::faces(&b, None).unwrap().len(),
+        p1::edges(&b, None).unwrap().len(),
+        p1::vertices(&b, None).unwrap().len(),
+    ];
+    assert_eq!(counts, [4, 6, 4], "faces, edges, vertices");
+    let store = AttributeStore::default();
+    let attrs = PropertyAttributes {
+        store: &store,
+        key_of: &|_| ObjectKey(0),
+    };
+    k.work_counters.reset();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let m = brep_mass_properties(&k, &mut b, 1e-8, 1.0, origin, &attrs).unwrap();
+    let evaluations = k.work_counters.mass_iso_evaluations();
+    eprintln!("{m:?}, {evaluations} iso evaluations");
+
+    // closed forms: V = |det(B - A, C - A, D - A)| / 6, the centroid the vertices' mean, and
+    // the integral of x_i x_j over the tetrahedron V / 20 (sum_k v_ki v_kj + s_i s_j), s the
+    // vertices' sum
+    let e = |a: usize, i: usize| v[a][i] - v[0][i];
+    let det3 = e(1, 0) * (e(2, 1) * e(3, 2) - e(2, 2) * e(3, 1))
+        - e(1, 1) * (e(2, 0) * e(3, 2) - e(2, 2) * e(3, 0))
+        + e(1, 2) * (e(2, 0) * e(3, 1) - e(2, 1) * e(3, 0));
+    let volume = det3.abs() / 6.0;
+    let s: [f64; 3] = core::array::from_fn(|i| v.iter().map(|p| p[i]).sum());
+    let second = |i: usize, j: usize| {
+        volume / 20.0 * (v.iter().map(|p| p[i] * p[j]).sum::<f64>() + s[i] * s[j])
+    };
+    let inertia = [
+        second(1, 1) + second(2, 2),
+        second(0, 0) + second(2, 2),
+        second(0, 0) + second(1, 1),
+    ];
+    let products = [second(1, 2), second(2, 0), second(0, 1)];
+    // Rounding only: each value sums the faces' Green integrals, terms no larger than the
+    // area times the length r (the farthest coordinate) to the moment's power, each one
+    // through fewer than 256 roundings (evaluation, rule, sums and the shift to `origin`).
+    let r = v.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let area = m.properties.area;
+    let tol = |power: i32| gamma(256) * area * det::powi(r, power + 1);
+    assert!(
+        (m.properties.volume - volume).abs() <= tol(0),
+        "volume {} vs {volume}",
+        m.properties.volume
+    );
+    let centroid = [m.centroid.x, m.centroid.y, m.centroid.z];
+    for (i, c) in centroid.iter().enumerate() {
+        assert!(
+            (c - s[i] / 4.0).abs() <= tol(1) / volume,
+            "centroid {i}: {c} vs {}",
+            s[i] / 4.0
+        );
+    }
+    let got = [
+        (m.inertia.x, inertia[0]),
+        (m.inertia.y, inertia[1]),
+        (m.inertia.z, inertia[2]),
+        (m.products.x, products[0]),
+        (m.products.y, products[1]),
+        (m.products.z, products[2]),
+    ];
+    for (i, (g, want)) in got.iter().enumerate() {
+        assert!(
+            (g - want).abs() <= tol(2),
+            "second moment {i}: {g} vs {want}"
+        );
+    }
+    // 4 faces of 3 straight trims (a line has no knot inside, a plane no knot line), each
+    // followed at most by the straight uv line closing its loop's gap (`close_loops`): 24
+    // pieces at most, each of 3 x 3 iso evaluations
+    assert!(
+        evaluations <= 2 * 4 * 3 * 9,
+        "{evaluations} iso evaluations"
+    );
 }
