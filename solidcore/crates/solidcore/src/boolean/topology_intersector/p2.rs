@@ -3211,6 +3211,27 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                     && ivl.min() < dropped.parameter
                     && dropped.parameter < ivl.max()
                 {
+                    // The split takes a drop within an end vertex's own tolerance of that
+                    // end for the end itself and splits nothing (`make_vertex_split_edge`),
+                    // and an end vertex can be wider than the edge (a vertex grown to cover
+                    // others it absorbed): such a drop is that end's coincident vertex too.
+                    let foot = curve.evaluate_point(k, dropped.parameter)?;
+                    let start = brep.edge_start_vertex(e)?;
+                    let end = brep.edge_other_vertex(e, start)?;
+                    let mut on_end = false;
+                    for (at, v) in [(ends.0, start), (ends.1, end)] {
+                        let reach = match v {
+                            Some(v) => object_zone_tol_3d(k, &*brep, Some(v))?,
+                            None => 0.0,
+                        };
+                        // a NaN takes the drop for the end
+                        on_end |= (foot.distance(at) - rounding)
+                            .partial_cmp(&reach)
+                            .is_none_or(std::cmp::Ordering::is_lt);
+                    }
+                    if on_end {
+                        break 'lines;
+                    }
                     found = Some((ii, e, dropped.parameter));
                     break 'lines;
                 }
