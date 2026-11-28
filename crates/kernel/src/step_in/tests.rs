@@ -8176,3 +8176,122 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
         assert!(rel(m.volume, 12.0 * std::f64::consts::PI) < 1e-6, "shift {shift}: volume {}", m.volume);
     }
 }
+
+/// A square tube of height 10 mm on the diamond section `(10,0), (0,10), (-10,0), (0,-10)`, volume
+/// `200 x 10 = 2000` mm³. The side is a degree-1 ruled spline with every weight 1, closed in its
+/// v direction. Its two rims are degree-1 rational curves over the same diamond, whose last weight
+/// is `rim_weight`, and the top rim's third point is `rim_lift` mm above the side. A degree-1 span is the segment between its controls for any positive weights,
+/// so each rim lies exactly on the side whatever that weight is.
+fn weighted_rim_tube_step(rim_weight: &str, rim_lift: f64) -> String {
+    let xy = [(10.0, 0.0), (0.0, 10.0), (-10.0, 0.0), (0.0, -10.0)];
+    let mut e = Entities::default();
+    let mut row = |z: f64| {
+        let mut ids = Vec::new();
+        for (x, y) in xy {
+            ids.push(e.add(format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))")));
+        }
+        let (x, y) = xy[0];
+        ids.push(e.add(format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))")));
+        ids
+    };
+    let bottom_row = row(0.0);
+    let top_row = row(10.0);
+    let weights = format!("1.,1.,1.,1.,{rim_weight}");
+    let surface_weights = "1.,1.,1.,1.,1.";
+    let v_mult = "2,1,1,1,2";
+    let v_knots = "0.,0.25,0.5,0.75,1.";
+    let curve = |e: &mut Entities, ids: &[usize]| {
+        let list = ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",");
+        e.add(format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(1,({list}),.UNSPECIFIED.,.T.,.F.)B_SPLINE_CURVE_WITH_KNOTS(({v_mult}),({v_knots}),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({weights}))REPRESENTATION_ITEM(''))"
+        ))
+    };
+    let bottom_curve_ids = bottom_row.clone();
+    // The top rim's own points: the diamond at z = 10, its third point `rim_lift` mm higher.
+    let top_curve_ids: Vec<usize> = [xy[0], xy[1], xy[2], xy[3], xy[0]]
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| {
+            let z = if i == 2 { 10.0 + rim_lift } else { 10.0 };
+            e.add(format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))"))
+        })
+        .collect();
+    let cb = curve(&mut e, &bottom_curve_ids);
+    let ct = curve(&mut e, &top_curve_ids);
+    let vb = e.vertex([10.0, 0.0, 0.0]);
+    let vt = e.vertex([10.0, 0.0, 10.0]);
+    let edge_b = e.add(format!("EDGE_CURVE('',#{vb},#{vb},#{cb},.T.)"));
+    let edge_t = e.add(format!("EDGE_CURVE('',#{vt},#{vt},#{ct},.T.)"));
+    let rows = [bottom_row, top_row].map(|ids| format!("({})", ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(","))).join(",");
+    let surface = e.add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(1,1,({rows}),.UNSPECIFIED.,.F.,.T.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((2,2),({v_mult}),(0.,10.),({v_knots}),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE((({surface_weights}),({surface_weights})))REPRESENTATION_ITEM('')SURFACE())"
+    ));
+    let oe = |e: &mut Entities, edge: usize, sense: &str| e.add(format!("ORIENTED_EDGE('',*,*,#{edge},{sense})"));
+    let bound = |e: &mut Entities, edge: usize, sense: &str, outer: bool| {
+        let u = oe(e, edge, sense);
+        let lp = e.add(format!("EDGE_LOOP('',(#{u}))"));
+        let kind = if outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
+        e.add(format!("{kind}('',#{lp},.T.)"))
+    };
+    // Side normal points in (same_sense .F.). Outward, the bottom rim is counter-clockwise
+    // about +z and the top rim clockwise, so the side uses the bottom forward and the top reversed.
+    let side_b = bound(&mut e, edge_b, ".T.", true);
+    let side_t = bound(&mut e, edge_t, ".F.", false);
+    let side = e.add(format!("ADVANCED_FACE('',(#{side_b},#{side_t}),#{surface},.F.)"));
+    let plane = |e: &mut Entities, z: f64| {
+        let o = e.add(format!("CARTESIAN_POINT('',(0.,0.,{z:?}))"));
+        let n = e.add("DIRECTION('',(0.,0.,1.))".to_string());
+        let x = e.add("DIRECTION('',(1.,0.,0.))".to_string());
+        let ax = e.add(format!("AXIS2_PLACEMENT_3D('',#{o},#{n},#{x})"));
+        e.add(format!("PLANE('',#{ax})"))
+    };
+    let pb = plane(&mut e, 0.0);
+    let bb = bound(&mut e, edge_b, ".F.", true);
+    // Bottom plane normal +z, same_sense .F. so the face normal is −z.
+    let cap_b = e.add(format!("ADVANCED_FACE('',(#{bb}),#{pb},.F.)"));
+    let pt = plane(&mut e, 10.0);
+    let bt = bound(&mut e, edge_t, ".T.", true);
+    let cap_t = e.add(format!("ADVANCED_FACE('',(#{bt}),#{pt},.T.)"));
+    let shell = e.add(format!("CLOSED_SHELL('',(#{side},#{cap_b},#{cap_t}))"));
+    let solid = e.add(format!("MANIFOLD_SOLID_BREP('prism',#{shell})"));
+    let n = e.0.len();
+    let ctx = e.add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{}))REPRESENTATION_CONTEXT('',''))",
+        n + 2,
+        n + 3,
+        n + 4
+    ));
+    e.add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#{},'','')", n + 3));
+    e.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".to_string());
+    e.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".to_string());
+    e.add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),#{ctx})"));
+    let body: String = e.0.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+    format!("{HEAD}{body}{TAIL}")
+}
+
+/// A rim curve's last weight only moves its parameter along each span. The rim stays on the side,
+/// so the tube imports closed with its volume for every positive weight.
+#[test]
+fn rim_curve_last_weight_does_not_move_the_edge_off_its_face() {
+    for w in ["1.", "2.", "1000.", "1.E-6"] {
+        let imported = step_import(&weighted_rim_tube_step(w, 0.0));
+        assert!(imported.is_ok(), "rim weight {w}: refused {imported:?}");
+        let imp = imported.unwrap();
+        assert_eq!(imp.bodies.len(), 1, "rim weight {w}: {:?}", imp.warnings);
+        let b = &imp.bodies[0];
+        assert!(b.closed, "rim weight {w}: kept {} of {} faces, refused {:?}: {:?}", b.body.face_count(), b.file_faces, b.refused, imp.warnings);
+        let m = measure(&b.body).unwrap();
+        assert!(rel(m.volume, 2000.0) < 1e-4, "rim weight {w}: volume {} vs 2000: {:?}", m.volume, imp.warnings);
+    }
+}
+
+/// A rim that really is off the side is still refused, whatever its last weight.
+#[test]
+fn rim_curve_off_its_face_is_still_reported_with_any_last_weight() {
+    for w in ["1.", "1000.", "1.E-6"] {
+        let text = weighted_rim_tube_step(w, 3.0);
+        let imp = step_import(&text);
+        let kept_closed = matches!(&imp, Ok(i) if i.bodies.iter().any(|b| b.closed));
+        assert!(!kept_closed, "rim weight {w}: an off-face rim imported as a closed solid: {imp:?}");
+    }
+}

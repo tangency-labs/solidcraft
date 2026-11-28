@@ -1263,7 +1263,31 @@ fn full_knots(knots: &[f64], mults: &[usize], count: usize, degree: usize) -> R<
 /// where the file's cannot resolve its edges ([`resolvable`]).
 fn map_bspline_curve(b: &BSplineCurve) -> R<BCurve> {
     let knots = full_knots(&b.knots, &b.multiplicities, b.points.len(), b.degree)?;
-    resolvable(spline_curve(b.degree, knots, &b.points, b.weights.as_deref())?)
+    let curve = spline_curve(b.degree, knots, &b.points, b.weights.as_deref())?;
+    resolvable(linear_polynomial(b.degree, curve))
+}
+
+/// A degree-1 rational spline as the polynomial one through the same points on the same knots.
+///
+/// Each span of a degree-1 curve is the segment between its two control points for any positive
+/// weights `wa`, `wb`: `((1 - s) wa A + s wb B) / ((1 - s) wa + s wb)` is `A + r (B - A)` with
+/// `r = s wb / ((1 - s) wa + s wb)` running over `[0, 1]`. So the weights only set the pace along
+/// each segment, never the curve, and a pace that is extreme (a last weight of 1e-6 or 1000
+/// leaves a span all but spent in one thin interval of its parameter) is one nothing downstream
+/// can follow: the trims of the edge are fitted at the file's parameter and miss it by most of
+/// a span. The polyline's own pace is one every consumer follows.
+fn linear_polynomial(degree: usize, curve: BCurve) -> BCurve {
+    match curve {
+        BCurve::RationalSpline { knots, homogeneous } if degree == 1 => {
+            let points: Vec<[f64; 3]> = homogeneous.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]).collect();
+            if points.iter().flatten().all(|x| x.is_finite()) {
+                BCurve::Spline { knots, points }
+            } else {
+                BCurve::RationalSpline { knots, homogeneous }
+            }
+        }
+        other => other,
+    }
 }
 
 /// The kernel's knot resolution, `SM_EFF_ZERO` (absolute): two knots no farther apart than it
