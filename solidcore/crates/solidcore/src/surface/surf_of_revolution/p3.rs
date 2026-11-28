@@ -70,9 +70,11 @@
 //!   at the contact tolerance, so generators a hair less than tangent touch at one point
 //!   and the surfaces along one circle; bare surfaces keep upstream's crossings.
 //! - **One circle at a closed generator's seam** (not upstream). The generator intersection
-//!   reports a meeting at the seam of this surface's closed generator at both of its
-//!   ends; `intersect_revolved_into` takes it once, so a torus touching a coaxial cylinder
-//!   along its outer equator gives one tangent circle there, not two on top of each other.
+//!   reports a meeting at the seam of a closed generator at both of its ends;
+//!   `intersect_revolved_into` makes one circle for each point of this surface's generator
+//!   (its closed interval's two ends being one point), so a torus touching a coaxial
+//!   cylinder along its outer equator gives one tangent circle there in either order, not
+//!   two on top of each other.
 
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::CurvePropertyType;
@@ -1563,9 +1565,10 @@ pub(crate) fn intersect_revolved_into<T: Revolved + ?Sized, R: Revolved + ?Sized
         contact_tol,
     )?;
 
-    // (not upstream) a closed generator's two ends are one point, and a meeting there comes
-    // back at both (a torus touching a cylinder along its outer equator, its generator's
-    // seam): one circle for it, as for a meeting anywhere else
+    // (not upstream) a meeting at the seam of a closed generator comes back at both of its
+    // ends (a torus touching a cylinder along its outer equator): on this generator at
+    // its interval's two ends, which are one point, or on the other's at one point of this
+    // one. The circle is that point's on this generator, so it is made once.
     let this_closed = this_gen.is_closed(k, &this_ivl, 0.0)?;
     let mut met: Vec<f64> = Vec::new();
 
