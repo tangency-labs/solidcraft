@@ -2,11 +2,11 @@
 //! its section a whole turn about x. A 60° V with a land 2 and a gap 2, and a square butt with a
 //! gap 2, filled flush: the weld's volume against Pappus (2π times the section's centroid radius
 //! times its area), the picks in both orders, the parts only read; a tube off the axis, a tube
-//! turned only half way and an inside weld.
+//! turned only half way, an inside weld, and a tube whose seam is turned about the axis.
 
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2};
+use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, Contour, FaceSurface, FillOptions, face_surface, revolve};
 
 use super::{RevolvedRefusal, revolved_groove_weld};
@@ -18,6 +18,17 @@ fn tube(corners: &[(f64, f64)], axis_y: f64, turn: f64) -> Body {
     let pts: Vec<Vec2> = corners.iter().map(|&(x, y)| Vec2::new(x, y + axis_y)).collect();
     let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
     let mut made = revolve(&Plane::XY, &[region], Vec2::new(0.0, axis_y), Vec2::new(1.0, 0.0), turn).unwrap();
+    assert_eq!(made.len(), 1);
+    made.remove(0)
+}
+
+/// The tube of [`tube`] (on the axis, a whole turn) with its seam turned `by` about x: its
+/// section drawn in the plane through x that the XY plane turns into.
+fn turned_tube(corners: &[(f64, f64)], by: f64) -> Body {
+    let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, by.cos(), by.sin()) };
+    let pts: Vec<Vec2> = corners.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    let mut made = revolve(&plane, &[region], Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), TAU).unwrap();
     assert_eq!(made.len(), 1);
     made.remove(0)
 }
@@ -99,6 +110,26 @@ fn a_v_groove_between_two_tubes_is_filled_all_the_way_round() {
         assert!(got.notes().is_empty(), "{:?}", got.notes());
     }
     assert_eq!([left.record().clone(), right.record().clone()], before, "the parts are only read");
+}
+
+#[test]
+fn a_tube_turned_about_the_axis_gives_the_same_weld() {
+    // CodeRabbit on #23817: each toe is read on the section's meridian, wherever the tube's seam is
+    let (left, _) = v_tubes(0.0, TAU);
+    let o = bevel();
+    let corners = [(1.0, 40.0), (30.0, 40.0), (30.0, 48.0), (1.0 + o, 48.0), (1.0, 42.0)];
+    let want = pappus(&[(-1.0 - o, 48.0), (-1.0, 42.0), (-1.0, 40.0), (1.0, 40.0), (1.0, 42.0), (1.0 + o, 48.0)]);
+    for by in [1.0, 3.0] {
+        let right = turned_tube(&corners, by);
+        let (lf, rf) = ([cone(&left), plane_at(&left, -1.0)], [cone(&right), plane_at(&right, 1.0)]);
+        let l = GroovePick { part: &left, faces: &lf, outer: cylinder(&left, 48.0) };
+        let r = GroovePick { part: &right, faces: &rf, outer: cylinder(&right, 48.0) };
+        for picks in [[&l, &r], [&r, &l]] {
+            let got = revolved_groove_weld(picks, &flush()).unwrap();
+            let volume = got.body.volume_at(1e-9).unwrap();
+            assert!((volume - want).abs() <= 1e-6 * want, "turned {by}: {volume} != {want}");
+        }
+    }
 }
 
 #[test]

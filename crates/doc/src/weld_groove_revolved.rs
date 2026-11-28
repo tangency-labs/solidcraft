@@ -26,8 +26,8 @@ use std::f64::consts::TAU;
 
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{
-    AxialPiece, Body, ChannelFill, CommonAxis, FaceSurface, FillOptions, KernelError, affine, common_axis, face_surface, fill_channel, revolve,
-    revolved_face_section,
+    AxialPiece, Body, ChannelFill, CommonAxis, FaceSurface, FillOptions, KernelError, affine, common_axis, edge_circle, face_surface, fill_channel,
+    revolve, revolved_face_section,
 };
 
 use crate::weld_groove::{ALLOWANCE, GroovePick, GrooveRefusal, JointPart, WeldNote, chain, ends, near, reversed, weld_note, zone_tolerance};
@@ -105,10 +105,12 @@ impl RevolvedGrooveWeld {
 ///
 /// Every groove face and outer face of both parts must be turned about one axis within the zone
 /// tolerance ([`common_axis`]: cylinders, cones, tori, spheres on it, planes square to it) and run
-/// all the way round it (every edge of it closed: a whole circle). The section is read in the
-/// plane through the axis and the left part's toe: each groove face's line or arc on the toe's
-/// side of the axis ([`revolved_face_section`]), from the toe in chain order, each starting where
-/// the one before ends. A weld made from the bore (its toe nearer the axis than its root) is read
+/// all the way round it (every edge of it closed); every edge of each groove face must be a whole
+/// circle about the axis ([`edge_circle`]: a hole or a cut in the face is refused). The section is
+/// read in the plane through the axis and the left part's toe: each groove face's line or arc on the toe's
+/// side of the axis ([`revolved_face_section`]), from the toe in chain order (each toe placed by
+/// its circle, so a tube's turn about the axis changes nothing), each starting where the one
+/// before ends. A weld made from the bore (its toe nearer the axis than its root) is read
 /// mirrored, its face on top. The depth is measured along the radius where both outer faces are
 /// cylinders, else from the chord between the toes.
 /// The fill is turned a whole turn ([`revolve`]). The order of the two picks changes only the
@@ -117,7 +119,9 @@ impl RevolvedGrooveWeld {
 /// # Errors
 /// The errors of [`chain`] for either pick; [`RevolvedRefusal::NotAboutTheAxis`],
 /// [`RevolvedRefusal::AxisUndetermined`], [`RevolvedRefusal::FaceNotProved`],
-/// [`RevolvedRefusal::NotAllRound`], [`RevolvedRefusal::NoSection`]; [`GrooveRefusal::Fill`]
+/// [`RevolvedRefusal::NotAllRound`], [`GrooveRefusal::GrooveFaceInterrupted`] for a groove face
+/// with an edge that is no circle about the axis, [`RevolvedRefusal::NoSection`];
+/// [`GrooveRefusal::Fill`]
 /// with the size that builds. The errors of the kernel calls otherwise.
 pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<RevolvedGrooveWeld> {
     let parts = [JointPart::Left, JointPart::Right];
@@ -141,9 +145,8 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
             return Err(RevolvedRefusal::FaceNotProved { part, face });
         }
     };
-    // all the way round: every edge of each face (seams aside, which are no rim) is closed.
-    // shortcut: a closed edge is taken for a circle about the axis (faces made by turning); a
-    // kernel check of the circle if an edge cut some other way round comes up.
+    // all the way round: every edge of each face (seams aside, which are no rim) is closed; the
+    // groove faces' edges are proved circles about the axis below
     for &(part, body, face) in &faces {
         let record = body.record();
         if body.rim_edges(&[face])?.iter().any(|&e| record.edges.get(e).is_none_or(|edge| edge.vertices[0] != edge.vertices[1])) {
@@ -160,15 +163,30 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
     let at = |p: [f64; 3]| Vec2::new(affine::distance_along(origin, axis, p), affine::distance_along(origin, radial, p));
     let zone = zone_tolerance()?;
     let tol = zone * ALLOWANCE;
+    // every edge of each groove face a whole circle about the axis (a hole or a cut in the face
+    // is refused, CodeRabbit on #23817); each toe placed by its circle, on the section's meridian
+    // whatever the tube's turn about the axis
+    let [normal, _] = affine::frame_axes(radial, axis)?;
+    let circle = |body: &Body, edge: usize| ring(body, edge, origin, [axis, radial, normal], tol);
+    for ((pick, chain), part) in picks.into_iter().zip(&chains).zip(parts) {
+        for &face in chain.faces() {
+            if pick.part.rim_edges(&[face])?.into_iter().any(|e| circle(pick.part, e).is_none()) {
+                return Err(GrooveRefusal::GrooveFaceInterrupted { part, face }.into());
+            }
+        }
+    }
     let mut walls: [Vec<Seg2>; 2] = [Vec::new(), Vec::new()];
-    for ((((pick, chain), part), toe), wall) in picks.into_iter().zip(&chains).zip(parts).zip(toes).zip(&mut walls) {
-        *wall = wall_of(pick, chain.faces(), part, &section, at(toe), &at, tol)?;
+    for (((pick, chain), part), wall) in picks.into_iter().zip(&chains).zip(parts).zip(&mut walls) {
+        let Some(toe) = chain.toe().first().and_then(|&e| circle(pick.part, e)) else {
+            return Err(GrooveRefusal::Invalid("a chain with no toe edge").into());
+        };
+        *wall = wall_of(pick, chain.faces(), part, &section, toe, &at, tol)?;
     }
     // welded from the bore (the toe nearer the axis than the root): the section mirrored across
     // the axis and the plane's y turned in towards it, so the weld's face is on top as the fill
     // takes it, the body in the same place
     let root_y = walls[0].last().map_or(f64::NAN, |s| ends(s).1.y);
-    let from_bore = at(toes[0]).y < root_y;
+    let from_bore = walls[0].first().map_or(f64::NAN, |s| ends(s).0.y) < root_y;
     let section = if from_bore {
         for s in walls.iter_mut().flatten() {
             *s = mirrored(s);
@@ -202,6 +220,18 @@ fn toe(pick: &GroovePick<'_>, toe: &[usize]) -> Result<[f64; 3]> {
         Some(p) => Ok([p.x, p.y, p.z]),
         None => Err(GrooveRefusal::Invalid("an edge whose middle the kernel cannot find").into()),
     }
+}
+
+/// Edge `edge` of `body` as a whole circle about the axis through `origin` along `x` (`y` and `z`
+/// square to it and each other, the section's radial and normal), within `tol`: where its centre
+/// stands along the axis and its radius. `None` for any other edge.
+fn ring(body: &Body, edge: usize, origin: [f64; 3], [x, y, z]: [[f64; 3]; 3], tol: f64) -> Option<Vec2> {
+    let circle = edge_circle(body, edge)?;
+    let (centre, normal) = ([circle.center.x, circle.center.y, circle.center.z], [circle.axis.x, circle.axis.y, circle.axis.z]);
+    let whole = circle.angle >= TAU - tol / circle.radius.max(tol);
+    let on_axis = [y, z].into_iter().all(|d| affine::distance_along(origin, d, centre).abs() <= tol);
+    let square = [y, z].into_iter().all(|d| affine::distance_along([0.0; 3], d, normal).abs() * circle.radius <= tol);
+    (whole && on_axis && square).then(|| Vec2::new(affine::distance_along(origin, x, centre), circle.radius))
 }
 
 /// A part's wall in the section plane, from its toe `toe` away from the face: each groove face's
