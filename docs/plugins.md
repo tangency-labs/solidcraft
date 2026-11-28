@@ -984,7 +984,9 @@ an ordered subset of that property's own `oneOf` constants, satisfying declarati
 conditions. The hook cannot add properties, change types, enable or reveal a declaratively
 unavailable field, or bypass the input schema. A malformed reply is ignored **whole** with a
 warning. Defaults and values must satisfy the field schema and the narrowed choices. Hints are
-at most 1024 bytes of printable text; input and reply are at most 1 MiB each.
+at most 1024 bytes of printable text; input and reply are at most 1 MiB each. A hint is drawn as
+a muted line under its field while the reply stands, and goes with a reply that leaves it out;
+the property's `description` stays the field's tooltip.
 
 Declarative conditions run first, then the validated patch, then the same input check used by
 programmatic calls. The hook never edits: it runs as a read entry, with no edit command or file
@@ -1147,7 +1149,7 @@ or link, nothing fetched from the network, `.png`, `.jpg` or `.jpeg`, colours ke
 with bigger limits: at most **512 KiB** and **1024 × 1024** decoded pixels. The host keeps each
 picture at most 512 pixels on a side, decodes each distinct file once when it loads the package,
 and caches its texture. The choice list shows the picture as a thumbnail beside the option, and a
-larger one of the highlighted option (the chosen one when none is highlighted). If an option names
+larger one of the highlighted option (the chosen one when none is highlighted). While a search is typed in the grid the larger picture steps aside, so the matching tiles show right under the search box, and the search box says just "Search" (for swatches alone it reads "Search finishes"). A grid tile shows up to two lines of the option's title; a longer title keeps its start and its end ("Vanne à bille FIP VEEIV … d32"). If an option names
 both, the picture is used, and if that picture is missing or refused, the swatch. A package may name at most 256 distinct swatches and pictures together.
 Decoded swatches and pictures share a budget of 128 MiB per package. When the total would exceed it, the host omits that entry, every later swatch and picture, and records a warning.
 A missing, corrupt, wrongly typed or oversized picture is omitted with a warning in `plugin check`
@@ -1675,6 +1677,22 @@ are listed in `runtime.commands`:
   (subject to the caller's file scope), in one step through a temporary file beside it, and only
   when the whole export succeeded. An export that fails, traps, runs out of fuel or is cancelled
   leaves the folder as it was.
+- **Several files.** An export slot may declare `"output": "files"`; the default is `"file"`,
+  which keeps the single-file behaviour above. With `files`, `export-file` returns the bytes of a
+  zip archive the plugin builds (stored or deflated entries), containing files with relative,
+  `/`-separated paths. The WIT signature stays the same. File › Export offers **Folder…** and **.zip…** after the options.
+  For a programmatic call, name the slot with `format`: a `path` ending in `.zip` (ignoring case)
+  receives the original zip; any other path is the destination folder. For example,
+  `{"path":"/exports/sheets","format":"cabinet.sheets","options":{}}` writes into that folder.
+  Before writing either target, the app checks the entire archive: at most 10,000 entries,
+  at most 256 MiB uncompressed in total and per entry, no absolute paths, `..`, drive letters,
+  backslashes, links, devices, duplicate paths or case-colliding names. Malformed archives and
+  file/folder name conflicts are refused too. Folder output uses temporary files in a staging
+  folder beside the destination, then moves the completed folder into place. Existing files
+  are preserved unless `overwrite: true` permits replacement; unrelated files are kept. A failed
+  write leaves the destination unchanged and removes staging files. Zip targets use the existing
+  atomic file writer and replacement behaviour. The reply's `files` array lists the paths written
+  (the zip path for a zip target); `bytes` is the returned zip's size.
 - **Plugin data.** `"needs_plugin_data": true` marks a slot that will also read the design's own
   data of its plugin (RFC 0015 §5). The flag is accepted, but exporters do not yet receive plugin
   data. The export runs without it and its reply carries a warning saying so. The `storage@0.1`
