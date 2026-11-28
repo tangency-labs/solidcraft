@@ -318,7 +318,9 @@ rolling-ball blend, which it leaves unchanged.
   proof alone. A side whose support has no NURBS form is not proved and is searched as before.
 - **Body.** The bead is a body of its own: per span the section face, a strip on each support
   between the root and its foot, and square end caps in the stations' planes, stitched and
-  oriented. A closed joint is built in four segments, so no face runs a full turn. A strip on a
+  oriented. A closed joint is built in four segments, so no face runs a full turn; of a stitch
+  on one, the span that ends at the joint's end and the span that starts at its start meet at
+  the seam and are one piece, with no caps there (`FootBlend::meets_across_seam`). A strip on a
   periodic support takes its parameters on one side of the support's seam. The part is only read:
   its file is the same, byte for byte, whether the bead is built or refused.
 

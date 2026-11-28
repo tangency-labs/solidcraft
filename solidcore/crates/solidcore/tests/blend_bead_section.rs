@@ -2551,6 +2551,56 @@ fn spans_round_a_tube_joint_are_one_body_of_lumps() {
     assert!(got < all && got > 0.4 * all, "{got} of {all}");
 }
 
+/// Spans that meet at a closed joint's seam are one piece: round the rod on its plate, the
+/// span from the joint's start to 0.25 and the span from 0.75 to its end are a half turn
+/// across the seam, with a cap at 0.25 and at 0.75 and none at the seam (8 faces: two section
+/// faces, a strip on each support under each, two caps; with caps at the seam they were two
+/// lumps of 5 faces that met cap to cap). Two spans that do not reach the seam stay two lumps
+/// (10 faces). Either way the body is sound and has the half turn's volume, each section face
+/// keeps both spans, and the part's file is unchanged.
+#[test]
+fn spans_that_meet_at_a_closed_joint_s_seam_are_one_piece() {
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = kernel();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
+    let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
+    let mut part = boolean_union(&mut k, plate, rod).unwrap();
+    let joint = pick(&k, &part, [65.0, 50.0, 10.0]);
+    let before = smb(&k, &part);
+    let l = 6.0;
+    let size = ChamferSize::Distances([l; 2]);
+    // the leg triangle turned half way round the rod's axis, its centroid a third of a leg out
+    let half = l * l / 2.0 * PI * (15.0 + l / 3.0);
+    for (shares, faces) in [
+        ([(0.0, 0.25), (0.75, 1.0)], 8_usize),
+        ([(0.0, 0.25), (0.7, 0.95)], 10),
+    ] {
+        let spans = BeadSpan::along(&shares).unwrap();
+        let mut body = weld_bead_body(
+            &mut k,
+            &mut part,
+            &[joint],
+            &[size],
+            0.0,
+            &[],
+            &spans,
+            SQUARE,
+        )
+        .unwrap();
+        assert!(smb(&k, &part) == before, "{shares:?}: the part changed");
+        assert_eq!(body.face_list().len(), faces, "{shares:?}");
+        assert_sound(&mut k, &mut body, "two spans round the rod");
+        let found = foot_faces(&body);
+        assert_eq!(found.len(), 2, "{shares:?}");
+        for (_, s) in found {
+            let def = s.procedural_blend().unwrap().foot_blend().unwrap();
+            assert_eq!(def.spans().len(), 2, "{shares:?}");
+        }
+        let got = volume_to(&k, &mut body, 1e-5);
+        assert!((got - half).abs() < 1e-3 * half, "{shares:?}: {got} {half}");
+    }
+}
+
 /// Tapered and rounded ends: between planes with a sagitta the bead is the planar sweep cut at
 /// its ends, one body of a lump per span (here a taper at each start and a round at each
 /// end); a flat bead's (sagitta 0) between the same planes, and those on the T-joint, are not

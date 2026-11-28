@@ -910,10 +910,12 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// two faces; `along` is one per edge, or empty for none). A convex bead overhanging its toe
 /// is built: nothing is trimmed. `spans` are where the
 /// bead runs along each edge, fractions of the edge's length from the start of its curve's
-/// interval ([`BeadSpan`]; none: the whole edge), and `ends` the shape at each span's start
-/// and end: square on any joint; tapered or rounded only straight between two planes with a
-/// sagitta so far, where the bead is the planar sweep ([`beads_apart`]'s) cut at its ends, its
-/// bead face keeping the chord's exact definition with its sagitta.
+/// interval ([`BeadSpan`]; none: the whole edge; on a closed joint a span that ends at 1 and
+/// one that starts at 0 meet at the seam and are one piece, with no ends there), and `ends`
+/// the shape at each span's start and end: square on any joint; tapered or rounded only
+/// straight between two planes with a sagitta so far, where the bead is the planar sweep
+/// ([`beads_apart`]'s) cut at its ends, its bead face keeping the chord's exact definition
+/// with its sagitta.
 ///
 /// A weld never changes the part it lies on: `target`'s geometry and topology are left as
 /// they were whether the bead is built or refused (it is mutable for the edges' binormals,
@@ -1048,8 +1050,12 @@ pub fn bead_body(
     }
     for (i, (legs, blend, params)) in joints.into_iter().enumerate() {
         let mut made = Vec::new();
-        for &p in &params {
-            match blend.add_span(k, &mut body, legs, sagitta, tol, p) {
+        // on a closed joint a span that starts at the joint's start and one that ends at its
+        // end meet at the seam: one piece, with no caps there
+        let across = blend.meets_across_seam(&params);
+        for (j, &p) in params.iter().enumerate() {
+            let caps = [!(across && j == 0), !(across && j + 1 == params.len())];
+            match blend.add_span_capped(k, &mut body, legs, sagitta, tol, p, caps) {
                 Ok(faces) => made.extend(faces),
                 // a refusal's size over all of the joint's spans, not the failed one's alone,
                 // and a sagitta's over the joints still to come

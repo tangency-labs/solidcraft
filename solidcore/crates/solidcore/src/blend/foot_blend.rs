@@ -1210,6 +1210,25 @@ impl FootBlend {
         (cuts, ring)
     }
 
+    /// Whether the spans `spans` of a weld (leader parameters, in order) meet across the seam
+    /// of a closed joint: the first starts at the joint's start and the last ends at its end,
+    /// which is the same station. Those two are then one piece of the bead, with no end caps
+    /// there ([`FootBlend::add_span_capped`]); apart, each would end in its own cap on the
+    /// same section, as two spans that meet end to start inside the joint would
+    /// ([`crate::surface::procedural_blend::bead::BeadSpan::along`] makes those one span).
+    /// One span that is the whole joint is a ring, built in four segments, not this.
+    #[must_use]
+    pub fn meets_across_seam(&self, spans: &[[f64; 2]]) -> bool {
+        let (a, b) = (self.interval.min(), self.interval.max());
+        let gap = 1e-12 * (1.0 + a.abs().max(b.abs()));
+        match (spans.first(), spans.last()) {
+            (Some(&[from, _]), Some(&[_, to])) => {
+                self.closed && spans.len() > 1 && (from - a).abs() <= gap && (to - b).abs() <= gap
+            }
+            _ => false,
+        }
+    }
+
     /// The segments a weld over `within` is built in (the weld's spans as leader parameters;
     /// none: the whole interval), in order: each span's own ([`FootBlend::cuts`]). The feet
     /// are proved segment by segment ([`FootBlend::prove_feet`]), by the build, by a size's
@@ -2377,6 +2396,29 @@ impl FootBlend {
         tol: f64,
         span: [f64; 2],
     ) -> Result<Vec<SectionFace>> {
+        self.add_span_capped(k, body, legs, sagitta, tol, span, [true; 2])
+    }
+
+    /// [`FootBlend::add_span`] with the square end cap at the span's start (`caps[0]`) and at
+    /// its end (`caps[1]`) made only where asked. An end without its cap is left open for the
+    /// faces of the span that meets it there, which the closing stitches to it: the two spans
+    /// of a weld that meet across a closed joint's seam ([`FootBlend::meets_across_seam`]).
+    /// The whole of a closed joint has no caps whatever `caps` says.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::add_span`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_span_capped(
+        &self,
+        k: &mut Kernel,
+        body: &mut Brep,
+        legs: [f64; 2],
+        sagitta: f64,
+        tol: f64,
+        span: [f64; 2],
+        caps: [bool; 2],
+    ) -> Result<Vec<SectionFace>> {
         use crate::blend::fillet_cliff_overflow::{face_of_loop, LoopCurve};
         use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
         use crate::surface::plane::Plane;
@@ -2471,9 +2513,12 @@ impl FootBlend {
                 )?;
             }
         }
-        // the square end caps of an open span, in the stations' planes
+        // the square end caps of an open span, in the stations' planes, where asked
         if !ring {
-            for (end, t) in [(0_usize, lo), (cuts.len() - 1, hi)] {
+            for ((end, t), capped) in [(0_usize, lo), (cuts.len() - 1, hi)].into_iter().zip(caps) {
+                if !capped {
+                    continue;
+                }
                 let (Some([r1, r2]), Some(section)) = (rungs.get(end), sections.get(end)) else {
                     continue;
                 };
