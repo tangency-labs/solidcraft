@@ -14,6 +14,100 @@ fn ids(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
+/// A 20 mm box `Ref` (at the root, or in its own part `Base` placed once), then a part `Part`
+/// whose sketch on XY projects the box's corner (20, 20, 20) and closes the square
+/// (0,0)-(20,20) on it, extruded 5 mm into `Plate`: 2000 mm³ (#22837).
+fn plate_on_projected_corner(source_in_part: bool) -> Session {
+    let mut s = Session::default();
+    if source_in_part {
+        run(&mut s, "component.create", json!({"name":"Base", "grounded":false}));
+    }
+    run(&mut s, "solid.box", json!({"corner":[0,0,0], "length":20, "width":20, "height":20, "body_name":"Ref"}));
+    if source_in_part {
+        run(&mut s, "component.activate", json!({"component":"root"}));
+    }
+    run(&mut s, "component.create", json!({"name":"Part", "grounded":false}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.project", json!({"refs":[{"vertex":[20,20,20], "body":"Ref"}]}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[20,20],[0,20]], "closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":5, "body_name":"Plate"}));
+    s
+}
+
+/// The plate's volume and its world x span; every feature is built.
+fn plate(s: &mut Session) -> (f64, f64, f64) {
+    assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())), "a feature failed");
+    let volume = run(s, "inspect.measure", json!({"bodies":["Plate"]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let b = s.world_state().unwrap().body("Plate").unwrap().body.exact_bounds().unwrap();
+    (volume, b.min.x, b.max.x)
+}
+
+fn assert_plate(s: &mut Session, x0: f64, what: &str) {
+    let (volume, min, max) = plate(s);
+    assert!((volume - 2000.0).abs() < 1e-6 && (min - x0).abs() < 1e-6 && (max - x0 - 20.0).abs() < 1e-6, "{what}: {volume} mm³, x {min}..{max}");
+}
+
+#[test]
+fn moving_a_part_keeps_its_projected_root_body_corner_where_it_was_drawn() {
+    for source_in_part in [false, true] {
+        let mut s = plate_on_projected_corner(source_in_part);
+        assert_plate(&mut s, 0.0, "as drawn");
+        run(&mut s, "occurrence.move", json!({"occurrence":"Part", "translate":[10,0,0]}));
+        assert_plate(&mut s, 10.0, "part moved 10 in x");
+        run(&mut s, "occurrence.move", json!({"occurrence":"Part", "translate":[0,0,7]}));
+        assert_plate(&mut s, 10.0, "part moved 7 in z");
+        if source_in_part {
+            // The source part placed once is the context the plate was drawn in, as a sketch's is (#17980).
+            run(&mut s, "occurrence.move", json!({"occurrence":"Base", "translate":[-4,0,0]}));
+            assert_plate(&mut s, 10.0, "source moved");
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_plate(&mut reopened, 10.0, "reopened");
+    }
+}
+
+#[test]
+fn a_design_saved_before_body_link_capture_takes_it_on_the_first_move() {
+    let s = plate_on_projected_corner(false);
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"body_placements\""), "a link made now captures the root body's frame");
+    // As a design saved before: the same file without the captured frames.
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                map.remove("body_placements");
+                map.values_mut().for_each(strip);
+            }
+            Value::Array(list) => list.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut json: Value = serde_json::from_str(&saved).unwrap();
+    strip(&mut json);
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&json.to_string()).unwrap());
+    assert!(!s.doc.to_json().contains("\"body_placements\""));
+    assert_plate(&mut s, 0.0, "older design as saved");
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part", "translate":[10,0,0]}));
+    assert_plate(&mut s, 10.0, "older design moved");
+}
+
+#[test]
+fn a_projected_body_of_the_sketchs_own_part_moves_with_it_and_stores_no_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part", "grounded":false}));
+    run(&mut s, "solid.box", json!({"corner":[0,0,0], "length":20, "width":20, "height":20, "body_name":"Ref"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs":[{"vertex":[20,20,20], "body":"Ref"}]}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[20,20],[0,20]], "closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":5, "body_name":"Plate", "operation":"new"}));
+    assert!(s.doc.sketch(sketch).unwrap().links.iter().all(|l| l.body_placements.is_empty()));
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part", "translate":[10,0,0]}));
+    assert_plate(&mut s, 10.0, "own part moved");
+    assert!(s.doc.sketch(sketch).unwrap().links.iter().all(|l| l.body_placements.is_empty()));
+}
+
 #[test]
 fn linked_sketch_points_keep_separate_capture_poses_through_copy_and_component_moves() {
     let mut s = Session::default();

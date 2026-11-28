@@ -127,7 +127,7 @@ pub use link::MAX_LINK_ENTITIES;
 pub use link::MAX_LINK_OMIT;
 pub use link::MAX_PLACEMENT_PATH;
 pub use link::SKETCH_AXIS_HALF;
-pub use link::SketchPlacement;
+pub use link::{BodyPlacement, SketchPlacement};
 pub use link::TextExprs;
 pub use link::sketch_axis_geom;
 pub use model::CEILING_CONSTRAINTS;

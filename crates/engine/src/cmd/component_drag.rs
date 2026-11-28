@@ -151,6 +151,7 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let moved: Vec<u64> = moves.iter().map(|(id, _)| *id).collect();
     if world_move != solidcraft_doc::IDENTITY {
+        crate::cmd::sketch_project::capture_body_links_before_move(s);
         for (id, next) in moves {
             s.clear_pending_move(id);
             if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
