@@ -291,10 +291,16 @@ impl Vec3 {
         (self.x * self.x) + (self.y * self.y) + (self.z * self.z)
     }
 
-    /// Euclidean length (`Length`).
+    /// Euclidean length (`Length`). Scale finite components if their squares overflow.
     #[must_use]
     pub fn length(self) -> f64 {
-        sqrt(self.length_squared())
+        let len_sq = self.length_squared();
+        if len_sq.is_infinite() {
+            if let Some((length, _)) = self.length_and_unit() {
+                return length;
+            }
+        }
+        sqrt(len_sq)
     }
 
     /// Dot product, `(x*o.x) + (y*o.y) + (z*o.z)` (`Dot`).
@@ -369,6 +375,13 @@ impl Vec3 {
     }
 
     fn unitize_nonzero(self, len_sq: f64) -> Self {
+        // For finite components, the scaled squared length lies in [1, 3].
+        // The ordinary path and its rounding are unchanged.
+        if len_sq.is_infinite() {
+            if let Some((_, unit)) = self.length_and_unit() {
+                return unit;
+            }
+        }
         if (len_sq - 1.0).abs() > EFF_ZERO_SQ {
             let len = sqrt(len_sq);
             Self::new(self.x / len, self.y / len, self.z / len)
@@ -1403,6 +1416,22 @@ mod tests {
             Vec3::new(3.0, 0.0, 4.0).unitize().unwrap(),
             Vec3::new(0.6, 0.0, 0.8)
         );
+    }
+
+    #[test]
+    fn finite_vectors_keep_length_and_direction_when_squares_overflow() {
+        let expected = Vec3::new(2.0 / 7.0, -3.0 / 7.0, 6.0 / 7.0);
+        for scale in [1e155, 1e300] {
+            let v = Vec3::new(2.0 * scale, -3.0 * scale, 6.0 * scale);
+            assert!(v.length_squared().is_infinite());
+            assert!((v.length() / scale - 7.0).abs() < 1e-12);
+            assert!((v.unitize().unwrap() - expected).length() < 1e-15);
+            assert!((v.unitize_or_z() - expected).length() < 1e-15);
+        }
+        let v = Vec3::new(f64::MAX, f64::MAX, 0.0);
+        assert_eq!(v.length(), f64::INFINITY);
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        assert!((v.unitize().unwrap() - Vec3::new(half, half, 0.0)).length() < 1e-15);
     }
 
     #[test]
