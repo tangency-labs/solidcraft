@@ -6190,7 +6190,7 @@ fn bound_trim_pair(
         // covers end rows/columns of higher-degree nets such as ball patches and spheres as
         // well as sub-interval lines; only used when the caller treats all bounds <= `enough`
         // identically so exact bound values for other callers stay bit-for-bit unchanged.)
-        if fitted && any_within_enough {
+        if fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn)) {
             if let Some(bound) =
                 structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
                     Ok(Some(to_surface))
@@ -6287,6 +6287,7 @@ fn bound_trim_pair(
         && enough.is_finite()
         && target > c_slack
         && id_budget >= FIRST_PIECES
+        && (net.far_from_origin || curve_is_far_from_origin(cn))
     {
         let enough_gap = (Ivl::from(target) - Ivl::from(c_slack)).lo;
         if enough_gap > 0.0 {
