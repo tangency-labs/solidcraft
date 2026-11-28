@@ -305,6 +305,43 @@ fn inside_point(body: &Body, q: &Query, f: usize, flat: Option<&Flat>, axis: Opt
         .map(array)
 }
 
+/// Face `f`'s loops read in `frame` as closed polygons through its edges' exact points, within
+/// `sag` of a curved edge (a straight edge gives its two ends), in each loop's order: the largest
+/// loop the outline, the others its holes. `None` when an edge cannot be read or no loop has
+/// three points.
+fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region2> {
+    let face = q.record().faces.get(f)?;
+    let mut loops: Vec<Loop2> = Vec::new();
+    for l in &face.loops {
+        let Bounds::Edges { edges } = l else { continue };
+        let mut points: Vec<Vec2> = Vec::new();
+        for u in edges {
+            let mut read = q.edge_points(u.edge as usize, sag)?;
+            if !u.forward {
+                read.reverse();
+            }
+            // Each edge's last point is the next one's first (a closed edge's, its own first).
+            let n = read.len().saturating_sub(1);
+            for (_, p) in read.into_iter().take(n) {
+                let [x, y] = ms::in_frame(frame, array(p)).ok()?;
+                points.push(Vec2::new(x, y));
+            }
+        }
+        if points.len() >= 3 {
+            loops.push(Loop2::polygon(&points));
+        }
+    }
+    loops.sort_by(|x, y| y.signed_area().abs().total_cmp(&x.signed_area().abs()));
+    let mut it = loops.into_iter();
+    let outer = it.next()?.ccw();
+    Some(Region2 { outer, holes: it.map(|h| h.ccw().reversed()).collect() })
+}
+
+/// Whether every edge of face `f` is a straight line, as the record names its curve.
+fn straight_edged(q: &Query, f: usize) -> bool {
+    face_edges(q, f).into_iter().all(|e| q.record().edges.get(e).is_some_and(|x| matches!(x.curve, solidcore_record::brep::Curve::Line { .. })))
+}
+
 /// The exact points of face `f`'s edges: each edge's ends and seven points between (an arc's
 /// bulge shows). `None` when an edge cannot be read.
 fn edge_points(q: &Query, f: usize) -> Option<Vec<[f64; 3]>> {
@@ -879,12 +916,19 @@ fn edge_between(samples: &[[f64; 3]], a: &Flat, mid: &OutwardPlane, gap: f64, sh
     let [x, y, z] = mid.outward;
     let halves =
         [Wall::Flat { face: *mid, thickness: half }, Wall::Flat { face: OutwardPlane { point: mid.point, outward: [-x, -y, -z] }, thickness: half }];
-    edge_inside(samples, &a.plane, &halves, shared, margin)
+    edge_inside(samples, &a.plane, &halves, shared, margin, &|_| false)
 }
 
 /// The first of `samples` that lies in one of `walls` (the kernel's test, no slack) and well
-/// inside `shared` (read in `frame`), `margin` from its edges.
-fn edge_inside(samples: &[[f64; 3]], frame: &Plane, walls: &[Wall], shared: &[Region2], margin: f64) -> Option<[f64; 3]> {
+/// inside `shared` (read in `frame`), `margin` from its edges, and that `skip` does not pass over.
+fn edge_inside(
+    samples: &[[f64; 3]],
+    frame: &Plane,
+    walls: &[Wall],
+    shared: &[Region2],
+    margin: f64,
+    skip: &dyn Fn(&[f64; 3]) -> bool,
+) -> Option<[f64; 3]> {
     let frame = frame_of(frame);
     samples.iter().copied().find(|s| {
         let inside = walls.iter().any(|w| ms::wall_holds(w, std::slice::from_ref(s), 0.0).unwrap_or(false));
@@ -892,7 +936,7 @@ fn edge_inside(samples: &[[f64; 3]], frame: &Plane, walls: &[Wall], shared: &[Re
             return false;
         }
         let Ok([u, v]) = ms::in_frame(&frame, *s) else { return false };
-        shared.iter().any(|r| well_inside(r, Vec2::new(u, v), margin))
+        shared.iter().any(|r| well_inside(r, Vec2::new(u, v), margin)) && !skip(s)
     })
 }
 
@@ -1031,29 +1075,39 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let what = format!("faces {} and {}", faces[0], faces[1]);
     let (pa, pb) = (outward(a), outward(b));
     let thick = |points: &[[f64; 3]]| drafted_thickness(&pa, &pb, points).map_err(ops_err(&what));
-    // A first look, before the region booleans. The thickness is linear across the bisector, and
-    // a face's thickness carries over to its image there, so over what the two faces share it lies
-    // between the larger of the two faces' least and the smaller of their greatest, read at the
-    // exact points of their edges (their corners among them; between an arc's points the
-    // reading is a little short, which the slack below absorbs). Only when that whole range is
-    // far out is the pair passed over: its least past three times the limit, or its greatest
-    // behind both faces by more than the limit (air between, or the faces' far side).
-    let (Some(edge_a), Some(edge_b)) = (edge_points(q, faces[0]), edge_points(q, faces[1])) else { return Ok(Drafted::NoWall) };
-    let range = |points: &[[f64; 3]]| -> Result<(f64, f64)> {
-        let t = thick(points)?;
-        Ok((t.iter().copied().fold(f64::INFINITY, f64::min), t.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
-    };
-    let ((least_a, most_a), (least_b, most_b)) = (range(&edge_a)?, range(&edge_b)?);
-    let (least, most) = (least_a.max(least_b), most_a.min(most_b));
-    if !(least.is_finite() && most.is_finite()) || most < -(opts.max_thickness + tol) {
-        return Ok(Drafted::NoWall);
-    }
-    if least > opts.max_thickness * 3.0 + tol {
-        return Ok(Drafted::Missed(least));
+    // A first look, before the region booleans, for two faces bounded by straight edges alone.
+    // The thickness is linear across the bisector, and a face's thickness carries over to its
+    // image there, so over what the two faces share it lies between the larger of the two faces'
+    // least and the smaller of their greatest, and a straight-edged face's least and greatest are
+    // at its corners, which its edges' points include: the bound is exact. Only when that whole
+    // range is far out is the pair passed over: its least past three times the limit, or its
+    // greatest behind both faces by more than the limit (air between, or the faces' far side). A
+    // curved edge's points can miss its extremes, so a face with one gets no first look: its pair
+    // goes to the exact test below.
+    let mut least = 0.0_f64;
+    if straight_edged(q, faces[0]) && straight_edged(q, faces[1]) {
+        let (Some(edge_a), Some(edge_b)) = (edge_points(q, faces[0]), edge_points(q, faces[1])) else { return Ok(Drafted::NoWall) };
+        let range = |points: &[[f64; 3]]| -> Result<(f64, f64)> {
+            let t = thick(points)?;
+            Ok((t.iter().copied().fold(f64::INFINITY, f64::min), t.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
+        };
+        let ((least_a, most_a), (least_b, most_b)) = (range(&edge_a)?, range(&edge_b)?);
+        let most = most_a.min(most_b);
+        least = least_a.max(least_b);
+        if !(least.is_finite() && most.is_finite()) || most < -(opts.max_thickness + tol) {
+            return Ok(Drafted::NoWall);
+        }
+        if least > opts.max_thickness * 3.0 + tol {
+            return Ok(Drafted::Missed(least));
+        }
     }
     let plane = Plane { origin: vec3(d.bisector.point), x: vec3(d.x), y: vec3(d.y) };
     let frame = frame_of(&plane);
-    let (Some(ra), Some(rb)) = (face_region(body, q, &plane, a.out, faces[0], tol), face_region(body, q, &plane, b.out, faces[1], tol)) else {
+    // Both faces read on the bisector, which neither is parallel to: a round edge there is an
+    // ellipse with no exact chart curve, so each face is read as polygons through its edges'
+    // exact points (a straight edge's two ends: exact), at the sag face outlines are read at.
+    let sag = (body.size() * 1e-4).max(1e-4);
+    let (Some(ra), Some(rb)) = (polygon_region(q, faces[0], &frame, sag), polygon_region(q, faces[1], &frame, sag)) else {
         return Ok(Drafted::NoWall);
     };
     let slack = tol.clamp(1e-9, 1e-4);
@@ -1121,12 +1175,21 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // in.
     let margin = (tol * 100.0).min(thickest * 0.25);
     let inner = [Wall::Drafted { first: inset(&pa, margin).map_err(ops_err(&what))?, second: inset(&pb, margin).map_err(ops_err(&what))? }];
+    // A face that borders both faces spans the wall: an opening through it (a bore, a slot) or
+    // one of its ends, never material inside it. Its edges are passed over: a bore square to one
+    // face is not square to the bisector, so seen along the bisector's normal its two mouths stand
+    // apart by the wall's thickness times sin(draft / 2), and its own edges (a seam along it)
+    // would read as an edge inside the wall.
+    let borders = |f: usize| -> Vec<usize> { face_edges(q, f).into_iter().flat_map(|e| q.edge_faces(e)).filter(|g| *g != f).collect() };
+    let near_b = borders(faces[1]);
+    let spanning: Vec<usize> = borders(faces[0]).into_iter().filter(|g| near_b.contains(g) && !faces.contains(g)).collect();
+    let on_spanning = |p: &[f64; 3]| spanning.iter().any(|g| q.face_contains(*g, vec3(*p), tol * 10.0));
     // As for a flat wall: an opening through both faces is a hole only where nothing lies between
     // them along the bisector's normal, and no edge of the body stands inside its mouth.
     let mut through = Vec::new();
     for r in mouths {
         match between(r.interior_point())? {
-            Ok(None) => match edge_inside(samples, &plane, &inner, std::slice::from_ref(&r), margin) {
+            Ok(None) => match edge_inside(samples, &plane, &inner, std::slice::from_ref(&r), margin, &on_spanning) {
                 None => through.push(r),
                 Some(at) => notes.push(format!(
                     "stepped: an opening through faces {} and {} narrows between them (an edge of the body at ({:.3}, {:.3}, {:.3})); it is filled over, not cut out",
@@ -1178,7 +1241,7 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
             Err(f) => notes.push(format!("unchecked: face {f} could not be tested for blocking exactly")),
         }
     }
-    if !blocked && let Some(at) = edge_inside(samples, &plane, &inner, &shared, margin) {
+    if !blocked && let Some(at) = edge_inside(samples, &plane, &inner, &shared, margin, &on_spanning) {
         notes.push(format!(
             "blocked: an edge of the body runs between faces {} and {} at ({:.3}, {:.3}, {:.3}), inside the wall the sheet would span",
             faces[0], faces[1], at[0], at[1], at[2]
@@ -3122,5 +3185,36 @@ mod tests {
         assert!(p.thinnest > 1.9 && p.thickest < 2.6 && p.thinnest < p.thickest, "{p:?}");
         // The sheet covers what the faces share: about 10 by 40.
         assert!((p.overlap_area - 400.0).abs() < 5.0, "{p:?}");
+    }
+
+    #[test]
+    fn a_hole_through_a_drafted_wall_is_carried_into_its_sheet() {
+        // The 3 degree wedge plate, drilled straight through along y: radius 4 at x = 30, z = 20.
+        // Its two faces now have round edges, so the pair skips the first look and is decided by
+        // the exact test, and their round edges are read on the bisector as polygons. The bore is
+        // square to the face y = 0, not to the bisector: seen along the bisector's normal its two
+        // mouths stand about 3.57 sin 1.5 degrees = 0.09 apart, and the bore's own seam between
+        // them is not material in the wall. The sheet keeps the hole, the mouths' common part: two
+        // circles of radius 4 seen 1.5 degrees off square (area pi 4^2 cos 1.5 degrees each), d =
+        // 0.09 apart, share pi 4^2 cos 1.5 degrees - 2 4 d to first order in d. The polygons through
+        // the circle's points stand a little inside it, at the outlines' sag.
+        let plate = wedge(60.0, 3.0);
+        let whole = analyze(&plate, &opts(10.0)).unwrap().pairs[0].overlap_area;
+        let bore =
+            extrude(&Plane::XZ, &[Region2 { outer: Loop2::circle(Vec2::new(30.0, -20.0), 4.0), holes: vec![] }], -10.0, 30.0).unwrap().pop().unwrap();
+        let drilled = solidcraft_kernel::boolean(&plate, &bore, BoolOp::Cut).unwrap().unwrap();
+        let a = analyze(&drilled, &opts(10.0)).unwrap();
+        let drafted: Vec<&Pair> = a.pairs.iter().filter(|p| p.draft > 0.0).collect();
+        assert_eq!(drafted.len(), 1, "{a:?}");
+        let p = drafted[0];
+        assert_eq!(p.confidence, Confidence::High, "{p:?}");
+        let half = 1.5_f64.to_radians();
+        let d = (2.0 + 30.0 * 3.0_f64.to_radians().tan()) * half.sin();
+        let lens = PI * 16.0 * half.cos() - 2.0 * 4.0 * d;
+        assert!((whole - p.overlap_area - lens).abs() < 0.1, "{whole} - {} against {lens}", p.overlap_area);
+        let s = sheets(&drilled, std::slice::from_ref(p)).unwrap();
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].holes.len(), 1, "{s:?}");
+        assert!(surface_body(&s).is_ok());
     }
 }
