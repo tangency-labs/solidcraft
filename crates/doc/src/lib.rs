@@ -1,5 +1,5 @@
 //! The SolidCraft document: user and model parameters, and a parametric timeline of features
-//! (sketches, extrudes, revolves, fillets, primitives, combines…). Evaluating the timeline with
+//! (sketches, extrudes, revolves, fillets, primitives, combinesÔÇª). Evaluating the timeline with
 //! the kernel produces the model (bodies and solved sketches). Evaluation is incremental: a
 //! feature is recomputed only when it, a parameter it uses, or an earlier feature changed.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -163,12 +163,14 @@ pub mod tolerance;
 pub mod weld_edge;
 pub mod weld_fusion;
 pub mod weld_groove;
+pub mod weld_plug;
 pub mod weld_projection;
 pub mod weld_seam;
 pub mod weld_spot;
 pub mod weld_stake;
 pub mod weld_stud;
 pub mod weld_surfacing;
+pub mod weld_tolerance;
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;
@@ -228,6 +230,8 @@ pub use eval::curve_pick_error;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
 pub use eval::edge_refs;
+pub use eval::emboss_box;
+pub use eval::emboss_middle;
 pub use eval::emboss_placement;
 pub use eval::face_point_names;
 pub use eval::face_point_state;
@@ -276,6 +280,7 @@ pub use names::FeatureId;
 pub use names::FeatureName;
 pub use names::SketchId;
 pub use names::copy_name;
+pub use params::DrivenParam;
 pub use params::ParamRow;
 pub use params::ParamUser;
 pub use params::cycles;
@@ -302,6 +307,8 @@ pub enum DocError {
     Expr(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("the {axis} axis does not lie in the sketch plane")]
+    WorldRevolveAxisOutsideSketchPlane { axis: &'static str },
     #[error("unknown {0}")]
     Unknown(String),
     #[error(transparent)]
@@ -350,7 +357,7 @@ impl LostProjection {
         let entities = match ids.len() {
             0 => None,
             1 => Some(format!("{one} {listed}")),
-            n if n > SHOWN => Some(format!("{several} {listed}, …")),
+            n if n > SHOWN => Some(format!("{several} {listed}, ÔÇª")),
             _ => Some(format!("{several} {listed}")),
         };
         let from = (!self.from.is_empty()).then(|| format!("made by {}", self.from.join(", ")));
