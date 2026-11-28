@@ -3195,7 +3195,8 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         suppress_joints(s.doc_mut(), &[id], x);
     }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
-    // is now (a relation's angle is its tilt, which stays; an angle expression keeps driving it).
+    // is now, keeping the turn the joint was given within a half turn (#22215). A relation's
+    // angle is its tilt, which stays; an angle expression keeps driving it.
     if sides
         && p.get("angle").is_none()
         && let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id).filter(|j| !j.kind.is_relation() && j.exprs.angle.is_none()).cloned()
