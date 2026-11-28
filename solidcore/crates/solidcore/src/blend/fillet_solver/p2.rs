@@ -1036,8 +1036,10 @@ impl FilletSolver {
     /// quadrics) and the section from rail to rail sweeps the plane through the two rails:
     /// the bilinear patch on the rails' ends at the first and last stations, run on past
     /// them as the round's cylinder is (the extension factor, or the trace's reach along
-    /// the edge where that is longer), its analytic plane recognised. Returns `true`: the
-    /// chamfer is built.
+    /// the edge where that is longer), its analytic plane recognised and keeping the
+    /// chamfer's definition, the chord between the planes (`FilletSolver::line_spine_chord`,
+    /// certified at once). Returns `true`: the chamfer is built; `false` (traced as
+    /// before) where a face is not a plane.
     ///
     /// u runs along the edge from the first station to the last, v from the rail on the
     /// first face (v min) to the rail on the second (v max), as the linear section of
@@ -1052,12 +1054,22 @@ impl FilletSolver {
     pub fn calc_line_spine_chamfer_geom(
         ops: &mut dyn FilletSolverOps,
         k: &Kernel,
-        _b: &Brep,
+        b: &Brep,
         pseudo: &mut FilletBrep,
         blend: &ExactBlend,
         tsects: &[TsectPnt],
         fillet_geom: Option<FilletGeomId>,
     ) -> Result<bool> {
+        // the chord's exact class is a line spine between planes; a plane beside a
+        // cylinder (also a line spine) keeps its traced chord and its definition
+        for rail in 0..2 {
+            if !matches!(
+                Self::chord_support(ops, rail)?.kind(),
+                crate::surface::surface::SurfaceKind::Plane(_)
+            ) {
+                return Ok(false);
+            }
+        }
         let (t_first, t_last) = first_last(tsects)?;
         let start_uv0 = t_first.uv_pos(SrfIndex::First);
         let end_uv0 = t_last.uv_pos(SrfIndex::First);
@@ -1120,7 +1132,19 @@ impl FilletSolver {
         // the plane through the rails: u along the edge, v from the first face's rail
         let patch =
             BSplineSurface::create_bilinear_surface(start_pnt0, end_pnt0, start_pnt1, end_pnt1)?;
-        let plane = patch.copy_and_add_analytics(k)?;
+        let mut plane = patch.copy_and_add_analytics(k)?;
+        // the plane keeps the chamfer's definition, the chord between its supports (as
+        // the traced chord between planes does, #2486), certified at once: a plane the
+        // certificate refuses refuses the chamfer, never kept bare
+        let chord = Self::line_spine_chord(
+            ops,
+            k,
+            [start_pnt0, start_pnt1],
+            [center0, center1],
+            b.tolerance(),
+        )?;
+        chord.recertify(k, &plane)?;
+        plane.set_exact_round(Some(chord));
         let uv_domain = plane.natural_uv_domain_with_nurb(k)?;
         let rail0 = plane
             .create_iso_parametric_curve(k, SurfParamType::V, uv_domain.min.y, 0.0, None, false)?
@@ -1140,6 +1164,92 @@ impl FilletSolver {
         };
         store_parts(ops.solver(), pseudo, fillet_geom, parts)?;
         Ok(true)
+    }
+
+    /// The face the solver's `rail` runs on: its offset's base surface.
+    fn chord_support(ops: &dyn FilletSolverOps, rail: usize) -> Result<&Surface> {
+        Ok(ops
+            .solver()
+            .surface(rail)?
+            .ok_or_else(|| {
+                SolidError::blend(
+                    OP,
+                    BlendFailure::InputMissing(crate::error::blend::BlendInput::SupportSurface {
+                        rail,
+                    }),
+                )
+            })?
+            .surface
+            .base_surface())
+    }
+
+    /// The definition [`FilletSolver::calc_line_spine_chamfer_geom`]'s plane keeps: the
+    /// chord between its two planar supports (`ExactRound::chord`), read at `feet` (the
+    /// rails' first ends) and the centre `centres[0]` on the offsets' line, with the
+    /// centre's signed offsets along the faces' normals; its sizes are those the solver
+    /// was made for where they give those offsets, else the offsets' own at the wedge
+    /// between the faces. The leader is the centre line from `centres[0]` to `centres[1]`;
+    /// placements are decided within `tol` (the body's).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a support that is not a plane, a centre on a face, or sizes
+    /// that fold; those of the evaluations and the definition.
+    fn line_spine_chord(
+        ops: &dyn FilletSolverOps,
+        k: &Kernel,
+        feet: [Point3; 2],
+        centres: [Point3; 2],
+        tol: f64,
+    ) -> Result<crate::surface::procedural_blend::exact::ExactRound> {
+        use crate::blend::fillet_exact::ClassInputs;
+        use crate::nurbs::knots::Side;
+        use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+        use crate::surface::procedural_blend::exact::ExactRound;
+        use crate::surface::surface::SurfaceKind;
+        let [c0, c1] = centres;
+        let supports = [Self::chord_support(ops, 0)?, Self::chord_support(ops, 1)?];
+        let mut uv = [Point2::new(0.0, 0.0); 2];
+        let mut signed = [0.0; 2];
+        let mut inward = [Vec3::ZERO; 2];
+        for (i, (support, foot)) in supports.iter().zip(feet).enumerate() {
+            let SurfaceKind::Plane(pl) = support.kind() else {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a chord's support is not a plane",
+                ));
+            };
+            let w = pl.project_point_to_uv_domain(foot);
+            let normal = support
+                .evaluate_normal(k, w, Side::Left, Side::Left)?
+                .unitize()?;
+            let off = (c0 - foot).dot(normal);
+            let (Some(u), Some(o), Some(n)) = (uv.get_mut(i), signed.get_mut(i), inward.get_mut(i))
+            else {
+                return Err(SolidError::invalid_input(OP, "a chord has two supports"));
+            };
+            *u = w;
+            *o = off;
+            *n = (c0 - foot).unitize()?;
+        }
+        let [n0, n1] = inward;
+        let wedge = PI - n0.dot(n1).clamp(-1.0, 1.0).acos();
+        let offsets = signed.map(f64::abs);
+        let chamfer = match ops.solver().chamfer {
+            Some(c) if c.holds(offsets) => c,
+            _ => ChamferDefinition::of_offsets(offsets, wedge)?,
+        };
+        let mut leader = BSplineCurve::create_line_segment(3, c0, c1)?;
+        leader.set_out_of_bounds_enabled(true);
+        let inputs = ClassInputs {
+            uv,
+            offsets: signed,
+            centre: c0,
+            tol,
+            ball_on_collapsed: false,
+            radii_can_change: false,
+        };
+        ExactRound::chord(k, supports, chamfer, Some(&leader), inputs)
     }
 
     /// [`FilletSolver::cylinder_fillet_geom_parts`], or with `class` (the round's exact
