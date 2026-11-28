@@ -60,7 +60,16 @@ impl Prompt {
             }
         };
         if chosen == Answer::Always {
-            grant_store::write(root, id, grants)
+            // The question may have been open while another window revoked permissions.
+            // Keep its current record; the captured grants only identify the approved package.
+            let mut current = grant_store::read_all(root)
+                .remove(id)
+                .filter(|current| current.package_hash.is_some() && current.package_hash == grants.package_hash)
+                .ok_or_else(|| HostError::PermissionDenied {
+                    permission: "the plugin's permissions changed while you were answering; open the file again".into(),
+                })?;
+            current.input_folder = true;
+            grant_store::write(root, id, &current)
                 .map_err(|error| HostError::PermissionDenied { permission: format!("input_folder: could not store approval: {error}") })?;
         }
         let allowed = chosen != Answer::Cancel;

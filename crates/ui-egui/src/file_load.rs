@@ -458,7 +458,20 @@ impl FileLoad {
         self.warm = None;
     }
     /// Signal the running request's cancellation and release its slot; queued requests go on.
+    fn cancel_import_question(&mut self) {
+        use solidcraft_engine::plugin::import_consent::Answer;
+        if let Some(question) = self.import_question.take() {
+            let _ = question.reply.send(Answer::Cancel);
+        }
+        if let Some(questions) = self.import_questions.take() {
+            for question in questions.try_iter() {
+                let _ = question.reply.send(Answer::Cancel);
+            }
+        }
+    }
+
     pub(crate) fn cancel_running(&mut self) {
+        self.cancel_import_question();
         if let Some(r) = &self.running {
             r.progress.cancel();
             if self.warm.as_ref().is_some_and(|(serial, _)| *serial == r.request.serial) {
@@ -970,6 +983,7 @@ fn start(app: &mut SolveApp) {
     if app.file_load.running.is_some() || app.file_picker_busy() {
         return;
     }
+    app.file_load.cancel_import_question();
     answer_orphaned(app);
     // The first that can start: one for a design in a tab not shown waits for it.
     let shown = app.docs.active_tab();
@@ -1185,6 +1199,7 @@ fn start_staged(app: &mut SolveApp) {
     if app.file_load.running.is_some() || app.file_picker_busy() {
         return;
     }
+    app.file_load.cancel_import_question();
     answer_orphaned(app);
     // The first that can start: one for a design in a tab not shown waits for it.
     let shown = app.docs.active_tab();
@@ -1642,6 +1657,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         && r.ready.is_some()
     {
         let land = landing(app, r);
+        app.file_load.cancel_import_question();
         match land {
             Land::Wait => {
                 if let Some(running) = app.file_load.running.take() {
@@ -1723,8 +1739,7 @@ pub(crate) fn interactive_import_prompt(request: &Request) -> bool {
 fn show_import_question(app: &mut SolveApp, ctx: &egui::Context) {
     use solidcraft_engine::plugin::import_consent::Answer;
     if app.file_load.running.is_none() {
-        app.file_load.import_question = None;
-        app.file_load.import_questions = None;
+        app.file_load.cancel_import_question();
         return;
     }
     if app.file_load.import_question.is_none() {
@@ -3642,15 +3657,28 @@ M30
             ready: None,
             sketch: None,
         });
-        let (reply, _answer) = std::sync::mpsc::channel();
+        let (reply, answer) = std::sync::mpsc::channel();
         app.file_load.import_question =
             Some(solidcraft_engine::plugin::import_consent::Question { plugin: "Sample Importer".into(), folder: "/parts".into(), reply });
         let ctx = crate::fonts::test_context();
-        let _ = ctx.run(Default::default(), |ctx| show_import_question(&mut app, ctx));
+        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
         assert!(app.viewport.dialog_rect.is_some());
         assert!(app.file_load.import_question.is_some(), "drawing must not approve access");
-        app.file_load.running = None;
-        show_import_question(&mut app, &ctx);
+        let request = Request::new("next.step", Kind::Open);
+        app.file_load.queued.push_back(request);
+        app.file_load.cancel_running();
+        assert_eq!(answer.recv().unwrap(), solidcraft_engine::plugin::import_consent::Answer::Cancel);
         assert!(app.file_load.import_question.is_none(), "canceling the open drops its question");
+        start_staged(&mut app);
+        assert_eq!(app.file_load.running.as_ref().unwrap().request.path, "next.step");
+        let (sender, questions) = std::sync::mpsc::channel();
+        let (reply, next_answer) = std::sync::mpsc::channel();
+        sender.send(solidcraft_engine::plugin::import_consent::Question { plugin: "Next Importer".into(), folder: "/next".into(), reply }).unwrap();
+        app.file_load.import_questions = Some(questions);
+        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        assert_eq!(app.file_load.import_question.as_ref().unwrap().plugin, "Next Importer");
+        assert!(next_answer.try_recv().is_err(), "the next question needs its own answer");
+        app.file_load.cancel_running();
+        assert_eq!(next_answer.recv().unwrap(), solidcraft_engine::plugin::import_consent::Answer::Cancel);
     }
 }

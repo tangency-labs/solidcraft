@@ -6590,6 +6590,8 @@ fn importer_folder_answers_persist_only_always() {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let grants = Grants { input_folder: true, package_hash: Some("a".repeat(64)), ..Default::default() };
+        let installed = Grants { input_folder: false, ..grants.clone() };
+        super::grant_store::write(&root, "sample", &installed).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let prompt = Prompt::new(tx).for_import("Importer".into(), root.display().to_string(), root.clone(), "sample".into(), grants.clone());
         let worker = std::thread::spawn(move || {
@@ -6604,7 +6606,50 @@ fn importer_folder_answers_persist_only_always() {
         if answer == Answer::Always {
             assert_eq!(stored.get("sample"), Some(&grants));
         } else {
-            assert!(stored.is_empty());
+            assert_eq!(stored.get("sample"), Some(&installed));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn importer_always_uses_current_permissions_after_the_question() {
+    use super::import_consent::{Answer, Prompt};
+    for change in ["revoke", "remove", "edit"] {
+        let root = std::env::temp_dir().join(format!("sc-import-current-{}-{change}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let installed = Grants { package_hash: Some("a".repeat(64)), fuel: Some(100), ..Default::default() };
+        super::grant_store::write(&root, "sample", &installed).unwrap();
+        let proposed = Grants { input_folder: true, ..installed.clone() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prompt = Prompt::new(tx).for_import("Importer".into(), root.display().to_string(), root.clone(), "sample".into(), proposed);
+        let worker = std::thread::spawn(move || prompt.ask());
+        let question = rx.recv().unwrap();
+        let mut current = installed.clone();
+        current.fuel = None;
+        if change == "revoke" {
+            current.package_hash = None;
+        }
+        if change == "remove" {
+            super::grant_store::delete(&root, "sample").unwrap();
+        } else {
+            super::grant_store::write(&root, "sample", &current).unwrap();
+        }
+        question.reply.send(Answer::Always).unwrap();
+        let result = worker.join().unwrap();
+        let stored = super::grant_store::read_all(&root);
+        if change == "edit" {
+            assert!(result.unwrap());
+            current.input_folder = true;
+            assert_eq!(stored.get("sample"), Some(&current), "only the folder approval is added");
+        } else {
+            assert!(result.unwrap_err().to_string().contains("permissions changed while you were answering"));
+            if change == "remove" {
+                assert!(stored.is_empty());
+            } else {
+                assert_eq!(stored.get("sample"), Some(&current), "revocation stays revoked");
+            }
         }
         std::fs::remove_dir_all(root).unwrap();
     }
