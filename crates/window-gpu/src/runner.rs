@@ -146,6 +146,14 @@ pub enum UserEvent {
     Repaint { viewport: ViewportId, when: Instant, cumulative_pass_nr: u64 },
     /// [`Waker::run_logic`].
     RunLogicNow,
+    /// A screen reader's request or state change (AccessKit).
+    AccessKit(egui_winit::accesskit_winit::Event),
+}
+
+impl From<egui_winit::accesskit_winit::Event> for UserEvent {
+    fn from(event: egui_winit::accesskit_winit::Event) -> Self {
+        Self::AccessKit(event)
+    }
 }
 
 /// Opens the main window, makes the app with `create` once the window and its device are up, and
@@ -163,6 +171,7 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
     ctx.set_embed_viewports(false);
     let proxy = event_loop.create_proxy();
     let waker = Waker(proxy.clone());
+    let accesskit_proxy = proxy.clone();
     ctx.set_request_repaint_callback(move |info| {
         let when = Instant::now() + info.delay;
         let cumulative_pass_nr = info.current_cumulative_pass_nr;
@@ -179,6 +188,8 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
         by_window: HashMap::new(),
         restore: options.window_settings,
         normal_geometry: None,
+        shown_settings: None,
+        proxy: accesskit_proxy,
     }));
     egui::Context::set_immediate_viewport_renderer({
         let shared = Rc::downgrade(&shared);
@@ -212,6 +223,9 @@ struct Viewport {
     pending_delta: egui::epaint::textures::TexturesDelta,
     /// When the window asked to be painted next, if it did.
     repaint_at: Option<Instant>,
+    /// The window opens hidden and is shown after its first frame is painted, as eframe does, so
+    /// it never shows blank, and AccessKit can attach to it before it shows.
+    show_after_paint: bool,
 }
 
 impl Viewport {
@@ -228,6 +242,7 @@ impl Viewport {
             state: None,
             pending_delta: Default::default(),
             repaint_at: Some(Instant::now()),
+            show_after_paint: false,
         }
     }
 
@@ -246,6 +261,11 @@ struct Shared {
     restore: Option<egui_winit::WindowSettings>,
     /// The main window's last size and place while neither maximized nor fullscreen.
     normal_geometry: Option<egui_winit::WindowGeometry>,
+    /// The restored settings of the main window until it first shows (macOS enters fullscreen
+    /// only then).
+    shown_settings: Option<egui_winit::WindowSettings>,
+    /// For AccessKit (screen readers) to wake the loop.
+    proxy: EventLoopProxy<UserEvent>,
 }
 
 impl Shared {
@@ -272,7 +292,10 @@ impl Shared {
                 let largest = largest_monitor_points(self.ctx.zoom_factor(), event_loop);
                 viewport.builder = viewport.builder.clone().with_inner_size(size.min(largest));
             }
-            let window = match egui_winit::create_window(&self.ctx, event_loop, &viewport.builder) {
+            // Hidden until its first frame is painted (`show_after_paint`) unless it asked to stay hidden.
+            let shows = viewport.builder.visible.unwrap_or(true);
+            let hidden = viewport.builder.clone().with_visible(false);
+            let window = match egui_winit::create_window(&self.ctx, event_loop, &hidden) {
                 Ok(window) => Arc::new(window),
                 Err(error) if id == ViewportId::ROOT => return Err(error.into()),
                 Err(error) => {
@@ -288,7 +311,7 @@ impl Shared {
                     continue;
                 }
             }
-            let state = egui_winit::State::new(
+            let mut state = egui_winit::State::new(
                 self.ctx.clone(),
                 id,
                 event_loop,
@@ -296,6 +319,8 @@ impl Shared {
                 event_loop.system_theme(),
                 self.painter.max_texture_side(),
             );
+            // Screen readers: AccessKit attaches to the window while it is still hidden.
+            state.init_accesskit(event_loop, &window, self.proxy.clone());
             egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, true);
             let commands = std::mem::take(&mut viewport.deferred_commands);
             egui_winit::process_viewport_commands(&self.ctx, &mut viewport.info, commands, &window, &mut viewport.actions);
@@ -303,7 +328,9 @@ impl Shared {
                 && let Some(settings) = self.restore.take()
             {
                 settings.initialize_window(&window);
+                self.shown_settings = Some(settings);
             }
+            viewport.show_after_paint = shows;
             self.by_window.insert(window.id(), id);
             viewport.window = Some(window);
             viewport.state = Some(state);
@@ -348,6 +375,16 @@ impl Shared {
                     _ => true,
                 });
                 self.painter.paint_and_update_textures(id, pixels_per_point, clear, &clipped, &mut viewport.pending_delta, screenshots, &window);
+                if std::mem::take(&mut viewport.show_after_paint) {
+                    let settings = if id == ViewportId::ROOT { self.shown_settings.take() } else { None };
+                    if let Some(settings) = &settings {
+                        settings.before_first_show(&window);
+                    }
+                    window.set_visible(true);
+                    if let Some(settings) = &settings {
+                        settings.after_first_show(&window);
+                    }
+                }
                 for action in viewport.actions.drain(..) {
                     let event = match action {
                         egui_winit::ActionRequested::Cut => Some(egui::Event::Cut),
@@ -610,6 +647,25 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::RunLogicNow => self.run_logic(event_loop),
+            UserEvent::AccessKit(event) => {
+                use egui_winit::accesskit_winit::WindowEvent as Ak;
+                let mut shared = self.shared.borrow_mut();
+                let Some(id) = shared.by_window.get(&event.window_id).copied() else { return };
+                let Some(viewport) = shared.viewports.get_mut(&id) else { return };
+                let Some(state) = viewport.state.as_mut() else { return };
+                match event.window_event {
+                    // The first tree is sent with the next frame, at once (eframe does the same).
+                    Ak::InitialTreeRequested => {
+                        state.egui_ctx().enable_accesskit();
+                        viewport.ask_repaint(Instant::now());
+                    }
+                    Ak::ActionRequested(request) => {
+                        state.on_accesskit_action_request(request);
+                        viewport.ask_repaint(Instant::now());
+                    }
+                    Ak::AccessibilityDeactivated => state.egui_ctx().disable_accesskit(),
+                }
+            }
             UserEvent::Repaint { viewport, when, cumulative_pass_nr } => {
                 let mut shared = self.shared.borrow_mut();
                 if !repaint_still_wanted(shared.ctx.cumulative_pass_nr_for(viewport), cumulative_pass_nr) {

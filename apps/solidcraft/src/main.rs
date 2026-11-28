@@ -2475,6 +2475,12 @@ fn no_window(
             .env(startup::FALLBACK_NOTE_ENV, note)
             .env(startup::RENDERER_ENV, "cpu")
             .env_remove(startup::RETRY_BACKEND_ENV);
+        // The software try also runs eframe's window runner, unless one was asked for: a start
+        // without a safe graphics record (`--control`, no settings folder) gets no safe graphics
+        // mode to bring eframe's back (`own_runner::chosen`).
+        if solidcraft_engine::geom::env::var(own_runner::ENV).is_none() {
+            command.env(format!("{}{}", solidcraft_engine::geom::env::PREFIX, own_runner::ENV), "eframe");
+        }
         match command.status() {
             Ok(status) if status.success() => return Ok(()),
             // The final try showed its own message.

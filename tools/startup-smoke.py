@@ -53,7 +53,9 @@ def run_case(app: str, name: str, extra: dict) -> tuple[bool, str, float]:
         env.pop("SOLIDCRAFT_WINDOW_RUNNER", None)
         env.update(extra)
         start = time.monotonic()
-        proc = subprocess.Popen([app, "--sample", "--control", str(port)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # The app's output goes to a file: a pipe nobody reads would fill and stall it.
+        log = open(root / "app.log", "w")
+        proc = subprocess.Popen([app, "--sample", "--control", str(port)], env=env, stdout=log, stderr=subprocess.STDOUT)
         ok, why, first = False, "", 0.0
         try:
             sock = None
@@ -86,7 +88,8 @@ def run_case(app: str, name: str, extra: dict) -> tuple[bool, str, float]:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-        err = proc.stderr.read() if proc.stderr else ""
+        log.close()
+        err = (root / "app.log").read_text(errors="replace")
         if ok and any(crashes.rglob("report.json")):
             ok, why = False, "a crash report was written"
         if not ok:

@@ -39,8 +39,8 @@ Preferences › Graphics › **Start in safe graphics mode**; it applies to the 
 
 ## The window misbehaves after an update (window runner)
 
-SolidCraft now runs its window on its own window runner, which lets it keep pop-out
-windows smooth and recover from graphics problems. Safe graphics mode uses the earlier runner. If
+SolidCraft now runs its window on its own window runner, which keeps pop-out windows smooth.
+Safe graphics mode, and the software renderer it falls back to, use the earlier runner. If
 the window misbehaves in a way it didn't before (a key or text input that no longer works, a
 pop-out window, the title bar, the window's size or place), start SolidCraft with
 `SOLIDCRAFT_WINDOW_RUNNER=eframe` to run the earlier runner, and please report what you saw:

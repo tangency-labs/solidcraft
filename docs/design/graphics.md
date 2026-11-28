@@ -292,7 +292,8 @@ is cheaper and good enough.
 
 Our own runner runs the window by default (owner, 2026-11-28). eframe's still runs it when
 `SOLIDCRAFT_WINDOW_RUNNER=eframe` is set, and in safe graphics mode (asked for, or after a failed
-start), so a start our runner can't make still has a way in (`own_runner::chosen`).
+start), so a start our runner can't make still has a way in (`own_runner::chosen`); the software
+renderer's retry after a failed window runs eframe's too.
 
 - **Buys** device recovery in process (3.6), which stock eframe can't do, pop-out windows that
   don't halve the main window's frame rate, and the blur through our own hook. It also lets the
@@ -301,8 +302,9 @@ start), so a start our runner can't make still has a way in (`own_runner::chosen
 - **Checked before:** startup on Windows, macOS and Linux on both runners
   (`tools/windows-startup-smoke.ps1`, `tools/startup-smoke.py`), the window-handle uses
   ([#23748](https://github.com/tangency-labs/solidcraft/pull/23748)), the first window size
-  ([#23766](https://github.com/tangency-labs/solidcraft/pull/23766)), and first-frame and frame
-  times on an integrated GPU, all equal to eframe's.
+  ([#23766](https://github.com/tangency-labs/solidcraft/pull/23766)), and first-frame and UI
+  frame times: within eframe's on Linux, macOS, an AMD integrated GPU and Windows' software
+  renderer.
 - It reaches everyone through a prerelease first, so testers see it before the release does.
 
 ### 5.3 Upstream issues to file or track
