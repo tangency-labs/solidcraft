@@ -48,7 +48,7 @@
 //! See `plan/upstream-issues/WR-469--make-edge-in-face-vertex-tolerance-gap.md`.
 //! Not upstream (#21368): that step widens no vertex past the width Test #82 refuses whatever its
 //! ball clears (`GROWTH_PAST_RATIO` times the size ratio times the body's tolerance), so a merge
-//! whose ends would need such a tolerance is refused with
+//! whose own end would need such a tolerance is refused with
 //! [`TopologyFailure::VertexToleranceTooWide`] before the edge record is made, naming the vertex
 //! and the tolerance it would need.
 //! Not upstream (WR-527, #1527): on two planes, `MakeEdgeInFaceWithVU` leaves an inner loop whose
@@ -1604,11 +1604,17 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
     // Not upstream (#21368): the step below grows each end vertex's tolerance to twice the
     // farthest gap at it. Past the width Test #82 refuses whatever the ball clears, a tolerance
     // no longer covers a rounding or intersection gap but a misplaced edge end, so refuse the
-    // merge before any record is made rather than widen the vertex past it. A merge that would
-    // not widen the vertex does not refuse here: the step only grows.
+    // merge before any record is made rather than widen the vertex past it. What the merge itself
+    // adds is its own end's gap: an edge end already at the vertex may lie farther, but that is
+    // not this merge's to widen for (the vertex already carries what that end needs, and the step
+    // only grows), so only the new end's gap is bounded here. A merge that would not widen the
+    // vertex does not refuse here either: the step only grows.
     let widest = super::validation::widest_vertex_tolerance(b);
     for (vertex, t) in [(start_vertex, t_start), (end_vertex, t_end)] {
-        let needed = merge_vertex_tolerance(k, b, &curve, t, vertex)?;
+        let end_gap = curve
+            .evaluate_point(k, t)?
+            .distance(vertex::point(b, vertex)?);
+        let needed = 2.0 * end_gap;
         if needed > widest && needed > vertex::tolerance(b, vertex)? {
             return Err(Failure::new(
                 OP,

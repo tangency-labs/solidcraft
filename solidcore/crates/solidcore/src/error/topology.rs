@@ -954,8 +954,8 @@ pub enum TopologyFailure {
     /// is refused rather than the vertex widened past it. [`ErrorKind::NotWithinTolerance`]; not
     /// upstream (#21368).
     VertexToleranceTooWide {
-        /// The tolerance the merge would have to set: twice the farthest gap from the vertex to
-        /// its edge ends.
+        /// The tolerance the merge's own end would have to set: twice the gap from the vertex to
+        /// the end of the edge being made.
         needed: f64,
         /// The widest tolerance the validity rules accept without a clearance proof.
         limit: f64,
