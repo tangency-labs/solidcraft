@@ -852,10 +852,25 @@ mod tests {
         // rasterizers share state), so the loss is made in a child run of this test alone.
         const CHILD: &str = "DEVICE_LOSS_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let Ok(exe) = std::env::current_exe() else { return };
+            let exe = std::env::current_exe().expect("the test binary's own path, to run the loss in a child");
             let name = "capture::tests::a_device_lost_after_a_picture_is_submitted_is_an_error_not_a_panic";
-            let out = std::process::Command::new(exe).env(CHILD, "1").args(["--exact", name, "--nocapture", "--test-threads=1"]).output();
-            let out = out.unwrap();
+            let mut child = std::process::Command::new(exe)
+                .env(CHILD, "1")
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("the child run of this test starts");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while child.try_wait().expect("the child run's state").is_none() {
+                if std::time::Instant::now() > deadline {
+                    child.kill().expect("a child run past its deadline is killed");
+                    let _ = child.wait();
+                    panic!("the child run of this test did not finish in 120 s");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let out = child.wait_with_output().expect("the child run's output");
             let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             assert!(out.status.success() && said.contains("1 passed"), "{said}");
             return;
