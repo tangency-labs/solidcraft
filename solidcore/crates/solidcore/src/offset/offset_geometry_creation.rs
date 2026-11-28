@@ -3056,11 +3056,15 @@ fn between_faces<O: ClassObject + SolutionObject>(
 /// `g1^2 / (2 |g2|)` from the surface. Within `tol` that is a touch: a curve exact to `tol`
 /// that touches the surface meets it twice, close together, wherever the error leaves it.
 ///
-/// Not upstream (solidcraft#22787): the depth is measured, not taken from the model. The
-/// model puts the deepest point at `s = -g1 / g2`; the curve's point there (on its natural
-/// interval) is dropped onto the surface over `domain`, from `uv`, and its distance is the
-/// depth. The model's own value is off by its third-order terms, about `g1^2` of it (3.6e-6
-/// of a lens 1e-5 deep), and that decided a dip at the tolerance either way. "Within" is read
+/// Not upstream (solidcraft#22787): the depth is measured where it can be, not taken from the
+/// model. The model puts the deepest point at `s = -g1 / g2`; the curve's point there (on its
+/// natural interval) is dropped onto the surface over `domain`, from `uv`, and where it drops
+/// square onto it (within `tol` of its normal there), its height on the side the curve dips
+/// to is the depth. The model's own value is off by its third-order terms (3.6e-6 of a lens
+/// 1e-5 deep, a boss's offset wall against its side's), and that decided a dip at the
+/// tolerance either way. Where the point does not drop square (it falls past the surface's
+/// extension: curves that bend apart barely, the model's deepest point far off), the model's
+/// value stands. "Within" is read
 /// as every contact site reads it ([`within_contact_tol`]), so a dip of exactly `tol` is a
 /// touch: a boss overhanging its face's edge by the contact tolerance joins with one touching
 /// vertex there, and the offsets of its wall and of the side dip into each other by that much.
@@ -3068,8 +3072,7 @@ fn between_faces<O: ClassObject + SolutionObject>(
 /// # Errors
 ///
 /// [`OffsetFailure::CrossingUndecided`] where the curve stops or the surface is singular (no
-/// tangent plane), or the deepest point does not drop onto the surface; those of the
-/// evaluations and of the drop.
+/// tangent plane); those of the evaluations and of the drop.
 fn passes_through(
     k: &Kernel,
     curve: &Curve,
@@ -3126,7 +3129,12 @@ fn passes_through(
     if g2 == 0.0 {
         return Ok(true);
     }
-    // the deepest point, `s = -g1 / g2` along the curve, on the curve
+    // the deepest point, `s = -g1 / g2` along the curve, on the curve, dropped onto the
+    // surface: where it drops square onto it (along the normal at its foot, within `tol`),
+    // its height there on the side the curve dips to is the depth; where it does not (a curve
+    // and surface that bend apart so little that the model puts the deepest point past the
+    // surface's extension, its drop landing on the side of the domain), nothing measures it
+    // and the model's value stands
     let ivl = curve.natural_interval();
     let t_dip = (t - g1 / (g2 * speed2.sqrt()))
         .max(ivl.min())
@@ -3141,11 +3149,19 @@ fn passes_through(
             ..DropPointOptions::default()
         },
     )?;
-    if !dropped.success {
-        return Err(undecided());
+    let mut depth = g1 * g1 / (2.0 * g2.abs());
+    if dropped.success {
+        let foot = surface.evaluate_point(k, dropped.result_uv)?;
+        let normal = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
+        let away = dip - foot;
+        let height = away.dot(normal);
+        if (away - normal * height).length() <= tol {
+            // the dip lies on the side `-g2` points to along the crossing's normal
+            depth = (-g2.signum() * away.dot(n)).max(0.0);
+        }
     }
     let size = pv.first().ok_or_else(short)?.max_dimension();
-    Ok(!within_contact_tol(dropped.gap, tol, size))
+    Ok(!within_contact_tol(depth, tol, size))
 }
 
 /// The offset geometry creator (`SmOffsetGeometryCreation`).

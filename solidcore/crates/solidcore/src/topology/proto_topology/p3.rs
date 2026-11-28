@@ -477,11 +477,18 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // of the two crossings `2√(2δ r1 r2 / (r1 ± r2))` apart, is that touching point.
         // Not upstream (solidcraft#22787): the same holds where the curve is the edge one of
         // the two points lies on (a wire or lamina edge's own curve against the other B-rep,
-        // `intersect_wire_lamina_edges`): the point is that edge's crossing of the other.
-        if crossing.is_none_or(|(curve, _)| {
-            on_edge_curve(geometry, pc1, curve) || on_edge_curve(geometry, pc2, curve)
-        }) {
-            touch_of_edges(k, geometry, pc1, pc2)?;
+        // `intersect_wire_lamina_edges`): the point is that edge's crossing of the other,
+        // and two edges that overlap past touching by the contact rule touch there. The
+        // touch a surface intersection placed beside a corner (`meeting_beside`) is no
+        // reading of such a crossing: the edge's own curve fixed it.
+        match crossing {
+            None => touch_of_edges(k, geometry, pc1, pc2, true)?,
+            Some((curve, _))
+                if on_edge_curve(geometry, pc1, curve) || on_edge_curve(geometry, pc2, curve) =>
+            {
+                touch_of_edges(k, geometry, pc1, pc2, false)?;
+            }
+            Some(_) => {}
         }
 
         // sm_FindPositionFromPCs (status ignored upstream, the position staying SM_UNDEF
@@ -3407,8 +3414,9 @@ fn on_edge_curve<O: ClassObject>(
 /// takes for touching (`circle_coplanar_circle_intersect_in_contact` at `contact_tol_3d`,
 /// as the edge/curve intersections of the boolean read them), or (#15049) a circle and a
 /// line in its plane a hair inside it ([`line_touch`]) or meeting it at one point near which
-/// the surface intersection put its touch ([`meeting_beside`]), and the touching point lies
-/// on both edges within their intersection tolerance. Any other pair is left as it is.
+/// the surface intersection put its touch ([`meeting_beside`], only with `beside`: a point
+/// with no curve through it), and the touching point lies on both edges within their
+/// intersection tolerance. Any other pair is left as it is.
 ///
 /// # Errors
 ///
@@ -3418,6 +3426,7 @@ fn touch_of_edges<O: ClassObject>(
     geometry: &impl ClassGeometry<O>,
     pc1: &mut PointClassification<O>,
     pc2: &mut PointClassification<O>,
+    beside: bool,
 ) -> Result<()> {
     if pc1.point_class() != PointClassType::Edge || pc2.point_class() != PointClassType::Edge {
         return Ok(());
@@ -3470,6 +3479,7 @@ fn touch_of_edges<O: ClassObject>(
         (CurveKind::Ellipse(c), CurveKind::Line(l)) if c.is_circle() => {
             match line_touch(k, (curve1, c, &ivl1), (l, &ivl2), tol)? {
                 Some(p) => p,
+                None if !beside => return Ok(()),
                 None => match meeting_beside(
                     k,
                     geometry,
@@ -3486,6 +3496,7 @@ fn touch_of_edges<O: ClassObject>(
         (CurveKind::Line(l), CurveKind::Ellipse(c)) if c.is_circle() => {
             match line_touch(k, (curve2, c, &ivl2), (l, &ivl1), tol)? {
                 Some(p) => p,
+                None if !beside => return Ok(()),
                 None => match meeting_beside(
                     k,
                     geometry,

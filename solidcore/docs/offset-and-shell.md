@@ -371,7 +371,8 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   square root of its residual along the curve. A cut within 5° of tangent counts only where
   the curve passes through the neighbour's offset by more than the face's tolerance
   (`passes_through`): the curve's second-order model locates the deepest point, the depth is
-  that point's distance from the offset, and the contact rule reads it (`within_contact_tol`,
+  that point's height under the offset where it drops square onto it (the model's own value
+  where it falls past the offset's extension), and the contact rule reads it (`within_contact_tol`,
   [booleans.md](booleans.md) §6). A boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
