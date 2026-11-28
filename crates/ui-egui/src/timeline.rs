@@ -728,7 +728,7 @@ pub(crate) fn result_index(results: &[solidcraft_engine::doc::FeatureResult]) ->
 pub(crate) fn status_tip(name: &str, ty: &str, error: Option<&str>, warning: Option<&str>) -> StatusTip {
     let line = |key: &str, message: &str| solidcraft_ui_text::format(key, &[("message", &crate::i18n::tr_diagnostic(message))]);
     StatusTip {
-        head: format!("{name}  ({ty})"),
+        head: format!("{}  ({ty})", crate::i18n::tr_default_name(name)),
         error: error.map(|error| line("timeline.feature_error", error)),
         warning: warning.map(|warning| line("timeline.feature_warning", warning)),
         tail: String::new(),

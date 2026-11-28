@@ -1641,10 +1641,11 @@ mod web {
                             install_viewport(&mut app, rs);
                         }
                         if launch.open.is_none() && crate::query_flag(&query(), "sample") {
-                            if let Err(e) = app.session.run_script(&solidcraft_engine::sample::script()) {
+                            let (name, script) = solidcraft_ui_egui::home::sample_plate(&app.preferences.language);
+                            if let Err(e) = app.session.run_script(&script) {
                                 app.set_status(format!("sample: {e}"), true);
                             }
-                            app.session.doc_mut().name = "Sample Plate".into();
+                            app.session.doc_mut().name = name;
                             app.session.mark_saved();
                         }
                         if launch.open.is_none() && !crate::query_flag(&query(), "sample") {

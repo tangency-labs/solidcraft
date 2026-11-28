@@ -1,0 +1,34 @@
+{
+  "en": {
+    "Fillet": "Fillet",
+    "FILLET": "FILLET"
+  },
+  "ar": {
+    "Fillet": "تقويس",
+    "FILLET": "تقويس"
+  },
+  "de": {
+    "Fillet": "Abrundung",
+    "FILLET": "ABRUNDUNG"
+  },
+  "he": {
+    "Fillet": "עיגול פינה",
+    "FILLET": "עיגול פינה"
+  },
+  "ja": {
+    "Fillet": "フィレット",
+    "FILLET": "フィレット"
+  },
+  "ko": {
+    "Fillet": "필렛",
+    "FILLET": "필렛"
+  },
+  "vi": {
+    "Fillet": "Bo tròn mép",
+    "FILLET": "BO TRÒN"
+  },
+  "zh": {
+    "Fillet": "圆角",
+    "FILLET": "圆角"
+  }
+}

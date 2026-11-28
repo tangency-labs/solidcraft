@@ -457,8 +457,9 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
     let mut s = Session::default();
     let built = match sample {
         Some(i) => solidcraft_engine::sample::samples().get(i).is_some_and(|smp| {
-            let ok = s.run_script(&(smp.script)()).is_ok();
-            s.doc_mut().name = smp.name.to_string();
+            let (name, script) = localized_sample(smp.name, (smp.script)());
+            let ok = s.run_script(&script).is_ok();
+            s.doc_mut().name = name;
             s.undo.clear();
             s.mark_saved();
             ok
@@ -517,7 +518,9 @@ fn start_jobs(h: &mut HomeState) {
     let keys = std::mem::take(&mut h.queued);
     let (tx, rx) = std::sync::mpsc::channel();
     let stop = h.stop.clone();
+    let language = solidcraft_ui_text::language();
     let spawned = std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
+        let _language = solidcraft_ui_text::scope(language);
         let Some(cold) = read_then_sweep(keys, &tx, clean_old_pictures) else { return };
         for k in cold {
             if stop.is_cancelled() {
@@ -542,9 +545,11 @@ fn start_sample(h: &mut HomeState) {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let stop = h.stop.clone();
+    let language = solidcraft_ui_text::language();
     if std::thread::Builder::new()
         .name("selected-sample".into())
         .spawn(move || {
+            let _language = solidcraft_ui_text::scope(language);
             let made = make_watched(&format!("sample:{i}"), &stop);
             let _ = tx.send(made);
         })
@@ -652,6 +657,49 @@ fn want(h: &mut HomeState, key: &str) {
         h.queued.push(key.to_string());
         h.thumbs.insert(key.to_string(), None);
     }
+}
+
+/// The Sample Plate's design names (and a parameter's comment) with their message ids.
+const SAMPLE_PLATE_NAMES: &[(&str, &str)] = &[
+    ("Base", "sample.plate.base"),
+    ("Boss", "sample.plate.boss"),
+    ("Bore", "sample.plate.bore"),
+    ("Holes", "sample.plate.holes"),
+    ("Plate", "sample.plate.body"),
+    ("plate width", "sample.plate.width_comment"),
+];
+
+/// A built-in sample's design name and script in this thread's language. The Sample Plate is built
+/// with translated names; from then on they are the design's own, shown as stored. Other samples
+/// are returned as they are.
+fn localized_sample(name: &str, mut script: serde_json::Value) -> (String, serde_json::Value) {
+    if name != "Sample Plate" {
+        return (name.to_string(), script);
+    }
+    // The stored order of the text, not the display order: these become design data.
+    let messages = solidcraft_ui_text::locale().catalog().messages();
+    if let Some(commands) = script.get_mut("commands").and_then(serde_json::Value::as_array_mut) {
+        for command in commands {
+            for key in ["name", "body_name", "comment"] {
+                let Some(value) = command.get_mut("params").and_then(|params| params.get_mut(key)) else { continue };
+                let translated = value
+                    .as_str()
+                    .and_then(|text| SAMPLE_PLATE_NAMES.iter().find(|(english, _)| *english == text))
+                    .and_then(|(_, id)| messages.get(*id));
+                if let Some(translated) = translated {
+                    *value = serde_json::Value::String(translated.clone());
+                }
+            }
+        }
+    }
+    (messages.get("sample.plate.name").map_or_else(|| name.to_string(), Clone::clone), script)
+}
+
+/// The Sample Plate as a host's `--sample` opens it: its design name and script in `language`
+/// (the language preference).
+pub fn sample_plate(language: &str) -> (String, serde_json::Value) {
+    let _language = solidcraft_ui_text::scope(language);
+    localized_sample("Sample Plate", solidcraft_engine::sample::script())
 }
 
 /// Open a built-in sample (a copy of the design made for its picture).

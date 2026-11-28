@@ -126,7 +126,7 @@ pub trait LocaleNames {
 }
 
 /// The default names SolidCraft gives (`Untitled` for a new design, `Sketch1`, `Body2`,
-/// `Component3`), translated.
+/// `Component3`, a feature's `Extrude1`), translated.
 fn default_name(locale: Locale, text: &str) -> Option<String> {
     if text == "Untitled" {
         return Some(locale.text("ui.untitled").to_string());
@@ -139,7 +139,12 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
             return Some(locale.format(id, &[("number", number)]));
         }
     }
-    None
+    // A feature's default name is its kind's base name and a number (`Fillet2`), where the
+    // catalogs have a `feature_name.<base name>` entry.
+    let base = text.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = text.get(base.len()..).filter(|number| !number.is_empty() && !base.is_empty())?;
+    let id = format!("feature_name.{base}");
+    (locale.text(&id) != id).then(|| locale.format(&id, &[("number", number)]))
 }
 
 /// A revolve can report the same axis hint in a command error or a timeline diagnostic.
@@ -246,6 +251,11 @@ pub fn tr_dyn(text: &str) -> String {
 }
 pub fn tr_name(text: &str) -> String {
     solidcraft_ui_text::locale().given_name(text)
+}
+/// A default name translated, any other name exactly as stored (not reordered for display), for
+/// text that can also be copied.
+pub fn tr_default_name(text: &str) -> String {
+    default_name(solidcraft_ui_text::locale(), text).unwrap_or_else(|| text.to_string())
 }
 pub fn tr_diagnostic(text: &str) -> String {
     solidcraft_ui_text::locale().diagnostic(text)
@@ -1476,6 +1486,37 @@ mod tests {
         assert_eq!(de.given_name("Fillet"), "Fillet");
         assert_eq!(de.given_name("Sketch3"), de.dynamic("Sketch3"));
         assert_ne!(de.given_name("Sketch3"), "Sketch3");
+    }
+
+    #[test]
+    fn default_feature_names_are_translated_and_given_names_are_not() {
+        install();
+        let de = Locale::for_language("de");
+        assert_eq!(de.given_name("Extrude1"), "Extrusion1");
+        assert_eq!(de.given_name("Fillet12"), "Abrundung12");
+        assert_eq!(de.given_name("RectangularPattern2"), "Rechteckmuster2");
+        assert_eq!(de.dynamic("Hole3"), "Loch3");
+        for name in ["Extrude", "Extrude 1", "MyExtrude1", "42", "Fillet1a"] {
+            assert_eq!(de.given_name(name), name);
+        }
+        assert_eq!(Locale::for_language("en").given_name("Extrude1"), "Extrude1");
+        assert_eq!(Locale::for_language("es").given_name("Extrude1"), "Extrude1", "no entry: shown as stored");
+        // Every name the engine can give has its entry.
+        let missing: Vec<&str> = ["Extrude", "Revolve", "Fillet", "Chamfer", "Hole", "Shell", "Box", "Plane", "Shaft Spline", "CapturePosition"]
+            .into_iter()
+            .filter(|base| !ENGLISH.messages().contains_key(&format!("feature_name.{base}")))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn the_edge_fillet_is_not_named_like_the_fillet_weld() {
+        install();
+        let de = Locale::for_language("de");
+        assert_eq!(de.command("solid.fillet", "Fillet"), "Abrundung");
+        assert_eq!(de.command("sketch.fillet", "Fillet"), "Abrundung");
+        assert_eq!(de.label("FILLET"), "ABRUNDUNG");
+        assert_eq!(de.text("ui.weld.type.fillet"), "Kehlnaht");
     }
 
     #[test]

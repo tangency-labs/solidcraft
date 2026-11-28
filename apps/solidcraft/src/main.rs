@@ -2191,10 +2191,11 @@ fn main() -> eframe::Result {
                 solidcraft_engine::crash::phase("design");
                 let app = &mut a.solve;
                 if sample {
-                    if let Err(e) = app.session.run_script(&solidcraft_engine::sample::script()) {
+                    let (name, script) = solidcraft_ui_egui::home::sample_plate(&app.preferences.language);
+                    if let Err(e) = app.session.run_script(&script) {
                         app.set_status(format!("sample: {e}"), true);
                     }
-                    app.session.doc_mut().name = "Sample Plate".into();
+                    app.session.doc_mut().name = name;
                     app.session.mark_saved();
                     app.session.undo.clear();
                     // Built straight into the session, so nothing asked for a fit: frame it at the
