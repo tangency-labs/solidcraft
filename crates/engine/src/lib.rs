@@ -3003,9 +3003,7 @@ impl Session {
                     if *slot != name && !requested_is_taken {
                         // Record only a request actually replaced by this pin pass. The
                         // spelling of a stored name alone says nothing about who chose it.
-                        if !matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })
-                            && solidcraft_doc::disambiguated_body_name_base(name) == Some(slot.as_str())
-                        {
+                        if !matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }) && !slot.is_empty() {
                             if requested.len() <= index {
                                 requested.resize(index + 1, String::new());
                             }

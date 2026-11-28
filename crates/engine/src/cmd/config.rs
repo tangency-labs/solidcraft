@@ -836,16 +836,19 @@ mod tests {
             run(&mut s, "config.row", json!({"name": "Second only", "values": {"suppress:First": true, "suppress:Second": false}}));
             run(&mut s, "config.activate", json!({"row": "Both"}));
         }
-        assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Nut (2)"]);
+        // new_name cannot use the held Nut slot (k=0 < body_names.len()), so it
+        // numbers a Body instead. Nut did not advance the counter; Body1 is free
+        // and unreserved, hence the second coexisting box gets Body1.
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Body1"]);
         run(
             &mut s,
             "solid.cylinder",
-            json!({"name": "Bore", "diameter": 2, "height": 12, "base": [25, 5, -1], "axis": "Z", "operation": "cut", "targets": ["Nut (2)"]}),
+            json!({"name": "Bore", "diameter": 2, "height": 12, "base": [25, 5, -1], "axis": "Z", "operation": "cut", "targets": ["Body1"]}),
         );
         run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-        assert!(s.model.state().body("Nut (2)").is_some());
-        assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Nut (2)"]);
+        assert!(s.model.state().body("Body1").is_some());
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Body1"]);
         let bore = s.doc.features.iter().find(|f| f.name == "Bore").unwrap();
         let result = s.model.result(bore.id).unwrap();
         assert!(!result.skipped && result.error.is_none());
@@ -873,11 +876,11 @@ mod tests {
         run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
         run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
         run(&mut s, "config.row", json!({"name": "Variant", "values": {"suppress:First": false, "suppress:Second": false}}));
-        assert!(s.model.state().body("Nut (2)").is_some());
+        assert!(s.model.state().body("Body1").is_some());
         run(&mut s, "config.row", json!({"name": "Variant", "values": {"suppress:First": true, "suppress:Second": false}}));
         assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Nut"]);
         assert!(s.model.state().body("Nut").is_some());
-        assert!(s.model.state().body("Nut (2)").is_none());
+        assert!(s.model.state().body("Body1").is_none());
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
     }
 
@@ -937,7 +940,7 @@ mod tests {
             json!({"name": "Second", "body_name": "Nut", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}),
         );
         let second = s.doc.features.iter().find(|f| f.name == "Second").unwrap();
-        assert_eq!(second.body_names, vec!["Nut (2)"]);
+        assert_eq!(second.body_names, vec!["Body1"]);
         assert_eq!(second.requested_body_names, vec!["Nut"]);
         let saved = s.doc.to_json();
         let mut s = Session::new(solidcraft_doc::format::read(&saved).unwrap());
@@ -951,14 +954,14 @@ mod tests {
         assert_eq!(second.body_names, vec!["Nut"]);
         assert!(second.requested_body_names.is_empty());
         assert!(s.model.state().body("Nut").is_some());
-        assert!(s.model.state().body("Nut (2)").is_none());
+        assert!(s.model.state().body("Body1").is_none());
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
     }
 
     #[test]
     fn explicit_body_name_changes_clear_a_recorded_pin_request() {
         for (command, params) in [
-            ("body.rename", json!({"body": "Nut (2)", "name": "Chosen"})),
+            ("body.rename", json!({"body": "Body1", "name": "Chosen"})),
             ("timeline.edit", json!({"feature": "Second", "set": {"body_names": ["Nut (2)"]}})),
             (
                 "timeline.redefine",
