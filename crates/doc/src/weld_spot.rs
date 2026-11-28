@@ -198,7 +198,8 @@ pub enum MarkFaces {
 }
 
 /// The marks of a [`SpotStyle`]: three zones on an outer face, a core out to diameter `core`, a
-/// band out to `band` and an edge out to `edge` (fractions of `d`, `0 < core < band < edge`).
+/// band out to `band` and an edge out to `edge` (fractions of `d`, `0 < core < band <= edge`; an
+/// edge no wider than the band, as [`SpotStyle::within`] can leave it, is not drawn).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpotMarks {
     pub core: f64,
@@ -301,6 +302,20 @@ pub enum SpotLook {
     Dent,
 }
 
+impl SpotStyle {
+    /// This style for a spot of `diameter` on a site with `room` to the faces' edges
+    /// ([`SpotSite::room`]): the marks' edge zone held to that room, so it is drawn on the faces;
+    /// left no wider than the band, it is not drawn. The core and the band, the weld's own size,
+    /// are never changed: [`spot_site`] has checked that they fit.
+    #[must_use]
+    pub fn within(self, diameter: f64, room: f64) -> Self {
+        let Some(m) = self.marks else {
+            return self;
+        };
+        Self { marks: Some(SpotMarks { edge: m.edge.min(2.0 * room / diameter).max(m.band), ..m }), ..self }
+    }
+}
+
 impl SpotLook {
     /// Every look, in the order a weld tool lists them.
     pub const ALL: [Self; 6] = [Self::Marks, Self::Ball, Self::MarksSmallBall, Self::MarksThinPin, Self::MarksPinConcaveEnds, Self::Dent];
@@ -384,8 +399,14 @@ fn checked_layout(spot: &SpotWeld) -> Result<(Layout, f64)> {
     if spot.style.ball.is_some() && spot.thicknesses.len() > 2 {
         return bad("a spot ball on more than two sheets");
     }
-    let layout = Layout::of(spot, first, last);
+    let mut layout = Layout::of(spot, first, last);
     let tol = profiles::zone_tolerance()?;
+    // an edge zone narrower than the zone tolerance (held to a site's room) is not drawn
+    if let Some(zones) = &mut layout.zones
+        && zones[2] - zones[1] < tol
+    {
+        zones[2] = zones[1];
+    }
     check_sizes(spot, &layout, tol)?;
     Ok((layout, tol))
 }
@@ -396,7 +417,7 @@ fn check_style(style: &SpotStyle) -> Result<()> {
         return bad("a spot style with no marks, ball or pin");
     }
     if let Some(m) = style.marks {
-        if !(positive(m.core) && positive(m.band) && positive(m.edge)) || m.core >= m.band || m.band >= m.edge {
+        if !(positive(m.core) && positive(m.band) && positive(m.edge)) || m.core >= m.band || m.band > m.edge {
             return bad("spot marks whose diameters are not positive and increasing");
         }
         match m.top {
@@ -480,7 +501,10 @@ impl Layout {
     fn lengths(&self) -> Vec<f64> {
         let mut out = vec![self.t_u, self.t_l, self.thinnest];
         if let Some([core, band, edge]) = self.zones {
-            out.extend([core, band - core, edge - band, edge]);
+            out.extend([core, band - core, edge]);
+            if edge > band {
+                out.push(edge - band);
+            }
         }
         match self.top {
             Some(Top::Flat(h)) => out.push(h),
@@ -548,6 +572,10 @@ fn local_pieces(layout: &Layout, tol: f64, place: &affine::Matrix) -> Result<Vec
             };
             for (i, zone) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().enumerate() {
                 let (inner, outer) = (radii[i], radii[i + 1]);
+                // an edge zone held to the band's width (no room past it) is not drawn
+                if outer <= inner {
+                    continue;
+                }
                 let mut curves = vec![line((inner, face), (outer, face))];
                 match &dish {
                     Some(dish) => {
@@ -656,6 +684,10 @@ pub struct SpotSite {
     pub normal: [f64; 3],
     /// The sheets in stack order along `normal`, the picked one first.
     pub sheets: Vec<SpotSheet>,
+    /// How far the spot's line lies from the nearest edge of every face it crosses: at least half
+    /// the diameter. The marks' edge zone is held to it ([`SpotStyle::within`]) so it stays on the
+    /// faces. Infinite when no face has an edge.
+    pub room: f64,
 }
 
 /// The site of a spot of `diameter` picked at `point` on record face `face` of sheet `picked`, the
@@ -705,7 +737,7 @@ pub fn spot_site(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], 
     if let Some((room, sheet, face)) = tightest.filter(|(room, ..)| 2.0 * room < diameter) {
         return Err(SpotRefusal::PastFaceEdge { sheet, face, diameter, fits: 2.0 * room });
     }
-    Ok(site_of(point, normal, crossed))
+    Ok(site_of(point, normal, crossed, tightest.map_or(f64::INFINITY, |(room, ..)| room)))
 }
 
 /// The picked sheet, after the input checks [`spot_site`] and [`spot_site_curved`] share.
@@ -774,9 +806,11 @@ fn crossed_sheets(
     Ok(crossed)
 }
 
-/// The site of the line from `point` along `normal` through the sheets `crossed`.
-fn site_of(point: [f64; 3], normal: [f64; 3], crossed: Vec<(usize, FaceHit, FaceHit)>) -> SpotSite {
+/// The site of the line from `point` along `normal` through the sheets `crossed`, `room` from the
+/// line to the nearest edge of a face it crosses.
+fn site_of(point: [f64; 3], normal: [f64; 3], crossed: Vec<(usize, FaceHit, FaceHit)>, room: f64) -> SpotSite {
     SpotSite {
+        room,
         // where the line leaves the picked sheet
         at: crossed.first().map_or(point, |(_, _, far)| far.point),
         normal,
@@ -792,7 +826,8 @@ fn site_of(point: [f64; 3], normal: [f64; 3], crossed: Vec<(usize, FaceHit, Face
 /// normal at the point, and in place of "flat and square" every face crossed single-valued over
 /// the spot's footprint (the faces within half the diameter of the line, each plane square to the
 /// line meeting it once), its edges at least half the diameter from the line itself (not from the
-/// point where it crosses the face). On flat, square sheets it is [`spot_site`]'s site.
+/// point where it crosses the face); its room is measured to the line too. On flat, square
+/// sheets it is [`spot_site`]'s site.
 ///
 /// # Errors
 /// [`spot_site`]'s, with [`SpotRefusal::FaceNotSingleValued`] in place of
@@ -846,7 +881,7 @@ pub fn spot_site_curved(sheets: &[&Body], picked: usize, face: usize, point: [f6
         let fits = (proved > 0.0).then_some(2.0 * proved.min(tightest.map_or(f64::INFINITY, |(room, ..)| room)));
         return Err(SpotRefusal::FaceNotSingleValued { sheet, face, diameter, fits });
     }
-    Ok(site_of(point, normal, crossed))
+    Ok(site_of(point, normal, crossed, tightest.map_or(f64::INFINITY, |(room, ..)| room)))
 }
 
 /// How many times [`largest_that`] tries a size: the diameter it names is then within `1 / 4096` of
@@ -1004,6 +1039,10 @@ pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: Spo
             let radii = [0.0, zones[0], zones[1], zones[2]];
             for (i, zone) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().enumerate() {
                 let (inner, outer) = (radii[i], radii[i + 1]);
+                // an edge zone held to the band's width (no room past it) is not drawn
+                if outer <= inner {
+                    continue;
+                }
                 let Some(mut body) = boolean(&slab, &column(p, out, outer, reach)?, BoolOp::Intersect)? else {
                     return bad("a spot mark zone that came out empty");
                 };
