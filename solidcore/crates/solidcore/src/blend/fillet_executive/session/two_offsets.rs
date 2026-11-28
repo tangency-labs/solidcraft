@@ -1502,6 +1502,81 @@ mod tests {
             ball_rim_chamfered_by_setbacks_1_and_1(10.0, 5.0, 632.563_292_709_4, true, true);
         }
 
+        /// A pocket's rim turning a reflex corner of its top (#13710, the sloped basins' rims): the
+        /// block [0, 100] x [0, 60] x [0, 30] less the pocket x < 80, y > 4, z > 10, so its top
+        /// face is the L of y < 4 and x > 80, 270 degrees round the corner (80, 4, 30). Its two
+        /// rim edges there, y = 4 from x = 0 and x = 80 to y = 60, both chamfered by setbacks 2
+        /// and 2, mitre at the corner. In closed form each chamfer is the plane through its
+        /// edge 2 back along the top and 2 down the wall, z = 32 - y and z = x - 52. They meet
+        /// on the line x + y = 84, and the rails cross on the top at (82, 2, 30), on the L.
+        /// The mirrors of the feet's lines across the edges, y = 6 and x = 78, cross in the
+        /// pocket at (78, 6, 30), which the midpoint of the edges' points 2 d from the corner
+        /// guessed: there the rail crossing's solve found the mirrors' crossing, and the
+        /// trace refused it as `SetbackFootMirrored`. The solid loses z > max(32 - y, x - 52)
+        /// over the L: the strip y in (2, 4] up to x = 82 holds the integral of min(y - 2,
+        /// 82 - x), 82 * 2 - 4/3, and the strip x in [80, 82), y in (4, 60] holds 56 * 2. From
+        /// 100 * 60 * 30 - 80 * 56 * 20 = 90400 that leaves 90400 - 824/3 = 90125.3333333.
+        #[test]
+        fn a_pocket_rim_round_a_reflex_corner_chamfered_by_setbacks_crosses_on_its_face() {
+            let mut k = fixed_kernel();
+            let block = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                100.0,
+                60.0,
+                30.0,
+            )
+            .unwrap();
+            let pocket = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(-1.0, 4.0, 10.0),
+                81.0,
+                57.0,
+                30.0,
+            )
+            .unwrap();
+            let mut b =
+                crate::boolean::api_brep::boolean_difference(&mut k, block, pocket).unwrap();
+            assert!(closed(&b));
+            let on_top = |q: &Point3| (q.z - 30.0).abs() < 1e-9;
+            let rim: Vec<EdgeId> = crate::topology::brep::p1::edges(&b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&e| {
+                    let at = along_edge(&k, &b, e);
+                    at.iter().all(on_top)
+                        && (at.iter().all(|q| (q.y - 4.0).abs() < 1e-9 && q.x < 80.0)
+                            || at.iter().all(|q| (q.x - 80.0).abs() < 1e-9 && q.y > 4.0))
+                })
+                .collect();
+            assert_eq!(rim.len(), 2, "{rim:?}");
+            let top = face_holding(&k, &b, |bx| {
+                (bx.min().z - 30.0).abs() < 1e-9 && (bx.max().z - 30.0).abs() < 1e-9
+            });
+            assert_eq!(top.len(), 1);
+            chamfer_setbacks(&mut k, &mut b, &rim, &[[2.0, 2.0]; 2], &[top[0]; 2]).unwrap();
+            assert!(closed(&b));
+            let faces = setback_faces(&k, &b);
+            assert_eq!(faces.len(), 2, "a chamfer of setbacks per edge");
+            let crossing = Point3::new(82.0, 2.0, 30.0);
+            let nearest = crate::topology::brep::p1::vertices(&b, None)
+                .unwrap()
+                .into_iter()
+                .map(|v| {
+                    crate::topology::vertex::point(&b, v)
+                        .unwrap()
+                        .distance(crossing)
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                nearest < 1e-9,
+                "no vertex at the rails' crossing: nearest {nearest}"
+            );
+            let want = 90_400.0 - 824.0 / 3.0;
+            let v = volume(&k, &mut b);
+            assert!((v - want).abs() <= 1e-7 * want, "{v} vs {want}");
+        }
+
         /// #21518's bar end: a 40 x 6 bar, its section's corners rounded 1, along y and cut by
         /// the plane y = 20 + `slope` x; its end's rim of eight edges (the top and bottom
         /// edges, the two sides, four elliptic arcs on the rounds' cylinders), a tangent chain.

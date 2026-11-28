@@ -196,6 +196,7 @@ use std::borrow::Cow;
 
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::ConstantRadiusAssistedFs;
+use crate::blend::fillet_section::setback_station::{setback_tangent, EdgeJet};
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
@@ -617,6 +618,13 @@ fn solver_surface<'s>(
 fn stand_off(fs: &FilletSolver, i: usize, offset: f64, op: &'static str) -> Result<f64> {
     fs.stand_off_from(i, Some(offset))?
         .ok_or_else(|| missing_set_up(op, FilletSetUp::SolverOffsetSurface))
+}
+
+/// Not upstream (#13710): whether `fs` is a chamfer of setbacks held at every station.
+fn is_setbacks(fs: &FilletSolver) -> bool {
+    fs.chamfer.is_some_and(|c| {
+        crate::surface::procedural_blend::chamfer::ChamferDefinition::is_setbacks(&c)
+    })
 }
 
 /// A step of the routine `op` that cannot fail unless the kernel broke its own contract: a
@@ -2767,9 +2775,15 @@ fn plane_rail_crossings(a: PlaneRail, b: PlaneRail) -> [Option<Point2>; 2] {
 /// ([`rails_crossing`]). Each rail is its edge's osculating circle there (a line for a straight
 /// edge), on the edge's own span of its curve (`ends`: the edge, its parameter at the vertex
 /// and whether it leaves the vertex forwards), offset as far as the round's centre stands off
-/// the side face, read from that face's offset surface and taken within the common face.
+/// the side face, read from that face's offset surface and taken within the common face. A
+/// chamfer of setbacks (#13710), whose offsets stand at 0, is offset by its setback along
+/// the face, towards the side its station's foot takes (`setback_tangent` against the other
+/// support's oriented normal): the guess wherever a blend at the vertex is one, since its
+/// rail-rail rows also hold at the crossing of the rails' mirrors across their edges.
 ///
 /// # Errors
+/// `SetbackFootMirrored` for a chamfer of setbacks whose side nothing decides at the vertex
+/// (its supports tangent there), as its station refuses such a foot.
 /// A [`BlendFailure::Defect`] for a missing end, an edge curve without a second derivative
 /// or a point that drops onto a face nowhere; [`BlendFailure::EdgeWithoutCurve`] for an edge
 /// without its curve and [`BlendFailure::FilletSetUpInvalid`] for no common face; those of
@@ -2817,14 +2831,41 @@ fn second_order_rail_guess(
         } else {
             unit
         };
-        // the round's centre lies on the side face's offset surface: its point over the
-        // vertex is the vertex moved by the offset, taken within the common face
-        let side = solver_surface(fs, usize::from(index == 0), OP)?;
-        let side_offset = side.evaluate_point(k, uv_at(side.base_surface(), at)?)? - at;
-        let common_normal =
-            common.evaluate_normal(k, uv_at(common, at)?, Side::Left, Side::Left)?;
-        let in_face = side_offset - common_normal * side_offset.dot(common_normal);
-        let binormal = in_face.unitize()?;
+        let other = usize::from(index == 0);
+        let side = solver_surface(fs, other, OP)?;
+        let (binormal, offset) = if is_setbacks(fs) {
+            // (#13710) a chamfer of setbacks has no centre (its offsets stand at 0): its foot
+            // stands its setback from the edge, square to it in the face, on the wedge's
+            // side of the other support, the tangent the setback solver's station takes
+            // (`setback_tangent` against the other support's oriented normal)
+            let own = solver_surface(fs, index, OP)?.base_surface();
+            let side_base = side.base_surface();
+            let into =
+                side_base.evaluate_normal(k, uv_at(side_base, at)?, Side::Left, Side::Left)?
+                    * fs.orientation(other)?;
+            let jet = EdgeJet { point: at, d1, d2 };
+            let t = setback_tangent(k, own, uv_at(own, at)?, &jet, into)?.ok_or_else(|| {
+                // no side decided (the supports tangent at the vertex): refused as the
+                // station refuses such a foot
+                SolidError::blend_solver(
+                    OP,
+                    SolverFailure::SetbackFootMirrored {
+                        rail: index,
+                        s: vertex_param,
+                    },
+                )
+            })?;
+            let offset = stand_off(fs, index, 0.0, OP)?;
+            (t, offset)
+        } else {
+            // the round's centre lies on the side face's offset surface: its point over the
+            // vertex is the vertex moved by the offset, taken within the common face
+            let side_offset = side.evaluate_point(k, uv_at(side.base_surface(), at)?)? - at;
+            let common_normal =
+                common.evaluate_normal(k, uv_at(common, at)?, Side::Left, Side::Left)?;
+            let in_face = side_offset - common_normal * side_offset.dot(common_normal);
+            (in_face.unitize()?, in_face.length())
+        };
         // the edge's curvature towards the rail side (either direction of travel)
         let curvature = (d2 - unit * d2.dot(unit)).dot(binormal) / d1.dot(d1);
         *slot = RailAtVertex {
@@ -2832,7 +2873,7 @@ fn second_order_rail_guess(
             leaving,
             binormal,
             curvature,
-            offset: in_face.length(),
+            offset,
         };
     }
     uv_at(common, rails_crossing(rails))
@@ -3044,13 +3085,20 @@ impl FilletBrep {
         // ~5 degrees of straight): the two 2*offset steps nearly cancel, leaving curvature
         // asymmetry to bias the midpoint onto the spurious second branch of a line-circle
         // rail crossing rather than the true corner branch.
+        // (#13710) a chamfer of setbacks' rails are the feet's lines, each with a second
+        // root mirrored across its edge, which the setback rows hold as well as the rail:
+        // the midpoint of the edges' points lies on the mirrors' side wherever the common
+        // face's corner is reflex (a pocket's rim, its top round more than 180 degrees), and
+        // the solve finds the mirrors' crossing; the second-order crossing of the feet's
+        // own lines is on the face's side
         let near_tangent = matches!(leavings, [Some(a), Some(b)] if a.dot(b) <= -0.996);
         let mid_guess = || {
             let [uv0, uv1] = uv;
             let mid_uv = (uv0 + uv1) * 0.5;
             Point2::new(mid_uv.x, mid_uv.y)
         };
-        let uv_guess = if past_end {
+        let setbacks = is_setbacks(fs1) || is_setbacks(fs2);
+        let uv_guess = if past_end || setbacks {
             second_order_rail_guess(
                 k,
                 target,
