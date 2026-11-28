@@ -732,7 +732,7 @@ mod tests {
         close(&mut app);
         assert_eq!(recovery::open_designs_of(&dir, &all), None);
         // Autosave off: nothing is copied between big operations.
-        let (mut off, off_dir) = app("every-change-off", Duration::MAX);
+        let (mut off, off_dir) = self::app("every-change-off", Duration::MAX);
         off.autosave.as_mut().unwrap().keep_current = true;
         edit(&mut off);
         for _ in 0..5 {
