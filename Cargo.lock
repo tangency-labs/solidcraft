@@ -6038,6 +6038,7 @@ dependencies = [
  "solidcraft-ui-text",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
+ "solidcraft-window-gpu",
  "ureq",
  "windows-sys 0.61.2",
  "winit",
@@ -6218,6 +6219,7 @@ dependencies = [
  "serde_json",
  "solidcore-record",
  "solidcore-tess",
+ "solidcraft-kernel-services",
  "thiserror 2.0.21",
  "unicode-general-category",
 ]
@@ -6321,6 +6323,7 @@ dependencies = [
  "solidcore-tess",
  "solidcraft-geom",
  "solidcraft-kernel-api",
+ "solidcraft-kernel-services",
  "solidcraft-profile",
  "solidcraft-smlib",
  "spade",
@@ -6338,6 +6341,13 @@ dependencies = [
  "serde_json",
  "solidcore-record",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-kernel-services"
+version = "0.51.2"
+dependencies = [
+ "solidcore-ops",
 ]
 
 [[package]]
@@ -6526,6 +6536,7 @@ dependencies = [
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
  "solidcraft-views",
+ "solidcraft-window-gpu",
  "syn 2.0.119",
  "tiny-skia",
  "ttf-parser",
@@ -6556,6 +6567,7 @@ dependencies = [
  "solidcraft-ui-text",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
+ "solidcraft-window-gpu",
  "syn 2.0.119",
  "tiny-skia",
  "web-time",
@@ -6658,7 +6670,9 @@ version = "0.51.2"
 dependencies = [
  "egui",
  "egui-wgpu",
+ "egui-winit",
  "log",
+ "pollster 0.4.0",
  "thiserror 2.0.21",
  "web-time",
  "wgpu",

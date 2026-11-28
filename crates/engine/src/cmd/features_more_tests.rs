@@ -2957,7 +2957,9 @@ fn a_tapered_foot_under_a_part_joins_as_drawn() {
 /// along the sketch normal and the walls are drafted from there, so the section at the start
 /// plane is the profile itself and the solid is the frustum over it, moved along the normal by
 /// the offset. Controls that build today: the same extrude with the taper and no offset, and
-/// with the offset and no taper. Two-sided and symmetric tapers are still refused, by name.
+/// with the offset and no taper. A taper with a symmetric offset, and one on a thin wall with
+/// two sides, are still refused, by name (two-sided and symmetric tapers build:
+/// `a_symmetric_taper_drafts_both_halves_from_the_start`).
 #[test]
 fn a_drafted_extrude_starts_at_an_offset() {
     use solidcraft_kernel::{FaceSurface, face_surface, measure as measure_body};
@@ -3045,13 +3047,207 @@ fn a_drafted_extrude_starts_at_an_offset() {
     }
 
     // The extents that are still to come are refused, and say which they are.
-    for p in [json!({"distance":h,"distance2":5,"taper":"6 deg"}), json!({"distance":h,"direction":"symmetric","taper":"6 deg"})] {
+    for (p, why) in [
+        (json!({"distance":h,"direction":"symmetric","start_offset":off,"symmetric_offset":true,"taper":"6 deg"}), "a taper with symmetric offset"),
+        (json!({"distance":h,"distance2":5,"thin":true,"thickness":1,"taper":"6 deg"}), "a taper on a thin extrude with two sides or symmetric"),
+    ] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane":"XY"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[w,d]}));
         run(&mut s, "sketch.finish", json!({}));
         let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
-        assert!(e.contains("not supported yet: taper with two-sided or symmetric extents"), "{p}: {e}");
+        assert!(e.contains(&format!("not supported yet: {why}")), "{p}: {e}");
+    }
+}
+
+/// The solid a drafted extrude of the `w` x `d` rectangle at (0, 0)..(w, d) on XY makes: one body
+/// of one lump. Its volume, area, height range and faces: `walls` planes leaning by the tapers
+/// and two flat caps, at `z0` and `z1`, none on the plane the halves meet on.
+fn drafted_solid(s: &mut Session, (w, d): (f64, f64), (z0, z1): (f64, f64), walls: usize) -> (f64, f64) {
+    use solidcraft_kernel::{FaceSurface, face_surface, measure as measure_body};
+    let v = volume(s);
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "one body");
+    let b = &st.body("B").unwrap().body;
+    let m = measure_body(b).unwrap();
+    assert_eq!(m.shells, 1, "one lump");
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+    assert!((m.bbox.min.z - z0).abs() < 1e-9 && (m.bbox.max.z - z1).abs() < 1e-9, "{:?} for z {z0}..{z1}", m.bbox);
+    let (mut planes, mut caps) = (0, 0);
+    for i in 0..b.face_count() {
+        match face_surface(b, i) {
+            Some(FaceSurface::Plane { normal, point }) if normal.z.abs() > 1.0 - 1e-9 => {
+                caps += 1;
+                assert!((point.z - z0).abs() < 1e-9 || (point.z - z1).abs() < 1e-9, "a cap at z = {}", point.z);
+            }
+            Some(FaceSurface::Plane { .. }) => planes += 1,
+            other => panic!("face {i} is {other:?}"),
+        }
+    }
+    assert_eq!((planes, caps), (walls, 2), "{w} x {d}");
+    (v, m.area)
+}
+
+/// A rectangle `w` x `d` drafted so each side moves out by `s * t` at the signed height `s` along
+/// the first side's way (`t` = tan of the taper): A(s) = (w + 2 s t)(d + 2 s t), so over `s0..s1`
+/// V = w d (s1 - s0) + (w + d) t (s1^2 - s0^2) + 4/3 t^2 (s1^3 - s0^3) (exact: A is quadratic).
+/// The frustum of height h is `drafted_volume(w, d, 0, h, t)`.
+fn drafted_volume(w: f64, d: f64, s0: f64, s1: f64, t: f64) -> f64 {
+    w * d * (s1 - s0) + (w + d) * t * (s1 * s1 - s0 * s0) + 4.0 / 3.0 * t * t * (s1.powi(3) - s0.powi(3))
+}
+
+/// Area of the walls of that rectangle's frustum of height `h` drafted `a` radians: four
+/// trapezoids, each (base + top)/2 by the slant height h / cos a.
+fn drafted_walls(w: f64, d: f64, h: f64, a: f64) -> f64 {
+    let t = a.tan();
+    2.0 * h / a.cos() * ((w + h * t) + (d + h * t))
+}
+
+/// A symmetric extrude with a taper (#22419): each half is drafted by the taper from the start
+/// plane outward, so the solid is two frusta over the profile, back to back. 24 mm total at
+/// 6 deg: V = 2 * frustum_12(tan 6), and the area is the two far caps (w + 2*12 t)(d + 2*12 t)
+/// plus both halves' walls. The halves meet on the profile at z = 0, which is no face.
+#[test]
+fn a_symmetric_taper_drafts_both_halves_from_the_start() {
+    let (w, d, h) = (30.0, 20.0, 12.0);
+    let a = 6f64.to_radians();
+    let t = a.tan();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[w,d]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":2.0 * h,"direction":"symmetric","taper":"6 deg","body_name":"B"}));
+    let (v, area) = drafted_solid(&mut s, (w, d), (-h, h), 8);
+    let v_want = 2.0 * drafted_volume(w, d, 0.0, h, t);
+    let far = (w + 2.0 * h * t) * (d + 2.0 * h * t);
+    let a_want = 2.0 * (far + drafted_walls(w, d, h, a));
+    assert!(rel(v, v_want) < 1e-9, "{v} mm3 for {v_want}");
+    assert!(rel(area, a_want) < 1e-9, "{area} mm2 for {a_want}");
+}
+
+/// Two Sides with a taper on each (#22419): the first side 12 mm up drafted 6 deg, the second
+/// 5 mm down drafted `taper2`, each from the start plane, so V = frustum_12(tan 6) +
+/// frustum_5(tan t2). Without `taper2` the second side takes the first's taper, as a symmetric
+/// extrude's halves do. With `taper2` = 0 the second side is the straight prism, w d 5. With
+/// `taper2` = -6 deg the second side's walls continue the first's
+/// through the profile: one drafted solid over s in -5..12, whose walls are one plane each.
+#[test]
+fn a_two_sided_taper_drafts_each_side_by_its_own_taper() {
+    let (w, d) = (30.0, 20.0);
+    let tan = |deg: f64| deg.to_radians().tan();
+    // (taper2, wall faces, the volume: side 1 over 0..12 at 6 deg, side 2 over 0..5 at its taper)
+    let f = |s0: f64, s1: f64, deg: f64| drafted_volume(w, d, s0, s1, tan(deg));
+    for (taper2, walls, v_want) in [
+        (Some("-3 deg"), 8, f(0.0, 12.0, 6.0) + f(0.0, 5.0, -3.0)),
+        (None, 8, f(0.0, 12.0, 6.0) + f(0.0, 5.0, 6.0)),
+        // An undrafted second side is the straight prism over the profile: w d 5.
+        (Some("0 deg"), 8, f(0.0, 12.0, 6.0) + w * d * 5.0),
+        // One plane through the profile: the section at s along the first side is grown by
+        // s tan 6, for s from -5 to 12.
+        (Some("-6 deg"), 4, f(-5.0, 12.0, 6.0)),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[w,d]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"distance":12,"distance2":5,"taper":"6 deg","body_name":"B"});
+        if let Some(t2) = taper2 {
+            p["taper2"] = json!(t2);
+        }
+        run(&mut s, "solid.extrude", p);
+        let (v, _) = drafted_solid(&mut s, (w, d), (-5.0, 12.0), walls);
+        assert!(rel(v, v_want) < 1e-9, "taper2 {taper2:?}: {v} mm3 for {v_want}");
+    }
+}
+
+/// A two-sided drafted cut inside a block (#22419) takes out exactly the two frusta: the block,
+/// 50 x 40 x 40 from (-10, -10, -20), less frustum_12(tan 6) + frustum_5(tan -3) over the
+/// 30 x 20 profile, which stays inside it (it grows at most 12 tan 6 = 1.3 mm).
+#[test]
+fn a_two_sided_drafted_cut_removes_both_frusta() {
+    let (w, d) = (30.0, 20.0);
+    let tan = |deg: f64| deg.to_radians().tan();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":50,"width":40,"height":40,"corner":[-10,-10,-20],"body_name":"Block"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[w,d]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":12,"distance2":5,"taper":"6 deg","taper2":"-3 deg","operation":"cut","targets":["Block"]}));
+    let removed = drafted_volume(w, d, 0.0, 12.0, tan(6.0)) + drafted_volume(w, d, 0.0, 5.0, tan(-3.0));
+    let want = 50.0 * 40.0 * 40.0 - removed;
+    let v = volume(&mut s);
+    assert!(rel(v, want) < 1e-9, "{v} mm3 for {want}");
+    assert_eq!(s.model.state().bodies.len(), 1);
+}
+
+/// A taper renames no cap (#22419): a symmetric extrude started 8 mm up, 10 mm in total (both
+/// caps above the sketch plane, at 3 and 13 along its normal), a two-sided one, 12 up and 5 down,
+/// and that one with an undrafted second side (`taper2` 0) give their caps the names the
+/// straight extrude gives them. The symmetric one again on a sketch whose normal is -Z (x along
+/// X, y along -Y), where its caps lie at z = -3 and -13: two caps named alike are numbered by
+/// where they lie, whichever way the sketch faces.
+#[test]
+fn a_taper_on_two_sides_keeps_the_straight_cap_names() {
+    let (w, d) = (30.0, 20.0);
+    let xy = json!("XY");
+    let down = json!({"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,-1,0]});
+    for (plane, p, y, (z0, z1)) in [
+        (&xy, json!({"distance":10,"direction":"symmetric","start_offset":8}), d / 2.0, (3.0, 13.0)),
+        (&xy, json!({"distance":12,"distance2":5}), d / 2.0, (-5.0, 12.0)),
+        (&xy, json!({"distance":12,"distance2":5,"taper2":"0 deg"}), d / 2.0, (-5.0, 12.0)),
+        (&down, json!({"distance":10,"direction":"symmetric","start_offset":8}), -d / 2.0, (-3.0, -13.0)),
+    ] {
+        let caps = |taper: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane":plane}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[w,d]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut p = p.clone();
+            if let Some(t) = taper {
+                p["taper"] = json!(t);
+            }
+            run(&mut s, "solid.extrude", p);
+            let pts = [solidcore_record::Vec3::new(w / 2.0, y, z0), solidcore_record::Vec3::new(w / 2.0, y, z1)];
+            solidcraft_doc::naming::face_names_at(&s.model.state(), &pts)
+        };
+        let straight = caps(None);
+        assert!(straight.iter().all(|n| !n.is_empty()), "{plane} {p}: {straight:?}");
+        let tapered = caps(Some("6 deg"));
+        assert_eq!(tapered, straight, "{plane} {p}: tapered {tapered:?}, straight {straight:?}");
+    }
+}
+
+/// `taper2` is the second side's: without `distance2` the command refuses it, by name.
+#[test]
+fn a_second_taper_needs_a_second_side() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[30,20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = s.execute("solid.extrude", &json!({"distance":12,"taper":"6 deg","taper2":"3 deg"})).unwrap_err().to_string();
+    assert!(e.contains("`taper2` goes with `distance2`"), "{e}");
+}
+
+/// A second side that runs Through All or To Object (#18691) takes no taper yet: a taper on the
+/// first side (which the second would take) or one of its own is refused, by name, and the
+/// design keeps no half-built feature.
+#[test]
+fn a_taper_with_the_second_side_through_all_or_to_object_is_refused() {
+    for second in [json!({"through_all2":true}), json!({"to2":[0,0,-20]})] {
+        for tapers in [json!({"taper":"6 deg"}), json!({"taper":"6 deg","taper2":"3 deg"}), json!({"taper":"0 deg","taper2":"3 deg"})] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":40,"width":40,"height":40,"corner":[-20,-20,-20],"body_name":"Box"}));
+            run(&mut s, "sketch.create", json!({"plane":"XY","name":"Hole"}));
+            run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":5}));
+            run(&mut s, "sketch.finish", json!({}));
+            let before = s.doc.to_json();
+            let mut p = json!({"sketch":"Hole","distance":"5 mm","operation":"cut","targets":["Box"]});
+            p.as_object_mut().unwrap().extend(second.as_object().unwrap().clone());
+            p.as_object_mut().unwrap().extend(tapers.as_object().unwrap().clone());
+            let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
+            assert!(e.contains("a taper with the second side Through All or To Object"), "{second} {tapers}: {e}");
+            assert_eq!(s.doc.to_json(), before, "{second} {tapers}: the design is unchanged");
+        }
     }
 }
 
@@ -4615,6 +4811,68 @@ fn an_emboss_apart_from_its_body_says_it_left_two_pieces() {
     assert!(warning.contains("deboss changed nothing") && !warning.contains("separate pieces"), "{reply}");
 }
 
+/// #23673: a Rib and a raised Cell Grid join as an Emboss does, with no operation to pick, so one
+/// drawn beside the 20 mm box A leaves A in pieces and says so, without the New Body hint neither
+/// window has. Drawn on A, each makes one piece and says nothing. A Thicken, which picks its
+/// operation, keeps its warning and hint.
+#[test]
+fn a_rib_or_raised_cell_grid_apart_from_its_body_says_it_left_pieces() {
+    let apart = |n: usize| format!("the joined piece doesn't touch `A`, so `A` is now in {n} separate pieces");
+    let on_box = |plane: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+        s
+    };
+    let pieces = |s: &Session| s.model.state().body("A").map_or(0, |b| b.body.lumps().map_or(0, |l| l.len()));
+    for (from, want) in [([40, 0], Some(2)), ([20, 10], None)] {
+        let mut s = on_box(json!("XY"));
+        run(&mut s, "sketch.line", json!({"points": [from, [from[0] + 20, from[1]]], "ids": ["r1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let reply = run(&mut s, "solid.rib", json!({"sketch": "S", "curves": ["r1"], "thickness": 2, "depth": 5}));
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        match want {
+            Some(n) => {
+                assert!(warning.contains(&apart(n)) && !warning.contains("New Body"), "rib from {from:?}: {reply}");
+                assert_eq!(s.model.results.last().and_then(|r| r.warning.as_deref()), reply["warning"].as_str());
+            }
+            None => assert!(!warning.contains("separate pieces"), "rib from {from:?}: {reply}"),
+        }
+        assert_eq!(pieces(&s), want.unwrap_or(1), "rib from {from:?}");
+    }
+    for (plane, x0, apart_from_a) in [(json!("XY"), 40, true), (json!({"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}), 0, false)] {
+        let mut s = on_box(plane);
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, 0], "p1": [x0 + 20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let grid = json!({"sketch": "S", "size": 4, "web": 1, "depth": 3, "mode": "raised", "targets": ["A"]});
+        let reply = run(&mut s, "solid.cell_grid", grid);
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        let n = pieces(&s);
+        if apart_from_a {
+            assert!(n > 2 && warning.contains(&apart(n)) && !warning.contains("New Body"), "grid at x {x0}: {n} pieces, {reply}");
+        } else {
+            assert!(n == 1 && !warning.contains("separate pieces"), "grid at x {x0}: {n} pieces, {reply}");
+        }
+    }
+    // A Mirror rebuilds a Rib at its copy: a Rib on A mirrored across x = 40 lands apart from A,
+    // and says so without the hint. (A Mirror refuses a Cell Grid.)
+    let mut s = on_box(json!("XY"));
+    run(&mut s, "sketch.line", json!({"points": [[20, 10], [30, 10]], "ids": ["r1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch": "S", "curves": ["r1"], "thickness": 2, "depth": 5, "name": "Rib"}));
+    let reply = run(&mut s, "solid.mirror", json!({"features": ["Rib"], "plane": {"origin": [40, 0, 0], "normal": [1, 0, 0]}}));
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(pieces(&s) == 2 && warning.contains(&apart(2)) && !warning.contains("New Body"), "mirrored rib: {reply}");
+
+    let mut s = on_box(json!("XY"));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [60, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"}));
+    let reply = run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 2, "operation": "join", "targets": ["A"]}));
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains(&apart(2)) && warning.contains("(New Body makes it a body of its own)"), "{reply}");
+}
+
 /// #6612: an explicitly fixed face extrusion stays on its fixed plane even when the converted
 /// mesh also supports dynamic attachments. A 20 x 20 x 10 block with a bore of
 /// radius 3, through STL and Convert Mesh, joined 5 up from its top face.
@@ -5210,29 +5468,34 @@ fn a_draft_on_a_pocket_wall_beside_rounds_never_fails_with_a_bare_status() {
     }
 }
 
-/// #18541: a 3° draft of the side of an extruded closed spline outline is refused, and the
-/// refusal says what about the face it cannot handle: the side is neither a plane nor a cone or
-/// cylinder. It used to read "not supported yet: SMLib draft for this geometry". The body is
-/// left as it was.
+/// #22809 (#18541): the side of an extruded closed spline outline drafted 3° about the bottom,
+/// pulled up, narrows toward the top: the section at height z is the outline moved inward by
+/// d = z tan 3°. The signed area inside a smooth closed curve moved inward by d is
+/// A(d) = A0 - L d + pi d^2 for any such curve (Green's theorem on C + d N with C' = T, N' = -k T
+/// and a total turning of 2 pi), and here d stays below the outline's least radius of curvature,
+/// so it is the section's area: V = A0 H - L tan 3° H^2 / 2 + pi tan^2 3° H^3 / 3, with A0 and L
+/// read off the undrafted extrusion (V0 = A0 H, its area 2 A0 + L H). The issue's outline gives
+/// 36140.077 mm³. Still the three faces. It was refused: "a drafted face is neither a plane nor
+/// a cone or cylinder".
 #[test]
-fn a_draft_of_a_spline_side_is_refused_naming_what_the_face_is() {
+fn a_spline_sides_draft_narrows_each_section_by_its_inward_offset() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
-    let outline = [[30.0, 0.0], [22.7, 15.1], [0.0, 18.0], [-22.7, 15.1], [-30.0, 0.0], [-19.7, -13.1], [0.0, -22.0], [19.7, -13.1]];
+    let outline = [[30.0, 0.0], [20.0, 15.0], [0.0, 20.0], [-20.0, 15.0], [-30.0, 0.0], [-20.0, -15.0], [0.0, -20.0], [20.0, -15.0]];
     run(&mut s, "sketch.spline.fit_point", json!({"points": outline, "periodic": true}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 25, "operation": "new", "body_name": "Base"}));
-    let shape = |s: &Session| {
-        let state = s.model.state();
-        let b = &state.body("Base").unwrap().body;
-        [b.shell_count(), b.face_count(), b.edge_count(), b.vertex_count()]
-    };
-    let (before, volume) = (shape(&s), body_volume(&s, "Base"));
-    let draft = json!({"faces": [[-30, 0, 12.5]], "angle": "3 deg", "neutral": "XY", "body": "Base"});
-    let e = s.execute("solid.draft", &draft).unwrap_err().to_string();
-    assert!(e.contains("a drafted face is neither a plane nor a cone or cylinder"), "{e}");
-    assert!(!e.contains("for this geometry"), "{e}");
-    assert_eq!(shape(&s), before);
-    assert_eq!(body_volume(&s, "Base"), volume);
+    run(&mut s, "sketch.finish", json!({}));
+    let h = 20.0_f64;
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": h, "operation": "new", "body_name": "Part"}));
+    let before = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap();
+    let a0 = before.volume / h;
+    let l = (before.area - 2.0 * a0) / h;
+    let t = 3.0_f64.to_radians().tan();
+    let expected = a0 * h - l * t * h * h / 2.0 + std::f64::consts::PI * t * t * h * h * h / 3.0;
+    assert!((expected - 36140.077).abs() < 1e-3, "{expected}");
+    run(&mut s, "solid.draft", json!({"faces": [[30, 0, 10]], "angle": "3 deg", "neutral": "XY", "body": "Part"}));
+    let after = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap();
+    assert!((after.volume - expected).abs() <= 1e-6 * expected, "{} vs {expected}", after.volume);
+    assert_eq!((after.shells, after.merged.faces), (1, 3));
 }
 
 /// #22803: a cylinder R 20 x 60 whose top edge is rounded 2, its side drafted 3° about its circle

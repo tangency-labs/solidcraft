@@ -9,6 +9,7 @@
     clippy::float_cmp
 )]
 
+use crate::math::det;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use super::extrude::{
@@ -26,7 +27,7 @@ use super::profile::{
 use super::read::{
     arc_before_line, circular_boundary, planar_curves, planar_pieces, PlanarPiece, Run,
 };
-use super::sheet::{region_loops, sheet_regions};
+use super::sheet::{region_loops, sheet_regions, weld_lines};
 use crate::boolean::api_brep::{boolean_2d, Boolean2dOutcome};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::eval::Frame;
@@ -203,7 +204,7 @@ fn areas_in_closed_form_are_enclosed_by_their_bounds() {
     // a circular arc as a conic (w the cosine of its half angle): its sector less the triangle,
     // past the series' range (75 degrees) and inside it (30 degrees)
     for half in [75.0_f64.to_radians(), 30.0_f64.to_radians()] {
-        let (s, c) = half.sin_cos();
+        let (s, c) = det::sin_cos(half);
         let arc = Seg2::Conic {
             a: p(c, -s),
             apex: p(1.0 / c, 0.0),
@@ -226,7 +227,7 @@ fn areas_in_closed_form_are_enclosed_by_their_bounds() {
     }
     // x^2 - y^2 = 1 from (cosh 1, -sinh 1) to (cosh 1, sinh 1), w = cosh 1: the segment between
     // the hyperbola and its chord is sinh 1 cosh 1 - 1
-    let (sh, ch) = (1.0_f64.sinh(), 1.0_f64.cosh());
+    let (sh, ch) = (det::sinh(1.0_f64), det::cosh(1.0_f64));
     let hyper = Seg2::Conic {
         a: p(ch, -sh),
         apex: p(1.0 / ch, 0.0),
@@ -595,8 +596,8 @@ const ARC_CLOSED_FORM_TOL: f64 = 1e-12;
 /// `center + radius (cos t, sin t)` on the plain frame.
 fn on_circle(center: Point2, radius: f64, t: f64) -> [f64; 3] {
     [
-        center.x + radius * t.cos(),
-        center.y + radius * t.sin(),
+        center.x + radius * det::cos(t),
+        center.y + radius * det::sin(t),
         0.0,
     ]
 }
@@ -640,10 +641,11 @@ fn assert_arc_closed_form(k: &Kernel, center: Point2, radius: f64, start: f64, s
             .unwrap();
         let (dx, dy) = (q.x - center.x, q.y - center.y);
         assert!(
-            (dx.hypot(dy) - radius).abs() < ARC_CLOSED_FORM_TOL && q.z.abs() < ARC_CLOSED_FORM_TOL,
+            (det::hypot(dx, dy) - radius).abs() < ARC_CLOSED_FORM_TOL
+                && q.z.abs() < ARC_CLOSED_FORM_TOL,
             "{s:?} at f = {f}: {q:?} off the circle"
         );
-        let turned = (sweep.signum() * (dy.atan2(dx) - start)).rem_euclid(TAU);
+        let turned = (sweep.signum() * (det::atan2(dy, dx) - start)).rem_euclid(TAU);
         assert!(
             turned > last && turned < sweep.abs(),
             "{s:?} at f = {f}: angle {turned} after {last}"
@@ -1002,9 +1004,9 @@ fn a_short_piece_of_a_circle_or_an_ellipse_is_not_a_line() {
             &k,
             knots.clone(),
             vec![
-                [a * t0.cos(), b * t0.sin(), 0.0, 1.0],
-                [a * mid.cos(), b * mid.sin(), 0.0, h.cos()],
-                [a * t1.cos(), b * t1.sin(), 0.0, 1.0],
+                [a * det::cos(t0), b * det::sin(t0), 0.0, 1.0],
+                [a * det::cos(mid), b * det::sin(mid), 0.0, det::cos(h)],
+                [a * det::cos(t1), b * det::sin(t1), 0.0, 1.0],
             ],
         )
     };
@@ -1013,7 +1015,10 @@ fn a_short_piece_of_a_circle_or_an_ellipse_is_not_a_line() {
     // (its sagitta 1.33e-5)
     let (h, g) = (0.0012, 0.04 / 30.0);
     let cases = [
-        (piece(15.0, 15.0, 0.0, h), p(15.0 * h.cos(), 15.0 * h.sin())),
+        (
+            piece(15.0, 15.0, 0.0, h),
+            p(15.0 * det::cos(h), 15.0 * det::sin(h)),
+        ),
         (piece(30.0, 15.0, FRAC_PI_2 - g, g), p(0.0, 15.0)),
     ];
     for ((c, iv), mid) in cases {
@@ -1048,8 +1053,8 @@ fn a_short_piece_of_a_circle_or_an_ellipse_is_not_a_line() {
     // control point lies 4e-5 off the chord, the arc 2e-5 (over the zone tolerance); the same
     // control points with equal weights (a polynomial) are not
     let (radius, h) = (4e7, 1e-6_f64);
-    let (w, y) = (h.cos(), radius * h.cos() - radius);
-    let (x, top) = (radius * h.sin(), radius / w - radius);
+    let (w, y) = (det::cos(h), radius * det::cos(h) - radius);
+    let (x, top) = (radius * det::sin(h), radius / w - radius);
     let piece = |w: f64, v: f64| {
         vec![vec![
             [-x * v, y * v, v],
@@ -1065,8 +1070,8 @@ fn a_short_piece_of_a_circle_or_an_ellipse_is_not_a_line() {
     // 2e-5 off its chord) raised to degree 32: neighbouring weights differ by at most 1.3e-14,
     // under their rounding, the span's by 1e-13; it is rational
     let (radius, h) = (1e8, 4e-13_f64.sqrt());
-    let (w, y) = (h.cos(), radius * h.cos() - radius);
-    let x = radius * h.sin();
+    let (w, y) = (det::cos(h), radius * det::cos(h) - radius);
+    let x = radius * det::sin(h);
     let mut span = vec![
         [-x, y, 1.0],
         [0.0, (radius / w - radius) * w, w],
@@ -1303,8 +1308,13 @@ fn sampling_and_retracing_do_not_certify() {
     for i in 0..8 {
         let a = f64::from(i) * FRAC_PI_2;
         let (m, b) = (a + FRAC_PI_2 * 0.5, a + FRAC_PI_2);
-        pts.push([10.0 * m.cos() / w * w, 10.0 * m.sin() / w * w, 0.0, w]);
-        pts.push([10.0 * b.cos(), 10.0 * b.sin(), 0.0, 1.0]);
+        pts.push([
+            10.0 * det::cos(m) / w * w,
+            10.0 * det::sin(m) / w * w,
+            0.0,
+            w,
+        ]);
+        pts.push([10.0 * det::cos(b), 10.0 * det::sin(b), 0.0, 1.0]);
         knots.extend([f64::from(i + 1) / 8.0; 2]);
     }
     knots.push(1.0);
@@ -1418,6 +1428,109 @@ fn sheet(k: &mut Kernel, region: &Region2, tol: f64) -> Brep {
         acc = combine(k, acc, f, Boolean2d::Union).unwrap();
     }
     acc
+}
+
+/// A line ending a hair from an arc's start is welded onto the arc only when the move fits the
+/// line's own tolerance: a looser arc does not pull a tighter line off its curve. Two lines
+/// meet at their shared vertex.
+#[test]
+fn a_line_is_welded_no_further_than_its_own_tolerance() {
+    let gap = 5e-6;
+    let line = Seg2::Line {
+        a: p(0.0, 0.0),
+        b: p(10.0, 0.0),
+    };
+    // a half circle from (10, gap) back to (0, gap), over the line
+    let arc = Seg2::Arc {
+        center: p(5.0, gap),
+        radius: 5.0,
+        start: 0.0,
+        sweep: PI,
+    };
+    let corners = [None, Some(p(10.0, 0.0))];
+    // the line read at 1e-7, the arc at 1e-5: the 5e-6 move is fifty times the line's
+    let mut segs = [(None, line), (None, arc)];
+    weld_lines(&mut segs, &corners, &[1e-7, 1e-5]);
+    assert_eq!(segs[0].1, line, "{segs:?}");
+    assert_eq!(segs[1].1, arc);
+    // the line read at 1e-5 too: it ends on the arc's start, moved by the gap
+    let mut segs = [(None, line), (None, arc)];
+    weld_lines(&mut segs, &corners, &[1e-5, 1e-5]);
+    assert_eq!(segs[0].1.end(), arc.start(), "{segs:?}");
+    assert!(segs[0].1.end().distance(p(10.0, 0.0)) <= 1e-5);
+    assert_eq!(segs[1].1, arc);
+    // two lines a hair apart meet at their vertex, each moved within its tolerance
+    let up = Seg2::Line {
+        a: p(10.0, gap),
+        b: p(10.0, 10.0),
+    };
+    let vertex = p(10.0, gap / 2.0);
+    let mut segs = [(None, line), (None, up)];
+    weld_lines(&mut segs, &[None, Some(vertex)], &[1e-5, 1e-5]);
+    assert_eq!((segs[0].1.end(), segs[1].1.start()), (vertex, vertex));
+    let mut segs = [(None, line), (None, up)];
+    weld_lines(&mut segs, &[None, Some(vertex)], &[1e-5, 1e-7]);
+    assert_eq!((segs[0].1, segs[1].1), (line, up), "{segs:?}");
+}
+
+/// A join left open because the weld would move a line further than its tolerance does not
+/// decide the loop's turning: its area is the same wherever the loop lies. A thin strip whose
+/// line meets its arc 5e-6 apart, placed at the origin and 1000 mm along x.
+#[test]
+fn a_loop_left_open_by_the_weld_has_the_same_area_wherever_it_lies() {
+    let gap = 5e-6;
+    let top = gap + 1e-4;
+    let mut areas = Vec::new();
+    for x in [0.0, 1000.0] {
+        let mut segs = [
+            (
+                None,
+                Seg2::Line {
+                    a: p(x, 0.0),
+                    b: p(x + 10.0, 0.0),
+                },
+            ),
+            (
+                None,
+                Seg2::Arc {
+                    center: p(x + 9.9999, gap),
+                    radius: 1e-4,
+                    start: 0.0,
+                    sweep: FRAC_PI_2,
+                },
+            ),
+            (
+                None,
+                Seg2::Line {
+                    a: p(x + 9.9999, top),
+                    b: p(x, top),
+                },
+            ),
+            (
+                None,
+                Seg2::Line {
+                    a: p(x, top),
+                    b: p(x, 0.0),
+                },
+            ),
+        ];
+        let corners = [Some(p(x, 0.0)), Some(p(x + 10.0, 0.0)), None, None];
+        weld_lines(&mut segs, &corners, &[1e-7, 1e-5, 1e-7, 1e-7]);
+        // the line is not moved onto the arc: the loop stays open there
+        assert_eq!(segs[0].1.end(), p(x + 10.0, 0.0));
+        let lp = Loop2 {
+            segs: segs.iter().map(|(_, s)| *s).collect(),
+        };
+        assert!(!lp.is_closed(1e-9));
+        let area = lp.signed_area().unwrap();
+        assert_eq!(area.sign(), Some(true), "at x = {x}: {area:?}");
+        areas.push(area.value);
+    }
+    // the strip less the corner the quarter circle cuts off
+    let want = 10.0 * top - 1e-4 * 1e-4 * (1.0 - PI / 4.0);
+    for a in areas {
+        assert!((a - want).abs() < 1e-9, "{a} against {want}");
+    }
 }
 
 #[test]
@@ -1619,11 +1732,11 @@ fn directed_planar_sweep_keeps_quadrants_and_tiny_seam_angles() {
     assert_eq!(sweep(center, y, x), Some(3.0 * FRAC_PI_2));
     assert_eq!(sweep(center, x, x), Some(0.0));
     for delta in [0.5e-12_f64, 1e-12, 2e-12] {
-        let end = Point2::new(delta.cos(), delta.sin());
+        let end = Point2::new(det::cos(delta), det::sin(delta));
         assert_eq!(sweep(center, x, end), Some(delta));
         let start = Point2::new(-1.0, delta / 2.0);
         let end = Point2::new(-1.0, -delta / 2.0);
-        let expected = (end.y.atan2(end.x) - start.y.atan2(start.x)).rem_euclid(TAU);
+        let expected = (det::atan2(end.y, end.x) - det::atan2(start.y, start.x)).rem_euclid(TAU);
         assert_eq!(sweep(center, start, end), Some(expected));
         assert!(expected > 0.0 && expected < 3e-12);
     }
@@ -1804,7 +1917,7 @@ mod recognition {
         assert_eq!(path.as_circle(), None);
         // The stored phase resolves an extra 0.125 radians; its rounding cell must not
         // close the resulting gap/overlap by independently widening both arc endpoints.
-        let start = 2.0_f64.powi(49);
+        let start = det::powi(2.0_f64, 49);
         let circle = Loop2 {
             segs: vec![arc(start, PI), arc((start + PI) + 0.125, PI)],
         };
@@ -1877,7 +1990,7 @@ mod recognition {
     /// apex `a + b - c`.
     fn sketch_ellipse_quarters(c: Vec2, m: Vec2, r: f64) -> Loop2 {
         let u = m - c;
-        let v = Vec2::new(-u.y, u.x) / u.x.hypot(u.y) * r;
+        let v = Vec2::new(-u.y, u.x) / det::hypot(u.x, u.y) * r;
         let corners = [c + u, c + v, c - u, c - v];
         Loop2 {
             segs: (0..4)
@@ -1907,7 +2020,7 @@ mod recognition {
             ];
             ends.extend((0..48).map(|i| {
                 let angle = f64::from(i) * TAU / 48.0 + 0.1;
-                center + Vec2::new(angle.cos(), angle.sin()) * 32.0
+                center + Vec2::new(det::cos(angle), det::sin(angle)) * 32.0
             }));
             for end in ends {
                 assert_turned_sketch_quarters_are_one_ellipse(center, end, 8.0);
@@ -1926,9 +2039,9 @@ mod recognition {
         );
         // The control a + b - c also rounds the sum a + b. Here the corners are exact and
         // the first control is 3 * 2^-43 off, more than the corners' and its own rounding.
-        let c = Vec2::new(1020.0 + 3.0 * 2.0_f64.powi(-43), 0.0);
-        let u = Vec2::new(12.0 + 3.0 * 2.0_f64.powi(-43), 0.0);
-        let v = Vec2::new(12.0 + 2.0_f64.powi(-43), 8.0);
+        let c = Vec2::new(1020.0 + 3.0 * det::powi(2.0_f64, -43), 0.0);
+        let u = Vec2::new(12.0 + 3.0 * det::powi(2.0_f64, -43), 0.0);
+        let v = Vec2::new(12.0 + det::powi(2.0_f64, -43), 8.0);
         let corners = [c + u, c + v, c - u, c - v];
         let rounded = Loop2 {
             segs: (0..4)
@@ -2012,19 +2125,19 @@ mod recognition {
     #[test]
     fn profile_ellipse_quarters_need_points_the_ellipse_resolves() {
         // At (2^40, 2^40) the corners are rounded to 2^-12, far above sqrt(EPSILON) * 8.
-        let far = Vec2::new(2.0_f64.powi(40), 2.0_f64.powi(40));
+        let far = Vec2::new(det::powi(2.0_f64, 40), det::powi(2.0_f64, 40));
         let turned = sketch_ellipse_quarters(far, far + Vec2::new(-25.0, -20.0), 8.0);
         assert_eq!(turned.as_ellipse(), None);
         // An exact turned ellipse thinner than sqrt(EPSILON) keeps its answer.
-        let u = Vec2::new(2.0_f64.powi(26), 2.0_f64.powi(26));
+        let u = Vec2::new(det::powi(2.0_f64, 26), det::powi(2.0_f64, 26));
         let thin = ellipse_quarters(Vec2::ZERO, u, Vec2::new(-1.0, 1.0));
         assert_eq!(
             thin.as_ellipse(),
-            Some((Vec2::ZERO, u, 2.0_f64.powi(-26))),
+            Some((Vec2::ZERO, u, det::powi(2.0_f64, -26))),
             "{thin:?}"
         );
         // An exact turned circle at 2^52 keeps its answer: its points need no widening.
-        let c = Vec2::new(2.0_f64.powi(52) + 2.0, 0.0);
+        let c = Vec2::new(det::powi(2.0_f64, 52) + 2.0, 0.0);
         let circle = ellipse_quarters(c, Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0));
         assert_eq!(
             circle.as_ellipse(),
@@ -2042,8 +2155,8 @@ mod recognition {
                 .collect(),
         };
         // A sliver one ULP wide at 2^28, every control at its parallelogram corner.
-        let c = Vec2::new(2.0_f64.powi(28) + 64.0, 2.0_f64.powi(28) + 64.0);
-        let q = 2.0_f64.powi(-24);
+        let c = Vec2::new(det::powi(2.0_f64, 28) + 64.0, det::powi(2.0_f64, 28) + 64.0);
+        let q = det::powi(2.0_f64, -24);
         let corners = [
             Vec2::new(32.0, 32.0),
             Vec2::new(16.0, 16.0),
@@ -2052,12 +2165,12 @@ mod recognition {
         ];
         let controls = [0, 1, 2, 3].map(|i| corners[i] + corners[(i + 1) % 4]);
         // A spike: the first quarter starts and ends at the same corner.
-        let c2 = Vec2::new(2.0_f64.powi(27) + 10.0, 2.0_f64.powi(27) + 10.0);
+        let c2 = Vec2::new(det::powi(2.0_f64, 27) + 10.0, det::powi(2.0_f64, 27) + 10.0);
         let spike = [
             Vec2::new(4.0, 4.0),
             Vec2::new(4.0, 4.0),
             Vec2::new(-4.0, -4.0),
-            Vec2::new(-4.0, -4.0 + 2.0_f64.powi(-25)),
+            Vec2::new(-4.0, -4.0 + det::powi(2.0_f64, -25)),
         ];
         let spike_controls = [
             Vec2::new(8.0, 8.0),
@@ -2067,7 +2180,7 @@ mod recognition {
         ];
         // A first quarter that goes out and back near the origin, thinner than even the
         // local cell resolves.
-        let q = 3.0 * 2.0_f64.powi(-55);
+        let q = 3.0 * det::powi(2.0_f64, -55);
         let fold = [
             Vec2::new(1.0, 1.0),
             Vec2::new(1.0, 1.0),
@@ -2077,7 +2190,7 @@ mod recognition {
         let fold_controls = [
             Vec2::new(1.5, 1.5),
             Vec2::new(0.5, 0.5),
-            Vec2::new(-0.5, -0.5 + 2.0_f64.powi(-54)),
+            Vec2::new(-0.5, -0.5 + det::powi(2.0_f64, -54)),
             Vec2::new(0.5, 0.5),
         ];
         for ellipse in [
@@ -2143,7 +2256,7 @@ mod recognition {
         // The world-coordinate midpoint rounds to c, but the x displacements are +4/-3
         // or +4/-3.5. Even when one offset reconstructs both rounded endpoints, the local
         // asymmetry is significant and must not be replaced by a full ellipse.
-        let c = 2.0_f64.powi(52);
+        let c = det::powi(2.0_f64, 52);
         for left in [3.0, 3.5] {
             let points = [
                 Vec2::new(c + 4.0, 0.0),
@@ -2195,8 +2308,9 @@ mod recognition {
                     ((arc.start + arc.end) * 0.5, piece.point_at(0.5)),
                     (arc.end, b),
                 ] {
-                    let actual =
-                        arc.center + arc.major * t.cos() + arc.major.perp() * (arc.ratio * t.sin());
+                    let actual = arc.center
+                        + arc.major * det::cos(t)
+                        + arc.major.perp() * (arc.ratio * det::sin(t));
                     assert!(
                         actual.dist(expected) < 1e-12,
                         "{piece:?}: {actual:?} != {expected:?}"
@@ -2250,7 +2364,7 @@ mod recognition {
     fn profile_conic_ellipse_refuses_lost_local_displacements() {
         // The exact stored-input midpoint is (C+2.5,1), but the world sum rounds
         // it to (C+2,1). The old extraction then moves A from C+4 to C+3.
-        let c = 2.0_f64.powi(52);
+        let c = det::powi(2.0_f64, 52);
         for x_sign in [1.0, -1.0] {
             for reflect in [1.0, -1.0] {
                 let a = Vec2::new(x_sign * (c + 4.0), 0.0);
@@ -2320,7 +2434,7 @@ mod recognition {
                     center,
                     major,
                     ratio,
-                    direction * 2.0 * w.acos(),
+                    direction * 2.0 * det::acos(w),
                     [start, Vec2::new(middle_x, 0.0), end],
                 );
             }
@@ -2364,7 +2478,7 @@ mod recognition {
             .zip(points)
         {
             let actual =
-                arc.center + arc.major * t.cos() + arc.major.perp() * (arc.ratio * t.sin());
+                arc.center + arc.major * det::cos(t) + arc.major.perp() * (arc.ratio * det::sin(t));
             assert!(
                 actual.dist(expected) < 1e-12,
                 "point: {actual:?}, expected {expected:?}, {arc:?}"
@@ -2391,7 +2505,7 @@ mod recognition {
                     Vec2::new(7.0, -9.5 * reflection),
                     Vec2::new(0.0, 7.5),
                     2.0 / 3.0,
-                    direction * 2.0 * 0.6_f64.acos(),
+                    direction * 2.0 * det::acos(0.6_f64),
                     [start, Vec2::new(7.0, -2.0 * reflection), end],
                 );
             }
@@ -2603,7 +2717,7 @@ mod recognition {
 
     #[test]
     fn profile_ellipse_recognizes_unequal_integer_partitions_through_the_real_candidate() {
-        let far = 2.0_f64.powi(52);
+        let far = det::powi(2.0_f64, 52);
         for three in [false, true] {
             let original = ellipse_unequal_pieces(three);
             for (center, scale) in [
@@ -2746,7 +2860,7 @@ mod recognition {
 
     #[test]
     fn profile_ellipse_uses_local_cells_at_large_world_coordinates() {
-        let c = 2.0_f64.powi(52);
+        let c = det::powi(2.0_f64, 52);
         let original = transform_ellipse_pieces(
             &ellipse_unequal_pieces(false),
             Vec2::new(c, c),
@@ -2890,7 +3004,7 @@ mod recognition {
     fn profile_ellipse_arithmetic_retains_exact_dyadic_residuals() {
         use crate::prism::recognition::EllipseScalar as Number;
         let number = |x| Number::exact(x).expect("finite dyadic fixture");
-        let large = 2.0_f64.powi(53);
+        let large = det::powi(2.0_f64, 53);
         let sum = number(large).plus(number(1.0)).expect("finite sum");
         assert_eq!((sum.hi, sum.lo, sum.radius), (large, 1.0, 0.0));
         let cancellation = sum.minus(number(large)).expect("exact cancellation");
@@ -2898,16 +3012,16 @@ mod recognition {
             (cancellation.hi, cancellation.lo, cancellation.radius),
             (1.0, 0.0, 0.0)
         );
-        let e = 2.0_f64.powi(-27);
+        let e = det::powi(2.0_f64, -27);
         let product = number(1.0 + e)
             .times(number(1.0 - e))
             .expect("finite product");
         // (1+2^-27)(1-2^-27) = 1-2^-54; the low term cannot be discarded.
         assert_eq!((product.hi, product.lo), (1.0, -e * e));
-        assert!(product.radius < 2.0_f64.powi(-100));
-        let third = 2.0_f64.powi(-108);
+        assert!(product.radius < det::powi(2.0_f64, -100));
+        let third = det::powi(2.0_f64, -108);
         let three_terms = number(1.0)
-            .plus(number(2.0_f64.powi(-54)))
+            .plus(number(det::powi(2.0_f64, -54)))
             .expect("pair")
             .plus(number(third))
             .expect("three terms");
@@ -2922,30 +3036,30 @@ mod recognition {
         use crate::prism::recognition::EllipseScalar as Number;
         let number = |x| Number::exact(x).expect("finite fixture");
         let dyadic = number(1.0)
-            .plus(number(2.0_f64.powi(-53)))
+            .plus(number(det::powi(2.0_f64, -53)))
             .expect("exact two-term numerator");
         let quotient = dyadic.divided_by(number(2.0)).expect("dyadic quotient");
-        assert_eq!((quotient.hi, quotient.lo), (0.5, 2.0_f64.powi(-54)));
-        assert!(quotient.radius < 2.0_f64.powi(-100));
+        assert_eq!((quotient.hi, quotient.lo), (0.5, det::powi(2.0_f64, -54)));
+        assert!(quotient.radius < det::powi(2.0_f64, -100));
         let third = number(1.0).divided_by(number(3.0)).expect("one third");
         let correction = third.minus(number(1.0 / 3.0)).expect("retain correction");
         // The exact correction is 1/(3*2^54), strictly between these independent dyadics.
         assert_eq!(
             correction
-                .minus(number(2.0_f64.powi(-56)))
+                .minus(number(det::powi(2.0_f64, -56)))
                 .expect("lower comparison")
                 .sign(),
             Some(1)
         );
         assert_eq!(
-            number(2.0_f64.powi(-55))
+            number(det::powi(2.0_f64, -55))
                 .minus(correction)
                 .expect("upper comparison")
                 .sign(),
             Some(1)
         );
-        assert!(third.radius < 2.0_f64.powi(-100));
-        let e = 2.0_f64.powi(-27);
+        assert!(third.radius < det::powi(2.0_f64, -100));
+        let e = det::powi(2.0_f64, -27);
         let square = number(1.0 + 2.0 * e)
             .plus(number(e * e))
             .expect("(1+e)^2 exactly");
@@ -2953,7 +3067,7 @@ mod recognition {
         assert!(root
             .minus(number(1.0 + e))
             .expect("compare analytic root")
-            .fits(2.0_f64.powi(-100)));
+            .fits(det::powi(2.0_f64, -100)));
     }
 
     #[test]
@@ -2976,7 +3090,7 @@ mod recognition {
         assert!(underflow.radius >= minimum);
         assert!(!underflow.fits(0.0));
         assert_eq!(underflow.sign(), None);
-        let radius = 2.0_f64.powi(-53);
+        let radius = det::powi(2.0_f64, -53);
         assert!(number(radius).fits(radius));
         assert!(!number(next_up(radius)).fits(radius));
         let uncertain = Number {
@@ -2997,36 +3111,36 @@ mod recognition {
         let number = |x| Number::exact(x).expect("finite fixture");
         let center = number(0.5);
         let lower_midpoint = center
-            .minus(number(2.0_f64.powi(-55)))
+            .minus(number(det::powi(2.0_f64, -55)))
             .expect("lower midpoint");
         let upper_midpoint = center
-            .plus(number(2.0_f64.powi(-54)))
+            .plus(number(det::powi(2.0_f64, -54)))
             .expect("upper midpoint");
         assert_eq!(lower_midpoint.rounds_to(0.5), Some(false));
         assert_eq!(upper_midpoint.rounds_to(0.5), Some(false));
         assert_eq!(
             center
-                .minus(number(2.0_f64.powi(-56)))
+                .minus(number(det::powi(2.0_f64, -56)))
                 .expect("inside lower cell")
                 .rounds_to(0.5),
             Some(true)
         );
         assert_eq!(
             center
-                .plus(number(2.0_f64.powi(-55)))
+                .plus(number(det::powi(2.0_f64, -55)))
                 .expect("inside upper cell")
                 .rounds_to(0.5),
             Some(true)
         );
         assert_eq!(
             center
-                .minus(number(3.0 * 2.0_f64.powi(-56)))
+                .minus(number(3.0 * det::powi(2.0_f64, -56)))
                 .expect("outside lower cell")
                 .rounds_to(0.5),
             Some(false)
         );
-        let local = 2.0_f64.powi(-52);
-        let c = 2.0_f64.powi(52);
+        let local = det::powi(2.0_f64, -52);
+        let c = det::powi(2.0_f64, 52);
         assert_eq!(ellipse_local_resolution(-4.0, 4.0), Some(local));
         assert_eq!(ellipse_local_resolution(c - 4.0, c + 4.0), Some(local));
         assert_eq!(
@@ -3043,6 +3157,7 @@ mod recognition {
 mod arc_conversion_regressions {
     use super::super::arc_conversion::*;
     use super::super::profile::Seg2;
+    use crate::math::det;
     use crate::math::Vec2;
 
     #[test]
@@ -3072,7 +3187,7 @@ mod arc_conversion_regressions {
 
     #[test]
     fn arc_degree_conversion_refuses_large_phase_error_for_both_orientations() {
-        for start in [2.0_f64.powi(50), -2.0_f64.powi(50)] {
+        for start in [det::powi(2.0_f64, 50), -det::powi(2.0_f64, 50)] {
             for sweep in [1.0, -1.0] {
                 let arc = Seg2::Arc {
                     center: Vec2::ZERO,
@@ -3126,7 +3241,7 @@ mod arc_conversion_regressions {
             let shape = exact_piece(&arc, 0, 1, scalar_encoding(Some)).unwrap();
             assert!(matches!(shape, PathShape::Arc { a0, a1, .. } if (a0, a1) == expected));
         }
-        for start in [0.0, -1e-13, 1e-13, 1.0_f64.atan2(2.0)] {
+        for start in [0.0, -1e-13, 1e-13, det::atan2(1.0_f64, 2.0)] {
             let arc = Seg2::Arc {
                 center: Vec2::ZERO,
                 radius: 8.0,
@@ -3673,7 +3788,7 @@ mod arc_conversion_regressions {
         let arc_end = arc.end();
         let arc_p1 = Vec2::new(arc_end.x + 1e-4, arc_end.y);
         let arc_p2 = Vec2::new(arc_end.x + 2e-4, arc_end.y);
-        let expected_bulge = (FRAC_PI_2 * 0.25).tan();
+        let expected_bulge = det::tan(FRAC_PI_2 * 0.25);
 
         let after_arc = [
             arc,
@@ -4236,7 +4351,7 @@ mod arc_conversion_regressions {
 
     #[test]
     fn translated_conic_keeps_its_rational_definition_in_public_arc_conversion() {
-        let c = 2.0_f64.powi(52);
+        let c = det::powi(2.0_f64, 52);
         let w = 0.5_f64.sqrt();
         let a = Vec2::new(c + 4.0, 0.0);
         let apex = Vec2::new(c + 4.0, 2.0);
@@ -4814,6 +4929,72 @@ fn the_cuts_between_two_planes_keep_the_side_each_plane_faces_along_the_travel()
     }
 }
 
+#[test]
+fn a_point_is_on_a_side_of_a_plane_only_where_the_rounding_of_its_height_proves_it() {
+    use super::profile::side;
+    use crate::geom::vector3d::Vec3;
+    let tol = 1e-9;
+    // Plainly above, below and on the plane z = 0, and the other way round with the plane
+    // turned over; within `tol` of it, on neither side.
+    assert_eq!(side(&xy(), Vec3::new(3.0, 4.0, 30.0), tol), Some(true));
+    assert_eq!(side(&xy(), Vec3::new(3.0, 4.0, -30.0), tol), Some(false));
+    assert_eq!(
+        side(&flipped(&xy()), Vec3::new(3.0, 4.0, 30.0), tol),
+        Some(false)
+    );
+    assert_eq!(side(&xy(), Vec3::new(1.0, 1.0, 0.0), tol), None);
+    assert_eq!(side(&xy(), Vec3::new(0.0, 0.0, 5e-10), tol), None);
+    // On the world's own axes every product is exact, so a height just past `tol` is proved
+    // even 100 km out.
+    assert_eq!(side(&xy(), Vec3::new(1e8, -1e8, 2e-9), tol), Some(true));
+    // A plane at a slant through the origin, and a point 100 km out on it: its height computes
+    // to 3.7e-9, past `tol`, but is 7.4e-10 on the given numbers (exact rational arithmetic),
+    // within it. The rounding of the two products, each of about 2.6e7, is larger than that gap:
+    // neither side is proved. A micrometre higher is.
+    let slant = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 0.27245581322708806, 0.9621682960058319],
+    };
+    let out = Vec3::new(0.0, 27245581.322708808, 96216829.6005832);
+    assert_eq!(side(&slant, out, tol), None);
+    assert_eq!(
+        side(&slant, Vec3::new(0.0, out.y, out.z + 1e-6), tol),
+        Some(true)
+    );
+    // The skewed plane and the point in it of the test above: the exact height is 6.5e-20, the
+    // computed one -3.0e-18, turned by the rounded cross product's own error. With no
+    // tolerance at all, the sign is still not proved.
+    let skewed = Frame {
+        origin: [0.0; 3],
+        x_axis: [0.7630602430259357, 0.5337981110040966, -0.6271414980178043],
+        y_axis: [
+            -0.2825470651847899,
+            -0.21302882140758705,
+            0.2364626900932829,
+        ],
+    };
+    let inside = Vec3::new(
+        -0.2427861617614619,
+        -0.17197831559588642,
+        0.20013036254154304,
+    );
+    assert_eq!(side(&skewed, inside, 0.0), None);
+    // Numbers that are not finite, and a tolerance that is negative, prove nothing.
+    assert_eq!(side(&xy(), Vec3::new(0.0, 0.0, f64::NAN), tol), None);
+    assert_eq!(side(&xy(), Vec3::new(0.0, 0.0, f64::INFINITY), tol), None);
+    assert_eq!(side(&xy(), Vec3::new(3.0, 4.0, 30.0), -1.0), None);
+    // Nor do a height or a bound that overflow: a point at the largest coordinates, and axes so
+    // long that their cross product does.
+    assert_eq!(side(&xy(), Vec3::new(f64::MAX, f64::MAX, 1.0), tol), None);
+    let huge = Frame {
+        origin: [0.0; 3],
+        x_axis: [1e200, 0.0, 0.0],
+        y_axis: [0.0, 1e200, 0.0],
+    };
+    assert_eq!(side(&huge, Vec3::new(0.0, 0.0, 1.0), tol), None);
+}
+
 /// Straight members (`member`): closed forms for the middle line, the extrusion range, trims to
 /// planes and butt joints, and the refusals.
 mod member {
@@ -5178,7 +5359,7 @@ fn gusset_face_boundaries_are_measured_on_their_exact_curves() {
     // A parabola (w = 1) takes 2/3 of its control triangle; a hyperbola (w = cosh 1) takes
     // cosh 1 (sinh 1 cosh 1 - 1) / sinh³ 1; across w = 1 the share is continuous.
     assert!((conic_share(1.).unwrap() - 2. / 3.).abs() < 1e-15);
-    let (c, sh) = (1f64.cosh(), 1f64.sinh());
+    let (c, sh) = (det::cosh(1f64), det::sinh(1f64));
     assert!((conic_share(c).unwrap() - c * (sh * c - 1.) / (sh * sh * sh)).abs() < 1e-12);
     for w in [1. - 1.1e-4, 1. - 0.9e-4, 1. + 0.9e-4, 1. + 1.1e-4] {
         assert!(
