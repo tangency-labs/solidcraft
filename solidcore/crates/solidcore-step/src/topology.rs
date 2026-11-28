@@ -1502,6 +1502,77 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
     })
 }
 
+/// A rational spline surface that closes on itself along a direction of degree 1 with its end
+/// control lines the same points but their weights a constant factor `kappa` apart (every control
+/// line's last weight `kappa` times its first, every coordinate of the homogeneous point too),
+/// with the last control line divided by `kappa`, so the two end lines are one and the surface
+/// closes as the kernel takes it. Exact: a degree-1 span from a point `P` to a point `Q` of
+/// weights `a` and `b` is the segment `PQ` for any positive weights, and across lines the surface
+/// is `Σ N_i (A_i (1 - t) + B_i t) / Σ N_i (a_i (1 - t) + b_i t)` with `a_i, b_i` the weights of
+/// line `i`; with every `b_i` scaled by `1 / kappa` the same value is had at `t'` with
+/// `t' / (1 - t') = t / (kappa (1 - t))`, a reparametrisation of the last span. The points of the
+/// surface do not move; its parameter along the last span does, which the pcurves, made after, do
+/// not depend on. A higher degree is left as it is: moving one control line's weight there bends
+/// the surface. "The same" is to the rounding of a product: each coordinate within `8 ε` of its
+/// own size (the quotient `kappa` and each product rounded once, and the control points a few
+/// operations from the file's digits), far below `tol`. A net no wider than ten `tol` across the
+/// direction (its lines nearly one) is left alone, as in [`closed_within`]. One direction per
+/// call, the first that qualifies; `None` where none does.
+pub(crate) fn degree_one_ends_rescaled(s: &BSurface, tol: f64) -> Option<BSurface> {
+    let BSurface::RationalSpline { u_knots, v_knots, homogeneous } = s else { return None };
+    let counts = [homogeneous.len(), homogeneous.first().map_or(0, Vec::len)];
+    let columns = transposed(homogeneous);
+    let rounding = 8.0 * f64::EPSILON;
+    for d in 0..2 {
+        let knots = if d == 0 { u_knots } else { v_knots };
+        let count = counts.get(d).copied().unwrap_or(0);
+        // Degree 1, clamped: the first and last knot twice, so the end lines are the surface's ends.
+        let clamped = knots.len() == count + 2 && matches!((knots.get(..2), knots.get(count..)), (Some([a, b]), Some([c, e])) if a == b && c == e);
+        if count < 3 || !clamped {
+            continue;
+        }
+        let lines = if d == 0 { homogeneous } else { &columns };
+        let (Some(first), Some(last), Some(mid)) = (lines.first(), lines.last(), lines.get(lines.len() / 2)) else { continue };
+        if first.len() != last.len() || first.len() != mid.len() || first.is_empty() {
+            continue;
+        }
+        let (Some(a), Some(b)) = (first.first(), last.first()) else { continue };
+        if first == last || !(a[3] > 0.0 && b[3] > 0.0) {
+            continue;
+        }
+        let kappa = b[3] / a[3];
+        if !(kappa > 0.0 && kappa.is_finite()) {
+            continue;
+        }
+        let same = first.iter().zip(last).all(|(x, y)| {
+            x[3] > 0.0 && y[3] > 0.0 && x.iter().zip(y).all(|(p, q)| (p * kappa - q).abs() <= rounding * (p * kappa).abs().max(q.abs()))
+        });
+        let wide = first.iter().zip(mid).any(|(x, m)| match (cartesian_point(x), cartesian_point(m)) {
+            (Some(p), Some(q)) => p.dist(q) > 10.0 * tol,
+            _ => false,
+        });
+        if !(same && wide) {
+            continue;
+        }
+        let mut rows = homogeneous.clone();
+        // The last line becomes the first, exactly: it is the first to within rounding.
+        if d == 0 {
+            *rows.last_mut()? = first.clone();
+        } else {
+            for r in &mut rows {
+                let x = *r.first()?;
+                *r.last_mut()? = x;
+            }
+        }
+        return Some(BSurface::RationalSpline { u_knots: u_knots.clone(), v_knots: v_knots.clone(), homogeneous: rows });
+    }
+    None
+}
+
+fn cartesian_point(h: &[f64; 4]) -> Option<Vec3> {
+    (h[3] > 0.0).then(|| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]))
+}
+
 /// The angle (degrees) past which the kernel's check takes a control polygon's step as turning
 /// back on the one before it (its B-spline surface test 5, "NonMonotonic CPts").
 const TURNS_BACK_DEGREES: f64 = 170.0;
