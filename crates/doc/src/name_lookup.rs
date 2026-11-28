@@ -1850,25 +1850,29 @@ fn resuffixed_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec
 /// The one piece of a split face that point `p` lies on (exactly, as [`on_face`] decides), when
 /// the stored name `name` is the whole face's (not a piece told apart by its neighbours, nor a name
 /// saved before format 14), and all the faces answering to it are on one body. When the point lies
-/// on none of them, the piece nearest it ([`nearest_split_face_piece`]): the cut that split the
-/// face now also covers the point (it was picked between two letters, and new words put a letter
-/// there), and every piece lies on the face's surface, which is all a level reference stands for.
-/// `None` when the point lies on several (an edge they share), or the pieces are on several bodies.
+/// on none of them and the face is flat, the piece nearest it ([`nearest_split_face_piece`]): the
+/// cut that split the face now also covers the point (it was picked between two letters, and new
+/// words put a letter there), and every piece lies on the face's plane, which is all a level
+/// reference stands for. The point is moved onto that piece, as onto a whole face that moved. `None`
+/// when the point lies on several (an edge they share), on none of the pieces of a face that is
+/// not flat (each piece of a curved face is at another level), or the pieces are on several bodies.
 fn split_face_piece(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
     if !p.is_finite() {
         return None;
     }
     let (bi, pieces) = split_face_pieces(st, name)?;
     let b = st.bodies.get(bi)?;
+    let flat = pieces.iter().all(|&f| b.body.planar_face(f).is_some());
     let mut on = pieces.into_iter().filter_map(|f| on_face(b, f, p));
     match (on.next(), on.next()) {
         (Some((face, point)), None) => Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true }),
         (Some(_), Some(_)) => None,
-        (None, _) => {
+        (None, _) if flat => {
             let (_, face) = nearest_split_face_piece(st, name, p)?;
             let point = b.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?.to.into();
             Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: false })
         }
+        (None, _) => None,
     }
 }
 
