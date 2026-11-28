@@ -182,9 +182,14 @@ fn short(text: &str) -> String {
 
 fn element(e: &quick_xml::events::BytesStart) -> Node {
     let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-    let attrs = e
-        .attributes()
+    // quick-xml's duplicate check scans all preceding names. Keep its
+    // first-occurrence behaviour with a set of qualified names instead.
+    let mut names = std::collections::HashSet::new();
+    let mut attributes = e.attributes();
+    attributes.with_checks(false);
+    let attrs = attributes
         .flatten()
+        .filter(|a| names.insert(a.key))
         .map(|a| {
             let k = String::from_utf8_lossy(a.key.local_name().as_ref()).to_string();
             let v = a
@@ -681,6 +686,23 @@ pub(crate) fn read_e57_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_attributes_keep_the_first_qualified_name() {
+        let mut tag = String::from(r#"<e57Root xmlns:a="urn:a" xmlns:b="urn:b" type="Structure""#);
+        for i in 0..256 {
+            tag.push_str(&format!(r#" p{i}="{i}""#));
+        }
+        tag.push_str(r#" type="ignored" a:label="one" b:label="two" a:label="ignored" />"#);
+        let root = parse_xml(&tag).unwrap();
+        assert_eq!(root.attr("type"), Some("Structure"));
+        assert_eq!(root.attr("label"), Some("one"));
+        assert_eq!(root.attrs.iter().filter(|(k, _)| k == "label").count(), 2);
+        assert_eq!(root.attrs.iter().filter(|(k, _)| k == "type").count(), 1);
+        for i in 0..256 {
+            assert_eq!(root.attr(&format!("p{i}")), Some(i.to_string().as_str()));
+        }
+    }
 
     /// A field of a test scan, with its values.
     enum F {
