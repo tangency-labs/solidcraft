@@ -1054,7 +1054,7 @@ fn an_offset_typed_in_an_inch_design_is_inches() {
 }
 
 #[test]
-fn thread_dialog_checks_evaluated_sizes_and_sends_the_original_expression() {
+fn thread_dialog_sends_the_original_expression_and_leaves_validation_to_the_command() {
     for source in ["size_name", "size_name + ''"] {
         let mut h = shaft();
         h.app.run("parameters.add", json!({"name":"size_name","expression":"M8","unit":"text"})).unwrap();
@@ -1069,7 +1069,13 @@ fn thread_dialog_checks_evaluated_sizes_and_sends_the_original_expression() {
             assert_eq!(commands[0].1["designation"], source);
         }
         h.app.run("parameters.change", json!({"name":"size_name","expression":"unknown_size"})).unwrap();
-        let error = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
-        assert!(error.contains("unknown metric thread `unknown_size`"), "{error}");
+        for commands in [
+            crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(),
+            apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(),
+        ] {
+            assert_eq!(commands[0].1["designation"], source);
+            let error = h.app.session.execute(&commands[0].0, &commands[0].1).unwrap_err().to_string();
+            assert!(error.contains("unknown metric thread `unknown_size`"), "{error}");
+        }
     }
 }

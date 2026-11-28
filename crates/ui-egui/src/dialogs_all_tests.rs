@@ -4578,10 +4578,14 @@ fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
     for source in ["size_name", "size_name + ''"] {
         let mut h = Harness::new();
         h.app.run("parameters.add", json!({"name":"size_name","expression":"M5","unit":"text"})).unwrap();
+        // The blind hole ends at z=2. Reopening on the drilled body can pick that
+        // floor, so repick the original top face when applying the depth edit.
         h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        let top = face_sel(&h.app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         h.app.run("solid.hole", json!({"position":[10,10,10],"thread":source,"depth":8})).unwrap();
         let id = h.app.session.doc.features.last().unwrap().id;
         let mut d = for_feature(&h.app, id, None).unwrap();
+        d.inputs[0].items = vec![top];
         let Kind::Hole { depth, .. } = &mut d.kind else { panic!("expected Hole") };
         *depth = "7 mm".into();
         for (cmd, p) in apply_commands(&h.app, &d).unwrap() {
