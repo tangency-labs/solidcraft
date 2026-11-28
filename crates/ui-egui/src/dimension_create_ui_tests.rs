@@ -143,6 +143,34 @@ fn click_d1_and_apply(h: &mut Harness) -> String {
     expr
 }
 
+/// #9913, #11138: clicking a named driven dimension while another dimension's value is typed
+/// inserts its read-only name, and the value follows what it measures.
+#[test]
+fn clicking_a_named_driven_dimension_inserts_its_name() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"name":"span","text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    h.settle();
+    crate::dim_view::edit_param(&h.app, "d2");
+    h.frames(5);
+    type_value(&mut h, "( ) / 4");
+    h.step(&json!({"key":"Home"})).unwrap();
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    assert!(crate::dim_view::editing(), "a reference click keeps the editor open");
+    h.frames(40);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "( span) / 4");
+    assert!((h.app.session.doc.eval("d2", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 5.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
 #[test]
 fn clicking_another_dimension_appends_its_name_to_the_typed_text() {
     for (typed, expected) in [("2 * ", "2 * d1"), ("10 + ", "10 + d1")] {

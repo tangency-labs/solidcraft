@@ -6124,6 +6124,79 @@ fn driven_dimension_parameter_rejects_self_and_forward_references_and_edits() {
     assert!(ext_err.contains("forward reference"), "{ext_err}");
 }
 
+/// #11138, #9913: a dimension of the sketch that defines a driven dimension may use it, when it
+/// doesn't move what the driven dimension measures: the sketch settles on the value measured in
+/// the same rebuild. One that moves it would depend on itself: refused as a circular reference.
+#[test]
+fn driven_dimension_parameter_drives_another_dimension_of_its_own_sketch() {
+    let (mut doc, s) = plate_doc();
+    let (cid, slot) = {
+        let sk = doc.sketch_mut(s).unwrap();
+        let (p0, p2) = match (&sk.curves[0].kind, &sk.curves[1].kind) {
+            (solidcraft_sketch::CurveKind::Line { a, .. }, solidcraft_sketch::CurveKind::Line { b, .. }) => (*a, *b),
+            _ => panic!("expected the rectangle's lines"),
+        };
+        let cid = sk.add_constraint(ConstraintKind::Distance { p: p0, q: p2, value: 50.0 }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
+            c.driven = true;
+        }
+        // A line apart from the rectangle.
+        let a = sk.add_point(Vec2::new(60.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(70.0, 0.0), None).unwrap();
+        (cid, sk.add_line_pts(a, b, None).unwrap())
+    };
+    doc.set_driven_dimension_param(s, &cid, Some("diag")).unwrap();
+    let half = doc.new_model_param("diag / 2", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: slot, value: 10.0 }, Some(half.clone())).unwrap();
+    doc.check_driven_timeline().unwrap();
+    let length = |m: &Model| {
+        let state = m.state();
+        let sk = &state.sketch(s).unwrap().sketch;
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(half.as_str())).and_then(|c| c.kind.value()).unwrap()
+    };
+
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    assert!((length(&m) - 25.0).abs() < 1e-6, "{}", length(&m));
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (0, 0), "nothing changed, nothing is built again");
+
+    // A wider plate: the diagonal and the line follow in one rebuild.
+    doc.set_param("width", "60 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    let diag = (60.0_f64.powi(2) + 30.0_f64.powi(2)).sqrt();
+    assert!((length(&m) - diag / 2.0).abs() < 1e-6, "{} != {}", length(&m), diag / 2.0);
+
+    // Saved and opened again, it builds the same.
+    let reopened = Document::from_json(&doc.to_json()).unwrap();
+    let mut m2 = Model::new();
+    m2.evaluate(&reopened);
+    assert!((length(&m2) - diag / 2.0).abs() < 1e-6, "{}", length(&m2));
+
+    // The rectangle's height from the diagonal would depend on itself: refused, and a saved file
+    // that does it fails cleanly instead of looping.
+    let height = doc
+        .sketch(s)
+        .unwrap()
+        .constraints
+        .iter()
+        .find(|c| matches!(c.kind, ConstraintKind::Length { value, .. } if (value - 30.0).abs() < 1e-9))
+        .and_then(|c| c.param.clone())
+        .unwrap();
+    let e = doc.change_param(&height, "diag * 0.5", None, None).unwrap_err().to_string();
+    assert!(e.contains("circular reference"), "{e}");
+    let mut bad = doc.clone();
+    if let Some(p) = bad.params.iter_mut().find(|p| p.name == height) {
+        p.expr = "diag * 0.5".into();
+    }
+    let mut m3 = Model::new();
+    m3.evaluate(&bad);
+    let e = m3.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("circular reference"), "{e}");
+}
+
 /// #18815: a design with a failing feature still keeps a partial model cache for all valid
 /// upstream and independent features; reopening adopts those cached states, re-evaluates only
 /// the failing feature (`last_recomputed == 1`), and reproduces the exact error and final state.

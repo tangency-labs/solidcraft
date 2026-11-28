@@ -2866,7 +2866,13 @@ fn evaluation_values_for_state(
     let mut available = BTreeMap::new();
     let mut unavailable = BTreeMap::new();
     for d in driven_meta {
-        if d.feature_index == feature_index {
+        // Its own sketch's dimensions may use it (#11138): the solve starts from what it measured
+        // last and settles ([`Document::settle_own_driven`]).
+        let own_sketch =
+            d.feature_index == feature_index && doc.features.get(feature_index).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }));
+        if own_sketch && let Some(v) = d.value {
+            available.insert(d.name.clone(), v);
+        } else if d.feature_index == feature_index {
             unavailable.insert(
                 d.name.clone(),
                 format!("circular reference: driven dimension `{}` cannot be used in the sketch `{}` that defines it", d.name, d.feature_name),
