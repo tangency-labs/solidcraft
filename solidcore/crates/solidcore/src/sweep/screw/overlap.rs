@@ -166,9 +166,9 @@ fn within(iv: &Extent1d, t: f64) -> f64 {
 /// The crossing of curve `ci` at `ti` with copy `m` pitches along the axis of curve `cj` at
 /// `tj`, polished to rounding by Newton's method in section coordinates. Where the two
 /// tangents are parallel the crossing is a touch and the solver's parameters are kept. A
-/// crossing the solver found within `tol` that clamping to the curves' ends keeps from reaching
-/// rounding (flanks of neighbouring turns a hair apart) stands where its residual is within
-/// `tol`, the distance the arrangement decides crossings with.
+/// parameter clamped to its curve's end whose point lies within `tol` of the other curve is the
+/// end itself (the curve ends within the distance the arrangement decides crossings with); any
+/// other crossing must reach rounding.
 fn polish(
     k: &Kernel,
     frame: Frame,
@@ -211,7 +211,8 @@ fn polish(
         tj = within(ij, tj + dtj);
     }
     let (f, _) = residual(ti, tj)?;
-    if f.length() <= tol {
+    let at_end = |t: f64, iv: &Extent1d| t == iv.min() || t == iv.max();
+    if f.length() <= tol && (at_end(ti, ii) || at_end(tj, ij)) {
         return Ok((ti, tj));
     }
     Err(bad(
