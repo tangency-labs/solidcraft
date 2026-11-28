@@ -8,6 +8,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+# The macOS release app ships stripped and carries a symbol index for its crash reports instead
+# (src/crash_symbols.rs, docs/crash-reports.md): capture the frames' addresses, read the index, and
+# demangle the names it holds.
+[target.'cfg(target_os = "macos")'.dependencies]
+backtrace = "0.3"
+flate2 = "1"
+rustc-demangle = "0.1"
+
 [features]
 default = ["plugins"]
 plugins = ["dep:craft-plugin-wasm"]

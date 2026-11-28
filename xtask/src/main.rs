@@ -31,6 +31,7 @@ mod rustfmt;
 mod shared;
 mod skills;
 mod solidcore_paths;
+mod symbols;
 mod test;
 mod test_nextest;
 mod typescript;
@@ -125,6 +126,10 @@ commands:
                   write THIRD-PARTY-LICENSES.txt (the licences of every shipped crate, embedded
                   in the programs); --check only reports when it is out of date: pull requests
                   leave it to the Generated files workflow on main
+  symbols BIN --out FILE
+                  write the gzip symbol index the macOS app bundle carries for crash reports
+                  (docs/crash-reports.md): the stripped app's text symbols, by offset from its
+                  image base; BIN is one architecture's binary, not the universal one
   fold-pending    fold assets/locales/pending/*.json into the catalogs and attribution/pending/*.md
                   into ATTRIBUTION.md, and delete them (the Generated files workflow runs this on
                   main; pull requests add the pending files instead of editing the shared ones)
@@ -212,6 +217,7 @@ fn main() -> ExitCode {
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),
+        Some("symbols") => symbols::run(&root(), &rest),
         Some("fold-pending") => pending::run(&root()),
         Some("skills") => skills::run(&root()),
         Some("mesh-decisions") => mesh_decisions::run(&root()),
