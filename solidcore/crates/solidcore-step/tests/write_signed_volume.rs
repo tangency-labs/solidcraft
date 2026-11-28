@@ -1322,6 +1322,58 @@ fn a_cavity_is_written_as_a_void() {
     assert_right_side_out("cavity", &mut kernel, &mut solid, 973.0, 1e-12);
 }
 
+/// A small curved `BREP_WITH_VOIDS` placed far from the world origin keeps its void shell facing
+/// into the cavity on STEP round-trip instead of flipping to `V_outer + V_void` (#23913), whether
+/// `ORIENTED_CLOSED_SHELL` carries `.T.` or `.F.` (#3730), and whether the cavity's axis is
+/// aligned with the outer cylinder's or tilted off it (its curved faces then meet the world axes
+/// obliquely, which a world-origin quadrature of the faces' flux handles worst).
+#[test]
+fn a_far_from_origin_cylindrical_cavity_keeps_its_void_orientation() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::mass::integrator::properties::brep_mass_properties_default;
+    use solidcore::topology::brep::p5::transform;
+    let origin = Point3::new(500.0, 400.0, 300.0);
+    let expected = std::f64::consts::PI * (2.25_f64 * 2.25 * 5.0 - 1.2_f64 * 1.2 * 3.0);
+    for tilted in [false, true] {
+        let mut kernel = Kernel::default();
+        let outer = api::create_cylinder(&mut kernel, origin, 2.25, 5.0).unwrap();
+        let mut cavity = api::create_cylinder(&mut kernel, Point3::ZERO, 1.2, 3.0).unwrap();
+        // The cavity's centre stays at the outer cylinder's (500, 400, 302.5), its base half its
+        // height behind along its axis. Tilted, the axis leans by 7:24 and the cavity still lies
+        // inside the wall (reach 1.57 of 2.25 sideways, 1.78 of 2.5 along the axis).
+        let (base, x_axis) = if tilted {
+            (Point3::new(499.58, 400.0, 301.06), Vec3::new(0.96, 0.0, -0.28))
+        } else {
+            (Point3::new(500.0, 400.0, 301.0), Vec3::new(1.0, 0.0, 0.0))
+        };
+        let placement = Axis2Placement::new(base, x_axis, Vec3::new(0.0, 1.0, 0.0));
+        transform(&mut kernel, &mut cavity, &placement, None, false).unwrap();
+        let mut solid = boolean_difference(&mut kernel, outer, cavity).unwrap();
+        let ex = p21::parse(&write_step("far_cavity", &mut kernel, &mut solid)).unwrap();
+        for flip_oriented in [false, true] {
+            let mut case = ex.clone();
+            if flip_oriented {
+                for entity in case.entities.values_mut() {
+                    if entity.name() == "ORIENTED_CLOSED_SHELL" {
+                        let p = &mut entity.records[0].params[3];
+                        *p = Param::Enum(if flag(p) { "F" } else { "T" }.to_owned());
+                    }
+                }
+            }
+            let read = solidcore_step::topology::read_solids(&case);
+            assert!(read.failures.is_empty(), "tilted={tilted} flip={flip_oriented}: {:?}", read.failures);
+            assert_eq!(read.solids.len(), 1);
+            let mut back = solidcore_convert::brep::to_kernel_body(&mut kernel, &read.solids[0].brep, true).unwrap();
+            let mass = brep_mass_properties_default(&mut kernel, &mut back, 1e-8, 1.0, origin).unwrap();
+            assert!(
+                (mass.properties.volume - expected).abs() <= 1e-4,
+                "tilted={tilted} flip={flip_oriented}: volume {} != expected {expected}",
+                mass.properties.volume
+            );
+        }
+    }
+}
+
 /// A quadratic Bezier.
 fn bezier(points: [P; 3]) -> Curve {
     let control: Vec<Point3> = points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
