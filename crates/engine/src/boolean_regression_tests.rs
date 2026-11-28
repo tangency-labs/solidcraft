@@ -117,6 +117,29 @@ fn a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds() {
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
 
+/// #4704: a 360° revolve joined to a body revolved a whole turn in the same plane about another
+/// axis (two sectors of one disc, each turned about a different diameter) failed SMLib's check
+/// ("an edge tolerance over 1 mm"): the tool's seam was turned away from the plane as for #18039,
+/// but the body's seam is on surfaces about another axis, so the turn put the tool's seam across
+/// the body's sphere instead of away from a seam. The tool is turned only when the body's seam is
+/// on a surface about the tool's own axis, and the join builds. Both solids are bounded by the
+/// disc's sphere and by cones through its centre, so the union is r³/3 times the solid angle the
+/// two cover: 6298.80 mm³. The design is the owner's (`revolve-360-join-other-axis.sc`).
+#[test]
+fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
 /// #14419: solids touching along a line and joined as one body (`touching: one_body`) keep a
 /// copy each of that line and its end points in the record. A later boolean whose tool met the
 /// line sent both copies to SMLib: a tool on one of them could not be related to both ("relate:
