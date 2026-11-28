@@ -1,6 +1,7 @@
 //! The band's room through ops (SolidCraft's taper cases): a wedge whose top face closes to a
-//! point, from either end; the kernel's refusals as [`Error`]s; a radius law refused where it
-//! runs out of room.
+//! point, from either end; the kernel's refusals as [`Error`]s; a radius law wider than its
+//! band's room built over the face's far edge, and one whose balls fold refused, alike by each
+//! variable-round call.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -122,6 +123,26 @@ fn record_top_front(b: &Body) -> (Order, usize) {
     (order, e)
 }
 
+/// The three variable-round calls on the wedge's top front edge, the law running from its end at
+/// (0, 0, 15): from that vertex, through the record's order, and from the end nearest a point.
+fn each_call(degree: usize, knots: &[f64], radii: &[f64]) -> [(&'static str, Body, Result<()>); 3] {
+    let origin = [0.0, 0.0, 15.0];
+    let by_vertex = wedge();
+    let e = edge_at(&by_vertex, [20.0, 0.0, 15.0]);
+    let start = vertex_at(&by_vertex, origin);
+    let r = fillet_variable(&by_vertex, e, start, degree, knots, radii);
+    let ordered = wedge();
+    let (order, i) = record_top_front(&ordered);
+    let o = fillet_variable_ordered(&ordered, &order, i, origin, degree, knots, radii);
+    let from = wedge();
+    let f = fillet_variable_from(&from, e, origin, degree, knots, radii);
+    [
+        ("fillet_variable", by_vertex, r),
+        ("fillet_variable_ordered", ordered, o),
+        ("fillet_variable_from", from, f),
+    ]
+}
+
 /// A round of 12 all along the wedge's top front edge is wider than the top face past x = 16
 /// (20 (1 - x / 40) < 12). Each of the three variable-round calls builds it, the same body: it
 /// is carried over the top face's far edge, as the kernel builds any round that overflows
@@ -131,29 +152,54 @@ fn record_top_front(b: &Body) -> (Order, usize) {
 /// strip of width w and height r less the part of the ball's disc over it,
 /// `A(w) = r w - integral over u in [0, w] of sqrt(r^2 - (u - r)^2)`, whose integral over w in
 /// [0, r] is r^3 / 6. With dx = 2 dw: 16 (1 - pi/4) r^2 + r^3 / 3 = 1070.4426315 removed, and
-/// the result is a valid solid facing out.
+/// the result is a valid solid facing out. Its topology: the wedge's 5 faces, 9 edges and 6
+/// vertices; the round's face added; the top front edge gone and its two vertices with it; the
+/// front rail, the end curve on x = 0, the top rail up to the far edge at x = 16 and the crease
+/// with the far face from there to the tip added, with their vertices (0, 0, 3), (0, 12, 15),
+/// (16, 12, 15) and (40, 0, 3): 6 faces, 12 edges, 8 vertices.
 #[test]
 fn a_variable_round_wider_than_its_face_is_built_over_the_far_edge_by_each_call() {
     all_fixes();
     let r = 12.0_f64;
-    let (knots, radii) = ([0.0, 0.0, 1.0, 1.0], [r, r]);
-    let origin = [0.0, 0.0, 15.0];
-    let from = wedge();
-    let e = edge_at(&from, [20.0, 0.0, 15.0]);
-    let before = from.volume(1e-10).unwrap();
-    fillet_variable_from(&from, e, origin, 1, &knots, &radii).unwrap();
-    let removed = before - from.volume(1e-10).unwrap();
+    let before = wedge().volume(1e-10).unwrap();
     let want = 16.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r + r * r * r / 3.0;
+    let [first, rest @ ..] = each_call(1, &[0.0, 0.0, 1.0, 1.0], &[r, r]);
+    let (_, b, built) = first;
+    built.unwrap();
+    let removed = before - b.volume(1e-10).unwrap();
     assert!(rel(removed, want) < 1e-8, "{removed} vs {want}");
-    assert!(from.check(CheckLevel::All).unwrap().is_valid());
-    assert_eq!(from.check_solid(), Ok(()));
-    let by_vertex = wedge();
-    let start = vertex_at(&by_vertex, origin);
-    fillet_variable(&by_vertex, e, start, 1, &knots, &radii).unwrap();
-    let ordered = wedge();
-    let (order, i) = record_top_front(&ordered);
-    fillet_variable_ordered(&ordered, &order, i, origin, 1, &knots, &radii).unwrap();
-    let want = from.to_record().unwrap().0;
-    assert_eq!(by_vertex.to_record().unwrap().0, want, "fillet_variable");
-    assert_eq!(ordered.to_record().unwrap().0, want, "fillet_variable_ordered");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.check_solid(), Ok(()));
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    let (_, made) = kernel_copy(&b);
+    let rounds = made
+        .face_list()
+        .iter()
+        .filter(|&&f| {
+            let s = made.face(f).unwrap().surface.as_ref().unwrap();
+            s.procedural_blend().is_some()
+        })
+        .count();
+    assert_eq!(rounds, 1);
+    let want = b.to_record().unwrap().0;
+    for (call, b, built) in rest {
+        built.unwrap();
+        assert_eq!(b.to_record().unwrap().0, want, "{call}");
+    }
+}
+
+/// A law the construction itself refuses: from 1 to 4 within the first 4 % of the wedge's top
+/// front edge (x up to 1.6), its radius climbs 3 over 1.6 of spine, so somewhere faster than the
+/// spine runs (|dr/ds| > 1), where each ball holds its neighbours and the balls have no envelope
+/// (docs/generic-blend.md §3.3). Each of the three calls refuses it as balls that fold, the
+/// body untouched.
+#[test]
+fn a_variable_round_whose_balls_fold_is_refused_by_each_call() {
+    all_fixes();
+    let before = wedge().to_record().unwrap().0;
+    let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
+    for (call, b, refused) in each_call(3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]) {
+        assert_eq!(refused, Err(Error::NoRoom), "{call}");
+        assert_eq!(b.to_record().unwrap().0, before, "{call}");
+    }
 }
