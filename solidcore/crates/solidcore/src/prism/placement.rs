@@ -173,7 +173,7 @@ fn line_circle(p: Point2, q: Point2, c: Point2, r: f64) -> Vec<Point2> {
 }
 
 /// The points where the lines or circles carrying `a` and `b` cross.
-fn crossings(a: &Seg2, b: &Seg2) -> Vec<Point2> {
+pub(crate) fn crossings(a: &Seg2, b: &Seg2) -> Vec<Point2> {
     match (*a, *b) {
         (Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: q0, b: q1 }) => {
             let (d1, d2) = (p1 - p0, q1 - q0);

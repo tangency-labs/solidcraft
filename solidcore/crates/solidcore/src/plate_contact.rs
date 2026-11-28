@@ -1576,7 +1576,7 @@ fn clipped_distance(
             let mut ts = vec![0.0, 1.0];
             for h in y.loops().flat_map(|l| l.segs.iter()) {
                 ts.extend(
-                    carrier_crossings(g, h)
+                    crate::prism::placement::crossings(g, h)
                         .into_iter()
                         .filter_map(|c| param_on(g, c))
                         .filter(|t| (0.0..=1.0).contains(t)),
@@ -1592,77 +1592,6 @@ fn clipped_distance(
         best
     };
     pieces(a, b).min(pieces(b, a))
-}
-
-/// The points where the lines or circles carrying the lines or arcs `g` and `h` cross (none for
-/// parallel lines, concentric circles or other segments).
-fn carrier_crossings(
-    g: &crate::prism::profile::Seg2,
-    h: &crate::prism::profile::Seg2,
-) -> Vec<crate::math::Point2> {
-    use crate::math::Point2;
-    use crate::prism::profile::Seg2;
-    let line_circle = |p: Point2, e: Point2, c: Point2, r: f64| {
-        let (ex, ey) = (e.x - p.x, e.y - p.y);
-        let l2 = ex * ex + ey * ey;
-        if l2.is_nan() || l2 <= 0.0 {
-            return Vec::new();
-        }
-        let s = ((c.x - p.x) * ex + (c.y - p.y) * ey) / l2;
-        let (fx, fy) = (p.x + s * ex, p.y + s * ey);
-        let h2 = r * r - ((fx - c.x).powi(2) + (fy - c.y).powi(2));
-        if h2.is_nan() || h2 < 0.0 {
-            return Vec::new();
-        }
-        let k = h2.sqrt() / l2.sqrt();
-        vec![
-            Point2::new(fx + k * ex, fy + k * ey),
-            Point2::new(fx - k * ex, fy - k * ey),
-        ]
-    };
-    match (*g, *h) {
-        (Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: c, b: d }) => {
-            let (ex, ey) = (p1.x - p0.x, p1.y - p0.y);
-            let (fx, fy) = (d.x - c.x, d.y - c.y);
-            let den = ex * fy - ey * fx;
-            if den.abs() > f64::EPSILON * (ex.hypot(ey) * fx.hypot(fy)).max(1.0) {
-                let t = ((c.x - p0.x) * fy - (c.y - p0.y) * fx) / den;
-                vec![Point2::new(p0.x + t * ex, p0.y + t * ey)]
-            } else {
-                Vec::new()
-            }
-        }
-        (Seg2::Line { a: p, b: e }, Seg2::Arc { center, radius, .. })
-        | (Seg2::Arc { center, radius, .. }, Seg2::Line { a: p, b: e }) => {
-            line_circle(p, e, center, radius)
-        }
-        (
-            Seg2::Arc {
-                center: c1,
-                radius: r1,
-                ..
-            },
-            Seg2::Arc {
-                center: c2,
-                radius: r2,
-                ..
-            },
-        ) => {
-            let d = (c2.x - c1.x).hypot(c2.y - c1.y);
-            if d.is_nan() || d <= 0.0 || d > r1 + r2 || d < (r1 - r2).abs() {
-                return Vec::new();
-            }
-            let (ux, uy) = ((c2.x - c1.x) / d, (c2.y - c1.y) / d);
-            let m = (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
-            let k = (r1 * r1 - m * m).max(0.0).sqrt();
-            let (mx, my) = (c1.x + ux * m, c1.y + uy * m);
-            vec![
-                Point2::new(mx - uy * k, my + ux * k),
-                Point2::new(mx + uy * k, my - ux * k),
-            ]
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// The parameter of `c` on the line or arc `g` (as [`Seg2::point_at`] reads it): its projection
