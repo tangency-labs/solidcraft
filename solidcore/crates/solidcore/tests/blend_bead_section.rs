@@ -1639,8 +1639,9 @@ fn flat_faces_written_as_b_splines_get_the_bead_of_their_plane() {
 /// gap): its control points lie on its own plane, but 1.5 times the tolerance off the plane
 /// that holds the edge and the face's normal, where the bead is built. It is refused as a joint
 /// not between planes, naming the edge, whichever end the face turns about. The check used to
-/// test the points against the face's own normal and built the bead off the face when it
-/// turned about the edge's start.
+/// test the points against the face's own normal: it took the face turned about the edge's
+/// start for flat and refused the bead later as `NoRoom(LegPastFace)` at size 0, sending the
+/// user to the leg instead of the joint.
 #[test]
 fn a_flat_b_spline_face_tilted_off_the_edge_s_line_is_refused() {
     use solidcore::nurbs::b_spline_curve::ControlPointForm;
