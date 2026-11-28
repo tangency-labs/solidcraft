@@ -8239,10 +8239,10 @@ fn capsule_chamfer_section(on_plane: f64, on_arc: f64) -> (f64, f64) {
     let r = 5.0_f64;
     let th = on_arc / r;
     let t = th;
-    let sa = 0.5 * r * r * (t - t.sin());
-    let d = 4.0 * r * (0.5 * t).sin().powi(3) / (3.0 * (t - t.sin()));
-    let sx = d * (0.5 * th).cos();
-    let foot = (r * th.cos(), r * th.sin());
+    let sa = 0.5 * r * r * (t - det::sin(t));
+    let d = 4.0 * r * det::powi(det::sin(0.5 * t), 3) / (3.0 * (t - det::sin(t)));
+    let sx = d * det::cos(0.5 * th);
+    let foot = (r * det::cos(th), r * det::sin(th));
     let triangle = 0.5 * on_plane * foot.1;
     (
         triangle + sa,
