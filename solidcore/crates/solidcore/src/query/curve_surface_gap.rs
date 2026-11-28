@@ -7964,8 +7964,10 @@ mod tests {
         use crate::curve::curve::p2::CurveKind;
         use crate::curve::ellipse::Ellipse;
         use crate::math::Vec3;
-        let mut k = Kernel::default();
-        k.fixes = crate::kernel::UpstreamFixes::all();
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
         let (w, h) = (3.0_f64, 2.0_f64);
         let r = (w * w + h * h).sqrt();
         let half = (h / w).atan();
@@ -7990,7 +7992,7 @@ mod tests {
             };
             Curve::from(Ellipse::arc(k, &d).unwrap())
         };
-        let profile = vec![
+        let profile = [
             line((-w, -h), (w, -h)),
             arc(&k, -half, half),
             line((w, h), (-w, h)),
