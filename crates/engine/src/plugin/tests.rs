@@ -4923,7 +4923,7 @@ mod importers {
         let error = s.execute("doc.open", &json!({"path": put(&root, "slow.smp", b"L")})).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Sample Importer could not open slow.smp: This plugin used all 50 ms of guest time allowed. It asks for 50. Raise Preferences › Plugins › Max plugin guest time (ms)."
+            "Sample Importer could not open slow.smp: This plugin used all 50 ms of guest time allowed. It asks for 50. Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
         );
         std::fs::remove_dir_all(root).unwrap();
     }
