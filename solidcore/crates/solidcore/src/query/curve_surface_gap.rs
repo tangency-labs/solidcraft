@@ -7950,6 +7950,90 @@ mod tests {
         (k, b, out)
     }
 
+    /// tangency-labs/solidcraft#23213: the walls of a capped extrusion of a 6 x 4 section whose
+    /// two short sides are arcs (planes and partial cylinders, as SolidCraft runs it with every
+    /// fix on). Every edge of every wall and cap is bounded against each of its faces without
+    /// the bisection: an arc or a ruling on a cylinder in closed form
+    /// ([`cone_residual::cone_curve_gap_bound`]), a line on a plane's border in the one piece
+    /// between its ends ([`ruled_line_gap_bound`]), an arc in a cap by the plane bound. Before,
+    /// the bisection cut the cap arcs on the cylinders into 192 pieces and the plane walls' side
+    /// lines into their 32 first pieces, once for each join the stitch's covers proved.
+    #[test]
+    fn an_extrusion_with_arcs_bounds_its_edges_without_bisecting_them() {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::curve::p2::CurveKind;
+        use crate::curve::ellipse::Ellipse;
+        use crate::math::Vec3;
+        let mut k = Kernel::default();
+        k.fixes = crate::kernel::UpstreamFixes::all();
+        let (w, h) = (3.0_f64, 2.0_f64);
+        let r = (w * w + h * h).sqrt();
+        let half = (h / w).atan();
+        let pi = core::f64::consts::PI;
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            Curve::from(
+                crate::primitive::api_curves::create_line_segment(
+                    Point3::new(a.0, a.1, 0.0),
+                    Point3::new(b.0, b.1, 0.0),
+                )
+                .unwrap(),
+            )
+        };
+        let arc = |k: &Kernel, start: f64, end: f64| {
+            let d = ArcDefinition {
+                centre: Point3::ZERO,
+                axis: Vec3::Z,
+                reference: Vec3::X,
+                radius: r,
+                start,
+                end,
+            };
+            Curve::from(Ellipse::arc(k, &d).unwrap())
+        };
+        let profile = vec![
+            line((-w, -h), (w, -h)),
+            arc(&k, -half, half),
+            line((w, h), (-w, h)),
+            arc(&k, pi - half, pi + half),
+        ];
+        let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+        let b = crate::sweep::api_brep::create_linear_sweep(&mut k, &refs, Vec3::Z, 46.0, true)
+            .unwrap();
+        let mut checked = (0, 0);
+        for e in crate::query::api_queries::get_edges(&b).unwrap() {
+            let rec = b.edge(e).unwrap();
+            let curve = match rec.curve.as_ref().map(Curve::kind) {
+                Some(CurveKind::Line(l)) => l.base_with_nurb().unwrap().into_owned(),
+                Some(CurveKind::Ellipse(el)) => el.base().clone_exact(),
+                Some(CurveKind::BSpline(bs)) => bs.clone_exact(),
+                _ => continue,
+            };
+            let range = [rec.interval.min(), rec.interval.max()];
+            for f in crate::topology::edge::faces(&b, e, None).unwrap() {
+                let on_cylinder = matches!(
+                    b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    crate::surface::surface::SurfaceKind::Cone(_)
+                );
+                let within = [1e-5, f64::INFINITY];
+                let (g, pieces) =
+                    curve_face_gap_bound_within_counted(&k, &b, f, &curve, range, 1e-8, within)
+                        .unwrap();
+                assert!(
+                    g.is_some_and(|g| (0.0..=1e-9).contains(&g)),
+                    "{e:?} on {f:?}: {g:?}"
+                );
+                assert!(pieces <= 1, "{e:?} on {f:?}: {pieces} pieces");
+                if on_cylinder {
+                    checked.0 += 1;
+                } else {
+                    checked.1 += 1;
+                }
+            }
+        }
+        // two cylinder walls and two plane walls of four edges each, two caps of four
+        assert_eq!(checked, (8, 16), "edge-face pairs on cylinders and planes");
+    }
+
     /// `cn` rebuilt as a B-spline with each control point moved by `dz` along z.
     fn moved(cn: &NurbsCurve, dz: f64) -> BSplineCurve {
         let cps = cn
