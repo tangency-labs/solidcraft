@@ -631,39 +631,71 @@ fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft
     }
 }
 
-/// Before a part moves: give the body links of every sketch in a part that have no captured
-/// frame yet (a design saved before they were captured) the one a link made now would get, so
-/// the move does not reshape what was drawn against another part (#22837). Captured from what
-/// is shown, before the move.
-pub(super) fn capture_body_links_before_move(s: &mut Session) {
-    let shown = s.placed_document();
-    let sketches: Vec<u64> = shown
-        .features
-        .iter()
-        .filter(|f| f.component != 0)
-        .filter(|f| match &f.kind {
-            FeatureKind::Sketch { sketch, .. } => {
-                sketch.links.iter().any(|l| l.body_placements.is_empty() && !l.frozen && !l.source.bodies().is_empty())
-            }
-            _ => false,
+/// After a command that moved a part (any mover: a move, a drag, an alignment, a joint, an
+/// expression, a reset): give the body links that have no captured frame for a body they read
+/// (a design saved before they were captured, a copy, a body that went to another part) the one
+/// they had in the design's placements before the command, so the move does not reshape what was
+/// drawn against another part (#22837). Runs in the command's own undo step, only when it
+/// succeeded; the exploded view is display only and never captured.
+pub(crate) fn capture_body_links_after_move(
+    s: &mut Session,
+    before_doc: &Document,
+    before_moves: &std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+) {
+    let candidate = |doc: &Document| {
+        doc.features.iter().any(|f| {
+            f.component != 0
+                && matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if sketch.links.iter().any(|l| !l.frozen && !l.source.bodies().is_empty()))
         })
-        .map(|f| f.id)
-        .collect();
-    let mut additions = Vec::new();
-    for id in sketches {
-        if let Some((_, frame)) = sketch_frame(s, &shown, id) {
-            let raw = s.model.state_before(id);
-            let pins = solidcraft_doc::project::missing_body_references(&shown, &raw, id, &frame);
-            if !pins.is_empty() {
-                additions.push((id, pins));
-            }
+    };
+    if !candidate(&s.doc) {
+        return;
+    }
+    let exploded = s.exploded.clone();
+    let design_moves = |moves: &std::collections::BTreeMap<u64, solidcraft_doc::Mat>| -> std::collections::BTreeMap<u64, solidcraft_doc::Mat> {
+        moves.iter().filter(|(id, m)| exploded.get(id) != Some(*m)).map(|(id, m)| (*id, *m)).collect()
+    };
+    let placed = |doc: &Document, moves: &std::collections::BTreeMap<u64, solidcraft_doc::Mat>| -> Vec<(u64, solidcraft_doc::Mat)> {
+        doc.occurrences.iter().map(|o| (o.id, moves.get(&o.id).copied().unwrap_or(o.transform))).collect()
+    };
+    let before_moves = design_moves(before_moves);
+    let after_moves = design_moves(&s.pending_moves);
+    if placed(before_doc, &before_moves) == placed(&s.doc, &after_moves) {
+        return;
+    }
+    let mut before = before_doc.clone();
+    for o in &mut before.occurrences {
+        if let Some(m) = before_moves.get(&o.id) {
+            o.transform = *m;
         }
     }
-    drop(shown);
-    for (id, pins) in additions {
+    let sketches: Vec<u64> =
+        s.doc.features.iter().filter(|f| f.component != 0 && matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();
+    let mut additions = Vec::new();
+    for id in sketches {
+        let Some(comp) = before.feature(id).map(|f| f.component) else { continue };
+        // The frame evaluation reads the sketch's links in: its face's author placement, else its component's.
+        let frame = match attachment(&before, id) {
+            Some(anchor) => match anchor.author_frame(&before, comp) {
+                Ok(frame) => frame,
+                Err(_) => continue,
+            },
+            None => before.component_transform(comp),
+        };
+        let raw = s.model.state_before(id);
+        let pins = solidcraft_doc::project::missing_body_references(&before, &raw, id, &frame);
+        if !pins.is_empty() {
+            let sources: Vec<(String, LinkSource)> =
+                sketch_store::read(&before, id).map(|sk| sk.links.iter().map(|l| (l.id.clone(), l.source.clone())).collect()).unwrap_or_default();
+            additions.push((id, pins, sources));
+        }
+    }
+    for (id, pins, sources) in additions {
         if let Some(FeatureKind::Sketch { sketch, .. }) = s.doc_mut().features.iter_mut().find(|f| f.id == id).map(|f| &mut f.kind) {
             for (link, pins) in pins {
-                if let Some(link) = sketch.links.iter_mut().find(|l| l.id == link && l.body_placements.is_empty()) {
+                // Only the same link reading the same source it read before the command.
+                let same = |l: &solidcraft_sketch::Link| sources.iter().any(|(id, source)| *id == l.id && *source == l.source);
+                if let Some(link) = sketch.links.iter_mut().find(|l| l.id == link && same(l)) {
                     link.body_placements = pins;
                 }
             }
@@ -826,13 +858,14 @@ pub(super) fn link_pieces(
     let plane = framed.as_ref().map_err(Clone::clone).and_then(|framed| sketch_plane(&shown, id, framed).map_err(|e| e.to_string()));
     let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.feature(id).map(|f| f.component).unwrap_or(0) };
     let anchor = attachment(doc, id);
+    let frame = sketch_frame(s, &shown, id);
     links
         .iter()
         .filter_map(|l| sketch_store::read(doc, id).ok()?.link(l).cloned())
         .map(|link| {
             let pieces = match (&framed, &plane) {
                 (Ok(framed), Ok(plane)) => {
-                    solidcraft_doc::project::face_link_edges(doc, placed, framed, plane, &link, anchor).map_err(|e| e.to_string())
+                    solidcraft_doc::project::face_link_edges(doc, placed, framed, plane, &link, anchor, frame.as_ref()).map_err(|e| e.to_string())
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e.clone()),
             };
