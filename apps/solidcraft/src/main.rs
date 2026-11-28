@@ -63,9 +63,9 @@ use solidcraft_ui_egui::{Services, SolveApp};
 /// Windows: put the restored window back inside the monitor's work area if it is out of reach
 /// (a gone monitor, another scale, a taskbar edge). Sizes are in points, the work area in pixels.
 #[cfg(target_os = "windows")]
-fn fit_window_to_work_area(ctx: &egui::Context, frame: &eframe::Frame) {
+fn fit_window_to_work_area(ctx: &egui::Context, window: &dyn raw_window_handle::HasWindowHandle) {
     use window_fit::Area;
-    let Some((x, y, w, h)) = native_frame::work_area(frame) else { return };
+    let Some((x, y, w, h)) = native_frame::work_area(window) else { return };
     let (outer, inner, scale, maximized) = ctx.input(|i| {
         let v = i.viewport();
         (v.outer_rect, v.inner_rect, v.native_pixels_per_point, v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false))
@@ -124,6 +124,8 @@ struct App {
     take_focus_unwanted: bool,
     /// Coming forward after a close that asks about unsaved designs.
     come_forward: come_forward::ComeForward,
+    /// The main window when our own runner runs it (`own_runner`); eframe's `Frame` has it otherwise.
+    native_window: Option<std::sync::Arc<winit::window::Window>>,
     /// The graphics device: lost, it can't draw again (`App::watch_device`, #4172).
     gpu: Option<LostWatch>,
     /// The designs whose unsaved changes closing couldn't keep for recovery
@@ -326,7 +328,12 @@ impl eframe::App for App {
                 self.come_forward.start(std::time::Instant::now());
             }
         }
-        self.come_forward.tick(ctx, _frame);
+        // The field, not `window_handle`: `come_forward` is borrowed mutably beside it.
+        let window: &dyn raw_window_handle::HasWindowHandle = match &self.native_window {
+            Some(window) => window.as_ref(),
+            None => &*_frame,
+        };
+        self.come_forward.tick(ctx, window);
         #[cfg(target_os = "macos")]
         for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
             self.solve.open_chosen_file(&f);
@@ -441,7 +448,12 @@ impl eframe::App for App {
             // Before the window is shown: its title bar must be within reach (window_fit.rs).
             #[cfg(target_os = "windows")]
             if self.window_frames == 1 {
-                fit_window_to_work_area(ctx, frame);
+                // eframe's `Frame`, or our own runner's window, whose `Frame` has none.
+                let window: &dyn raw_window_handle::HasWindowHandle = match &self.native_window {
+                    Some(window) => window.as_ref(),
+                    None => &*frame,
+                };
+                fit_window_to_work_area(ctx, window);
             }
             mark(if self.window_frames == 1 { "first frame begins" } else { "second frame begins (first presented)" });
             ctx.request_repaint();
@@ -2000,7 +2012,16 @@ fn main() -> eframe::Result {
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let own_x11 = false;
     let own_wake = wake.clone();
-    let make = move |cc: &eframe::CreationContext<'_>| -> Result<App, Box<dyn std::error::Error + Send + Sync>> {
+    // `native_window`: the main window when our own runner made it, whose `CreationContext` has
+    // none (`own_runner`); eframe's `CreationContext` has it otherwise.
+    let make = move |cc: &eframe::CreationContext<'_>,
+                     native_window: Option<std::sync::Arc<winit::window::Window>>|
+          -> Result<App, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(target_os = "windows")]
+        let creation_window: &dyn raw_window_handle::HasWindowHandle = match &native_window {
+            Some(window) => window.as_ref(),
+            None => cc,
+        };
         created_in_app.store(true, std::sync::atomic::Ordering::SeqCst);
         solidcraft_engine::crash::phase("app setup");
         mark("window and device ready");
@@ -2030,7 +2051,7 @@ fn main() -> eframe::Result {
         {
             // Windows: the taskbar button shows the mark even when slow first frames keep the
             // taskbar waiting for the window's icon.
-            if !native_frame::set_class_icon(cc) {
+            if !native_frame::set_class_icon(creation_window) {
                 solidcraft_engine::note!("SolidCraft window: no class icon; the taskbar may show a generic one");
             }
             // Every window that draws SolidCraft's title bar hands it to Windows: the main
@@ -2038,7 +2059,7 @@ fn main() -> eframe::Result {
             native_frame::register(&cc.egui_ctx);
             // The OS hit test offers the resize border, at the window's DPI, from the first
             // message (#1381).
-            app.native_resize_border = custom_titlebar && native_frame::install(cc);
+            app.native_resize_border = custom_titlebar && native_frame::install(creation_window);
             if custom_titlebar && !app.native_resize_border {
                 solidcraft_engine::note!("SolidCraft window: no native resize border; egui edge zones instead");
             }
@@ -2320,6 +2341,7 @@ fn main() -> eframe::Result {
             up: false,
             take_focus_unwanted: control_port.is_some(),
             come_forward: come_forward::ComeForward::default(),
+            native_window,
             gpu,
             unkept: Vec::new(),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -2338,7 +2360,7 @@ fn main() -> eframe::Result {
     let result = if own_runner {
         own_runner::run(options, make, own_x11, &own_wake)
     } else {
-        eframe::run_native("SolidCraft", options, Box::new(move |cc| make(cc).map(|app| Box::new(app) as Box<dyn eframe::App>)))
+        eframe::run_native("SolidCraft", options, Box::new(move |cc| make(cc, None).map(|app| Box::new(app) as Box<dyn eframe::App>)))
     };
     control_server::remove_token_file();
     single_instance::stop();
