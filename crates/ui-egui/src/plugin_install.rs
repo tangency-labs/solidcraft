@@ -28,6 +28,8 @@ pub(crate) struct Ask {
     pub(crate) grants: solidcraft_engine::plugin::Grants,
     /// A downloaded update of an installed plugin (`plugin_updates`).
     pub(crate) update: bool,
+    /// URL-only provenance from the dry-run reply, never the manifest's update source.
+    pub(crate) source: Option<String>,
 }
 
 /// Whether this build installs plugins: the browser has no plugins folder.
@@ -138,7 +140,8 @@ pub(crate) fn described(app: &mut SolveApp, path: String, plugin: Value) {
     // These are editable starting values, not grants for the new package. Install validates
     // every folder on its worker, including a stored folder that has since disappeared.
     app.plugin_install.generation = app.plugin_install.generation.wrapping_add(1);
-    app.plugin_install.ask = Some(Ask { path, plugin, grants, update });
+    let source = plugin.get("source").and_then(Value::as_str).map(str::to_owned);
+    app.plugin_install.ask = Some(Ask { path, plugin, grants, update, source });
 }
 
 fn browse_folder(app: &mut SolveApp, name: String) {
@@ -305,6 +308,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(&install, &cancel, None)
         .show(ctx, valid, |ui| {
             egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.55).show(ui, |ui| {
+                if let Some(source) = &ask.source {
+                    ui_kit::status_line(ui, tr("plugin_install.custom_banner"), ui_kit::StatusTone::Warning);
+                    ui_kit::text(ui, source, ui_kit::Text::Heading("plugin_install_source"));
+                }
                 ui_kit::text(ui, &std::format!("{name} {version}"), ui_kit::Text::Heading("plugin_install_name"));
                 if let Some(comparison) = replacement_comparison(plugin) {
                     ui_kit::text(ui, &comparison, ui_kit::Text::Report("plugin_install_version_comparison", false));
@@ -619,7 +626,7 @@ mod tests {
 
         // The actual confirmation draws the replacement text above the permissions.
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        app.plugin_install.ask = Some(Ask { path: "unused.zip".into(), plugin: newer, grants: Default::default(), update: false });
+        app.plugin_install.ask = Some(Ask { path: "unused.zip".into(), plugin: newer, grants: Default::default(), update: false, source: None });
         let ctx = crate::fonts::test_context();
         for frame in 0..3 {
             let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 680.0));
@@ -634,6 +641,41 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(app.plugin_install.ask.is_some(), "review never installs without approval");
+    }
+
+    #[test]
+    fn url_review_shows_custom_banner_and_repository_but_zip_does_not() {
+        let _language = solidcraft_ui_text::scope("en");
+        let mut h = crate::scenario::Harness::new();
+        // These are the URL-only fields returned by plugin.install's dry run.
+        // A zip may name the same repository in its manifest's updates field.
+        for from_url in [true, false] {
+            let mut plugin = json!({"name":"Gears","version":"1.0.0",
+                "updates":{"github":"maker/gears"}});
+            if from_url {
+                plugin["source"] = json!("github.com/maker/gears");
+                plugin["repository"] = json!("maker/gears");
+            }
+            described(&mut h.app, "gears.zip".into(), plugin);
+            assert_eq!(h.app.plugin_install.ask.as_ref().unwrap().source.as_deref(), from_url.then_some("github.com/maker/gears"));
+            for frame in 0..3 {
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 680.0));
+                let output = h.ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(bounds),
+                        time: Some((frame + if from_url { 0 } else { 3 }) as f64 / 60.0),
+                        ..Default::default()
+                    },
+                    |ui| crate::ui_kit::scope(ui, |ui| show(&mut h.app, ui.ctx())),
+                );
+                if frame == 2 {
+                    let labels = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>().join(" ");
+                    assert_eq!(labels.contains("Not in the Workshop, not reviewed"), from_url, "{labels}");
+                    assert_eq!(labels.contains("github.com/maker/gears"), from_url, "{labels}");
+                }
+            }
+            assert!(h.app.plugin_install.ask.is_some(), "review requires approval");
+        }
     }
 
     fn review_folder_package(h: &mut crate::scenario::Harness, version: &str, files: Value) {
