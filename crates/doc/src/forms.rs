@@ -1591,6 +1591,8 @@ mod tests {
                 angle: Some("90 deg".into()),
                 copy: false,
                 copy_frames: vec![],
+                carry: vec![],
+                leave: vec![],
             },
             None,
         )
@@ -1766,6 +1768,8 @@ mod tests {
                 angle: Some("90 deg".into()),
                 copy: false,
                 copy_frames: vec![],
+                carry: vec![],
+                leave: vec![],
             },
             None,
         )

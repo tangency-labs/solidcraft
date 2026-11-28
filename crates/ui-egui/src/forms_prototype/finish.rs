@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn saved_parametric_tolerance_reopens_and_finishes_without_losing_its_expression() {
         let mut app = SolveApp::new(Default::default(), Default::default());
-        let parameter = app.session.doc_mut().new_model_param("0.02", "mm");
+        let parameter = app.session.doc_mut().new_model_param("0.02", "mm").unwrap();
         let expression = format!("{parameter} / 2");
         app.session.execute("form.prototype.create", &json!({"segments":[1,1,1],"size":10})).unwrap();
         app.session.execute("form.prototype.finish_options", &json!({"tolerance":expression})).unwrap();

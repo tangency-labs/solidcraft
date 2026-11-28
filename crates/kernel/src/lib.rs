@@ -567,10 +567,10 @@ pub use solidcore_ops::measure::directions_aligned;
 pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
 pub use solidcore_ops::measure::turn_to_parallel;
+pub use solidcore_ops::measure::{Straight, StraightBy};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
-pub use solidcore_ops::measure::{Straight, StraightBy};
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors.
 pub use solidcraft_kernel_api as api;

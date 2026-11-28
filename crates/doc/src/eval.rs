@@ -17779,12 +17779,19 @@ fn replay(
                 // The saved Form is its original tool, not the body after it was
                 // combined. A face used to cap/match it may already be consumed.
                 // Earlier evaluation results also survive saved-model reloads.
-                let index = history
-                    .iter()
-                    .position(|r| r.id == src.id)
-                    .ok_or_else(|| DocError::Invalid("the Form pattern source has no earlier evaluation state".into()))?;
+                // The model as it was before the source ran: recorded for this pass, or else
+                // found in the earlier results.
                 let empty = ModelState::default();
-                let before = history.get(..index).and_then(|results| results.iter().rev().find(|r| !r.skipped)).map_or(&empty, |r| r.state.as_ref());
+                let before = match sources.and_then(|s| s.get(&src.id)) {
+                    Some(before) => before.as_ref(),
+                    None => {
+                        let index = history
+                            .iter()
+                            .position(|r| r.id == src.id)
+                            .ok_or_else(|| DocError::Invalid("the Form pattern source has no earlier evaluation state".into()))?;
+                        history.get(..index).and_then(|results| results.iter().rev().find(|r| !r.skipped)).map_or(&empty, |r| r.state.as_ref())
+                    }
+                };
                 feature_tools_with_constructor(doc, vals, src, before, &mut None, &mut Vec::new(), &mut None)?
             } else {
                 let moved = match st.named_faces.get(&src.id) {
@@ -17797,21 +17804,20 @@ fn replay(
                     }
                     None => with_named_face_points(doc, vals, named_from.unwrap_or(st), src)?.map(|(g, _)| g),
                 };
-                feature_tools_with_constructor(doc, vals, moved.as_ref().unwrap_or(src), st, &mut None, &mut Vec::new(), &mut None)?
-            };
-            let tools = match feature_tools_with_constructor(doc, vals, moved.as_ref().unwrap_or(src), st, &mut None, &mut Vec::new(), &mut None) {
-                Ok(tools) => tools,
-                // The source's own result changed the model the copy is built against: a join of
-                // its own took the face its To Object points at, and the copy cannot be cut back
-                // to a face that is gone. The copy is built where the source was built, against
-                // the model as it was then, so that it is the source's own tool, moved (#14305).
-                Err(e) => {
-                    let Some(before) = sources.and_then(|s| s.get(&src.id)) else { return Err(e) };
-                    // The retry is built against the model as it was before the source ran, with
-                    // that model's frames: a target the source's own result consumed is measured
-                    // where it is shown, and not in the frames of the model as it is now (#14305).
-                    let _retry_frames = ToolFrames::install(doc, src, before).unwrap_or_else(ToolFrames::clear);
-                    feature_tools_with_constructor(doc, vals, moved.as_ref().unwrap_or(src), before, &mut None, &mut Vec::new(), &mut None)?
+                match feature_tools_with_constructor(doc, vals, moved.as_ref().unwrap_or(src), st, &mut None, &mut Vec::new(), &mut None) {
+                    Ok(tools) => tools,
+                    // The source's own result changed the model the copy is built against: a join of
+                    // its own took the face its To Object points at, and the copy cannot be cut back
+                    // to a face that is gone. The copy is built where the source was built, against
+                    // the model as it was then, so that it is the source's own tool, moved (#14305).
+                    Err(e) => {
+                        let Some(before) = sources.and_then(|s| s.get(&src.id)) else { return Err(e) };
+                        // The retry is built against the model as it was before the source ran, with
+                        // that model's frames: a target the source's own result consumed is measured
+                        // where it is shown, and not in the frames of the model as it is now (#14305).
+                        let _retry_frames = ToolFrames::install(doc, src, before).unwrap_or_else(ToolFrames::clear);
+                        feature_tools_with_constructor(doc, vals, moved.as_ref().unwrap_or(src), before, &mut None, &mut Vec::new(), &mut None)?
+                    }
                 }
             };
             if record_probes {
@@ -18121,7 +18127,7 @@ fn replay(
         }
         if let FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } = &src.kind {
             if let Some(batch) = pending.take() {
-                flush_cut_batch(doc, vals, f, st, named_from.as_ref(), own, batch, &mut missed, &mut total, warning, sources)?;
+                flush_cut_batch(history, doc, vals, f, st, named_from.as_ref(), own, batch, &mut missed, &mut total, warning, sources)?;
             }
             // Use the pick as resolved *before* this edit changed its supporting surface.
             let at = match st.named_faces.get(&src.id).and_then(|p| p.first()) {
@@ -18178,7 +18184,7 @@ fn replay(
         // plane and pull direction (#18048).
         if matches!(src.kind, FeatureKind::Draft { .. }) {
             if let Some(batch) = pending.take() {
-                flush_cut_batch(doc, vals, f, st, named_from.as_ref(), own, batch, &mut missed, &mut total, warning, sources)?;
+                flush_cut_batch(history, doc, vals, f, st, named_from.as_ref(), own, batch, &mut missed, &mut total, warning, sources)?;
             }
             // Its picks where the draft found its named faces when it ran, as other features'
             // copies take them: a face an edit moved is copied from where it is now.
@@ -18347,8 +18353,22 @@ fn replay(
                 (op, targets, scoped) = resolve_replay_targets(st, f, src);
                 can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
                 extra_tol = if can_batch { target_tol(st, &scoped, &targets) } else { 0.0 };
-                built =
-                    build_replay_copies(history, doc, vals, st, named_from.as_ref(), own, &scoped, src, mats, *first, &targets, extra_tol, false, sources)?;
+                built = build_replay_copies(
+                    history,
+                    doc,
+                    vals,
+                    st,
+                    named_from.as_ref(),
+                    own,
+                    &scoped,
+                    src,
+                    mats,
+                    *first,
+                    &targets,
+                    extra_tol,
+                    false,
+                    sources,
+                )?;
                 new_boxes = if can_batch && !built.copies.is_empty() && built.copies.len() < batch_limit {
                     built.copies.iter().map(|t| tool_cut_box(&t.body, extra_tol)).collect()
                 } else {
@@ -20025,8 +20045,20 @@ fn eval_feature(
 ) -> Result<()> {
     let (warning, history) = feedback;
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
-    let result =
-        eval_feature_kind(doc, vals, f, st, (&mut *warning, history), import_report, repair, heal, prepared_meshes, prepared_import, previous_import, sources);
+    let result = eval_feature_kind(
+        doc,
+        vals,
+        f,
+        st,
+        (&mut *warning, history),
+        import_report,
+        repair,
+        heal,
+        prepared_meshes,
+        prepared_import,
+        previous_import,
+        sources,
+    );
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
     }
@@ -20055,7 +20087,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
     let accepted = kernel::guard(&f.name, || {
         let _validation = EvalValidationGuard::new(validation);
         let (result, deferred) = kernel::validating(validation, || {
-            eval_feature_kind(doc, vals, f, &mut trial, &mut None, &mut None, &mut None, heal, None, None, None, None)
+            eval_feature_kind(doc, vals, f, &mut trial, (&mut None, &[]), &mut None, &mut None, heal, None, None, None, None)
         });
         if result.is_err() {
             return Ok(false);
@@ -23416,6 +23448,8 @@ mod world_placement_cache_tests {
                             angle: Some(text.into()),
                             copy: false,
                             copy_frames: vec![],
+                            carry: vec![],
+                            leave: vec![],
                         },
                         None,
                     )

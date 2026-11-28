@@ -257,8 +257,11 @@ impl Curve2 {
         let mut fixed = [None; 2];
         if let Self::Spline { points, .. } = self {
             let first = points.first()?;
-            for (d, slot) in fixed.iter_mut().enumerate() {
-                *slot = points.iter().all(|q| q[d] == first[d]).then_some(first[d]);
+            for (d, (slot, start)) in fixed.iter_mut().zip(first).enumerate() {
+                *slot = points
+                    .iter()
+                    .all(|q| q.get(d) == Some(start))
+                    .then_some(*start);
             }
         }
         basis_check(curve.degree(), count, curve.knots()).then_some(Curve2Eval { curve, fixed })

@@ -4,8 +4,8 @@
 use super::plan::{EvalCurve, EvalSurface};
 use super::vec::VecExt as _;
 use super::{EvalError, Frame, Surface, SurfaceEval};
-use crate::Vec3;
 use crate::math::det;
+use crate::Vec3;
 
 fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])

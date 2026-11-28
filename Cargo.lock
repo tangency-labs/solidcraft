@@ -6345,7 +6345,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel-services"
-version = "0.50.0"
+version = "0.51.2"
 dependencies = [
  "solidcore-ops",
 ]

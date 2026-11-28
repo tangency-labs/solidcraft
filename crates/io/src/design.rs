@@ -3103,7 +3103,7 @@ mod tests {
         // budget for a 1.5 MiB container budget — far below the ~2 MiB raw cache, well above its
         // ~10 KiB compressed size.
         let budget = 1_500_000;
-        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, budget, None, None).unwrap();
+        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, budget, ContainerContents::Design, None).unwrap();
         assert!(bytes.len() <= budget, "written container ({} bytes) fits within budget ({budget})", bytes.len());
         assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().has_model_cache());
         let (opened, cached) = read_design_with_model(&bytes).unwrap();
@@ -3112,7 +3112,8 @@ mod tests {
 
         // Truly over budget even compressed: omitted with a clear refusal reason.
         take_last_cache_refusal();
-        let dropped = write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, 70_000, None, None).unwrap();
+        let dropped =
+            write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, 70_000, ContainerContents::Design, None).unwrap();
         assert!(!DesignContainerReader::new(Cursor::new(&dropped)).unwrap().has_model_cache());
         assert!(take_last_cache_refusal().is_some());
     }

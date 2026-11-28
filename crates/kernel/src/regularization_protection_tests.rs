@@ -76,8 +76,13 @@ fn protection_is_identity_and_survives_tool_operand_and_compounds() {
 fn matched_replacement_retains_sticky_protection_and_authored_lines_from_both_operands() {
     use crate::history::BodyHistory;
     fn protected(body: Body) -> Body {
-        body.with_paint(Some(Paint { opacity: 1., faces: vec![FacePaint { face: 0, color: [1., 0., 0.], opacity: 1., name: None }], name: None }))
-            .with_paint(None)
+        body.with_paint(Some(Paint {
+            opacity: 1.,
+            faces: vec![FacePaint { face: 0, color: [1., 0., 0.], opacity: 1., name: None }],
+            name: None,
+            layer: None,
+        }))
+        .with_paint(None)
     }
     for cut in [false, true] {
         let base = crate::box_solid(Vec3::new(-1., -1., -2.), Vec3::new(1., 1., 0.)).unwrap();
