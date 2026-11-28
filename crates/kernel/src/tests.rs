@@ -2281,6 +2281,42 @@ fn fillet_partial_mixed_arc_and_line_perimeter_run() {
     }
 }
 
+/// Issue #23570: a ring sector with a screwed groove, cut by the screw sweep of a disc lying
+/// square to the axis at the groove's top or bottom wall. The swept disc's wall touches the
+/// groove's corner helices exactly; the two walls' nets disagree there by more than the boolean's
+/// resolution, the intersection loop stays open, and main returned the sector unchanged
+/// (volume 20π) as success. The right cut is 479π/24 (kernel cases
+/// `booleans/23570-sector-groove-cut-by-screwed-disc-*`); until it is built (a filed follow-up)
+/// the cut is refused by name, never returned unchanged.
+#[test]
+fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged() {
+    let (lead, a0, turns) = (0.5, (-140f64).to_radians(), 280.0 / 360.0);
+    let lift = lead * a0 / (2.0 * PI);
+    let turned = |v: Vec3| Vec3::new(a0.cos() * v.x - a0.sin() * v.y, a0.sin() * v.x + a0.cos() * v.y, v.z);
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+        holes: Vec::new(),
+    };
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let sector = revolve(&xz, &[rect(8.0, 12.0, -1.0, 1.0)], Vec2::ZERO, Vec2::new(0.0, 1.0), PI / 3.0).unwrap().pop().unwrap();
+    let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x: turned(Vec3::X), y: Vec3::Z };
+    let groove = sweep_helix(&section, &rect(9.0, 11.0, -0.5, 0.5), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+    let cut1 = boolean(&sector, &groove, BoolOp::Cut).unwrap().unwrap();
+    assert!(rel(measure(&cut1).unwrap().volume, 20.0 * PI) < 1e-9);
+    for wall in [0.5, -0.5] {
+        let at = Plane { origin: Vec3::new(0.0, 0.0, wall + lift), x: turned(Vec3::X), y: turned(Vec3::Y) };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() };
+        let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+        match boolean(&cut1, &ramp, BoolOp::Cut) {
+            Err(e) => assert!(e.to_string().contains("left open across the cut"), "wall {wall}: {e}"),
+            Ok(r) => {
+                let v = r.map(|b| measure(&b).unwrap().volume);
+                assert!(v.is_some_and(|v| rel(v, 479.0 * PI / 24.0) < 4e-6), "wall {wall}: {v:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn booleans_found_by_the_survey() {
     // A tool wholly inside: a void (the solid keeps an inner shell).

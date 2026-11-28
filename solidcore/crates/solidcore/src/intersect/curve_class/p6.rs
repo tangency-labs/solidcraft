@@ -63,12 +63,13 @@ use super::{
 };
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::error::boolean::BooleanFailure;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
-use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol3d, ScaledZero};
+use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol3d, ScaledZero, LARGE_SMALL_SIZE_RATIO};
 use crate::intersect::point_class::{
     object_zone_tol_3d, BrepMergeWithIdentity, ClassGeometry, ClassObject, ClassObjectKind,
     MergeOutputs, PointClassType as Pc, PointClassification, Precedence,
@@ -1305,8 +1306,19 @@ impl<O: ClassObject> CurveClassification<O> {
                 None
             }
         };
-        // set the new edge tolerance
+        // set the new edge tolerance, unless it is one the kernel's own check refuses (not
+        // upstream, #23570): a curve that far from the edge does not run along it
         if let Some(tol) = new_tolerance {
+            if let Some((reached, of_length)) = Self::edge_tolerance_refused(a, e, tol)? {
+                return Err(SolidError::boolean(
+                    OP,
+                    BooleanFailure::EdgeMergeOverreaches {
+                        needed: tol,
+                        reached,
+                        of_length,
+                    },
+                ));
+            }
             a.set_edge_tolerance(e, tol)?;
         }
 
@@ -1320,6 +1332,37 @@ impl<O: ClassObject> CurveClassification<O> {
         // vertex; FALSE: don't pass along RefreshTolerance() to connected objects)
         let v1 = edge_vertex(a.geometry(), e)?;
         a.refresh_vertex_tolerance(v1)
+    }
+
+    /// Not upstream (#23570): whether giving edge `e` tolerance `tol` leaves a body the
+    /// kernel's own check refuses: `tol` at or past [`LARGE_SMALL_SIZE_RATIO`] times the
+    /// body's tolerance (pointer test 59, `within_edge_tolerance_limit`), or at or past the
+    /// edge's certified length (its tube would cover the edge, invariant 7 of
+    /// `docs/validity-and-tolerances.md`). Returns what it passes and whether that is the
+    /// length. A length the bound does not enclose proves nothing, and nothing is refused.
+    fn edge_tolerance_refused(
+        a: &mut impl Imprint<O>,
+        e: O,
+        tol: f64,
+    ) -> Result<Option<(f64, bool)>> {
+        if let Some(body) = a.edge_body_tolerance(e)? {
+            let limit = LARGE_SMALL_SIZE_RATIO * body;
+            // (a tolerance that is not a number passes no limit either)
+            if tol >= limit || tol.is_nan() {
+                return Ok(Some((limit, false)));
+            }
+        }
+        let k = a.kernel();
+        let g = a.geometry();
+        let interval = super::p3::edge_interval(g, e)?;
+        let Some(curve) = super::p3::edge_curve(g, e)? else {
+            return Ok(None);
+        };
+        match curve.length_bound(k, &interval, 0.5 * tol) {
+            Ok(length) if length.upper <= tol => Ok(Some((length.upper, true))),
+            Err(err) if err.is_unported_or_cancelled() => Err(err),
+            Ok(_) | Err(_) => Ok(None),
+        }
     }
 
     /// `sm_SetDoFilletingGeometry(index, *this, todo)` when doing fillets with fillet
@@ -1552,6 +1595,9 @@ pub(super) trait Imprint<O: ClassObject> {
     ) -> Result<(O, Option<O>)>;
     /// `pEdge->SetTolerance(tol)` (defaults: only if larger, cascade to boundaries).
     fn set_edge_tolerance(&mut self, edge: O, tolerance: f64) -> Result<()>;
+    /// Not upstream (#23570): the tolerance of the B-rep `edge` belongs to, which the
+    /// check's edge tolerance limit is relative to; `None` where the adapter has no B-rep.
+    fn edge_body_tolerance(&mut self, edge: O) -> Result<Option<f64>>;
     /// `pVertex->SetExact(exact)`.
     fn set_vertex_exact(&mut self, vertex: O, exact: bool) -> Result<()>;
     /// `pVertex->RefreshTolerance(FALSE)`.
@@ -1680,6 +1726,9 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
         Err(read_only(
             "SmBrep mutable owning context (SmEdge::SetTolerance)",
         ))
+    }
+    fn edge_body_tolerance(&mut self, _edge: O) -> Result<Option<f64>> {
+        Ok(None)
     }
     fn set_vertex_exact(&mut self, _vertex: O, _exact: bool) -> Result<()> {
         Err(read_only(
@@ -1966,6 +2015,10 @@ impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
             return Err(wrong_target("handle does not name an edge"));
         };
         topo_edge::set_tolerance(ctx.brep, e, tolerance, true, true)
+    }
+    fn edge_body_tolerance(&mut self, edge: O) -> Result<Option<f64>> {
+        let (ctx, _) = context_with(&mut *self.g, edge, &[])?;
+        Ok(Some(ctx.brep.tolerance()))
     }
     fn set_vertex_exact(&mut self, vertex: O, exact: bool) -> Result<()> {
         let (ctx, _) = context_with(&mut *self.g, vertex, &[])?;

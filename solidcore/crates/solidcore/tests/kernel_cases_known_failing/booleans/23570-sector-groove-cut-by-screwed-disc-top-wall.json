@@ -1,0 +1,5 @@
+{
+  "issue": "tangency-labs/solidcraft#23570",
+  "reason": "refused by name, a loop left open across the cut: the swept disc's and the groove's walls are nets about 4e-5 off their exact screw surfaces, which touch exactly here, so the contact comes out in pieces; building the cut, V = 479 pi / 24, is the filed follow-up (nets at 2e-6 build it: the -tight-nets case)",
+  "fails": "call 4 (boolean) refused: the intersection loop is left open across the cut: an intersection curve classified along an edge lies up to 0.08632872828034377 from it, and closing the loop there needs edge tolerance 0.08632872828034377, at or past 1000 times the body's tolerance (0.01)"
+}

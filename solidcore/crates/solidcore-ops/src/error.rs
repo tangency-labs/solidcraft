@@ -359,6 +359,11 @@ pub enum Error {
         /// How many nearest points the wider solve found.
         found: usize,
     },
+    /// A Boolean whose intersection loop is left open across the cut: the curves where the
+    /// operands' boundaries meet do not close, and the faces flooded across the gap cannot take
+    /// one class (`docs/booleans.md` §8). The operation refuses rather than return a body
+    /// that keeps or drops a face set wholesale. Status `SM_ERR`.
+    LoopLeftOpen(OpenLoop),
     /// A record the conversion cannot carry to the kernel, and why.
     Record(String),
     /// The kernel panicked; the session caught it: the call, then the panic's message.
@@ -608,6 +613,7 @@ impl Error {
             Error::DefinitionNotCertified { .. } => "DefinitionNotCertified",
             Error::Reentered => "Reentered",
             Error::NotOneFoot { .. } => "NotOneFoot",
+            Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
             Error::Unported(..) => "Unported",
@@ -624,6 +630,34 @@ impl Error {
             Error::Dome(..) => "Dome",
         }
     }
+}
+
+/// What shows a Boolean's intersection loop is left open across the cut ([`Error::LoopLeftOpen`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum OpenLoop {
+    /// A face took its class at one common edge, and a point of it stepped off another common
+    /// edge lies on the other side of the other operand's boundary (the kernel's
+    /// `BooleanFailure::LoopLeftOpenAcrossCut`). The indices are of the operand's own faces
+    /// and edges in the kernel's B-rep (not a record's order).
+    SectorsDisagree {
+        /// The face.
+        face: u32,
+        /// The common edge whose sector disagrees.
+        edge: u32,
+        /// Whether they are the second operand's.
+        in_other: bool,
+    },
+    /// Closing the loop along an edge would give the edge a tolerance the kernel's check
+    /// refuses (the kernel's `BooleanFailure::EdgeMergeOverreaches`).
+    EdgeOverreaches {
+        /// The tolerance covering the gap would need.
+        needed: f64,
+        /// What it passes: the edge's certified length (`of_length`), or the check's limit.
+        reached: f64,
+        /// Whether `reached` is the edge's length.
+        of_length: bool,
+    },
 }
 
 /// Why the kernel refuses an offset or a draft ([`Error::OffsetRefused`]), as its
@@ -1230,6 +1264,34 @@ impl std::fmt::Display for Error {
                 "solidcore-ops was called from inside a call or the failure callback"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
+            Error::LoopLeftOpen(OpenLoop::SectorsDisagree {
+                face,
+                edge,
+                in_other,
+            }) => write!(
+                f,
+                "the intersection loop is left open across the cut: face {face} of the {} operand \
+                 took its class at one common edge, and a point of it stepped off common edge \
+                 {edge} lies on the other side of the other operand's boundary",
+                if *in_other { "second" } else { "first" }
+            ),
+            Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
+                needed,
+                reached,
+                of_length,
+            }) => {
+                let past = if *of_length {
+                    "the edge's own length"
+                } else {
+                    "1000 times the body's tolerance"
+                };
+                write!(
+                    f,
+                    "the intersection loop is left open across the cut: an intersection curve \
+                     classified along an edge lies up to {needed} from it, and closing the loop \
+                     there needs edge tolerance {needed}, at or past {past} ({reached})"
+                )
+            }
             Error::NotOneFoot { found } => write!(
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
@@ -1316,6 +1378,7 @@ pub(crate) fn status(e: SolidError) -> Error {
 
 /// [`status`]'s typing of the kernel error `e`.
 fn typed(e: SolidError) -> Error {
+    use solidcore::error::boolean::BooleanFailure;
     use solidcore::error::intersect::IntersectFailure;
     use solidcore::error::mass::MassFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
@@ -1352,6 +1415,37 @@ fn typed(e: SolidError) -> Error {
             Error::Refused {
                 operation: e.operation(),
                 reason: MassFailure::MESH_VOLUME_SIGN_UNCERTAIN_REASON,
+            }
+        }
+        // a Boolean whose intersection loop is left open across the cut, by its type
+        e if matches!(
+            e.boolean_failure(),
+            Some(
+                BooleanFailure::EdgeMergeOverreaches { .. }
+                    | BooleanFailure::LoopLeftOpenAcrossCut { .. }
+            )
+        ) =>
+        {
+            match e.boolean_failure() {
+                Some(&BooleanFailure::EdgeMergeOverreaches {
+                    needed,
+                    reached,
+                    of_length,
+                }) => Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
+                    needed,
+                    reached,
+                    of_length,
+                }),
+                Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                    face,
+                    edge,
+                    in_other,
+                }) => Error::LoopLeftOpen(OpenLoop::SectorsDisagree {
+                    face: face.index(),
+                    edge: edge.index(),
+                    in_other,
+                }),
+                _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
             }
         }
         // compute_point_parameters' ambiguous point solve, by its type: the status stays `SM_ERR`

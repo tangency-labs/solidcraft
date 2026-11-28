@@ -26,6 +26,10 @@
 //! (#21931): with no copy kept, such a face stays beside a kept partner, and one of the other
 //! body that stays is made in its partner's region on the side the operation keeps the other
 //! body's faces (`kept_patch_region`).
+//! Not upstream (#23570): with the intersection loop left open, a face with a point on the other
+//! side of the other operand's boundary, found where its radial sector decided at a common edge
+//! gives it the other class than its flood set's, refuses the boolean at the end of the merge
+//! (`sector_conflict`, `witness`, `docs/booleans.md` §8).
 //! Global cache queue limits are absent (the port has no global caches).
 //! The temporary origin shift goes through `merge_p1`, before any topology
 //! mutation. Its inverse token spans the entire operation,
@@ -1476,6 +1480,254 @@ fn classify_edge_faces(
     Ok(true)
 }
 
+/// A face classified at one common edge whose radial sector at another common edge gives the
+/// other class ([`sector_conflict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SectorConflict {
+    /// The face, of the operand `in_other` names.
+    face: FaceId,
+    /// The common edge, of that operand, where its sector disagrees with the face's class.
+    edge: EdgeId,
+    /// Whether the face is the other operand's.
+    in_other: bool,
+}
+
+/// Not upstream (#23570; `docs/booleans.md` §8, "an intersection loop stays open across a
+/// cut"): with the intersection loop left open, the first face whose class a radial sector at
+/// one of its common edges contradicts. `classify_edge_faces` classifies a face at the first
+/// common edge it meets and floods the class over every face reachable without crossing a
+/// common edge, which is sound only when the common edges cut the boundary through (§4.1); an
+/// open loop does not show they do. Here the sector is read again at every common edge use of
+/// a classified face and its class compared with the face's: a sector that gives the other
+/// class proposes that the flood set straddles the other operand's boundary. Only a sector the
+/// faces' binormals decide at the edge proposes it ([`edge::find_radial_sector_at_edge`]: every
+/// candidate's faces at least 10° apart there; a reading stepped off the edge near tangency is
+/// not proved, §4.2, §8), and the refusal rests on a point ([`witness`]): a point of the face
+/// stepped off the edge, clear of every tolerance band, that the other operand puts on the
+/// other side. A sector not found, one through coincident faces, or one without a witness is no
+/// evidence. Union, difference and intersection.
+///
+/// # Errors
+///
+/// The B-rep walks'; unported dependencies and cancellations of the sector reading.
+fn sector_conflict(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    state: &ManifoldState,
+    operation: BooleanOperation,
+    faces: &Faces,
+) -> Result<Option<SectorConflict>> {
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    ) {
+        return Ok(None);
+    }
+    let class_of = |in_other: bool, f: FaceId| -> Option<bool> {
+        let (keep, delete) = if in_other {
+            (&faces.other_keep, &faces.other_delete)
+        } else {
+            (&faces.keep, &faces.delete)
+        };
+        match (keep.contains(&f), delete.contains(&f)) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    };
+    let pairs: Vec<(EdgeId, EdgeId)> = state
+        .edges
+        .iter()
+        .copied()
+        .zip(state.other_edges.iter().copied())
+        .collect();
+    for (edge_id, other_edge) in pairs {
+        for in_other in [false, true] {
+            let edgeuses = if in_other {
+                edge::edgeuses(other, other_edge, None, None)?
+            } else {
+                edge::edgeuses(primary, edge_id, None, None)?
+            };
+            for &edgeuse in edgeuses.iter().step_by(2) {
+                let source: &Brep = if in_other { other } else { primary };
+                if eu::is_shell_edgeuse(source, edgeuse)? {
+                    continue;
+                }
+                let Some(face) = eu::face(source, edgeuse)? else {
+                    continue;
+                };
+                let Some(recorded) = class_of(in_other, face) else {
+                    continue;
+                };
+                let sector = if in_other {
+                    ignored(edge::find_radial_sector_at_edge(
+                        kernels.primary,
+                        primary,
+                        edge_id,
+                        Some(&mut *other),
+                        edgeuse,
+                        OrientType::Same,
+                    ))?
+                } else {
+                    ignored(edge::find_radial_sector_at_edge(
+                        kernels.other(),
+                        other,
+                        other_edge,
+                        Some(&mut *primary),
+                        edgeuse,
+                        OrientType::Same,
+                    ))?
+                };
+                let Some(radial) = sector.flatten() else {
+                    continue;
+                };
+                let opposite: &Brep = if in_other { primary } else { other };
+                let Some(shell) = eu::shell(opposite, radial)? else {
+                    continue;
+                };
+                let Some(region) = eu::shell_region(opposite, shell)? else {
+                    continue;
+                };
+                let is_void = void(opposite, region)? != 0;
+                if region_keep(operation, in_other, is_void, None).is_some_and(|k| k != recorded)
+                    && witness(
+                        kernels,
+                        primary,
+                        other,
+                        in_other,
+                        face,
+                        edgeuse,
+                        (edge_id, other_edge),
+                        operation,
+                        recorded,
+                    )?
+                {
+                    return Ok(Some(SectorConflict {
+                        face,
+                        edge: if in_other { other_edge } else { edge_id },
+                        in_other,
+                    }));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The angle at least which every face at an edge leaves it by where the binormals decide the
+/// sector at the edge alone ([`edge::find_radial_sector_at_edge`]).
+const AT_EDGE_ANGLE_DEG: f64 = 10.0;
+
+/// Not upstream (#23570): whether a point of `face` (of the operand `in_other` names), stepped
+/// off its common edge at `edgeuse` along the face's binormal, witnesses the other class than
+/// the face's recorded one (`recorded`, kept): the point lies on the face itself, clear of its
+/// boundary's tolerance band (classified to the face, not to an edge or vertex of it); the
+/// other operand classifies it strictly inside a region, not on its boundary; and that region
+/// gives the other class. The step is `tau / sin(10 deg)`, `tau` the two mated edges' tolerances
+/// summed: the at-edge sector the caller read has every face at least 10 deg from the face, so
+/// at that distance the face's point is clear of the other operand's faces at the edge, to
+/// first order. A sector reading only proposes where to look; the refusal rests on the point
+/// (the edge neighbourhood is a wedge only at a radius above the tolerance: Tilove, Requicha and
+/// Voelcker). Tried at the sector's edge points in its order; a step or a classification that
+/// fails, or is undecided, is no witness. Both B-reps are read with editing disabled, so the
+/// reading builds no trims and edits neither.
+///
+/// # Errors
+///
+/// The B-rep walks'; unported dependencies and cancellations of the readings.
+#[allow(clippy::too_many_arguments)]
+fn witness(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    in_other: bool,
+    face: FaceId,
+    edgeuse: crate::topology::EdgeuseId,
+    (edge_id, other_edge): (EdgeId, EdgeId),
+    operation: BooleanOperation,
+    recorded: bool,
+) -> Result<bool> {
+    use crate::geom::tol::zone_tol3d;
+    use crate::intersect::point_class::PointClassification;
+    use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
+    use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
+    let (source_k, opposite_k): (&Kernel, &Kernel) = if in_other {
+        (kernels.other(), &*kernels.primary)
+    } else {
+        (&*kernels.primary, kernels.other())
+    };
+    let (source, opposite, edge) = if in_other {
+        (other, primary, other_edge)
+    } else {
+        (primary, other, edge_id)
+    };
+    let mated = if in_other { edge_id } else { other_edge };
+    let tau = source.edge(edge)?.tolerance + opposite.edge(mated)?.tolerance;
+    let step = tau / det::sin(AT_EDGE_ANGLE_DEG.to_radians());
+    if !(step.is_finite() && step > 0.0) {
+        return Ok(false);
+    }
+    let interval = source.edge(edge)?.interval;
+    let options = StepOffOptions {
+        ok_to_make_uv_trim_curve: false,
+        ..StepOffOptions::default()
+    };
+    let query = BrepQuery::of_brep(opposite);
+    for ii in 0u32..10 {
+        let t = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
+        let editing = source.editing_enabled();
+        source.set_editing_enabled(false);
+        let on_face = (|| -> Result<Option<Point3>> {
+            let Some(q) = ignored(evaluate_binormal_step_off(
+                source_k,
+                source,
+                edgeuse,
+                interval.evaluate(t),
+                step,
+                &options,
+            ))?
+            else {
+                return Ok(None);
+            };
+            let mut pc = PointClassification::new(zone_tol3d(source_k, tau));
+            let at = ignored(point_3d_classify_at(
+                source_k,
+                source,
+                face,
+                q.point,
+                tau,
+                true,
+                &mut pc,
+                Point3dClassifyOptions::default(),
+            ))?
+            .flatten();
+            Ok((at.is_some() && pc.point_class() == PointClassType::Face).then_some(q.point))
+        })();
+        source.set_editing_enabled(editing);
+        let Some(q) = on_face? else {
+            continue;
+        };
+        let Some(located) = ignored(p1::classify_point_editing_disabled(
+            opposite_k, &query, opposite, q, tau, true,
+        ))?
+        else {
+            continue;
+        };
+        if located.point_class() != PointClassType::Region {
+            continue;
+        }
+        let Some(EntityRef::Region(region)) = located.object() else {
+            continue;
+        };
+        let is_void = void(opposite, region)? != 0;
+        if region_keep(operation, in_other, is_void, None).is_some_and(|k| k != recorded) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn classify_remaining(
     kernels: &BooleanKernels<'_>,
     primary: &mut Brep,
@@ -2503,6 +2755,14 @@ fn editing_stages(
             break;
         }
     }
+    // Not upstream (#23570): a loop left open across a cut is refused (`sector_conflict`), at
+    // the end, where the merge would otherwise accept its result: the named refusals that come
+    // later in the merge (WR-619's leak) and ops' refutation of an empty result keep priority.
+    let open_loop = if state.intersection_loop_closed {
+        None
+    } else {
+        sector_conflict(kernels, primary, other, state, operation, faces)?
+    };
     resolve_tangent_patches(kernels, state, faces, marks);
     classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
     if operation != BooleanOperation::ExtractSeparate {
@@ -2615,6 +2875,17 @@ fn editing_stages(
                 Failure::new(OP, BooleanFailure::SolidLeaks { face: leak.face }).into_error(),
             );
         }
+    }
+    // An empty result is left to ops, which refutes it where an operand's vertex shows material.
+    if let (Some(conflict), false) = (open_loop, primary.face_list().is_empty()) {
+        return Err(SolidError::boolean(
+            OP,
+            BooleanFailure::LoopLeftOpenAcrossCut {
+                face: conflict.face,
+                edge: conflict.edge,
+                in_other: conflict.in_other,
+            },
+        ));
     }
     Ok(false)
 }
