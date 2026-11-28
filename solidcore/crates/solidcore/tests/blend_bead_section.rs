@@ -31,6 +31,7 @@ use solidcore::error::{ErrorKind, Reason, SolidError};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::{create_arc, create_line_segment};
 use solidcore::primitive::api_primitives::create_cylinder;
@@ -81,14 +82,14 @@ fn segment_area(c: f64, h: f64) -> f64 {
         return 0.0;
     }
     let r = (c * c / 4.0 + h * h) / (2.0 * h);
-    let phi = (c / (2.0 * r)).asin();
+    let phi = det::asin(c / (2.0 * r));
     r * r * phi - c / 2.0 * (r - h)
 }
 
 /// The bead's section area for setbacks `d` at the wedge angle `alpha` with sagitta `h`.
 fn section_area(d: f64, alpha: f64, h: f64) -> f64 {
-    let c = 2.0 * d * (alpha / 2.0).sin();
-    let triangle = 0.5 * d * d * alpha.sin();
+    let c = 2.0 * d * det::sin(alpha / 2.0);
+    let triangle = 0.5 * d * d * det::sin(alpha);
     triangle + h.signum() * segment_area(c, h)
 }
 
@@ -96,7 +97,7 @@ fn section_area(d: f64, alpha: f64, h: f64) -> f64 {
 /// `LENGTH` along z: one arm's face runs along +x, the other's along the ray at `alpha` from it,
 /// each arm `ARM` thick on the material's side. The body and a point on the corner's edge.
 fn corner(k: &mut Kernel, alpha: f64) -> (Brep, [f64; 3]) {
-    let (s, c) = alpha.sin_cos();
+    let (s, c) = det::sin_cos(alpha);
     let reach = 40.0;
     // The second face's direction u and the normal n on its material side.
     let u = (c, s);
@@ -312,9 +313,9 @@ fn section_areas_match_the_closed_forms() {
 #[test]
 fn equal_setbacks_bound_both_sides() {
     let b = bead([5.0; 2], FRAC_PI_2, 1.0);
-    let half = 5.0 * (FRAC_PI_2 / 2.0).sin();
-    assert!((b.bound(-1.0) - half * (PI / 8.0).tan()).abs() < 1e-12);
-    assert!((b.bound(1.0) - half * (3.0 * PI / 8.0).tan()).abs() < 1e-12);
+    let half = 5.0 * det::sin(FRAC_PI_2 / 2.0);
+    assert!((b.bound(-1.0) - half * det::tan(PI / 8.0)).abs() < 1e-12);
+    assert!((b.bound(1.0) - half * det::tan(3.0 * PI / 8.0)).abs() < 1e-12);
     assert!((b.bound(-1.0) - 1.464_466).abs() < 1e-6);
     assert!((b.bound(1.0) - 8.535_534).abs() < 1e-6);
     assert!(bead([5.0; 2], FRAC_PI_2, -1.46).check().is_ok());
@@ -334,10 +335,10 @@ fn unequal_setbacks_take_the_toes_that_bind() {
     let [b1, b2] = b.toe_angles();
     assert!((b1 + b2 - FRAC_PI_2).abs() < 1e-12);
     // the toe on support 1 (setback 3) sees the far foot 6 up: atan(6 / 3)
-    assert!((b1 - 2.0_f64.atan()).abs() < 1e-12);
+    assert!((b1 - det::atan(2.0_f64)).abs() < 1e-12);
     let half = 45.0_f64.sqrt() / 2.0;
-    assert!((b.bound(-1.0) - half * (b2 / 2.0).tan()).abs() < 1e-12);
-    assert!((b.bound(1.0) - half * ((PI - b1) / 2.0).tan()).abs() < 1e-12);
+    assert!((b.bound(-1.0) - half * det::tan(b2 / 2.0)).abs() < 1e-12);
+    assert!((b.bound(1.0) - half * det::tan((PI - b1) / 2.0)).abs() < 1e-12);
 }
 
 #[test]
@@ -390,7 +391,7 @@ fn bead_section(alpha: f64, h: f64, z0: f64) -> (BeadDefinition, Vec<Curve>) {
         h,
     )
     .unwrap();
-    let (s, c) = alpha.sin_cos();
+    let (s, c) = det::sin_cos(alpha);
     let edge = Point3::new(0.0, 0.0, z0);
     let f1 = Point3::new(SETBACK, 0.0, z0);
     let f2 = Point3::new(SETBACK * c, SETBACK * s, z0);
@@ -403,7 +404,7 @@ fn bead_section(alpha: f64, h: f64, z0: f64) -> (BeadDefinition, Vec<Curve>) {
     } else {
         f2 - arc.centre
     };
-    let from = start.y.atan2(start.x).to_degrees();
+    let from = det::atan2(start.y, start.x).to_degrees();
     let line = |a: Point3, b: Point3| Curve::from(create_line_segment(a, b).unwrap());
     let curves = vec![
         line(edge, f1),
@@ -890,7 +891,7 @@ fn a_concave_throat_is_the_nearest_point_of_the_arc() {
             h,
         )
         .unwrap();
-        let (s, c) = f64::sin_cos(alpha);
+        let (s, c) = det::sin_cos(alpha);
         let f1 = Point3::new(d[0], 0.0, 0.0);
         let f2 = Point3::new(d[1] * c, d[1] * s, 0.0);
         let root = Point3::new(0.0, 0.0, 0.0);
@@ -968,7 +969,7 @@ fn a_bead_apart_past_its_sagitta_bound_is_refused_with_the_bound() {
     assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
     let fit = err.fit().unwrap();
     assert_eq!(fit.measure, FitMeasure::Sagitta, "{err}");
-    let want = 50.0_f64.sqrt() / 2.0 * (3.0 * PI / 8.0).tan();
+    let want = 50.0_f64.sqrt() / 2.0 * det::tan(3.0 * PI / 8.0);
     assert!((fit.size - want).abs() < 1e-9, "{} {want}", fit.size);
     assert!(
         beads_apart(&mut k, &mut b, &[edge], &[size], fit.size, &[]).is_ok(),
@@ -1534,6 +1535,253 @@ fn a_b_spline_edge_is_straight_within_the_body_s_tolerance() {
             let err = got.unwrap_err();
             assert_not_built(&err, WeldGap::CurvedJoint);
             assert_eq!(named_edge(&err), Some(e), "{err:?}");
+        }
+    }
+}
+
+/// The bead face's definition decides its placements within the part's tolerance, whatever
+/// the edge's own (brett19 on #22603): with the edge's own at 0 (a new or split edge) or 50
+/// times the body's (a loose import), the flat and the convex bead store the body's tolerance
+/// and keep their section along the edge.
+#[test]
+fn a_bead_s_definition_reads_the_body_s_tolerance_not_the_edge_s() {
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for times in [0.0, 50.0] {
+        for h in [0.0, 1.0] {
+            let mut k = kernel();
+            let (mut b, at) = corner(&mut k, FRAC_PI_2);
+            let e = pick(&k, &b, at);
+            let tol = b.tolerance();
+            b.edge_mut(e).unwrap().tolerance = times * tol;
+            let mut body = beads_apart(&mut k, &mut b, &[e], &[size], h, &[])
+                .unwrap()
+                .remove(0);
+            let face = bead_face(&body);
+            let BlendRef::Exact { round, .. } = face.procedural_blend().unwrap() else {
+                panic!("{times} {h}: the bead face is exact");
+            };
+            assert_eq!(round.inputs().tol, tol, "{times} {h}");
+            let want = bead([SETBACK; 2], FRAC_PI_2, h).section_area() * LENGTH;
+            let v = volume(&k, &mut body);
+            assert!(
+                ((v - want) / want).abs() <= 1e-6,
+                "{times} {h}: {v} against {want}"
+            );
+        }
+    }
+}
+
+/// The square corner with every plane written as the B-spline it is (its bilinear NURB over
+/// the plane's own domain, so the edge uses' trims keep their meaning), each net's first
+/// corner moved `off` along the plane's normal (0: exactly flat).
+fn corner_as_flat_splines(k: &mut Kernel, off: f64) -> (Brep, EdgeId) {
+    use solidcore::nurbs::b_spline_curve::ControlPointForm;
+    use solidcore::surface::surface::p2::SurfaceKind;
+    use solidcore::surface::surface::Surface;
+    let (mut b, at) = corner(k, FRAC_PI_2);
+    let e = pick(k, &b, at);
+    let faces: Vec<FaceId> = b.face_list().to_vec();
+    for f in faces {
+        let old = b.face(f).unwrap().surface.clone().unwrap();
+        let SurfaceKind::Plane(p) = old.kind() else {
+            continue;
+        };
+        let mut spline = p.base_with_nurb().unwrap().into_owned();
+        let net = spline.control_point_net().unwrap();
+        let [p00, p01, p10, ..] = net.points[..] else {
+            panic!("a bilinear net");
+        };
+        let n = (p01 - p00).cross(p10 - p00).unitize().unwrap();
+        spline
+            .set_control_point(ControlPointForm::NonRational, 0, 0, p00 + n * off, 1.0)
+            .unwrap();
+        let mut new = Surface::from(spline);
+        new.set_owner(old.owner());
+        b.face_mut(f).unwrap().surface = Some(new);
+    }
+    (b, e)
+}
+
+/// Flat faces written as B-spline surfaces (some exporters write every plane so): a face
+/// whose control points all lie within its tolerance, at least the body's, of the plane at
+/// the edge gets the bead a plane gets, on that exact plane (the face lies in its control
+/// points' hull); one bent 2 times that far off is refused as a joint not between planes,
+/// naming the edge. The corner's file is the same after either.
+#[test]
+fn flat_faces_written_as_b_splines_get_the_bead_of_their_plane() {
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for (times, builds) in [(0.0, true), (0.5, true), (2.0, false)] {
+        for h in [0.0, 1.0] {
+            let mut k = kernel();
+            let tol = corner(&mut k, FRAC_PI_2).0.tolerance();
+            let (mut b, e) = corner_as_flat_splines(&mut k, times * tol);
+            let before = smb(&k, &b);
+            let got = beads_apart(&mut k, &mut b, &[e], &[size], h, &[]);
+            assert!(smb(&k, &b) == before, "{times} {h}: the corner changed");
+            if builds {
+                let mut body = got.unwrap().remove(0);
+                let want = bead([SETBACK; 2], FRAC_PI_2, h).section_area() * LENGTH;
+                let v = volume(&k, &mut body);
+                assert!(
+                    ((v - want) / want).abs() <= 1e-6,
+                    "{times} {h}: {v} against {want}"
+                );
+                assert_sound(&mut k, &mut body, "the bead on flat B-spline faces");
+            } else {
+                let err = got.unwrap_err();
+                assert_not_built(&err, WeldGap::CurvedJoint);
+                assert_eq!(named_edge(&err), Some(e), "{err:?}");
+            }
+        }
+    }
+}
+
+/// A flat B-spline face tilted along the edge, so it leaves the edge's line (an import's
+/// gap): its control points lie on its own plane, but 1.5 times the tolerance off the plane
+/// that holds the edge and the face's normal, where the bead is built. It is refused as a joint
+/// not between planes, naming the edge, whichever end the face turns about. The check used to
+/// test the points against the face's own normal: it took the face turned about the edge's
+/// start for flat and refused the bead later as `NoRoom(LegPastFace)` at size 0, sending the
+/// user to the leg instead of the joint.
+#[test]
+fn a_flat_b_spline_face_tilted_off_the_edge_s_line_is_refused() {
+    use solidcore::nurbs::b_spline_curve::ControlPointForm;
+    use solidcore::surface::surface::p2::SurfaceKind;
+    use solidcore::surface::surface::Surface;
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for pivot in [0.0, LENGTH] {
+        let mut k = kernel();
+        let (mut b, e) = corner_as_flat_splines(&mut k, 0.0);
+        let tol = b.tolerance();
+        // the first face holding the edge's line (the z axis): turned about z = pivot
+        let faces: Vec<FaceId> = b.face_list().to_vec();
+        let f = faces
+            .into_iter()
+            .find(|&f| {
+                let s = b.face(f).unwrap().surface.clone().unwrap();
+                let SurfaceKind::BSpline(s) = s.kind() else {
+                    return false;
+                };
+                let net = s.control_point_net().unwrap();
+                let n = (net.points[1] - net.points[0])
+                    .cross(net.points[2] - net.points[0])
+                    .unitize()
+                    .unwrap();
+                n.z.abs() < 1e-9 && (net.points[0] - Point3::new(0.0, 0.0, 0.0)).dot(n).abs() < 1e-9
+            })
+            .expect("a face holding the edge");
+        let old = b.face(f).unwrap().surface.clone().unwrap();
+        let SurfaceKind::BSpline(s) = old.kind() else {
+            unreachable!()
+        };
+        let mut spline = s.clone();
+        let net = spline.control_point_net().unwrap();
+        let n = (net.points[1] - net.points[0])
+            .cross(net.points[2] - net.points[0])
+            .unitize()
+            .unwrap();
+        let far = net
+            .points
+            .iter()
+            .map(|p| (p.z - pivot).abs())
+            .fold(0.0, f64::max);
+        let slope = 1.5 * tol / far;
+        for (i, &p) in net.points.iter().enumerate() {
+            let q = p + n * (slope * (p.z - pivot));
+            spline
+                .set_control_point(
+                    ControlPointForm::NonRational,
+                    i / net.v_count,
+                    i % net.v_count,
+                    q,
+                    1.0,
+                )
+                .unwrap();
+        }
+        let mut new = Surface::from(spline);
+        new.set_owner(old.owner());
+        b.face_mut(f).unwrap().surface = Some(new);
+        let before = smb(&k, &b);
+        let err = beads_apart(&mut k, &mut b, &[e], &[size], 0.0, &[]).unwrap_err();
+        assert!(smb(&k, &b) == before, "{pivot}: the corner changed");
+        assert_not_built(&err, WeldGap::CurvedJoint);
+        assert_eq!(named_edge(&err), Some(e), "{pivot}: {err:?}");
+    }
+}
+
+/// A part finer than the kernel's zone tolerance (an import's 5e-8): the bead body is swept at
+/// the zone tolerance, so a leg below eight times that is refused as `SizeBelowResolution`
+/// naming the zone tolerance and the edge, where it used to fail in the sweep with no reason
+/// (4.25e-7 and 1e-6) or build an empty body (1e-5, flat). Eight and a half times it builds,
+/// flat and convex, at the closed form's volume. The corner is the same after each.
+#[test]
+fn a_leg_below_the_sweep_s_resolution_is_refused_on_a_finer_part() {
+    let mut k = kernel();
+    let zone = k.context.this_zone_tol_3d();
+    for (leg, builds) in [
+        (4.25e-7, false),
+        (1e-6, false),
+        (1e-5, false),
+        (8.5 * zone, true),
+    ] {
+        for h in [0.0, 1.0] {
+            let (mut b, at) = corner(&mut k, FRAC_PI_2);
+            solidcore::topology::brep::p2::set_tolerance(&k, &mut b, 5e-8, false, true).unwrap();
+            let edge = pick(&k, &b, at);
+            let before = smb(&k, &b);
+            let got = beads_apart(
+                &mut k,
+                &mut b,
+                &[edge],
+                &[ChamferSize::Distances([leg; 2])],
+                h * leg,
+                &[],
+            );
+            assert!(smb(&k, &b) == before, "{leg} {h}: the corner changed");
+            if builds {
+                let mut body = got.unwrap().remove(0);
+                let want = bead([leg; 2], FRAC_PI_2, h * leg).section_area() * LENGTH;
+                let v = volume(&k, &mut body);
+                assert!(
+                    ((v - want) / want).abs() <= 1e-6,
+                    "{leg} {h}: {v} against {want}"
+                );
+            } else {
+                let err = got.unwrap_err();
+                let Some(&BlendFailure::SizeBelowResolution { size, tolerance }) =
+                    err.blend_failure()
+                else {
+                    panic!("{leg} {h}: {err:?}");
+                };
+                assert_eq!((size, tolerance), (leg, zone), "{err:?}");
+                assert_eq!(named_edge(&err), Some(edge), "{err:?}");
+            }
+        }
+    }
+}
+
+/// Reading a face's binormal may make the edge uses' missing trim
+/// curves on the part; the frames read a copy, so a B-spline face with no trim curves, bent
+/// past the tolerance, is refused as `CurvedJoint` and leaves the part as it came. The same
+/// part, flat, builds and is left as it came too.
+#[test]
+fn a_b_spline_face_without_trim_curves_leaves_the_part_as_it_came() {
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for (times, builds) in [(2.0, false), (0.0, true)] {
+        let mut k = kernel();
+        let tol = corner(&mut k, FRAC_PI_2).0.tolerance();
+        let (mut b, e) = corner_as_flat_splines(&mut k, times * tol);
+        let uses: Vec<_> = b.edgeuses().ids().collect();
+        for eu in uses {
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        let before = smb(&k, &b);
+        let got = beads_apart(&mut k, &mut b, &[e], &[size], 0.0, &[]);
+        assert!(smb(&k, &b) == before, "{times}: the part changed");
+        if builds {
+            assert_eq!(got.unwrap().len(), 1);
+        } else {
+            assert_not_built(&got.unwrap_err(), WeldGap::CurvedJoint);
         }
     }
 }
