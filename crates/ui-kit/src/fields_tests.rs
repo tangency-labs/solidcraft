@@ -1809,3 +1809,20 @@ fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     assert_eq!(typed("1e-3+1", 0.0), Some(1.001));
     assert_eq!(typed("abc", 1.0), None);
 }
+
+#[test]
+fn a_typed_fraction_or_mixed_number_is_its_value() {
+    use super::parse_number;
+    assert_eq!(parse_number("3/4"), Some(0.75));
+    assert_eq!(parse_number(" 3 / 4 "), None, "a fraction is written together");
+    assert_eq!(parse_number("1 1/2"), Some(1.5));
+    assert_eq!(parse_number("-1 1/2"), Some(-1.5));
+    assert_eq!(parse_number("\u{2212}3/8"), Some(-0.375));
+    assert_eq!(parse_number("0,5/2"), Some(0.25), "a decimal comma still works in a part");
+    for bad in ["3/0", "3/", "/4", "1/2/3", "1 1 1/2", "1/2 1", "1 -1/2", "a/b"] {
+        assert_eq!(parse_number(bad), None, "{bad}");
+    }
+    // Plain numbers are as before.
+    assert_eq!(parse_number("1 000"), Some(1000.0));
+    assert_eq!(parse_number("2,5"), Some(2.5));
+}

@@ -164,10 +164,42 @@ pub fn snap_to_125(raw: f64) -> f64 {
 /// and "2,5" are both 2.5, as a numeric keypad types either depending on the locale. Spaces are
 /// ignored and "−" is a minus, as in egui's own parser. A comma beside a point ("1.234,5") or a
 /// second comma is not guessed at: the text is not a number.
+///
+/// A fraction or mixed number is a number too, as inch sizes are written: "3/4" is 0.75 and
+/// "1 1/2" or "-1 1/2" is 1.5 or -1.5 (the space then parts the whole from the fraction).
 pub fn parse_number(text: &str) -> Option<f64> {
+    if text.contains('/') {
+        return parse_fraction(text);
+    }
     let t: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
     let t = if !t.contains('.') && t.matches(',').count() == 1 { t.replacen(',', ".", 1) } else { t };
     t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// "a/b", "w a/b" or a signed one of those, each part a [`parse_number`]; a zero denominator or
+/// anything more is not a number.
+fn parse_fraction(text: &str) -> Option<f64> {
+    let t = text.trim().replace('\u{2212}', "-");
+    let (negative, t) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, t.as_str()),
+    };
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    let (whole, fraction) = match parts.as_slice() {
+        [fraction] => (0.0, *fraction),
+        [whole, fraction] if !whole.contains('/') => (parse_number(whole)?, *fraction),
+        _ => return None,
+    };
+    if fraction.matches('/').count() != 1 {
+        return None;
+    }
+    let (n, d) = fraction.split_once('/')?;
+    let (n, d) = (parse_number(n)?, parse_number(d)?);
+    if d == 0.0 || n < 0.0 || d < 0.0 || whole < 0.0 {
+        return None;
+    }
+    let v = whole + n / d;
+    Some(if negative { -v } else { v }).filter(|v| v.is_finite())
 }
 
 /// Expression editor with the application's existing completion and number-focus behaviour.
