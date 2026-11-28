@@ -2066,7 +2066,7 @@ impl Cone {
                 // half angle and failed "Bad Cone Line Scale". A speed off by more than
                 // the check's own rounding term is the semi-angle's again; the domain
                 // already has the height domain's length.)
-                let speed = 1.0 / deg2rad(semi_angle_deg).cos();
+                let speed = 1.0 / det::cos(deg2rad(semi_angle_deg));
                 let line_scale = gen_line.line_scale();
                 if !are_same_to_tol(line_scale, speed, EFF_ZERO * (1.0 + line_scale)) {
                     gen_line.set_line_scale(speed);
