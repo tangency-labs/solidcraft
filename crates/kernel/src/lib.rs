@@ -521,6 +521,7 @@ pub use route::member_along;
 pub use route::member_axes;
 pub use route::member_axis;
 pub use route::member_extent;
+pub use route::member_run_on;
 pub use route::mesh;
 pub use route::offset_faces;
 pub use route::orient_stock;

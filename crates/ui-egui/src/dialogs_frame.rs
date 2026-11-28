@@ -19,7 +19,7 @@ use solidcraft_engine::{Sel, Session};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind, check, curves_sketch, form_row, input_rows_range, profile_indices, put, shown_expr};
 use crate::selection::{
-    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, ORIGIN, PLANAR_FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput,
+    AXES, BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput,
     SelectionExt as _, VERTICES, is_point,
 };
 use crate::ui_kit::{Button, button, choice_row, expr_row, hint_row, row_height, sized_row, text_row};
@@ -1938,10 +1938,10 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     Some((Kind::Frame(m), inputs, extra))
 }
 
-/// What Trim/Extend's targets accept: members, planes and planar faces, and points and
-/// straight lines (edges, sketch lines, axes) to extend a member to.
+/// What Trim/Extend's targets accept: members, planes and faces (flat or curved), bodies to cope
+/// to, and points and straight lines (edges, sketch lines, axes) to extend a member to.
 const TRIM_TO: crate::selection::Accept =
-    BODIES | PLANAR_FACES | PLANES | EDGES | AXES | SKETCH_LINES | VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
+    BODIES | FACES | PLANES | EDGES | AXES | SKETCH_LINES | VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
 
 /// Which end of each member moves, as `frame.trim` names it, and its label.
 const ENDS: [(&str, &str); 3] = [("auto", "ui.frame_trim.nearer_end"), ("start", "ui.frame_trim.start"), ("end", "ui.frame_trim.end")];
@@ -2011,6 +2011,14 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
         let target = match (member, pick) {
             // A member, or a face of one: a butt joint against it.
             (Some(body), _) => json!(body),
+            // A curved face: the end coped to its surface.
+            (None, face @ Sel::Face { body, index, .. })
+                if app.session.world_state().ok().and_then(|st| st.body(body).map(|b| b.body.planar_face(*index).is_none())).unwrap_or(false) =>
+            {
+                json!({"surface": crate::dialogs::construct_ref(app, face)?})
+            }
+            // A body that isn't a member: the end coped to it.
+            (None, Sel::Body { name }) => json!({"body": name}),
             // The exact face (its body, index and path), as Start Sketch picks one.
             (None, face @ Sel::Face { point, .. }) => json!({
                 "plane": crate::sketch_attachment_ui::face_plane(app, face).unwrap_or_else(|| json!({"face": [point.x, point.y, point.z]}))
@@ -2088,8 +2096,10 @@ pub fn trim_for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec
                 }
                 picks.push(pick);
             }
-            // A line kept as saved until a new pick replaces it.
+            // A line or face kept as saved until a new pick replaces it.
             TrimTarget::Line { line } => t.kept.push(json!({"line": line.0})),
+            TrimTarget::Surface { surface } => t.kept.push(json!({"surface": surface.0})),
+            TrimTarget::Body { body } => picks.push(Sel::Body { name: body.0.clone() }),
         }
     }
     if let Some(i) = inputs.get_mut(1) {

@@ -408,6 +408,70 @@ pub fn to_line(
     Ok(cut_at(m, axis, end, at, n, gap))
 }
 
+/// Where a member is run on to be coped to a body in a box: the end that moves, its square cut
+/// past the box, a point of the member's material to keep, and a point the cope must leave out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunOn {
+    /// The end (0 the start, 1 the end) run on.
+    pub which: usize,
+    /// Its square cut, a section's reach past the box, its normal out of the member.
+    pub cut: Cut,
+    /// A point in the material near the other end (a section's reach in from it, or half way
+    /// along a shorter member): the piece holding it is the one kept.
+    pub keep: Point3,
+    /// A point in the material half a section's reach short of the run-on cut, so past the box:
+    /// still in the piece kept, the cope did not cut across the member.
+    pub past: Point3,
+}
+
+/// [`RunOn`] of `m` (axis `axis`) to a body whose box runs `lo` to `hi` (world): the end nearer
+/// the box's middle, or the one asked for, run on a section's reach (the section box's diagonal)
+/// past the farthest of the box's corners along the line, never shortened. `inside` is a point in
+/// the section's material, in its frame's coordinates (a tube's wall, not its bore).
+#[must_use]
+pub fn run_on(m: &Member, axis: &Axis, end: End, lo: Point3, hi: Point3, inside: Point2) -> RunOn {
+    let along = |p: Point3| (p - axis.centre).dot(m.dir);
+    let corners = [
+        Point3::new(lo.x, lo.y, lo.z),
+        Point3::new(hi.x, lo.y, lo.z),
+        Point3::new(lo.x, hi.y, lo.z),
+        Point3::new(hi.x, hi.y, lo.z),
+        Point3::new(lo.x, lo.y, hi.z),
+        Point3::new(hi.x, lo.y, hi.z),
+        Point3::new(lo.x, hi.y, hi.z),
+        Point3::new(hi.x, hi.y, hi.z),
+    ];
+    let middle = Point3::new(
+        (lo.x + hi.x) * 0.5,
+        (lo.y + hi.y) * 0.5,
+        (lo.z + hi.z) * 0.5,
+    );
+    let which = which_end(along(middle), axis, end);
+    let reach = Vec2::new(m.hi.x - m.lo.x, m.hi.y - m.lo.y).length();
+    let ts = corners.map(along);
+    let (t, out) = if which == 0 {
+        (ts.iter().copied().fold(axis.t0, f64::min) - reach, -m.dir)
+    } else {
+        (ts.iter().copied().fold(axis.t1, f64::max) + reach, m.dir)
+    };
+    let inward = reach.min(axis.length * 0.5);
+    let (keep, past) = if which == 0 {
+        (axis.t1 - inward, t + reach * 0.5)
+    } else {
+        (axis.t0 + inward, t - reach * 0.5)
+    };
+    // The section frame's normal runs along the line from its start, where `t` counts from.
+    RunOn {
+        which,
+        cut: Cut {
+            origin: axis.centre + m.dir * t,
+            normal: out,
+        },
+        keep: to_world(&m.frame, inside, keep),
+        past: to_world(&m.frame, inside, past),
+    }
+}
+
 /// The end of `m` (axis `axis`) that butts against a side of `target` (axis `target_axis`), and
 /// where it is then cut: `gap` short of that side, its normal out of `m`. No side asked
 /// for: the side `m`'s kept end lies beyond. `None` when `m`'s middle line runs alongside

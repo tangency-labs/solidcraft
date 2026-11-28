@@ -5189,7 +5189,7 @@ mod member {
     use crate::geom::vector3d::{Point3, Vec3};
     use crate::math::Vec2;
     use crate::prism::member::{
-        axis, butt, extent, to_line, to_plane, to_point, End, Member, Refusal, Side,
+        axis, butt, extent, run_on, to_line, to_plane, to_point, End, Member, Refusal, Side,
     };
 
     fn frame(o: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Frame {
@@ -5444,6 +5444,43 @@ mod member {
             .unwrap_err(),
             Refusal::Degenerate
         );
+    }
+
+    /// A 10 × 10 bar from 0 to 100 along x run on to a box x 200…210: its end, nearer the box,
+    /// runs a section's reach (the diagonal, 10√2) past the box's far side, square; the point
+    /// kept is a reach in from the start, the one the cope must leave out half a reach short of
+    /// the cut. A box behind the start runs the start on, a reach before the box.
+    #[test]
+    fn a_run_on_goes_a_sections_reach_past_the_box() {
+        let m = bar_along_x(0.0, 100.0, 10.0);
+        let a = axis(&m, &[None, None]).unwrap();
+        let reach = 10.0 * std::f64::consts::SQRT_2;
+        let lo = Point3::new(200.0, -50.0, -50.0);
+        let hi = Point3::new(210.0, 50.0, 50.0);
+        let r = run_on(&m, &a, End::Nearer, lo, hi, Vec2::new(0.0, 0.0));
+        assert_eq!(r.which, 1);
+        assert!(
+            near(r.cut.origin.x, 210.0 + reach) && near(r.cut.normal.x, 1.0),
+            "{r:?}"
+        );
+        assert!(
+            near(r.keep.x, reach) && near(r.past.x, 210.0 + reach * 0.5),
+            "{r:?}"
+        );
+        let r = run_on(
+            &m,
+            &a,
+            End::Nearer,
+            Point3::new(-60.0, -5.0, -5.0),
+            Point3::new(-50.0, 5.0, 5.0),
+            Vec2::new(0.0, 0.0),
+        );
+        assert_eq!(r.which, 0);
+        assert!(
+            near(r.cut.origin.x, -60.0 - reach) && near(r.cut.normal.x, -1.0),
+            "{r:?}"
+        );
+        assert!(near(r.keep.x, 100.0 - reach), "{r:?}");
     }
 
     /// A 45 × 45 post along +y at x = 0 (its section's x is world −x, y up) and a rail along +x
