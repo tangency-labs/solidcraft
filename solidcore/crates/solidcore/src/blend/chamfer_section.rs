@@ -15,6 +15,7 @@
 //! Not upstream (solidcore's). Deviations: none. No recursion.
 
 use crate::error::{Result, SolidError};
+use crate::math::det;
 use crate::surface::procedural_blend::chamfer::ChamferSize;
 
 const OP: &str = "blend::chamfer_section";
@@ -65,7 +66,7 @@ impl Support {
         let (along, towards) = if k.abs() < STRAIGHT {
             (s, 0.5 * k * s * s)
         } else {
-            ((k * s).sin() / k, (1.0 - (k * s).cos()) / k)
+            (det::sin(k * s) / k, (1.0 - det::cos(k * s)) / k)
         };
         add(scale(self.t, along), scale(self.m, towards))
     }
@@ -73,14 +74,14 @@ impl Support {
     /// The face's unit tangent at arc length `s`, pointing away from the edge.
     fn tangent(&self, s: f64) -> V {
         let a = self.kappa * s;
-        add(scale(self.t, a.cos()), scale(self.m, a.sin()))
+        add(scale(self.t, det::cos(a)), scale(self.m, det::sin(a)))
     }
 
     /// The face's unit normal towards its centre of curvature (towards `m` for a straight
     /// face) at arc length `s`.
     fn inward(&self, s: f64) -> V {
         let a = self.kappa * s;
-        add(scale(self.m, a.cos()), scale(self.t, -a.sin()))
+        add(scale(self.m, det::cos(a)), scale(self.t, -det::sin(a)))
     }
 
     /// The arc length of the point `p` on the face's circle (from the edge), or `None` where
@@ -91,7 +92,7 @@ impl Support {
         let s = if k.abs() < STRAIGHT {
             x
         } else {
-            (k * x).atan2(1.0 - k * y) / k
+            det::atan2(k * x, 1.0 - k * y) / k
         };
         (s.is_finite() && s > 0.0).then_some(s)
     }
@@ -100,7 +101,7 @@ impl Support {
 /// The two supports of a wedge `wedge` between them, whose faces bend towards the other face by
 /// `kappa`.
 fn supports(wedge: f64, kappa: [f64; 2]) -> [Support; 2] {
-    let (s, c) = wedge.sin_cos();
+    let (s, c) = det::sin_cos(wedge);
     [
         Support {
             t: [1.0, 0.0],
@@ -188,8 +189,8 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
         ChamferSize::Distances([da, db]) => (da, db),
         ChamferSize::DistanceAngle { distance, angle } => {
             let from = a.point(distance);
-            let toward_edge = scale(a.tangent(distance), -angle.cos());
-            let up = scale(a.inward(distance), angle.sin());
+            let toward_edge = scale(a.tangent(distance), -det::cos(angle));
+            let up = scale(a.inward(distance), det::sin(angle));
             let dir = add(toward_edge, up);
             let db = ray_meets(&b, from, dir)
                 .ok_or_else(|| invalid("the chamfer's line does not meet the other face"))?;
@@ -197,7 +198,7 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
         }
         ChamferSize::Chord(c) => {
             // the chord grows from nothing with the equal setbacks: bracket, then bisect
-            let mut hi = c / (2.0 * (0.5 * wedge).sin());
+            let mut hi = c / (2.0 * det::sin(0.5 * wedge));
             let mut grown = 0;
             while chord_at(&a, &b, hi) < c {
                 hi *= 2.0;
@@ -237,7 +238,7 @@ mod tests {
     fn straight_faces_give_the_planar_offsets() {
         let w = 0.7 * crate::math::PI;
         let [r1, r2] = offsets(w, [0.0, 0.0], ChamferSize::Distances([1.0, 2.0])).unwrap();
-        let (s, c) = w.sin_cos();
+        let (s, c) = det::sin_cos(w);
         assert!(close(r1, (2.0 - c) / s) && close(r2, (1.0 - 2.0 * c) / s));
         let [q1, q2] = offsets(
             w,
@@ -248,7 +249,7 @@ mod tests {
             },
         )
         .unwrap();
-        let d2 = 0.4_f64.sin() / (w + 0.4).sin();
+        let d2 = det::sin(0.4) / det::sin(w + 0.4);
         assert!(close(q1, (d2 - c) / s) && close(q2, (1.0 - d2 * c) / s));
     }
 

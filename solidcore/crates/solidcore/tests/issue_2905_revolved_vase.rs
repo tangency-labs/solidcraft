@@ -18,6 +18,7 @@ use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::geom::attribute::AttributeStore;
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::brep_volume_default;
+use solidcore::math::det;
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::topology::api_files::read_brep_from_file;
@@ -55,7 +56,7 @@ fn input_from_bytes(bytes: &[u8]) -> (Kernel, Brep) {
 fn arc_volume(a: f64, b: f64) -> f64 {
     let primitive = |z: f64| {
         let t = z - 33.0;
-        let j = 0.5 * (t * (1690.0 - t * t).sqrt() + 1690.0 * (t / 1690.0_f64.sqrt()).asin());
+        let j = 0.5 * (t * (1690.0 - t * t).sqrt() + 1690.0 * det::asin(t / 1690.0_f64.sqrt()));
         PI * (1946.0 * t - t * t * t / 3.0 - 32.0 * j)
     };
     primitive(b) - primitive(a)
@@ -74,8 +75,8 @@ fn chamfer_contacts() -> [[f64; 2]; 2] {
     let d = 2.995;
     let rho = 1690.0_f64.sqrt();
     // the corner is at angle atan2(27, 31) about the centre (-16, 33); the arc runs down from it
-    let theta = 27.0_f64.atan2(31.0) - d / rho;
-    let (ra, za) = (-16.0 + rho * theta.cos(), 33.0 + rho * theta.sin());
+    let theta = det::atan2(27.0, 31.0) - d / rho;
+    let (ra, za) = (-16.0 + rho * det::cos(theta), 33.0 + rho * det::sin(theta));
     // the line r = 15 + 0.15 (z - 60) runs up from the corner, along (0.15, 1) / sqrt(1.0225)
     let n = 1.0225_f64.sqrt();
     let (rb, zb) = (15.0 + 0.15 * d / n, 60.0 + d / n);
