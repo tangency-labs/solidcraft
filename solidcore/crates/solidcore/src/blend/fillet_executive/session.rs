@@ -8461,7 +8461,8 @@ impl SessionObjects<'_> {
     /// The end of `SmFilletNx1Corner::MakeCornerTopology` for a mixed-convexity end
     /// face spanning several faces: the corner's vertex geometry and the two new side
     /// edges' geometry (statuses ignored, as upstream), then the coincidence of the
-    /// kept extended end surface with the end cap's piece of the other side edge.
+    /// kept extended end surface with the end cap's piece of the other side edge (none
+    /// where the cap has no edge along it).
     fn nx1_end_gap_checks(
         &mut self,
         k: &Kernel,
@@ -8544,14 +8545,25 @@ impl SessionObjects<'_> {
         // the whole edge, so an edge running on past the extension gets a G0 corner patch
         // although the cap lies on the extended surface). Where that edge got no curve
         // (its geometry's status is ignored above) the whole edge is tested, as upstream.
+        // (not upstream, solidcore#3330) Where neither of the cap's edges runs along
+        // OtherSideEdge, that side's rail ends on the extended surface (`rail_ends_on_end_face`):
+        // the cap meets the side edge only at the vertex, and its edge from that rail's end is
+        // the rail's face cut by the extended surface, on it by construction. Nothing is left to
+        // test; testing the whole edge (a tapered block's corner edge, which leaves the end
+        // face's plane at the vertex) dropped the extended surface and the end was refused.
+        let mut along = false;
         for edge in [gaps.edge1, gaps.edge2] {
             if self.pseudo.fillet_edge(edge)?.original_edge() != Some(other_edge) {
                 continue;
             }
+            along = true;
             if let Some(piece) = crate::topology::edge::curve(self.pseudo.brep(), edge)? {
                 curve = piece;
                 interval = piece.natural_interval();
             }
+        }
+        if !along {
+            return Ok(());
         }
         let surface = self.extended_surfaces.get(&face).ok_or_else(|| {
             null_defect(
