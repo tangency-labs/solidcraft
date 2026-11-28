@@ -4367,6 +4367,60 @@ fn a_spline_surface_whose_ends_meet_within_the_tolerance_is_closed() {
     assert!(closed_within(&BSurface::RationalSpline { u_knots, v_knots, homogeneous }, tol).is_none(), "weights differ at the ends");
 }
 
+/// A degree-1 ring closed both ways, its last control line in u `ku` times its first and its
+/// last in v `kv` times its first: a triangular section (v) swept round a rhombus (u).
+fn weighted_ring(ku: f64, kv: f64) -> BSurface {
+    let path = [(6.0, 0.0), (0.0, 4.0), (-6.0, 0.0), (0.0, -4.0), (6.0, 0.0)];
+    let section = [(1.0, 0.0), (-0.5, 1.5), (-0.5, -1.5), (1.0, 0.0)];
+    let homogeneous = path
+        .iter()
+        .enumerate()
+        .map(|(i, &(cx, cy))| {
+            section
+                .iter()
+                .enumerate()
+                .map(|(j, &(r, z))| {
+                    let w = if i == path.len() - 1 { ku } else { 1.0 } * if j == section.len() - 1 { kv } else { 1.0 };
+                    let (x, y) = (cx * (1.0 + 0.1 * r), cy * (1.0 + 0.1 * r));
+                    [x * w, y * w, z * w, w]
+                })
+                .collect()
+        })
+        .collect();
+    BSurface::RationalSpline { u_knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0], v_knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0], homogeneous }
+}
+
+/// A degree-1 patch closed both ways whose end weights are a constant factor apart in both
+/// directions is closed in both, not only the first: the last line in u, then the last in v, is
+/// made its first, and the second leaves the first closed. Its control points do not move. Where
+/// only one direction's ends are apart, that one is closed and the other kept as it was.
+#[test]
+fn a_degree_one_ring_whose_end_weights_are_apart_both_ways_is_closed_both_ways() {
+    let periodic = |s: &BSurface| SurfaceEval::new(s).unwrap().domain().period;
+    let points = |s: &BSurface| {
+        let BSurface::RationalSpline { homogeneous, .. } = s else { panic!("rational") };
+        homogeneous.iter().flatten().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]).collect::<Vec<_>>()
+    };
+    let near = |a: &[[f64; 3]], b: &[[f64; 3]]| a.iter().zip(b).all(|(p, q)| p.iter().zip(q).all(|(x, y)| (x - y).abs() <= 1e-12));
+    for (ku, kv) in [(2.0, 3.0), (2.0, 1.0), (1.0, 0.5)] {
+        let ring = weighted_ring(ku, kv);
+        let closed = degree_one_ends_rescaled(&ring, 1e-5).unwrap_or_else(|| panic!("{ku} {kv}: not rescaled"));
+        assert_eq!(periodic(&closed), [Some(4.0), Some(3.0)], "{ku} {kv}");
+        assert!(near(&points(&ring), &points(&closed)), "{ku} {kv}: a control point moved");
+    }
+    assert!(degree_one_ends_rescaled(&weighted_ring(1.0, 1.0), 1e-5).is_none(), "closed already");
+    // Open in v (its last section point lifted off the first): only u is closed.
+    let BSurface::RationalSpline { u_knots, v_knots, mut homogeneous } = weighted_ring(2.0, 1.0) else { panic!("rational") };
+    for r in &mut homogeneous {
+        if let Some(h) = r.last_mut() {
+            h[2] += h[3];
+        }
+    }
+    let open_v = BSurface::RationalSpline { u_knots, v_knots, homogeneous };
+    let closed = degree_one_ends_rescaled(&open_v, 1e-5).expect("closed in u");
+    assert_eq!(periodic(&closed), [Some(4.0), None]);
+}
+
 /// A fan narrowing to a point at v = 1, degree 2 along u and 1 along v, whose last control
 /// column is the apex `(0, 0, 10)` with the k-th of its three points moved by `off[k]` along x.
 fn fan(off: [f64; 3]) -> BSurface {
