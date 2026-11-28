@@ -3861,7 +3861,7 @@ mod tests {
                 let v = [rnd() - 0.5, rnd() - 0.5, rnd() - 0.5];
                 let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
                 let d = v.map(|c| c / len);
-                let (s, c) = (rnd() * 6.0).sin_cos();
+                let (s, c) = det::sin_cos(rnd() * 6.0);
                 let t = Vec3::new(rnd() * reach, rnd() * reach, rnd() * reach);
                 let k = 1.0 - c;
                 // the matrix's rows: the images of the x, y and z axes
