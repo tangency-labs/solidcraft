@@ -863,6 +863,38 @@ fn round_the_seam(x: Ivl, seam: Seam) -> Option<Vec<Ivl>> {
     Some(parts.into_iter().filter(|p| p.lo <= p.hi).collect())
 }
 
+/// `x` read on the face's range along a closed parameter (#13710): a period on past either
+/// end of `seam`, as [`round_the_seam`] reads a box; as it is where the face does not close
+/// there (`None`) or `x` is on the range.
+fn on_the_seam_range(x: f64, seam: Option<Seam>) -> f64 {
+    let Some(Seam { lo, hi }) = seam else {
+        return x;
+    };
+    if x > hi {
+        x - (hi - lo)
+    } else if x < lo {
+        x + (hi - lo)
+    } else {
+        x
+    }
+}
+
+/// `tube` moved by the period of `seam` in parameter `i` (`sign` +1 up, -1 down), rounded
+/// outward: the same roots read a period on, where the face closes on itself.
+fn shifted_a_period(tube: &FootTube, i: usize, seam: Seam, sign: f64) -> FootTube {
+    let period = (Ivl::from(seam.hi) - Ivl::from(seam.lo)) * Ivl::from(sign);
+    let mut out = *tube;
+    if let Some(x) = out.uv.get_mut(i) {
+        *x = *x + Ft::constant(period);
+    }
+    for b in [&mut out.uv_box, &mut out.unique_box] {
+        if let Some(x) = b.get_mut(i) {
+            *x = *x + period;
+        }
+    }
+    out
+}
+
 /// The partials over a cell's (u, v) box, on the support the proof reads (`cont`); along a
 /// closed a (`seam`, a face closed round the edge's direction: a whole rim's), the box's
 /// parts past the face's range read the face round its seam.
@@ -1133,7 +1165,13 @@ fn foot_side(
     let Some([_, c1m, _]) = edge_at(edge, at.m)? else {
         return Ok(None);
     };
-    let p = face_at(face, pm, 1);
+    // (a projection read a period on past a closed face's seam is evaluated on the range)
+    let [su, sv] = seams(face);
+    let p = face_at(
+        face,
+        [on_the_seam_range(pm[0], su), on_the_seam_range(pm[1], sv)],
+        1,
+    );
     let (uc, vc) = (dot3(f64_v(p.at(1, 0)), c1m), dot3(f64_v(p.at(0, 1)), c1m));
     let a_is_u = uc.abs() >= vc.abs();
     let ib = usize::from(a_is_u);
@@ -1668,6 +1706,13 @@ pub const PROOF_SPANS: usize = 1 << 12;
 /// edge, so that the projection meets a line only at a span's end. A definition that is not
 /// a chamfer of setbacks has nothing to prove.
 ///
+/// On a support closed along the edge (a cylinder's or a revolved face's seam), the
+/// projection's parameter along the edge is read on the face's range, a period on past either
+/// end ([`Seam`]): the spans are split where it crosses the seam, as at a knot line, and its
+/// tube is enclosed there and then read a period on wherever that puts it nearer the foot,
+/// as the corridor reads the face round its seam (#13710: a rim whose vertex is on the seam,
+/// its foot and its projection either side of it).
+///
 /// Not proved (refused, `SectionNotProved`): a support that ends, along the edge, exactly
 /// where the edge does (the first-crossing proof's cells reach a little past the boxes along
 /// the edge and are not continued past a face's domain there). A blend's supports run past
@@ -1755,7 +1800,11 @@ pub fn prove_setback_feet(
             let Some(ia) = along_axis(face, &edge, 0.5 * (lo + hi), pl)? else {
                 continue;
             };
-            let a_of = |x: [f64; 2]| x.get(ia).copied().unwrap_or(f64::NAN);
+            // (a face closed along the edge: a projection past its seam is on the face's
+            // other end, so a crossing of the seam is a crossing of a line)
+            let seam = seams(face).get(ia).copied().flatten();
+            let a_of =
+                |x: [f64; 2]| on_the_seam_range(x.get(ia).copied().unwrap_or(f64::NAN), seam);
             let (kl, kh) = (
                 piece_along(face, ia, a_of(pl)),
                 piece_along(face, ia, a_of(ph)),
@@ -1848,7 +1897,7 @@ pub fn prove_setback_feet(
                 let w = seed.evaluate_point(s)?;
                 Ok([w.x, w.y])
             };
-            let (Some(p_lo), Some(p_hi)) = (
+            let (Some(mut p_lo), Some(mut p_hi)) = (
                 projection_at(face, &edge, lo, seed_at(lo)?)?,
                 projection_at(face, &edge, hi, seed_at(hi)?)?,
             ) else {
@@ -1860,6 +1909,28 @@ pub fn prove_setback_feet(
                 break;
             };
             let ib = 1 - ia;
+            // a face closed along the edge (#13710): a projection past its seam over the span
+            // (an edge ending at a vertex on the seam, the span in its extension: the split
+            // above cuts the span there) is enclosed a period on, on the face's other end
+            let seam = seams(face).get(ia).copied().flatten();
+            let a_mid = 0.5
+                * (p_lo.get(ia).copied().unwrap_or(f64::NAN)
+                    + p_hi.get(ia).copied().unwrap_or(f64::NAN));
+            let past = match seam {
+                Some(sm) if a_mid > sm.hi => -1.0,
+                Some(sm) if a_mid < sm.lo => 1.0,
+                _ => 0.0,
+            };
+            let period = seam.map_or(0.0, |sm| sm.hi - sm.lo);
+            for p in [&mut p_lo, &mut p_hi] {
+                if let Some(x) = p.get_mut(ia) {
+                    *x += past * period;
+                }
+            }
+            let mut x_seed = x_m;
+            if let Some(x) = x_seed.get_mut(ia) {
+                *x += past * period;
+            }
             let (knots, deg, count) = if ia == 0 {
                 (&face.u, face.p, face.nu)
             } else {
@@ -1896,7 +1967,7 @@ pub fn prove_setback_feet(
                 if let Some(x) = try_sides.get_mut(ib) {
                     *x = b_side;
                 }
-                let Some(p) = enclose_projection(k, face, &edge, at, x_m, try_sides)? else {
+                let Some(p) = enclose_projection(k, face, &edge, at, x_seed, try_sides)? else {
                     continue;
                 };
                 // continued across b, only from the foot's side: the side first_crossing reads
@@ -1927,6 +1998,16 @@ pub fn prove_setback_feet(
                     break;
                 }
             }
+            // read a period on where that puts it nearer the foot (the foot and the
+            // projection either side of the seam), as the corridor reads the face round it
+            let toward = foot.uv_box.get(ia).map_or(0.0, |f| f.mid())
+                - proj.uv_box.get(ia).map_or(0.0, |p| p.mid());
+            let proj = match seam {
+                Some(sm) if toward.abs() > 0.5 * (sm.hi - sm.lo) => {
+                    shifted_a_period(&proj, ia, sm, toward.signum())
+                }
+                _ => proj,
+            };
             let foot_m = f64_v(face_at(face, x_m, 0).at(0, 0));
             let into = sub3(foot_m, c[0]);
             if first_crossing(k, face, &edge, Ivl::from(setback), at, &foot, &proj, into)?

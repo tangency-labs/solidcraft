@@ -1577,6 +1577,114 @@ mod tests {
             assert!((v - want).abs() <= 1e-7 * want, "{v} vs {want}");
         }
 
+        /// #2893's rim: a cylinder of radius 5 along (1, 0, 2)/sqrt 5 through (0, 0, -10), cut
+        /// flat at z = 10, so its rim is the ellipse about (10, 0, 10) with semi-axes 5 (along
+        /// y) and 5 sqrt 5 / 2 (along x). The cylinder's seam is the ruling through (10, 5, 10),
+        /// the rim's vertex. The rim is chamfered by setbacks 1 along the top and 2 down the
+        /// wall. Down the wall the station's plane is square to the rim, not to the axis, so
+        /// the foot lies off the projection's ruling (about 10 degrees round the axis at the
+        /// vertex), and near the vertex the two lie either side of the seam. The first
+        /// crossing is proved with the projection read a period on, next to the foot, as the
+        /// corridor reads the face round its seam. Before, its proof did not hold and the
+        /// chamfer was refused `SectionNotProved(SetbackFeet)`. Each rail point is its
+        /// setback from the rim, square to it (the definition).
+        #[test]
+        fn a_tilted_cylinder_s_rim_on_its_seam_chamfered_by_setbacks_is_proved_round_the_seam() {
+            use crate::geom::axis2_placement::Axis2Placement;
+            let (top_d, wall_d) = (1.0, 2.0);
+            let mut k = fixed_kernel();
+            let mut pipe =
+                crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 40.0)
+                    .unwrap();
+            let axis = Vec3::new(1.0, 0.0, 2.0) * (1.0 / 5.0_f64.sqrt());
+            // (the placement's x and y: the cylinder's seam, its local x, along y; its axis,
+            // their cross product, along `axis`)
+            let place =
+                Axis2Placement::new(Point3::new(0.0, 0.0, -10.0), Vec3::Y, axis.cross(Vec3::Y));
+            crate::topology::brep::p5::transform(&mut k, &mut pipe, &place, None, false).unwrap();
+            let below = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(-40.0, -40.0, -40.0),
+                80.0,
+                80.0,
+                50.0,
+            )
+            .unwrap();
+            let mut b =
+                crate::boolean::api_brep::boolean_intersection(&mut k, pipe, below).unwrap();
+            assert!(closed(&b));
+            let rim: Vec<EdgeId> = crate::topology::brep::p1::edges(&b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&e| {
+                    along_edge(&k, &b, e)
+                        .iter()
+                        .all(|q| (q.z - 10.0).abs() < 1e-9)
+                })
+                .collect();
+            assert!(!rim.is_empty(), "{rim:?}");
+            let on_seam = crate::topology::brep::p1::vertices(&b, None)
+                .unwrap()
+                .into_iter()
+                .any(|v| {
+                    crate::topology::vertex::point(&b, v)
+                        .unwrap()
+                        .distance(Point3::new(10.0, 5.0, 10.0))
+                        < 1e-7
+                });
+            assert!(on_seam, "the rim's vertex is on the seam");
+            let originals: Vec<crate::curve::curve::Curve> = rim
+                .iter()
+                .map(|&e| edge::curve(&b, e).unwrap().unwrap().clone())
+                .collect();
+            let top = face_holding(&k, &b, |bx| {
+                (bx.min().z - 10.0).abs() < 1e-9 && (bx.max().z - 10.0).abs() < 1e-9
+            });
+            assert_eq!(top.len(), 1);
+            chamfer_setbacks(
+                &mut k,
+                &mut b,
+                &rim,
+                &vec![[top_d, wall_d]; rim.len()],
+                &vec![top[0]; rim.len()],
+            )
+            .unwrap();
+            assert!(closed(&b));
+            let faces = setback_faces(&k, &b);
+            assert_eq!(faces.len(), rim.len(), "a chamfer of setbacks per edge");
+            let chamfers: Vec<FaceId> = faces.iter().map(|f| f.0).collect();
+            let mut rails = 0;
+            for &(f, bound) in &faces {
+                for e in crate::topology::face::p4::edges(&b, f, None, false, None).unwrap() {
+                    if edge::faces(&b, e, None)
+                        .unwrap()
+                        .iter()
+                        .any(|o| *o != f && chamfers.contains(o))
+                    {
+                        continue;
+                    }
+                    let tol = edge::tolerance(&b, e).unwrap() + bound + 1e-9;
+                    for p in along_edge(&k, &b, e) {
+                        let (c, t) = nearest_on(&k, &originals, p);
+                        let arm = p - c;
+                        let d = if (p.z - 10.0).abs() < 1e-7 {
+                            top_d
+                        } else {
+                            wall_d
+                        };
+                        assert!(
+                            (arm.length() - d).abs() <= tol,
+                            "{p:?} is {} from the rim, not {d}",
+                            arm.length()
+                        );
+                        assert!(arm.dot(t).abs() <= tol, "{p:?} not square to the rim");
+                        rails += 1;
+                    }
+                }
+            }
+            assert!(rails >= 18, "{rails}");
+        }
+
         /// #21518's bar end: a 40 x 6 bar, its section's corners rounded 1, along y and cut by
         /// the plane y = 20 + `slope` x; its end's rim of eight edges (the top and bottom
         /// edges, the two sides, four elliptic arcs on the rounds' cylinders), a tangent chain.
