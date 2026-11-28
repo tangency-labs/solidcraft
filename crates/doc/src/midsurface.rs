@@ -1083,18 +1083,20 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // range is far out is the pair passed over: its least past three times the limit, or its
     // greatest behind both faces by more than the limit (air between, or the faces' far side). A
     // curved edge's points can miss its extremes, so a face with one gets no first look: its pair
-    // goes to the exact test below.
-    let mut least = 0.0_f64;
+    // goes to the exact test below. The range is read for every pair all the same: a pair whose
+    // faces turn out to share nothing reports its least as the gap it was missed at.
+    let (Some(edge_a), Some(edge_b)) = (edge_points(q, faces[0]), edge_points(q, faces[1])) else { return Ok(Drafted::NoWall) };
+    let range = |points: &[[f64; 3]]| -> Result<(f64, f64)> {
+        let t = thick(points)?;
+        Ok((t.iter().copied().fold(f64::INFINITY, f64::min), t.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
+    };
+    let ((least_a, most_a), (least_b, most_b)) = (range(&edge_a)?, range(&edge_b)?);
+    let (least, most) = (least_a.max(least_b), most_a.min(most_b));
+    if !(least.is_finite() && most.is_finite()) {
+        return Ok(Drafted::NoWall);
+    }
     if straight_edged(q, faces[0]) && straight_edged(q, faces[1]) {
-        let (Some(edge_a), Some(edge_b)) = (edge_points(q, faces[0]), edge_points(q, faces[1])) else { return Ok(Drafted::NoWall) };
-        let range = |points: &[[f64; 3]]| -> Result<(f64, f64)> {
-            let t = thick(points)?;
-            Ok((t.iter().copied().fold(f64::INFINITY, f64::min), t.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
-        };
-        let ((least_a, most_a), (least_b, most_b)) = (range(&edge_a)?, range(&edge_b)?);
-        let most = most_a.min(most_b);
-        least = least_a.max(least_b);
-        if !(least.is_finite() && most.is_finite()) || most < -(opts.max_thickness + tol) {
+        if most < -(opts.max_thickness + tol) {
             return Ok(Drafted::NoWall);
         }
         if least > opts.max_thickness * 3.0 + tol {
@@ -1175,14 +1177,17 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // in.
     let margin = (tol * 100.0).min(thickest * 0.25);
     let inner = [Wall::Drafted { first: inset(&pa, margin).map_err(ops_err(&what))?, second: inset(&pb, margin).map_err(ops_err(&what))? }];
-    // A face that borders both faces spans the wall: an opening through it (a bore, a slot) or
-    // one of its ends, never material inside it. Its edges are passed over: a bore square to one
-    // face is not square to the bisector, so seen along the bisector's normal its two mouths stand
-    // apart by the wall's thickness times sin(draft / 2), and its own edges (a seam along it)
-    // would read as an edge inside the wall.
+    // A plane or a cylinder that borders both faces spans the wall: an opening through it (a
+    // straight bore, a slot) or one of its ends, never material inside it, and never narrowing
+    // between the faces. Its edges are passed over: a bore square to one face is not square to
+    // the bisector, so seen along the bisector's normal its two mouths stand apart by the wall's
+    // thickness times sin(draft / 2), and its own edges (a seam along it) would read as an edge
+    // inside the wall. Any other face that borders both (a cone, a sphere: an opening that may
+    // narrow between the faces) keeps its edges in the test.
     let borders = |f: usize| -> Vec<usize> { face_edges(q, f).into_iter().flat_map(|e| q.edge_faces(e)).filter(|g| *g != f).collect() };
     let near_b = borders(faces[1]);
-    let spanning: Vec<usize> = borders(faces[0]).into_iter().filter(|g| near_b.contains(g) && !faces.contains(g)).collect();
+    let straight_through = |g: usize| matches!(face_surface(body, g), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. }));
+    let spanning: Vec<usize> = borders(faces[0]).into_iter().filter(|g| near_b.contains(g) && !faces.contains(g) && straight_through(*g)).collect();
     let on_spanning = |p: &[f64; 3]| spanning.iter().any(|g| q.face_contains(*g, vec3(*p), tol * 10.0));
     // As for a flat wall: an opening through both faces is a hole only where nothing lies between
     // them along the bisector's normal, and no edge of the body stands inside its mouth.
@@ -3216,5 +3221,54 @@ mod tests {
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(s[0].holes.len(), 1, "{s:?}");
         assert!(surface_body(&s).is_ok());
+    }
+
+    #[test]
+    fn drafted_faces_with_a_curved_edge_that_share_nothing_report_their_gap() {
+        // The Z-shaped part with its drafted face ending at x = -1 short of the bottom's x = 0, so
+        // the two share nothing, and the bottom drilled through (radius 3 at x = 200), so it has a
+        // round edge and skips the first look. Where they come closest (x = 0 and x = -1) they
+        // stand 2 apart: past the thinnest asked for (1), so they are a gap without overlap, not
+        // a wall too thin.
+        let t = 3.0_f64.to_radians().tan();
+        let y = |x: f64| 2.0 + x * t;
+        let pts = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(400.0, 0.0),
+            Vec2::new(400.0, 30.0),
+            Vec2::new(-1.0, 30.0),
+            Vec2::new(-1.0, y(-1.0)),
+            Vec2::new(-390.0, y(-390.0)),
+            Vec2::new(-390.0, -30.0),
+            Vec2::new(0.0, -30.0),
+        ];
+        let part = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
+        let bore = extrude(&Plane::XZ, &[Region2 { outer: Loop2::circle(Vec2::new(200.0, -20.0), 3.0), holes: vec![] }], -10.0, 50.0)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let body = solidcraft_kernel::boolean(&part, &bore, BoolOp::Cut).unwrap().unwrap();
+        let a = analyze(&body, &Options { min_thickness: 1.0, ..opts(5.0) }).unwrap();
+        let drafted = face_at(&body, [-200.0, y(-200.0), 20.0]).unwrap();
+        let reason = a.leftovers.iter().find(|l| l.face == drafted).map(|l| l.reason.clone());
+        assert!(matches!(reason, Some(Reason::NoOverlap { gap }) if (gap - 2.0).abs() < 0.1), "{reason:?}: {a:?}");
+    }
+
+    #[test]
+    fn a_ball_shaped_opening_through_a_drafted_wall_is_not_taken_for_a_straight_bore() {
+        // The 3 degree wedge plate with a ball of radius 6 cut out of its middle (x = 30, z = 20,
+        // halfway through the wall): the opening's wall is a zone of the sphere, wider between the
+        // faces than at either mouth. The sheet's hole is the mouths' common part, so the sheet
+        // would span void inside the wall there: the sphere's edges inside the wall are read, and
+        // the pair needs a decision.
+        let plate = wedge(60.0, 3.0);
+        let middle = 0.5 * (2.0 + 30.0 * 3.0_f64.to_radians().tan());
+        let ball = solidcraft_kernel::sphere(Vec3::new(30.0, middle, 20.0), 6.0).unwrap();
+        let cut = solidcraft_kernel::boolean(&plate, &ball, BoolOp::Cut).unwrap().unwrap();
+        let a = analyze(&cut, &opts(10.0)).unwrap();
+        let drafted: Vec<&Pair> = a.pairs.iter().filter(|p| p.draft > 0.0).collect();
+        assert_eq!(drafted.len(), 1, "{a:?}");
+        assert_eq!(drafted[0].confidence, Confidence::Review, "{:?}", drafted[0]);
+        assert!(drafted[0].notes.iter().any(|n| n.starts_with("blocked") || n.starts_with("stepped")), "{:?}", drafted[0]);
     }
 }
