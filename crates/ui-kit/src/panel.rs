@@ -1020,8 +1020,12 @@ impl<'a> Panel<'a> {
                                 .show(ui, body)
                                 .inner
                         });
+                    // egui's `inner_rect` is the room the body may take; a body that shrinks to
+                    // short content is shown at its content's height (#23917).
+                    let shown =
+                        if self.body_height.is_none() { scroll.inner_rect.height().min(scroll.content_size.y) } else { scroll.inner_rect.height() };
                     ui.ctx().data_mut(|d| {
-                        d.insert_temp(self.id.with("body_height"), scroll.inner_rect.height());
+                        d.insert_temp(self.id.with("body_height"), shown);
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
                     });
