@@ -173,7 +173,8 @@ pub fn missing_body_references(
     let crate::FeatureKind::Sketch { sketch, .. } = &feature.kind else { return Vec::new() };
     let mut placements = None;
     let mut out = Vec::new();
-    for link in sketch.links.iter().filter(|link| !link.frozen) {
+    // A face attachment's own border follows the attachment (#10332), never a frame of its own.
+    for link in sketch.links.iter().filter(|link| !link.frozen && !link.auto_face) {
         let bodies = link.source.bodies();
         // Cheap first: every body the link reads is already pinned in the part it is in now, or is
         // the author's own (never pinned).
@@ -2013,7 +2014,6 @@ pub fn refresh_links_at(
 
 /// [`refresh_sketch_links_with`] for a caller that has only the model before the sketch: a link
 /// to an exact placement reads that same model, in the component of `frame` (the root without one).
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn refresh_links_in(
     doc: &Document,

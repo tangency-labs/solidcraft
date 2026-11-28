@@ -645,7 +645,7 @@ pub(crate) fn capture_body_links_after_move(
     let candidate = |doc: &Document| {
         doc.features.iter().any(|f| {
             f.component != 0
-                && matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if sketch.links.iter().any(|l| !l.frozen && !l.source.bodies().is_empty()))
+                && matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if sketch.links.iter().any(|l| !l.frozen && !l.auto_face && !l.source.bodies().is_empty()))
         })
     };
     if !candidate(&s.doc) {
