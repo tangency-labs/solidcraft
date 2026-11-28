@@ -1,0 +1,14 @@
+{
+  "en": {
+    "ui.chamfer_add_profile_point": "Add Profile Point",
+    "ui.chamfer_automatic_transition": "Automatic",
+    "ui.chamfer_distances": "Distances",
+    "ui.chamfer_duplicate_positions": "Profile points must have different positions.",
+    "ui.chamfer_end_offset": "End Offset",
+    "ui.chamfer_mid": "Mid",
+    "ui.chamfer_pick_one_edge": "Select one straight edge for a variable chamfer.",
+    "ui.chamfer_start_offset": "Start Offset",
+    "ui.chamfer_transition_length": "Transition Length",
+    "ui.chamfer_variable_distance": "Variable Distance"
+  }
+}
