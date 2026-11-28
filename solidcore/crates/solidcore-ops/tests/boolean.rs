@@ -627,6 +627,39 @@ fn the_box_a_face_is_paired_by_holds_the_face() {
     assert!(proved >= 6, "only {proved} faces had a proved box");
 }
 
+/// A rectangle 10 to 20 out from the z axis and 5 high, turned half a turn each way about it:
+/// the halves unite into the ring one whole turn makes, V = pi (20^2 - 10^2) 5, with its two
+/// planes, two cylinders, four circles and one seam line on each cylinder (4/6/4), the counts
+/// of the ring turned whole.
+#[test]
+fn half_turns_each_way_unite_into_the_ring_a_whole_turn_makes() {
+    all_fixes();
+    let p = |x: f64, z: f64| [x, 0.0, z];
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let section = [
+        line(p(10.0, 0.0), p(20.0, 0.0)),
+        line(p(20.0, 0.0), p(20.0, 5.0)),
+        line(p(20.0, 5.0), p(10.0, 5.0)),
+        line(p(10.0, 5.0), p(10.0, 0.0)),
+    ];
+    let turned =
+        |axis: [f64; 3], angle: f64| revolve(&section, [0.0; 3], axis, angle, true).unwrap();
+    let whole = turned([0.0, 0.0, 1.0], TAU);
+    let u = boolean(
+        turned([0.0, 0.0, 1.0], PI),
+        turned([0.0, 0.0, -1.0], PI),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let want = PI * (400.0 - 100.0) * 5.0;
+    assert!(near(volume(&u), want), "{}, closed form {want}", volume(&u));
+    let report = u.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(whole.counts().unwrap(), [4, 6, 4]);
+    assert_eq!(u.counts().unwrap(), [4, 6, 4]);
+}
+
 #[test]
 fn boxes_touching_along_an_edge_union_to_a_closed_body() {
     all_fixes();
