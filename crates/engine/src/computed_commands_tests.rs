@@ -317,6 +317,26 @@ fn cancelling_after_a_parameter_was_added_keeps_the_parameter() {
     assert_editor_volume(&mut session, 6024.0);
 }
 
+/// #9223: a redo step holds the parameters the design had when the step was taken, which a later
+/// undo can take away again. The editor's Cancel rewrites the step with the design's own state,
+/// so a later Redo restores the design and not the editor's temporary rollback.
+#[test]
+fn a_redo_after_an_undone_parameter_restores_the_designs_own_state() {
+    let (mut session, source, original, _commands) = extrusion_editor();
+    session.execute("parameters.add", &json!({"name": "len", "expression": "20 mm"})).unwrap();
+    session.execute("parameters.add", &json!({"name": "width", "expression": "5 mm"})).unwrap();
+    // Undoing the second parameter takes it away: the redo step holds both of them.
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!session.doc.params.iter().any(|param| param.name == "width"), "undoing the parameter takes it away");
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    assert_editor_volume(&mut session, 6024.0);
+    // The redo brings the parameter back, and the design with it: the design's own timeline, not
+    // the editor's temporary rollback.
+    session.execute("edit.redo", &json!({})).unwrap();
+    assert!(session.doc.params.iter().any(|param| param.name == "width"), "the redo brings the parameter back");
+    assert_editor_volume(&mut session, 6024.0);
+}
+
 /// A design with three features, a feature editor open at the middle of them: the user rolled the
 /// marker back and forward again before the editor opened, and each of those rolls is an undoable
 /// step of its own.
