@@ -603,7 +603,12 @@ fn read_entry(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, idx: usize, name: &str, 
 
 fn attrs(e: &BytesStart) -> HashMap<String, String> {
     let mut m = HashMap::new();
-    for a in e.attributes().flatten() {
+    // Track qualified names in a set rather than scanning all earlier
+    // attributes on every read. Keep the first value of each qualified name.
+    let mut names = std::collections::HashSet::new();
+    let mut attributes = e.attributes();
+    attributes.with_checks(false);
+    for a in attributes.flatten().filter(|a| names.insert(a.key)) {
         let k = String::from_utf8_lossy(a.key.local_name().as_ref()).to_string();
         let v = a
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
@@ -1337,6 +1342,24 @@ pub(crate) mod tests {
         let xs = |o: &MeshObject| o.positions.iter().map(|p| p.x).fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(x), b.max(x)));
         assert_eq!(xs(&objs[0]), (5.0, 15.0));
         assert_eq!(xs(&objs[1]), (0.0, 20.0));
+    }
+
+    #[test]
+    fn xml_attributes_skip_repeated_qualified_names() {
+        let mut tag = String::from(r#"<object id="1" xmlns:a="urn:a" xmlns:b="urn:b""#);
+        for i in 0..256 {
+            tag.push_str(&format!(r#" extra{i}="{i}""#));
+        }
+        tag.push_str(r#" id="ignored" a:label="first" b:label="second" a:label="ignored" />"#);
+        let mut rd = Reader::from_str(&tag);
+        let Event::Empty(e) = rd.read_event().unwrap() else { panic!("expected empty object") };
+        let a = attrs(&e);
+        assert_eq!(a.get("id").map(String::as_str), Some("1"));
+        // Distinct qualified names still use the existing last-local-name rule.
+        assert_eq!(a.get("label").map(String::as_str), Some("second"));
+        for i in 0..256 {
+            assert_eq!(a.get(&format!("extra{i}")), Some(&i.to_string()));
+        }
     }
 
     #[test]
