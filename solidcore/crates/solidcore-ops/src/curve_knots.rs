@@ -13,7 +13,7 @@
 use solidcore::error::nurbs::NurbsFailure;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::crv_deviation::certified_distance;
-use solidcore::nurbs::crv_reduce::reduce_to_points as reduce_to_points_of;
+use solidcore::nurbs::crv_reduce::{reduce_to_points as reduce_to_points_of, Reduction};
 use solidcore::nurbs::math::{CPoint, NOW};
 use solidcore_record::brep::{check_curve, Budget, Curve, Natural, MAX_SPLINE_DEGREE};
 
@@ -139,6 +139,10 @@ fn remove_one(nurb: &NurbCurve, t: f64) -> solidcore::Result<Result<(NurbCurve, 
     Ok(Ok((removal.curve, bound)))
 }
 
+/// Why [`reduce_to_points`] refuses a curve that runs out of knots to take out before it reaches
+/// its cap.
+pub const TOO_FEW_KNOTS: &str = "too few of its knots can be taken out (a corner's, and those whose removal would move a point held, stay)";
+
 /// `curve`, a clamped spline with any number of control points, with knots taken out until it has
 /// at most `cap`, and the kernel's certified distance of the result from `curve` (the largest
 /// distance between them, over the whole curve), kept within `budget`. A curve with at most `cap`
@@ -154,8 +158,9 @@ fn remove_one(nurb: &NurbCurve, t: f64) -> solidcore::Result<Result<(NurbCurve, 
 /// [`Error::Argument`] for a curve that is not a clamped spline (a rational one is refused: the
 /// kernel does not certify its bound), a `cap` the degree does not allow or the record does not
 /// hold, a `budget` that is not finite or is not positive and normal, or a `keep` not finite;
-/// [`Error::PastTolerance`] with the certified distance of the best result when `cap` is not
-/// reached within `budget`.
+/// [`Error::PastTolerance`] with the certified distance of the curve with all the removals made,
+/// past `budget`, when that curve reaches `cap`; [`Error::Refused`] with [`TOO_FEW_KNOTS`] when no
+/// knot is left to take out before `cap` is reached.
 pub fn reduce_to_points(
     curve: &Curve,
     cap: usize,
@@ -176,11 +181,13 @@ pub fn reduce_to_points(
         return Ok((curve.clone(), 0.0));
     }
     run("curve_knots::reduce_to_points", |_| {
-        let done = reduce_to_points_of(nurb, cap, budget, keep)?;
-        Ok(if done.reached {
-            record_of(&done.curve).map(|c| (c, done.bound))
-        } else {
-            Err(Error::PastTolerance { bound: done.bound })
+        Ok(match reduce_to_points_of(nurb, cap, budget, keep)? {
+            Reduction::Reached { curve, bound } => record_of(&curve).map(|c| (c, bound)),
+            Reduction::PastBudget { bound } => Err(Error::PastTolerance { bound }),
+            Reduction::TooFewKnots { .. } => Err(Error::Refused {
+                operation: "curve_knots::reduce_to_points",
+                reason: TOO_FEW_KNOTS,
+            }),
         })
     })?
 }
@@ -929,6 +936,33 @@ mod tests {
         }
     }
 
+    /// A budget too small for the cap is refused in about the time the cap is reached in: the
+    /// refusal makes the same removals and one certified comparison, and tries nothing more. The
+    /// least of three runs of each, taken in turn, so a busy machine slows both alike.
+    #[test]
+    fn a_refusal_takes_about_as_long_as_a_reduction() {
+        let pieces = if cfg!(debug_assertions) { 2801 } else { 16801 };
+        let c = chain(pieces, [0.0, 1.0], helix, dhelix);
+        let (mut reached, mut refused) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let done = reduce_to_points(&c, 4096, 2e-3, &[0.0, 1.0]);
+            reached = reached.min(started.elapsed().as_secs_f64());
+            assert!(done.is_ok(), "{done:?}");
+            let started = std::time::Instant::now();
+            let done = reduce_to_points(&c, 4096, 1e-10, &[0.0, 1.0]);
+            refused = refused.min(started.elapsed().as_secs_f64());
+            assert!(
+                matches!(done, Err(Error::PastTolerance { bound }) if bound > 1e-10),
+                "{done:?}"
+            );
+        }
+        assert!(
+            refused < 2.0 * reached,
+            "refused in {refused} s, reached in {reached} s"
+        );
+    }
+
     /// The kernel's own function takes no budget that is not a number, finite and positive, as
     /// an error and not a loop.
     #[test]
@@ -1066,13 +1100,14 @@ mod tests {
         assert_eq!(reduce_to_points(&nan, 4096, 1.0, &[]), Err(Error::Argument));
     }
 
-    /// The cap is not reached within a budget too small for it: refused with the certified distance.
+    /// The cap is not reached within a budget too small for it: refused with the certified distance
+    /// of the curve that reaches it, past the budget.
     #[test]
     fn a_budget_too_small_for_the_cap_is_refused_with_its_bound() {
         let c = chain(301, [0.0, 1.0], helix, dhelix);
         let budget = 1e-12;
         match reduce_to_points(&c, 100, budget, &[]) {
-            Err(Error::PastTolerance { bound }) => assert!(bound <= budget, "{bound}"),
+            Err(Error::PastTolerance { bound }) => assert!(bound > budget, "{bound}"),
             other => panic!("{other:?}"),
         }
     }

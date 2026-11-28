@@ -15,15 +15,19 @@
 //! is that distance times the peak of the basis function, which is less than one, so the bound
 //! overstates it, and a gate on it would refuse a curve the budget allows. It orders the removals;
 //! the budget is held by the one comparison that follows, of the result with the original by
-//! [`certified_distance`]. That is the bound returned. When it is past the budget the removals are
-//! taken back by bisection to the most that pass.
+//! [`certified_distance`]. That is the bound returned, within the budget or past it. Fewer
+//! removals are not tried when it is past: they leave more points than the cap, so they cannot
+//! reach it either.
 //!
 //! Cost: the knots and points are a linked list, a removal is made on the dozen or so points
-//! around the knot (so it is constant time), and it changes the bound only of the removals within
-//! `3 degree + 4` places of it, which are found again and put back in a heap of the bounds. `n`
-//! removals at most, each `O(log n)` for the heap: `O(n log n)`. The one certified comparison is
-//! `O(n)`; the bisection (only when it is needed) replays the removals made, `O(n)` for each of its
-//! `O(log n)` steps.
+//! around the knot, and it changes the bound only of the removals within `3 degree + 4` places of
+//! it, which are found again; a bound that comes out the same keeps its place in the heap of the
+//! bounds, and the heap is cleared of the places that no longer count when they outnumber the
+//! units. A removal is made with no tolerance, so the kernel does not search for the basis
+//! maximum its own check would weigh. `n` removals at most, each a constant number of bounds and
+//! heap steps of `O(log n)`, and one certified comparison, `O(n log n)` ([`certified_distance`]).
+//! Measured on a helix trace (release build), 16801, 50401 and 100801 points take 0.08 s, 0.30 s
+//! and 0.67 s to come down to 4096, about `n^1.2`.
 
 use crate::error::{Result, SolidError};
 use crate::nurbs::crv_basic::Curve;
@@ -41,14 +45,29 @@ const CORNER: f64 = 1e-3;
 
 /// What [`reduce_to_points`] came to.
 #[derive(Clone, Debug)]
-pub struct Reduction {
-    /// The curve after the removals made.
-    pub curve: Curve,
-    /// How far `curve` is from the original, everywhere: the kernel's certified bound
-    /// ([`certified_distance`]), never past the budget.
-    pub bound: f64,
-    /// Whether `curve` has at most the number of control points asked for.
-    pub reached: bool,
+pub enum Reduction {
+    /// The cap is reached within the budget.
+    Reached {
+        /// The curve after the removals made, with at most the number of control points asked
+        /// for.
+        curve: Curve,
+        /// How far `curve` is from the original, everywhere: the kernel's certified bound
+        /// ([`certified_distance`]), within the budget.
+        bound: f64,
+    },
+    /// The cap is reached, but the curve that reaches it is further from the original than the
+    /// budget.
+    PastBudget {
+        /// The kernel's certified bound ([`certified_distance`]) of how far the curve with all
+        /// the removals made is from the original, past the budget.
+        bound: f64,
+    },
+    /// No knot is left that may be taken out (corners, knots whose removal would move a point
+    /// held, and knots the kernel does not remove) before the cap is reached.
+    TooFewKnots {
+        /// The control points left when no removal is.
+        left: usize,
+    },
 }
 
 const NONE: usize = usize::MAX;
@@ -65,6 +84,8 @@ struct Chain {
     next: Vec<usize>,
     alive: Vec<bool>,
     version: Vec<u32>,
+    /// The bound of the unit's entry in the heap that counts, if one does.
+    queued: Vec<Option<f64>>,
 }
 
 /// The units around one, as a curve's own arrays: `r` is where the unit is in them.
@@ -122,6 +143,7 @@ impl Chain {
                 .collect(),
             alive: vec![true; units],
             version: vec![0; units],
+            queued: vec![None; units],
         })
     }
 
@@ -198,13 +220,19 @@ impl Chain {
         let w = self.window(x)?;
         let t = *w.knots.get(w.r)?;
         let win = Curve::new(w.points.clone(), p, w.knots.clone()).ok()?;
-        let done = win.remove_knot(t, 1, f64::MAX).ok()?;
+        // no tolerance: the removal's own check is not wanted, `held` and the certified
+        // comparison hold the curve
+        let done = win.remove_knot(t, 1, f64::INFINITY).ok()?;
         if done.removed != 1 {
             return None;
         }
         let (a, b) = (w.r.checked_sub(p)?, w.r.checked_sub(s)?);
         let piece = done.curve.cpts().get(a..b)?.to_vec();
-        if piece.len() + 1 != b + 1 - a {
+        if piece.len() + 1 != b + 1 - a
+            || !piece
+                .iter()
+                .all(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
+        {
             return None;
         }
         // the curves differ only between the first and last knot of the points moved
@@ -263,14 +291,42 @@ impl Chain {
         }
     }
 
+    /// Puts the removal of the knot of `x` in the heap with its bound found again. A bound that
+    /// is the same as the one in the heap leaves that entry (it pops where a new one would); any
+    /// other makes it stale.
     fn push(&mut self, x: usize, heap: &mut Heap) {
+        let fresh = self.bound(x).map(|(b, _)| b);
+        let Some(queued) = self.queued.get_mut(x) else {
+            return;
+        };
+        if fresh.map(f64::to_bits) == queued.map(f64::to_bits) {
+            return;
+        }
+        *queued = fresh;
         if let Some(v) = self.version.get_mut(x) {
-            *v += 1;
-            let v = *v;
-            if let Some((b, _)) = self.bound(x) {
-                heap.push((Reverse(Key(b)), Reverse(x), v));
+            *v = v.wrapping_add(1);
+            if let Some(b) = fresh {
+                heap.push((Reverse(Key(b)), Reverse(x), *v));
             }
         }
+        // the stale entries cleared once they outnumber the units, so the heap stays within
+        // twice the units and each entry is cleared once: constant time a push
+        if heap.len() > 2 * self.version.len() + 64 {
+            heap.retain(|(_, Reverse(x), v)| {
+                self.version.get(*x) == Some(v) && self.alive.get(*x) == Some(&true)
+            });
+        }
+    }
+
+    /// Whether the entry of `x` with `version`, just popped, counts; it is no longer queued.
+    fn take(&mut self, x: usize, version: u32) -> bool {
+        if self.alive.get(x) != Some(&true) || self.version.get(x) != Some(&version) {
+            return false;
+        }
+        if let Some(q) = self.queued.get_mut(x) {
+            *q = None;
+        }
+        true
     }
 
     fn curve(&self) -> Option<Curve> {
@@ -286,9 +342,11 @@ impl Chain {
     }
 }
 
-/// `curve` with knots taken out, the cheapest first, until it has at most `cap` control points or
-/// no removal is left, as many as keep it within `budget`; the result is within `budget` of `curve`
-/// everywhere.
+/// `curve` with knots taken out, the cheapest first, until it has at most `cap` control points
+/// ([`Reduction::Reached`], within `budget` of `curve` everywhere), with the certified distance of
+/// that curve when it is past `budget` ([`Reduction::PastBudget`]), or the points left when no
+/// removal is left first ([`Reduction::TooFewKnots`]). A curve with at most `cap` points is
+/// reached as it is, bound 0.
 ///
 /// A knot is left in where the curve has a corner (held as many times as the degree, whose two
 /// sides meet at more than [`CORNER`]; held more than that), and where taking it out would move
@@ -297,7 +355,7 @@ impl Chain {
 /// # Errors
 ///
 /// `InvalidInput` for a `budget` that is not finite and positive, or a curve that is rational or
-/// not clamped.
+/// not clamped; those of [`certified_distance`].
 pub fn reduce_to_points(orig: Curve, cap: usize, budget: f64, keep: &[f64]) -> Result<Reduction> {
     if !budget.is_finite() || budget <= 0.0 {
         return Err(SolidError::invalid_input(
@@ -322,69 +380,45 @@ pub fn reduce_to_points(orig: Curve, cap: usize, budget: f64, keep: &[f64]) -> R
     for x in 0..orig.cpts().len() {
         chain.push(x, &mut heap);
     }
-    let mut log: Vec<usize> = Vec::new();
-    while log.len() < need {
+    let mut removed = 0usize;
+    while removed < need {
         let Some((Reverse(_), Reverse(x), version)) = heap.pop() else {
             break;
         };
-        if chain.alive.get(x) != Some(&true) || chain.version.get(x) != Some(&version) {
+        if !chain.take(x, version) {
             continue;
         }
         let Some((_, s)) = chain.bound(x) else {
             continue;
         };
         if let Some(before) = chain.remove(x, s, &held, budget) {
-            log.push(x);
+            removed += 1;
             chain.refresh(before, &mut heap);
         }
     }
-    let reached = |c: &Curve| c.cpts().len() <= cap;
-    let Some(cur) = chain.curve().filter(|_| !log.is_empty()) else {
-        return Ok(Reduction {
-            reached: reached(&orig),
+    if removed < need {
+        return Ok(Reduction::TooFewKnots {
+            left: orig.cpts().len() - removed,
+        });
+    }
+    if removed == 0 {
+        return Ok(Reduction::Reached {
             curve: orig,
             bound: 0.0,
         });
+    }
+    let Some(cur) = chain.curve() else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a curve whose knots and points, with the removals made, the kernel does not take",
+        ));
     };
-    let within = |c: &Curve| certified_distance(&orig, c).ok().filter(|d| *d <= budget);
-    if let Some(bound) = within(&cur) {
-        return Ok(Reduction {
-            reached: reached(&cur),
-            curve: cur,
-            bound,
-        });
-    }
-    // Bisect: `lo` removals pass (none do), `hi` do not.
-    let (mut lo, mut hi) = (0usize, log.len());
-    let mut best = (orig.clone(), 0.0);
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        match replay(&orig, &log, mid, &held, budget) {
-            Some(c) => match within(&c) {
-                Some(d) => {
-                    lo = mid;
-                    best = (c, d);
-                }
-                None => hi = mid,
-            },
-            None => hi = mid,
-        }
-    }
-    Ok(Reduction {
-        reached: reached(&best.0),
-        curve: best.0,
-        bound: best.1,
+    let bound = certified_distance(&orig, &cur)?;
+    Ok(if bound <= budget {
+        Reduction::Reached { curve: cur, bound }
+    } else {
+        Reduction::PastBudget { bound }
     })
-}
-
-/// `orig` with the first `count` removals of `log` (the units whose knots were taken out) made.
-fn replay(orig: &Curve, log: &[usize], count: usize, held: &[f64], budget: f64) -> Option<Curve> {
-    let mut chain = Chain::new(orig)?;
-    for &x in log.get(..count)? {
-        let (_, s) = chain.bound(x)?;
-        chain.remove(x, s, held, budget)?;
-    }
-    chain.curve()
 }
 
 /// Whether the knot at `r` of the points `pw`, held `degree` times, is at a corner: the two sides

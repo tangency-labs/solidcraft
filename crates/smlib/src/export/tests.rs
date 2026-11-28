@@ -893,6 +893,20 @@ mod long_spline_tests {
         assert!(e.to_string().contains("cannot be reduced"), "{e}");
     }
 
+    /// A budget too small for the cap is refused with how far the curve that reaches the cap is
+    /// from the trace, a distance past the budget: what it would take, not a smaller step's.
+    #[test]
+    fn a_budget_too_small_is_refused_with_the_distance_it_would_take() {
+        let curve = helix_chain(1401, [0.0, 1.0]);
+        let needed = long_spline::within_cap(curve.clone(), None, [0.0, 1.0], 2e-3).unwrap().bound;
+        assert!(needed > 0.0, "{needed}");
+        let budget = needed / 2.0;
+        let e = long_spline::within_cap(curve, None, [0.0, 1.0], budget).err().unwrap().to_string();
+        assert!(e.contains("cannot be reduced"), "{e}");
+        let said: f64 = e.rsplit(' ').next().map(|w| w.trim_end_matches(')')).and_then(|w| w.parse().ok()).unwrap();
+        assert!(said > budget && said == needed, "{e}");
+    }
+
     /// A corner of the trace is kept, and a trace within the cap is left as it is.
     #[test]
     fn a_trace_within_the_cap_is_left_alone() {

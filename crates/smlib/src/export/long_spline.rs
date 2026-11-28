@@ -46,9 +46,12 @@ fn reduce(curve: b::Curve, interval: [f64; 2], budget: f64) -> Res<(b::Curve, f6
             match reduce_to_points(&curve, MAX_POINTS, budget, &interval) {
                 Ok(reduced) => Ok(reduced),
                 Err(Error::PastTolerance { bound }) => Err(unsupported(format!(
-                    "an edge spline of {before} control points cannot be reduced to the {MAX_POINTS} the record holds within {budget:e} of it (the removals made moved it {bound:e})"
+                    "an edge spline of {before} control points cannot be reduced to the {MAX_POINTS} the record holds within {budget:e} of it: the knots taken out to reach that move it up to {bound:e}"
                 ))),
-                Err(_) => Err(invalid("edge spline to reduce")),
+                Err(Error::Refused { reason, .. }) => Err(unsupported(format!(
+                    "an edge spline of {before} control points cannot be reduced to the {MAX_POINTS} the record holds: {reason}"
+                ))),
+                Err(e) => Err(invalid(format!("edge spline to reduce ({e})"))),
             }
         }
         b::Curve::RationalSpline { homogeneous, .. } if homogeneous.len() > MAX_POINTS => Err(unsupported(format!(
