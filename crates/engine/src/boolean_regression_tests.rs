@@ -634,6 +634,34 @@ impl OwnProcess {
     }
 }
 
+/// Reads `child`'s stdout and stderr to their ends and waits for it, returning its status and
+/// both outputs as text. Both pipes are drained as they fill (a child that writes more than a
+/// pipe holds, 64 KiB, blocks until they are) and bytes that are not UTF-8 are replaced, not
+/// the end of the output. `on_measuring` runs when a stdout line ends with [`MEASURING`].
+fn drain_child(child: &mut std::process::Child, mut on_measuring: impl FnMut(&str)) -> (std::process::ExitStatus, String) {
+    use std::io::{BufRead, Read};
+    let mut stderr = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (mut text, mut bytes) = (String::new(), Vec::new());
+    while stdout.read_until(b'\n', &mut bytes).unwrap_or(0) > 0 {
+        let line = String::from_utf8_lossy(&bytes);
+        // libtest's "test <name> ... " can open the line.
+        if line.trim_end().ends_with(MEASURING) {
+            on_measuring(&line);
+        }
+        text.push_str(&line);
+        bytes.clear();
+    }
+    let status = child.wait().unwrap();
+    text.push_str(&errors.join().unwrap());
+    (status, text)
+}
+
 /// `Some` in a child process of this test binary that runs `test` alone. Otherwise runs that
 /// child, fails unless it passed, and returns `None`. A test that bounds its own work by the
 /// whole process's peak memory or CPU time measures only that work there: under `cargo test`
@@ -642,7 +670,6 @@ impl OwnProcess {
 /// run) writes more memory than any such bound before the child goes on: a measurement that is
 /// not the child's own fails every time.
 fn in_own_process(test: &str) -> Option<OwnProcess> {
-    use std::io::{BufRead, Read, Write};
     if std::env::var_os(OWN_PROCESS).is_some() {
         return Some(OwnProcess);
     }
@@ -654,34 +681,48 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
     let mut stdin = child.stdin.take();
-    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-    let (mut text, mut line, mut neighbour) = (String::new(), String::new(), None);
-    while stdout.read_line(&mut line).unwrap_or(0) > 0 {
-        // libtest's "test <name> ... " can open the line.
-        if line.trim_end().ends_with(MEASURING) {
-            // The other tests in this process: 1.1 GiB written page by page, held until the child exits.
-            neighbour = Some(std::hint::black_box(vec![1u8; (1 << 30) + (100 << 20)]));
-            if let Some(mut stdin) = stdin.take() {
-                let _ = stdin.write_all(b"go\n");
-            }
+    let mut neighbour = None;
+    let (status, text) = drain_child(&mut child, |_| {
+        // The other tests in this process: 1.1 GiB written page by page, held until the child exits.
+        neighbour = Some(std::hint::black_box(vec![1u8; (1 << 30) + (100 << 20)]));
+        if let Some(mut stdin) = stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(b"go\n");
         }
-        text.push_str(&line);
-        line.clear();
-    }
-    drop(stdin);
-    let status = child.wait().unwrap();
+    });
     drop(neighbour);
-    text.push_str(&errors.join().unwrap());
     // `--exact` matches nothing (and passes) if the name is wrong: the child must have run it.
     assert!(status.success() && text.contains(MEASURING) && text.contains("1 passed"), "{test} in its own process:\n{text}");
     None
+}
+
+/// A child that writes bytes that are not UTF-8 and then more than a pipe holds on stdout and on
+/// stderr is read to its end: reading stopped at the first such byte, so the child blocked on a
+/// full pipe for ever and `in_own_process` waited for it for ever.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_drains_non_utf8_and_large_output() {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "printf '\\377\\n'; head -c 300000 /dev/zero | tr '\\0' x; echo; printf '\\377' >&2; head -c 300000 /dev/zero | tr '\\0' y >&2"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(drain_child(&mut child, |_| {}));
+    });
+    let Ok((status, text)) = receiver.recv_timeout(std::time::Duration::from_secs(20)) else {
+        // Hung: kill the child (by its pid only) so the test ends and leaves nothing behind.
+        let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        panic!("the child's output was not read to its end within 20 s");
+    };
+    assert!(status.success(), "{status}");
+    assert_eq!(text.matches('x').count(), 300_000, "stdout was cut short");
+    assert_eq!(text.matches('y').count(), 300_000, "stderr was cut short");
 }
 
 /// Press/pull on the sensor enclosure's lid top: joining the pulled face's prism imprints the
