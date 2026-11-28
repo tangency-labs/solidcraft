@@ -11248,6 +11248,12 @@ fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32) {
 /// ends or centres), in world space: they can still be picked (a hole's centre), so they are
 /// drawn too (#3267). Not the sketch's origin, or its points while it hides them.
 pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
+    standalone_sketch_points(app).into_iter().map(|(_, p)| p).collect()
+}
+
+/// [`standalone_points`], each with the sketch it belongs to, so the view can fade the points of
+/// another component's sketch as it fades that sketch's curves ([`standalone_point_colour`]).
+pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
     let st = crate::open_meshing::shown_world(app);
     let own: std::collections::HashSet<u64> = visible_sketches(app).into_iter().collect();
     let mut out = Vec::new();
@@ -11276,9 +11282,16 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
                 points.push(ss.plane.to_world(p.pos));
             }
         }
-        out.extend(frames.iter().flat_map(|m| points.iter().map(|p| solidcraft_engine::doc::apply_point(m, *p))));
+        out.extend(frames.iter().flat_map(|m| points.iter().map(|p| (sid, solidcraft_engine::doc::apply_point(m, *p)))));
     }
     out
+}
+
+/// The colour of a finished sketch's standalone point: the sketch colour, faded as the sketch's
+/// curves are when the sketch lies outside what you are working in ([`outside_work`]).
+pub(crate) fn standalone_point_colour(app: &SolveApp, sketch: u64) -> [u8; 4] {
+    let c = c4(Tokens::get().sketch);
+    if outside_work(app, WorkItem::Sketch(sketch)) { faded_colour(c) } else { c }
 }
 
 /// Sketch points and the status of the active sketch (constraint glyphs: `sketch_tools`).
@@ -11330,9 +11343,10 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.circle_stroke(pos, 6.0, Stroke::new(2.0, t.sel_edge));
         }
     }
-    for p in standalone_points(app) {
+    for (sketch, p) in standalone_sketch_points(app) {
         if let Some(sp) = proj.to_screen(p) {
-            painter.rect_filled(Rect::from_center_size(sp, vec2(4.0, 4.0)), 0.0, t.sketch);
+            let [r, g, b, a] = standalone_point_colour(app, sketch);
+            painter.rect_filled(Rect::from_center_size(sp, vec2(4.0, 4.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
         }
     }
     let Some(sid) = crate::sketch_view::active_sketch(app) else { return };

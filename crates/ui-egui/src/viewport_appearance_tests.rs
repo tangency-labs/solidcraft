@@ -132,6 +132,43 @@ fn sketches_of_other_components_fade_while_a_component_is_active() {
     assert_eq!(counts(&app), (full + faint, 0), "with the design itself active nothing fades");
 }
 
+/// A finished sketch of nothing but points fades with its component too: with B active, the
+/// points of A's sketch are drawn in the faded sketch colour and B's in full; with the preference
+/// off, or the design itself active, every point keeps the sketch colour (#12896 review).
+#[test]
+fn standalone_points_of_other_components_fade_while_a_component_is_active() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+    let sketch_a = app.run("sketch.create", json!({"plane": "XY", "name": "Points in A"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.point", json!({"point": [5, 4]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let b = app.run("component.create", json!({"name": "B"})).unwrap()["component"].as_u64().unwrap();
+    let sketch_b = app.run("sketch.create", json!({"plane": "XY", "name": "Points in B"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.point", json!({"point": [5, 24]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(app.session.active_component, b);
+
+    let points = super::standalone_sketch_points(&app);
+    for sketch in [sketch_a, sketch_b] {
+        assert_eq!(points.iter().filter(|(s, _)| *s == sketch).count(), 1, "one point per sketch: {points:?}");
+    }
+    let full = solidcraft_theme::Tokens::get().sketch;
+    let faint = super::faded_colour(super::c4(full));
+    let colour = |app: &SolveApp, sketch: u64| super::standalone_point_colour(app, sketch);
+    assert_eq!(colour(&app, sketch_a), faint, "A's point fades");
+    assert_eq!(colour(&app, sketch_b), super::c4(full), "B's point keeps the sketch colour");
+
+    crate::prefs::set(&mut app, &json!({"fade_other_component_sketches": false})).unwrap();
+    assert_eq!(colour(&app, sketch_a), super::c4(full), "off: as before");
+    crate::prefs::set(&mut app, &json!({"fade_other_component_sketches": true})).unwrap();
+
+    app.run("component.activate", json!({"component": a})).unwrap();
+    assert_eq!((colour(&app, sketch_a), colour(&app, sketch_b)), (super::c4(full), faint), "the fade follows the active component");
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    assert_eq!((colour(&app, sketch_a), colour(&app, sketch_b)), (super::c4(full), super::c4(full)));
+}
+
 /// Drawing on another component's body keeps that body lit: while a sketch of the active
 /// component is edited on a face of B's box, the box is not faded, though it lies outside the
 /// active component; once the sketch is finished, it fades again (#12896).
