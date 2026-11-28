@@ -370,7 +370,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
         let mut body = build(laid, &ends, rec.feature)?;
         for (c, run) in &runs {
-            body = cope(body, c, gap, run.keep, run.past, &m.name)?;
+            body = cope(body, c, gap, run.cut.normal, run.keep, run.past, &m.name)?;
         }
         let i = st.bodies.iter().position(|b| b.name == rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
         let Some(mb) = st.bodies.get(i) else { return Err(DocError::Unknown(format!("body `{}`", rec.body))) };
@@ -397,32 +397,41 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
 /// out, a surface body cutting it), keeping the piece that holds `keep`. Refused when the target
 /// does not cut across the member (the piece kept still holds `past`, in the run-on material past
 /// the target) or leaves nothing at `keep`.
-fn cope(member: Traced, c: &Cope, gap: f64, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
+fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
     let across = || DocError::Invalid(format!("{} doesn't cut across `{name}`: it must reach across the member's whole section", c.name));
-    let gapped = |e: &dyn std::fmt::Display| {
-        DocError::Invalid(format!("not supported yet: a weld gap from {}: its offset cannot be built ({e}); set the gap to 0", c.name))
-    };
     // With a gap, the target moved `gap` towards the member: a face's or a surface body's offset
     // sheet on the side of the piece kept, a solid grown all round.
-    let grown;
-    let (body, face) = if gap > 0.0 {
+    let offset = || -> Result<(Body, Option<usize>)> {
+        if c.face.is_none() && !c.body.is_surface() {
+            return Ok((kernel::offset_tool(&c.body, None, gap, None)?, None));
+        }
         let faces = match c.face {
             Some(face) => vec![face],
             None => (0..c.body.face_count()).collect(),
         };
-        grown = if c.face.is_none() && !c.body.is_surface() {
-            kernel::offset_tool(&c.body, None, gap, None).map_err(|e| gapped(&e))?
-        } else {
-            let tol = (c.body.size() * 1e-4).clamp(1e-4, 1.0);
-            let sheet = kernel::offset_surface(&c.body, &faces, gap, tol).map_err(|e| gapped(&e))?;
-            // Each face's offset follows its surface's normal: the sheet is rebuilt on the other
-            // side when it lands further from the piece kept than the target is.
-            match (sheet.nearest_face(keep), c.body.nearest_face(keep)) {
-                (Some((moved, _)), Some((was, _))) if moved > was => kernel::offset_surface(&c.body, &faces, -gap, tol).map_err(|e| gapped(&e))?,
-                _ => sheet,
+        let tol = (c.body.size() * 1e-4).clamp(1e-4, 1.0);
+        let sheet = kernel::offset_surface(&c.body, &faces, gap, tol)?;
+        // Each face's offset follows its surface's normal: the sheet is rebuilt on the other
+        // side when it lands further from the piece kept than the target is.
+        let sheet = match (sheet.nearest_face(keep), c.body.nearest_face(keep)) {
+            (Some((moved, _)), Some((was, _))) if moved > was => kernel::offset_surface(&c.body, &faces, -gap, tol)?,
+            _ => sheet,
+        };
+        Ok((sheet, c.face.map(|_| 0)))
+    };
+    let grown;
+    let (body, face) = if gap > 0.0 {
+        // Where the target can't be offset (a channel's root rounds), it is moved back along the
+        // member by the gap instead: the same gap where it meets the member square, a little less
+        // across a face it meets at a slant.
+        grown = match offset() {
+            Ok(g) => g,
+            Err(_) => {
+                let back = Vec3::new(-out.x * gap, -out.y * gap, -out.z * gap);
+                (kernel::transform(&c.body, back, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0)?, c.face)
             }
         };
-        (&grown, c.face.map(|_| 0))
+        (&grown.0, grown.1)
     } else {
         (&c.body, c.face)
     };
