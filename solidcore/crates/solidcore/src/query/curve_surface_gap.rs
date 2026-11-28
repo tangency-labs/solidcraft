@@ -8504,7 +8504,7 @@ mod tests {
         };
         let (w, h) = (3.0_f64, 2.0_f64);
         let r = (w * w + h * h).sqrt();
-        let half = (h / w).atan();
+        let half = det::atan(h / w);
         let pi = core::f64::consts::PI;
         let line = |a: (f64, f64), b: (f64, f64)| {
             Curve::from(

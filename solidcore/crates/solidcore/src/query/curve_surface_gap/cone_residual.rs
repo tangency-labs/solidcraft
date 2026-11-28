@@ -461,7 +461,7 @@ pub(super) fn cone_curve_gap_bound(
             return None;
         }
         let turn = (Ivl::from(spread) / Ivl::from(r) * Ivl::from(90.0)).hi + slack(360.0);
-        sector.push((my.atan2(mx).to_degrees(), turn));
+        sector.push((det::atan2(my, mx).to_degrees(), turn));
         cx.push(xi);
         cy.push(yi);
         cz.push(zi);
@@ -1473,6 +1473,7 @@ fn loose_bound(setup: &Setup<'_>, net: &Nurbs) -> Option<f64> {
 mod tests {
     use super::super::{net_to_surface_bound, NetSurface};
     use crate::kernel::Kernel;
+    use crate::math::det;
     use crate::math::Point2;
     use crate::math::{Point3, Vec3};
     use crate::surface::cone::Cone;
@@ -1913,23 +1914,23 @@ mod tests {
         let (a, b) = (a.to_radians(), b.to_radians());
         let half = 0.5 * (b - a);
         let m = 0.5 * (a + b);
-        let w = half.cos();
+        let w = det::cos(half);
         let rm = r / w;
         crate::blend::fillet_section::certificate::NurbsCurve {
             p: 2,
             n: 3,
             u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             pw: vec![
-                r * a.cos(),
-                r * a.sin(),
+                r * det::cos(a),
+                r * det::sin(a),
                 h,
                 1.0,
-                rm * m.cos() * w,
-                rm * m.sin() * w,
+                rm * det::cos(m) * w,
+                rm * det::sin(m) * w,
                 h * w,
                 w,
-                r * b.cos(),
-                r * b.sin(),
+                r * det::cos(b),
+                r * det::sin(b),
                 h,
                 1.0,
             ],
@@ -2000,7 +2001,7 @@ mod tests {
             let m = (0.5 * (b0 + b1)).to_radians();
             let at = |v: f64| {
                 let rv = r0 + t * v;
-                Point3::new(rv * m.cos(), rv * m.sin(), v)
+                Point3::new(rv * det::cos(m), rv * det::sin(m), v)
             };
             let ruling = super::cone_curve_gap_bound(c, &segment(at(0.0), at(3.0)), [0.0, 1.0])
                 .unwrap_or_else(|| panic!("{name}: no bound on the ruling"));
