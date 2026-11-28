@@ -1045,7 +1045,8 @@ mod tests {
 
     #[test]
     fn a_log_folder_fills_in_each_variable_and_one_not_set_leaves_it_unset() {
-        let (local, data) = if cfg!(windows) { (r"C:\Users\alice\AppData\Local", r"C:\ProgramData") } else { ("/home/alice/.local/share", "/var/lib") };
+        let (local, data) =
+            if cfg!(windows) { (r"C:\Users\alice\AppData\Local", r"C:\ProgramData") } else { ("/home/alice/.local/share", "/var/lib") };
         let var = |name: &str| match name {
             "LOCALAPPDATA" => Some(local.to_owned()),
             "PROGRAMDATA" => Some(data.to_owned()),
