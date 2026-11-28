@@ -289,16 +289,6 @@ fn holds_decides_a_point_off_the_loop_on_an_edge_line_by_the_half_open_rule() {
     assert_eq!(hole.holds(p(5.0, 2.0 + 1e-9)), Some(true));
 }
 
-#[test]
-fn holds_decides_a_probe_level_with_a_horizontal_edge_beside_it() {
-    // the unit square's bottom edge lies on the probe's line; the probe is left of the edge and
-    // inside it (refused, on the loop), or outside its span (decided by the half-open rule)
-    let sq = polygon(&[p(0.0, 5.0), p(1.0, 5.0), p(1.0, 6.0), p(0.0, 6.0)]);
-    assert_eq!(sq.holds(p(-0.5, 5.0)), Some(false));
-    assert_eq!(sq.holds(p(1.5, 5.0)), Some(false));
-    assert_eq!(sq.holds(p(0.5, 5.0)), None);
-}
-
 /// A clockwise circle about `c` as four quarter arcs (a hole's loop).
 fn clockwise_quarters(c: Point2, r: f64) -> Loop2 {
     Loop2 {

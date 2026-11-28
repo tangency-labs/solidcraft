@@ -628,6 +628,7 @@ impl Section {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::SolidError;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::kernel::Kernel;
     use crate::math::{Point3, Vec3};
@@ -757,13 +758,87 @@ mod tests {
     }
 
     #[test]
+    fn flanks_within_tolerance_of_a_neighbouring_turn_are_arranged() {
+        // The square's axial extent is one pitch less half the tolerance, so its right flank
+        // lies within tol of the left flank of the turn one pitch up: the two turns meet flank
+        // to flank. The candidate bound must count that meeting, floor((h + tol) / pitch) = 1,
+        // not return no arrangement at floor(h / pitch) = 0.
+        let tol = 1e-6;
+        let right = 1.0 - tol / 2.0;
+        let profile = polygon(&[(0.0, 5.0), (right, 5.0), (right, 6.0), (0.0, 6.0)]);
+        let section = arrange_on(&profile, 1.0, 3.0)
+            .unwrap()
+            .expect("flanks within tolerance of a neighbour must be arranged");
+        assert_eq!(section.reach(), 1);
+        for (i, arc) in section.arcs().iter().enumerate() {
+            if arc.curve == 1 {
+                assert_eq!(section.class(i, 1).unwrap(), Opp, "right flank arc {i} against +1");
+            }
+            if arc.curve == 3 {
+                assert_eq!(section.class(i, -1).unwrap(), Opp, "left flank arc {i} against -1");
+            }
+        }
+    }
+
+    #[test]
+    fn a_notch_end_cap_keeps_the_wall_that_the_exposed_rule_gives_the_stretch_to() {
+        // Section: z in [0, 3], r in [5, 8] minus the notch z in [1, 2.5], r in [7, 8]; pitch 1,
+        // three turns. The notch bottom is curve 4, from (z, r) = (2.5, 7) to (1, 7), cut at
+        // z = 2 and z = 1.5 by the copies of the notch walls: C = fractions [0, 1/3] (z in
+        // [2, 2.5]) and A = fractions [2/3, 1] (z in [1, 1.5]).
+        // Copies: C is Same with the copy one pitch up (z in [2, 3.5] holds the same stretch,
+        // material below) and Out with the copy one pitch down; A is Same with the copy one
+        // pitch down and In with the copy one pitch up. So A - 1 and C - 2 are one stretch,
+        // z in [0, 0.5] at r = 7, material below. exposed() gives a Same stretch to the copy
+        // with n > 0, so the owner is the wall whose Same copy is +1: C - 2, not A - 1. The end
+        // cap (start = false, two copies) must keep (C, -2) and drop (A, -1).
+        let profile = polygon(&[
+            (0.0, 5.0),
+            (3.0, 5.0),
+            (3.0, 8.0),
+            (2.5, 8.0),
+            (2.5, 7.0),
+            (1.0, 7.0),
+            (1.0, 8.0),
+            (0.0, 8.0),
+        ]);
+        let section = arrange_on(&profile, 1.0, 3.0).unwrap().unwrap();
+        assert_eq!(section.reach(), 3);
+        let on_notch = |f0: f64, f1: f64| {
+            section
+                .arcs()
+                .iter()
+                .position(|arc| {
+                    let (a, b) = fractions(&profile, arc);
+                    arc.curve == 4 && (a - f0).abs() < 1e-9 && (b - f1).abs() < 1e-9
+                })
+                .unwrap()
+        };
+        let c = on_notch(0.0, 1.0 / 3.0);
+        let a = on_notch(2.0 / 3.0, 1.0);
+        assert_eq!(section.class(c, 1).unwrap(), Same);
+        assert_eq!(section.class(c, -1).unwrap(), Out);
+        assert_eq!(section.class(a, -1).unwrap(), Same);
+        assert_eq!(section.class(a, 1).unwrap(), In);
+        let cap = section.cap(false, 2).unwrap();
+        assert!(cap.contains(&(c, -2)), "end cap {cap:?}");
+        assert!(!cap.contains(&(a, -1)), "end cap {cap:?}");
+    }
+
+    #[test]
     fn round_wires_that_only_touch_are_refused() {
         // a circle of radius 1 at r = 10, pitch 2: each turn touches the next along a line
         let section = arrange_on(&round(0.0, 10.0, 1.0), 2.0, 3.0)
             .unwrap()
             .unwrap();
         assert_eq!(section.reach(), 1);
-        assert!(section.closes(1, 1).is_err());
+        match section.closes(1, 1) {
+            Err(SolidError::InvalidInput { reason, .. }) => assert_eq!(
+                reason,
+                "neighbouring turns touch along a line without overlapping: the result would not be a solid"
+            ),
+            other => panic!("expected the touch refusal, got {other:?}"),
+        }
     }
 
     #[test]
