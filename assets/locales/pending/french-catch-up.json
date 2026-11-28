@@ -967,7 +967,6 @@
     "ui.weld.type.edge": "Sur bord",
     "ui.weld.type.edge.desc": "Soudure le long des bords de deux tôles placées côte à côte, y compris les bords relevés.",
     "ui.weld.type.explosion": "Explosion",
-    "ui.weld.type.fillet": "D’angle",
     "ui.weld.type.fillet.desc": "Soudure triangulaire dans l’angle entre deux faces : assemblages en T, à recouvrement et d’angle.",
     "ui.weld.type.flanged_butt": "Bout à bout à bords relevés",
     "ui.weld.type.flanged_corner": "D’angle à bords relevés",
