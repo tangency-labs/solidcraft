@@ -237,6 +237,15 @@ pub(crate) fn surface_of(b: &Brep, face: usize) -> Option<FaceSurface> {
     })
 }
 
+/// Whether the record surface `surface` is one of revolution about the line through `origin`
+/// along `axis`: a cylinder, cone, sphere or torus whose frame's z, or a placed revolution
+/// whose axis mapped by its matrix (the axis its seam is a profile about), is that line within
+/// `tol` over `reach`
+/// ([`solidcore_ops::axial_section::turns_about`]).
+pub fn turns_about(surface: &Surface, origin: Vec3, axis: Vec3, tol: f64, reach: f64) -> bool {
+    solidcore_ops::axial_section::turns_about(surface, [origin.x, origin.y, origin.z], [axis.x, axis.y, axis.z], tol, reach)
+}
+
 /// The section of face `face` of `b` by `plane` when the face's surface is one of revolution
 /// as the record holds it (an analytic cylinder, cone, sphere or torus, not a spline that only
 /// follows one) and the plane holds its axis wherever the axis passes the body's exact box

@@ -15,8 +15,9 @@ use super::spline::{
 use super::uv::{self, Domain};
 use super::vec::{v3, VecExt};
 use super::{Collapse, CurveEval, EvalError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::math::det;
-use crate::math::Vec3;
+use crate::math::{Transform, Vec3};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 fn unsupported(what: impl std::fmt::Display) -> EvalError {
@@ -697,6 +698,40 @@ const GAUSS4: [(f64, f64); 4] = [
     (0.339_981_043_584_856_3, 0.652_145_154_862_546_2),
     (0.861_136_311_594_052_6, 0.347_854_845_137_453_8),
 ];
+
+/// Whether `surface` is one of revolution about the line through `origin` along `axis` (any
+/// length): a cylinder, cone, sphere or torus whose frame's z, or a placed revolution whose axis
+/// mapped by its matrix, is that line (the axis its seam is a profile about) within `tol` over
+/// `reach` either side of the origins ([`Axis2Placement::are_coaxial`]). `false` for any other
+/// surface and an axis of no length.
+#[must_use]
+pub fn turns_about(surface: &Surface, origin: Vec3, axis: Vec3, tol: f64, reach: f64) -> bool {
+    let (own_origin, own_axis) = match surface {
+        Surface::Cylinder { frame, .. }
+        | Surface::Cone { frame, .. }
+        | Surface::Sphere { frame, .. }
+        | Surface::Torus { frame, .. } => {
+            let own = Axis2Placement::new(v3(frame.origin), v3(frame.x_axis), v3(frame.y_axis));
+            (own.origin(), own.z_axis())
+        }
+        Surface::PlacedRevolution {
+            origin,
+            axis,
+            matrix,
+            ..
+        } => Transform { m: *matrix }.transform_line(v3(*origin), v3(*axis)),
+        _ => return false,
+    };
+    let line = |origin: Vec3, axis: Vec3| {
+        let mut line = Axis2Placement::from_plane(axis.unit_axis_direction(0.0)?, 0.0);
+        line.set_origin(origin);
+        Some(line)
+    };
+    match (line(own_origin, own_axis), line(origin, axis)) {
+        (Some(own), Some(line)) => own.are_coaxial(&line, tol, reach),
+        _ => false,
+    }
+}
 
 /// Pieces each pcurve is integrated in, and how many Gauss panels cover a v range.
 const FLUX_PIECES: usize = 32;

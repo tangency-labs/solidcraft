@@ -2,6 +2,7 @@
 //! `examples/regressions/` (each script's description says what went wrong).
 
 use serde_json::{Value, json};
+use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use std::path::Path;
 
@@ -136,6 +137,31 @@ fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_b
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
     let volume = volume(&s, "Body1");
     assert!((volume - 6298.80).abs() < 0.01, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #4704 (review): the body the whole turn joins is placed by an offset, turned in the sketch
+/// plane about the disc's centre so that the axis it was revolved about (`l3`) is shown on the
+/// tool's (`l2`). The body's record keeps its own frame: the tool's axis and plane are compared
+/// with its seams there, as the join meets it, and the join builds. In the body's frame the two
+/// solids cover the polar angles 0 to 137.54° about `l3`, the angle between `l3` and `l1`:
+/// (2π r³/3)(1 - cos 137.54°) = 7108.13 mm³.
+#[test]
+fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
+    let turn = 12.499_387_360_011_395_f64.atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.atan2(-9.304_772_414_970_133);
+    s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
+    s.refresh();
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 7108.13).abs() < 0.01, "{volume}");
     let body = s.model.state().body("Body1").unwrap().body.clone();
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
