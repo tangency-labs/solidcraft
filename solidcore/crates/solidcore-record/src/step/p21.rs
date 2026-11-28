@@ -1095,7 +1095,8 @@ fn parse_limited(
                         vec![lx.record()?]
                     };
                     lx.expect(b';')?;
-                    if ex.entities.len().is_multiple_of(4096)
+                    // Repeated instance IDs consume parsing work too.
+                    if (ex.entities.len() + ex.duplicates.len()).is_multiple_of(4096)
                         && let Some(w) = watch
                     {
                         if w.cancelled() {
@@ -1574,6 +1575,45 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
             assert!(MAX_PARAMS == MAX_COUNT && MAX_RECORDS == MAX_COUNT);
             assert!(MAX_ENTITIES == MAX_COUNT);
         }
+    }
+
+    struct DuplicateProgress {
+        reports: Cell<usize>,
+        cancel_after_first_report: bool,
+    }
+
+    impl Progress for DuplicateProgress {
+        fn cancelled(&self) -> bool {
+            self.cancel_after_first_report && self.reports.get() > 0
+        }
+
+        fn progress(&self, stage: &'static str, done: usize, total: usize) {
+            assert_eq!(stage, "reading");
+            assert!(done <= total);
+            self.reports.set(self.reports.get() + 1);
+        }
+    }
+
+    #[test]
+    fn repeated_instances_still_report_progress_and_allow_cancellation() {
+        let text = data(&"#1=A('repeated instance with enough bytes');".repeat(9000));
+        let watch = DuplicateProgress {
+            reports: Cell::new(0),
+            cancel_after_first_report: false,
+        };
+        let ex = parse_with(&text, Some(&watch)).unwrap();
+        assert_eq!(ex.entities.len(), 1);
+        assert_eq!(ex.duplicates.len(), 8999);
+        assert_eq!(watch.reports.get(), 3);
+        let watch = DuplicateProgress {
+            reports: Cell::new(0),
+            cancel_after_first_report: true,
+        };
+        assert!(matches!(
+            parse_with(&text, Some(&watch)),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(watch.reports.get(), 1);
     }
 
     #[test]
