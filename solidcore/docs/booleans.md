@@ -99,6 +99,13 @@ temporary origin shift (`merge/p1.rs`, `temporary_brep_transform`) that it undoe
 | 5 merge | copy B's kept faces into A, delete the dropped ones, set each region solid or void, find the infinite region, remove redundant edges and vertices | `make_other_faces`, `delete_faces`, `result_solid`, `boolean_post_process` (`merge/p4.rs`, `merge/p1.rs`) | kernel |
 | contract | faces left, and solid operands give a closed, outward solid (touching along edges or at vertices allowed) | `finish` (`solidcore-ops/src/body.rs`), `boolean` (`solidcore-ops/src/boolean.rs`) | ops |
 
+**The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
+it already shares with A borders. In a difference, where the region found for an unmated face of B
+is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
+and the face's region is looked for again among the shared ones
+(`find_brep_region_of_other_face_with_void`). A union and an intersection leave that failure to
+the radial-sector recovery in `solidcore-ops`.
+
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,
 closes the gaps (`fix_gaps`); it repeats at most ten times. A pass goes on past each closure that
