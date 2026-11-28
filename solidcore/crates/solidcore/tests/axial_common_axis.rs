@@ -5,7 +5,7 @@
 //! plane through the axis is its two lines, kept where the face is (T49, #18500).
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // test helpers
 use solidcore::geom::axial_section::{
-    axial_section, common_axis, AxialPiece, CommonAxis, Revolved,
+    axial_section, common_axis, holds_axis, AxialPiece, CommonAxis, Revolved,
 };
 use solidcore::geom::vector3d::Vec3;
 
@@ -190,4 +190,19 @@ fn a_land_cut_through_the_axis_is_its_two_lines() {
         on_face,
     );
     assert_eq!(none.unwrap(), None);
+}
+
+#[test]
+fn a_plane_section_that_overflows_gives_none_and_keeps_the_axis_verdict() {
+    // CodeRabbit on #23751: a plane at z = -1e308 cut through z = 1e308 overflows to NaN
+    let far = Revolved::Plane {
+        point: v(0.0, 0.0, -1e308),
+        normal: v(1.0, 0.0, 0.0),
+    };
+    let (at, n, extent) = (v(0.0, 0.0, 1e308), v(0.0, 0.0, 1.0), [v(0.0, 0.0, 0.0)]);
+    assert!(holds_axis(&far, at, n, &extent, TOL));
+    let got = axial_section(&far, at, n, &extent, TOL, &[], |_| -> Result<bool, ()> {
+        panic!("no point reaches on_face")
+    });
+    assert_eq!(got.unwrap(), None);
 }

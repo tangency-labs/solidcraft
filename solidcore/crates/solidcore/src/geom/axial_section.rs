@@ -106,6 +106,21 @@ enum Meridian {
 }
 
 impl Meridian {
+    /// Whether every number of the meridian is finite (one computed from coordinates near the
+    /// largest float can overflow).
+    fn is_finite(&self) -> bool {
+        let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        match *self {
+            Meridian::Line { base, dir, .. } => finite(base) && finite(dir),
+            Meridian::Circle {
+                centre,
+                radius,
+                e1,
+                e2,
+            } => finite(centre) && radius.is_finite() && finite(e1) && finite(e2),
+        }
+    }
+
     /// How far `p` lies from the meridian, and its parameter there.
     fn foot(&self, p: Point3) -> (f64, f64) {
         match *self {
@@ -530,6 +545,11 @@ pub fn axial_section<E>(
     let Some(lines) = meridians(surface, plane_point, n, extent, tol) else {
         return Ok(None);
     };
+    // A meridian whose numbers overflowed gives no section; `holds_axis` keeps its verdict, which
+    // is the axis test alone (CodeRabbit on #23751).
+    if !lines.iter().all(Meridian::is_finite) {
+        return Ok(None);
+    }
     // Each cut on the meridian it lies on (the nearest: every point of the boundary is on the
     // surface, so where it crosses the plane is on a meridian).
     let mut on: Vec<Vec<f64>> = vec![Vec::new(); lines.len()];
