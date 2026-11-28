@@ -1105,7 +1105,7 @@ mod tests {
     fn a_running_feature_check_is_cancelled_from_the_panel() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
-        let end = h.app.session.model.running_feature_checks_for_tests();
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::from_secs(2));
         let progress = h.app.session.model.running_feature_checks().expect("the check is an operation");
         let key = format!("feature-check:{}", progress.serial);
         let row = current(&h.app).into_iter().find(|r| r.key == key).expect("the check's row");

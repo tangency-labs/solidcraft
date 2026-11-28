@@ -2153,6 +2153,10 @@ impl FeatureResult {
     }
 }
 
+/// How long a batch of feature checks runs before its operations row appears: a short batch
+/// must not flash over the view after every edit.
+const FEATURE_CHECK_ROW_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How far a window's SMLib checks of the last features' bodies are ([`Model::running_feature_checks`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FeatureChecksProgress {
@@ -6227,8 +6231,9 @@ impl Model {
     /// How far the SMLib checks the last evaluation left running are: the operations panel's
     /// row. `None` when no check is running.
     pub fn running_feature_checks(&self) -> Option<FeatureChecksProgress> {
-        let (serial, done, total, cancelling) = self.feature_checks.as_ref()?.progress()?;
-        Some(FeatureChecksProgress { serial, done, total, cancelling })
+        let (serial, done, total, cancelling, elapsed) = self.feature_checks.as_ref()?.progress()?;
+        // A check that ends quickly must not flash a row over the view after every edit.
+        (elapsed >= FEATURE_CHECK_ROW_AFTER).then_some(FeatureChecksProgress { serial, done, total, cancelling })
     }
 
     /// Ask the SMLib checks the last evaluation left running to stop at their next check (the
@@ -6250,8 +6255,8 @@ impl Model {
     /// A batch of checks that wait until the returned function runs, or the batch is cancelled:
     /// for callers' tests of what happens while feature checks are under way.
     #[doc(hidden)]
-    pub fn running_feature_checks_for_tests(&mut self) -> impl FnOnce() + Send + 'static {
-        let (checks, end) = overlap::Checks::running_for_tests();
+    pub fn running_feature_checks_for_tests(&mut self, age: std::time::Duration) -> impl FnOnce() + Send + 'static {
+        let (checks, end) = overlap::Checks::running_for_tests(age);
         self.feature_checks = Some(overlap::Pending::new(checks));
         end
     }

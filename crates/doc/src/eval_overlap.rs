@@ -103,6 +103,9 @@ pub(super) enum Outcome {
 /// A batch of checks' stop and progress, shared by the checks and the window's operations row.
 struct CheckCancel {
     serial: u64,
+    /// When the batch began: its row waits a second before it shows (so a short batch does not
+    /// flash over the view after every edit).
+    started: web_time::Instant,
     stop: kernel::Stop,
     done: AtomicUsize,
     total: AtomicUsize,
@@ -115,14 +118,20 @@ impl CheckCancel {
     fn new() -> CheckCancel {
         CheckCancel {
             serial: NEXT_CHECK_RUN.fetch_add(1, Ordering::Relaxed),
+            started: web_time::Instant::now(),
             stop: kernel::Stop::new(),
             done: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
         }
     }
 
+    /// A batch that began `age` ago: tests use one older than the row's threshold.
+    fn started_ago(age: std::time::Duration) -> CheckCancel {
+        CheckCancel { started: web_time::Instant::now() - age, ..CheckCancel::new() }
+    }
+
     /// One feature's check started.
-    fn started(&self) {
+    fn check_started(&self) {
         self.total.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -139,10 +148,10 @@ impl CheckCancel {
         self.stop.is_stopped()
     }
 
-    /// (run number, checks done, checks started, cancelling).
-    fn progress(&self) -> (u64, usize, usize, bool) {
+    /// (run number, checks done, checks started, cancelling, how long the batch has run).
+    fn progress(&self) -> (u64, usize, usize, bool, std::time::Duration) {
         let total = self.total.load(Ordering::Relaxed);
-        (self.serial, self.done.load(Ordering::Relaxed).min(total), total, self.cancelled())
+        (self.serial, self.done.load(Ordering::Relaxed).min(total), total, self.cancelled(), self.started.elapsed())
     }
 }
 
@@ -234,7 +243,7 @@ impl Checks {
         failure: Failure,
         check: impl FnOnce() -> kernel::Result<()> + Send + 'static,
     ) -> kernel::Result<()> {
-        self.cancel.started();
+        self.cancel.check_started();
         // Taken by whichever runs it: the thread, or this one when the thread cannot start.
         let shared = Arc::new(Mutex::new(Some(check)));
         let taken = shared.clone();
@@ -333,9 +342,10 @@ impl Checks {
     /// A batch of one check that waits until the returned function runs, or the batch is
     /// cancelled: for callers' tests of what happens while feature checks are under way.
     #[doc(hidden)]
-    pub fn running_for_tests() -> (Checks, impl FnOnce() + Send) {
+    pub fn running_for_tests(age: std::time::Duration) -> (Checks, impl FnOnce() + Send) {
         let mut checks = Checks::new(kernel::Validation::EachFeature);
         checks.on = true;
+        checks.cancel = Arc::new(CheckCancel::started_ago(age));
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let end = move || {
             let _ = tx.send(());
@@ -422,9 +432,9 @@ impl Pending {
         Arc::new(Pending { state: Mutex::new(PendingState::Running(checks)), settled: std::sync::Condvar::new(), cancel })
     }
 
-    /// (run number, checks done, checks started, cancelling), or `None` once the batch ended
-    /// (its outcome is taken by [`Pending::outcome`]).
-    pub fn progress(&self) -> Option<(u64, usize, usize, bool)> {
+    /// (run number, checks done, checks started, cancelling, how long the batch has run), or
+    /// `None` once the batch ended (its outcome is taken by [`Pending::outcome`]).
+    pub fn progress(&self) -> Option<(u64, usize, usize, bool, std::time::Duration)> {
         match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
             PendingState::Ended(_) => None,
             PendingState::Running(_) | PendingState::Settling => Some(self.cancel.progress()),
@@ -623,15 +633,15 @@ mod tests {
     fn progress_counts_started_and_finished_checks() {
         let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
         let mut c = checks();
-        let (serial, done, total, cancelling) = c.cancel.progress();
+        let (serial, done, total, cancelling, _) = c.cancel.progress();
         assert!(serial > 0);
         assert_eq!((done, total, cancelling), (0, 0, false));
         assert!(c.start(0, 100, 10, saved(), failure(), later(Ok(()))).is_ok());
         assert!(c.start(1, 101, 11, saved(), failure(), later(Ok(()))).is_ok());
-        let (_, done, total, cancelling) = c.cancel.progress();
+        let (_, done, total, cancelling, _) = c.cancel.progress();
         assert_eq!((done, total, cancelling), (0, 2, false), "started, not ended");
         assert!(c.settle(true, &cache, &kept).is_none());
-        let (_, done, total, cancelling) = c.cancel.progress();
+        let (_, done, total, cancelling, _) = c.cancel.progress();
         assert_eq!((done, total, cancelling), (2, 2, false));
     }
 

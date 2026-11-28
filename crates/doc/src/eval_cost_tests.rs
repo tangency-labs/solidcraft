@@ -4874,6 +4874,23 @@ fn a_cancelled_import_check_keeps_nothing_it_found() {
     assert!(model.saved_if_checked(&doc).is_none(), "no model until it is checked again");
 }
 
+/// A feature-check batch that ends within a second never shows an operations row, so a short
+/// check after an edit does not flash over the view.
+#[test]
+fn a_short_feature_check_does_not_show_a_row() {
+    let mut doc = Document::new("short feature check");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let end = model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+    assert!(model.checking_features(), "the check runs");
+    assert!(model.running_feature_checks().is_none(), "under a second: no row");
+    assert!(model.cancel_feature_checks(), "the batch can still be cancelled");
+    model.settle_feature_checks(true);
+    assert!(!model.checking_features());
+    drop(end);
+}
+
 /// The operations panel's Cancel of the SMLib checks of the last features' bodies: the batch
 /// stops, its held results are dropped, and the features are marked stale to be checked again,
 /// so no model is kept until then.
@@ -4884,7 +4901,7 @@ fn a_cancelled_feature_check_marks_the_features_stale_and_keeps_no_model() {
     let mut model = Model::new();
     model.evaluate(&doc);
     assert!(!model.checking_features(), "the evaluation waited for its check");
-    let end = model.running_feature_checks_for_tests();
+    let end = model.running_feature_checks_for_tests(std::time::Duration::from_secs(2));
     let progress = model.running_feature_checks().expect("the check is an operation");
     assert_eq!((progress.done, progress.total, progress.cancelling), (0, 1, false));
     assert!(model.cancel_feature_checks());
