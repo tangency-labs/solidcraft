@@ -461,6 +461,11 @@ fn measure(
     if !still {
         return Ok(Resolution::Failed { reason: "a later feature moved or covered the face the hole starts on".into() });
     }
+    // Material a later feature put across the mouth, in the counterbore's space or in the bore, off
+    // the axis the rays above run on, is a lip or a web the callout's depth does not describe.
+    if filled_since(&own, after, &bore, (at, dir), (start, direction), r, &form, depth) {
+        return Ok(Resolution::Failed { reason: "a later feature closes part of the hole's start or puts material inside the hole".into() });
+    }
     let extent = match depth {
         Some(depth) if now.floor => Extent::Blind { depth },
         _ => Extent::Through,
@@ -563,6 +568,87 @@ fn stray_bore(st: &ModelState, id: u64, holes: &[Vec3], dir: Vec3, r: f64) -> bo
         let spots = crate::naming::face_spots(b);
         names.iter().zip(spots.iter()).any(|(name, spot)| is_bore(name) && spot.is_some_and(|s| !on_an_axis(s.point)))
     })
+}
+
+/// The volume of the bodies of `st` that hold the bore `prefix` inside the space the hole leaves
+/// empty, measured from the start `at` (drilling along `dir`): the bore of radius `r`, the
+/// counterbore or countersink of `form`, and a thin slice above the start across the mouth. The
+/// space is drawn a hair inside the hole's faces, so the hole's own walls and floor are not in it.
+/// A through hole runs as far as its bodies go; a failed measurement counts as none.
+fn volume_in_hole(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, form: &Form, depth: Option<f64>) -> f64 {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    use solidcraft_kernel::BoolOp;
+    let bodies: Vec<_> = st
+        .bodies
+        .iter()
+        .filter(|b| !b.body.is_mesh() && crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix)))
+        .collect();
+    // How far a through hole is followed: across the biggest of its bodies.
+    let reach = bodies
+        .iter()
+        .filter_map(|b| b.body.exact_bounds().ok())
+        .map(|bb| ((bb.max.x - bb.min.x).powi(2) + (bb.max.y - bb.min.y).powi(2) + (bb.max.z - bb.min.z).powi(2)).sqrt())
+        .fold(0.0_f64, f64::max);
+    let run = depth.unwrap_or(reach);
+    let wide = match form {
+        Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
+        Form::Simple | Form::Drilled { .. } => 0.0,
+    }
+    .max(r);
+    let e = 1e-3 * (1.0 + wide);
+    let top = e;
+    if !(wide.is_finite() && run.is_finite() && run > 4.0 * e && r > 2.0 * e) {
+        return 0.0;
+    }
+    // The profile in (distance from the axis, height above the start).
+    let mut pts = vec![Vec2::new(0.0, top)];
+    match form {
+        Form::Simple | Form::Drilled { .. } => pts.push(Vec2::new(r - e, top)),
+        Form::Counterbore { diameter, depth: cb } => {
+            if !(*cb > 2.0 * e && *cb < run) {
+                return 0.0;
+            }
+            pts.extend([Vec2::new(diameter / 2.0 - e, top), Vec2::new(diameter / 2.0 - e, e - cb), Vec2::new(r - e, e - cb)]);
+        }
+        Form::Countersink { diameter, angle } => {
+            let sink = ((diameter / 2.0 - r).max(0.0)) / (angle / 2.0).tan();
+            if !(sink.is_finite() && sink > 2.0 * e && sink < run) {
+                return 0.0;
+            }
+            pts.extend([Vec2::new(diameter / 2.0 - e, top), Vec2::new(diameter / 2.0 - e, 0.0), Vec2::new(r - e, -sink)]);
+        }
+    }
+    pts.extend([Vec2::new(r - e, e - run), Vec2::new(0.0, e - run)]);
+    let up = -dir;
+    let Some(plane) = Plane::new(at, up.any_perp(), up) else { return 0.0 };
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    let Ok(tools) = solidcraft_kernel::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU) else { return 0.0 };
+    let mut total = 0.0;
+    for b in &bodies {
+        for tool in &tools {
+            if let Ok(Some(common)) = solidcraft_kernel::boolean(tool, &b.body, BoolOp::Intersect) {
+                total += common.volume_at(0.0).unwrap_or(0.0).max(0.0);
+            }
+        }
+    }
+    total
+}
+
+/// Whether `after` has more material inside the hole than `own` (the model just after the hole
+/// feature, with the hole at `from`) had: the hole at `to` there now, moved with its body.
+#[allow(clippy::too_many_arguments)]
+fn filled_since(
+    own: &ModelState,
+    after: &ModelState,
+    prefix: &str,
+    from: (Vec3, Vec3),
+    to: (Vec3, Vec3),
+    r: f64,
+    form: &Form,
+    depth: Option<f64>,
+) -> bool {
+    let (was, now) = (volume_in_hole(own, prefix, from.0, from.1, r, form, depth), volume_in_hole(after, prefix, to.0, to.1, r, form, depth));
+    now > was + 1e-6 * (1.0 + r * r)
 }
 
 /// The cosine of the angle between unit directions `a` and `b`, through the kernel

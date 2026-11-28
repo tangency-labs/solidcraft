@@ -846,3 +846,65 @@ fn a_later_feature_elsewhere_on_the_start_face_leaves_the_callout_resolved() {
         assert_eq!(lines(&c), [expected], "{name}: {c}");
     }
 }
+
+// A solid across the mouth of a counterbore, or in its cavity, is a lip the callout's depth does
+// not describe: the hole reads failed instead of an open counterbore. The lip is joined to the
+// hole's own body, so it is material the hole now has across its start.
+fn counterbore_block(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 60, "width": 30, "height": 30, "body_name": "Block"}));
+    run(
+        s,
+        "solid.hole",
+        json!({"position": [15, 15, 30], "diameter": 8.5, "type": "counterbore", "cb_diameter": 16, "cb_depth": 4, "depth": 20, "name": "MB"}),
+    );
+}
+
+fn assert_not_open(label: &str, c: &Value) {
+    assert_eq!(c["status"], "failed", "{label}: material across the hole must not read as an open counterbore: {c}");
+    assert!(!c["reason"].as_str().unwrap_or_default().is_empty(), "{label}: a failure says why: {c}");
+}
+
+#[test]
+fn a_disc_across_a_counterbore_mouth_is_not_an_open_counterbore() {
+    // Discs from well inside the Ø16 mouth to well outside it, and exactly its size (the disc
+    // touching only the rim), 0.2 thick on the mouth plane at z = 30.
+    for d in [4.0, 8.0, 8.5, 12.0, 16.0, 24.0] {
+        let mut s = Session::default();
+        counterbore_block(&mut s);
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [15, 15, 30], "axis": [0, 0, 1], "diameter": d, "height": 0.2, "operation": "join", "touching": "one_body", "name": "Web"}),
+        );
+        assert_not_open(&format!("disc Ø{d}"), &callout(&mut s, "MB"));
+    }
+    // Negative controls: a boss clear of the mouth (rho 11 to 14 from the axis against the mouth's 8) and a
+    // cylinder floating above it leave the counterbore open.
+    for (label, cylinder) in [
+        ("boss outside the mouth", json!({"base": [26, 15, 30], "axis": [0, 0, 1], "diameter": 6, "height": 0.2, "operation": "join"})),
+        ("floating above", json!({"base": [15, 15, 40], "axis": [0, 0, 1], "diameter": 6, "height": 2, "operation": "join"})),
+    ] {
+        let mut s = Session::default();
+        counterbore_block(&mut s);
+        run(&mut s, "solid.cylinder", cylinder);
+        let c = callout(&mut s, "MB");
+        assert_eq!(c["status"], "resolved", "{label}: {c}");
+        assert_eq!(lines(&c), ["Ø8.50 ↧ 20.00", "⌴ Ø16.00 ↧ 4.00"], "{label}: {c}");
+    }
+}
+
+#[test]
+fn material_off_the_axis_inside_a_counterbore_or_its_bore_is_not_invisible() {
+    for (label, command, params) in [
+        ("offset disc across the axis", "solid.cylinder", json!({"base": [18, 15, 30], "axis": [0, 0, 1], "diameter": 6, "height": 0.2, "operation": "join"})),
+        ("off-axis pin in the mouth", "solid.cylinder", json!({"base": [20.5, 15, 30], "axis": [0, 0, 1], "diameter": 2, "height": 0.2, "operation": "join"})),
+        ("small box in the mouth", "solid.box", json!({"corner": [16, 14, 30], "length": 4, "width": 2, "height": 0.2, "operation": "join"})),
+        ("box in the counterbore cavity", "solid.box", json!({"corner": [14, 14, 27.5], "length": 2, "width": 2, "height": 0.5, "operation": "join"})),
+        ("box in the bore", "solid.box", json!({"corner": [14, 14, 15], "length": 2, "width": 2, "height": 1, "operation": "join"})),
+    ] {
+        let mut s = Session::default();
+        counterbore_block(&mut s);
+        run(&mut s, command, params);
+        assert_not_open(label, &callout(&mut s, "MB"));
+    }
+}
