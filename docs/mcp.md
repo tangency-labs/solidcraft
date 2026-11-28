@@ -440,11 +440,48 @@ Headless servers return an error
 saying they need the desktop app. Confined clients cannot start persistent `theme_follow` reads; use inline `theme_import` instead. These tools cannot be used as `batch` steps or wrapped in
 `execute`. The in-app Assistant does not offer them: its permission gate excludes app management.
 
+### Delegating to the per-tab Assistant
+
+A harness can hand small local CAD work to the desktop app's built-in Assistant (one conversation
+per design tab) and read back what it did. Four tools, for external clients connected to the
+desktop app only:
+
+- `assistant_list {}` lists the tabs this client may use, each with `document` (the design's id),
+  `tab_id`, `title`, `path`, `active`, `connected`, `running`, `queued`, `waiting_approvals_count`,
+  `revision` and `shared_session`. A tab whose design lies outside the server's folders
+  (`--allow-path`) is not listed.
+- `assistant_read {document?, since?, limit?}` returns the tab's state, a page of its transcript
+  (`items` with their `index`; `next` is the `since` of the next page; without `since` the newest
+  `limit`), `changes` (the summary of each turn's changes), `waiting_approvals`, `failures` (failed
+  tool calls and error notices, with `command`, `params`, `error`, `document_id` and `revision`)
+  and `feature_errors` (the features that fail to build now). `document` is a document id, tab id,
+  path or title; the active tab when left out.
+- `assistant_send {prompt, document?}` sends a prompt as if it had been typed in that tab's
+  Assistant: it starts at once when the Assistant is ready, queues behind a running turn, and starts
+  the agent first when it is not running. It returns at once with a `status`; read the outcome with
+  `assistant_read`. A lost reply is never sent again by the server, so read the conversation before
+  sending twice.
+- `assistant_stop {document?}` stops the running turn, as the Stop button does.
+
+`assistant_read` returns the conversation as the Assistant had it, including its tool inputs and
+outputs, which may name files the Assistant reached with its own permissions rather than this
+client's folders; only tabs outside the client's folders are filtered, not what a visible tab's
+history says.
+
+Approvals stay with the person: there is no tool to answer an Assistant's question, and what the
+Assistant's permission mode (Ask, Edits or All, or the organization's policy) asks about waits in
+the window. Sending leaves the person's message box, picks and attachments alone, and is refused
+while they have messages waiting in that Assistant, while it needs a sign-in, and for a tab other
+than the active one when Preferences › Keep one chat across design tabs is on. The tools are not
+offered to the in-app Assistant, which cannot prompt itself, and are not `batch` steps.
+Headless servers return an error saying they need the desktop app.
+
 ### Tool annotations
 
 Each tool says what it may do, for clients that ask before running tools (or auto-approve on
 these hints). `list_commands`, `describe_command`, `find_commands`, `inspect_design`, `measure`, `body_topology`,
-`skill_reference`, `crash_reports`, `pending` and `running` are read-only. `set_parameter`, `undo` and `redo`
+`skill_reference`, `crash_reports`, `assistant_list`, `assistant_read`, `pending` and `running` are read-only. `assistant_send` and `assistant_stop`
+change the app (not read-only, not destructive). `set_parameter`, `undo` and `redo`
 change the design undoably, and so does `check_parameters` (it changes the design and puts it back:
 not read-only, not destructive). `new_design` replaces it (destructive). `documents` and `quit_app` are also destructive because forced closes can discard unsaved work.
 `preferences` and `agent_cursor` change app settings (not read-only, not destructive). `execute`, `call_command`, `batch`, `open`, `save`, `export`,
@@ -1036,7 +1073,7 @@ engine's reply directly, without an additional design-inspection request.
   string (such as `"width / 2"`) when a dimension must follow a parameter. If an imported STEP
   model lies on its back, reopen it with `open {"path": "...", "up": "y"}`.
 - **Headless vs. desktop GUI differences.**
-  - `documents`, `quit_app`, `preferences`, and `agent_cursor` require a connected desktop app and
+  - `documents`, `quit_app`, `preferences`, `agent_cursor` and the `assistant_*` tools require a connected desktop app and
     return an error in headless mode.
   - `screenshot` with `source: "window"` and `execute` `view.pick` with `pixels` require a
     connected desktop app (`view.pick` with world `rays` works headless too; headless screenshots

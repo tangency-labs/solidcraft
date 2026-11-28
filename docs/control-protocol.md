@@ -588,6 +588,7 @@ advertises the `plugin.tools` command. Clients query that command only when adve
 an absent or false flag means there are no plugin tools to list or call.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
+`assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
 
 Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file that request
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s
@@ -1179,6 +1180,26 @@ API endpoint, to an agent with a model option, and to a legacy agent that listed
 `customModels` says whether this agent takes one. Otherwise it is ignored. A model an agent refuses
 leaves its previous model and adds a notice. `modelsNote` says why an endpoint's models could not be
 listed, or is `null`.
+
+### The Assistant bridge
+
+Four desktop-only methods let an external client (the MCP tools `assistant_list`, `assistant_read`,
+`assistant_send` and `assistant_stop`, a script) delegate small local work to the built-in
+Assistant of a design tab and read back what it did. They are the app's own methods: no engine
+command, so no plugin reaches them, and none is in the Assistant's gate, so it can never call
+them. There is no method to answer a question the Assistant asks: approvals stay in the window,
+under the permission mode and the organization's policy. Nothing here goes to a `design.changed`
+subscriber. With the Assistant off (Preferences → AI features) all four are refused.
+
+| Method | Params | Reply |
+| --- | --- | --- |
+| `assistant.list` | none | `tabs`: each with `document` (and `document_id`), `tab_id`, `title`, `path`, `active`, `connected`, `running`, `state`, `queued`, `waiting_approvals_count`, `revision`, `shared_session`; and `shared_session`. A tab whose design lies outside the request's `allow_paths` is left out. |
+| `assistant.read` | `document?` (a document id, tab id, path or title; the active tab when left out), `since?` (the first transcript item to return, by `index`), `limit?` (1 to 500, 100 by default) | the tab as `assistant.list` gives it, and `total`, `since`, `next`, `has_more`, `items` (the transcript: user, agent, tool, plan, permission, approval, changes and notice items, long texts cut), `changes` (each turn's `summary` lines, `steps`, `features`, `undone`), `waiting_approvals`, `failures` (failed tool calls and error notices: `command`, `params`, `error`, `document_id`, `revision` now) and `feature_errors` (`feature`, `name`, `error`, `error_code`). Without `since`, the newest `limit` items. |
+| `assistant.send` | `prompt` (not empty, at most 100000 characters), `document?` | the tab as above and `status`: `started`, `queued` (behind a running turn), `waiting_for_agent` or `connecting` (the agent was started). The message box, its picks and the files on the next message are left alone. Refused while the person has messages waiting in that Assistant, while it needs a sign-in or its queue is full, when the agent cannot start (nothing is sent), and for a tab other than the active one when Preferences › Keep one chat across design tabs is on. A client must not send it twice for one prompt: the MCP server never retries it. |
+| `assistant.stop` | `document?` | the tab as above, `stopped` (a running turn was asked to stop, as Stop does) and `dropped_queued` (a prompt still waiting for the agent to start was taken back). |
+
+A `document` that names no tab, or a tab outside the request's folders, is refused as `no Assistant
+tab matches …`, without naming the tab.
 
 ### `ui.prefs` settings
 
