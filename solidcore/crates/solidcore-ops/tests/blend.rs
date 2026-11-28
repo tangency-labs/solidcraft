@@ -9768,3 +9768,120 @@ fn the_volume_is_continuous_where_the_side_edge_stops_reaching_the_rail() {
         "the band where the cap would be thinner than the tolerance"
     );
 }
+
+/// #23833's plate: an 80 x 50 x 8 plate with a 30 x 8 pocket 5 deep along x, and a round
+/// boss of radius 6 standing on the pocket's end wall at x = `wall` (+-15), its axis upright
+/// through (wall, 0), half inside the pocket, from z = 2 to 8. The boss's cylinder is turned
+/// `seam` degrees about its axis first, which moves its seam and changes no geometry
+/// (solidcraft-cli starts every cylinder's circle at 0.6131 rad, 35.13 degrees). Returns the
+/// plate and the edges of the pocket's floor loop at z = 3: the far end wall's, the two side
+/// walls', and the boss's (one edge, or two where the seam crosses the floor inside the
+/// pocket).
+fn pocket_with_boss(wall: f64, seam: f64) -> (Body, Vec<usize>) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let plate = make_box([-40.0, -25.0, 0.0], [80.0, 50.0, 8.0]).unwrap();
+    let pocket = make_box([-15.0, -4.0, 3.0], [30.0, 8.0, 8.0]).unwrap();
+    let plate = boolean(plate, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let boss = make_cylinder([0.0, 0.0, 2.0], 6.0, 6.0).unwrap();
+    let mut turn = turn_about(2, seam);
+    turn[3][0] = wall;
+    boss.transform(&turn).unwrap();
+    let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    // the boss's floor edge runs between the pocket's corners on it, at asin(4 / 6) = 41.81
+    // degrees either side of the pocket's axis; a point on it at each degree from there
+    let toward = -wall.signum();
+    let corner = det::asin(4.0 / 6.0).to_degrees();
+    let mut picks = vec![
+        nearest_edge(&b, [-wall, 0.0, 3.0]),
+        nearest_edge(&b, [0.0, 4.0, 3.0]),
+        nearest_edge(&b, [0.0, -4.0, 3.0]),
+    ];
+    let mut a = -corner + 0.5;
+    while a < corner {
+        let (s, c) = det::sin_cos(a.to_radians());
+        let e = nearest_edge(&b, [wall + toward * 6.0 * c, 6.0 * s, 3.0]);
+        if !picks.contains(&e) {
+            picks.push(e);
+        }
+        a += 1.0;
+    }
+    (b, picks)
+}
+
+/// #23833: the floor of a pocket with a round boss on its end wall, rounded r 1.5. With the
+/// boss's seam inside the pocket at 35.13 degrees (where solidcraft-cli puts it), 6.68 degrees
+/// short of the pocket's corner on the boss, the floor edge along the boss is two edges, and
+/// the round of the short one ends 15.66 degrees past the seam, where it meets the side wall's
+/// round: the class of that round read the ball's centre on the cylinder's offset there but
+/// its foot on the cylinder at the seam (7.5 cos(15.66 degrees) - 6 = 1.2217 for a ball of
+/// 1.5), and the round failed ("Fillet Surface Computation Failure"). The seam changes no
+/// geometry, so with it there, in the middle of the boss's exposed arc (0), in the wall (180)
+/// and on the mirror image (the boss on the other end wall, the seam in the wall), the round
+/// builds a valid solid and adds the same volume: each body's faces lie within the body's
+/// tolerance (1e-5) of the same exact surfaces, so the volumes differ by at most that
+/// tolerance times the body's area, under 2 (80 50 + 80 8 + 50 8) + 2 pi 6 6 = 10306.
+///
+/// The counts: the plate and its pocket have 11 faces; the boss covers the pocket's near end
+/// wall (radius 6 against its half-width 4), so its side face takes that wall's place, and a
+/// seam inside the pocket splits that face, its floor edge and its top edge in two (12 faces,
+/// 27 edges, 18 vertices; 11, 24, 16 with the seam in the wall). Each of the loop's n edges
+/// becomes a round, bounded by its two rails and by a section edge at each end shared with the
+/// next round, and each of the loop's n vertices splits into the floor rails' meeting and the
+/// wall rails' meeting: n faces, 3n - n edges and n vertices more. The rounds between two
+/// planes are cylinders, those along the boss tori about its axis.
+#[test]
+fn a_pocket_floor_round_past_a_boss_s_seam_builds_like_its_mirror_image() {
+    all_fixes();
+    let r = 1.5;
+    let bound = 1e-5 * 10306.0;
+    let mut added = Vec::new();
+    for (wall, seam, n) in [
+        (-15.0, 35.13, 5),
+        (-15.0, 0.0, 5),
+        (-15.0, 180.0, 4),
+        (15.0, 35.13, 4),
+    ] {
+        let case = format!("the boss on x = {wall}, its seam at {seam} degrees");
+        let (b, picks) = pocket_with_boss(wall, seam);
+        assert_eq!(picks.len(), n, "{case}: the floor loop's edges");
+        let split = n - 4;
+        assert_eq!(
+            b.counts().unwrap(),
+            [11 + split, 24 + 3 * split, 16 + 2 * split],
+            "{case}: before"
+        );
+        let before = b.volume(1e-10).unwrap();
+        let made = blend(&b, Blend::Round, &picks, &vec![r; n], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: the floor does not round: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{case}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        assert_eq!(
+            b.counts().unwrap(),
+            [11 + split + n, 24 + 3 * split + 2 * n, 16 + 2 * split + n],
+            "{case}: after"
+        );
+        let (_, brep) = kernel_copy(&b);
+        let mut kinds: Vec<&str> = made
+            .made
+            .iter()
+            .map(|&f| surface_kind_name(brep.face(brep.face_list()[f]).unwrap().surface.as_ref().unwrap()))
+            .collect();
+        kinds.sort_unstable();
+        let mut want = vec!["cone"; 3];
+        want.extend(vec!["torus"; n - 3]);
+        want.sort_unstable();
+        assert_eq!(kinds, want, "{case}: the rounds' surfaces");
+        added.push(b.volume(1e-10).unwrap() - before);
+    }
+    for (i, a) in added.iter().enumerate() {
+        assert!(
+            (a - added[0]).abs() <= bound,
+            "case {i} added {a}, the first case {}",
+            added[0]
+        );
+    }
+}
