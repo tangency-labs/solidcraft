@@ -867,6 +867,36 @@ fn queue_cancellation_and_replacement_keep_the_last_successful_image() {
 }
 
 #[test]
+fn replacement_reports_cancelled_jobs_and_export_explains_cancellation() {
+    let (mut s, host) = session();
+    let good = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job":good})).unwrap();
+    let a = start(&mut s);
+    let b = start(&mut s);
+    let replacement = s.execute("render.start", &json!({"settings":{"width":16,"height":16},"replace":true})).unwrap();
+    assert_eq!(replacement["replaced"], json!([a, b]));
+    let path = std::env::temp_dir().join(format!("solidcraft-replaced-job-{}-{}.png", std::process::id(), good.session));
+    s.execute("render.export", &json!({"job":good,"path":path})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for id in [a, b] {
+        let status = s.execute("render.status", &json!({"job":id})).unwrap();
+        assert_eq!(status["progress"]["phase"], "cancelled");
+        let error = s.execute("render.export", &json!({"job":id,"path":path,"overwrite":true})).unwrap_err().to_string();
+        assert!(error.contains("Cancelled"), "{error}");
+        assert!(error.contains("replaced by a new render"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let unknown = JobId { serial: u64::MAX, ..a };
+    let error = s.execute("render.export", &json!({"job":unknown,"path":path,"overwrite":true})).unwrap_err().to_string();
+    assert!(error.contains("UnknownJob"), "{error}");
+    let foreign = JobId { session: a.session + 1, ..a };
+    let error = s.execute("render.export", &json!({"job":foreign,"path":path,"overwrite":true})).unwrap_err().to_string();
+    assert!(error.contains("WrongOwner"), "{error}");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn unsupported_intent_is_rejected_and_export_preserves_existing_files() {
     let (mut s, host) = session();
     for params in [
