@@ -4835,8 +4835,8 @@ pub struct Feature {
     /// first (`Ribs (4)`), or get `BodyN` when there is none (or see `shell_piece_order`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_names: Vec<String>,
-    /// Explicit requests replaced by numbered pins, indexed like `body_names`.
-    /// An empty slot has no recorded request; explicit user names never create provenance.
+    /// Explicit user requests, indexed like `body_names`, independent of evaluated pins.
+    /// An empty slot has no recorded request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_body_names: Vec<String>,
     /// Parameter names of the feature's inputs (see `FeatureKind::inputs`), e.g. `d3`.
@@ -4918,10 +4918,13 @@ pub struct Feature {
 }
 
 impl Feature {
-    /// Forget a pin's prior request when its body is explicitly renamed.
-    pub fn clear_requested_body_name(&mut self, slot: usize) {
+    /// Record an explicit rename; an empty name clears the request.
+    pub fn set_requested_body_name(&mut self, slot: usize, name: &str) {
+        if !name.is_empty() && self.requested_body_names.len() <= slot {
+            self.requested_body_names.resize(slot + 1, String::new());
+        }
         if let Some(request) = self.requested_body_names.get_mut(slot) {
-            request.clear();
+            *request = name.to_string();
         }
         while self.requested_body_names.last().is_some_and(String::is_empty) {
             self.requested_body_names.pop();

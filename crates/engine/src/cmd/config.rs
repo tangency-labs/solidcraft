@@ -876,7 +876,7 @@ mod tests {
         run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
         run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
         run(&mut s, "config.row", json!({"name": "Variant", "values": {"suppress:First": false, "suppress:Second": false}}));
-        assert!(s.model.state().body("Body1").is_some());
+        assert!(s.model.state().body("Nut").is_some());
         run(&mut s, "config.row", json!({"name": "Variant", "values": {"suppress:First": true, "suppress:Second": false}}));
         assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Nut"]);
         assert!(s.model.state().body("Nut").is_some());
@@ -922,7 +922,7 @@ mod tests {
         run(&mut s, "config.activate", json!({"row": "Second only"}));
         let second = s.doc.features.iter().find(|f| f.name == "Second").unwrap();
         assert_eq!(second.body_names, vec!["Nut (2)"]);
-        assert!(second.requested_body_names.is_empty());
+        assert_eq!(second.requested_body_names, vec!["Nut (2)"]);
         assert!(s.model.state().body("Nut (2)").is_some());
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
         let bore = s.doc.features.iter().find(|f| f.name == "Bore").unwrap();
@@ -952,20 +952,20 @@ mod tests {
         run(&mut s, "config.activate", json!({"row": "Second only"}));
         let second = s.doc.features.iter().find(|f| f.name == "Second").unwrap();
         assert_eq!(second.body_names, vec!["Nut"]);
-        assert!(second.requested_body_names.is_empty());
+        assert_eq!(second.requested_body_names, vec!["Nut"]);
         assert!(s.model.state().body("Nut").is_some());
         assert!(s.model.state().body("Body1").is_none());
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
     }
 
     #[test]
-    fn explicit_body_name_changes_clear_a_recorded_pin_request() {
+    fn explicit_body_name_changes_update_a_recorded_request() {
         for (command, params) in [
             ("body.rename", json!({"body": "Body1", "name": "Chosen"})),
             ("timeline.edit", json!({"feature": "Second", "set": {"body_names": ["Nut (2)"]}})),
             (
                 "timeline.redefine",
-                json!({"feature": "Second", "params": {"body_name": "Nut (2)", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}}),
+                json!({"feature": "Second", "command": "solid.box", "params": {"body_name": "Nut (2)", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}}),
             ),
         ] {
             let mut s = Session::default();
@@ -977,7 +977,11 @@ mod tests {
             );
             assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().requested_body_names, vec!["Nut"]);
             run(&mut s, command, params);
-            assert!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().requested_body_names.is_empty(), "{command}");
+            assert_eq!(
+                s.doc.features.iter().find(|f| f.name == "Second").unwrap().requested_body_names,
+                vec![if command == "body.rename" { "Chosen" } else { "Nut (2)" }],
+                "{command}"
+            );
             run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
             run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
             run(&mut s, "config.row", json!({"name": "Second only", "values": {"suppress:First": true, "suppress:Second": false}}));

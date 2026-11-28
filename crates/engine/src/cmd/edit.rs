@@ -1821,7 +1821,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
     if set.get("body_names").is_some() {
-        nf.requested_body_names.clear();
+        nf.requested_body_names = nf.body_names.clone();
+        while nf.requested_body_names.last().is_some_and(String::is_empty) {
+            nf.requested_body_names.pop();
+        }
     }
     // An older script's `coped_butt` is Butt with the frame's Coped ticked, as `frame.member` reads it. A corner's
     // member of this frame itself is saved without the name; another frame's is refused.
@@ -3801,7 +3804,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.suppressed = old.suppressed;
         if params.get("body_name").is_some() || params.get("body_names").is_some() {
             slot.body_names = new.body_names.clone();
-            slot.requested_body_names.clear();
+            slot.requested_body_names = new.requested_body_names.clone();
         }
         if let Some((names, _)) = cap_names {
             slot.body_names = names;
