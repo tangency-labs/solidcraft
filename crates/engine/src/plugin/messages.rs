@@ -7,6 +7,18 @@ use craft_plugin::HostError;
 /// The `plugin_error.*` messages and their English text.
 pub const MESSAGES: &[(&str, &str)] = &[
     (
+        "plugin_error.memory_request_stopped",
+        "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    ),
+    (
+        "plugin_error.fuel_request_stopped",
+        "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    ),
+    (
+        "plugin_error.deadline_request_stopped",
+        "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
+    ),
+    (
         "plugin_error.deadline_stopped",
         "This plugin used all {allowed} ms of guest time allowed.{request} Raise Preferences › Plugins › Max plugin guest time (ms).",
     ),
@@ -162,6 +174,23 @@ impl PluginFailure {
                 };
                 if let Some(key) = key {
                     let requested = self.requested_limits.as_ref().and_then(|limits| limits.get(limit)).and_then(serde_json::Value::as_u64);
+                    // Exhaustion reports the effective budget. A request at or below it must
+                    // itself be raised; raising only the host ceiling cannot help (including ties).
+                    let defaults = craft_plugin::Limits::default();
+                    let effective_request = requested.unwrap_or(match limit.as_str() {
+                        "fuel" => defaults.fuel,
+                        "memory_mib" => defaults.memory_mib as u64,
+                        _ => defaults.deadline_ms,
+                    });
+                    let key = if effective_request <= *allowed {
+                        match limit.as_str() {
+                            "fuel" => "plugin_error.fuel_request_stopped",
+                            "memory_mib" => "plugin_error.memory_request_stopped",
+                            _ => "plugin_error.deadline_request_stopped",
+                        }
+                    } else {
+                        key
+                    };
                     let request = requested.map_or_else(String::new, |value| say("plugin_error.limit_request", &[("requested", &grouped(value))]));
                     say(key, &[("allowed", &grouped(*allowed)), ("request", &request)])
                 } else {

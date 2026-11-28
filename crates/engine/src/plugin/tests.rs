@@ -1023,8 +1023,28 @@ fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
         let text = failure.text();
         let budget = if allowed == 5000 { "5,000".into() } else { allowed.to_string() };
         assert!(text.contains(&format!("all {budget} ms of guest time")), "{text}");
-        assert!(text.contains("Preferences › Plugins › Max plugin guest time (ms)"), "{text}");
+        assert_eq!(text.contains("Preferences › Plugins › Max plugin guest time (ms)"), allowed < 5000, "{text}");
         assert!(!text.contains("It asks for"), "{text}");
+    }
+}
+
+#[test]
+fn limit_stop_advice_identifies_the_budget_that_must_change() {
+    for limit in ["fuel", "memory_mib", "deadline_ms"] {
+        for requested in [50, 100, 150] {
+            let failure = PluginFailure {
+                requested_limits: Some(json!({(limit): requested})),
+                plugin: "Sample".into(),
+                file: None,
+                exporting: false,
+                error: HostError::Exhausted { limit: limit.into(), allowed: 100 },
+            };
+            let text = failure.text();
+            assert_eq!(text.contains("Ask the plugin author"), requested <= 100, "{text}");
+            assert_eq!(text.contains("runtime.limits"), requested <= 100, "{text}");
+            assert_eq!(text.contains("reinstall the plugin and approve the new request"), requested <= 100, "{text}");
+            assert_eq!(text.contains("Preferences"), requested > 100, "{text}");
+        }
     }
 }
 
@@ -1097,11 +1117,11 @@ mod native {
             }
             .text();
             assert!(failure.contains("all 100,000,000,000 fuel allowed"), "{failure}");
-            assert!(failure.contains("Preferences › Plugins › Max plugin fuel"), "{failure}");
+            assert_eq!(failure.contains("Preferences › Plugins › Max plugin fuel"), explicit, "{failure}");
             assert_eq!(failure.contains("It asks for 670,960,576,380"), explicit, "{failure}");
             assert_eq!(failure.contains("It asks for"), explicit, "{failure}");
         }
-        std::fs::remove_dir_all(fixture.0).unwrap();
+        std::fs::remove_dir_all(&fixture.0).unwrap();
     }
 
     /// An entry asks `plugin.preview` whether it runs as a dialog's live preview (#22297): true in
@@ -1761,7 +1781,7 @@ mod native {
 
     #[test]
     fn workspace_hooks_stop_at_the_fuel_and_memory_caps() {
-        for (code, diagnostic) in [("(loop $forever br $forever)", "1000000 fuel"), ("i32.const 10000 memory.grow drop", "32 MiB")] {
+        for (code, diagnostic) in [("(loop $forever br $forever)", "1,000,000 fuel"), ("i32.const 10000 memory.grow drop", "32 MiB")] {
             let f = workspace_fixture_running("document.inspect", "{}", code);
             let mut session = Session::default();
             let before = session.doc.clone();
@@ -1909,7 +1929,7 @@ mod native {
             ("call $box i32.const 8 i32.const 1 i32.store", "entry result is not JSON"),
             (
                 "call $box (loop $forever br $forever)",
-                "Sample: This plugin used all 100,000 fuel allowed. It asks for 100,000. Raise Preferences › Plugins › Max plugin fuel, or approve its request when you install it.",
+                "Sample: This plugin used all 100,000 fuel allowed. It asks for 100,000. Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
             ),
             ("call $box i32.const 10000 memory.grow drop", "Sample: This plugin needed more than the 1 MiB of memory allowed. It asks for 1."),
             ("call $box i32.const -1 i32.load drop", "trap=MemoryOutOfBounds"),
@@ -5232,7 +5252,8 @@ mod exporters {
                 assert!(failure.contains(says), "{slot}: {failure}");
                 assert!(failure.starts_with(&format!("Sample Exporter could not export {name}:")), "{failure}");
                 if slot == "loop" {
-                    assert!(failure.contains("Preferences › Plugins › Max plugin fuel"), "{failure}");
+                    assert!(failure.contains("runtime.limits"), "{failure}");
+                    assert!(!failure.contains("Preferences"), "{failure}");
                 }
             }
         }
