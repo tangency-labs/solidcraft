@@ -83,6 +83,8 @@ use crate::surface::surface::Surface;
 use crate::topology::brep::p8::{self, FaceBuildEnv};
 use crate::topology::{Brep, FaceId};
 
+mod overlap;
+
 const OP: &str = "sweep::screw::screw_sweep";
 
 /// The most spans a screw sweep's walls take in all (`SMLIB_SCREW_MAX_STATIONS`).
