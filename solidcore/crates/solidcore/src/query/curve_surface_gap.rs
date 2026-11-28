@@ -4006,7 +4006,7 @@ fn binomial(n: usize, k: usize) -> Option<f64> {
 
 /// The Bernstein coefficients over `[0, 1]` of the product of two polynomials given by
 /// theirs, enclosed: `c_m = Σ_{i+k=m} C(a, i) C(b, k) / C(a + b, m) x_i y_k`.
-fn bernstein_product(x: &[Ivl], y: &[Ivl]) -> Option<Vec<Ivl>> {
+pub(super) fn bernstein_product(x: &[Ivl], y: &[Ivl]) -> Option<Vec<Ivl>> {
     let (a, b) = (x.len().checked_sub(1)?, y.len().checked_sub(1)?);
     let mut out = vec![Ivl::from(0.0); a + b + 1];
     for (i, &xi) in x.iter().enumerate() {
@@ -4283,8 +4283,9 @@ fn bisected_surface_gap_bound(
     }))
 }
 
-/// Not upstream (tangency-labs/solidcraft#23213): whether `cn` over `[lo, hi]` is straight
-/// ([`straight_over`]: a line, of whatever degree its B-spline has) and `surface`'s net is of
+/// Not upstream (tangency-labs/solidcraft#23213): whether `cn` over `[lo, hi]` is one
+/// polynomial span (no knot inside the range) and straight there ([`straight_over`]: a line,
+/// of whatever degree its B-spline has) and `surface`'s net is of
 /// degree 1 in `u` or in `v`: a ruled net, each of whose iso lines in that direction is a
 /// straight segment (a plane's, a cylinder's or a cone's rulings, an extrusion's). There
 /// [`bisected_surface_gap_bound`] first takes the one piece between the curve's ends
@@ -4310,7 +4311,10 @@ fn line_on_ruled_net(
     lo: f64,
     hi: f64,
 ) -> Result<bool> {
-    if !straight_over(cn, lo, hi) {
+    // (one polynomial span only: across an interior knot the curve's speed along the line may
+    // jump, which the one piece's second-order term does not see; such a curve is bisected,
+    // cut at its knots, as before)
+    if !kinks(cn, lo, hi).is_empty() || !straight_over(cn, lo, hi) {
         return Ok(false);
     }
     Ok(NetSurface::of(k, surface, &[])?.is_some_and(|s| s.net.p == 1 || s.net.q == 1))
@@ -8564,6 +8568,35 @@ mod tests {
         }
         // two cylinder walls and two plane walls of four edges each, two caps of four
         assert_eq!(checked, (8, 16), "edge-face pairs on cylinders and planes");
+    }
+
+    /// tangency-labs/solidcraft#23213: a straight degree-1 curve with a knot inside its range, its speed
+    /// along the line jumping there, is not taken as one piece by the ruled-net bound (the
+    /// piece's second-order term would not see the jump): it is bisected, cut at the knot, and
+    /// the same line as one span is taken.
+    #[test]
+    fn a_line_with_an_interior_knot_is_not_one_ruled_piece() {
+        let (k, b, caps) = cap_circles();
+        let (f, _, _) = caps.first().unwrap();
+        let surface = b.face(*f).unwrap().surface.clone().unwrap();
+        let cn = |pw: Vec<f64>, u: Vec<f64>| NurbsCurve {
+            p: 1,
+            n: pw.len() / 4,
+            u,
+            pw,
+        };
+        // along x on the cap's plane (z = 0 or 50), its speed jumping at t = 0.5
+        let z = surface.evaluate_point(&k, Point2::new(0.5, 0.5)).unwrap().z;
+        let kinked = cn(
+            vec![0.0, 0.0, z, 1.0, 1.0, 0.0, z, 1.0, 10.0, 0.0, z, 1.0],
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        );
+        assert!(!line_on_ruled_net(&k, &surface, &kinked, 0.0, 1.0).unwrap());
+        let span = cn(
+            vec![0.0, 0.0, z, 1.0, 10.0, 0.0, z, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        assert!(line_on_ruled_net(&k, &surface, &span, 0.0, 1.0).unwrap());
     }
 
     /// `cn` rebuilt as a B-spline with each control point moved by `dz` along z.

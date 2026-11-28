@@ -331,31 +331,6 @@ fn formula_rounding(frame: [&[Ivl; 3]; 4], r0: f64, t: f64, big: f64, v: f64) ->
 /// The most degree [`cone_curve_gap_bound`] takes a Bézier piece of.
 const CURVE_MAX_DEGREE: usize = 8;
 
-/// `n choose k`, exact for the degrees [`cone_curve_gap_bound`] takes.
-fn binomial(n: usize, k: usize) -> f64 {
-    (0..k).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
-}
-
-/// The Bernstein coefficients (degree `2p`) of the product of two polynomials given by their
-/// Bernstein coefficients of degree `p` (Farouki and Rajan, "Algorithms for polynomials in
-/// Bernstein form", 1988): `(fg)_k = Σ_{i+j=k} C(p,i) C(p,j) / C(2p,k) f_i g_j`, enclosed.
-fn bernstein_product(f: &[Ivl], g: &[Ivl]) -> Vec<Ivl> {
-    let p = f.len().saturating_sub(1);
-    (0..=2 * p)
-        .map(|k| {
-            let mut sum = zero();
-            for (i, &fi) in f.iter().enumerate() {
-                let Some(j) = k.checked_sub(i) else { continue };
-                let Some(&gj) = g.get(j) else { continue };
-                let c = Ivl::from(binomial(p, i)) * Ivl::from(binomial(p, j))
-                    / Ivl::from(binomial(2 * p, k));
-                sum = sum + c * fi * gj;
-            }
-            sum
-        })
-        .collect()
-}
-
 /// Not upstream (tangency-labs/solidcraft#23213): a proved bound on the distance from every
 /// point of the curve `cn` over `range` to the cone (or cylinder) `cone` over its STEP domain,
 /// in closed form, for a curve that is one rational Bézier piece of positive weights: the
@@ -372,7 +347,8 @@ fn bernstein_product(f: &[Ivl], g: &[Ivl]) -> Vec<Ivl> {
 ///
 /// `|ρ − R(v)| = |N| / (W² (ρ + R(v)))`, `N = c_x² + c_y² − (R0 W + t c_z)²`,
 ///
-/// a polynomial of degree `2p` in Bernstein form ([`bernstein_product`]), as `W²` is with positive
+/// a polynomial of degree `2p` in Bernstein form ([`super::bernstein_product`]; Farouki and
+/// Rajan, "Algorithms for polynomials in Bernstein form", 1988, for the products), as `W²` is with positive
 /// coefficients: `M = N / W² = ρ² − R²` is then a convex combination of the ratios `N_k / (W²)_k`
 /// and lies in their hull (the convex hull property of the Bernstein form; Garloff, Interval
 /// Computations 1993). `ρ + R(v) ≥ R_min + √(R_min² + M_lo)` over the heights `v`, each a convex
@@ -400,8 +376,17 @@ pub(super) fn cone_curve_gap_bound(
     if !(lo.is_finite() && hi.is_finite() && lo < hi) || p == 0 || p > CURVE_MAX_DEGREE {
         return None;
     }
-    // one Bézier piece holding the range
+    // one Bézier piece holding the range: p + 1 points over clamped knots (the first p + 1 and
+    // the last p + 1 equal), so the control points are its Bernstein coefficients
     if cn.n != p + 1 {
+        return None;
+    }
+    let (Some(start), Some(end)) = (cn.u.get(..=p), cn.u.get(p + 1..)) else {
+        return None;
+    };
+    let clamped =
+        |k: &[f64]| k.len() == p + 1 && k.windows(2).all(|w| matches!(w, [a, b] if a == b));
+    if !(clamped(start) && clamped(end)) {
         return None;
     }
     let (Some(&d0), Some(&d1)) = (cn.u.get(p), cn.u.get(cn.n)) else {
@@ -523,13 +508,13 @@ pub(super) fn cone_curve_gap_bound(
         .zip(&cz)
         .map(|(&wi, &zi)| r0v * wi + tv * zi)
         .collect();
-    let xx = bernstein_product(&cx, &cx);
-    let yy = bernstein_product(&cy, &cy);
-    let rr = bernstein_product(&rw, &rw);
+    let xx = super::bernstein_product(&cx, &cx)?;
+    let yy = super::bernstein_product(&cy, &cy)?;
+    let rr = super::bernstein_product(&rw, &rw)?;
     // M = N / W² = ρ² − R², within the hull of the coefficient ratios N_k / (W²)_k (a
     // rational Bézier function of positive denominator coefficients is a convex combination of
     // them); then |ρ − R| = |M| / (ρ + R), ρ ≥ √(R_min² + M_lo)
-    let ww = bernstein_product(&w, &w);
+    let ww = super::bernstein_product(&w, &w)?;
     let mut m = None::<Ivl>;
     for (((&a, &b), &c), &d) in xx.iter().zip(&yy).zip(&rr).zip(&ww) {
         if d.lo.is_nan() || d.lo <= 0.0 {
@@ -2032,5 +2017,37 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 24, "{checked} partial cones checked");
+    }
+
+    /// tangency-labs/solidcraft#23213: a piece of `p + 1` points whose knots are not clamped is not the
+    /// Bézier piece its control points would make, so it gets no closed-form bound.
+    #[test]
+    fn an_unclamped_piece_gets_no_closed_form_bound() {
+        use crate::surface::surface::SurfaceKind;
+        let k = Kernel::default();
+        let (name, s, _, _) = cones(&k)
+            .into_iter()
+            .find(|(_, s, _, _)| {
+                matches!(s.kind(), SurfaceKind::Cone(c)
+                    if c.rev.anal_uv_domain.u_interval().length() < 360.0)
+            })
+            .unwrap();
+        let SurfaceKind::Cone(c) = s.kind() else {
+            panic!("{name}: not a cone");
+        };
+        let a0 = c.rev.anal_uv_domain.u_interval().min();
+        let r = c.base_radius + c.tan_semi_angle() * 1.5;
+        let clamped = arc(r, 1.5, a0 + 5.0, a0 + 60.0);
+        assert!(
+            super::cone_curve_gap_bound(c, &clamped, [0.0, 1.0]).is_some(),
+            "{name}"
+        );
+        let mut open = clamped.clone();
+        open.u = vec![0.0, 0.1, 0.2, 0.8, 0.9, 1.0];
+        assert_eq!(
+            super::cone_curve_gap_bound(c, &open, [0.2, 0.8]),
+            None,
+            "{name}"
+        );
     }
 }
