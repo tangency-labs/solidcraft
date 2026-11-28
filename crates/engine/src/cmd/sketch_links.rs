@@ -51,8 +51,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "sketch?: id|name (default: every sketch with links); capture?: bool (first capture the uncaptured moves of the placements \
          the links read); files?: bool (first update linked designs, one component at a time: a component whose file cannot be read \
-         keeps its bodies and is reported unavailable). Reads each link where its source is now, solves and stores the sketch, \
-         rebuilds what follows. Reports each link changed, unchanged, frozen or lost, and the features that failed (ok: false)",
+         keeps its bodies and is reported unavailable). Reads each link's source as it is now (a link to another part's sketch, to a root body or to a \
+         body of a part placed once keeps the placement it was drawn in), solves and stores the sketch, rebuilds what follows. Reports each link changed, unchanged, frozen or lost, and the features that failed (ok: false)",
     ),
     CommandSpec::new("sketch.freeze_link", "Freeze Link", crate::checked!("sketch.freeze_link", freeze_link))
         .icon("ground")
