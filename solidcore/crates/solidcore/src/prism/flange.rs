@@ -29,6 +29,7 @@
 use std::f64::consts::TAU;
 
 use super::profile::{Region2, Seg2};
+use crate::math::det;
 use crate::math::{Point2, Vec2};
 
 /// How near a point is to the zone's edge line to lie on it (mm).
@@ -84,8 +85,8 @@ impl Bend {
 /// The point of the unit circle about the origin at `theta` in the bend's frame, as an angle in the
 /// plane.
 fn plane_angle(b: &Bend, theta: f64) -> f64 {
-    let v = b.u * theta.cos() + b.n * theta.sin();
-    v.y.atan2(v.x)
+    let v = b.u * det::cos(theta) + b.n * det::sin(theta);
+    det::atan2(v.y, v.x)
 }
 
 fn on_arc(ang: f64, start: f64, sweep: f64) -> bool {
@@ -227,12 +228,12 @@ pub fn flange_standing(
                 // Where it can be lowest: its ends, its lowest point, and where it crosses each
                 // stretch's ends; each with the way the arc runs on from it when it is an end.
                 let into = |ang: f64, forward: bool| {
-                    let t = Vec2::new(-ang.sin(), ang.cos())
+                    let t = Vec2::new(-det::sin(ang), det::cos(ang))
                         * (sweep.signum() * if forward { 1.0 } else { -1.0 });
                     t.dot(u)
                 };
                 for (ang, forward) in [(from, true), (from + sweep, false)] {
-                    let p = center + Vec2::new(ang.cos(), ang.sin()) * radius;
+                    let p = center + Vec2::new(det::cos(ang), det::sin(ang)) * radius;
                     let (s, t) = (bend.along(p), bend.above(p));
                     for &(x, y) in &stands {
                         if (t > ON_EDGE && s >= x - ON_EDGE && s <= y + ON_EDGE)
@@ -242,24 +243,24 @@ pub fn flange_standing(
                         }
                     }
                 }
-                let mut angles = vec![(-n.y).atan2(-n.x)];
+                let mut angles = vec![det::atan2(-n.y, -n.x)];
                 for &(x, y) in &stands {
                     for s in [x, y] {
                         let cos = (s - cs) / radius;
                         if cos.abs() <= 1.0 {
                             let sin = (1.0 - cos * cos).sqrt();
-                            angles.push(plane_angle(&bend, sin.atan2(cos)));
-                            angles.push(plane_angle(&bend, (-sin).atan2(cos)));
+                            angles.push(plane_angle(&bend, det::atan2(sin, cos)));
+                            angles.push(plane_angle(&bend, det::atan2(-sin, cos)));
                         }
                     }
                 }
-                let ends =
-                    [from, from + sweep].map(|a| center + Vec2::new(a.cos(), a.sin()) * radius);
+                let ends = [from, from + sweep]
+                    .map(|a| center + Vec2::new(det::cos(a), det::sin(a)) * radius);
                 for ang in angles {
                     if !on_arc(ang, from, sweep) {
                         continue;
                     }
-                    let p = center + Vec2::new(ang.cos(), ang.sin()) * radius;
+                    let p = center + Vec2::new(det::cos(ang), det::sin(ang)) * radius;
                     // An end of the arc was read above, with the way the arc runs on from it:
                     // only an end that runs on over the stretch counts, not one that touches it
                     // from outside.
