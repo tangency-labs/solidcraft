@@ -2270,7 +2270,9 @@ pub(crate) fn curve_surface_gap_bound_within(
 /// Not upstream (#20373): [`plane_gap_bound`] of the curve data `cn` over `range` against the
 /// net of `surface`, for a plane or a B-spline surface (whose net is the surface, as
 /// [`NetSurface::of`] takes it) whose net agrees with the surface at its four corners. `None`
-/// for other kinds, a net that is not bilinear, and where [`plane_gap_bound`] gives none.
+/// for other kinds, a net that is not bilinear, and where [`plane_gap_bound`] gives none. A cone
+/// or cylinder takes [`cone_residual::cone_curve_gap_bound`] instead (its STEP domain for the
+/// box).
 ///
 /// It bounds the distance to the surface over its whole parameter box (the net's), not over
 /// the face's `uv_domain`. That is sound: it is the quantity [`curve_face_gap_bound_within`]
@@ -2289,6 +2291,10 @@ fn plane_face_gap_bound(
     range: [f64; 2],
 ) -> Result<Option<f64>> {
     use crate::surface::surface::SurfaceKind;
+    // (not upstream, tangency-labs/solidcraft#23213: a cone's or cylinder's in closed form)
+    if let SurfaceKind::Cone(cone) = surface.kind() {
+        return Ok(cone_residual::cone_curve_gap_bound(cone, cn, range));
+    }
     if !matches!(
         surface.kind(),
         SurfaceKind::Plane(_) | SurfaceKind::BSpline(_)
@@ -4055,7 +4061,7 @@ fn binomial(n: usize, k: usize) -> Option<f64> {
 
 /// The Bernstein coefficients over `[0, 1]` of the product of two polynomials given by
 /// theirs, enclosed: `c_m = Σ_{i+k=m} C(a, i) C(b, k) / C(a + b, m) x_i y_k`.
-fn bernstein_product(x: &[Ivl], y: &[Ivl]) -> Option<Vec<Ivl>> {
+pub(super) fn bernstein_product(x: &[Ivl], y: &[Ivl]) -> Option<Vec<Ivl>> {
     let (a, b) = (x.len().checked_sub(1)?, y.len().checked_sub(1)?);
     let mut out = vec![Ivl::from(0.0); a + b + 1];
     for (i, &xi) in x.iter().enumerate() {
@@ -4192,6 +4198,20 @@ fn bisected_surface_gap_bound(
         let drop = ignored(surface.drop_point::<NoObject>(k, point, domain, &opts))?;
         Ok(drop.filter(|d| d.success).map(|d| d.result_uv))
     };
+    // (not upstream, tangency-labs/solidcraft#23213) a straight curve on a ruled net is bounded
+    // by one piece between its ends' nearest points first, as the plane bound is taken first
+    // ([`ruled_line_gap_bound`]): taken where it is within `enough`, else the bisection below
+    // (only where the caller asks whether it is within a finite `enough`, as for the plane bound)
+    if enough.is_finite() && line_on_ruled_net(k, surface, &cn, lo, hi)? {
+        if let (Some(a), Some(b)) = (drop_at(lo, None)?, drop_at(hi, None)?) {
+            if let Some(g) = ruled_line_gap_bound(k, surface, &cn, [lo, hi], [a, b])? {
+                if g <= enough && g <= over {
+                    pieces.set(pieces.get() + 1);
+                    return Ok(Some(g));
+                }
+            }
+        }
+    }
     // The first pieces' ends: equally spaced, and every kink of the curve, so no first piece
     // has a corner inside it ([`certified_gap`]); their nearest points are followed from the
     // middle out to each end, each drop started from its neighbour's ([`correspondence`]).
@@ -4352,6 +4372,121 @@ fn bisected_surface_gap_bound(
     } else {
         bound
     }))
+}
+
+/// Not upstream (tangency-labs/solidcraft#23213): whether `cn` over `[lo, hi]` is one
+/// polynomial span (no knot inside the range) and straight there ([`straight_over`]: a line,
+/// of whatever degree its B-spline has) and `surface`'s net is of
+/// degree 1 in `u` or in `v`: a ruled net, each of whose iso lines in that direction is a
+/// straight segment (a plane's, a cylinder's or a cone's rulings, an extrusion's). There
+/// [`bisected_surface_gap_bound`] first takes the one piece between the curve's ends
+/// ([`ruled_line_gap_bound`]). Only whether that is tried depends on it, never the bound's
+/// soundness: `dist(C, S) <= |C - S(W)|` for any `W`.
+///
+/// For a line lying along a ruling, its ends' nearest points `(u, v0)` and `(u, v1)` are on
+/// that ruling and the straight map between them runs along it: `S(W)` is then the ruling
+/// itself (the net's points along a degree-1 direction are affine in its parameter where the
+/// two rows' weights agree), `g = C - S(W)` is linear where the line's parameter is (its
+/// control points evenly spaced, as a line's B-spline has them), its second derivative
+/// vanishes up to rounding, and the one piece is bounded by its ends. The bisection's start
+/// (thirty-two pieces, each end's nearest point dropped) costs thirty-three drops and as many
+/// piece bounds on an edge whose bound already holds from its two ends.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn line_on_ruled_net(
+    k: &Kernel,
+    surface: &Surface,
+    cn: &NurbsCurve,
+    lo: f64,
+    hi: f64,
+) -> Result<bool> {
+    // (one polynomial span only: no knot strictly inside the range, of any multiplicity, since
+    // across one the curve's derivatives may jump, which the one piece's second-order term does
+    // not see; such a curve is bisected as before)
+    if cn.u.iter().any(|&x| lo < x && x < hi) || !straight_over(cn, lo, hi) {
+        return Ok(false);
+    }
+    Ok(NetSurface::of(k, surface, &[])?.is_some_and(|s| s.net.p == 1 || s.net.q == 1))
+}
+
+/// Not upstream (tangency-labs/solidcraft#23213): the bound of the one piece `range` of the
+/// curve data `cn` against `surface`'s net, matched to it by the straight map between the
+/// nearest points `feet` of its ends ([`surface_piece`]: the larger end value plus the
+/// second-order term), with the net's own distance to the surface added
+/// ([`bisection_residual`]), rounded up: the bisection's bound of that piece, so proved as it
+/// is. For a straight curve along a ruling of a ruled net ([`line_on_ruled_net`]) the second
+/// term vanishes up to rounding and the bound is the ends'. `None` where the net or a piece
+/// enclosure is not had.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn ruled_line_gap_bound(
+    k: &Kernel,
+    surface: &Surface,
+    cn: &NurbsCurve,
+    range: [f64; 2],
+    feet: [Point2; 2],
+) -> Result<Option<f64>> {
+    let [lo, hi] = range;
+    let Some(net) = NetSurface::of(k, surface, &feet)? else {
+        return Ok(None);
+    };
+    let piece = match surface_piece(cn, range, &net, feet, lo, hi) {
+        Ok(Some(p)) => p,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let Some(to_surface) = bisection_residual(k, surface, &net, None)? else {
+        return Ok(None);
+    };
+    let bound = (Ivl::from(piece.ends) + Ivl::from(piece.with_slack) + Ivl::from(to_surface)).hi;
+    Ok(bound.is_finite().then_some(bound))
+}
+
+/// Not upstream (tangency-labs/solidcraft#23213): whether the control points of `cn` whose
+/// basis functions may not vanish in `[lo, hi]` have one weight and lie on the line through
+/// the first and the last of them, each within `1e-9` of that segment's length (the relative
+/// scale [`NetSurface::of`] probes to): the curve is then that line there. A choice of the
+/// bisection's first pieces only ([`line_on_ruled_net`]), so a rounding either way costs time,
+/// never the bound.
+fn straight_over(cn: &NurbsCurve, lo: f64, hi: f64) -> bool {
+    let mut points: Vec<[f64; 4]> = Vec::new();
+    for i in 0..cn.n {
+        let (Some(&a), Some(&b)) = (cn.u.get(i), cn.u.get(i + cn.p + 1)) else {
+            return false;
+        };
+        if !(a <= hi && b >= lo) {
+            continue;
+        }
+        let Some(s) = cn.pw.get(4 * i..4 * i + 4) else {
+            return false;
+        };
+        let (Some(&x), Some(&y), Some(&z), Some(&w)) = (s.first(), s.get(1), s.get(2), s.get(3))
+        else {
+            return false;
+        };
+        points.push([x, y, z, w]);
+    }
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let w = first[3];
+    if !(w.is_finite() && w > 0.0) || points.iter().any(|q| q[3] != w) {
+        return false;
+    }
+    let at = |q: [f64; 4]| crate::math::Vec3::new(q[0] / w, q[1] / w, q[2] / w);
+    let (a, b) = (at(first), at(last));
+    let along = b - a;
+    let length = along.length();
+    if !(length.is_finite() && length > 0.0) {
+        return false;
+    }
+    points
+        .iter()
+        .all(|&q| (at(q) - a).cross(along).length() <= 1e-9 * length * length)
 }
 
 /// The correspondence `W` of `curve` over `[lo, hi]` on `surface` (module docs): a cubic
@@ -8543,6 +8678,148 @@ mod tests {
             }
         }
         (k, b, out)
+    }
+
+    /// tangency-labs/solidcraft#23213: the walls of a capped extrusion of a 6 x 4 section whose
+    /// two short sides are arcs (planes and partial cylinders, as SolidCraft runs it with every
+    /// fix on). Every edge of every wall and cap is bounded against each of its faces without
+    /// the bisection: an arc or a ruling on a cylinder in closed form
+    /// ([`cone_residual::cone_curve_gap_bound`]), a line on a plane's border in the one piece
+    /// between its ends ([`ruled_line_gap_bound`]), an arc in a cap by the plane bound. Before,
+    /// the bisection cut the cap arcs on the cylinders into 192 pieces and the plane walls' side
+    /// lines into their 32 first pieces, once for each join the stitch's covers proved.
+    #[test]
+    fn an_extrusion_with_arcs_bounds_its_edges_without_bisecting_them() {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::curve::p2::CurveKind;
+        use crate::curve::ellipse::Ellipse;
+        use crate::math::Vec3;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let (w, h) = (3.0_f64, 2.0_f64);
+        let r = (w * w + h * h).sqrt();
+        let half = det::atan(h / w);
+        let pi = core::f64::consts::PI;
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            Curve::from(
+                crate::primitive::api_curves::create_line_segment(
+                    Point3::new(a.0, a.1, 0.0),
+                    Point3::new(b.0, b.1, 0.0),
+                )
+                .unwrap(),
+            )
+        };
+        let arc = |k: &Kernel, start: f64, end: f64| {
+            let d = ArcDefinition {
+                centre: Point3::ZERO,
+                axis: Vec3::Z,
+                reference: Vec3::X,
+                radius: r,
+                start,
+                end,
+            };
+            Curve::from(Ellipse::arc(k, &d).unwrap())
+        };
+        let profile = [
+            line((-w, -h), (w, -h)),
+            arc(&k, -half, half),
+            line((w, h), (-w, h)),
+            arc(&k, pi - half, pi + half),
+        ];
+        let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+        let b = crate::sweep::api_brep::create_linear_sweep(&mut k, &refs, Vec3::Z, 46.0, true)
+            .unwrap();
+        let mut checked = (0, 0);
+        for e in crate::query::api_queries::get_edges(&b).unwrap() {
+            let rec = b.edge(e).unwrap();
+            let curve = match rec.curve.as_ref().map(Curve::kind) {
+                Some(CurveKind::Line(l)) => l.base_with_nurb().unwrap().into_owned(),
+                Some(CurveKind::Ellipse(el)) => el.base().clone_exact(),
+                Some(CurveKind::BSpline(bs)) => bs.clone_exact(),
+                _ => continue,
+            };
+            let range = [rec.interval.min(), rec.interval.max()];
+            for f in crate::topology::edge::faces(&b, e, None).unwrap() {
+                let on_cylinder = matches!(
+                    b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    crate::surface::surface::SurfaceKind::Cone(_)
+                );
+                let within = [1e-5, f64::INFINITY];
+                let (g, pieces) =
+                    curve_face_gap_bound_within_counted(&k, &b, f, &curve, range, 1e-8, within)
+                        .unwrap();
+                assert!(
+                    g.is_some_and(|g| (0.0..=1e-9).contains(&g)),
+                    "{e:?} on {f:?}: {g:?}"
+                );
+                assert!(pieces <= 1, "{e:?} on {f:?}: {pieces} pieces");
+                if on_cylinder {
+                    checked.0 += 1;
+                } else {
+                    checked.1 += 1;
+                }
+            }
+        }
+        // two cylinder walls and two plane walls of four edges each, two caps of four
+        assert_eq!(checked, (8, 16), "edge-face pairs on cylinders and planes");
+    }
+
+    /// tangency-labs/solidcraft#23213: a straight degree-1 curve with a knot inside its range,
+    /// its speed along the line jumping there, is not taken as one piece by the ruled-net bound (the
+    /// piece's second-order term would not see the jump), nor is a quadratic with a simple
+    /// interior knot, while the same line as one span is; and a curve 1 off the plane at its
+    /// interior knot is bounded by at least 1.
+    #[test]
+    fn a_line_with_an_interior_knot_is_not_one_ruled_piece() {
+        let (k, b, caps) = cap_circles();
+        let (f, _, _) = caps.first().unwrap();
+        let surface = b.face(*f).unwrap().surface.clone().unwrap();
+        let cn = |pw: Vec<f64>, u: Vec<f64>| NurbsCurve {
+            p: 1,
+            n: pw.len() / 4,
+            u,
+            pw,
+        };
+        // along x on the cap's plane (z = 0 or 50), its speed jumping at t = 0.5
+        let z = surface.evaluate_point(&k, Point2::new(0.5, 0.5)).unwrap().z;
+        let kinked = cn(
+            vec![0.0, 0.0, z, 1.0, 1.0, 0.0, z, 1.0, 10.0, 0.0, z, 1.0],
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        );
+        assert!(!line_on_ruled_net(&k, &surface, &kinked, 0.0, 1.0).unwrap());
+        let span = cn(
+            vec![0.0, 0.0, z, 1.0, 10.0, 0.0, z, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        assert!(line_on_ruled_net(&k, &surface, &span, 0.0, 1.0).unwrap());
+        // a simple interior knot of a quadratic (no kink there) counts as well
+        let quadratic = NurbsCurve {
+            p: 2,
+            n: 4,
+            u: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            pw: vec![
+                0.0, 0.0, z, 1.0, 1.0, 0.0, z, 1.0, 4.0, 0.0, z, 1.0, 10.0, 0.0, z, 1.0,
+            ],
+        };
+        assert!(!line_on_ruled_net(&k, &surface, &quadratic, 0.0, 1.0).unwrap());
+        // and a degree-1 curve 1 off the cap's plane at its interior knot is bounded by at
+        // least that gap
+        let lifted = NurbCurve::new(
+            vec![
+                CPoint::new(-2.0, 0.0, z, NOW),
+                CPoint::new(0.0, 0.0, z + 1.0, NOW),
+                CPoint::new(2.0, 0.0, z, NOW),
+            ],
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let lifted = BSplineCurve::from_nurb(lifted, 3, false);
+        let within = [1e-5, f64::INFINITY];
+        let g = curve_face_gap_bound_within(&k, &b, *f, &lifted, [0.0, 1.0], 1e-8, within).unwrap();
+        assert!(g.is_none_or(|g| g >= 1.0), "{g:?}");
     }
 
     /// `cn` rebuilt as a B-spline with each control point moved by `dz` along z.
