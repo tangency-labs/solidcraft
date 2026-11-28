@@ -35,7 +35,56 @@ pub struct Autosaves {
     copy_started: Option<Instant>,
     /// Writes the record off the window thread, the latest last.
     #[cfg(not(target_arch = "wasm32"))]
-    record_writer: Option<(std::sync::mpsc::Sender<recovery::OpenDesigns>, std::thread::JoinHandle<()>)>,
+    record_writer: Option<RecordWriter>,
+}
+
+/// The thread that writes the record of open designs ([`Autosaves::record`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct RecordWriter {
+    send: std::sync::mpsc::Sender<recovery::OpenDesigns>,
+    /// Its last write failed: the record is sent again after [`RECORD_RETRY`].
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The app closed: nothing more is written.
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Ends (disconnects) when the thread does.
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RecordWriter {
+    fn start(dir: PathBuf) -> Option<RecordWriter> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (send, receive) = std::sync::mpsc::channel::<recovery::OpenDesigns>();
+        let (ended, done) = std::sync::mpsc::channel::<()>();
+        let failed = std::sync::Arc::new(AtomicBool::new(false));
+        let closed = std::sync::Arc::new(AtomicBool::new(false));
+        let (failed_w, closed_w) = (failed.clone(), closed.clone());
+        let started = std::thread::Builder::new().name("recovery record".into()).spawn(move || {
+            let _ended = ended;
+            while let Ok(mut open) = receive.recv() {
+                // Only the latest of those waiting matters.
+                while let Ok(newer) = receive.try_recv() {
+                    open = newer;
+                }
+                if closed_w.load(Ordering::SeqCst) {
+                    break;
+                }
+                let written = recovery::record_open_designs(&dir, &open);
+                if let Err(e) = &written {
+                    log::warn!("recovery: open designs not recorded: {e}");
+                }
+                failed_w.store(written.is_err(), Ordering::SeqCst);
+            }
+        });
+        started.ok().map(|_| RecordWriter { send, failed, closed, done })
+    }
+
+    /// The app is closing: no more writes, and a write under way gets [`RECORD_CLOSE_WAIT`] to end.
+    fn close(self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(self.send);
+        let _ = self.done.recv_timeout(RECORD_CLOSE_WAIT);
+    }
 }
 
 /// After a copy fails, copies after every change wait this long (the cadence still runs).
@@ -45,40 +94,49 @@ const COPY_RETRY: Duration = Duration::from_secs(30);
 const COPY_GAP: Duration = Duration::from_millis(200);
 /// A running app rewrites its record at least this often ([`recovery::prune_open_designs`]).
 const RECORD_REFRESH: Duration = Duration::from_secs(86_400);
+/// A record that failed to write is sent again after this long.
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_RETRY: Duration = Duration::from_secs(5);
+/// How long closing waits for a record write under way (a stuck folder must not stall the close).
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 impl Autosaves {
-    /// Record `open`, off the window thread, when it differs from the last record or that is a
-    /// day old.
-    fn record(&mut self, open: recovery::OpenDesigns) {
-        if self.recorded.as_ref().is_some_and(|(last, at)| *last == open && at.elapsed() < RECORD_REFRESH) {
-            return;
+    /// Record `open`, off the window thread, when it differs from the last record, that is a day
+    /// old, or its write failed (again after [`RECORD_RETRY`]). Returns when to look again for a
+    /// retry, if one waits.
+    fn record(&mut self, open: recovery::OpenDesigns) -> Option<Duration> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let failed = self.record_writer.as_ref().is_some_and(|w| w.failed.load(std::sync::atomic::Ordering::SeqCst));
+        #[cfg(target_arch = "wasm32")]
+        let failed = false;
+        if let Some((last, at)) = &self.recorded {
+            let since = at.elapsed();
+            #[cfg(not(target_arch = "wasm32"))]
+            if failed && since < RECORD_RETRY {
+                return Some(RECORD_RETRY - since);
+            }
+            if !failed && *last == open && since < RECORD_REFRESH {
+                return None;
+            }
         }
         self.recorded = Some((open.clone(), Instant::now()));
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.record_writer.is_none() {
-                let (send, receive) = std::sync::mpsc::channel::<recovery::OpenDesigns>();
-                let dir = self.dir.clone();
-                let started = std::thread::Builder::new().name("recovery record".into()).spawn(move || {
-                    while let Ok(mut open) = receive.recv() {
-                        // Only the latest of those waiting matters.
-                        while let Ok(newer) = receive.try_recv() {
-                            open = newer;
-                        }
-                        if let Err(e) = recovery::record_open_designs(&dir, &open) {
-                            log::warn!("recovery: open designs not recorded: {e}");
-                        }
-                    }
-                });
-                self.record_writer = started.ok().map(|thread| (send, thread));
+            if let Some(w) = &self.record_writer {
+                w.failed.store(false, std::sync::atomic::Ordering::SeqCst);
             }
-            if self.record_writer.as_ref().is_some_and(|(writer, _)| writer.send(open.clone()).is_ok()) {
-                return;
+            if self.record_writer.is_none() {
+                self.record_writer = RecordWriter::start(self.dir.clone());
+            }
+            if self.record_writer.as_ref().is_some_and(|w| w.send.send(open.clone()).is_ok()) {
+                return None;
             }
         }
         if let Err(e) = recovery::record_open_designs(&self.dir, &open) {
             log::warn!("recovery: open designs not recorded: {e}");
         }
+        None
     }
 }
 
@@ -179,7 +237,16 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
     }
     if a.keep_current {
         let files = app.docs.background().chain([&app.session]).filter_map(|s| s.path.clone()).collect();
-        a.record(recovery::OpenDesigns { files, behind: behind_count });
+        if let Some(retry) = a.record(recovery::OpenDesigns { files, behind: behind_count, ..Default::default() }) {
+            repaint = Some(repaint.map_or(retry, |r: Duration| r.min(retry)));
+        }
+        // A copy waiting out a failure is tried again when the wait ends, not at the next cadence.
+        if behind_count > 0
+            && let Some(at) = a.copy_failed.filter(|at| at.elapsed() < COPY_RETRY)
+        {
+            let retry = COPY_RETRY.saturating_sub(at.elapsed()).max(MIN_CADENCE_DELAY);
+            repaint = Some(repaint.map_or(retry, |r: Duration| r.min(retry)));
+        }
     }
     if let Some(e) = error {
         let msg = format!("autosave failed: {e}");
@@ -250,9 +317,8 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
     if a.keep_current {
         // The record writer ends first, so nothing it still had to write brings the record back.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((writer, thread)) = a.record_writer.take() {
-            drop(writer);
-            let _ = thread.join();
+        if let Some(writer) = a.record_writer.take() {
+            writer.close();
         }
         recovery::forget_open_designs(&a.dir);
     }
@@ -721,7 +787,7 @@ mod tests {
         }
         // The record is written off the window thread: wait for it.
         let all = recovery::Run { pid: std::process::id(), from: 0, to: u64::MAX };
-        let expected = recovery::OpenDesigns { files: vec![file.to_string_lossy().into_owned()], behind: 0 };
+        let expected = recovery::OpenDesigns { files: vec![file.to_string_lossy().into_owned()], ..Default::default() };
         let deadline = Instant::now() + Duration::from_secs(30);
         while recovery::open_designs_of(&dir, &all).as_ref() != Some(&expected) {
             assert!(Instant::now() < deadline, "the open designs were never recorded: {:?}", recovery::open_designs_of(&dir, &all));

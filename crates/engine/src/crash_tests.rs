@@ -591,7 +591,8 @@ fn an_idle_unclean_exit_of_another_version_is_not_reported() {
 fn a_dead_session_says_what_its_copy_lacks() {
     let d = fresh_dir("dead-session");
     fs::create_dir_all(d.join("sessions")).unwrap();
-    let write = |name: &str, lines: &[&str]| fs::write(d.join("sessions").join(format!("{name}.jsonl")), lines.join("\n")).unwrap();
+    // As the app writes them: every line ends with a newline.
+    let write = |name: &str, lines: &[&str]| fs::write(d.join("sessions").join(format!("{name}.jsonl")), format!("{}\n", lines.join("\n"))).unwrap();
     let header = r#"{"start":"2026-11-28T16:01:58Z","version":"9.9.9"}"#;
     write(
         "20261128-160158-4242-0",
@@ -604,8 +605,9 @@ fn a_dead_session_says_what_its_copy_lacks() {
             r#"{"run":"solid.fillet","params":{"radius":1}}"#,
         ],
     );
+    // A window around every write below, however long the test is paused between them.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let run = crate::recovery::Run { pid: 4242, from: now - 60, to: now };
+    let run = crate::recovery::Run { pid: 4242, from: now - 60, to: now + 3600 };
     let dead = dead_session(&d, &run).unwrap();
     assert_eq!(dead, DeadSession { changes_since_copy: 1, complete: true, in_flight: Some("solid.fillet".into()), graphics: false, native: false });
     // Another run with the same process id, long before: not this one's.
@@ -616,6 +618,9 @@ fn a_dead_session_says_what_its_copy_lacks() {
     assert!(dead_session(&d, &crate::recovery::Run { pid: 4343, ..run }).unwrap().graphics);
     write("20261128-160158-4444-0", &[header, r#"{"base":"new"}"#, r#"{"reported":"clean"}"#]);
     assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4444, ..run }), None);
+    // A journal cut off in the middle of a line is not known to be complete.
+    fs::write(d.join("sessions/20261128-160158-4545-0.jsonl"), format!("{header}\n{{\"base\":\"new\"}}\n{{\"run\":\"solid.box\",\"par")).unwrap();
+    assert!(!dead_session(&d, &crate::recovery::Run { pid: 4545, ..run }).unwrap().complete);
     let _ = fs::remove_dir_all(&d);
 }
 

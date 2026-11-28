@@ -1649,7 +1649,6 @@ fn main() -> eframe::Result {
     watchdog::supervise();
     // A start after a crash: open what the crashed run had open.
     let restart = watchdog::claim().flatten();
-    let restore: Option<Vec<solidcraft_engine::recovery::Run>> = restart.as_ref().filter(|r| r.restore).map(|r| r.crashed.clone());
     #[cfg(target_os = "macos")]
     objc2_foundation::NSProcessInfo::processInfo().setProcessName(objc2_foundation::ns_string!("SolidCraft"));
     mark("main");
@@ -1737,13 +1736,20 @@ fn main() -> eframe::Result {
             _ => files.push(a),
         }
     }
+    // A start after a crash comes back to the crashed run's designs, not to the files and link the
+    // first start was given (opening one may be what crashed it); with no record of them it opens
+    // those files again. Safe mode, asked for, recovers nothing by itself.
+    let restore: Option<Vec<solidcraft_engine::recovery::Run>> = restart.as_ref().filter(|r| r.restore && !safe_mode).map(|r| r.crashed.clone());
+    let launch_files = if restart.is_some() { std::mem::take(&mut files) } else { Vec::new() };
+    let launch_read_only: Vec<String> = if read_only { launch_files.iter().map(|f| single_instance::absolute(f)).collect() } else { Vec::new() };
+    if restart.is_some() {
+        links.clear();
+    }
     // Files given while SolidCraft already runs open in that window, and this launch ends (#18055).
     // Not with a control port, the sample or safe mode, which want a window of their own; no answer
     // within a moment starts normally.
     // Workshop links go the same way; a window from before them refuses, and this launch opens them.
-    // Nor a start after a crash, which comes back to its own designs.
     if (!files.is_empty() || !links.is_empty())
-        && restart.is_none()
         && !new_instance
         && !safe_mode
         && !sample
@@ -1763,10 +1769,6 @@ fn main() -> eframe::Result {
         if handed {
             files.clear();
         }
-    }
-    // A start after a crash comes back to the designs, not to the link it was first opened with.
-    if restore.is_some() {
-        links.clear();
     }
     // The window looks the links up once it is ready.
     single_instance::hold_links(links);
@@ -1888,7 +1890,13 @@ fn main() -> eframe::Result {
                     stuck.join(", ")
                 ));
             }
-            (restore_files, behind) = watchdog::files_to_reopen(&dir, runs, &stuck);
+            let reopen = watchdog::files_to_reopen(&dir, runs, &stuck);
+            behind = reopen.behind;
+            restore_files = if reopen.recorded {
+                reopen.files
+            } else {
+                launch_files.iter().map(|f| single_instance::absolute(f)).filter(|f| !stuck.contains(f)).collect()
+            };
         }
         let dead = restart.crashed.last().and_then(watchdog::dead_session);
         let note = watchdog::note(restart, behind, dead.as_ref());
@@ -2256,7 +2264,8 @@ fn main() -> eframe::Result {
                 // the files given at launch included.
                 solidcraft_ui_egui::open_elsewhere::start(app);
                 for (i, f) in files.iter().enumerate() {
-                    if i < read_only_count {
+                    // After a crash, the files the first start opened read-only open read-only again.
+                    if i < read_only_count || launch_read_only.contains(f) {
                         app.open_chosen_file_read_only(f);
                     } else {
                         app.open_chosen_file(f);

@@ -223,7 +223,11 @@ static HELPER_LEAVING: OnceLock<PathBuf> = OnceLock::new();
 /// holding the crash restart's details when it is one. A token already claimed (inherited by a
 /// later start) or unreadable means this start is not supervised.
 pub fn claim() -> Option<Option<Restart>> {
-    let path = PathBuf::from(std::env::var_os(CHILD_ENV).filter(|p| !p.is_empty())?);
+    claim_from(PathBuf::from(std::env::var_os(CHILD_ENV).filter(|p| !p.is_empty())?))
+}
+
+/// [`claim`] the token at `path`.
+fn claim_from(path: PathBuf) -> Option<Option<Restart>> {
     if !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("solidcraft-watchdog-")) {
         return None;
     }
@@ -257,14 +261,17 @@ fn graphics_of(dead: Option<&solidcraft_engine::crash::DeadSession>) -> Option<b
     dead.filter(|d| d.native || d.graphics).map(|d| d.graphics)
 }
 
-/// The decision after `run` crashed, `before` being the restart it was, if it was one.
-fn after_crash(run: Run, before: Option<&Restart>) -> Option<Restart> {
+/// The decision after `run` crashed, `before` being the restart it was, if it was one. `crashes`:
+/// the crash folder, whose journal says whether the crash was in the graphics.
+fn after_crash(run: Run, before: Option<&Restart>, crashes: Option<&Path>) -> Option<Restart> {
     let now = now_secs();
+    // The earlier crashes that still count; this one always does, whatever the clock did.
     let mut crashed: Vec<Run> = before.map(|r| r.crashed.clone()).unwrap_or_default();
-    crashed.push(run);
     crashed.retain(|r| r.to <= now && now - r.to <= WINDOW_SECS);
-    let history: Vec<u64> = crashed.iter().map(|r| r.to).collect();
-    let graphics = graphics_of(dead_session(&run).as_ref());
+    crashed.push(run);
+    let history: Vec<u64> = crashed.iter().map(|r| r.to.min(now)).collect();
+    let dead = crashes.and_then(|dir| solidcraft_engine::crash::dead_session(dir, &run));
+    let graphics = graphics_of(dead.as_ref());
     let (restore, software) = match next(&history, now, graphics, before.is_some_and(|r| r.software)) {
         Next::Restore { software } => (true, software),
         Next::Offer { software } => (false, software),
@@ -293,8 +300,56 @@ fn command(exe: &Path, args: &[OsString], token: &Token, restart: Option<&Restar
 pub struct Stop {
     /// A stop signal came: whatever the child ends with is not started again.
     pub requested: std::sync::atomic::AtomicBool,
-    /// The running child's process id (0: none).
-    child: std::sync::atomic::AtomicU32,
+    /// The last stop signal (0: none yet).
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    signal: std::sync::atomic::AtomicI32,
+    /// The running child: its process id and the marker it writes once it is closing ([`leaving`]).
+    child: std::sync::Mutex<Option<(u32, PathBuf)>>,
+}
+
+/// How long the app has to show that a stop signal reached it too (a shutdown, Ctrl+C in a
+/// terminal), by starting to close, before the watchdog passes the signal on.
+#[cfg(all(unix, not(target_os = "macos")))]
+const PASS_ON_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl Stop {
+    fn set_child(&self, child: Option<(u32, PathBuf)>) {
+        if let Ok(mut c) = self.child.lock() {
+            *c = child;
+        }
+    }
+
+    /// Linux: pass the last stop signal on to the running child, on a thread of its own, unless
+    /// the child starts closing by itself within [`PASS_ON_AFTER`] (the signal reached it too,
+    /// and a second one would stop it at once, `system_quit`).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn pass_on(self: &std::sync::Arc<Self>) {
+        let stop = self.clone();
+        let spawned = std::thread::Builder::new().name("watchdog stop".into()).spawn(move || {
+            std::thread::sleep(PASS_ON_AFTER);
+            let Some((pid, marker)) = stop.child.lock().ok().and_then(|c| c.clone()) else { return };
+            if marker.is_file() {
+                return;
+            }
+            let sig = match stop.signal.load(std::sync::atomic::Ordering::SeqCst) {
+                signal_hook::consts::SIGHUP => rustix::process::Signal::HUP,
+                signal_hook::consts::SIGINT => rustix::process::Signal::INT,
+                _ => rustix::process::Signal::TERM,
+            };
+            if let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw)
+                && let Err(e) = rustix::process::kill_process(pid, sig)
+            {
+                log::warn!("watchdog: passing the stop on: {e}");
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("watchdog: passing the stop on: {e}");
+        }
+    }
+
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    fn pass_on(self: &std::sync::Arc<Self>) {}
 }
 
 /// Windows and Linux: when this launch should be watched, become the watchdog: run the app as a
@@ -311,14 +366,15 @@ pub fn supervise() {
     let stop = std::sync::Arc::new(Stop::default());
     #[cfg(all(unix, not(target_os = "macos")))]
     pass_on_stop_signals(&stop);
-    let Some(code) = run(&exe, &args, &stop, |_| {}) else { return };
+    let crashes = solidcraft_engine::crash::default_dir();
+    let Some(code) = run(&exe, &args, &[], crashes.as_deref(), &stop, |_| {}) else { return };
     std::process::exit(code);
 }
 
 /// Linux: a stop signal (SIGTERM, SIGINT, SIGHUP) sent to the watchdog goes on to the app, which
-/// closes as it would have (`system_quit`); whatever it then ends with is not started again. A
-/// signal sent to both (Ctrl+C in a terminal, a shutdown) reaches the app twice, which its own
-/// handler counts as one: the second only matters while a close is stuck.
+/// closes as it would have (`system_quit`); whatever it then ends with is not started again. When
+/// the app got the signal too (a shutdown, Ctrl+C in a terminal), it is not sent twice
+/// ([`Stop::pass_on`]).
 #[cfg(all(unix, not(target_os = "macos")))]
 fn pass_on_stop_signals(stop: &std::sync::Arc<Stop>) {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -332,19 +388,9 @@ fn pass_on_stop_signals(stop: &std::sync::Arc<Stop>) {
     let stop = stop.clone();
     let spawned = std::thread::Builder::new().name("watchdog signals".into()).spawn(move || {
         for signal in signals.forever() {
+            stop.signal.store(signal, std::sync::atomic::Ordering::SeqCst);
             stop.requested.store(true, std::sync::atomic::Ordering::SeqCst);
-            let child = stop.child.load(std::sync::atomic::Ordering::SeqCst);
-            let pid = i32::try_from(child).ok().and_then(rustix::process::Pid::from_raw);
-            let sig = match signal {
-                SIGHUP => rustix::process::Signal::HUP,
-                SIGINT => rustix::process::Signal::INT,
-                _ => rustix::process::Signal::TERM,
-            };
-            if let Some(pid) = pid
-                && let Err(e) = rustix::process::kill_process(pid, sig)
-            {
-                log::warn!("watchdog: passing signal {signal} on: {e}");
-            }
+            stop.pass_on();
         }
     });
     if let Err(e) = spawned {
@@ -352,11 +398,19 @@ fn pass_on_stop_signals(stop: &std::sync::Arc<Stop>) {
     }
 }
 
-/// The watchdog's loop: start `exe` with `args` until it ends without a crash or crashes too
-/// often. Returns the exit code to end with, or `None` when not even the first start could be
-/// made. `started` sees the restart each start is, if it is one (tests).
+/// The watchdog's loop: start `exe` with `args` (and `env` added) until it ends without a crash or
+/// crashes too often. `crashes`: the crash folder, whose journals say what a crash was. Returns the
+/// exit code to end with, or `None` when not even the first start could be made. `started` sees the
+/// restart each start is, if it is one (tests).
 #[cfg(any(not(target_os = "macos"), test))]
-pub fn run(exe: &Path, args: &[OsString], stop: &Stop, mut started: impl FnMut(&Option<Restart>)) -> Option<i32> {
+pub fn run(
+    exe: &Path,
+    args: &[OsString],
+    env: &[(&str, OsString)],
+    crashes: Option<&Path>,
+    stop: &std::sync::Arc<Stop>,
+    mut started: impl FnMut(&Option<Restart>),
+) -> Option<i32> {
     use std::sync::atomic::Ordering;
     let mut restart: Option<Restart> = None;
     let mut first = true;
@@ -374,7 +428,9 @@ pub fn run(exe: &Path, args: &[OsString], stop: &Stop, mut started: impl FnMut(&
         };
         // A second before the start: the run's copies and records are stamped after it.
         let from = now_secs().saturating_sub(1);
-        let mut child = match command(exe, args, &token, restart.as_ref()).spawn() {
+        let mut command = command(exe, args, &token, restart.as_ref());
+        command.envs(env.iter().map(|(k, v)| (*k, v)));
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
                 token.remove();
@@ -387,10 +443,14 @@ pub fn run(exe: &Path, args: &[OsString], stop: &Stop, mut started: impl FnMut(&
             }
         };
         first = false;
-        stop.child.store(child.id(), Ordering::SeqCst);
+        stop.set_child(Some((child.id(), leaving_marker(&token.0))));
+        // A stop that came while this start was being made goes on to it.
+        if stop.requested.load(Ordering::SeqCst) {
+            stop.pass_on();
+        }
         started(&restart);
         let status = child.wait();
-        stop.child.store(0, Ordering::SeqCst);
+        stop.set_child(None);
         let ran = Run { pid: child.id(), from, to: now_secs() };
         let left = token.left();
         token.remove();
@@ -402,7 +462,7 @@ pub fn run(exe: &Path, args: &[OsString], stop: &Stop, mut started: impl FnMut(&
         if left || stop.requested.load(Ordering::SeqCst) {
             return Some(code);
         }
-        match after_crash(ran, restart.as_ref()) {
+        match after_crash(ran, restart.as_ref(), crashes) {
             Some(again) => {
                 solidcraft_engine::note!(
                     "SolidCraft: crashed ({why}); starting again{}{}",
@@ -503,7 +563,8 @@ pub fn helper() -> ! {
         std::process::exit(0);
     }
     let ran = Run { pid: watch.pid, from: watch.from, to: now_secs() };
-    let Some(again) = after_crash(ran, watch.restart.as_ref()) else { std::process::exit(0) };
+    let crashes = solidcraft_engine::crash::default_dir();
+    let Some(again) = after_crash(ran, watch.restart.as_ref(), crashes.as_deref()) else { std::process::exit(0) };
     let (Ok(exe), Ok(token)) = (std::env::current_exe(), Token::create(Some(&again))) else { std::process::exit(0) };
     if let Err(e) = command(&exe, &watch.args, &token, Some(&again)).spawn() {
         token.remove();
@@ -512,29 +573,40 @@ pub fn helper() -> ! {
     std::process::exit(0)
 }
 
+/// What a crash restart reopens ([`files_to_reopen`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reopen {
+    /// The design files to open.
+    pub files: Vec<String>,
+    /// Copies the crashed runs' records said were behind; `None` when not known (a run left no
+    /// record, a recorded file is gone, a count doesn't add up).
+    pub behind: Option<usize>,
+    /// Some run left a record: without one (it crashed before its first frame), the launch's own
+    /// files are what to open.
+    pub recorded: bool,
+}
+
 /// What a crash restart reopens: the design files the crashed runs had open, less those whose
 /// unsaved copy is recovered instead (`recovery_ui::restore_after_crash`) and those that stopped a
-/// start while being reopened (`stuck`, #5064). Also whether any run's record said a copy was
-/// behind (`None`: a run left no record).
-pub fn files_to_reopen(recovery: &Path, runs: &[Run], stuck: &[String]) -> (Vec<String>, Option<usize>) {
+/// start while being reopened (`stuck`, #5064).
+pub fn files_to_reopen(recovery: &Path, runs: &[Run], stuck: &[String]) -> Reopen {
     let recovered: Vec<String> =
         solidcraft_engine::recovery::orphans(recovery).into_iter().filter(|e| runs.iter().any(|r| r.wrote(&e.id))).filter_map(|e| e.path).collect();
-    let mut files: Vec<String> = Vec::new();
-    let mut behind = Some(0);
+    let mut reopen = Reopen { behind: Some(0), ..Default::default() };
     for run in runs {
-        match solidcraft_engine::recovery::open_designs_of(recovery, run) {
-            Some(open) => {
-                behind = behind.map(|b| b + open.behind);
-                for f in open.files {
-                    if !files.contains(&f) && !recovered.contains(&f) && !stuck.contains(&f) {
-                        files.push(f);
-                    }
-                }
+        let Some(open) = solidcraft_engine::recovery::open_designs_of(recovery, run) else {
+            reopen.behind = None;
+            continue;
+        };
+        reopen.recorded = true;
+        reopen.behind = if open.missing > 0 { None } else { reopen.behind.and_then(|b| b.checked_add(open.behind)) };
+        for f in open.files {
+            if !reopen.files.contains(&f) && !recovered.contains(&f) && !stuck.contains(&f) {
+                reopen.files.push(f);
             }
-            None => behind = None,
         }
     }
-    (files, behind)
+    reopen
 }
 
 /// What a crash restart tells the user: what happened, whether anything was lost, and the renderer
@@ -623,14 +695,18 @@ mod tests {
                 let other = dir.join("other.sc");
                 solidcraft_engine::Session::default().execute("file.save", &serde_json::json!({"path": other})).unwrap();
                 let files = vec![saved.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()];
-                solidcraft_engine::recovery::record_open_designs(&recovery, &solidcraft_engine::recovery::OpenDesigns { files, behind: 0 }).unwrap();
+                solidcraft_engine::recovery::record_open_designs(
+                    &recovery,
+                    &solidcraft_engine::recovery::OpenDesigns { files, ..Default::default() },
+                )
+                .unwrap();
                 // The process dies holding the entry's lock, as a crash does.
                 std::mem::forget(saver);
                 std::process::abort();
             }
             ("crash_with_edit", Some(restart)) => {
                 let recovery = dir.join("recovery");
-                let (files, behind) = files_to_reopen(&recovery, &restart.crashed, &[]);
+                let Reopen { files, behind, .. } = files_to_reopen(&recovery, &restart.crashed, &[]);
                 let recovered: Vec<_> = solidcraft_engine::recovery::orphans(&recovery)
                     .into_iter()
                     .filter(|e| restart.crashed.iter().any(|r| r.wrote(&e.id)))
@@ -645,39 +721,28 @@ mod tests {
     }
 
     /// Runs the watchdog over the fake app in `mode`; returns its exit code, the app's log and the
-    /// number of starts.
-    fn watch(tag: &str, mode: &str, stop: &Stop) -> (Option<i32>, Vec<String>, usize) {
+    /// number of starts. What the fake app needs goes to it in its environment, not this process's.
+    fn watch(tag: &str, mode: &str, stop: &std::sync::Arc<Stop>) -> (Option<i32>, Vec<String>, usize) {
         let dir = std::env::temp_dir().join(format!("solidcraft-watchdog-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let exe = std::env::current_exe().unwrap();
         let mut starts = 0;
         let crashes = dir.join("crashes");
-        let vars = [(TEST_ENV, mode), (TEST_DIR, &dir.to_string_lossy()), ("SOLIDCRAFT_CRASH_DIR", &crashes.to_string_lossy())];
-        let code = with_env(&vars, || run(&exe, &args(), stop, |_| starts += 1));
+        let env =
+            [(TEST_ENV, OsString::from(mode)), (TEST_DIR, dir.clone().into_os_string()), ("SOLIDCRAFT_CRASH_DIR", crashes.clone().into_os_string())];
+        let code = run(&exe, &args(), &env, Some(&crashes), stop, |_| starts += 1);
         let log = std::fs::read_to_string(dir.join("out.txt")).unwrap_or_default().lines().map(str::to_string).collect();
         (code, log, starts)
     }
 
-    /// The tests share the process's environment (the children inherit it): one at a time.
-    #[allow(unsafe_code)]
-    fn with_env<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _held = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: only these tests change the environment, one at a time under the lock.
-        for (k, v) in vars {
-            unsafe { std::env::set_var(k, v) };
-        }
-        let out = f();
-        for (k, _) in vars {
-            unsafe { std::env::remove_var(k) };
-        }
-        out
+    fn stop() -> std::sync::Arc<Stop> {
+        std::sync::Arc::new(Stop::default())
     }
 
     #[test]
     fn a_crash_starts_the_app_again_into_its_designs() {
-        let (code, log, starts) = watch("restore", "crash_with_edit", &Stop::default());
+        let (code, log, starts) = watch("restore", "crash_with_edit", &stop());
         assert_eq!(code, Some(0), "{log:?}");
         assert_eq!(starts, 2, "{log:?}");
         assert_eq!(log[0], "start restore=None", "{log:?}");
@@ -689,20 +754,20 @@ mod tests {
 
     #[test]
     fn a_clean_exit_or_an_error_is_not_started_again() {
-        let (code, log, starts) = watch("clean", "clean", &Stop::default());
+        let (code, log, starts) = watch("clean", "clean", &stop());
         assert_eq!((code, starts), (Some(0), 1), "{log:?}");
-        let (code, log, starts) = watch("fail", "fail", &Stop::default());
+        let (code, log, starts) = watch("fail", "fail", &stop());
         assert_eq!((code, starts), (Some(2), 1), "{log:?}");
         // A run that said it was leaving (a quit under way, or a lost graphics device that started
         // its own successor) crashing as it goes.
-        let (code, log, starts) = watch("leave", "leave", &Stop::default());
+        let (code, log, starts) = watch("leave", "leave", &stop());
         assert_eq!(starts, 1, "{log:?}");
         assert!(matches!(code, Some(c) if c != 0), "{code:?}");
     }
 
     #[test]
     fn a_crash_loop_stops_after_the_limit() {
-        let (code, log, starts) = watch("loop", "crash", &Stop::default());
+        let (code, log, starts) = watch("loop", "crash", &stop());
         assert_eq!(starts, MAX_CRASHES + 1, "{log:?}");
         assert!(matches!(code, Some(c) if c != 0), "{code:?}");
         // Into the designs, then on the software renderer (the cause is unknown here), then a
@@ -714,7 +779,7 @@ mod tests {
 
     #[test]
     fn a_stop_request_is_never_started_again() {
-        let stop = Stop::default();
+        let stop = stop();
         stop.requested.store(true, std::sync::atomic::Ordering::SeqCst);
         let (code, log, starts) = watch("stop", "crash", &stop);
         assert_eq!(starts, 1, "{log:?}");
@@ -776,7 +841,7 @@ mod tests {
     fn a_token_is_claimed_once() {
         let run = Run { pid: 7, from: 1, to: 2 };
         let token = Token::create(Some(&Restart { crashed: vec![run], restore: true, software: false, graphics: None })).unwrap();
-        let claimed = with_env(&[(CHILD_ENV, &token.0.to_string_lossy())], || (claim(), claim()));
+        let claimed = (claim_from(token.0.clone()), claim_from(token.0.clone()));
         assert_eq!(claimed.0.flatten().map(|r| r.crashed), Some(vec![run]));
         assert_eq!(claimed.1, None, "a later start that inherited the variable is not supervised");
     }
@@ -789,6 +854,26 @@ mod tests {
         assert!(!run.wrote("900-2-0"), "an earlier run with the same process id");
         assert!(!run.wrote("1500-3-0"));
         assert!(!run.wrote("1500-2"));
+    }
+
+    /// A record that names a file no longer there can't back "nothing was lost"; no record at all
+    /// says so, so the launch's own files are opened instead.
+    #[test]
+    fn a_reopen_knows_what_its_record_lacks() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-watchdog-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let here = dir.join("here.sc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&here, b"x").unwrap();
+        let all = Run { pid: std::process::id(), from: 0, to: u64::MAX };
+        assert_eq!(files_to_reopen(&dir, &[all], &[]), Reopen { files: vec![], behind: None, recorded: false });
+        let files = vec![here.to_string_lossy().into_owned(), dir.join("moved.sc").to_string_lossy().into_owned()];
+        solidcraft_engine::recovery::record_open_designs(&dir, &solidcraft_engine::recovery::OpenDesigns { files, ..Default::default() }).unwrap();
+        let reopen = files_to_reopen(&dir, &[all], &[]);
+        assert_eq!(reopen, Reopen { files: vec![here.to_string_lossy().into_owned()], behind: None, recorded: true });
+        // A design that stopped a start while being reopened is left out.
+        assert!(files_to_reopen(&dir, &[all], &[here.to_string_lossy().into_owned()]).files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

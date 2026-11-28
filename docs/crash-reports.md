@@ -38,10 +38,12 @@ stays editable for retrying. Copying or opening a report does not modify the des
 When the app dies outright while you work (a crash inside a graphics driver, say), it starts
 again at once into the designs that were open, with a one-line note such as "SolidCraft
 restarted after a graphics driver crash; nothing was lost". Unsaved designs come back from their
-recovery copies, which the desktop app writes after every change (on a worker thread, one write
-at a time), so the copy holds everything up to the last finished change. The note says so when
-the crashed session's journal shows changes the copy may lack, and names a command that was
-running and didn't finish.
+recovery copies, which the desktop app writes after every change: on a worker thread, one write
+at a time and at most every 200 ms, starting a frame after the change. So a copy can lag the
+latest changes by about one write; after a failed write, copies wait 30 seconds before trying
+again. The note says "nothing was lost" only when no copy was behind and the crashed session's
+journal shows no change after its copy; otherwise it says changes may be missing. It also names a
+command that was running and didn't finish.
 
 - On Windows and Linux the normal launch is a small watchdog process that runs the app and
   waits. A crash (a crash signal, a Windows exception code, a Rust panic's exit code) starts it

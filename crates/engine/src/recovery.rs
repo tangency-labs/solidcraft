@@ -233,6 +233,9 @@ pub struct OpenDesigns {
     /// Designs with unsaved changes their recovery copy doesn't hold yet (being written, or
     /// failed): what a crash now would lose.
     pub behind: usize,
+    /// Read back ([`open_designs_of`]): recorded files that are no longer there.
+    #[serde(skip)]
+    pub missing: usize,
 }
 
 /// The record of the design files a running app has open, which a restart after a crash reopens
@@ -271,7 +274,9 @@ pub fn open_designs_of(dir: &Path, run: &Run) -> Option<OpenDesigns> {
         }
         let read = fs::metadata(&p).ok().filter(|m| m.is_file() && m.len() <= MAX_ENTRY_BYTES as u64).and_then(|_| fs::read(&p).ok());
         let Some(mut open) = read.and_then(|b| serde_json::from_slice::<OpenDesigns>(&b).ok()) else { continue };
+        let recorded = open.files.len();
         open.files.retain(|f| f.len() <= 4096 && Path::new(f).is_file());
+        open.missing = recorded - open.files.len();
         open.files.truncate(64);
         found = Some(open);
     }

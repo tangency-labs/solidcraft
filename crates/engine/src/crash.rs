@@ -1080,6 +1080,9 @@ struct JournalRead {
     phase: Option<(String, u64)>,
     /// The renderer, once known.
     environment: Option<String>,
+    /// A line did not read (cut off as the app died while writing it, or damaged), or the file
+    /// did not: what follows the last good line is not known.
+    torn: bool,
 }
 
 // Read through the lock-owning file object. On Windows an independently opened
@@ -1094,13 +1097,14 @@ fn read_journal(path: &Path) -> JournalRead {
 
 fn read_journal_file(mut file: File) -> JournalRead {
     let mut text = String::new();
-    if file.seek(SeekFrom::Start(0)).is_ok() {
-        let _ = file.take(MAX_JOURNAL_BYTES + (64 << 10)).read_to_string(&mut text);
-    }
-    let mut r = JournalRead { complete: true, ..Default::default() };
+    let read = file.seek(SeekFrom::Start(0)).is_ok() && file.take(MAX_JOURNAL_BYTES + (64 << 10)).read_to_string(&mut text).is_ok();
+    let mut r = JournalRead { complete: true, torn: !read || !(text.is_empty() || text.ends_with('\n')), ..Default::default() };
     let mut running: Option<Value> = None;
     for (i, line) in text.lines().enumerate() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            r.torn |= !line.trim().is_empty();
+            continue;
+        };
         if i == 0 {
             r.header = v;
             continue;
@@ -1150,6 +1154,9 @@ fn read_journal_file(mut file: File) -> JournalRead {
     r
 }
 
+/// The largest native crash record [`dead_session`] reads.
+const MAX_NATIVE_BYTES: u64 = 256 << 10;
+
 /// What a run that died left in its journal, read before [`install`] turns it into a report: what
 /// a restart after the crash tells the user (`apps/solidcraft/src/watchdog.rs`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1175,19 +1182,36 @@ pub fn dead_session(dir: &Path, run: &crate::recovery::Run) -> Option<DeadSessio
     let written = |p: &Path| {
         fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())
     };
-    let path = dead_journals(dir).into_iter().find(|p| journal_pid(p) == Some(run.pid) && written(p).is_some_and(|t| run.covers(t)))?;
+    // This run's journal by its name and time first, then whether anybody holds it.
+    let path = fs::read_dir(dir.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl") && journal_pid(p) == Some(run.pid))
+        .take(100)
+        .find(|p| written(p).is_some_and(|t| run.covers(t)) && File::open(p).is_ok_and(|f| f.try_lock().is_ok()))?;
     let j = read_journal(&path);
     if j.reported {
         return None;
     }
-    let native = fs::read(native_paths_for(&path).0).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object);
+    // A native record is small; a bigger one is not read.
+    let native = File::open(native_paths_for(&path).0)
+        .ok()
+        .and_then(|f| {
+            let mut bytes = Vec::new();
+            f.take(MAX_NATIVE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+            (bytes.len() as u64 <= MAX_NATIVE_BYTES).then_some(bytes)
+        })
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(Value::is_object);
     let step = j.phase.as_ref().map(|(p, _)| p.as_str()).filter(|p| *p != RUNNING);
     let module = native.as_ref().and_then(|n| n.get("module")).and_then(Value::as_str).unwrap_or_default();
     let short = module.rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
     let graphics = step.is_some_and(|s| GRAPHICS_STEPS.contains(&s)) || (!short.is_empty() && GRAPHICS_MODULES.iter().any(|m| short.starts_with(m)));
     Some(DeadSession {
         changes_since_copy: j.replay.len(),
-        complete: j.complete,
+        complete: j.complete && !j.torn,
         in_flight: j.in_flight.as_ref().and_then(|c| c.get("command")).and_then(Value::as_str).map(|c| limited(c, 200)),
         graphics,
         native: native.is_some(),
