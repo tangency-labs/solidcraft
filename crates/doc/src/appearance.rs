@@ -559,7 +559,10 @@ fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
     if hits.len() < 2 {
         return hits;
     }
-    let Some(seed) = faces_within(b, p, pick_tolerance(b)).into_iter().find(|f| hits.contains(f)) else { return hits };
+    // Tightest tolerance first: on a thin body the face behind the picked one is also within the pick tolerance.
+    let size = b.body.size();
+    let seed = [1e-6, 1e-4, 1e-2].iter().find_map(|k| faces_within(b, p, size * k + 1e-9).into_iter().find(|f| hits.contains(f)));
+    let Some(seed) = seed.or_else(|| faces_within(b, p, pick_tolerance(b)).into_iter().find(|f| hits.contains(f))) else { return hits };
     let edges = &b.body.record().edges;
     let touch = |x: usize, y: usize| edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == x) && e.uses.iter().any(|u| u.face as usize == y));
     let mut group = vec![seed];
@@ -655,6 +658,21 @@ mod tests {
         let mut mixed = painted.clone();
         mixed.materials.insert("Body1".into(), "Steel".into());
         assert!(!mixed.differs_only_in_appearance(&before), "a material change is not appearance-only");
+    }
+
+    /// BUG-32 regression: on a thin body (a letter) the picked cap and the cap behind it are both
+    /// "on" the picked point within the pick tolerance; the picked one must be the one kept.
+    #[test]
+    fn near_pieces_keeps_the_picked_cap_of_a_thin_body() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 0.1)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at_z = |z: f64| faces.iter().find(|f| (f.centroid.z - z).abs() < 1e-6 && f.plane_normal.is_some_and(|n| n.z.abs() > 0.99)).unwrap().index;
+        let (bottom, top) = (at_z(0.), at_z(0.1));
+        let b = crate::ModelBody::new("Thin".into(), body, 1);
+        for (pick, other) in [(top, bottom), (bottom, top)] {
+            let z = if pick == top { 0.1 } else { 0. };
+            assert_eq!(near_pieces(&b, vec![pick, other], Vec3::new(5., 5., z)), vec![pick]);
+        }
     }
 
     fn imported_box() -> crate::ModelBody {
