@@ -23,6 +23,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use crate::math::det;
 use serde::{Deserialize, Serialize};
 
 use super::{FlatError, FlatResult, Ring, P2};
@@ -236,7 +237,7 @@ fn capsule_span(a: P2, b: P2, y: f64, d: f64) -> Option<(f64, f64)> {
         }
     }
     let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
-    let len = ex.hypot(ey);
+    let len = det::hypot(ex, ey);
     if len > 0.0 && ey != 0.0 {
         let (nx, ny) = (-ey / len * d, ex / len * d);
         for s in [1.0, -1.0] {
@@ -764,8 +765,8 @@ mod tests {
         (0..n)
             .map(|i| {
                 let t = 2.0 * PI * i as f64 / n as f64;
-                let rr = r * (1.0 + 0.3 * (5.0 * t + seed).sin());
-                [rr * t.cos() * stretch, rr * t.sin()]
+                let rr = r * (1.0 + 0.3 * det::sin(5.0 * t + seed));
+                [rr * det::cos(t) * stretch, rr * det::sin(t)]
             })
             .collect()
     }
@@ -795,7 +796,7 @@ mod tests {
         } else {
             0.0
         };
-        (p[0] - a[0] - t * ex).hypot(p[1] - a[1] - t * ey)
+        det::hypot(p[0] - a[0] - t * ex, p[1] - a[1] - t * ey)
     }
 
     fn orient(a: P2, b: P2, c: P2) -> f64 {
@@ -891,7 +892,7 @@ mod tests {
                     let bb = bbox(&s[b]);
                     let dx = (bb[0] - ba[2]).max(ba[0] - bb[2]).max(0.0);
                     let dy = (bb[1] - ba[3]).max(ba[1] - bb[3]).max(0.0);
-                    if dx.hypot(dy) > gap + 1e-3 {
+                    if det::hypot(dx, dy) > gap + 1e-3 {
                         continue;
                     }
                     let d = poly_dist(&s[a], &s[b]);
