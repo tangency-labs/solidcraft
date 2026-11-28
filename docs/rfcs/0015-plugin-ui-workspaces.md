@@ -674,3 +674,11 @@ memory (a trail that stays where it was drawn).
 A plugin's own ribbon tab (`tools@0.1`), the groundwork for CAM, PCB, manufacturing and simulation
 workspaces, is a separate amendment that builds on the entry slots added by
 [#15609](https://github.com/tangency-labs/solidcraft/pull/15609).
+
+## Amendment 2: the widget vocabulary comes from the UI kit
+
+Section 1's hand-written `widget` list is replaced by a vocabulary generated from the UI kit: a
+plugin names a kit control and its props, and the host draws that exact control. The design, the
+readable KDL layout form, versioning and the migration of `ui_version` 1 panels are in
+[`docs/design/plugin-ui.md`](../design/plugin-ui.md). Data binding, keys, `repeat`,
+`update-layout`, docking and the limits above are unchanged.
