@@ -951,36 +951,28 @@ struct IsoLine<'a> {
 /// evaluation is on; clamped, the point is not affine. So either that flag is on, or every
 /// point read lies in the domain: the trims' control points proved inside it
 /// ([`trims_past`]; a straight or curved trim with positive weights lies in their convex
-/// hull) and `base_v` in its v range, so each iso-u segment, from `(u, base_v)` to a trim
-/// point `(u, v)`, lies in it too. A thick face's offset surfaces and every other kind of
-/// surface keep the adaptive rules.
-///
-/// # Errors
-///
-/// Those of [`trims_past`].
-fn polynomial_iso_lines(
-    surface: &Surface,
-    trims: &[Curve],
-    base_v: f64,
-    thickness: f64,
-) -> Result<bool> {
+/// hull) and `base_v` in its v range, so each iso-u segment, from `(u, base_v)` or from a
+/// band floor (a v knot between `base_v` and the trims' highest v) to a trim point `(u, v)`,
+/// lies in it too. Trims whose control points cannot be read are not proved inside. A thick
+/// face's offset surfaces and every other kind of surface keep the adaptive rules.
+fn polynomial_iso_lines(surface: &Surface, trims: &[Curve], base_v: f64, thickness: f64) -> bool {
     use crate::surface::surface::SurfaceKind;
     let SurfaceKind::Plane(plane) = surface.kind() else {
-        return Ok(false);
+        return false;
     };
     // (written so a NaN thickness is not taken as none)
     if thickness.partial_cmp(&EFF_ZERO) != Some(core::cmp::Ordering::Less) {
-        return Ok(false);
+        return false;
     }
     if plane.is_out_of_bounds_enabled() {
-        return Ok(true);
+        return true;
     }
     let domain = plane.step_uv_domain();
     let (u, v) = (
         (domain.u_min(), domain.u_max()),
         (domain.v_min(), domain.v_max()),
     );
-    Ok(v.0 <= base_v && base_v <= v.1 && trims_past(trims, u, v)?.is_none())
+    v.0 <= base_v && base_v <= v.1 && matches!(trims_past(trims, u, v), Ok(None))
 }
 
 /// Whether `trim` is a non-rational curve of degree 1: affine in its parameter between its
@@ -1479,7 +1471,7 @@ pub fn boundary_properties(
         layout: &layout,
         accuracy: accuracy / 10.0,
         scale: &scale,
-        polynomial: polynomial_iso_lines(surface, trims, base_v, thickness)?,
+        polynomial: polynomial_iso_lines(surface, trims, base_v, thickness),
     };
 
     let mut y = vec![0.0; layout.num_components];
@@ -3617,6 +3609,92 @@ mod tests {
             .unwrap();
             assert_eq!(y[0], (b - a) * c, "{c}");
         }
+    }
+    /// The fixed rule takes only what its degree argument covers
+    /// (tangency-labs/solidcore#3325): a plane's trims proved inside its analytic domain
+    /// over a base inside it, or any trims with its out-of-bounds evaluation on; not trims
+    /// past the domain with it off, a trim with no control points to read, a base below the
+    /// domain, a thickness (or a NaN one), or a surface that is no plane. A cylinder cap's circle is no straight trim: its outer
+    /// level stays adaptive over the cap's fixed inner one, and its area is still `pi r^2`
+    /// to the accuracy asked.
+    #[test]
+    fn the_fixed_rule_takes_only_planes_it_is_proved_on() {
+        use crate::surface::surface::SurfaceKind;
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+            .unwrap();
+        let f = *faces(&b).unwrap().first().unwrap();
+        let surface = crate::topology::face::p2::surface(&b, f).unwrap().unwrap();
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            panic!("a box face is a plane");
+        };
+        let d = plane.step_uv_domain();
+        let (u0, u1, v0, v1) = (d.u_min(), d.u_max(), d.v_min(), d.v_max());
+        assert!([u0, u1, v0, v1].iter().all(|x| x.is_finite()) && u0 < u1 && v0 < v1);
+        // (degree 1 B-splines, whose control points `trims_past` reads; a `Line` with no
+        // NURB form is not proved inside, and is taken as leaving)
+        let line = |a: (f64, f64), z: (f64, f64)| {
+            gap_segment(Point3::new(a.0, a.1, 0.0), Point3::new(z.0, z.1, 0.0)).unwrap()
+        };
+        // (strictly inside: `trims_past` proves a control point inside by an interval
+        // quotient, rounded outward, so one on the domain's edge is not proved)
+        let at = |s: f64, t: f64| (u0 + s * (u1 - u0), v0 + t * (v1 - v0));
+        let (a, b, c, far) = (at(0.25, 0.25), at(0.75, 0.25), at(0.5, 0.75), at(2.0, 0.25));
+        let inside = [line(a, b), line(b, c), line(c, a)];
+        let past = [line(a, far), line(far, c), line(c, a)];
+        assert!(inside.iter().chain(&past).all(straight));
+        let unproved = [crate::curve::line::Line::from_points(
+            Point3::new(a.0, a.1, 0.0),
+            Point3::new(c.0, c.1, 0.0),
+            2,
+        )]
+        .map(Curve::from);
+        let base = a.1;
+        assert!(!polynomial_iso_lines(surface, &unproved, base, 0.0));
+        assert!(polynomial_iso_lines(surface, &inside, base, 0.0), "{d:?}");
+        assert!(!polynomial_iso_lines(surface, &past, base, 0.0));
+        assert!(!polynomial_iso_lines(surface, &inside, v0 - (v1 - v0), 0.0));
+        for thickness in [0.1, f64::NAN] {
+            assert!(!polynomial_iso_lines(surface, &inside, base, thickness));
+        }
+        let was = plane.is_out_of_bounds_enabled();
+        plane.base().set_out_of_bounds_enabled_in_place(true);
+        let continued = polynomial_iso_lines(surface, &past, base, 0.0);
+        plane.base().set_out_of_bounds_enabled_in_place(was);
+        assert!(
+            continued,
+            "with out-of-bounds evaluation on, a plane is affine everywhere"
+        );
+
+        let r = 2.0;
+        let mut cylinder =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, r, 3.0)
+                .unwrap();
+        let mut caps = 0;
+        for f in faces(&cylinder).unwrap() {
+            let surface = crate::topology::face::p2::surface(&cylinder, f)
+                .unwrap()
+                .unwrap()
+                .clone();
+            let trims = boundary(&k, &mut QueryTopology::Mutable(&mut cylinder), f).unwrap();
+            if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                assert!(!polynomial_iso_lines(&surface, &trims, 0.0, 0.0));
+                continue;
+            }
+            caps += 1;
+            assert!(
+                !trims.iter().any(straight),
+                "a cap's circle is no straight trim"
+            );
+            let accuracy = 1e-10;
+            let area = face_area(&k, &mut cylinder, f, accuracy).unwrap();
+            let exact = PI * r * r;
+            assert!(
+                (area.abs() - exact).abs() <= accuracy * exact,
+                "{area} vs {exact}"
+            );
+        }
+        assert_eq!(caps, 2);
     }
     /// A strip's correspondence keeps its ends and the points where it bends: a line keeps
     /// only its ends, one kink only it, a curve every point, and a table of no width in the

@@ -1087,12 +1087,17 @@ fn a_planar_solid_with_straight_trims_costs_nine_iso_evaluations_a_trim_piece() 
         second(0, 0) + second(1, 1),
     ];
     let products = [second(1, 2), second(2, 0), second(0, 1)];
-    // Rounding only: each value sums the faces' Green integrals, terms no larger than the
-    // area times the length r (the farthest coordinate) to the moment's power, each one
-    // through fewer than 256 roundings (evaluation, rule, sums and the shift to `origin`).
+    // A rounding allowance, the integration being exact: each value sums 12 trims' Green
+    // terms, each the strip under its trim, inside its face's box (at most `d` square, `d` the
+    // longest edge) times a length of at most `r` (the farthest coordinate) to the moment's
+    // power, and each term is allowed 256 roundings (evaluation, rule, sums, the shift to
+    // `origin`).
     let r = v.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
-    let area = m.properties.area;
-    let tol = |power: i32| gamma(256) * area * det::powi(r, power + 1);
+    let d = points
+        .iter()
+        .flat_map(|p| points.iter().map(move |q| (*p - *q).length()))
+        .fold(0.0_f64, f64::max);
+    let tol = |power: i32| gamma(256) * 12.0 * d * d * det::powi(r, power + 1);
     assert!(
         (m.properties.volume - volume).abs() <= tol(0),
         "volume {} vs {volume}",
