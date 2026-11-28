@@ -1,50 +1,50 @@
 //! Boundary surfaces (Surface › Boundary): one B-spline face through curves in one or two
-//! directions (`crate::network`: a loft between curves, a Coons patch inside four, a
-//! Gordon surface through a network), made from sketch curves, 3D sketch curves or a body's
-//! edges. A boundary curve that is a chain of open edges of a surface may carry a continuity
-//! condition with the face beside it: G1 (tangent) or G2 (curvature).
+//! directions (a loft between curves, a Coons patch inside four, a Gordon surface through a
+//! network), made from sketch curves, 3D sketch curves or a body's edges. A boundary curve that
+//! is a chain of open edges of a surface may carry a continuity condition with the face beside
+//! it: G1 (tangent) or G2 (curvature).
 //!
-//! The reusable pieces: [`CurveSource`] turns each kind of curve into a curve the network can
-//! measure, [`EdgeFaces`] gives the frame and second fundamental form of the faces along a chain
-//! of edges (what a G1 or G2 condition needs), and [`boundary_surface`] builds the face.
+//! The surface is solidcore's (`solidcore_ops::network::boundary_surface`, the kernel's
+//! `nurbs::network`): this module passes it the curves and the faces beside them as record data,
+//! words its refusals with the curves' labels, and makes the face of the surface it returns.
 //!
 //! The two-curve bridge with G0–G3 against a sketch's plane is [`crate::boundary`]; this is the
 //! general case: three or four sides, interior curves, 3D curves and edges.
 
-use crate::network::{self, CrossFace, FaceFrame, NetCurve, NetworkCurve, PointCurve, Tolerances};
+use solidcore_ops::network::{self as ops_net, Beside, BoundaryCurve as OpsCurve, BoundaryRefusal, CurveRef, EdgePiece, FitTarget, SourceProblem};
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec3};
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
-use solidcraft_geom::bspline::{CurveN, NurbsSurface, SplineError};
+use solidcraft_geom::brep::eval::CurveEval;
+use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
-use crate::surfaces::{Chain, Parts, spline_curve, spline_surface, surface_body, uv_line};
+use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
 use crate::{KernelError, Result};
 
 /// How far apart curves of the two directions may pass and still cross (mm).
 pub const CROSS_TOLERANCE: f64 = 0.01;
 /// How far the surface may stray from its curves (mm).
 pub const FIT_TOLERANCE: f64 = 1e-4;
-/// Most points of a 3D sketch curve a boundary surface follows (longer ones are resampled).
-const MAX_WIRE_POINTS: usize = 400;
 /// Most points picking the edges of one curve.
 pub const MAX_EDGE_PICKS: usize = 10_000;
 /// Most sketch curves one curve of a boundary surface chains.
 pub const MAX_CHAIN_CURVES: usize = 1000;
+/// Most curves in one direction of a network.
+pub const MAX_NETWORK_CURVES: usize = ops_net::MAX_BOUNDARY_CURVES;
 
 /// The network's continuity for a curve's, refused past what a network builds
 /// ([`Construction::Network`]).
-fn net_order(c: &BoundaryCurve) -> Result<network::Continuity> {
+fn net_order(c: &BoundaryCurve) -> Result<ops_net::Continuity> {
     let named = |e: KernelError| match e {
         KernelError::Invalid(why) => KernelError::Invalid(format!("{}: {why}", c.label)),
         other => other,
     };
     match c.continuity.built_by(Construction::Network).map_err(named)? {
-        Continuity::G0 => Ok(network::Continuity::G0),
-        Continuity::G1 => Ok(network::Continuity::G1),
-        Continuity::G2 => Ok(network::Continuity::G2),
+        Continuity::G0 => Ok(ops_net::Continuity::G0),
+        Continuity::G1 => Ok(ops_net::Continuity::G1),
+        Continuity::G2 => Ok(ops_net::Continuity::G2),
         higher => Err(KernelError::Failed(format!("a curve network has no {} condition yet", higher.code()))),
     }
 }
@@ -70,6 +70,143 @@ pub struct BoundaryCurve<'a> {
     pub continuity: Continuity,
 }
 
+/// The face beside edge `e` of `r`, walked the way `forward` says: its surface and domain, and
+/// whether its loop runs the edge the way the chain does. Refused for an edge that is not an
+/// open edge of one face.
+fn beside(label: &str, r: &Brep, e: usize, forward: bool) -> Result<Beside> {
+    let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid(format!("{label}: an edge reference")))?;
+    let [u] = edge.uses.as_slice() else {
+        return Err(KernelError::Invalid(format!("{label}: G1 and G2 need an open edge of a surface (an edge with a face on one side only)")));
+    };
+    // How the face's loop (counter-clockwise about its surface's natural normal) runs the edge.
+    let face = r.faces.get(u.face as usize).ok_or_else(|| KernelError::Failed("boundary surface: an edge's face".into()))?;
+    let in_loop = match face.loops.get(u.r#loop as usize) {
+        Some(solidcore_record::brep::Loop::Edges { edges }) => edges.get(u.position as usize).map(|x| x.forward),
+        _ => None,
+    };
+    let in_loop = in_loop.ok_or_else(|| KernelError::Failed("boundary surface: an edge's face".into()))?;
+    Ok(Beside { surface: face.parameters().clone(), domain: face.domain, along: in_loop == forward })
+}
+
+/// The surface's record spline as a [`NurbsSurface`].
+fn nurbs_of(s: &solidcore_record::brep::Surface) -> Result<NurbsSurface> {
+    let fail = || KernelError::Failed("boundary surface: the surface is not a spline".into());
+    let solidcore_record::brep::Surface::Spline { u_knots, v_knots, points } = s else {
+        return Err(fail());
+    };
+    let nu = points.len();
+    let nv = points.first().map_or(0, Vec::len);
+    let du = u_knots.len().checked_sub(nu + 1).ok_or_else(fail)?;
+    let dv = v_knots.len().checked_sub(nv + 1).ok_or_else(fail)?;
+    let mut pts = Vec::with_capacity(nu * nv);
+    for b in 0..nv {
+        for col in points {
+            let p = col.get(b).ok_or_else(fail)?;
+            pts.push(Vec3::new(p[0], p[1], p[2]));
+        }
+    }
+    let weights = vec![1.0; pts.len()];
+    NurbsSurface::new([du, dv], [u_knots.clone(), v_knots.clone()], &pts, &weights).map_err(|e| KernelError::Failed(format!("boundary surface: {e}")))
+}
+
+/// A point for a message, each coordinate to a thousandth of a millimetre.
+fn point_text(p: [f64; 3]) -> String {
+    let c = |x: f64| (x * 1000.0).round() / 1000.0 + 0.0;
+    format!("({}, {}, {})", c(p[0]), c(p[1]), c(p[2]))
+}
+
+/// The refusal in the words the boundary surface has always used, naming the curves by label.
+fn describe(r: BoundaryRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
+    use BoundaryRefusal as R;
+    let label = |c: CurveRef| {
+        let list = if c.v { v } else { u };
+        list.get(c.index).map_or_else(|| "a curve".to_owned(), |x| x.label.clone())
+    };
+    let invalid = KernelError::Invalid;
+    let unsupported = |m: String| KernelError::Invalid(format!("not supported yet: {m}"));
+    match r {
+        R::Source { curve, problem } => {
+            let l = label(curve);
+            invalid(match problem {
+                SourceProblem::Count => format!("{l} has no curves, or too many"),
+                SourceProblem::Apart => format!("{l}: its curves don't meet end to end"),
+                SourceProblem::NoLength => format!("{l} has no length"),
+                SourceProblem::NotEvaluated => format!("{l}: an edge can't be evaluated"),
+                SourceProblem::NotFinite => format!("{l} has a point that is not a finite number"),
+            })
+        }
+        R::TooManyPieces { curve } => KernelError::TooLarge(format!("{} has more than 1024 pieces", label(curve))),
+        R::NotEvaluated { curve } => invalid(format!("{} can't be evaluated", label(curve))),
+        R::PointMoves { curve } => invalid(format!("{} is meant to be a point but moves", label(curve))),
+        R::PointConditioned { curve } => invalid(format!("{} is a point: a continuity condition needs a curve", label(curve))),
+        R::NoLength { curve } => invalid(format!("{} has no length", label(curve))),
+        R::Miss { a, b, gap, at, tol } => invalid(format!(
+            "{} and {} don't meet: they pass {gap:.4} mm apart near ({:.3}, {:.3}, {:.3}) (the crossing tolerance is {tol} mm)",
+            label(a),
+            label(b),
+            at[0],
+            at[1],
+            at[2]
+        )),
+        R::CrossTwice { a, b } => invalid(format!("{} and {} cross more than once", label(a), label(b))),
+        R::NotFitted { what, off, joint } => {
+            let name = match what {
+                FitTarget::Curve(c) => label(c),
+                FitTarget::CrossTangent(c) => format!("the cross-boundary tangent along {}", label(c)),
+            };
+            let what = format!("{name} (off by {off:.2e} at the best fit)");
+            unsupported(match joint {
+                Some((p, angle)) => format!(
+                    "{what} can't be fitted closely enough; its curves meet at {} turning by {:.1}°: a curve with a sharp corner, or one that turns very sharply, can't be part of a boundary surface",
+                    point_text(p),
+                    angle.to_degrees()
+                ),
+                None => format!("{what} can't be fitted closely enough: a curve that turns very sharply can't be part of a boundary surface"),
+            })
+        }
+        R::CrossedOutOfOrder { curve } => invalid(format!("{} is crossed out of order", label(curve))),
+        R::TooManyCurves => KernelError::TooLarge(format!("more than {MAX_NETWORK_CURVES} curves in one direction")),
+        R::Closed { curve } => unsupported(format!("{} is closed: closed curves in a boundary surface", label(curve))),
+        R::ConditionsBothWays => unsupported("continuity conditions on curves of both directions (on two boundaries that meet at a corner)".into()),
+        R::TooFewCurves => invalid("a boundary surface needs two curves in one direction, or crossing curves".into()),
+        R::OneCurve => invalid("a boundary surface needs two curves in one direction".into()),
+        R::PointMisplaced => invalid("a point can stand for one side of the patch only, with curves running from it to the side across".into()),
+        R::OutOfOrder { curve } => invalid(format!("{} crosses the other curves out of order (or two of them at one point)", label(curve))),
+        R::MeetAtEnd { a, b } => invalid(format!(
+            "{} and {} meet at an end the other curves don't reach, so a surface through the curves in turn would fold back past them there. Curves that meet end to end are the sides of a patch: give the two that share a corner (the surface spans to the side across), or cross them with curves of the other direction",
+            label(a),
+            label(b)
+        )),
+        R::PointInside { curve } => invalid(format!("{} lies inside the network: a point can only stand for a side", label(curve))),
+        R::ConditionInside { curve } => invalid(format!("{} lies inside the network: continuity applies only to a boundary curve", label(curve))),
+        R::MustStartOn { v: vc, u: uc } => invalid(format!("{} must start on {}: it crosses it partway along", label(vc), label(uc))),
+        R::NoDirection { v: vc, u: uc } => invalid(format!("{} has no direction where it meets {}", label(vc), label(uc))),
+        R::LeavesFace { v: vc, u: uc, continuity, degrees } => invalid(format!(
+            "{} meets the {} boundary {} at {degrees:.2}° to its face: it must leave the face tangent to it there",
+            label(vc),
+            if continuity == ops_net::Continuity::G2 { "G2" } else { "G1" },
+            label(uc)
+        )),
+        R::TurnsBack { v: vc, u: uc } => invalid(format!("{} turns back over the face of {} where it meets it", label(vc), label(uc))),
+        R::CurvatureOff { v: vc, u: uc, got, want } => invalid(format!(
+            "{} meets the G2 boundary {} with a normal curvature of {got:.5} /mm where the face has {want:.5} /mm: it must follow the face's curvature there",
+            label(vc),
+            label(uc)
+        )),
+        R::TangentTurnsBack { curve } => invalid(format!("the surface's tangent across {} would turn back over its face", label(curve))),
+        R::FaceNotEvaluated { curve, at } => {
+            invalid(format!("the face along {} can't be evaluated at ({:.3}, {:.3}, {:.3})", label(curve), at[0], at[1], at[2]))
+        }
+        R::FaceNoNormal { curve } => invalid(format!("the face along {} has no normal", label(curve))),
+        R::AlongNormal { curve } => invalid(format!("{} runs along its face's normal", label(curve))),
+        R::NoOutward { curve } => invalid(format!("the face along {} has no outward direction", label(curve))),
+        R::CrossEndAndPartway => invalid("a curve crosses the others at the end of some and partway along others".into()),
+        R::CrossOutOfOrder => invalid("the curves cross out of order".into()),
+        R::SamePlace => invalid("two curves cross the others at the same place".into()),
+        R::OnEachOther { a, b } => invalid(format!("{} and {} lie on each other", label(a), label(b))),
+    }
+}
+
 /// One B-spline face through curves `u` (two or more; or one with a continuity condition, crossed
 /// by `v`) and `v` (none: a loft through `u`; two each way and no more: a Coons patch; more: a
 /// Gordon surface through the network). A surface body; its history has no operands (the face
@@ -84,15 +221,29 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
     }
     {
         let mut corners: Vec<Vec3> = Vec::new();
-        let mut to_net = |c: &BoundaryCurve| -> Result<NetworkCurve<'static>> {
-            let (curve, face): (Box<dyn NetCurve>, Option<EdgeFaces>) = match &c.source {
-                CurveSource::Sketch { plane, segs } => (Box::new(SketchChain::new(&c.label, plane, segs)?), None),
-                CurveSource::Points(pts) => (Box::new(Polyline::new(&c.label, pts)?), None),
+        let mut to_net = |c: &BoundaryCurve| -> Result<OpsCurve> {
+            let order = net_order(c)?;
+            if order != ops_net::Continuity::G0 && !matches!(c.source, CurveSource::Edges { .. }) {
+                return Err(KernelError::Invalid(format!("{}: G1 and G2 apply only to a body's edges", c.label)));
+            }
+            Ok(match &c.source {
+                CurveSource::Sketch { plane, segs } => {
+                    if segs.is_empty() || segs.len() > MAX_CHAIN_CURVES {
+                        return Err(KernelError::Invalid(format!("{} has no curves, or too many", c.label)));
+                    }
+                    let mut pieces = Vec::with_capacity(segs.len());
+                    for s in segs {
+                        let (curve, _) = crate::freeform::segment(plane, s)?;
+                        pieces.push((curve, crate::freeform::INTERVAL));
+                    }
+                    OpsCurve::Sketch(pieces)
+                }
+                CurveSource::Points(pts) => OpsCurve::Points(pts.iter().map(|p| [p.x, p.y, p.z]).collect()),
                 CurveSource::Point(p) => {
                     if !p.is_finite() {
                         return Err(KernelError::Invalid(format!("{} is not a finite point", c.label)));
                     }
-                    (Box::new(PointCurve(*p)), None)
+                    OpsCurve::Point([p.x, p.y, p.z])
                 }
                 CurveSource::Edges { body, at } => {
                     if at.is_empty() || at.len() > MAX_EDGE_PICKS || at.iter().any(|p| !p.is_finite()) {
@@ -111,26 +262,28 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                             corners.push(Vec3::new(v.point[0], v.point[1], v.point[2]));
                         }
                     }
-                    let face = match c.continuity {
-                        Continuity::G0 => None,
-                        _ => Some(EdgeFaces::new(&c.label, body, &chain)?),
-                    };
-                    (Box::new(EdgeChain::new(&c.label, r, &chain)?), face)
+                    let mut pieces = Vec::with_capacity(chain.len());
+                    for &(e, forward) in &chain {
+                        let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid(format!("{}: an edge reference", c.label)))?;
+                        let [t0, t1] = edge.interval;
+                        let beside = match order {
+                            ops_net::Continuity::G0 => None,
+                            _ => Some(beside(&c.label, r, e, forward)?),
+                        };
+                        pieces.push(EdgePiece { curve: edge.parameters().clone(), interval: if forward { [t0, t1] } else { [t1, t0] }, beside });
+                    }
+                    OpsCurve::Edges { pieces, continuity: order }
                 }
-            };
-            if c.continuity != Continuity::G0 && face.is_none() {
-                return Err(KernelError::Invalid(format!("{}: G1 and G2 apply only to a body's edges", c.label)));
-            }
-            let order = net_order(c)?;
-            Ok(NetworkCurve { label: c.label.clone(), curve, condition: face.map(|f| (order, Box::new(f) as Box<dyn CrossFace>)) })
+            })
         };
-        let nu: Vec<NetworkCurve> = u.iter().map(&mut to_net).collect::<Result<_>>()?;
-        let nv: Vec<NetworkCurve> = v.iter().map(&mut to_net).collect::<Result<_>>()?;
-        let surface = network::network_surface(nu, nv, Tolerances { cross: CROSS_TOLERANCE, fit: FIT_TOLERANCE }).map_err(|e| match e {
-            SplineError::Unsupported(m) => KernelError::Invalid(format!("not supported yet: {m}")),
-            SplineError::TooLarge(m) => KernelError::TooLarge(m),
-            SplineError::Invalid(m) => KernelError::Invalid(m),
+        let nu: Vec<OpsCurve> = u.iter().map(&mut to_net).collect::<Result<_>>()?;
+        let nv: Vec<OpsCurve> = v.iter().map(&mut to_net).collect::<Result<_>>()?;
+        let record = ops_net::boundary_surface(&nu, &nv, CROSS_TOLERANCE, FIT_TOLERANCE).map_err(|e| match e {
+            solidcore_ops::Error::Boundary(r) => describe(r, u, v),
+            solidcore_ops::Error::Argument => KernelError::Invalid("boundary surface: a curve or face the kernel refuses".into()),
+            other => KernelError::Failed(format!("boundary surface: {other}")),
         })?;
+        let surface = nurbs_of(&record)?;
         // The surface is fitted to its curves (a non-rational surface cannot hold an arc
         // exactly), so each side's edges carry the proved distance of its input curve from the
         // surface as their tolerance: the B-rep states the construction's real error, and a
@@ -277,275 +430,6 @@ pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
         return Err(KernelError::Invalid("the surface shares no edge with the body it joins".into()));
     }
     Ok(joined)
-}
-
-/// Sketch segments on a plane, run end to end by arc length.
-struct SketchChain {
-    plane: Plane,
-    segs: Vec<Seg2>,
-    /// Cumulative length at the start of each segment, and the total.
-    starts: Vec<f64>,
-    total: f64,
-}
-
-impl SketchChain {
-    fn new(label: &str, plane: &Plane, segs: &[Seg2]) -> Result<SketchChain> {
-        if segs.is_empty() || segs.len() > MAX_CHAIN_CURVES {
-            return Err(KernelError::Invalid(format!("{label} has no curves, or too many")));
-        }
-        if segs.windows(2).any(|w| w[0].end().dist(w[1].start()) > 1e-6) {
-            return Err(KernelError::Invalid(format!("{label}: its curves don't meet end to end")));
-        }
-        let mut starts = Vec::with_capacity(segs.len());
-        let mut total = 0.0;
-        for s in segs {
-            starts.push(total);
-            total += s.length();
-        }
-        if !(total > 0.0 && total.is_finite()) {
-            return Err(KernelError::Invalid(format!("{label} has no length")));
-        }
-        Ok(SketchChain { plane: *plane, segs: segs.to_vec(), starts, total })
-    }
-}
-
-impl NetCurve for SketchChain {
-    fn point(&mut self, t: f64) -> Option<Vec3> {
-        let at = t.clamp(0.0, 1.0) * self.total;
-        let k = self.starts.partition_point(|s| *s <= at).saturating_sub(1);
-        let (seg, start) = (self.segs.get(k)?, self.starts.get(k)?);
-        let len = seg.length();
-        let local = if len > 0.0 { ((at - start) / len).clamp(0.0, 1.0) } else { 0.0 };
-        let p = self.plane.to_world(seg.point_at(local));
-        p.is_finite().then_some(p)
-    }
-
-    /// The joint whose two segments' tangents there differ most: the angle between the end
-    /// tangent of one and the start tangent of the next (a rigid map to the model keeps it).
-    fn sharpest_joint(&self) -> Option<(Vec3, f64)> {
-        let mut sharpest: Option<(Vec3, f64)> = None;
-        for w in self.segs.windows(2) {
-            let (a, b) = (w[0].end_tangent(), w[1].start_tangent());
-            let Ok(angle) = solidcore_ops::joint_turn::joint_turn([a.x, a.y], [b.x, b.y]) else { continue };
-            if sharpest.is_none_or(|(_, most)| angle > most) {
-                sharpest = Some((self.plane.to_world(w[0].end()), angle));
-            }
-        }
-        sharpest
-    }
-
-    fn joints(&self) -> Vec<f64> {
-        self.starts.iter().skip(1).map(|s| s / self.total).collect()
-    }
-}
-
-/// A 3D polyline followed smoothly: a cubic through its points by chord length (fewer points, a
-/// lower degree; a long one resampled first).
-struct Polyline {
-    curve: CurveN<3>,
-    end: f64,
-}
-
-impl Polyline {
-    fn new(label: &str, pts: &[Vec3]) -> Result<Polyline> {
-        let mut clean: Vec<Vec3> = Vec::with_capacity(pts.len());
-        for p in pts {
-            if !p.is_finite() {
-                return Err(KernelError::Invalid(format!("{label} has a point that is not a finite number")));
-            }
-            if clean.last().is_none_or(|q: &Vec3| q.dist(*p) > 1e-9) {
-                clean.push(*p);
-            }
-        }
-        let pts = resample(&clean, MAX_WIRE_POINTS);
-        if pts.len() < 2 {
-            return Err(KernelError::Invalid(format!("{label} has no length")));
-        }
-        let mut params = vec![0.0];
-        for w in pts.windows(2) {
-            params.push(params.last().copied().unwrap_or(0.0) + w[0].dist(w[1]));
-        }
-        let end = params.last().copied().unwrap_or(0.0);
-        let data: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
-        let curve = CurveN::interpolate(&params, &data, (pts.len() - 1).min(3))
-            .map_err(|e| KernelError::Invalid(format!("{label} can't be followed smoothly: {e}")))?;
-        Ok(Polyline { curve, end })
-    }
-}
-
-impl NetCurve for Polyline {
-    fn point(&mut self, t: f64) -> Option<Vec3> {
-        let ([x, y, z], _) = self.curve.eval(t.clamp(0.0, 1.0) * self.end)?;
-        Some(Vec3::new(x, y, z))
-    }
-}
-
-/// At most `max` points evenly along a polyline by arc length, its ends kept.
-fn resample(pts: &[Vec3], max: usize) -> Vec<Vec3> {
-    if pts.len() <= max || max < 2 {
-        return pts.to_vec();
-    }
-    let mut cum = vec![0.0];
-    for w in pts.windows(2) {
-        cum.push(cum.last().copied().unwrap_or(0.0) + w[0].dist(w[1]));
-    }
-    let total = cum.last().copied().unwrap_or(0.0);
-    (0..max)
-        .filter_map(|k| {
-            let at = total * k as f64 / (max - 1) as f64;
-            let i = cum.partition_point(|c| *c <= at).saturating_sub(1).min(pts.len().saturating_sub(2));
-            let (c0, c1) = (cum.get(i)?, cum.get(i + 1)?);
-            let w = if c1 > c0 { ((at - c0) / (c1 - c0)).clamp(0.0, 1.0) } else { 0.0 };
-            Some(pts.get(i)?.lerp(*pts.get(i + 1)?, w))
-        })
-        .collect()
-}
-
-/// A chain of a body's edges (each walked the way the chain runs along it), by their lengths;
-/// a point a fraction of the way along an edge is at that fraction of its parameter interval.
-struct EdgeChain {
-    edges: Vec<(CurveEval, [f64; 2])>,
-    starts: Vec<f64>,
-    total: f64,
-}
-
-/// The curves of `chain` (edges of `r`), each with its interval in the chain's direction.
-fn chain_curves(label: &str, r: &Brep, chain: &Chain) -> Result<Vec<(CurveEval, [f64; 2])>> {
-    chain
-        .iter()
-        .map(|&(e, forward)| {
-            let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid(format!("{label}: an edge reference")))?;
-            let c = CurveEval::new(edge.parameters()).map_err(|err| KernelError::Invalid(format!("{label}: {err}")))?;
-            let [t0, t1] = edge.interval;
-            Ok((c, if forward { [t0, t1] } else { [t1, t0] }))
-        })
-        .collect()
-}
-
-/// The point `f` (0…1) of the way along a directed interval of a curve.
-fn along((c, [a, z]): &(CurveEval, [f64; 2]), f: f64) -> Option<Vec3> {
-    c.point(a + (z - a) * f.clamp(0.0, 1.0))
-}
-
-impl EdgeChain {
-    fn new(label: &str, r: &Brep, chain: &Chain) -> Result<EdgeChain> {
-        let edges = chain_curves(label, r, chain)?;
-        let mut starts = Vec::with_capacity(edges.len());
-        let mut total = 0.0;
-        for e in &edges {
-            let pts = (0..=16).map(|k| along(e, k as f64 / 16.0)).collect::<Option<Vec<_>>>();
-            let pts = pts.ok_or_else(|| KernelError::Invalid(format!("{label}: an edge can't be evaluated")))?;
-            starts.push(total);
-            total += pts.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
-        }
-        if !(total > 0.0 && total.is_finite()) {
-            return Err(KernelError::Invalid(format!("{label} has no length")));
-        }
-        Ok(EdgeChain { edges, starts, total })
-    }
-}
-
-impl NetCurve for EdgeChain {
-    fn point(&mut self, t: f64) -> Option<Vec3> {
-        let at = t.clamp(0.0, 1.0) * self.total;
-        let k = self.starts.partition_point(|s| *s <= at).saturating_sub(1);
-        let start = *self.starts.get(k)?;
-        let end = self.starts.get(k + 1).copied().unwrap_or(self.total);
-        let local = if end > start { ((at - start) / (end - start)).clamp(0.0, 1.0) } else { 0.0 };
-        along(self.edges.get(k)?, local)
-    }
-
-    fn joints(&self) -> Vec<f64> {
-        self.starts.iter().skip(1).map(|s| s / self.total).collect()
-    }
-}
-
-/// The faces along a chain of edges, each edge an open edge of one face of its body: their
-/// frames and second fundamental forms where a boundary surface meets them (G1 and G2
-/// conditions).
-pub(crate) struct EdgeFaces {
-    sides: Vec<EdgeSide>,
-}
-
-/// One edge of the chain: points along it (to find the edge nearest a point), the surface of
-/// its face, whether the face's boundary runs along the chain (`along`), and the surface
-/// parameters found last (the next search starts there).
-struct EdgeSide {
-    pts: Vec<Vec3>,
-    surface: SurfaceEval,
-    along: bool,
-    hint: Option<[f64; 2]>,
-}
-
-impl EdgeFaces {
-    pub(crate) fn new(label: &str, body: &Body, chain: &Chain) -> Result<EdgeFaces> {
-        let r = body.record();
-        let curves = chain_curves(label, r, chain)?;
-        let mut sides = Vec::with_capacity(chain.len());
-        for (&(e, forward), curve) in chain.iter().zip(&curves) {
-            let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid(format!("{label}: an edge reference")))?;
-            let [u] = edge.uses.as_slice() else {
-                return Err(KernelError::Invalid(format!(
-                    "{label}: G1 and G2 need an open edge of a surface (an edge with a face on one side only)"
-                )));
-            };
-            // How the face's loop (counter-clockwise about its surface's natural normal) runs the edge.
-            let face = r.faces.get(u.face as usize).ok_or_else(|| KernelError::Failed("boundary surface: an edge's face".into()))?;
-            let in_loop = match face.loops.get(u.r#loop as usize) {
-                Some(solidcore_record::brep::Loop::Edges { edges }) => edges.get(u.position as usize).map(|x| x.forward),
-                _ => None,
-            };
-            let in_loop = in_loop.ok_or_else(|| KernelError::Failed("boundary surface: an edge's face".into()))?;
-            let pts = (0..=16).map(|k| along(curve, k as f64 / 16.0)).collect::<Option<Vec<_>>>();
-            let pts = pts.ok_or_else(|| KernelError::Invalid(format!("{label}: an edge can't be evaluated")))?;
-            let surface = SurfaceEval::new(face.parameters()).map_err(|err| KernelError::Failed(format!("boundary surface: {err}")))?;
-            sides.push(EdgeSide { pts, surface, along: in_loop == forward, hint: None });
-        }
-        Ok(EdgeFaces { sides })
-    }
-}
-
-impl CrossFace for EdgeFaces {
-    fn frame(&mut self, at: Vec3, tangent: Vec3) -> Option<FaceFrame> {
-        // The edge nearest the point, and the chain's direction along it there.
-        let near = |s: &EdgeSide| s.pts.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
-        let k = (0..self.sides.len()).min_by(|a, b| near(&self.sides[*a]).total_cmp(&near(&self.sides[*b])))?;
-        let side = self.sides.get_mut(k)?;
-        let seg = side.pts.windows(2).min_by(|a, b| at.dist_to_segment(a[0], a[1]).total_cmp(&at.dist_to_segment(b[0], b[1])))?;
-        let chain_dir = seg[1] - seg[0];
-        let s = &side.surface;
-        let [u, v] = s.project(at, side.hint, f64::INFINITY).or_else(|| s.project(at, None, f64::INFINITY))?;
-        side.hint = Some([u, v]);
-        let (_, su, sv) = s.derivs(u, v)?;
-        let normal = su.cross(sv).normalized()?;
-        // The face's loop runs counter-clockwise about its surface's normal, so the face lies to
-        // the left of it: outward is the loop's direction × the normal.
-        let wire = if side.along { chain_dir } else { -chain_dir };
-        let outward = wire.cross(normal).normalized()?;
-        // The second fundamental form, in the basis of the tangent asked about and outward.
-        let t = (tangent - normal * tangent.dot(normal)).normalized()?;
-        let b = (outward - t * outward.dot(t)).normalized()?;
-        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
-        let det = e * g - f * f;
-        if !(det.abs() > 1e-24) {
-            return None;
-        }
-        // II(w, w) = L·α² + 2M·αβ + N·β² for w = α·S_u + β·S_v, with L, M, N the surface's
-        // second derivatives along its unit normal (do Carmo, §3-3): exact, rational surfaces
-        // included, and with nothing sampled beyond the edge, where the face's domain ends.
-        let (suu, suv, svv) = s.second(u, v)?;
-        let (l, m, nn) = (suu.dot(normal), suv.dot(normal), svv.dot(normal));
-        let ii = |w: Vec3| -> Option<f64> {
-            let (p, q) = (w.dot(su), w.dot(sv));
-            let (alpha, beta) = ((p * g - q * f) / det, (q * e - p * f) / det);
-            let out = l * alpha * alpha + 2.0 * m * alpha * beta + nn * beta * beta;
-            out.is_finite().then_some(out)
-        };
-        let (tt, bb) = (ii(t)?, ii(b)?);
-        let tb = (ii(t + b)? - tt - bb) / 2.0;
-        let form = [tt, tb, bb];
-        form.iter().all(|x| x.is_finite()).then_some(FaceFrame { normal, outward: b, form })
-    }
 }
 
 /// The face of a network surface: its four sides from the surface's boundary rows, each split
@@ -703,6 +587,7 @@ mod tests {
     use super::*;
     use crate::patch_region;
     use solidcore_record::{Loop2, Region2, Vec2};
+    use solidcraft_geom::brep::eval::SurfaceEval;
 
     fn sketch(label: &str, plane: Plane, segs: Vec<Seg2>) -> BoundaryCurve<'static> {
         BoundaryCurve { label: label.into(), source: CurveSource::Sketch { plane, segs }, continuity: Continuity::G0 }
