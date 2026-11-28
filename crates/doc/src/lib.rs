@@ -476,6 +476,9 @@ mod saved_text_font_tests;
 mod tests;
 #[cfg(test)]
 mod tolerance_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod weld_motion_tests;
 
 mod anchor_frame;
 pub use anchor_frame::state_in_face_anchor_frame;
