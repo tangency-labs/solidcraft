@@ -1635,6 +1635,78 @@ fn flat_faces_written_as_b_splines_get_the_bead_of_their_plane() {
     }
 }
 
+/// A flat B-spline face tilted along the edge, so it leaves the edge's line (an import's
+/// gap): its control points lie on its own plane, but 1.5 times the tolerance off the plane
+/// that holds the edge and the face's normal, where the bead is built. It is refused as a joint
+/// not between planes, naming the edge, whichever end the face turns about. The check used to
+/// test the points against the face's own normal and built the bead off the face when it
+/// turned about the edge's start.
+#[test]
+fn a_flat_b_spline_face_tilted_off_the_edge_s_line_is_refused() {
+    use solidcore::nurbs::b_spline_curve::ControlPointForm;
+    use solidcore::surface::surface::p2::SurfaceKind;
+    use solidcore::surface::surface::Surface;
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for pivot in [0.0, LENGTH] {
+        let mut k = kernel();
+        let (mut b, e) = corner_as_flat_splines(&mut k, 0.0);
+        let tol = b.tolerance();
+        // the first face holding the edge's line (the z axis): turned about z = pivot
+        let faces: Vec<FaceId> = b.face_list().to_vec();
+        let f = faces
+            .into_iter()
+            .find(|&f| {
+                let s = b.face(f).unwrap().surface.clone().unwrap();
+                let SurfaceKind::BSpline(s) = s.kind() else {
+                    return false;
+                };
+                let net = s.control_point_net().unwrap();
+                let n = (net.points[1] - net.points[0])
+                    .cross(net.points[2] - net.points[0])
+                    .unitize()
+                    .unwrap();
+                n.z.abs() < 1e-9 && (net.points[0] - Point3::new(0.0, 0.0, 0.0)).dot(n).abs() < 1e-9
+            })
+            .expect("a face holding the edge");
+        let old = b.face(f).unwrap().surface.clone().unwrap();
+        let SurfaceKind::BSpline(s) = old.kind() else {
+            unreachable!()
+        };
+        let mut spline = s.clone();
+        let net = spline.control_point_net().unwrap();
+        let n = (net.points[1] - net.points[0])
+            .cross(net.points[2] - net.points[0])
+            .unitize()
+            .unwrap();
+        let far = net
+            .points
+            .iter()
+            .map(|p| (p.z - pivot).abs())
+            .fold(0.0, f64::max);
+        let slope = 1.5 * tol / far;
+        for (i, &p) in net.points.iter().enumerate() {
+            let q = p + n * (slope * (p.z - pivot));
+            spline
+                .set_control_point(
+                    ControlPointForm::NonRational,
+                    i / net.v_count,
+                    i % net.v_count,
+                    q,
+                    1.0,
+                )
+                .unwrap();
+        }
+        let mut new = Surface::from(spline);
+        new.set_owner(old.owner());
+        b.face_mut(f).unwrap().surface = Some(new);
+        let before = smb(&k, &b);
+        let err = beads_apart(&mut k, &mut b, &[e], &[size], 0.0, &[]).unwrap_err();
+        assert!(smb(&k, &b) == before, "{pivot}: the corner changed");
+        assert_not_built(&err, WeldGap::CurvedJoint);
+        assert_eq!(named_edge(&err), Some(e), "{pivot}: {err:?}");
+    }
+}
+
 /// A part finer than the kernel's zone tolerance (an import's 5e-8): the bead body is swept at
 /// the zone tolerance, so a leg below eight times that is refused as `SizeBelowResolution`
 /// naming the zone tolerance and the edge, where it used to fail in the sweep with no reason
