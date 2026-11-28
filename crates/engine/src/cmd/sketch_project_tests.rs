@@ -85,11 +85,19 @@ fn a_design_saved_before_body_link_capture_takes_it_on_the_first_move() {
     }
     let mut json: Value = serde_json::from_str(&saved).unwrap();
     strip(&mut json);
-    let mut s = Session::new(solidcraft_doc::Document::from_json(&json.to_string()).unwrap());
-    assert!(!s.doc.to_json().contains("\"body_placements\""));
-    assert_plate(&mut s, 0.0, "older design as saved");
-    run(&mut s, "occurrence.move", json!({"occurrence":"Part", "translate":[10,0,0]}));
-    assert_plate(&mut s, 10.0, "older design moved");
+    for drag in [false, true] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&json.to_string()).unwrap());
+        assert!(!s.doc.to_json().contains("\"body_placements\""));
+        assert_plate(&mut s, 0.0, "older design as saved");
+        if drag {
+            // What the Assemble drag runs on each frame.
+            run(&mut s, "occurrence.drag", json!({"occurrence":"Part", "at":[0,0,0], "point":[4,0,0], "continuous":true}));
+            run(&mut s, "occurrence.drag", json!({"occurrence":"Part", "at":[4,0,0], "point":[10,0,0]}));
+        } else {
+            run(&mut s, "occurrence.move", json!({"occurrence":"Part", "translate":[10,0,0]}));
+        }
+        assert_plate(&mut s, 10.0, if drag { "older design dragged" } else { "older design moved" });
+    }
 }
 
 #[test]
