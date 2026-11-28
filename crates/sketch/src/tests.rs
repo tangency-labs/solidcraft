@@ -3708,7 +3708,7 @@ fn a_radius_dimension_on_an_exact_half_circle_drives_the_sketch() {
     let rep = solve(&mut sk);
     assert!(rep.ok(), "{rep:?}");
     assert_eq!(rep.dof, 2, "{rep:?}");
-    let radius = sk.points[c].pos.dist(sk.points[start].pos);
+    let radius = sk.radius(arc).unwrap();
     assert!((radius - 12.0).abs() < 1e-7, "the radius did not take: {radius}");
     assert!(sk.points[c].pos.y.abs() > 1e-6, "the centre stayed on the chord: {:?}", sk.points[c].pos);
 }
