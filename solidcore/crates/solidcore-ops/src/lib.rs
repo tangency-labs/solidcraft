@@ -64,6 +64,7 @@ pub mod develop;
 pub mod dogbone;
 pub mod dome;
 pub mod dxf;
+pub mod edge_contacts;
 pub mod error;
 pub mod extend;
 pub mod extended_levels;
