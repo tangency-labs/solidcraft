@@ -253,76 +253,58 @@ fn split_glb(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
 /// geometry reads without them.
 const LOOK_EXTENSIONS: [&str; 5] = ["KHR_texture_transform", "KHR_texture_basisu", "EXT_texture_webp", "MSFT_texture_dds", "KHR_materials_unlit"];
 
-/// Walk the JSON with no retained document. Count before the glTF decoder can
-/// allocate its much wider typed records. The JSON parser still checks syntax.
-struct JsonBudget<'a> {
-    remaining: &'a mut usize,
-    max_items: usize,
-}
-
-impl<'de> de::DeserializeSeed<'de> for JsonBudget<'_> {
-    type Value = ();
-
-    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> std::result::Result<(), D::Error> {
-        *self.remaining = self.remaining.checked_sub(1).ok_or_else(|| de::Error::custom("glTF JSON value budget exceeded"))?;
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> de::Visitor<'de> for JsonBudget<'_> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a bounded JSON value")
-    }
-
-    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
-        Ok(())
-    }
-    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
-        Ok(())
-    }
-    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
-        Ok(())
-    }
-    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
-        Ok(())
-    }
-    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<(), E> {
-        Ok(())
-    }
-    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
-        let mut count = 0;
-        while seq.next_element_seed(JsonBudget { remaining: &mut *self.remaining, max_items: self.max_items })?.is_some() {
-            count += 1;
-            if count > self.max_items {
-                return Err(de::Error::custom("glTF JSON collection limit exceeded"));
-            }
-        }
-        Ok(())
-    }
-
-    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
-        let mut count = 0;
-        while map.next_key::<de::IgnoredAny>()?.is_some() {
-            count += 1;
-            if count > self.max_items {
-                return Err(de::Error::custom("glTF JSON collection limit exceeded"));
-            }
-            map.next_value_seed(JsonBudget { remaining: &mut *self.remaining, max_items: self.max_items })?;
-        }
-        Ok(())
-    }
-}
-
+/// Count JSON values and collection entries before the typed decoder allocates
+/// its records. Inspect token boundaries without converting numbers: unknown
+/// properties and extras may contain valid JSON numbers outside the f64 range.
 fn check_json_budget(json: &[u8], max_items: usize, mut max_values: usize) -> std::result::Result<(), serde_json::Error> {
-    let mut decoder = serde_json::Deserializer::from_slice(json);
-    de::DeserializeSeed::deserialize(JsonBudget { remaining: &mut max_values, max_items }, &mut decoder)?;
-    decoder.end()
+    let mut bytes = json.iter().copied().peekable();
+    let mut containers = Vec::<usize>::new();
+    while let Some(byte) = bytes.next() {
+        let opens_collection = match byte {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' | b':' => continue,
+            b'}' | b']' => {
+                containers.pop();
+                continue;
+            }
+            b'{' | b'[' => true,
+            b'"' => {
+                // Ignore punctuation inside strings, including escaped quotes.
+                while let Some(ch) = bytes.next() {
+                    match ch {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+                while bytes.next_if(|ch| ch.is_ascii_whitespace()).is_some() {}
+                // Object keys are counted by their values, not as extra values.
+                if bytes.peek() == Some(&b':') {
+                    continue;
+                }
+                false
+            }
+            _ => {
+                // A number or literal occupies one value, regardless of its length.
+                while bytes.next_if(|ch| !ch.is_ascii_whitespace() && !matches!(ch, b',' | b':' | b'{' | b'}' | b'[' | b']' | b'"')).is_some() {}
+                false
+            }
+        };
+        max_values = max_values.checked_sub(1).ok_or_else(|| <serde_json::Error as de::Error>::custom("glTF JSON value budget exceeded"))?;
+        if let Some(count) = containers.last_mut() {
+            *count += 1;
+            if *count > max_items {
+                return Err(<serde_json::Error as de::Error>::custom("glTF JSON collection limit exceeded"));
+            }
+        }
+        if opens_collection {
+            containers.push(0);
+        }
+    }
+    // Let Serde check the syntax (including trailing data) without materializing
+    // the document or converting numbers in values the typed decoder can skip.
+    serde_json::from_slice::<de::IgnoredAny>(json).map(|_| ())
 }
 
 /// The checked glTF document.
