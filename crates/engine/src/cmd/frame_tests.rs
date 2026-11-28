@@ -7633,14 +7633,24 @@ fn a_member_is_coped_to_a_curved_face() {
     let (m, y0, y1) = bar_along_x(&mut s);
     let b = s.model.state().body(&m[0]).unwrap().body.exact_bounds().unwrap();
     run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 200, "base": [300, 0, -100], "body_name": "Post"}));
-    run(&mut s, "frame.trim", json!({"members": m, "to": {"surface": {"face": [250, 0, 0]}}}));
-    let (volume, lo, hi) = bar_volume_and_box(&mut s, &m[0]);
-    let r: f64 = 50.0;
-    let far = y0.abs().max(y1.abs());
-    assert!(lo[0].abs() < 1e-6 && (hi[0] - (300.0 - (r * r - far * far).sqrt())).abs() < 1e-4, "{lo:?} {hi:?}");
-    let arc = |y: f64| (y * (r * r - y * y).sqrt() + r * r * (y / r).asin()) / 2.0;
-    let want = (b.max.z - b.min.z) * (300.0 * (y1 - y0) - (arc(y1) - arc(y0)));
-    assert!(rel(volume, want) < MEASURED, "{volume} against {want}");
+    let f = run(&mut s, "frame.trim", json!({"members": m, "to": {"surface": {"face": [250, 0, 0]}}}))["feature"].clone();
+    // With a weld gap the cut is the cylinder's surface moved out by the gap: radius 50 + gap.
+    for gap in [0.0, 2.0] {
+        if gap > 0.0 {
+            run(
+                &mut s,
+                "timeline.redefine",
+                json!({"feature": f, "command": "frame.trim", "params": {"members": m, "to": {"surface": {"face": [250, 0, 0]}}, "gap": gap}}),
+            );
+        }
+        let (volume, lo, hi) = bar_volume_and_box(&mut s, &m[0]);
+        let r: f64 = 50.0 + gap;
+        let far = y0.abs().max(y1.abs());
+        assert!(lo[0].abs() < 1e-6 && (hi[0] - (300.0 - (r * r - far * far).sqrt())).abs() < 1e-4, "gap {gap}: {lo:?} {hi:?}");
+        let arc = |y: f64| (y * (r * r - y * y).sqrt() + r * r * (y / r).asin()) / 2.0;
+        let want = (b.max.z - b.min.z) * (300.0 * (y1 - y0) - (arc(y1) - arc(y0)));
+        assert!(rel(volume, want) < MEASURED, "gap {gap}: {volume} against {want}");
+    }
     // The other members of the model are as they were: the post stands whole.
     assert!(bodies(&mut s).iter().any(|b| b.0 == "Post" && rel(b.1, PI * 2500.0 * 200.0) < MEASURED));
 }
@@ -7652,10 +7662,15 @@ fn a_member_is_coped_to_a_body_and_reads_as_changed() {
     let mut s = Session::default();
     let (m, _, _) = bar_along_x(&mut s);
     run(&mut s, "solid.box", json!({"length": 10, "width": 200, "height": 100, "corner": [200, -100, -50], "body_name": "Plate"}));
-    run(&mut s, "frame.trim", json!({"members": m, "to": {"body": "Plate"}}));
+    let f = run(&mut s, "frame.trim", json!({"members": m, "to": {"body": "Plate"}}))["feature"].clone();
     let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
     assert!((hi[0] - 200.0).abs() < 1e-6, "{hi:?}");
     assert!(rel(volume, 2025.0 * 200.0) < MEASURED, "{volume}");
+    // With a weld gap of 2 the plate is grown by 2 all round: the bar ends at x = 198.
+    run(&mut s, "timeline.redefine", json!({"feature": f, "command": "frame.trim", "params": {"members": m, "to": {"body": "Plate"}, "gap": 2}}));
+    let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - 198.0).abs() < 1e-6, "{hi:?}");
+    assert!(rel(volume, 2025.0 * 198.0) < MEASURED, "{volume}");
     // A coped end is no plane a later trim could rebuild it from: that trim is refused.
     let err = s.execute("frame.trim", &json!({"members": m, "to": {"plane": {"origin": [-50, 0, 0], "normal": [1, 0, 0]}}})).unwrap_err().to_string();
     assert!(err.contains("changed after it was made"), "{err}");
@@ -7667,9 +7682,6 @@ fn a_cope_that_cannot_be_made_is_refused() {
     let (m, _, _) = bar_along_x(&mut s);
     run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 200, "base": [300, 0, -100], "body_name": "Post"}));
     let before = s.doc.features.len();
-    // A weld gap round a curved face or a body is not made yet.
-    let err = s.execute("frame.trim", &json!({"members": m, "to": {"surface": {"face": [250, 0, 0]}}, "gap": 2})).unwrap_err().to_string();
-    assert!(err.contains("not supported yet: a weld gap"), "{err}");
     // A thin pin off to the side: its surface, extended, never crosses the bar.
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 200, "base": [300, 200, -100], "body_name": "Pin"}));
     let err = s.execute("frame.trim", &json!({"members": m, "to": {"surface": {"face": [295, 200, 0]}}})).unwrap_err().to_string();

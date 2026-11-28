@@ -340,11 +340,6 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
         }
         let copes: Vec<&Cope> = tools.iter().filter_map(|t| if let Tool::Cope(c) = t { Some(c) } else { None }).collect();
-        if !copes.is_empty() && gap > 0.0 {
-            return Err(DocError::Invalid(
-                "not supported yet: a weld gap at an end coped to a curved face or a body (set the gap to 0, or trim to a flat face or plane)".into(),
-            ));
-        }
         // Each coped end is run on past its target, then cut there ([`cope`]). The record keeps the
         // ends as they were before: a coped end is no plane.
         let before = ends;
@@ -355,8 +350,11 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             // shortcut: a face's run-on is measured from its whole body's box; take the face's own box once the kernel gives one.
             let b = c.body.exact_bounds()?;
-            let run = solidcraft_kernel::member_run_on(&laid.member, &ends, end_choice(*end), b.min, b.max, laid.region.interior_point())
-                .map_err(|why| refused(&rec.line, why))?;
+            // The run-on reaches past the target grown by the gap.
+            let grow = Vec3::new(gap, gap, gap);
+            let run =
+                solidcraft_kernel::member_run_on(&laid.member, &ends, end_choice(*end), b.min - grow, b.max + grow, laid.region.interior_point())
+                    .map_err(|why| refused(&rec.line, why))?;
             if std::mem::replace(moved.get_mut(run.which).ok_or_else(|| DocError::Invalid("member end".into()))?, true) {
                 return Err(DocError::Invalid(format!(
                     "two targets both trim the {} of `{}` (trim them in separate features)",
@@ -372,7 +370,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
         let mut body = build(laid, &ends, rec.feature)?;
         for (c, run) in &runs {
-            body = cope(body, c, run.keep, run.past, &m.name)?;
+            body = cope(body, c, gap, run.keep, run.past, &m.name)?;
         }
         let i = st.bodies.iter().position(|b| b.name == rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
         let Some(mb) = st.bodies.get(i) else { return Err(DocError::Unknown(format!("body `{}`", rec.body))) };
@@ -399,20 +397,47 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
 /// out, a surface body cutting it), keeping the piece that holds `keep`. Refused when the target
 /// does not cut across the member (the piece kept still holds `past`, in the run-on material past
 /// the target) or leaves nothing at `keep`.
-fn cope(member: Traced, c: &Cope, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
+fn cope(member: Traced, c: &Cope, gap: f64, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
     let across = || DocError::Invalid(format!("{} doesn't cut across `{name}`: it must reach across the member's whole section", c.name));
-    let (cut, pieces) = match c.face {
+    let gapped = |e: &dyn std::fmt::Display| {
+        DocError::Invalid(format!("not supported yet: a weld gap from {}: its offset cannot be built ({e}); set the gap to 0", c.name))
+    };
+    // With a gap, the target moved `gap` towards the member: a face's or a surface body's offset
+    // sheet on the side of the piece kept, a solid grown all round.
+    let grown;
+    let (body, face) = if gap > 0.0 {
+        let faces = match c.face {
+            Some(face) => vec![face],
+            None => (0..c.body.face_count()).collect(),
+        };
+        grown = if c.face.is_none() && !c.body.is_surface() {
+            kernel::offset_tool(&c.body, None, gap, None).map_err(|e| gapped(&e))?
+        } else {
+            let tol = (c.body.size() * 1e-4).clamp(1e-4, 1.0);
+            let sheet = kernel::offset_surface(&c.body, &faces, gap, tol).map_err(|e| gapped(&e))?;
+            // Each face's offset follows its surface's normal: the sheet is rebuilt on the other
+            // side when it lands further from the piece kept than the target is.
+            match (sheet.nearest_face(keep), c.body.nearest_face(keep)) {
+                (Some((moved, _)), Some((was, _))) if moved > was => kernel::offset_surface(&c.body, &faces, -gap, tol).map_err(|e| gapped(&e))?,
+                _ => sheet,
+            }
+        };
+        (&grown, c.face.map(|_| 0))
+    } else {
+        (&c.body, c.face)
+    };
+    let (cut, pieces) = match face {
         Some(face) => {
-            let pieces = kernel::split_body(&member.body, &kernel::SplitTool::Face { body: &c.body, face })?;
+            let pieces = kernel::split_body(&member.body, &kernel::SplitTool::Face { body, face })?;
             (member, pieces)
         }
-        None if c.body.is_surface() => {
-            let pieces = kernel::split_body_by_sheet_where_it_cuts(&member.body, &c.body, 0)?.ok_or_else(across)?;
+        None if body.is_surface() => {
+            let pieces = kernel::split_body_by_sheet_where_it_cuts(&member.body, body, 0)?.ok_or_else(across)?;
             (member, pieces)
         }
         None => {
-            let tool = crate::lineage::numbered_tool(c.body.clone());
-            let left = kernel::boolean(&member.body, &c.body, BoolOp::Cut)?
+            let tool = crate::lineage::numbered_tool(body.clone());
+            let left = kernel::boolean(&member.body, body, BoolOp::Cut)?
                 .ok_or_else(|| DocError::Invalid(format!("coping to {} leaves nothing of `{name}`", c.name)))?;
             let left = Traced::step(left, &[&member, &tool]);
             let pieces = left.body.lumps()?;
