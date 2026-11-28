@@ -12343,13 +12343,13 @@ mod tests {
                 .iter()
                 .find(|shape| {
                     matches!(&shape.shape, egui::Shape::Rect(rect)
-                if rect.fill == t.table_fill() && rect.rect.contains_rect(viewport))
+                if rect.fill == t.card_fill && rect.rect.contains_rect(viewport))
                 })
                 .expect("built-in mappings paint the shared card");
             assert!(card.clip_rect.expand(1.0).contains_rect(viewport));
             assert!(
                 !h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(band)
-                if band.fill == t.text.gamma_multiply(0.08) && band.rect.intersects(viewport))),
+                if band.fill == t.card_fill.lerp_to_gamma(t.form_primary, 0.06) && band.rect.intersects(viewport))),
                 "no header band"
             );
             assert!(!h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
