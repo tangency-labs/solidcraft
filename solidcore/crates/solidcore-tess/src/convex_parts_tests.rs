@@ -1,4 +1,5 @@
 use super::*;
+use solidcore::math::det;
 
 fn ring(pts: &[(f64, f64)]) -> Vec<Vec2> {
     pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect()
@@ -8,7 +9,7 @@ fn ring(pts: &[(f64, f64)]) -> Vec<Vec2> {
 fn circle(c: (f64, f64), r: f64, n: usize, hole: bool) -> Vec<Vec2> {
     let mut pts: Vec<Vec2> = (0..n)
         .map(|k| std::f64::consts::TAU * k as f64 / n as f64)
-        .map(|t| Vec2::new(c.0 + r * t.cos(), c.1 + r * t.sin()))
+        .map(|t| Vec2::new(c.0 + r * det::cos(t), c.1 + r * det::sin(t)))
         .collect();
     if hole {
         pts.reverse();

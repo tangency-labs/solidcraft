@@ -17,6 +17,7 @@ use crate::Mesh;
 use crate::convex_parts::convex_parts;
 use crate::vec::{Vec2Ext, VecExt};
 use crate::{EvalSurface, TessPlan};
+use solidcore::math::det;
 use solidcore_record::{Vec2, Vec3};
 
 /// Most vertices a polygon mesh may be made from (the plan's or mesh's vertices).
@@ -496,9 +497,7 @@ fn build(
         start = end;
     }
     let cos_tangent = if o.tangent_angle.is_finite() {
-        o.tangent_angle
-            .clamp(0.0, std::f64::consts::FRAC_PI_2)
-            .cos()
+        det::cos(o.tangent_angle.clamp(0.0, std::f64::consts::FRAC_PI_2))
     } else {
         1.0
     };
@@ -823,7 +822,7 @@ fn quad_score(p: [Vec3; 4], o: &PolyOptions) -> Option<f64> {
     // p = [p, r2, q, r1]: the triangles were (p, q, r1) and (q, p, r2).
     let n1 = (p[2] - p[0]).cross(p[3] - p[0]).normalized()?;
     let n2 = (p[0] - p[2]).cross(p[1] - p[2]).normalized()?;
-    if n1.dot(n2).clamp(-1.0, 1.0).acos() > o.max_fold {
+    if det::acos(n1.dot(n2).clamp(-1.0, 1.0)) > o.max_fold {
         return None;
     }
     let n = (n1 + n2).normalized()?;
@@ -840,7 +839,7 @@ fn quad_score(p: [Vec3; 4], o: &PolyOptions) -> Option<f64> {
             return None;
         }
         let angle = (prev - cur).dot(next - cur) / (la * lb);
-        let dev = (angle.clamp(-1.0, 1.0).acos() - std::f64::consts::FRAC_PI_2).abs();
+        let dev = (det::acos(angle.clamp(-1.0, 1.0)) - std::f64::consts::FRAC_PI_2).abs();
         if dev.is_nan() || dev > o.max_corner_dev {
             return None;
         }

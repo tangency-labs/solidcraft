@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::vec::Vec2Ext;
+use solidcore::math::det;
 use solidcore_record::Vec2;
 
 /// Most boundary points [`convex_parts`] takes (clipping ears is quadratic in them).
@@ -260,7 +261,7 @@ fn visible(ring: &[usize], m: Vec2, at: &impl Fn(usize) -> Vec2) -> Option<usize
             continue;
         }
         let d = q - m;
-        let key = (d.y.abs().atan2(d.x), d.len2());
+        let key = (det::atan2(d.y.abs(), d.x), d.len2());
         if key.0 < best_key.0 || (key.0 == best_key.0 && key.1 < best_key.1) {
             best = j;
             best_key = key;

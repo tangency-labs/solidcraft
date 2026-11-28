@@ -1,6 +1,7 @@
 use super::*;
 use crate::FacePlan;
 use crate::vec3 as to_kernel;
+use solidcore::math::det;
 
 /// A planar face through `pts` (all fixed), on a plane whose normal is `normal`.
 fn planar_face(
@@ -232,7 +233,7 @@ fn edges_without_flags_are_judged_from_the_normals() {
 /// Two unit squares side by side along x = 1, the second turned up by `angle` about that line,
 /// their shared edge a B-rep edge.
 fn hinge(angle: f64) -> TessPlan {
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (det::cos(angle), det::sin(angle));
     let left = vec![
         Vec3::new(0.0, 0.0, 0.0),
         Vec3::new(1.0, 0.0, 0.0),
@@ -378,7 +379,7 @@ fn a_planar_face_with_inner_points_is_one_ngon() {
     // A hexagon fanned around its centre.
     let mut pts: Vec<Vec3> = (0..6)
         .map(|k| f64::from(k) * std::f64::consts::TAU / 6.0)
-        .map(|t| Vec3::new(t.cos(), t.sin(), 0.0))
+        .map(|t| Vec3::new(det::cos(t), det::sin(t), 0.0))
         .collect();
     pts.push(Vec3::ZERO);
     let tris = (0..6u32).map(|k| [6, k, (k + 1) % 6]).collect();
@@ -668,11 +669,11 @@ fn tube(seg: u32, rows: u32) -> TessPlan {
         for i in 0..=seg {
             let t = std::f64::consts::TAU * f64::from(i) / f64::from(seg);
             pts.push(Vec3::new(
-                t.cos(),
-                t.sin(),
+                det::cos(t),
+                det::sin(t),
                 2.0 * f64::from(j) / f64::from(rows),
             ));
-            normals.push(Vec3::new(t.cos(), t.sin(), 0.0));
+            normals.push(Vec3::new(det::cos(t), det::sin(t), 0.0));
         }
     }
     let at = |i: u32, j: u32| j * (seg + 1) + i;
@@ -721,7 +722,7 @@ fn a_pole_is_a_fan_of_triangles() {
         for i in 0..=seg {
             let t = std::f64::consts::TAU * f64::from(i % seg) / f64::from(seg);
             pts.push(if j == 0 {
-                Vec3::new(t.cos(), t.sin(), 0.0)
+                Vec3::new(det::cos(t), det::sin(t), 0.0)
             } else {
                 Vec3::new(0.0, 0.0, 1.0)
             });
@@ -970,7 +971,7 @@ fn crowded_edges_and_tiny_welds_never_panic() {
     let mut triangles = Vec::new();
     for k in 0..300u32 {
         let t = f64::from(k) * 0.01;
-        positions.push(Vec3::new(0.5, t.cos(), t.sin()));
+        positions.push(Vec3::new(0.5, det::cos(t), det::sin(t)));
         triangles.push([0, 1, k + 2]);
     }
     let fan = Mesh {

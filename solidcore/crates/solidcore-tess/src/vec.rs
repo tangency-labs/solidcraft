@@ -2,6 +2,7 @@
 //! for bit, the planner was built and measured with (SolidCraft's geometry traits), so its plans
 //! do not move with the move into solidcore.
 
+use solidcore::math::det;
 use solidcore_record::{Vec2, Vec3};
 
 /// Below this length a vector has no direction ([`VecExt::normalized`]).
@@ -117,7 +118,7 @@ impl Vec2Ext for Vec2 {
         self.dot(self)
     }
     fn len(self) -> f64 {
-        self.x.hypot(self.y)
+        det::hypot(self.x, self.y)
     }
     fn dist(self, o: Vec2) -> f64 {
         (self - o).len()
