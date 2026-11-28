@@ -1883,6 +1883,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         modelling: report.modelling,
         volume,
         healed: report.healed.as_ref().map(solidcraft_kernel::ToleranceHeal::summary),
+        gap_repaired: report.gap_repaired.as_ref().map(solidcraft_kernel::GapRepair::summary),
         heal_failed: report.heal_failed.clone(),
         reoriented: report.reoriented,
     };
@@ -2543,6 +2544,46 @@ mod tests {
         let err = s.execute("body.repair", &json!({"body": "Bloco"})).unwrap_err().to_string();
         assert!(err.contains("SMLib's check fails the part") && !err.contains("nothing to repair"), "{err}");
         assert_eq!(s.doc.features.len(), n);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_repair_covers_bad_gap_and_unlocks_boolean_join() {
+        let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
+            .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+            .replace(
+                "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+                "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+            )
+            .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+            .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+            .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+            .replace(",#403,", ",")
+            .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+            .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+            .replace(",#441,", ",");
+        let dir = std::env::temp_dir().join(format!("solidcraft-badgap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_lifted.step");
+        std::fs::write(&path, step).unwrap();
+
+        let mut s = Session::default();
+        let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        assert_eq!(r["created_bodies"], json!(["Bloco"]), "{r}");
+        let id = r["feature"].as_u64().unwrap();
+        s.model.result(id).and_then(|f| f.import_report.clone()).expect("import check").settled().expect("check ends");
+        s.model.settle_import_checks();
+        let warning = s.model.result(id).unwrap().warning.clone().unwrap_or_default();
+        assert!(warning.contains("needs repair"), "{warning}");
+
+        let rep = run(&mut s, "body.repair", json!({"body": "Bloco"}));
+        let done = &rep["repair"];
+        assert!(done["gap_repaired"].as_str().is_some_and(|m| m.contains("fails 0 tests")), "{rep}");
+        assert_eq!((done["closed"].clone(), done["modelling"].clone()), (json!(true), json!(true)));
+
+        let joined =
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [18, 28, 8], "operation": "join", "targets": ["Bloco"]}));
+        assert!(joined.is_ok(), "boolean join should succeed after gap repair: {joined:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
