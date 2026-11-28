@@ -310,10 +310,12 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         let section = ats.iter().map(|at| section_reach(&regions, *at)).fold(0.0, f64::max);
         let reach: Vec<f64> =
             (0..segments.len()).map(|m| section + ends.get(m).map_or(0.0, |e| e.iter().flatten().map(|c| c.1).fold(0.0, f64::max))).collect();
-        // Overlaps are notched, never welded: no gap.
+        // Overlaps within the frame are notched, never welded: no gap. An earlier frame's tube the member passes
+        // through is fitted round as a free end is, standing off by the gap ([`fitting`]): the pieces either side
+        // are welded to it.
         let tool = |k: usize| member_tool(&segments, &regions, &placed, &ends, k, coped, 0.0);
         let overrides = (corners.as_slice(), overlap_overrides.as_slice());
-        let earlier = Earlier { tools: &earlier, reach: &earlier_reach };
+        let earlier = Earlier { tools: fitting, reach: &earlier_reach };
         resolve_overlaps(&mut made, &segments, (&laying, &lines, &joined, &reach), overrides, &earlier, &tool)?
     } else {
         Vec::new()
