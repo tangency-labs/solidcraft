@@ -544,6 +544,8 @@ struct InFlight {
     steps: Option<usize>,
     since: Instant,
     started: Arc<AtomicBool>,
+    /// Where it is in the app, for `control.cancel {connection, id}` from another connection.
+    job: Arc<Ticket>,
 }
 
 impl Running {
@@ -567,8 +569,44 @@ impl Running {
         };
         let method = req.method.chars().take(64).collect();
         let started = req.started.clone();
-        self.lock().push(InFlight { key, connection, id, method, command, steps, since: Instant::now(), started });
+        let job = Arc::clone(&req.ticket);
+        self.lock().push(InFlight { key, connection, id, method, command, steps, since: Instant::now(), started, job });
         Listing { running: Arc::clone(self), key }
+    }
+
+    /// The requests of connections other than `asker`'s, as `control.running` lists them.
+    fn others(&self, asker: u64) -> Vec<Value> {
+        let rows = self.result(asker);
+        rows.get("running").and_then(Value::as_array).into_iter().flatten().filter(|r| r.get("self").is_none()).cloned().collect()
+    }
+
+    /// `control.cancel {connection, id?}` from `asker`'s connection: cancel the request another
+    /// connection of this app (so with its token) has running, as that connection would. Waiting
+    /// its turn it is removed, computing off the window thread it is stopped; on the window thread
+    /// it cannot be. Its own connection's `control.pending` then reports how it ended.
+    fn cancel_other(&self, asker: u64, connection: u64, id: Option<&Value>) -> Value {
+        let id = id.filter(|v| !v.is_null());
+        let found = self
+            .lock()
+            .iter()
+            .find(|e| e.connection == connection && id.is_none_or(|id| *id == e.id))
+            .map(|e| (e.id.clone(), e.method.clone(), Arc::clone(&e.job)));
+        let Some((id, method, job)) = found else {
+            return json!({"ok": false, "error": format!(
+                "nothing to cancel: connection {connection} has no such request running (control.running lists them)"
+            )});
+        };
+        let (outcome, note) = match job.cancel() {
+            Cancel::Removed => ("removed", "cancelled: it was still waiting its turn and will not run; nothing was applied"),
+            Cancel::Stopped { .. } => ("stopped", "stopped: it was computing off the window thread; nothing was applied"),
+            Cancel::Already => ("already", "it was already cancelled or stopped; nothing of it was applied"),
+            Cancel::Running => {
+                return json!({"ok": false, "cancellable": false, "error": format!(
+                    "cannot be cancelled: request {id} of connection {connection} is running on the app's window thread; it finishes and its connection gets the reply"
+                )});
+            }
+        };
+        json!({"ok": true, "result": {"cancelled": id, "connection": connection, "by": asker, "method": method, "outcome": outcome, "note": note}})
     }
 
     /// The `control.running` result, as `asker`'s connection sees it.
@@ -867,13 +905,35 @@ impl Hub {
                         json!({"ok": true, "result": with_background(running.result(connection), &*self.protocol)})
                     } else if method == "control.capabilities" {
                         json!({"ok": true, "result": self.protocol.capabilities()})
+                    } else if method == "control.cancel"
+                        && late.is_none()
+                        && let Some(other) = params.get("connection").and_then(Value::as_u64).filter(|c| *c != connection)
+                    {
+                        // Another connection's request: an agent that reconnected (a new MCP
+                        // session on the same bridge token) can stop what its old one left running.
+                        let r = running.cancel_other(connection, other, params.get("id"));
+                        (self.wake)();
+                        r
                     } else if method == "control.cancel" {
                         let r = cancel(&mut pending, late, params.get("id"), self.protocol.document());
                         (self.wake)();
                         r
                     } else if method == "control.pending" {
                         match (pending.take(), late) {
-                            (None, _) => json!({"ok": true, "result": with_background(json!({"pending": null}), &*self.protocol)}),
+                            (None, _) => {
+                                // What other connections of this app have running (#3654): a client
+                                // that reconnected sees its old connection's request, not "nothing".
+                                let mut r = json!({"pending": null});
+                                let others = running.others(connection);
+                                if !others.is_empty() {
+                                    r["note"] = json!(format!(
+                                        "nothing of this connection is running; {} request(s) of other connections are (cancel one with control.cancel {{connection, id}})",
+                                        others.len()
+                                    ));
+                                    r["others"] = Value::Array(others);
+                                }
+                                json!({"ok": true, "result": with_background(r, &*self.protocol)})
+                            }
                             (Some(p), Some(reply)) => {
                                 json!({"ok": true, "result": with_background(json!({"pending": p.id, "method": p.method, "done": true, "reply": reply}), &*self.protocol)})
                             }
@@ -1279,6 +1339,22 @@ mod tests {
         let r = ask(&mut a, json!({"id": 8, "method": "control.cancel"}));
         assert!(r["ok"] == true && r["result"]["cancelled"].is_null(), "{r}");
         assert_eq!(*ran.lock().unwrap(), ["slow"], "the cancelled request never ran");
+
+        // Named by its connection (as `control.running` lists it), another connection's request
+        // is cancelled as its own would be: a client that reconnected stops what it left running.
+        let r = ask(&mut a, json!({"id": 9, "method": "queued"}));
+        assert_eq!(r["running"], true, "{r}");
+        let r = ask(&mut b, json!({"id": 3, "method": "control.pending"}));
+        assert_eq!(r["result"]["pending"], Value::Null, "{r}");
+        let others = r["result"]["others"].as_array().cloned().unwrap_or_default();
+        assert_eq!(others.len(), 1, "the other connection's request is shown: {r}");
+        assert_eq!(others[0]["id"], 9, "{r}");
+        let conn = others[0]["connection"].clone();
+        let r = ask(&mut b, json!({"id": 4, "method": "control.cancel", "params": {"connection": conn, "id": 99}}));
+        assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.starts_with("nothing to cancel")), "{r}");
+        let r = ask(&mut b, json!({"id": 5, "method": "control.cancel", "params": {"connection": conn, "id": 9}}));
+        assert_eq!((&r["ok"], &r["result"]["cancelled"], &r["result"]["outcome"]), (&json!(true), &json!(9), &json!("removed")), "{r}");
+        assert_eq!(*ran.lock().unwrap(), ["slow"], "the request cancelled from another connection never ran");
     }
 
     /// #1618: a request that outlasts its wait says it is still running; the connection keeps its

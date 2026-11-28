@@ -488,12 +488,15 @@ impl Connection {
     /// # Errors
     /// As [`Connection::ask`]; [`CallError::Refused`].
     pub fn cancel(&mut self, params: Value) -> Result<Value, CallError> {
-        if self.conn.is_none() {
+        // `{connection, id?}` names another connection's request (`control.running`): asked even
+        // before this client has sent one, and it leaves this client's own request alone.
+        let others = params.get("connection").is_some_and(|c| !c.is_null());
+        if self.conn.is_none() && !others {
             return Ok(json!({"cancelled": null, "note": "nothing to cancel: no request of this client is running in the app"}));
         }
         let v = self.ask("control.cancel", params)?;
         let r = outcome(&v).map_err(CallError::Refused);
-        if r.is_ok() {
+        if r.is_ok() && !others {
             self.outstanding = None;
         }
         r
