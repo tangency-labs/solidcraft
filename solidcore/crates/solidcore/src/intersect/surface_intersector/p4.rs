@@ -1464,7 +1464,7 @@ fn station_anchors<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         *v.intersector_mut().point_mut(id)? = p;
     }
     if leader.closed {
-        seam_stations(v, k, points, &leader, &mut ss)?;
+        seam_stations(v, k, points, &leader, tol, &mut ss)?;
     }
     let (Some(&s_first), Some(&s_second), Some(&s_last)) = (ss.first(), ss.get(1), ss.last())
     else {
@@ -1515,9 +1515,18 @@ fn station_anchors<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 /// end of its interval and the solver finds one of them for both. The stations run one
 /// period: the first takes the end the trace starts from and the last the other, up the
 /// edge unless the given points between them run down it (no point between: up, the edge's
-/// own direction), each re-solved there (the same feet, the tangents at that end). Given
-/// points not both at the seam are left as they are (a trace across the seam is not taken:
-/// `StationsNotMonotone` decides it).
+/// own direction), each re-solved there (the same feet, the tangents at that end).
+///
+/// One given station twice: where the first and last given points are one station (each foot
+/// of the one within `tol` of the other's, the station test's tolerance) but their s is not
+/// at the seam to round-off (a foot crossing its support's own seam a little short of the
+/// edge's: the loft rim of #15858, 6.5e-7 short in s, about 7e-6 mm), they are the one
+/// station a period apart. They take the period's two ends as seam points do, and are taken
+/// only where each foot re-solved there is within `tol` of its given one, so that the
+/// station is the seam's within the station test's tolerance; s and s + period themselves
+/// would run the stations past the closed edge's interval, where it has no extension. Other
+/// given points not both at the seam are left as they are (a trace across the seam is not
+/// taken: `StationsNotMonotone` decides it).
 ///
 /// # Errors
 ///
@@ -1527,6 +1536,7 @@ fn seam_stations<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     k: &Kernel,
     points: &[TsectId],
     leader: &StationLeader,
+    tol: f64,
     ss: &mut [f64],
 ) -> Result<()> {
     let (lo, hi) = (leader.interval.min(), leader.interval.max());
@@ -1538,7 +1548,19 @@ fn seam_stations<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     else {
         return Ok(());
     };
-    if n < 2 || !(at_seam(first) && at_seam(last)) {
+    if n < 2 {
+        return Ok(());
+    }
+    let feet = |p: &TsectPnt| [p.surface_pv[0][0][0], p.surface_pv[1][0][0]];
+    let together =
+        |a: [Point3; 2], b: [Point3; 2]| a.iter().zip(&b).all(|(x, y)| x.distance(*y) <= tol);
+    let seam = at_seam(first) && at_seam(last);
+    let twice = !seam
+        && together(
+            feet(v.intersector().point(id_first)?),
+            feet(v.intersector().point(id_last)?),
+        );
+    if !(seam || twice) {
         return Ok(());
     }
     // the given points between, in order: their direction, else up the edge
@@ -1548,6 +1570,7 @@ fn seam_stations<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         _ => true,
     };
     let (s0, s1) = if up { (lo, hi) } else { (hi, lo) };
+    let mut solved = Vec::new();
     for (id, s, slot) in [(id_first, s0, 0), (id_last, s1, n - 1)] {
         let p = v.intersector().point(id)?.clone();
         let mut guesses = [p.uv_pos(SrfIndex::First), p.uv_pos(SrfIndex::Second)];
@@ -1564,8 +1587,15 @@ fn seam_stations<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         let mut q = v.station_point(k, s, guesses)?.ok_or_else(|| {
             SolidError::blend_solver(OP_DLI, SolverFailure::StationNotSolved { s })
         })?;
+        if twice && !together(feet(&q), feet(&p)) {
+            // not the given station a period on: left to the monotone check
+            return Ok(());
+        }
         q.point_type = p.point_type;
         q.curve_parameter = p.curve_parameter;
+        solved.push((id, s, slot, q));
+    }
+    for (id, s, slot, q) in solved {
         *v.intersector_mut().point_mut(id)? = q;
         if let Some(x) = ss.get_mut(slot) {
             *x = s;

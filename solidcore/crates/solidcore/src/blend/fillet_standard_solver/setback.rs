@@ -3085,6 +3085,43 @@ mod tests {
         assert_flushed(&h, d);
     }
 
+    /// A closed leader whose two given points are one station just short of its seam, at s = 1
+    /// − 6.5e-7 (the 15858 loft's rim: foot 0 crosses its wall's own seam that far short of
+    /// the edge's, about 4e-6 mm here, inside the station test's tolerance and far outside
+    /// round-off of the seam), foot 1 on its wall's own seam. The one station given twice is
+    /// taken a period apart, at the period's ends s = 0 and 1, each re-solved there (the
+    /// feet within the tolerance of the given ones); the stations run one period up the edge
+    /// at the closed-form feet. Before, both kept s and the trace was refused
+    /// `StationsNotMonotone`.
+    #[test]
+    fn a_closed_leader_s_one_station_given_twice_short_of_its_seam_runs_one_period() {
+        let d = [1.0, 0.5];
+        let (mut h, edge) = whole_rim(d, false);
+        let s = 1.0 - 6.5e-7;
+        let mut given = given_on(&mut h, &edge, s, d);
+        // foot 1 on its wall's own seam (u = 1), 4e-6 mm from the station's root, as the
+        // loft's crossing lies
+        given.uv_curve_pv[1][0].x = 1.0;
+        let t = trace(
+            &mut h,
+            &[given.clone(), given.clone()],
+            &StationTraceOptions::default(),
+        );
+        t.result.unwrap();
+        assert_stations(&t.flushed, d, true);
+        let [first, last] = [&t.given[0], &t.given[1]];
+        assert_eq!(first.user_doubles[0], 0.0);
+        assert_eq!(last.user_doubles[0], 1.0);
+        for rail in 0..2 {
+            let moved = first.surface_pv[rail][0][0].distance(last.surface_pv[rail][0][0]);
+            assert!(moved < 1e-9, "rail {rail}: the given feet {moved} apart");
+        }
+        // the wall's foot departs from its seam's one end and arrives at the other
+        let wall_u = [first.uv_curve_pv[1][0].x, last.uv_curve_pv[1][0].x];
+        assert!(wall_u[0] < 1e-3 && wall_u[1] > 1.0 - 1e-3, "{wall_u:?}");
+        assert_flushed(&h, d);
+    }
+
     /// The same closed rim with the edge running clockwise (reversed: s = 0 and 1 still at the
     /// seam, s growing clockwise), traced the other way: given points at the seam, then at s =
     /// 0.75 and 0.25 (down the edge), then at the seam again. The first seam point takes s = 1,
