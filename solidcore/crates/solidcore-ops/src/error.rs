@@ -231,9 +231,10 @@ pub enum Error {
         /// The join's index: after piece `join`.
         join: usize,
     },
-    /// A sweep turning with its path whose section reaches further in than an arc of the path
-    /// is round: past the arc's centre, where that part of the section would turn back through
-    /// the walls either side (no solid). `piece` is the arc's index in the path, `reach` how
+    /// A sweep turning with its path of lines and arcs whose section, square to the path where
+    /// it starts, reaches further in than an arc of the path is round: past the arc's centre,
+    /// where that part of the section would turn back through the walls either side (no
+    /// solid). `piece` is the arc's index in the path, `reach` how
     /// far in from the path the section reaches there, `radius` the arc's radius.
     SectionPastCorner {
         /// The arc's index in the path.

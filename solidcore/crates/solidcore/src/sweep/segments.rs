@@ -14,10 +14,11 @@
 
 use std::f64::consts::{PI, TAU};
 
+use crate::curve::arc::frame_error;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::path::{
-    rotation, rotation_error, segments_close, segments_join, PathPiece, PathShape, PathTolerances,
-    Segment,
+    profile_square_to, rotation, rotation_error, segments_close, segments_join, PathPiece,
+    PathShape, PathTolerances, Segment,
 };
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -129,15 +130,23 @@ pub struct PastCorner {
     pub radius: f64,
 }
 
-/// Where a point carried from the path's start along `segments` (each line moving it, each
-/// arc turning it about its axis, as [`carry`] moves the profile) lands, from `p` given
-/// within `bound` of exact: with the bound on its distance from the exact motion's point.
-/// A turn adds [`rotation_error`] (the motion is rigid, so the error carried in stays its
-/// size); a move adds its difference's and its sum's roundings, `gamma_1` each per
-/// component (`sqrt 3 < 2` to the vector).
-fn carry_point(segments: &[Segment], p: Point3, bound: f64) -> (Point3, f64) {
-    let (mut p, mut bound) = (p, bound);
-    for g in segments {
+const OP_PAST: &str = "sweep::segments::section_past_corner";
+
+/// A point of a section on its way along the path, with the bound on its distance from where
+/// the exact motion puts it.
+#[derive(Clone, Copy)]
+struct Carried {
+    at: Point3,
+    bound: f64,
+}
+
+impl Carried {
+    /// Carried along segment `g` as [`carry`] moves the profile: an arc turns it about its
+    /// axis, adding [`rotation_error`] (the motion is rigid, so the error carried in keeps its
+    /// size); a line moves it by `end - start`, the difference and the sum rounding once per
+    /// component each, `gamma_1` of the difference's and the sum's size (`sqrt 3 < 2` to the
+    /// vector).
+    fn along(self, g: &Segment) -> Self {
         match *g {
             Segment::Arc {
                 centre,
@@ -145,148 +154,249 @@ fn carry_point(segments: &[Segment], p: Point3, bound: f64) -> (Point3, f64) {
                 angle,
                 ..
             } => {
-                let w = (p - centre).length() * (1.0 + gamma(5));
-                p = rotation(centre, axis, angle).transform_point(p);
-                bound += rotation_error(centre, w);
+                let w = (self.at - centre).length() * (1.0 + gamma(5));
+                Self {
+                    at: rotation(centre, axis, angle).transform_point(self.at),
+                    bound: self.bound + rotation_error(centre, w),
+                }
             }
             Segment::Line { start, end } => {
                 let d = end - start;
-                p += d;
-                bound += 2.0 * gamma(2) * (p.length() + 2.0 * d.length());
+                let at = self.at + d;
+                Self {
+                    at,
+                    bound: self.bound + 2.0 * gamma(1) * (at.length() + 2.0 * d.length()),
+                }
             }
         }
     }
-    (p, bound)
-}
 
-/// A direction carried as [`carry_point`] carries a point, unbounded: it only picks which
-/// point of an arc of the section to test, and any point of the arc is one of the section.
-fn carry_direction(segments: &[Segment], v: Vec3) -> Vec3 {
-    segments.iter().fold(v, |v, g| match *g {
-        Segment::Arc { axis, angle, .. } => rotation(Point3::ZERO, axis, angle).transform_point(v),
-        Segment::Line { .. } => v,
-    })
-}
-
-/// The points of `section` [`section_past_corner`] tests against the arc `arc` of the path
-/// (its index in `segments`), in the section's place at the path's start, each with its
-/// bound: each piece's ends, and on an arc piece also its point furthest in toward the arc's
-/// axis, where that lies inside the piece (the ends cover it otherwise). Lines' ends are
-/// exact; an arc's points are bounded by
-/// [`crate::curve::arc::ArcDefinition::point_at_bounded`]. Other pieces
-/// give no point.
-fn witnesses(
-    k: &Kernel,
-    section: &[PathPiece],
-    segments: &[Segment],
-    arc: usize,
-    outward: Vec3,
-) -> Result<Vec<(Point3, f64)>> {
-    let before = segments.get(..arc).unwrap_or_default();
-    let mut out = Vec::new();
-    for piece in section {
-        if let Some(a) = piece.arc() {
-            out.push(a.point_at_bounded(a.start, 0.0)?);
-            out.push(a.point_at_bounded(a.end, 0.0)?);
-            // the circle's x and y axes carried to the arc: its point at angle t lies
-            // `r (cos t x + sin t y) . outward` out, least at t = atan2(-y . o, -x . o)
-            let frame = a.placement()?;
-            let (x, y) = (
-                carry_direction(before, frame.x_axis()),
-                carry_direction(before, frame.y_axis()),
-            );
-            let t = det::atan2(-y.dot(outward), -x.dot(outward));
-            let t = a.start + (t - a.start).rem_euclid(TAU);
-            if t < a.end {
-                out.push(a.point_at_bounded(t, 0.0)?);
-            }
-        } else if matches!(piece.curve().kind(), CurveKind::Line(_)) {
-            let e = piece.curve().ends(k)?;
-            out.push((e.start, 0.0));
-            out.push((e.end, 0.0));
+    /// A direction (a point about the origin) carried by the turns of `g` only, as
+    /// [`Self::along`] carries a point.
+    fn turned(self, g: &Segment) -> Self {
+        match *g {
+            Segment::Arc { axis, angle, .. } => Self {
+                at: rotation(Point3::ZERO, axis, angle).transform_point(self.at),
+                bound: self.bound
+                    + rotation_error(Point3::ZERO, self.at.length() * (1.0 + gamma(5))),
+            },
+            Segment::Line { .. } => self,
         }
     }
-    Ok(out)
+}
+
+/// A piece of the section as [`section_past_corner`] tests it: a line by its two ends, an
+/// arc by its circle's centre and axes (any point of the arc then from those).
+enum Witness {
+    /// A line's two ends.
+    Ends([Carried; 2]),
+    /// An arc: its centre, the x and y axes of its circle's placement, its radius and its
+    /// angles.
+    Arc {
+        centre: Carried,
+        x: Carried,
+        y: Carried,
+        radius: f64,
+        angles: [f64; 2],
+    },
+}
+
+impl Witness {
+    /// Carried along segment `g`.
+    fn along(&self, g: &Segment) -> Self {
+        match self {
+            Self::Ends(e) => Self::Ends(e.map(|c| c.along(g))),
+            Self::Arc {
+                centre,
+                x,
+                y,
+                radius,
+                angles,
+            } => Self::Arc {
+                centre: centre.along(g),
+                x: x.turned(g),
+                y: y.turned(g),
+                radius: *radius,
+                angles: *angles,
+            },
+        }
+    }
+
+    /// Its points to test against the unit `outward` radial of an arc of the path: a line's
+    /// ends (its extremes along any direction); an arc's ends and, where it lies inside the
+    /// arc, its point furthest in, at `t = atan2(-y . o, -x . o)` (any `t` gives a point of the
+    /// arc, so `t` needs no bound). Each with its bound: the centre's, the axes' times the
+    /// radius, and the point's own products and sums as
+    /// [`crate::curve::arc::ArcDefinition::point_at_bounded`] counts them.
+    fn points(&self, outward: Vec3) -> Vec<Carried> {
+        match self {
+            Self::Ends(e) => e.to_vec(),
+            Self::Arc {
+                centre,
+                x,
+                y,
+                radius,
+                angles: [start, end],
+            } => {
+                let r = radius.abs();
+                let t = det::atan2(-y.at.dot(outward), -x.at.dot(outward));
+                let t = start + (t - start).rem_euclid(TAU);
+                let at = |t: f64| {
+                    let c = centre.at;
+                    let size = c.x.abs().max(c.y.abs()).max(c.z.abs()) + 2.0 * r;
+                    Carried {
+                        at: c + x.at * (radius * det::cos(t)) + y.at * (radius * det::sin(t)),
+                        bound: centre.bound
+                            + r * (x.bound + y.bound)
+                            + (2.0 * gamma(4) * size + 2.0 * gamma(3) * r) * (1.0 + gamma(2)),
+                    }
+                };
+                let mut out = vec![at(*start), at(*end)];
+                if t < *end {
+                    out.push(at(t));
+                }
+                out
+            }
+        }
+    }
+}
+
+/// The unit direction the path of `segments` leaves its start in, for the section's square
+/// test; `None` for none or one without a length.
+fn leaving(segments: &[Segment]) -> Option<Vec3> {
+    match *segments.first()? {
+        Segment::Line { start, end } => unit(end - start),
+        Segment::Arc {
+            start,
+            centre,
+            axis,
+            ..
+        } => unit(unit(axis)?.cross(start - centre)),
+    }
 }
 
 /// The first arc of the path of `segments` whose axis `section`, carried along the path as
 /// [`sweep_along_segments`] carries the profile (from where it lies, each line moving it and
 /// each arc turning it about its axis), is proved to pass by more than the arc's omitted
-/// corner band ([`omitted_corner_band`] of its radius: how near the axis the closed path's
-/// sweep still takes a point as on it), with how far in the section reaches there and the
-/// arc's radius; `None` when none is (a section reaching the axis, or within its band and the
-/// rounding bound of it, is not past).
+/// corner band ([`omitted_corner_band`] of its radius, as the sweep takes it: how near the
+/// axis a closed path's sweep still takes a point as on it, and the least a point past the
+/// axis must be for this to say so on any path), with how far in the section reaches there
+/// and the arc's radius; `None` when none is (a section reaching the axis, or within its band
+/// and the rounding bound of it, is not past). Only for a section lying square to the path
+/// where it starts, to `square` ([`profile_square_to`]); `None` for any other.
 ///
-/// Round such an arc the part of the section past the axis turns backwards along the path
-/// while the arc turns forwards: a point `d` in from a path of curvature `kappa` moves along
-/// it at `1 - kappa d` times the path's speed (the tube's Jacobian), negative past the
-/// centre. So it sweeps back through the walls either side, and no sweep of the section
-/// along the path bounds a solid.
+/// Round such an arc the part of the square section past the axis turns backwards along the
+/// path while the arc turns forwards: a point `d` in from a path of curvature `kappa` moves
+/// along it at `1 - kappa d` times the path's speed (the tube's Jacobian), negative past the
+/// centre. So it sweeps back through the walls either side, and the sweep bounds no solid.
+/// That is the regularity of a pipe surface, `r kappa < 1` (Maekawa, Patrikalakis, Sakkalis
+/// and Yu, *Analysis and applications of pipe surfaces*, CAGD 15, 1998), for each point of
+/// the section.
 ///
-/// The test is on points of the section ([`witnesses`]), each carried with its rounding bound
-/// ([`carry_point`]); how far one passes the axis is its offset along the arc's unit radial
-/// at the arc's start, negated, within the bound of that difference and dot product
-/// (`gamma_1` per component of the difference, the unit radial within [`unit_error_of`] of
-/// exact, `gamma_3` of the dot, `sqrt 3 < 2` from a component to a vector).
+/// The test is on points of the section ([`Witness::points`]: a line's ends, an arc's ends
+/// and its point furthest in), carried along the path one segment at a time with their
+/// rounding bounds ([`Carried::along`]). How far one passes the axis is its offset along the
+/// arc's unit radial at the arc's start, negated, within the bound of that difference and dot
+/// product (`gamma_1` per component of each difference, the unit radial within
+/// [`unit_error_of`] of exact, `gamma_3` of the dot, `sqrt 3 < 2` from a component to a
+/// vector). A section piece of another kind gives no point.
 ///
 /// # Errors
 ///
-/// Those of [`Curve::ends`] and [`crate::curve::arc::ArcDefinition::placement`].
+/// Those of [`profile_square_to`] and [`crate::curve::arc::ArcDefinition::placement`];
+/// [`SolidError::Cancelled`] when the kernel's job is cancelled (polled once a segment).
 pub fn section_past_corner(
     k: &Kernel,
     section: &[PathPiece],
     segments: &[Segment],
+    square: f64,
 ) -> Result<Option<PastCorner>> {
+    let curves: Vec<Curve> = section.iter().map(|p| p.curve().clone()).collect();
+    let Some(direction) = leaving(segments) else {
+        return Ok(None);
+    };
+    if !profile_square_to(&curves, direction, square)?.is_yes() {
+        return Ok(None);
+    }
+    let exact = |at: Point3| Carried { at, bound: 0.0 };
+    let mut witnesses = Vec::new();
+    for piece in section {
+        if let Some(a) = piece.arc() {
+            let frame = a.placement()?;
+            let axis = |v: Vec3| Carried {
+                at: v,
+                bound: frame_error(),
+            };
+            witnesses.push(Witness::Arc {
+                centre: exact(a.centre),
+                x: axis(frame.x_axis()),
+                y: axis(frame.y_axis()),
+                radius: a.radius,
+                angles: [a.start, a.end],
+            });
+        } else if let CurveKind::Line(l) = piece.curve().kind() {
+            let e = l.ends_copy()?;
+            witnesses.push(Witness::Ends([exact(e.start), exact(e.end)]));
+        }
+    }
     for (i, g) in segments.iter().enumerate() {
-        let Segment::Arc {
+        k.check_cancelled(OP_PAST)?;
+        if let Segment::Arc {
             start,
             centre,
             axis,
             ..
         } = *g
-        else {
-            continue;
-        };
-        let Some(a) = unit(axis) else {
-            continue;
-        };
-        // the radial at the arc's start: start - centre less its part along the axis, its
-        // components within gamma_1 of the difference and the axis's error and the dot's
-        // gamma_3 (times 2 for the product and the subtraction)
-        let w = start - centre;
-        let along = w - a * w.dot(a);
-        let radius = along.length();
-        let Some(outward) = unit(along) else {
-            continue;
-        };
-        let ew = 2.0 * gamma(1) * (start.length() + centre.length())
-            + 2.0 * w.length() * (2.0 * unit_error() + gamma(3));
-        let eo = unit_error_of(ew, radius);
-        let band = omitted_corner_band(radius);
-        let before = segments.get(..i).unwrap_or_default();
-        let mut furthest: Option<f64> = None;
-        for (p, b) in witnesses(k, section, segments, i, outward)? {
-            let (q, b) = carry_point(before, p, b);
-            let v = q - centre;
-            let ev = b + gamma(1) * (q.length() + centre.length());
-            let vl = v.length() + 2.0 * ev;
-            let past = Bounded {
-                value: -v.dot(outward),
-                bound: 2.0 * ev + 2.0 * eo * vl + gamma(3) * vl * (1.0 + 2.0 * eo),
-            };
-            if past.above(band) == Verdict::Yes && furthest.is_none_or(|f| past.value > f) {
-                furthest = Some(past.value);
+        {
+            if let Some(past) = furthest_past(&witnesses, start, centre, axis) {
+                return Ok(Some(PastCorner {
+                    segment: i,
+                    reach: past.radius + past.by,
+                    radius: past.radius,
+                }));
             }
         }
-        if let Some(past) = furthest {
-            return Ok(Some(PastCorner {
-                segment: i,
-                reach: radius + past,
-                radius,
-            }));
-        }
+        witnesses = witnesses.iter().map(|w| w.along(g)).collect();
     }
     Ok(None)
+}
+
+/// How far past the axis of an arc the section's furthest point is ([`furthest_past`]), with
+/// the arc's radius.
+struct Past {
+    by: f64,
+    radius: f64,
+}
+
+/// The point of `witnesses` (carried to the arc's start) furthest past the axis of the arc
+/// from `start` about `axis` through `centre`, among those proved past it by more than the
+/// arc's band; `None` when none is (or the arc has no axis or radius).
+fn furthest_past(witnesses: &[Witness], start: Point3, centre: Point3, axis: Vec3) -> Option<Past> {
+    let a = unit(axis)?;
+    // the radial at the arc's start: start - centre less its part along the axis; its
+    // components within gamma_1 of the difference, the axis's error and the dot's gamma_3
+    // (twice, for the product and the subtraction)
+    let w = start - centre;
+    let along = w - a * w.dot(a);
+    let radius = along.length();
+    let outward = unit(along)?;
+    let ew = 2.0 * w.length() * (gamma(1) + 2.0 * unit_error() + gamma(3));
+    let eo = unit_error_of(ew, radius);
+    let band = omitted_corner_band(w.length());
+    let mut furthest: Option<f64> = None;
+    for q in witnesses.iter().flat_map(|wi| wi.points(outward)) {
+        let v = q.at - centre;
+        let ev = q.bound + gamma(1) * v.length();
+        let vl = v.length() + 2.0 * ev;
+        let past = Bounded {
+            value: -v.dot(outward),
+            bound: 2.0 * ev + 2.0 * eo * vl + gamma(3) * vl * (1.0 + 2.0 * eo),
+        };
+        if past.above(band) == Verdict::Yes && furthest.is_none_or(|f| past.value > f) {
+            furthest = Some(past.value);
+        }
+    }
+    furthest.map(|by| Past { by, radius })
 }
 
 /// The profile swept along the path of `segments`, turning with it, exactly piece by
@@ -518,7 +628,7 @@ mod tests {
             reference: Vec3::Y,
             radius: r,
             start: 0.0,
-            end: std::f64::consts::TAU,
+            end: TAU,
         };
         vec![Curve::from(Ellipse::arc(k, &d).unwrap())]
     }
@@ -687,5 +797,44 @@ mod tests {
         assert_eq!(short, 3, "the short curve's edge at each section");
         let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
         assert!(check.is_valid(), "{:?}", check.lines());
+    }
+
+    /// A disc of radius 2.5 at the start of the bent path (its turn of radius 2 about (4, 2,
+    /// 0)) reaches 0.5 past the turn's axis: the arc (segment 1), reach 2.5, radius 2. One of
+    /// radius 1.9 stays short of it, and one tilted out of square to the path is not tested.
+    /// A cancelled job stops.
+    #[test]
+    fn a_disc_wider_than_the_bend_reaches_past_its_corner() {
+        let k = Kernel::default();
+        let disc = |r: f64, axis: Vec3| {
+            let d = ArcDefinition {
+                centre: Point3::ZERO,
+                axis,
+                reference: Vec3::Y,
+                radius: r,
+                start: 0.0,
+                end: TAU,
+            };
+            vec![PathPiece::of_arc(&k, &d).unwrap()]
+        };
+        let segments = bent(FRAC_PI_2);
+        let past = section_past_corner(&k, &disc(2.5, Vec3::X), &segments, 1e-9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(past.segment, 1);
+        assert!((past.reach - 2.5).abs() < 1e-12, "{}", past.reach);
+        assert!((past.radius - 2.0).abs() < 1e-12, "{}", past.radius);
+        let short = section_past_corner(&k, &disc(1.9, Vec3::X), &segments, 1e-9).unwrap();
+        assert_eq!(short, None);
+        let tilted = Vec3::new(1.0, 0.0, 0.1);
+        let off = section_past_corner(&k, &disc(2.5, tilted), &segments, 1e-9).unwrap();
+        assert_eq!(off, None);
+
+        let mut k = Kernel::default();
+        let token = crate::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let got = section_past_corner(&k, &disc(2.5, Vec3::X), &segments, 1e-9);
+        assert!(matches!(got, Err(SolidError::Cancelled { .. })), "{got:?}");
     }
 }

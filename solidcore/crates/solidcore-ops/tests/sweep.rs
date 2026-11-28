@@ -2804,4 +2804,141 @@ fn an_open_sweep_whose_section_reaches_past_a_corner_centre_is_refused() {
     let got = b.volume(1e-8).unwrap();
     assert!(rel(got, want) < 1e-9, "volume {got} vs {want}");
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the 4 profile edges' walls along the 3 pieces and the 2 caps; the profile's 4 edges at
+    // the 4 sections and 4 rails along each piece; its 4 corners at the 4 sections
+    assert_eq!(b.counts().unwrap(), [14, 28, 16]);
+    let got = curve_sweep(
+        &across(-10.0, 2.1, 1.0),
+        &path,
+        SweepFrame::Follow,
+        true,
+        Contract::Closed,
+    )
+    .map(|(b, placed)| (b, placed, SweepRoute::Curve(SweepFrame::Follow)));
+    past_corner(&got, 1, 2.1, 2.0);
+}
+
+/// Along an open path of a line, an R3 quarter turn, a line, an R1.5 quarter turn and a line,
+/// a 4 x 1 rectangle reaching 2 in passes the second turn's centre (by 0.5) and not the
+/// first's: refused at piece 3 after being carried round the first turn.
+#[test]
+fn a_section_carried_round_one_corner_is_refused_at_a_tighter_one() {
+    rig_fixes();
+    let quarter = |c: [f64; 3], reference: [f64; 3], radius: f64| Curve::Arc {
+        center: c,
+        axis: Z,
+        reference,
+        radius,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    let path = [
+        line([0.0, -10.0, 0.0], [10.0, -10.0, 0.0]),
+        quarter([10.0, -7.0, 0.0], [0.0, -1.0, 0.0], 3.0),
+        line([13.0, -7.0, 0.0], [13.0, 5.0, 0.0]),
+        quarter([11.5, 5.0, 0.0], [1.0, 0.0, 0.0], 1.5),
+        line([11.5, 6.5, 0.0], [0.0, 6.5, 0.0]),
+    ];
+    let got = sweep_placed(&across(-10.0, 2.0, 1.0), &path, SweepFrame::Follow, true);
+    past_corner(&got, 3, 2.0, 1.5);
+}
+
+/// Round the R2 rounded rectangle: a disc of radius 2.5 centred on the path (a pipe, its
+/// furthest point inside the circle) is refused with reach 2.5; a section with two points past
+/// the centres, 2.5 and 2.2 in, is refused with the further, 2.5; a 2w x 1 rectangle with
+/// w = 2.000001, 1e-6 past the centres and so within the corner band (about 1.4e-5), is not
+/// refused for its reach. Round a circle in two halves (arcs about one axis, a revolve) a
+/// section wholly past the centre is not refused for its reach either.
+#[test]
+fn a_pipe_and_a_stepped_section_are_refused_with_their_furthest_reach() {
+    rig_fixes();
+    let path = rounded_rectangle(20.0, 10.0, 2.0);
+    let disc = [circle([0.0, -10.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.5)];
+    let got = sweep_placed(&disc, &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.5, 2.0);
+    let stepped = polygon(&[
+        [0.0, -10.0, 0.0],
+        [0.0, -7.5, 0.0],
+        [0.0, -7.8, 1.0],
+        [0.0, -10.0, 1.0],
+    ]);
+    let got = sweep_placed(&stepped, &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.5, 2.0);
+    let got = sweep_placed(
+        &across(-10.0, 2.000_001, 1.0),
+        &path,
+        SweepFrame::Follow,
+        true,
+    );
+    assert!(
+        !matches!(got, Err(Error::SectionPastCorner { .. })),
+        "{}",
+        built(&got)
+    );
+    let half = |reference: [f64; 3]| Curve::Arc {
+        center: [0.0; 3],
+        axis: Z,
+        reference,
+        radius: 3.0,
+        start: 0.0,
+        end: PI,
+    };
+    let halves = [half([0.0, -1.0, 0.0]), half([0.0, 1.0, 0.0])];
+    let beyond = polygon(&[
+        [0.0, 1.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [0.0, 2.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ]);
+    let got = curve_sweep(&beyond, &halves, SweepFrame::Follow, true, Contract::Closed)
+        .map(|(b, placed)| (b, placed, SweepRoute::Curve(SweepFrame::Follow)));
+    assert!(
+        !matches!(got, Err(Error::SectionPastCorner { .. })),
+        "{}",
+        built(&got)
+    );
+}
+
+/// The lip of tangency-labs/solidcore#3294 round its perimeter, both moved by a million in x and
+/// y: still refused with reach 3.6 (to 1e-8, the coordinates' rounding) and radius 3.
+#[test]
+fn a_section_past_a_corner_far_from_the_origin_is_refused() {
+    rig_fixes();
+    let far = 1e6;
+    let moved = |c: &Curve| match c {
+        Curve::Line { start, end } => Curve::Line {
+            start: [start[0] + far, start[1] + far, start[2]],
+            end: [end[0] + far, end[1] + far, end[2]],
+        },
+        Curve::Arc {
+            center,
+            axis,
+            reference,
+            radius,
+            start,
+            end,
+        } => Curve::Arc {
+            center: [center[0] + far, center[1] + far, center[2]],
+            axis: *axis,
+            reference: *reference,
+            radius: *radius,
+            start: *start,
+            end: *end,
+        },
+        other => panic!("not moved: {other:?}"),
+    };
+    let lip: Vec<Curve> = r3_lip().iter().map(moved).collect();
+    let path: Vec<Curve> = r3_perimeter().iter().map(moved).collect();
+    match sweep_placed(&lip, &path, SweepFrame::Follow, true) {
+        Err(Error::SectionPastCorner {
+            piece,
+            reach,
+            radius,
+        }) => {
+            assert_eq!(piece, 1);
+            assert!((reach - 3.6).abs() < 1e-8, "{reach}");
+            assert!((radius - 3.0).abs() < 1e-8, "{radius}");
+        }
+        got => panic!("{}", built(&got)),
+    }
 }

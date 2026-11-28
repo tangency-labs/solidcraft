@@ -23,9 +23,11 @@ of the axis. Before the fix the curve sweep built
 the walls and stitched them, the body passed `check(CheckLevel::All)`, and its volume was the
 plain Pappus value that counts the overlap twice.
 
-**The test.** `sweep::segments::section_past_corner` carries points of the section (each
-piece's ends, and on an arc piece its point furthest in toward the arc's axis) along the path
-as the exact sweep carries the profile, each with its rounding bound, and measures each one's
+**The test.** For a section square to the path where it starts (a tilted section can pass the
+axis and still not fold), `sweep::segments::section_past_corner` carries points of the section
+(each line's ends, and on an arc piece its ends and its point furthest in toward the arc's
+axis) along the path one segment at a time as the exact sweep carries the profile, each with
+its rounding bound, and measures each one's
 offset along the arc's unit radial at the arc's start. A point proved to pass the axis by more
 than the arc's omitted-corner band (the reach the closed path's sweep still takes as on the
 axis) makes the sweep a refusal. A section reaching the axis exactly (its inner wall closing to
@@ -33,5 +35,8 @@ an edge) is not past and builds as before.
 
 **Not covered.** A section that overlaps a far part of the path (a hairpin, or one wider than
 the loop), paths with spline pieces (where the same bound is `1 / kappa` at the curvature's
-largest), upright sweeps (`SweepFrame::Upright`), and section points that pass the axis only
-between the points tested (inside a spline piece of the section).
+largest), upright sweeps (`SweepFrame::Upright`), paths of arcs about one axis (a revolve,
+whose section may lie wholly past the axis), sections not square to the path, and section
+pieces other than lines and arcs (a spline piece gives no point to test). The threshold does
+not count the arc's turn: a section past the axis of a very short arc is refused though its
+overlap is below the tolerance.
