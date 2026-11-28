@@ -201,8 +201,9 @@ fn outcome(k: &mut Kernel, op: usize) -> solidcore::Result<f64> {
 /// vertex as a loop end and `FixGaps` failed reading it ("topology handle is unknown").
 /// `MarkCommon` ignores the closure's own failure, as upstream does, and starts a new pass;
 /// each Boolean must then give the right body or a typed refusal. Today all three refuse:
-/// with 1001 from a later `MergeCurveClasses` (the coincident side faces, WR-473), or where
-/// closing the loop would grow an edge past the kernel's check, by that refusal (#23570); taking
+/// by the merge's refusal to grow an edge past pointer test 59's limit, where closing the loop
+/// along the coincident sides asks for 0.985 mm (#23570; before it, with 1001 from a later
+/// `MergeCurveClasses`, the coincident side faces, WR-473); taking
 /// the coincident section edges for crossings per span pair (WR-647, the flag's former per-span crossing rule)
 /// gave A − B an empty body here.
 /// The right volumes follow from the operands: A ∩ B is the skin through sections 2..4
@@ -224,8 +225,9 @@ fn issue_17200_no_dangling_vertex_after_failed_squeeze() {
                 "op {op}: volume {v}, want {want}"
             ),
             // a typed refusal: the later `MergeCurveClasses`' 1001, or (#23570) the merge's
-            // refusal to grow an edge to a gap past the kernel's own check, which closing the
-            // loop along the coincident sides asks for here; never "topology handle is unknown"
+            // refusal to grow an edge past pointer test 59's limit, which closing the loop along
+            // the coincident sides asks for in all three (0.985 mm against 0.01); never
+            // "topology handle is unknown"
             Err(e) => assert!(
                 matches!(e, solidcore::SolidError::Failed(_))
                     && ((e.operation()

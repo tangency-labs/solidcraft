@@ -648,15 +648,13 @@ pub enum OpenLoop {
         /// Whether they are the second operand's.
         in_other: bool,
     },
-    /// Closing the loop along an edge would give the edge a tolerance the kernel's check
-    /// refuses (the kernel's `BooleanFailure::EdgeMergeOverreaches`).
+    /// Closing the loop along an edge would give the edge a tolerance pointer test 59 refuses on
+    /// the result (the kernel's `BooleanFailure::EdgeMergeOverreaches`).
     EdgeOverreaches {
         /// The tolerance covering the gap would need.
         needed: f64,
-        /// What it passes: the edge's certified length (`of_length`), or the check's limit.
-        reached: f64,
-        /// Whether `reached` is the edge's length.
-        of_length: bool,
+        /// The check's limit it reaches: 1000 times the result's body tolerance.
+        limit: f64,
     },
 }
 
@@ -1264,34 +1262,16 @@ impl std::fmt::Display for Error {
                 "solidcore-ops was called from inside a call or the failure callback"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
-            Error::LoopLeftOpen(OpenLoop::SectorsDisagree {
-                face,
-                edge,
-                in_other,
-            }) => write!(
-                f,
-                "the intersection loop is left open across the cut: face {face} of the {} operand \
-                 took its class at one common edge, and a point of it stepped off common edge \
-                 {edge} lies on the other side of the other operand's boundary",
-                if *in_other { "second" } else { "first" }
+            Error::LoopLeftOpen(OpenLoop::SectorsDisagree { .. }) => f.write_str(
+                "the intersection loop is left open across the cut: a face took its class at one \
+                 common edge, and a point of it stepped off another common edge lies on the other \
+                 side of the other operand's boundary",
             ),
-            Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
-                needed,
-                reached,
-                of_length,
-            }) => {
-                let past = if *of_length {
-                    "the edge's own length"
-                } else {
-                    "1000 times the body's tolerance"
-                };
-                write!(
-                    f,
-                    "the intersection loop is left open across the cut: an intersection curve \
-                     classified along an edge lies up to {needed} from it, and closing the loop \
-                     there needs edge tolerance {needed}, at or past {past} ({reached})"
-                )
-            }
+            Error::LoopLeftOpen(OpenLoop::EdgeOverreaches { .. }) => f.write_str(
+                "the intersection loop is left open across the cut: an intersection curve \
+                 classified along an edge lies so far from it that closing the loop there would \
+                 give the edge a tolerance past the check's limit of 1000 times the result's",
+            ),
             Error::NotOneFoot { found } => write!(
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
@@ -1427,15 +1407,9 @@ fn typed(e: SolidError) -> Error {
         ) =>
         {
             match e.boolean_failure() {
-                Some(&BooleanFailure::EdgeMergeOverreaches {
-                    needed,
-                    reached,
-                    of_length,
-                }) => Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
-                    needed,
-                    reached,
-                    of_length,
-                }),
+                Some(&BooleanFailure::EdgeMergeOverreaches { needed, limit }) => {
+                    Error::LoopLeftOpen(OpenLoop::EdgeOverreaches { needed, limit })
+                }
                 Some(&BooleanFailure::LoopLeftOpenAcrossCut {
                     face,
                     edge,

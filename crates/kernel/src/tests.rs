@@ -2383,16 +2383,20 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x: turned(Vec3::X), y: Vec3::Z };
     let groove = sweep_helix(&section, &rect(9.0, 11.0, -0.5, 0.5), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
     let cut1 = boolean(&sector, &groove, BoolOp::Cut).unwrap().unwrap();
-    assert!(rel(measure(&cut1).unwrap().volume, 20.0 * PI) < 1e-9);
+    // the screw walls are nets within the sweep's tolerance, 5e-5 (|pitch| 1e-4), of their exact
+    // surfaces: about 62.8 mm^2 of them in the sector (helicoids 2 x 20 x pi/3, walls (9 + 11) x 1
+    // x pi/3) move the volume by at most 3.1e-3 mm^3, 5e-5 of 20 pi
+    assert!(rel(measure(&cut1).unwrap().volume, 20.0 * PI) < 5e-5);
     for wall in [0.5, -0.5] {
         let at = Plane { origin: Vec3::new(0.0, 0.0, wall + lift), x: turned(Vec3::X), y: turned(Vec3::Y) };
         let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() };
         let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
         match boolean(&cut1, &ramp, BoolOp::Cut) {
-            Err(e) => assert!(e.to_string().contains("left open across the cut"), "wall {wall}: {e}"),
+            Err(e) => assert!(e.to_string().contains("the intersection loop is left open across the cut"), "wall {wall}: {e}"),
             Ok(r) => {
                 let v = r.map(|b| measure(&b).unwrap().volume);
-                assert!(v.is_some_and(|v| rel(v, 479.0 * PI / 24.0) < 4e-6), "wall {wall}: {v:?}");
+                // a built cut: the same 5e-5 nets over about 85 mm^2 of walls, 6.8e-5 relative
+                assert!(v.is_some_and(|v| rel(v, 479.0 * PI / 24.0) < 1e-4), "wall {wall}: {v:?}");
             }
         }
     }

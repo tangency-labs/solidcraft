@@ -1480,6 +1480,35 @@ fn classify_edge_faces(
     Ok(true)
 }
 
+/// Not upstream (#23570): [`sector_conflict`] run so that it can change neither operand and fail
+/// no boolean: both B-reps are snapshotted ([`Brep::snapshot`]) and put back exactly after the
+/// readings, whatever they built or adjusted (trim caches, tolerances), and any error of theirs
+/// but a cancellation is no evidence. A B-rep that cannot be snapshotted gives no evidence.
+///
+/// # Errors
+///
+/// A cancellation.
+fn open_loop_evidence(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    state: &ManifoldState,
+    operation: BooleanOperation,
+    faces: &Faces,
+) -> Result<Option<SectorConflict>> {
+    let (Ok(saved_primary), Ok(saved_other)) = (primary.snapshot(), other.snapshot()) else {
+        return Ok(None);
+    };
+    let found = sector_conflict(kernels, primary, other, state, operation, faces);
+    primary.restore(saved_primary);
+    other.restore(saved_other);
+    match found {
+        Ok(conflict) => Ok(conflict),
+        Err(e @ SolidError::Cancelled { .. }) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// A face classified at one common edge whose radial sector at another common edge gives the
 /// other class ([`sector_conflict`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1615,10 +1644,6 @@ fn sector_conflict(
     Ok(None)
 }
 
-/// The angle at least which every face at an edge leaves it by where the binormals decide the
-/// sector at the edge alone ([`edge::find_radial_sector_at_edge`]).
-const AT_EDGE_ANGLE_DEG: f64 = 10.0;
-
 /// Not upstream (#23570): whether a point of `face` (of the operand `in_other` names), stepped
 /// off its common edge at `edgeuse` along the face's binormal, witnesses the other class than
 /// the face's recorded one (`recorded`, kept): the point lies on the face itself, clear of its
@@ -1630,8 +1655,8 @@ const AT_EDGE_ANGLE_DEG: f64 = 10.0;
 /// first order. A sector reading only proposes where to look; the refusal rests on the point
 /// (the edge neighbourhood is a wedge only at a radius above the tolerance: Tilove, Requicha and
 /// Voelcker). Tried at the sector's edge points in its order; a step or a classification that
-/// fails, or is undecided, is no witness. Both B-reps are read with editing disabled, so the
-/// reading builds no trims and edits neither.
+/// fails, or is undecided, is no witness. It runs inside [`open_loop_evidence`], which puts both
+/// B-reps back as they were.
 ///
 /// # Errors
 ///
@@ -1664,7 +1689,7 @@ fn witness(
     };
     let mated = if in_other { edge_id } else { other_edge };
     let tau = source.edge(edge)?.tolerance + opposite.edge(mated)?.tolerance;
-    let step = tau / det::sin(AT_EDGE_ANGLE_DEG.to_radians());
+    let step = tau / det::sin(crate::query::edge::SECTOR_CLEAR_ANGLE);
     if !(step.is_finite() && step > 0.0) {
         return Ok(false);
     }
@@ -1676,8 +1701,6 @@ fn witness(
     let query = BrepQuery::of_brep(opposite);
     for ii in 0u32..10 {
         let t = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
-        let editing = source.editing_enabled();
-        source.set_editing_enabled(false);
         let on_face = (|| -> Result<Option<Point3>> {
             let Some(q) = ignored(evaluate_binormal_step_off(
                 source_k,
@@ -1704,7 +1727,6 @@ fn witness(
             .flatten();
             Ok((at.is_some() && pc.point_class() == PointClassType::Face).then_some(q.point))
         })();
-        source.set_editing_enabled(editing);
         let Some(q) = on_face? else {
             continue;
         };
@@ -2676,6 +2698,7 @@ fn editing_stages(
     faces: &mut Faces,
 ) -> Result<bool> {
     let marks = (lock.mark_type1(), lock.mark_type2());
+    let mut settled = false;
     for _ in 0..10 {
         for &f in faces.keep.iter().chain(&faces.delete) {
             if let Some(of) = intersector.face_mate(f) {
@@ -2752,16 +2775,18 @@ fn editing_stages(
             }
         }
         if done {
+            settled = true;
             break;
         }
     }
-    // Not upstream (#23570): a loop left open across a cut is refused (`sector_conflict`), at
+    // Not upstream (#23570): a loop left open across a cut is refused (`open_loop_evidence`), at
     // the end, where the merge would otherwise accept its result: the named refusals that come
     // later in the merge (WR-619's leak) and ops' refutation of an empty result keep priority.
-    let open_loop = if state.intersection_loop_closed {
+    // Passes that never settled leave the common edges unsure, and give no evidence.
+    let open_loop = if state.intersection_loop_closed || !settled {
         None
     } else {
-        sector_conflict(kernels, primary, other, state, operation, faces)?
+        open_loop_evidence(kernels, primary, other, state, operation, faces)?
     };
     resolve_tangent_patches(kernels, state, faces, marks);
     classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
