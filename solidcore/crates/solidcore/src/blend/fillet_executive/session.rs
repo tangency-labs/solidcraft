@@ -8463,7 +8463,8 @@ impl SessionObjects<'_> {
     /// The end of `SmFilletNx1Corner::MakeCornerTopology` for a mixed-convexity end
     /// face spanning several faces: the corner's vertex geometry and the two new side
     /// edges' geometry (statuses ignored, as upstream), then the coincidence of the
-    /// kept extended end surface with the end cap's piece of the other side edge.
+    /// kept extended end surface with the end cap's piece of the other side edge (none
+    /// where the cap has no edge along it).
     fn nx1_end_gap_checks(
         &mut self,
         k: &Kernel,
@@ -8546,14 +8547,28 @@ impl SessionObjects<'_> {
         // the whole edge, so an edge running on past the extension gets a G0 corner patch
         // although the cap lies on the extended surface). Where that edge got no curve
         // (its geometry's status is ignored above) the whole edge is tested, as upstream.
+        // (not upstream, solidcore#3330) Where neither of the cap's edges has OtherSideEdge as
+        // its edge, the cap meets that side edge only at the vertex: the cap edge on that side is
+        // `OnExtendEdge` along the picked edge (its rail made to end on the end face's extended
+        // surface by `rail_ends_on_end_face`, or a tangent side), computed on the extended
+        // surface by `calc_edge_on_extended_edge` once the trace has placed its rail end, and
+        // the other is `OnEdge` along the picked edge, which the end face holds. Nothing is left
+        // to test, as at a side edge of the blend's convexity (`finish_nx1_end`). Testing the
+        // whole edge (a tapered block's corner edge, which leaves the end face's plane at the
+        // vertex) dropped the extended surface and the end was refused.
+        let mut along = false;
         for edge in [gaps.edge1, gaps.edge2] {
             if self.pseudo.fillet_edge(edge)?.original_edge() != Some(other_edge) {
                 continue;
             }
+            along = true;
             if let Some(piece) = crate::topology::edge::curve(self.pseudo.brep(), edge)? {
                 curve = piece;
                 interval = piece.natural_interval();
             }
+        }
+        if !along {
+            return Ok(());
         }
         let surface = self.extended_surfaces.get(&face).ok_or_else(|| {
             null_defect(
@@ -10391,6 +10406,65 @@ mod tests {
                         TorusCornerFillet::Built(true)
                     ),
                     "{which:?} at {near:?} r 0.1"
+                );
+            }
+        }
+    }
+
+    /// #20359: the x|torus + y|torus pair alone at a corner of the box cut by a torus (the
+    /// upright edge x|y left sharp). The rails are judged to fit their faces (their runs off
+    /// the torus face lie past the edges' ends), so no overflow is chosen; but the corner where
+    /// the two rounds meet, the ball touching the +x and +y faces and the torus, has its
+    /// contact on the torus at z = 0.5 - d*0.6/(0.6 - r) (d = sqrt((0.6 - r)^2 - (rho - 1)^2),
+    /// rho = sqrt(2)*(1 - r)), past the torus face's rim from r* = 0.0958289 up, while each
+    /// round's End lies where its rail crosses that rim: at 0.1 the End (ball centre
+    /// y = 0.90508) lies past the corner (y = 0.9), so the round has no length on the face. It
+    /// failed in the rails' trim (a reversed interval); it is refused as leaving its face,
+    /// naming r* less the fit margin (the size #20314's refusal names), and builds valid at
+    /// that size and below.
+    #[test]
+    fn two_rounds_meeting_past_their_shared_face_s_rim_are_refused_naming_where_the_corner_leaves_it(
+    ) {
+        use TorusCornerEdge::{XTorus, YTorus};
+        let r_star = 0.095_828_866_164_137_94;
+        let which = &[XTorus, YTorus][..];
+        for near in [Point3::new(1.0, 1.0, 0.0659), Point3::new(1.0, 1.0, 0.934)] {
+            let margins = torus_corner_edge_tolerances(near);
+            for radius in [0.1, 0.0959] {
+                let TorusCornerFillet::Refused(reason, fit) =
+                    round_torus_corner(near, which, radius)
+                else {
+                    panic!("{near:?} r {radius}: not refused");
+                };
+                assert_eq!(
+                    reason,
+                    Some(crate::blend::fillet_executive::NoRoomReason::RailLeavesFace),
+                    "{near:?} r {radius}"
+                );
+                let fit = fit.unwrap_or_else(|| panic!("{near:?} r {radius}: no size named"));
+                // open: r* less the fit margin (a thousand of the edge's tolerances), to the
+                // bisection's and the balls' solve accuracy
+                assert!(
+                    margins
+                        .iter()
+                        .any(|tol| (fit - (r_star - 1000.0 * tol)).abs() < 1e-6),
+                    "{near:?} r {radius}: fit {fit}, r* {r_star}"
+                );
+                assert!(
+                    matches!(
+                        round_torus_corner(near, which, fit),
+                        TorusCornerFillet::Built(true)
+                    ),
+                    "{near:?} at its fit {fit}"
+                );
+            }
+            for radius in [0.09, 0.095] {
+                assert!(
+                    matches!(
+                        round_torus_corner(near, which, radius),
+                        TorusCornerFillet::Built(true)
+                    ),
+                    "{near:?} r {radius}"
                 );
             }
         }

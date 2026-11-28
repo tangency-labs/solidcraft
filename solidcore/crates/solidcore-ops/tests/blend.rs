@@ -296,6 +296,50 @@ fn rounds_and_chamfers_take_their_closed_forms() {
     assert!(rel(volume(&b), ABC - (1.0 - PI / 4.0) * 4.0 * 30.0) < 1e-6);
 }
 
+/// #18204: a round on a box's top edge, beside a chamfer of 0.8 on the neighbouring top edge,
+/// with a radius a hair over the chamfer's size. The round's lower rail then passes the
+/// chamfer's lower corner by `g`, inside the blend's tolerance, and the round's end on the
+/// chamfer closes onto that corner. Every radius builds a valid solid; none fails to map the
+/// end edge.
+///
+/// The round takes (1 - pi/4) r^2 off per unit length of its edge, which the chamfer ends
+/// between x = 32.2 (at the top) and x = 33 (at the chamfer's foot), so what it removes lies
+/// between those two lengths' worth. A larger radius removes more.
+#[test]
+fn a_round_just_over_a_neighbouring_chamfer_builds() {
+    all_fixes();
+    let (l, w, h) = (33.0_f64, 8.3_f64, 9.7_f64);
+    let chamfer = 0.8_f64;
+    let chamfered = l * w * h - chamfer.powi(2) / 2.0 * w;
+    let mut last = f64::INFINITY;
+    for g in [1.3e-5, 1.5e-5, 1.8e-5, 2.0e-5, 2.5e-5] {
+        let b = make_box([0.0, -w / 2.0, 0.0], [l, w, h]).unwrap();
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[edge_at(&b, [l, 0.0, h])],
+            &[chamfer],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert!(rel(volume(&b), chamfered) < 1e-9, "g {g}");
+        let r = chamfer + g;
+        let e = edge_at(&b, [l / 2.0, w / 2.0, h]);
+        let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+        assert!(made.is_ok(), "g {g}: {:?}", made.err());
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "g {g}");
+        let section = (1.0 - PI / 4.0) * r.powi(2);
+        let v = volume(&b);
+        assert!(
+            v < chamfered - section * (l - chamfer) && v > chamfered - section * l,
+            "g {g}: volume {v}"
+        );
+        assert!(v < last, "g {g}: volume {v} after {last}");
+        last = v;
+    }
+}
+
 /// A post on a plate. The aperture starts exactly at the shared endpoint of the foot edges.
 fn post_foot(cutout: bool) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -5410,6 +5454,163 @@ fn a_round_ending_where_a_slanted_wall_overhangs_its_plate_ends_on_the_wall() {
         }
         assert_eq!((rounds, walls), (1, 1), "z = {z}");
     }
+}
+
+/// The box [-50, 50] x [-25, 25] x [0, 10] with a block on top: its top face's outline
+/// extruded 10 up with a 52° draft outward, so the block overhangs the box on all four
+/// sides (solidcore#3330).
+fn box_under_overhang() -> Body {
+    let base = make_box([-50.0, -25.0, 0.0], [100.0, 50.0, 10.0]).unwrap();
+    let p = [[-50.0, -25.0], [50.0, -25.0], [50.0, 25.0], [-50.0, 25.0]];
+    let profile: Vec<_> = (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 10.0],
+                end: [b[0], b[1], 10.0],
+            }
+        })
+        .collect();
+    let block = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        -52f64.to_radians(),
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    solidcore_ops::boolean::boolean(base, block, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A round of r, or a chamfer of 2, on the concave edge E between the box's side y = -25 and
+/// the block's tapered side T above it, alone (solidcore#3330). The air between them is a
+/// wedge of 180° - 52°, so a round's rails lie t = r tan 26° from E and its section is the
+/// kite of side t less the sector of 52°, of area A = r t - r^2 θ / 2; a chamfer's is the
+/// triangle of sides 2 and 2 at 128°. At each of E's ends four edges meet: E, the next
+/// concave edge of the loop, the box's upright corner edge and the block's tapered corner
+/// edge (both convex). Neither end face holds the other's corner edge, so the cap lies on the
+/// first side's face round the vertex, extended, and the other rail ends on it: at x = 50 on
+/// the box's end x = 50, at x = -50 on the block's tapered end x = -50 - (z - 10) tan θ.
+/// Each section point (y, z) is then material from x = -50 - (z - 10) tan θ to 50, so the
+/// blend adds 100 A + M tan θ, M the section's first moment about z = 10. The cap meets the
+/// other corner edge only at the vertex. The whole loop, which has no such End, is the
+/// control.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond() {
+    rig_fixes();
+    let th = 52f64.to_radians();
+    let k = th.tan();
+    let d = 10.0 * k;
+    // the box and the block, a prismatoid: h / 6 (A0 + 4 Amid + A1)
+    let input = 50000.0
+        + 10.0 / 6.0 * (5000.0 + 4.0 * (100.0 + d) * (50.0 + d))
+        + 10.0 / 6.0 * (100.0 + 2.0 * d) * (50.0 + 2.0 * d);
+    let b = box_under_overhang();
+    assert_eq!(b.counts().unwrap(), [10, 20, 12]);
+    assert!(rel(b.volume(1e-12).unwrap(), input) < 1e-11);
+    // the round's section about E, u = -25 - y out from the box, w = z - 10: the triangles
+    // E (0, -t) C and E C (t sin θ, t cos θ), C = (r, -t) the ball's centre, less its sector
+    let round = |r: f64| {
+        let t = r * (th / 2.0).tan();
+        let area = r * t - r * r * th / 2.0;
+        let moment = -r * t * t / 3.0 + r * t * t * (th.cos() - 1.0) / 6.0 + r * r * th * t / 2.0
+            - 2.0 / 3.0 * r.powi(3) * (th / 2.0).sin().powi(2);
+        (area, moment)
+    };
+    let chamfer = {
+        let area = 2.0 * th.sin();
+        (area, area * (2.0 * th.cos() - 2.0) / 3.0)
+    };
+    let e = [0.0, -25.0, 10.0];
+    let loop4 = [e, [0.0, 25.0, 10.0], [-50.0, 0.0, 10.0], [50.0, 0.0, 10.0]];
+    for (name, kind, size, (area, moment)) in [
+        ("round 2", Blend::Round, 2.0, round(2.0)),
+        ("round 1", Blend::Round, 1.0, round(1.0)),
+        ("chamfer 2", Blend::Chamfer, 2.0, chamfer),
+    ] {
+        let b = box_under_overhang();
+        let edge = nearest_edge(&b, e);
+        blend(&b, kind, &[edge], &[size], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+        // E's rails, its two end ribs and the cap's edge on each end along the other rail's
+        // face; the corner edges' pieces under the caps are gone, each vertex stays
+        assert_eq!(b.counts().unwrap(), [11, 25, 16], "{name}");
+        let want = input + 100.0 * area + k * moment;
+        let v = b.volume(1e-12).unwrap();
+        assert!(rel(v, want) < 1e-11, "{name}: {v} {want}");
+        // the rails' distance from E on either face: t, or the chamfer's 2
+        let foot = match kind {
+            Blend::Round => size * (th / 2.0).tan(),
+            _ => size,
+        };
+        let (out, up) = (foot * th.sin(), foot * th.cos());
+        let (kn, brep) = kernel_copy(&b);
+        let near = |a: Vec3, p: [f64; 3]| (a - Vec3::new(p[0], p[1], p[2])).length() < 1e-9;
+        let (mut blends, mut box_end, mut taper_end) = (0, 0, 0);
+        for &f in brep.face_list() {
+            let bb = face_bounding_box(&kn, &brep, f, true).unwrap();
+            let (lo, hi) = (bb.min(), bb.max());
+            match brep.face(f).unwrap().surface.as_ref().unwrap().kind() {
+                SurfaceKind::Plane(_) => {
+                    // the box's end x = 50 grown over the cap, out to the rail on the block
+                    if near(lo, [50.0, -25.0 - out, 0.0]) && near(hi, [50.0, 25.0, 10.0 + up]) {
+                        box_end += 1;
+                    }
+                    // the block's tapered end grown down over the cap to the rail on the box
+                    let from = [-50.0 - d, -25.0 - d, 10.0 - foot];
+                    if near(lo, from) && near(hi, [-50.0 + foot * k, 25.0 + d, 20.0]) {
+                        taper_end += 1;
+                    }
+                }
+                SurfaceKind::Cone(c) if kind == Blend::Round => {
+                    assert!(c.is_cylinder(), "{name}: the round on a cone");
+                    // from the tapered end's reach past x = -50 to the box's end, from the
+                    // rail on the box's side to the rail on the block's
+                    assert!(
+                        near(lo, [-50.0 - out, -25.0 - out, 10.0 - foot]),
+                        "{name}: {bb:?}"
+                    );
+                    assert!(near(hi, [50.0, -25.0, 10.0 + up]), "{name}: {bb:?}");
+                    blends += 1;
+                }
+                _ => panic!(
+                    "{name}: a face on {}",
+                    surface_kind_name(brep.face(f).unwrap().surface.as_ref().unwrap())
+                ),
+            }
+        }
+        assert_eq!(blends, usize::from(kind == Blend::Round), "{name}");
+        assert_eq!((box_end, taper_end), (1, 1), "{name}");
+    }
+    // the two long edges, each its own round as above; the short edge x = 50, of length 50
+    let (area, moment) = round(2.0);
+    for (picks, counts, want) in [
+        (
+            &loop4[..2],
+            [12, 30, 20],
+            input + 2.0 * (100.0 * area + k * moment),
+        ),
+        (&loop4[3..], [11, 25, 16], input + 50.0 * area + k * moment),
+    ] {
+        let b = box_under_overhang();
+        let edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
+        blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{picks:?}");
+        assert_eq!(b.counts().unwrap(), counts, "{picks:?}");
+        let v = b.volume(1e-12).unwrap();
+        assert!(rel(v, want) < 1e-11, "{picks:?}: {v} {want}");
+    }
+    // the control: the whole loop, mitred at its four corners (a crease from the upright
+    // edge to the tapered corner edge each)
+    let b = box_under_overhang();
+    let edges: Vec<usize> = loop4.iter().map(|&p| nearest_edge(&b, p)).collect();
+    blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.counts().unwrap(), [14, 28, 16]);
 }
 
 /// A block 30 x 30 x 10 with the pocket [5, 25]^2 x [4, 10], its four vertical edges rounded
