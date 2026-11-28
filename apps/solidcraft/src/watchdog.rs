@@ -426,8 +426,8 @@ pub fn run(
                 return Some(1);
             }
         };
-        // A second before the start: the run's copies and records are stamped after it.
-        let from = now_secs().saturating_sub(1);
+        // Taken before the start: the run's copies and records are stamped at or after it.
+        let from = now_secs();
         let mut command = command(exe, args, &token, restart.as_ref());
         command.envs(env.iter().map(|(k, v)| (*k, v)));
         let mut child = match command.spawn() {
@@ -852,6 +852,8 @@ mod tests {
         let run = Run { pid: 2, from: 1_000, to: 2_000 };
         assert!(run.wrote("1500-2-0"));
         assert!(!run.wrote("900-2-0"), "an earlier run with the same process id");
+        assert!(!run.wrote("999-2-0"), "not even the second before the start");
+        assert!(run.wrote("1000-2-0") && run.wrote("2001-2-0"));
         assert!(!run.wrote("1500-3-0"));
         assert!(!run.wrote("1500-2"));
     }

@@ -205,9 +205,10 @@ pub struct Run {
 }
 
 impl Run {
-    /// A moment (seconds since 1970) within the run, a second's rounding allowed.
+    /// A moment (seconds since 1970) within the run: from the second it started (`from` is taken
+    /// before the start, rounded down) to the second after it ended, for the rounding.
     pub fn covers(&self, secs: u64) -> bool {
-        secs.saturating_add(1) >= self.from && secs <= self.to.saturating_add(1)
+        secs >= self.from && secs <= self.to.saturating_add(1)
     }
 
     /// Whether entry `id` (`<time>-<pid>-<seq>`, [`Autosaver::new`]) was written by this run.
@@ -262,14 +263,15 @@ pub fn forget_open_designs(dir: &Path) {
 /// [`prune_open_designs`] removes it in time.
 pub fn open_designs_of(dir: &Path, run: &Run) -> Option<OpenDesigns> {
     let prefix = format!("open-designs-{}-", run.pid);
-    let mut found: Option<OpenDesigns> = None;
+    // Should more than one match, the newest is the run's.
+    let mut found: Option<(u128, OpenDesigns)> = None;
     for e in fs::read_dir(dir).into_iter().flatten().flatten().take(1000) {
         let p = e.path();
         let Some(stamp) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&prefix)).and_then(|n| n.strip_suffix(".json")) else {
             continue;
         };
         let Ok(nanos) = stamp.parse::<u128>() else { continue };
-        if !run.covers(u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX)) {
+        if !run.covers(u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX)) || found.as_ref().is_some_and(|(n, _)| *n >= nanos) {
             continue;
         }
         let read = fs::metadata(&p).ok().filter(|m| m.is_file() && m.len() <= MAX_ENTRY_BYTES as u64).and_then(|_| fs::read(&p).ok());
@@ -278,9 +280,9 @@ pub fn open_designs_of(dir: &Path, run: &Run) -> Option<OpenDesigns> {
         open.files.retain(|f| f.len() <= 4096 && Path::new(f).is_file());
         open.missing = recorded - open.files.len();
         open.files.truncate(64);
-        found = Some(open);
+        found = Some((nanos, open));
     }
-    found
+    found.map(|(_, open)| open)
 }
 
 /// Records of apps that ended without closing (killed, crashed) more than a week ago. A running
