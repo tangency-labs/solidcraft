@@ -97,11 +97,8 @@ pub struct ModelBody {
     /// The first mirrored copy made of this body, shared by its clones.
     opposite_hand: Arc<OnceLock<placed_mesh::OppositeHand>>,
     /// The display plan (none when the body has no plan: a mesh body, or one the planner
-    /// refuses), shared like the mesh. A GPU viewport draws it.
+    /// refuses), shared like the mesh. A GPU viewport draws it directly.
     plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
-    /// Each display plan in the form the GPU evaluates ([`crate::gpu_plan`]), made once from it
-    /// and shared like it, so the viewport sees the same allocation every frame.
-    gpu_plan: Arc<[OnceLock<Option<Arc<solidcraft_kernel::services::tess::TessPlan>>>; 4]>,
     /// The plan evaluated on the CPU (none without a plan), shared like the mesh: the triangles a
     /// GPU viewport draws, so a highlight over a face lies exactly on it.
     plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
@@ -264,7 +261,6 @@ impl ModelBody {
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
-            gpu_plan: Arc::new(Default::default()),
             plan_mesh: Arc::new(Default::default()),
             key: 0,
             names: Default::default(),
@@ -528,10 +524,10 @@ impl ModelBody {
     }
 
     /// The display plan at a given display quality in the form the GPU evaluates
-    /// ([`crate::gpu_plan`]): made once per level from [`ModelBody::display_plan_at`], the same
-    /// allocation on every call.
+    /// ([`ModelBody::display_plan_at`]): shares the cached plan allocation directly without
+    /// cloning it into a second cache (#23914).
     pub fn gpu_plan_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<solidcraft_kernel::services::tess::TessPlan>> {
-        self.gpu_plan.get(q.index())?.get_or_init(|| self.display_plan_at(q).map(|plan| Arc::new(crate::gpu_plan::gpu_plan(&plan)))).clone()
+        self.display_plan_at(q)
     }
 
     /// The display plan's mesh, evaluated on the CPU once per level: the same triangles a GPU
@@ -749,7 +745,7 @@ impl ModelBody {
             }
         };
         let mesh = self.body.mesh_of(&plan).ok()?;
-        Some((Arc::new(crate::gpu_plan::gpu_plan(&plan)), Arc::new(mesh)))
+        Some((Arc::new(plan), Arc::new(mesh)))
     }
 
     /// The chord tolerance of [`ModelBody::mesh`] (mm): 1/1000 of the definition's size, at least
@@ -23081,7 +23077,6 @@ impl PlacedBodies {
             fresh.faces = placed.faces.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();
             fresh.plan = placed.plan.clone();
-            fresh.gpu_plan = placed.gpu_plan.clone();
             fresh.plan_mesh = placed.plan_mesh.clone();
             fresh
         })
@@ -23151,7 +23146,6 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     let mut moved = ModelBody::new(b.name.clone(), placed.body.clone(), b.feature);
     moved.mesh = placed.mesh.clone();
     moved.plan = placed.plan.clone();
-    moved.gpu_plan = placed.gpu_plan.clone();
     moved.plan_mesh = placed.plan_mesh.clone();
     moved.component = b.component;
     moved.transferred = b.transferred;

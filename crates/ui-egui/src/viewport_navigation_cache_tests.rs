@@ -280,6 +280,24 @@ fn opening_makes_the_plan_mesh_of_a_part_placed_many_times_once_for_its_copies()
     assert!(copies.iter().all(|b| b.plan_mesh_in_place_made(q)), "every copy's is its part's, made once");
 }
 
+/// At Normal display quality, `open_meshing::warm` prepares the GPU plan without eagerly building a
+/// duplicate CPU `plan_mesh` for every body (#23914); hover highlights compute it lazily instead.
+#[test]
+fn opening_at_normal_quality_warms_gpu_plan_without_building_plan_mesh() {
+    let mut s = solidcraft_engine::Session::default();
+    s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20})).unwrap();
+    let world = s.world_state().unwrap();
+    let repeated = crate::open_meshing::repeated_parts(&world);
+    let q = solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+    let body = &world.bodies[0];
+    assert!(!body.plan_mesh_in_place_made(q));
+    crate::open_meshing::warm(body, true, false, &repeated, q);
+    let gpu = body.gpu_plan_at(q).unwrap();
+    let display = body.display_plan_at(q).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&gpu, &display), "gpu_plan_at shares display_plan_at allocation");
+    assert!(!body.plan_mesh_in_place_made(q), "Normal quality warm skips eager CPU plan_mesh");
+}
+
 /// While a design opens, a copy of a part placed many times that is shown before the part's other
 /// copies is still drawn as an instance, as opening counted it, and not planned on the window's
 /// thread: counted over the bodies shown so far, it was the part's only copy.

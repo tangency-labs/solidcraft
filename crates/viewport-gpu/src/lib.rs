@@ -284,6 +284,14 @@ pub const VERTEX_STRIDE: u64 = std::mem::size_of::<[f32; VERTEX_WORDS]>() as u64
 /// Byte offset of the normal within a vertex.
 pub const NORMAL_OFFSET: u64 = 16;
 
+/// Compute-pass inputs for a [`GpuMesh`], released immediately once [`TessGpu::record`] encodes
+/// the dispatch so the GPU input storage buffers are not retained for the lifetime of the scene.
+struct TessEval {
+    bind: wgpu::BindGroup,
+    workgroups: u32,
+    _inputs: [wgpu::Buffer; 4],
+}
+
 /// A plan on the GPU: its inputs, and the buffers the evaluation writes and a render pass
 /// reads. Evaluated once [`TessGpu::record`] has run in a submitted encoder.
 pub struct GpuMesh {
@@ -297,10 +305,8 @@ pub struct GpuMesh {
     pub vertex_face: Vec<u32>,
     /// Per plan (in the order given), its vertices and indices.
     pub parts: Vec<Part>,
-    bind: wgpu::BindGroup,
-    workgroups: u32,
-    // The inputs, kept until the evaluation has run.
-    _inputs: [wgpu::Buffer; 4],
+    // The compute-pass inputs, released as soon as `TessGpu::record` encodes the dispatch (#23914).
+    eval: Option<TessEval>,
 }
 
 /// One plan's share of a [`GpuMesh`]: its vertices and its entries in the index buffer.
@@ -514,22 +520,29 @@ impl TessGpu {
             vertex_count: count,
             vertex_face,
             parts,
-            bind,
-            workgroups: if packed.surfaces.is_empty() { 0 } else { count.div_ceil(WORKGROUP) },
-            _inputs: [params, surfaces, data, verts],
+            eval: Some(TessEval {
+                bind,
+                workgroups: if packed.surfaces.is_empty() { 0 } else { count.div_ceil(WORKGROUP) },
+                _inputs: [params, surfaces, data, verts],
+            }),
         })
     }
 
     /// Add `mesh`'s evaluation to `encoder` (one dispatch, no wait, nothing read back): once the
-    /// encoder is submitted, render passes after it read the evaluated vertices.
-    pub fn record(&self, encoder: &mut wgpu::CommandEncoder, mesh: &GpuMesh) {
-        if mesh.workgroups == 0 {
+    /// encoder is submitted, render passes after it read the evaluated vertices. Releases the
+    /// compute-pass input buffers immediately after encoding (`wgpu` keeps them alive until the
+    /// submitted command buffer finishes).
+    pub fn record(&self, encoder: &mut wgpu::CommandEncoder, mesh: &mut GpuMesh) {
+        let Some(eval) = mesh.eval.take() else {
+            return;
+        };
+        if eval.workgroups == 0 {
             return;
         }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tess mesh"), timestamp_writes: None });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &mesh.bind, &[]);
-        pass.dispatch_workgroups(mesh.workgroups, 1, 1);
+        pass.set_bind_group(0, &eval.bind, &[]);
+        pass.dispatch_workgroups(eval.workgroups, 1, 1);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
