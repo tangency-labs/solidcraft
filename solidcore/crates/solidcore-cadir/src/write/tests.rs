@@ -2191,8 +2191,8 @@ fn a_general_region_of_a_box_and_a_sheet_missing_a_face_keeps_the_box_material()
 }
 
 /// A procedural blend's net is written with its definition's certified bound ε as its face's
-/// tolerance (the definition itself has no CADIR form): a variable round of a box's edge, each of
-/// whose blend faces carries its own bound, and every other face none.
+/// tolerance (the definition itself has no CADIR form), floored at its body's tolerance:
+/// a variable round of a box's edge, whose ordinary faces carry the body tolerance.
 #[test]
 fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
     use solidcore_record::brep::Surface as S;
@@ -2240,8 +2240,53 @@ fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
         let written = ir.model.faces.iter().find(|f| f.id == *id).unwrap();
         assert_eq!(
             written.tolerance.map(|t| t.get()),
-            bound(face).filter(|b| *b > 0.0),
+            Some(r.tolerance.max(bound(face).unwrap_or(0.0))),
             "face {k}"
+        );
+    }
+}
+
+#[test]
+fn face_tolerance_keeps_body_floor_and_larger_bound() {
+    let body = 4.327768888028687e-5;
+    for (bound, expected) in [(None, body), (Some(2e-5), body), (Some(8e-5), 8e-5)] {
+        assert_eq!(
+            face_tolerance(body, bound.and_then(PositiveReal::new)).map(|t| t.get()),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn bodies_keep_their_own_tolerances_in_one_cadir_document() {
+    let mut ir = CadIr::empty();
+    ir.tolerances.linear = cadmpeg_ir::scalar::PositiveLength::new(1e-6).unwrap();
+    let expected = [2e-5, 4.327768888028687e-5];
+    for (i, tolerance) in expected.into_iter().enumerate() {
+        let mut r = record(solidcore_ops::body::make_box(
+            [30.0 * i as f64, 0.0, 0.0],
+            [10.0, 20.0, 5.0],
+        ));
+        r.tolerance = tolerance;
+        for e in &mut r.edges {
+            e.tolerance = e.tolerance.max(tolerance);
+        }
+        for v in &mut r.vertices {
+            v.tolerance = v.tolerance.max(tolerance);
+        }
+        write_body(&mut ir.model, &r, &format!("test:body-{i}"), None).unwrap();
+    }
+    ir.finalize();
+    assert_eq!(errors(&ir), Vec::<String>::new());
+    let bodies = read_bodies(&ir, None);
+    assert!(bodies.failures.is_empty(), "{:?}", bodies.failures);
+    assert_eq!(bodies.read.len(), expected.len());
+    for (body, tolerance) in bodies.read.iter().zip(expected) {
+        assert!(body.opened.is_none(), "{:?}", body.opened);
+        assert!(
+            (body.solid.brep.tolerance - tolerance).abs() < 1e-12,
+            "{} against {tolerance}",
+            body.solid.brep.tolerance
         );
     }
 }
