@@ -747,8 +747,7 @@ impl Vec3 {
         if len_sq < EFF_ZERO_SQ {
             z_axis = x_axis.cross(Self::new(0.0, 0.0, 1.0));
             if z_axis.length_squared() < EFF_ZERO_SQ {
-                // reached when `self` overflows: unitizing a vector whose squared
-                // length is infinite gives a zero vector
+                // No usable perpendicular was found.
                 return Err(SolidError::geom(
                     "geom::vector3d::Vec3::make_unit_ortho_vectors",
                     GeomFailure::NoPerpendicular,
@@ -764,8 +763,8 @@ impl Vec3 {
     /// (when [`Vec3::make_unit_ortho_vectors`] returns an error), as `[x, y, z]`
     /// with `None` for an out-param left unchanged: only `x` (`Unitize`'s
     /// `(0, 0, 1)`) for a zero-length `self`; otherwise the unit `x` and
-    /// `z = x × (0, 0, 1)`, written before `SER(SM_ERR)` (reached when the unit
-    /// vector underflows to zero because `|self|^2` overflows). Callers that pass
+    /// `z = x × (0, 0, 1)`, written before `SER(SM_ERR)` if no perpendicular
+    /// was found. Callers that pass
     /// their own members as out-params use this to keep upstream's partial state.
     #[must_use]
     pub fn unit_ortho_vectors_on_failure(self) -> [Option<Self>; 3] {
@@ -1250,17 +1249,22 @@ mod tests {
         );
     }
 
-    /// Fuzz regression: when `|v|^2` overflows, the unit vector underflows to
-    /// zero and upstream fails after writing the x and z out-params.
+    /// A finite direction remains usable even when its squared length overflows.
     #[test]
     fn ortho_vectors_on_overflow() {
         let v = Vec3::new(1.0, -1.0, -1e300);
-        assert!(v.make_unit_ortho_vectors(None).is_err());
-        let [x, y, z] = v.unit_ortho_vectors_on_failure();
-        let x = x.unwrap();
-        assert_eq!(x.length_squared(), 0.0);
-        assert!(y.is_none());
-        assert_eq!(z, Some(x.cross(Vec3::new(0.0, 0.0, 1.0))));
+        assert!(v.length_squared().is_infinite());
+        let [x, y, z] = v.make_unit_ortho_vectors(None).unwrap();
+        assert!((x.x / 1e-300 - 1.0).abs() < 1e-15);
+        assert!((x.y / 1e-300 + 1.0).abs() < 1e-15);
+        assert_eq!(x.z, -1.0);
+        for axis in [x, y, z] {
+            assert!((axis.length() - 1.0).abs() < 1e-15);
+        }
+        assert!(x.dot(y).abs() < 1e-15);
+        assert!(y.dot(z).abs() < 1e-15);
+        assert!(z.dot(x).abs() < 1e-15);
+        assert!((x.cross(y) - z).length() < 1e-15);
         assert_eq!(
             Vec3::ZERO.unit_ortho_vectors_on_failure(),
             [Some(Vec3::Z), None, None]
