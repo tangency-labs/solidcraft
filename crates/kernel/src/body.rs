@@ -19,11 +19,14 @@ pub(crate) mod shell_groups;
 /// moved the first time it is read ([`crate::ops::transform_matrix`]). A part placed many times
 /// keeps one record until a placement's own geometry is needed (an operation on it, a measure,
 /// an export): moved for every placement as it was placed, the copies of a large assembly placed
-/// a hundred times took tens of gigabytes. Reads as the record either way.
+/// a hundred times took tens of gigabytes. Or a body another kernel holds in its own form, its
+/// record made the first time it is read ([`crate::held`]; every read counted). Reads as the
+/// record either way.
 #[derive(Clone, Debug)]
 pub(crate) enum RecordCell {
     Ready(std::sync::Arc<Brep>),
     Moved(std::sync::Arc<LazyMove>),
+    Held(std::sync::Arc<crate::held::HeldCell>),
 }
 
 /// How a record moves by a rigid motion ([`crate::placement::moved`]).
@@ -94,21 +97,26 @@ impl LazyMove {
 }
 
 impl RecordCell {
-    /// The record as an `Arc` (moved first, when it is moved lazily).
+    /// The record as an `Arc` (moved first, when it is moved lazily; exported first, and the
+    /// read counted where it was asked, when another kernel holds the body).
+    #[track_caller]
     pub(crate) fn arc(&self) -> &std::sync::Arc<Brep> {
         match self {
             RecordCell::Ready(r) => r,
             RecordCell::Moved(m) => m.record(),
+            RecordCell::Held(h) => h.record(std::panic::Location::caller()),
         }
     }
 
     /// The record whose topology this one has, without moving it: the record itself, or the
     /// part's a lazily moved one moves. Faces, edges and vertices, their order and counts are
     /// the same; positions are not.
+    #[track_caller]
     pub(crate) fn topology(&self) -> &Brep {
         match self {
             RecordCell::Ready(r) => r,
             RecordCell::Moved(m) => m.source(),
+            RecordCell::Held(h) => h.record(std::panic::Location::caller()),
         }
     }
 
@@ -123,6 +131,8 @@ impl RecordCell {
             (RecordCell::Moved(m), RecordCell::Ready(r)) | (RecordCell::Ready(r), RecordCell::Moved(m)) => {
                 m.made.get().is_some_and(|made| std::sync::Arc::ptr_eq(made, r))
             }
+            (RecordCell::Held(a), RecordCell::Held(b)) => std::sync::Arc::ptr_eq(a, b),
+            (RecordCell::Held(_), _) | (_, RecordCell::Held(_)) => false,
         }
     }
 
@@ -131,6 +141,7 @@ impl RecordCell {
         match self {
             RecordCell::Ready(r) => std::sync::Arc::as_ptr(r) as usize,
             RecordCell::Moved(m) => std::sync::Arc::as_ptr(m) as *const u8 as usize,
+            RecordCell::Held(h) => std::sync::Arc::as_ptr(h) as *const u8 as usize,
         }
     }
 
@@ -158,6 +169,7 @@ impl RecordCell {
                 }
                 (ready, Some(h.finish()))
             }
+            RecordCell::Held(h) => (Some(std::sync::Arc::as_ptr(h) as *const u8 as usize), None),
         }
     }
 
@@ -165,7 +177,7 @@ impl RecordCell {
     pub(crate) fn lazy(&self) -> Option<&LazyMove> {
         match self {
             RecordCell::Moved(m) => Some(m),
-            RecordCell::Ready(_) => None,
+            RecordCell::Ready(_) | RecordCell::Held(_) => None,
         }
     }
 
@@ -177,6 +189,7 @@ impl RecordCell {
 
 impl std::ops::Deref for RecordCell {
     type Target = Brep;
+    #[track_caller]
     fn deref(&self) -> &Brep {
         self.arc()
     }
@@ -642,7 +655,7 @@ fn same_shared<T: PartialEq>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync
 /// `record`, checked to be a body's: valid structure (references, loops, regions,
 /// canonical order) and at least one face. A solid's faces bound material; a surface body's lie
 /// in open shells.
-fn solid_record(record: Brep) -> Result<Brep> {
+pub(crate) fn solid_record(record: Brep) -> Result<Brep> {
     // The record validator exposes its reason as a static string. Identify the
     // ceiling check here so pattern evaluation can give advice for that failure.
     solidcore_ops::record_check::validate_built(&record).map_err(|e| match e.0 {
@@ -772,7 +785,7 @@ impl SurfaceKind {
             S::Cone { .. } => SurfaceKind::Cone,
             S::Sphere { .. } | S::BallPatch { .. } => SurfaceKind::Sphere,
             S::Torus { .. } => SurfaceKind::Torus,
-            S::Spline { .. } | S::RationalSpline { .. } | S::PlacedRevolution { .. } | S::Blend { .. } => SurfaceKind::Freeform,
+            S::Spline { .. } | S::RationalSpline { .. } | S::PlacedRevolution { .. } | S::Blend { .. } | S::Sweep { .. } => SurfaceKind::Freeform,
         }
     }
 }
@@ -878,8 +891,35 @@ impl Body {
     }
 
     /// The body's record: faces, edges and vertices in the body's own order. Empty for a mesh body.
+    /// For a body another kernel holds, made from it the first time it is read, and every read
+    /// counted where it was asked ([`crate::record_reads`]).
+    #[track_caller]
     pub fn record(&self) -> &Brep {
-        &self.record
+        self.record.arc()
+    }
+
+    /// A body another kernel holds in its own form ([`solidcraft_kernel_api::HeldBody`]): it
+    /// stays there, and its record is made only when something reads it ([`Body::record`]).
+    pub fn held(body: std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>) -> Body {
+        Body { record: RecordCell::Held(std::sync::Arc::new(crate::held::HeldCell::new(body))), size: 0.0, ..Body::bare(empty_record(), None) }
+    }
+
+    /// The body as its kernel holds it, when another kernel holds it ([`Body::held`]).
+    pub fn held_body(&self) -> Option<&dyn solidcraft_kernel_api::HeldBody> {
+        match &self.record {
+            RecordCell::Held(h) => Some(&*h.body),
+            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+        }
+    }
+
+    /// For tests: whether another kernel holds this body and its record was made, and how
+    /// many times the record was read. `None` for a body no other kernel holds.
+    #[doc(hidden)]
+    pub fn held_record_reads(&self) -> Option<(bool, u64)> {
+        match &self.record {
+            RecordCell::Held(h) => Some((h.made(), h.reads())),
+            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+        }
     }
 
     /// The body in SMLib, built from its record the first time it is asked for. The record is
@@ -1062,6 +1102,17 @@ impl Body {
     /// operands (see [`crate::history`]); `None` when the operation does not report one.
     pub fn history(&self) -> Option<&crate::history::History> {
         self.history.as_deref()
+    }
+
+    /// The identity step over this body, shared by its unchanged and rigidly moved copies.
+    fn kept_identity(&self) -> std::sync::Arc<crate::history::History> {
+        self.placing.identity.get_or_init(|| std::sync::Arc::new(<crate::history::History as crate::history::BodyHistory>::identity(self))).clone()
+    }
+
+    /// A proved no-op: keep the geometry with identity history over this step's input.
+    /// The preceding fillet's rounds refer to its own input, not to this one.
+    pub(crate) fn unchanged_step(&self) -> Body {
+        Body { history: Some(self.kept_identity()), rounds: None, ..self.clone() }
     }
 
     /// Attach the history of the operation that made this body from `operands`, after checking
@@ -1593,7 +1644,14 @@ impl Body {
     }
 
     /// Error for operations that need a B-rep.
+    #[track_caller]
     pub(crate) fn require_brep(&self, what: &str) -> Result<()> {
+        if let RecordCell::Held(h) = &self.record {
+            let _ = h.record(std::panic::Location::caller());
+            if let Some(why) = h.failure() {
+                return Err(KernelError::Failed(format!("{what}: {why}")));
+            }
+        }
         if self.is_mesh() {
             Err(KernelError::Invalid(format!("{what} needs a solid body; mesh bodies can only be moved, measured and exported")))
         } else {
@@ -1656,7 +1714,10 @@ impl Body {
             let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
             let source = self.record.lazy().map_or_else(|| self.record.arc().clone(), |m| m.source().clone());
             let moves = crate::placement::Rigid::of_matrix(&identity).and_then(|id| crate::placement::moved(&source, &id)).is_some();
-            let blended = source.faces.iter().any(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }));
+            let blended = source
+                .faces
+                .iter()
+                .any(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. } | solidcore_record::brep::Surface::Sweep { .. }));
             match (moves, blended) {
                 (false, _) => Movable::No,
                 (true, true) => Movable::Exactly,
@@ -1701,12 +1762,7 @@ impl Body {
             face_sources: None,
             regularization_protected: self.regularization_protected,
             // A move keeps every face and edge where it was: one history for every placement.
-            history: Some(
-                self.placing
-                    .identity
-                    .get_or_init(|| std::sync::Arc::new(<crate::history::History as crate::history::BodyHistory>::identity(self)))
-                    .clone(),
-            ),
+            history: Some(self.kept_identity()),
             display_of,
             meshes: None,
             unchecked: None,
