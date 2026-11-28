@@ -1194,8 +1194,8 @@ impl FilletSolver {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for a support that is not a plane, a centre on a face, or sizes
-    /// that fold; those of the evaluations and the definition.
+    /// `InvalidInput` for a support that is not a plane or sizes that fold;
+    /// those of the evaluations and the definition.
     fn line_spine_chord(
         ops: &dyn FilletSolverOps,
         k: &Kernel,
@@ -1213,7 +1213,10 @@ impl FilletSolver {
         let mut uv = [Point2::new(0.0, 0.0); 2];
         let mut signed = [0.0; 2];
         let mut inward = [Vec3::ZERO; 2];
-        for (i, (support, foot)) in supports.iter().zip(feet).enumerate() {
+        let [foot0, foot1] = feet;
+        for (i, ((support, foot), other)) in
+            supports.iter().zip(feet).zip([foot1, foot0]).enumerate()
+        {
             let SurfaceKind::Plane(pl) = support.kind() else {
                 return Err(SolidError::invalid_input(
                     OP,
@@ -1231,7 +1234,14 @@ impl FilletSolver {
             };
             *u = w;
             *o = off;
-            *n = (c0 - foot).unitize()?;
+            // the face's normal turned towards the wedge the chamfer cuts: the side the
+            // other face's foot is on, the centre's side too, and defined where the
+            // centre lies on the face (an offset of 0)
+            *n = if (other - foot).dot(normal) >= 0.0 {
+                normal
+            } else {
+                normal * -1.0
+            };
         }
         let [n0, n1] = inward;
         let wedge = PI - det::acos(n0.dot(n1).clamp(-1.0, 1.0));
