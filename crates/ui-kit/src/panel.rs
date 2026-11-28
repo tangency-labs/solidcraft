@@ -254,7 +254,7 @@ pub fn inspector_header(ui: &mut Ui, icon: &str, title: &str, kind: &str, names:
     let mut action = None;
     let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), header_height()), egui::Sense::hover());
     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + (t.space_16 + t.space_4), rect.center().y), vec2(t.space_14, t.space_14));
-    crate::icons::paint_ink(ui.painter(), icon_rect, icon, solidcraft_theme::TabAccent::current(ui.ctx()).ink);
+    crate::icons::paint_option(ui.painter(), icon_rect, icon, solidcraft_theme::TabAccent::current(ui.ctx()).ink);
     let close_rect = egui::Rect::from_center_size(
         egui::pos2(rect.right() - (t.space_16 + t.space_4), rect.center().y),
         vec2(t.form_close_size, t.form_close_size),
@@ -1603,7 +1603,7 @@ fn page_list_sized<S>(
                 let icon =
                     egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_10 + t.space_8, rect.center().y), vec2(t.space_16, t.space_16));
                 match page.icon {
-                    super::Icon::Kit(name) => crate::icons::paint_ink(ui.painter(), icon, name, if on { ink } else { t.form_dim }),
+                    super::Icon::Kit(name) => crate::icons::paint_option(ui.painter(), icon, name, if on { ink } else { t.form_dim }),
                     host => host.paint(ui.painter(), icon, 1.0),
                 }
                 let text_rect = egui::Rect::from_min_max(egui::pos2(icon.right() + super::NAV_ROW_GAP, rect.top()), rect.right_bottom());

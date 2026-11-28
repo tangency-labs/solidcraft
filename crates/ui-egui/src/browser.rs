@@ -3836,7 +3836,7 @@ fn entry_row(
             depth,
             fold: pattern_key.map(|_| patterns_open).or(built_key.as_ref().map(|_| built_open)),
             eye: Some(visible),
-            icon: e.icon,
+            icon: sketch_state.map_or(e.icon, |state| state.icon(e.icon)),
             kind_tip: e.tip,
             label: &e.label,
             name: true,

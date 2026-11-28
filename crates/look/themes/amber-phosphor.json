@@ -203,6 +203,18 @@
     "sketch_mode_radius": 0
   },
   "icon_palette": {
+    "cue-orange-1": "#fde0b5",
+    "cue-orange-2": "#fec25f",
+    "cue-orange-3": "#eba930",
+    "cue-green-1": "#fde0b5",
+    "cue-green-2": "#fec25f",
+    "cue-green-3": "#eba930",
+    "cue-red-1": "#fde0b5",
+    "cue-red-2": "#fec25f",
+    "cue-red-3": "#eba930",
+    "cue-violet-1": "#fde0b5",
+    "cue-violet-2": "#fec25f",
+    "cue-violet-3": "#eba930",
     "ink": "#090602",
     "line": "#f3ca87",
     "passive-1": "#d3bda4",

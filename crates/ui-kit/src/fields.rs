@@ -630,7 +630,7 @@ fn searchable_dropdown_with(
         .selected_text(if icon.is_some() { "" } else { current })
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let combo = if let Some(icon) = icon {
-        combo.icon(move |ui, rect, _, _| crate::icons::paint_ink(ui.painter(), rect.shrink(Tokens::get().space_2), icon, Tokens::get().form_dim))
+        combo.icon(move |ui, rect, _, _| crate::icons::paint_option(ui.painter(), rect.shrink(Tokens::get().space_2), icon, Tokens::get().form_dim))
     } else {
         combo.icon(dropdown_arrow)
     };
@@ -1300,7 +1300,7 @@ fn paint_dropdown_icon(ui: &Ui, rect: egui::Rect, icon: &str) {
         egui::pos2(rect.left() + ui.spacing().button_padding.x + t.space_8, rect.center().y),
         vec2(t.space_16, t.space_16),
     );
-    crate::icons::paint_ink(ui.painter(), rect, icon, t.form_ink);
+    crate::icons::paint_option(ui.painter(), rect, icon, t.form_ink);
     solidcraft_ui_registry::publish_rect(&format!("dialog:dropdown_icon:{icon}"), rect);
 }
 

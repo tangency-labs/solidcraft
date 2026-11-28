@@ -360,7 +360,7 @@ fn inspector_header(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State, in
     ui.scope_builder(egui::UiBuilder::new().max_rect(name).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         if !slot.icon.is_empty() && name.width() >= t.form_icon_size {
             let (icon, _) = ui.allocate_exact_size(vec2(t.form_icon_size, t.form_icon_size), Sense::hover());
-            crate::icons::paint_ink(ui.painter(), icon, slot.current_icon(crate::navigation_slots::value(&app.ui, slot)), t.form_dim);
+            crate::icons::paint_option(ui.painter(), icon, slot.current_icon(crate::navigation_slots::value(&app.ui, slot)), t.form_dim);
         }
         ui_kit::text(ui, app.tr(slot.label), ui_kit::Text::NameCell(true));
     });

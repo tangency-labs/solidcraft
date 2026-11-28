@@ -4080,7 +4080,7 @@
   "prefs.sketch_snap_to_visible_grid_note": "Ein Punkt in einer Skizze rastet am Schnittpunkt der vom Raster gezeichneten Linien ein, wenn der Zeiger auf einen davon zeigt, sonst am feineren Gitter zwischen ihnen. Aus: Der Punkt rastet nur am feineren Gitter ein, wie zuvor.",
   "prefs.sketch_square_rectangles": "Umschalt macht ein Rechteck beim Zeichnen zum Quadrat",
   "prefs.sketch_state_icons": "Skizzensymbole in der Farbe ihres Zustands",
-  "prefs.sketch_state_icons_note": "Im Verlauf und im Browser nimmt das Symbol einer Skizze die Farbe ihres Zustands an (unterbestimmt, vollständig bestimmt oder im Konflikt), und ihr Tooltip nennt den Zustand. Aus: Alle Skizzen haben dasselbe Symbol.",
+  "prefs.sketch_state_icons_note": "Im Verlauf und im Browser zeigt das Symbol einer Skizze ihren Zustand (unterbestimmt: orange Punkte; vollständig bestimmt: neutrale Punkte; im Konflikt: ganz rot), und ihr Tooltip nennt den Zustand. Aus: Alle Skizzen haben dasselbe Symbol.",
   "prefs.sketch_tracking_guides": "Ausrichtungshilfen für Mittelpunkte",
   "prefs.sketch_tracking_guides_note": "Den Mauszeiger über einen Kreismittelpunkt oder eine Kantenmitte bewegen und dann waagerecht oder senkrecht bewegen, um eine temporäre gepunktete Hilfslinie anzuzeigen.",
   "prefs.sketch_tracking_points": "Ausrichtungshilfen von Endpunkten und Ecken beim Zeichnen",

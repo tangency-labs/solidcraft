@@ -7,5 +7,5 @@
   <circle cx="21" cy="46.85" r="4.3" fill="#ffffff"/>
   <circle cx="43" cy="46.85" r="7.3" fill="#b8c3cf" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <circle cx="43" cy="46.85" r="4.3" fill="#ffffff"/>
-  <circle cx="32" cy="30.85" r="3" fill="#328bd3" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="32" cy="30.85" r="3" fill="#df4b40" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

@@ -29,5 +29,5 @@
   <path d="M32 32L20.31 38.75" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M14.85 41.9L14.85 25.7L32 15.8L32 32" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <circle cx="32" cy="32" r="6.2" fill="#ffffff"/>
-  <circle cx="32" cy="32" r="4.5" fill="#236ead"/>
+  <circle cx="32" cy="32" r="4.5" fill="#7c3db3"/>
 </svg>

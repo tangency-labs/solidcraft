@@ -208,7 +208,14 @@ fn icon_button_presentation(
     if response.hovered() && presentation != IconPresentation::Bare {
         ui.painter().rect_filled(rect, t.control_radius, t.hover);
     }
-    let paint = if presentation == IconPresentation::Mirrored { crate::icons::paint_ink_mirrored } else { crate::icons::paint_ink };
+    // A plain action keeps its artwork's colours; a caller's ink and the quiet forms stay inked.
+    let paint = if presentation == IconPresentation::Mirrored {
+        crate::icons::paint_ink_mirrored
+    } else if presentation == IconPresentation::Normal && ink.is_none() {
+        crate::icons::paint_option
+    } else {
+        crate::icons::paint_ink
+    };
     paint(
         ui.painter(),
         match presentation {
@@ -1061,7 +1068,8 @@ fn icon_label_presentation(ui: &mut Ui, label: &str, icon: Option<&str>, enabled
                 t.space_12
             };
         if let Some(icon) = icon {
-            crate::icons::paint_ink(
+            let paint = if primary || danger { crate::icons::paint_ink } else { crate::icons::paint_option };
+            paint(
                 &painter,
                 egui::Rect::from_center_size(egui::pos2(left + t.space_14 / 2.0, rect.center().y), vec2(t.space_14, t.space_14)),
                 icon,

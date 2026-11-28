@@ -80,6 +80,71 @@ source = "#826700"
 light = "#826700"
 dark = "#857100"
 
+# Function cues: the decisive part of a drawing, so that icons differ at a glance. Blue stays the
+# result geometry. Orange: movement, direction, edge changes, welds. Green: added or new material.
+# Red: removed material, cuts, stop. Violet: reference geometry (planes, axes, paths, mirror lines).
+# Each family has the same three face shades as the active ramp; 3 is the stroke.
+
+[roles.cue-orange-1]
+source = "#ffdcae"
+light = "#ffdcae"
+dark = "#ffc784"
+
+[roles.cue-orange-2]
+source = "#ee8b1a"
+light = "#ee8b1a"
+dark = "#f59b2c"
+
+[roles.cue-orange-3]
+source = "#c66a00"
+light = "#c66a00"
+dark = "#f29222"
+
+[roles.cue-green-1]
+source = "#b8ecd0"
+light = "#b8ecd0"
+dark = "#8ce3b4"
+
+[roles.cue-green-2]
+source = "#22a96b"
+light = "#22a96b"
+dark = "#34c684"
+
+[roles.cue-green-3]
+source = "#13854f"
+light = "#13854f"
+dark = "#3ac47f"
+
+[roles.cue-red-1]
+source = "#ffc6c0"
+light = "#ffc6c0"
+dark = "#ffa299"
+
+[roles.cue-red-2]
+source = "#df4b40"
+light = "#df4b40"
+dark = "#f26055"
+
+[roles.cue-red-3]
+source = "#bb2f26"
+light = "#bb2f26"
+dark = "#ee5c50"
+
+[roles.cue-violet-1]
+source = "#e4d0f8"
+light = "#e4d0f8"
+dark = "#d6b0f7"
+
+[roles.cue-violet-2]
+source = "#9d5bd3"
+light = "#9d5bd3"
+dark = "#b57ce9"
+
+[roles.cue-violet-3]
+source = "#7c3db3"
+light = "#7c3db3"
+dark = "#b783ee"
+
 [strokes]          # on the 64 grid
 geometry = 2.55
 action = 4.25
@@ -156,6 +221,67 @@ dark  = "#ad7023"
 light = "#9c5600"
 dark  = "#a75d00"
 
+# The workspace colour stays primary. Surface keeps orange faces and draws only the cue stroke
+# blue; mesh keeps its yellow; construction, whose strokes are orange, draws the cue blue.
+[accents.surface.cue-orange-1]
+light = "#f1d2af"
+dark  = "#cc9362"
+[accents.surface.cue-orange-2]
+light = "#c06f00"
+dark  = "#bd750d"
+[accents.surface.cue-orange-3]
+light = "#236ead"
+dark  = "#4ea1dc"
+
+[accents.mesh.cue-orange-1]
+light = "#ffec8e"
+dark  = "#ffe282"
+[accents.mesh.cue-orange-2]
+light = "#bb9600"
+dark  = "#ab8f00"
+[accents.mesh.cue-orange-3]
+light = "#e0b200"
+dark  = "#c6a800"
+
+[accents.construction.cue-orange-1]
+light = "#b9ddf8"
+dark  = "#4ea1dc"
+[accents.construction.cue-orange-2]
+light = "#328bd3"
+dark  = "#3287d1"
+[accents.construction.cue-orange-3]
+light = "#236ead"
+dark  = "#4ea1dc"
+
+# The constraint ramp also tints destructive actions: their cues turn red as a whole.
+[accents.constraint.cue-orange-1]
+light = "#f0cfca"
+dark  = "#b98c88"
+[accents.constraint.cue-orange-2]
+light = "#c1685f"
+dark  = "#c27267"
+[accents.constraint.cue-orange-3]
+light = "#ca473d"
+dark  = "#c16358"
+[accents.constraint.cue-green-1]
+light = "#f0cfca"
+dark  = "#b98c88"
+[accents.constraint.cue-green-2]
+light = "#c1685f"
+dark  = "#c27267"
+[accents.constraint.cue-green-3]
+light = "#ca473d"
+dark  = "#c16358"
+[accents.constraint.cue-violet-1]
+light = "#f0cfca"
+dark  = "#b98c88"
+[accents.constraint.cue-violet-2]
+light = "#c1685f"
+dark  = "#c27267"
+[accents.constraint.cue-violet-3]
+light = "#ca473d"
+dark  = "#c16358"
+
 # Same accessibility adjustments as the application's semantic UI tokens.
 # Protan/Deutan share red-green; Tritan uses blue-yellow. Unlisted roles keep their ramp.
 [variants.red-green.sketch.active-3]
@@ -194,7 +320,7 @@ sketch = [
   "offset", "offset_two_sides", "offset_symmetric", "point", "polygon", "polygon_circumscribed", "polygon_edge",
   "project", "project_surface", "rect", "rect3", "rect_center", "rect_edge_center",
   "rect_rounded", "sketch", "sketch3d", "sketch_chamfer", "sketch_chamfer_angle", "sketch_chamfer_two_distances",
-  "sketch_fillet", "sketch_mirror", "slot", "slot_center", "slot_overall",
+  "sketch_fillet", "sketch_full", "sketch_mirror", "slot", "slot_center", "slot_overall",
   "snap", "spline", "spline_cv", "spun", "svg",
   "trim",
 ]

@@ -1531,7 +1531,7 @@ impl history_bar::Contents for BarSteps<'_> {
                 id: *id,
                 slot: i,
                 label: name,
-                icon,
+                icon: sketch_state.map_or(*icon, |state| state.icon(icon)),
                 icon_accent: self.rows.accents.get(at).copied().flatten(),
                 state: history_bar::StepState {
                     selected: picked.contains(id),

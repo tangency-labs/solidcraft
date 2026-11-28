@@ -687,3 +687,8 @@ Theme files may also set `icon_palette`: opaque colours for SVG display roles,
 and three-colour pale/medium/strong ramps for Solid, Surface, Mesh, Form, Sketch,
 constraints and construction. These settings colour the existing command artwork
 without changing its shapes. Omitted roles keep the default light/dark palette.
+
+Icons also mark their decisive part with a cue colour: orange for movement,
+edge changes and welds, green for added material, red for removed material and
+violet for reference geometry. A theme can override these with the roles
+`cue-orange-1` to `cue-violet-3`.

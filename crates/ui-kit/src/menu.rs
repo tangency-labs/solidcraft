@@ -573,7 +573,8 @@ impl<'a> MenuItem<'a> {
                 Icon::Kit(name @ ("window_here" | "window_other")) => icons::paint_ink(&painter, icon, name, t.text_dim),
                 Icon::Kit(name) if self.danger => icons::paint_danger(&painter, icon, name, 1.0),
                 Icon::Kit(name) if self.accent.is_some() => icons::paint_accented(&painter, icon, name, self.accent, 1.0),
-                Icon::Kit(name) if hot => icons::paint_ink(&painter, icon, name, dim),
+                // Hovered, the artwork keeps its colours so that rows stay apart.
+                Icon::Kit(name) if hot => icons::paint_option(&painter, icon, name, dim),
                 plain => plain.paint_plain(&painter, icon, 1.0),
             }
         }

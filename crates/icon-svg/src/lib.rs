@@ -158,12 +158,16 @@ impl Roles<'_> {
                     let mut stroke = self.parse_paint(t.get("stroke"), in_mask)?;
                     let visible_stroke = match stroke {
                         Paint::Line => true,
-                        Paint::Role(role) => !matches!(self.role_names.get(role).copied(), Some("gap" | "active-1" | "active-2" | "active-3")),
+                        Paint::Role(role) => {
+                            let name = self.role_names.get(role).copied().unwrap_or_default();
+                            !matches!(name, "gap" | "active-1" | "active-2" | "active-3") && !name.starts_with("cue-")
+                        }
                         _ => false,
                     };
                     // Non-blue dotted/dashed references share the guide colour.
-                    // Blue source paints retain their semantic accent; keep
-                    // background knockouts and literal mask paints unchanged.
+                    // Blue source paints retain their semantic accent and cue
+                    // paints their meaning; keep background knockouts and
+                    // literal mask paints unchanged.
                     if !dash.is_empty() && visible_stroke && !in_mask {
                         stroke = Paint::Role(self.role("guide").ok_or("missing guide colour")?);
                     }

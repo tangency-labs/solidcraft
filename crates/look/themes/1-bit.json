@@ -221,6 +221,18 @@
     "sketch_mode_radius": 0
   },
   "icon_palette": {
+    "cue-orange-1": "#ffffff",
+    "cue-orange-2": "#ffffff",
+    "cue-orange-3": "#000000",
+    "cue-green-1": "#ffffff",
+    "cue-green-2": "#ffffff",
+    "cue-green-3": "#000000",
+    "cue-red-1": "#ffffff",
+    "cue-red-2": "#ffffff",
+    "cue-red-3": "#000000",
+    "cue-violet-1": "#ffffff",
+    "cue-violet-2": "#ffffff",
+    "cue-violet-3": "#000000",
     "ink": "#000000",
     "line": "#000000",
     "passive-1": "#ffffff",

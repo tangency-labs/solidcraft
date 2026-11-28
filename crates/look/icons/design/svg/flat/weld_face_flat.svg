@@ -2,5 +2,5 @@
   <title>Weld face: flat</title>
   <path d="M6 51L58 51" fill="none" stroke="currentColor" stroke-width="4.6" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M18 51L18 31L40 51Z" fill="none" stroke="currentColor" stroke-width="4.6" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M12 13L48 13" fill="none" stroke="currentColor" stroke-width="4.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12 13L48 13" fill="none" stroke="#c66a00" stroke-width="4.6" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

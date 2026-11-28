@@ -8,6 +8,6 @@
   <path d="M32 41L32 60.77" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M32 16L32 33" fill="none" stroke="#ffffff" stroke-width="11.6" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M32 4L23 16L41 16Z" fill="#ffffff" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M32 16L32 33" fill="none" stroke="#236ead" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M32 4L23 16L41 16Z" fill="#236ead" stroke="#236ead" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 16L32 33" fill="none" stroke="#c66a00" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 4L23 16L41 16Z" fill="#c66a00" stroke="#c66a00" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

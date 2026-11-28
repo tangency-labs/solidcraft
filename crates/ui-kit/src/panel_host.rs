@@ -183,7 +183,7 @@ pub fn panel_host_control_label_opacity(
                 let glyph = if transport == "play" && chrome.selected { "pause" } else { transport };
                 crate::icons::glyphs::transport_glyph(&painter, icon_rect.center(), glyph, ink);
             } else {
-                crate::icons::paint_ink(&painter, icon_rect, icon, ink);
+                crate::icons::paint_option(&painter, icon_rect, icon, ink);
             }
         } else {
             crate::icons::paint_icon(&painter, icon_rect, icon, if chrome.enabled { 1.0 } else { 0.5 });

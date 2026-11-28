@@ -7,5 +7,5 @@
   <path d="M12.25 20.6L32 32L51.75 20.6" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M32 32L32 54.8" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <circle cx="32" cy="32" r="6.2" fill="#ffffff"/>
-  <circle cx="32" cy="32" r="4.5" fill="#236ead"/>
+  <circle cx="32" cy="32" r="4.5" fill="#7c3db3"/>
 </svg>

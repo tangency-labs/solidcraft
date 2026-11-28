@@ -4,9 +4,9 @@
   <path d="M32 44.16L12.97 35.29" fill="none" stroke="#8e9faf" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M32 44.16L51.03 35.29" fill="none" stroke="#8e9faf" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
   <circle cx="32" cy="44.16" r="5.8" fill="#ffffff"/>
-  <circle cx="32" cy="44.16" r="3.4" fill="#236ead"/>
+  <circle cx="32" cy="44.16" r="3.4" fill="#c66a00"/>
   <circle cx="12.97" cy="35.29" r="5.8" fill="#ffffff"/>
-  <circle cx="12.97" cy="35.29" r="3.4" fill="#236ead"/>
+  <circle cx="12.97" cy="35.29" r="3.4" fill="#c66a00"/>
   <circle cx="51.03" cy="35.29" r="5.8" fill="#ffffff"/>
-  <circle cx="51.03" cy="35.29" r="3.4" fill="#236ead"/>
+  <circle cx="51.03" cy="35.29" r="3.4" fill="#c66a00"/>
 </svg>

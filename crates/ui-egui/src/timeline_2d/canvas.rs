@@ -1121,7 +1121,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
 
                 let icon = crate::timeline::icon_of(&f.kind);
                 let icon_rect = Rect::from_center_size(float_rect.center(), vec2(20.0, 20.0));
-                crate::icons::paint_ink(&painter, icon_rect, icon, stroke_col);
+                crate::icons::paint_option(&painter, icon_rect, icon, stroke_col);
                 if dep_graph.is_suppressed(&app.session.doc, drag_fid) {
                     crate::icons::paint_icon(&painter, icon_rect, "suppress", 0.5);
                 }

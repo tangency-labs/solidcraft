@@ -1214,7 +1214,7 @@ fn feature_row_body(
     let dragged = matches!(&rows.drag, Some(Drag::Items(items)) if items.features.contains(&id)
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
     crate::ui_kit::HistoryChip {
-        icon,
+        icon: sketch_state.map_or(*icon, |state| state.icon(icon)),
         name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,

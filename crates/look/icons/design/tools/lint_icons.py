@@ -6,6 +6,7 @@ from pathlib import Path
 d = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 pal = tomllib.load(open(d + '/palette.toml', 'rb'))
 light = {r.get('source', r['light']) for r in pal['roles'].values()}
+cues = {r.get('source', r['light']) for name, r in pal['roles'].items() if name.startswith('cue-')}
 OK_TAGS = {'svg', 'title', 'path', 'circle', 'defs', 'mask', 'clipPath', 'g'}
 FAMILIES = {'model', 'small', 'flat', 'workspace', 'help'}
 bad = []
@@ -46,7 +47,7 @@ for f in files:
                 if v == 'currentColor':
                     continue
                 if v.lower() not in light: err(f, '%s="%s" is not a palette colour' % (k, v))
-                if fam == 'flat' and v.lower() != '#ffffff': err(f, 'flat icons are single colour: use currentColor, not %s' % v)
+                if fam == 'flat' and v.lower() not in cues | {'#ffffff'}: err(f, 'flat icons are currentColor line art plus function cues, not %s' % v)
             if c.get('stroke') not in (None, 'none'):
                 if not c.get('stroke-width'): err(f, 'stroke without stroke-width')
                 if c.get('stroke-linejoin') != 'round' or c.get('stroke-linecap') != 'round': err(f, 'strokes need round joins and caps')

@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Component</title>
-  <path d="M24.82 27.86L39.18 36.14L39.18 52.71L24.82 44.43Z" fill="#328bd3"/>
-  <path d="M53.53 27.86L39.18 36.14L39.18 52.71L53.53 44.43Z" fill="#236ead"/>
-  <path d="M39.18 19.57L53.53 27.86L39.18 36.14L24.82 27.86Z" fill="#b9ddf8"/>
+  <path d="M24.82 27.86L39.18 36.14L39.18 52.71L24.82 44.43Z" fill="#22a96b"/>
+  <path d="M53.53 27.86L39.18 36.14L39.18 52.71L53.53 44.43Z" fill="#13854f"/>
+  <path d="M39.18 19.57L53.53 27.86L39.18 36.14L24.82 27.86Z" fill="#b8ecd0"/>
   <path d="M39.18 19.57L53.53 27.86L53.53 44.43L39.18 52.71L24.82 44.43L24.82 27.86Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M24.82 27.86L39.18 36.14L53.53 27.86" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M39.18 36.14L39.18 52.71" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>

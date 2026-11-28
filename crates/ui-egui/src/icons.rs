@@ -8,7 +8,7 @@
 //! glyphs (`solidcraft_look::glyphs`) are installed with its look.
 pub use crate::ui_kit::icons::{
     clear_texture_cache, paint_accented, paint_app_bar, paint_danger, paint_greyscale, paint_icon, paint_ink, paint_ink_flipped, paint_ink_mirrored,
-    paint_on,
+    paint_on, paint_option,
 };
 
 pub(crate) mod markers;

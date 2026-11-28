@@ -4091,7 +4091,7 @@
   "prefs.sketch_snap_to_visible_grid_note": "A point in a sketch snaps to the crossings of the lines the grid draws when the pointer means one, and to the finer lattice between them otherwise. Off: the point snaps to the finer lattice only, as before.",
   "prefs.sketch_square_rectangles": "Shift makes a rectangle a square while drawing it",
   "prefs.sketch_state_icons": "Sketch icons in the color of their state",
-  "prefs.sketch_state_icons_note": "In History and the browser, a sketch's icon takes the color of its state (under constrained, fully constrained or conflicting) and its tooltip names the state. Off: every sketch has the same icon.",
+  "prefs.sketch_state_icons_note": "In History and the browser, a sketch's icon shows its state (under constrained: orange points; fully constrained: neutral points; conflicting: all red) and its tooltip names the state. Off: every sketch has the same icon.",
   "prefs.sketch_tracking_guides": "Center and midpoint alignment guides",
   "prefs.sketch_tracking_guides_note": "Hover over a circle center or straight-edge midpoint, then move horizontally or vertically to show a temporary dotted guide.",
   "prefs.sketch_tracking_points": "Alignment guides from end points and corners while drawing",

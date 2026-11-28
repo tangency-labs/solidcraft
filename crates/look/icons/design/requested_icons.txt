@@ -354,6 +354,7 @@ sketch_chamfer_two_distances	false
 sketch_circ_pattern	false
 sketch_dxf	false
 sketch_fillet	false
+sketch_full	false
 sketch_mirror	false
 sketch_move	false
 sketch_rect_pattern	false

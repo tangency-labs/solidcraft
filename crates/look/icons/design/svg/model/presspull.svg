@@ -12,6 +12,6 @@
   <path d="M32 18.48L47.82 27.62L47.82 36.75L32 45.88L16.18 36.75L16.18 27.62Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M16.18 27.62L32 36.75L47.82 27.62" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M32 36.75L32 45.88" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M32 9.62L32 24.62" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M32 1.62L37 10.62L27 10.62Z" fill="#236ead"/>
+  <path d="M32 9.62L32 24.62" fill="none" stroke="#c66a00" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 1.62L37 10.62L27 10.62Z" fill="#c66a00"/>
 </svg>
