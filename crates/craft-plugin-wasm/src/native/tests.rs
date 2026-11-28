@@ -2234,6 +2234,16 @@ fn a_late_cranelift_compile_never_replaces_another_components_code() {
     assert_eq!((cached.tier, Arc::ptr_eq(&cached.bytes, &second)), (Tier::Baseline, true));
 }
 #[test]
+fn preparation_is_reported_only_for_an_uncached_component() {
+    let bytes = importer_component();
+    let mut preparations = 0;
+    compile_reporting(&bytes, 512 * 1024, || preparations += 1).unwrap();
+    assert_eq!(preparations, 1);
+    compile_reporting(&bytes, 512 * 1024, || preparations += 1).unwrap();
+    assert_eq!(preparations, 1);
+}
+
+#[test]
 fn a_component_winch_refuses_is_compiled_with_cranelift_and_runs() {
     // Relaxed SIMD is one of the proposals Wasmtime's Winch does not compile.
     let code = "call $box v128.const i64x2 0 0 v128.const i64x2 0 0 v128.const i64x2 0 0 f32x4.relaxed_madd drop";
@@ -2772,7 +2782,7 @@ fn exporter_manifest() -> Manifest {
     craft_plugin::parse_manifest(
         json!({"id":"sample","name":"Sample","version":"1","capabilities":["formats@0.1"],"runtime":{
             "module":"sample.wasm","commands":["app.write","document.inspect","file.export"],
-            "entries":[slot("copy"),slot("error"),slot("trap"),slot("loop"),slot("write")],
+            "entries":[slot("copy"),json!({"name":"zip","kind":"exporter","extensions":["smp"],"output":"files"}),slot("error"),slot("trap"),slot("loop"),slot("write")],
             "limits":{"fuel":10000000,"memory_mib":2,"deadline_ms":2000}
         }})
         .to_string()
@@ -2788,6 +2798,15 @@ fn exporter_component() -> Vec<u8> {
 fn export(app: App, slot: &str) -> (App, Result<Vec<u8>>) {
     crate::run_export(app, &exporter_manifest(), &exporter_component(), slot, &json!({}))
 }
+#[test]
+fn a_files_exporter_returns_its_stored_zip_without_changing_the_design() {
+    let (app, bytes) = export(App::default(), "zip");
+    let bytes = bytes.unwrap();
+    assert!(bytes.starts_with(b"PK\x03\x04"));
+    assert!(bytes.windows(b"parts/side.dxf".len()).any(|w| w == b"parts/side.dxf"));
+    assert_eq!((app.begins, app.commits, app.rollbacks), (1, 0, 1));
+}
+
 #[test]
 fn an_exporter_reads_the_design_through_read_commands_and_returns_the_file() {
     let mut exporter = exporter_manifest();
@@ -3033,4 +3052,33 @@ fn a_cache_hit_loads_cranelift_code_without_compiling_with_winch() {
     std::fs::remove_dir_all(folder).unwrap();
     // Best effort: Wasmtime's cache worker may still be writing here.
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+/// #23498: a component whose inner instances each have their own memory makes Wasmtime write an
+/// adapter over two memories, which it panics on with multi-memory off: refused instead.
+#[test]
+fn a_component_needing_multi_memory_is_refused_plainly() {
+    let bytes = wat::parse_str(
+        r#"(component
+          (component $a
+            (core module $m
+              (memory (export "mem") 1)
+              (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+              (func (export "take") (param i32 i32)))
+            (core instance $i (instantiate $m))
+            (func (export "take") (param "s" string)
+              (canon lift (core func $i "take") (memory (core memory $i "mem")) (realloc (core func $i "realloc")))))
+          (component $b
+            (import "take" (func $take (param "s" string)))
+            (core module $m (memory (export "mem") 1))
+            (core instance $mi (instantiate $m))
+            (core func $low (canon lower (func $take) (memory (core memory $mi "mem"))))
+            (core module $user (import "d" "take" (func (param i32 i32))))
+            (core instance (instantiate $user (with "d" (instance (export "take" (func $low)))))))
+          (instance $ai (instantiate $a))
+          (instance (instantiate $b (with "take" (func $ai "take")))))"#,
+    )
+    .unwrap();
+    let error = compile_with(&bytes, 512 * 1024, Tier::Optimized).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("multi-memory"), "{error}");
 }

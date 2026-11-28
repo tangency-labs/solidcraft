@@ -63,8 +63,11 @@ pub mod develop;
 pub mod dogbone;
 pub mod dome;
 pub mod dxf;
+pub mod edge_contacts;
 pub mod error;
+pub mod eval_curve;
 pub mod extend;
+pub mod extended_levels;
 pub mod face_pair;
 pub mod face_surface;
 pub mod faceted;
@@ -73,6 +76,16 @@ pub mod file;
 pub mod finger_joint;
 pub mod fit_projection;
 pub mod footprint;
+pub mod form_cage;
+pub mod form_curves;
+pub mod form_fill;
+pub mod form_guide_curves;
+pub mod form_match;
+pub mod form_pipe;
+pub mod form_subdivision;
+pub mod form_surface_replace;
+pub mod form_transform;
+pub mod forms_view_queries;
 pub mod frame_gusset;
 pub mod frame_member;
 pub mod frame_trim;
@@ -81,18 +94,24 @@ pub mod gap_wedge;
 pub mod heal;
 pub mod history;
 pub mod hlr;
+pub mod hole_spacing;
 pub mod hole_stacks;
 pub mod joint_turn;
+pub mod keep_edge;
 pub mod label;
 pub mod measure;
 pub mod mesh;
+pub mod mesh_edit;
 pub mod mid_joint;
 pub mod mid_sheet;
+pub mod morph;
 pub mod network;
 pub mod offset;
 pub mod order;
+pub mod ordered_solve;
 pub mod outline;
 pub mod paper_gaps;
+pub mod parameter_line;
 pub mod path_plane;
 pub mod pcurve;
 pub mod pick;
@@ -101,13 +120,21 @@ pub mod prism;
 pub mod profile;
 pub mod provenance;
 pub mod query;
+pub mod rational_rim;
+#[doc(hidden)]
+pub use solidcore::eval::ray_spline;
+#[doc(hidden)]
+pub use solidcore::eval::ray_tensor;
 pub mod record_check;
 pub mod round_face;
+pub mod ruled_strip;
+pub mod scan_align;
 pub mod section_corners;
 pub mod session;
 pub mod shaft_spline;
 pub mod sketch_arc;
 pub mod spline_projection;
+pub mod spline_space;
 pub mod split;
 pub mod step_assembly;
 pub mod stitch;
@@ -117,6 +144,7 @@ pub mod surface;
 pub mod surface_cvs;
 pub mod surface_intersection;
 pub mod sweep;
+pub mod sweep_definition;
 pub mod tangent;
 pub mod trim;
 pub mod tube_cope;
@@ -139,6 +167,7 @@ pub use blend::edge_faces_along;
 pub use blend::edge_faces_along_ordered;
 pub use blend::edges_share_wedge;
 pub use blend::fillet_variable;
+pub use blend::fillet_variable_chain_from;
 pub use blend::fillet_variable_from;
 pub use blend::fillet_variable_from_with;
 pub use blend::fillet_variable_ordered;
@@ -231,7 +260,7 @@ pub fn reduce_mesh(
     corner_normals: Option<&[[f64; 3]]>,
     target_triangles: usize,
 ) -> Result<ReducedMesh> {
-    solidcore::mesh_reduce::reduce_mesh_with_cancel(
+    solidcore::mesh_reduce::reduce_mesh_normalized_outward_with_cancel(
         positions,
         indices,
         corner_normals,
