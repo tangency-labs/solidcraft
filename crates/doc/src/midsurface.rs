@@ -337,6 +337,17 @@ fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region
     Some(Region2 { outer, holes: it.map(|h| h.ccw().reversed()).collect() })
 }
 
+/// The exact points of face `f`'s edges as its outline is read: each edge's points within `sag`
+/// of it (a straight edge's two ends), a traced intersection edge's included. `None` when an edge
+/// cannot be read.
+fn outline_points(q: &Query, f: usize, sag: f64) -> Option<Vec<[f64; 3]>> {
+    let mut points = Vec::new();
+    for e in face_edges(q, f) {
+        points.extend(q.edge_points(e, sag)?.into_iter().map(|(_, p)| array(p)));
+    }
+    Some(points)
+}
+
 /// Whether every edge of face `f` is a straight line, as the record names its curve.
 fn straight_edged(q: &Query, f: usize) -> bool {
     face_edges(q, f).into_iter().all(|e| q.record().edges.get(e).is_some_and(|x| matches!(x.curve, solidcore_record::brep::Curve::Line { .. })))
@@ -1085,7 +1096,10 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // curved edge's points can miss its extremes, so a face with one gets no first look: its pair
     // goes to the exact test below. The range is read for every pair all the same: a pair whose
     // faces turn out to share nothing reports its least as the gap it was missed at.
-    let (Some(edge_a), Some(edge_b)) = (edge_points(q, faces[0]), edge_points(q, faces[1])) else { return Ok(Drafted::NoWall) };
+    // Read as the outlines are read below (a traced intersection edge, which has no tangent to
+    // evaluate, is read too), at the sag they are read at.
+    let sag = (body.size() * 1e-4).max(1e-4);
+    let (Some(edge_a), Some(edge_b)) = (outline_points(q, faces[0], sag), outline_points(q, faces[1], sag)) else { return Ok(Drafted::NoWall) };
     let range = |points: &[[f64; 3]]| -> Result<(f64, f64)> {
         let t = thick(points)?;
         Ok((t.iter().copied().fold(f64::INFINITY, f64::min), t.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
@@ -1108,7 +1122,6 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // Both faces read on the bisector, which neither is parallel to: a round edge there is an
     // ellipse with no exact chart curve, so each face is read as polygons through its edges'
     // exact points (a straight edge's two ends: exact), at the sag face outlines are read at.
-    let sag = (body.size() * 1e-4).max(1e-4);
     let (Some(ra), Some(rb)) = (polygon_region(q, faces[0], &frame, sag), polygon_region(q, faces[1], &frame, sag)) else {
         return Ok(Drafted::NoWall);
     };
