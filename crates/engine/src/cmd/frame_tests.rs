@@ -7574,6 +7574,33 @@ fn a_member_extends_to_the_plane_through_a_line_nearest_square_to_it() {
 }
 
 #[test]
+fn a_member_extends_to_a_model_edge_across_it() {
+    // A plate x 200…210, y −100…100, z −50…50, past the bar's end; its top near edge, along Y at
+    // x = 200, z = 50, runs across the bar: the end goes to the plane through it square to the
+    // bar, x = 200.
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 200, "height": 100, "corner": [200, -100, -50], "body_name": "Plate"}));
+    run(&mut s, "frame.trim", json!({"members": m, "to": {"line": {"edge": [200, 0, 50]}}}));
+    let (_, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - 200.0).abs() < 1e-6, "{hi:?}");
+}
+
+#[test]
+fn a_member_extends_to_an_edge_of_another_member_across_it() {
+    // A bar along X and a wall along Y past its end, both members of one feature, so their edges
+    // share names. The wall's top near edge runs across the bar; found again by its name, it must
+    // be the wall's edge where it was picked, not the same-named edge of the bar, which runs along
+    // it ("the line runs along" in a frame of channels).
+    let mut s = Session::default();
+    let m = members_3d(&mut s, "Frame", &[([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]), ([222.5, -200.0, 0.0], [222.5, 200.0, 0.0])]);
+    let w = s.model.state().body(&m[1]).unwrap().body.exact_bounds().unwrap();
+    run(&mut s, "frame.trim", json!({"members": [m[0]], "to": {"line": {"edge": [w.min.x, 0.0, w.max.z]}}}));
+    let (_, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - w.min.x).abs() < 1e-6, "{hi:?}, the wall's near side at {}", w.min.x);
+}
+
+#[test]
 fn a_line_along_the_member_gives_no_end() {
     let mut s = Session::default();
     let (m, _, _) = bar_along_x(&mut s);
