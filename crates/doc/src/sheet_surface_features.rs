@@ -1132,7 +1132,7 @@ impl SurfaceSheet {
         from: HeightFrom,
         flip: bool,
     ) -> Result<(usize, Vec<SquareSides>)> {
-        let (made, square) = self.flanges_on(edge, &[(WHOLE_EDGE.0, WHOLE_EDGE.1, height, angle, flip)], radius, position, from)?;
+        let (made, square) = self.flanges_on(edge, &[(WHOLE_EDGE.0, WHOLE_EDGE.1, height, angle, flip)], radius, position, 0.0, from)?;
         let joint = made.first().copied().ok_or_else(|| DocError::Invalid("the flange has no bend".into()))?;
         Ok((joint, square))
     }
@@ -1154,17 +1154,24 @@ impl SurfaceSheet {
     /// corner is closed and no bend relief is cut there. Their corners elsewhere are not closed
     /// yet (see [`SurfaceSheet::close_flange_corners`]). The new bends' joints, in the order of
     /// `runs`, and the flanges among them laid on with square sides for now, which
-    /// [`SurfaceSheet::slant_open_sides`] settles once the corners are closed.
+    /// [`SurfaceSheet::slant_open_sides`] settles once the corners are closed. `offset` moves every
+    /// bend that far out past where `position` starts it (in where negative), the panel growing,
+    /// or shrinking, by the strip between.
+    #[allow(clippy::too_many_arguments)]
     pub fn flanges_on(
         &mut self,
         edge: FreeEdge,
         runs: &[(f64, f64, f64, f64, bool)],
         radius: f64,
         position: &str,
+        offset: f64,
         from: HeightFrom,
     ) -> Result<(Vec<usize>, Vec<SquareSides>)> {
         if runs.iter().any(|&(_, _, _, angle, _)| !(angle > 1e-6 && angle <= std::f64::consts::PI - 1e-6)) {
             return err("the flange angle must be between 0 and 180°");
+        }
+        if !offset.is_finite() {
+            return err("the flange offset must be a finite length");
         }
         if radius == 0.0 {
             return err(crate::sheet::KNIFE_EDGE);
@@ -1207,7 +1214,7 @@ impl SurfaceSheet {
                 "tangent" if angle < std::f64::consts::FRAC_PI_2 => (radius + t) * angle.sin(),
                 "tangent" => radius + t,
                 other => return err(format!("unknown bend position `{other}` (inside, outside, middle, material_outside or tangent)")),
-            };
+            } - offset;
             // On the side of the face picked: toward the material from the face a thickness in.
             let toward = edge.far_face != flip;
             // The panels' surface is the bend's outside where it turns toward the material: the
@@ -1232,6 +1239,37 @@ impl SurfaceSheet {
             let mut anchor = (if junction.0 { x0 + out * by } else { p }, if junction.1 { x1 + out * by } else { q });
             let mut strip = (if junction.0 { x0 } else { a + d * r0.unwrap_or(0.0) }, if junction.1 { x1 } else { b + d * r1.unwrap_or(0.0) });
             let mut square_end = junction;
+            // An edge moved out to its sharp, at an end where a straight rip of the panel ends (a
+            // mitred corner whose rip runs up the panel's side to this edge): the rip's lap takes
+            // the side back from the rip's edge, so the strip and the bend start on the lap's
+            // inner line, as they do on a side set back past a shorter rip. Started on the rip's
+            // edge, the strip would add metal past the rip's end, which no cut takes, under the
+            // bend's end (#23534).
+            let past_rip = |at: Vec2, into: Vec2| -> f64 {
+                let mut most: f64 = 0.0;
+                for joint in &self.sheet.joints {
+                    let JointKind::Rip(rip) = &joint.kind else { continue };
+                    for (on, on_a) in [(&joint.a, true), (&joint.b, false)] {
+                        let Some(band) = lap_band(rip, on_a, t).filter(|band| on.panel == edge.panel && band.cut.is_finite() && band.cut > ON_LAP)
+                        else {
+                            continue;
+                        };
+                        let ends = [band.start, band.start + band.way * band.length];
+                        if !(ends.iter().any(|e| e.dist(at) <= ON_LAP) && band.into.dot(into) > 0.0) {
+                            continue;
+                        }
+                        if let Some(x) = cross_lines((at, d), (band.inner(0.0), band.way)) {
+                            most = most.max((x - at).dot(into));
+                        }
+                    }
+                }
+                most
+            };
+            if by > 1e-9 {
+                let (s0, s1) = (if junction.0 { 0.0 } else { past_rip(a, d) }, if junction.1 { 0.0 } else { past_rip(b, -d) });
+                anchor = (anchor.0 + d * s0, anchor.1 - d * s1);
+                strip = (strip.0 + d * s0, strip.1 - d * s1);
+            }
             // A flange turning away from an existing bend at an end of this edge cannot close a
             // corner with it and must not run into its bend zone (#23366): stop this run at the
             // existing bend's tangent line on the panel, clear of its zone across the whole width
@@ -2757,14 +2795,16 @@ impl SurfaceSheet {
             Some(crate::sheet_surface::Piece::Panel(i)) => Some(i),
             _ => None,
         };
-        Some((panels, boxes.into_iter().map(|(piece, b)| (own(piece), b)).collect()))
+        Some((panels, boxes.into_iter().map(|(piece, b, _)| (own(piece), b)).collect()))
     }
 
-    /// [`Self::pieces_in_space`], with each box's piece of the flat (`None` for a loose piece).
+    /// [`Self::pieces_in_space`], with each box's piece of the flat (`None` for a loose piece) and,
+    /// for a piece that lies flat on a plane (a flat panel's material, a piece of zone riding with
+    /// one, a loose piece), its slab: the frame it lies in and its material in that frame's chart.
     #[allow(clippy::type_complexity)]
     pub(crate) fn piece_boxes_in_space(
         &self,
-    ) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<crate::sheet_surface::Piece>, solidcraft_geom::Aabb3)>)> {
+    ) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<crate::sheet_surface::Piece>, solidcraft_geom::Aabb3, Option<(Rigid3, Region2)>)>)> {
         let dev = self.develop().ok()?;
         let frames = crate::sheet_surface_cuts::frames(self, &dev).ok()?;
         let fold = if self.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places).ok()?) };
@@ -2786,8 +2826,9 @@ impl SurfaceSheet {
                 crate::sheet_surface::Piece::Panel(i) | crate::sheet_surface::Piece::Tab(_, i) => {
                     let (Some(frame), Some(Some(at))) = (frames.get(i).copied().flatten(), dev.placements.get(i)) else { return None };
                     let own = at.inverse().region(region);
-                    boxes.push((Some(*piece), slab(&frame, &own)));
-                    if matches!(piece, crate::sheet_surface::Piece::Panel(_)) && matches!(self.sheet.panels.get(i)?.surface, Surface::Plane) {
+                    let flat = matches!(self.sheet.panels.get(i)?.surface, Surface::Plane);
+                    boxes.push((Some(*piece), slab(&frame, &own), flat.then(|| (frame, own.clone()))));
+                    if matches!(piece, crate::sheet_surface::Piece::Panel(_)) && flat {
                         panels.push((i, frame, own));
                     }
                 }
@@ -2799,13 +2840,13 @@ impl SurfaceSheet {
                         Some(fold) => bent_box(&fold.bends.get(zone.joint).copied().flatten()?, region, t),
                         None => slab(&self.flat, region),
                     };
-                    boxes.push((Some(*piece), b));
+                    boxes.push((Some(*piece), b, None));
                 }
             }
         }
         for l in &self.loose {
             let frame = frames.get(l.panel).copied().flatten()?;
-            boxes.push((None, slab(&frame, &l.region)));
+            boxes.push((None, slab(&frame, &l.region), Some((frame, l.region.clone()))));
         }
         Some((panels, boxes))
     }
@@ -5491,7 +5532,7 @@ mod tests {
         let (mut partial, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, plate.clone(), &[], 1).unwrap();
         let e1 = partial.free_edge_at(Vec3::new(50.0, 0.0, 2.0)).unwrap().unwrap();
         let (js, sqs) =
-            partial.flanges_on(e1, &[(0.0, 0.85, 60.0, std::f64::consts::FRAC_PI_2, false)], 2.0, "inside", super::HeightFrom::Outer).unwrap();
+            partial.flanges_on(e1, &[(0.0, 0.85, 60.0, std::f64::consts::FRAC_PI_2, false)], 2.0, "inside", 0.0, super::HeightFrom::Outer).unwrap();
         partial.close_flange_corners(&js).unwrap();
         partial.slant_open_sides(&sqs).unwrap();
         partial.clear_of_neighbours(&js).unwrap();
@@ -5551,6 +5592,7 @@ mod tests {
                     &[(0.0, 0.98, 45.0, std::f64::consts::FRAC_PI_2, true), (0.98, 1.0, 45.0, std::f64::consts::FRAC_PI_2, true)],
                     2.0,
                     "inside",
+                    0.0,
                     super::HeightFrom::Outer,
                 )
                 .is_err()
