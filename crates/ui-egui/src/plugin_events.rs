@@ -132,7 +132,7 @@ fn open_plugins(app: &SolveApp) -> std::collections::BTreeSet<String> {
             if crate::plugin_workspaces::panel_allowed(app, &panel.plugin, &panel.panel.id)
                 && crate::panel_runtime::plugin_instance(&panel.plugin, &panel.panel)
                     .ok()
-                    .is_some_and(|id| integration.runtime.layout().layout().instance(&id).is_ok_and(|instance| instance.requested_open))
+                    .is_some_and(|id| integration.runtime().layout().layout().instance(&id).is_ok_and(|instance| instance.requested_open))
             {
                 open.insert(panel.plugin);
             }
