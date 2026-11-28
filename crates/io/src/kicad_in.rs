@@ -545,7 +545,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                         let transform = footprint_world(&footprint);
                         for stroke in &footprint.graphics {
                             if stroke.layer == "Edge.Cuts" {
-                                push_stroke_segments(stroke, &transform, &mut segments);
+                                push_stroke_segments(stroke, &transform, &mut segments)?;
                             }
                         }
                         board.footprints.push(footprint);
@@ -560,7 +560,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                     None => continue,
                 };
                 if layer == "Edge.Cuts" {
-                    push_stroke_segments(&stroke, &board_to_world(), &mut segments);
+                    push_stroke_segments(&stroke, &board_to_world(), &mut segments)?;
                 } else if is_silk(&layer) || is_copper_layer(&layer) {
                     if board.graphics.len() >= MAX_GRAPHICS {
                         board.warnings.push("additional board graphics were skipped".into());
@@ -1060,21 +1060,27 @@ fn copper_layer(name: &str) -> Option<CopperLayer> {
 }
 
 /// Turn a stroke into line segments in its containing frame, applying `transform`.
-fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<([f64; 2], [f64; 2])>) {
-    let points: Vec<[f64; 2]> = stroke.points.iter().map(|p| apply2(transform, p[0], p[1])).collect();
-    if points.len() < 2 {
-        return;
+fn push_stroke_segments(stroke: &KicadStroke, transform: &Mat, out: &mut Vec<([f64; 2], [f64; 2])>) -> Result<()> {
+    let len = stroke.points.len();
+    if len < 2 {
+        return Ok(());
     }
-    for pair in points.windows(2) {
-        if let [a, b] = pair {
-            out.push((*a, *b));
-        }
+    let count = len - 1 + usize::from(stroke.closed);
+    if out.len().checked_add(count).is_none_or(|total| total > MAX_OUTLINE_SEGMENTS) {
+        return Err(IoError::Invalid(format!("KiCad board has more than {MAX_OUTLINE_SEGMENTS} Edge.Cuts segments")));
     }
-    if stroke.closed
-        && let (Some(a), Some(b)) = (points.last(), points.first())
-    {
-        out.push((*a, *b));
+    out.try_reserve(count).map_err(|_| IoError::Invalid("KiCad outline segment allocation failed".into()))?;
+    let mut points = stroke.points.iter().map(|p| apply2(transform, p[0], p[1]));
+    let Some(first) = points.next() else { return Ok(()) };
+    let mut previous = first;
+    for point in points {
+        out.push((previous, point));
+        previous = point;
     }
+    if stroke.closed {
+        out.push((previous, first));
+    }
+    Ok(())
 }
 
 /// A graphical item as a stroke. Points are in the object's frame (no mapping applied).

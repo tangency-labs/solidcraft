@@ -2336,3 +2336,19 @@ fn an_untented_via_is_bare_metal_on_that_side() {
         assert!((area - rings * ring).abs() < 0.02, "{layer}: {area} vs {} rings", rings);
     }
 }
+
+#[test]
+fn outline_strokes_charge_the_segment_limit_before_appending() {
+    let mut out = vec![([0.0, 0.0], [1.0, 0.0]); MAX_OUTLINE_SEGMENTS - 2];
+    let stroke = KicadStroke { layer: "Edge.Cuts".into(), points: vec![[0.0, 0.0], [2.0, 1.0], [3.0, 4.0]], closed: true, filled: false, width: 0.1 };
+    let m = board_to_world();
+    let error = push_stroke_segments(&stroke, &m, &mut out).unwrap_err();
+    assert!(error.to_string().contains("Edge.Cuts segments"));
+    assert_eq!(out.len(), MAX_OUTLINE_SEGMENTS - 2);
+    let open = KicadStroke { closed: false, ..stroke };
+    push_stroke_segments(&open, &m, &mut out).unwrap();
+    assert_eq!(out.len(), MAX_OUTLINE_SEGMENTS);
+    assert_eq!(&out[MAX_OUTLINE_SEGMENTS - 2..], &[([0.0, 0.0], [2.0, -1.0]), ([2.0, -1.0], [3.0, -4.0])]);
+    assert!(push_stroke_segments(&open, &m, &mut out).is_err());
+    assert_eq!(out.len(), MAX_OUTLINE_SEGMENTS);
+}
