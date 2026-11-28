@@ -1118,8 +1118,8 @@ impl FootBlend {
     /// across the toe's normal into a convex arc (a bore's section in an oblique station
     /// plane, a trough).
     ///
-    /// This is the support's own surface. A face that adjoins the support beyond its edge is
-    /// not looked at here.
+    /// This is the support's own surface. A face that stands over the bead beyond the
+    /// support's edge is looked for apart ([`FootBlend::toe_normals_clear`]).
     ///
     /// The bead's side of a support is the side of its tangent plane at the root on which the
     /// other foot lies; it is on the outside where neither of the surface's normal
@@ -1779,6 +1779,130 @@ impl FootBlend {
         })
         .with_fit(Fit::new(lo, FitMeasure::Leg, edge))
         .into_error())
+    }
+
+    /// Refuses a convex arc where another face of `target` stands over the bead beyond a toe
+    /// (an undercut lip, a dovetail, a hem): what the supports' own surfaces do not answer
+    /// ([`FootBlend::arc_unproved`]). Below the overhang bound the arc lies on the root's side
+    /// of each toe's normal in the station's plane, and on the bead's side of each support's
+    /// tangent there. So in that plane a face reaches the arc only across one of the two
+    /// toes' normals, between the toe and the point where the two normals meet: beyond that
+    /// point a toe's normal runs on the far side of the other's. It is taken no longer than
+    /// the chord (the arc, less than a half turn, stays within the chord of either toe), and
+    /// as long as the chord where the normals do not meet on the bead's side.
+    ///
+    /// At [`FootBlend::check_stations`] of `within` (sampled, as the toes on their faces are:
+    /// [`FootBlend::toes_on_faces`]; stations not made are skipped, the build refuses them)
+    /// each of those two segments is solved against every face of the part
+    /// ([`crate::query::brep::face_hits`]). The first face it meets past the toe has to be
+    /// the other support's (beyond it is the part's material, not the bead), or it meets
+    /// none. Past the toe: farther than the smallest size the body builds (eight times its
+    /// tolerance), and not the support the segment starts on, which a plane's or a convex
+    /// support's normal does not meet again. The solve may make trim curves in the part it
+    /// runs on, so it runs on an exact copy of the part, which is dropped
+    /// ([`Brep::with_rollback_untouched`]): one copy per segment, so each answer is the same
+    /// whatever was solved before it. `target` is left as it came in.
+    ///
+    /// For an arc on supports where its bound is proved ([`FootBlend::convex_gate`]).
+    /// Nothing is checked on a straight edge between two planes, where the bead is the
+    /// planar bead's.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::blend::WeldGap::FaceBeyondToe`] naming the edge, the face met and the
+    /// point; a defect where a support has no normal at its foot or its normal lies along
+    /// the joint; those of the stations, the copy and the solves.
+    pub fn toe_normals_clear(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+    ) -> Result<()> {
+        use crate::query::brep::{face_hits, Ray};
+        check_legs(legs)?;
+        if self.planar.is_some() {
+            return Ok(());
+        }
+        let past = 8.0 * target.tolerance();
+        let ts = self.check_stations(within)?;
+        let mut near: Option<FootStation> = None;
+        for &t in &ts {
+            let Ok(s) = self.try_station(k, t, legs, near.as_ref())? else {
+                continue;
+            };
+            near = Some(s);
+            let [a, b] = s.feet;
+            let chord = a.distance(b);
+            let along = s.tangent.unitize()?;
+            // each toe's normal in the station's plane, towards the side the other toe is on
+            let mut normals = [along; 2];
+            for (i, (normal, other)) in normals.iter_mut().zip([b, a]).enumerate() {
+                let (Some(side), Some(&uv), Some(&foot)) =
+                    (self.sides.get(i), s.uv.get(i), s.feet.get(i))
+                else {
+                    return Err(defect("a station whose toes' normals are read lacked a side, a foot or a foot's parameters, though every station is built with both of each"));
+                };
+                let n = normal_at(k, &side.surface, uv)?.ok_or_else(|| {
+                    defect("a support's surface had no normal at a toe whose normal is read")
+                })?;
+                let Ok(mut m) = (n - along * n.dot(along)).unitize() else {
+                    return Err(defect(
+                        "a support's normal at a foot lay along the joint's tangent",
+                    ));
+                };
+                if m.dot(other - foot) < 0.0 {
+                    m *= -1.0;
+                }
+                *normal = m;
+            }
+            let [m1, m2] = normals;
+            // where the two normals meet, a + s1 m1 = b + s2 m2: each segment's length
+            let (across, turn) = (b - a, m1.cross(m2).dot(along));
+            let reach = |product: Vec3| {
+                let to_meet = product.dot(along) / turn;
+                if to_meet.is_finite() && to_meet > 0.0 {
+                    to_meet.min(chord)
+                } else {
+                    chord
+                }
+            };
+            let segments = [
+                (a, m1, reach(across.cross(m2))),
+                (b, m2, reach(across.cross(m1))),
+            ];
+            for (i, (toe, normal, length)) in segments.into_iter().enumerate() {
+                let own = self.sides.get(i).and_then(|side| side.face);
+                let other = self.sides.get(1 - i).and_then(|side| side.face);
+                let ray = Ray::new(toe, normal)?;
+                let hits =
+                    target.with_rollback_untouched(|copy| face_hits(k, copy, ray), |_| false)?;
+                let mut met = hits
+                    .iter()
+                    .filter(|hit| hit.distance > past && Some(hit.face) != own);
+                let Some(first) = met.next() else {
+                    continue;
+                };
+                // (an edge or a vertex is a hit of each face there, at one distance)
+                let at_support = Some(first.face) == other
+                    || met
+                        .take_while(|hit| hit.distance <= first.distance + past)
+                        .any(|hit| Some(hit.face) == other);
+                if first.distance > length || at_support {
+                    continue;
+                }
+                let gap = crate::error::blend::WeldGap::FaceBeyondToe;
+                return Err(Failure::new(OP, BlendFailure::WeldNotBuilt(gap))
+                    .or_at(Site {
+                        edge: self.edge.map(TargetEdge::of_target),
+                        face: Some(crate::error::TargetFace::of_target(first.face)),
+                        at: Some(first.point),
+                        ..Site::default()
+                    })
+                    .into_error());
+            }
+        }
+        Ok(())
     }
 }
 

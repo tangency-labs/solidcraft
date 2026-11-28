@@ -134,11 +134,17 @@ A convex bead does not lean past its toes, except straight between two planes. O
 joint a convex sagitta is bounded by the overhang bound, (c/2) tan((π/2 − max βi) / 2), enclosed
 over each span as the concave bound is (`FootBlend::bound_over`): below it the arc leaves each toe
 on the edge's side of the face's normal there. The bound is 0 where a toe is square or obtuse; no
-convex sagitta is proved there and the bead is refused as not certified. Two limits are known.
-Straight between two planes the bead is the planar bead's, whose convex bound, (c/2) tan((π − max
-βi) / 2), lets the arc lean back over the face past its toe, and nothing beyond the toe is checked
-there. And on any joint a face that adjoins a support beyond the support's edge and turns back
-over the bead (an undercut lip, a dovetail, a hem) is not checked.
+convex sagitta is proved there and the bead is refused as not certified. Below the bound the arc
+lies between the two toes' normals and on the bead's side of both supports' tangents, so another
+face of the part reaches it only across one of those normals, between the toe and the point where
+the two normals meet: a face that stands over the bead beyond a support's edge (an undercut lip, a
+dovetail, a hem). At the check stations each of those two segments (no longer than the chord) is
+solved against every face of the part, on a copy of it, and where the first face it meets past the
+toe is not the other support the bead is refused as not built yet (`FootBlend::toe_normals_clear`,
+`WeldGap::FaceBeyondToe`). That check is sampled along the joint, as the toes on their faces are.
+One limit is known: straight between two planes the bead is the planar bead's, whose convex bound,
+(c/2) tan((π − max βi) / 2), lets the arc lean back over the face past its toe, and nothing beyond
+the toe is checked there.
 
 **The circle (n = 1)** is the default round. It is stored as an exact rational circle: the rational
 quadratic arc with middle weight cos(θ/2), θ the angle between the contact normals [6, 7]. It is
@@ -398,6 +404,7 @@ that predates it can take a bead for a chamfer (as one that predates `ChamferRec
 | beads meeting at a vertex | `WeldNotBuilt(BeadsMeetAtVertex)`, naming the vertex | `Unsupported` | none |
 | a concave bead on a face where the bound at the toe is not proved enough: any face but a plane and the outside of a cylinder, a cone or a sphere, or one of those with the other toe not on the bead's side of its tangent plane (§2); checked on every joint before any sagitta is read against its size | `WeldNotBuilt(ConcaveNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
 | a convex bead on such a face of a joint that is not straight between two planes (§2); checked at the same place | `WeldNotBuilt(ConvexNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
+| a convex bead, on a joint that is not straight between two planes, with another face of the part over it beyond a toe: the face crosses a toe's normal between the toe and the point where the two toes' normals meet (at the check stations, §2) | `WeldNotBuilt(FaceBeyondToe)`, naming the edge, that face and the point | `Unsupported` | none |
 | a tapered or rounded end on a joint that is not straight between two planes | `WeldNotBuilt(EndShapeOnCurvedJoint)`, naming the edge | `Unsupported` | none |
 | a tapered or rounded end of a flat bead (sagitta 0), between planes too | `WeldNotBuilt(EndShapeOfFlatBead)`, naming the edge | `Unsupported` | none |
 

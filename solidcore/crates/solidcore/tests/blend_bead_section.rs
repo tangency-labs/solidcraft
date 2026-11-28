@@ -2476,6 +2476,49 @@ fn a_convex_bead_is_refused_where_its_bound_is_not_proved() {
     assert!(smb(&k, &cup) == before, "the cup changed");
 }
 
+/// A convex bead is not built where another face of the part stands over it beyond a toe.
+/// Round the rod on its plate a hook stands on the plate 8 beyond the rod and reaches back
+/// over the plate's toes of legs 4, to 3 from the rod and 2.2 above the plate: above the
+/// chord there (1 above the plate) and below the arc of a sagitta of 1 (2.38), which would
+/// cut it. The convex bead is refused as not built yet, naming the joint and a face that is
+/// not one of its two supports; a flat bead, which lies under the chord, builds; the part's
+/// file is unchanged.
+#[test]
+fn a_convex_bead_under_a_face_beyond_its_toe_is_refused() {
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = kernel();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
+    let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
+    let mut part = boolean_union(&mut k, plate, rod).unwrap();
+    // the hook: a post on the plate, and on it a lip back towards the rod
+    for (corner, size) in [
+        ([73.0, 42.0, 10.0], [3.0, 16.0, 2.2]),
+        ([68.0, 40.0, 12.2], [9.0, 20.0, 2.0]),
+    ] {
+        let ([x, y, z], [dx, dy, dz]) = (corner, size);
+        let block = create_box(&mut k, Point3::new(x, y, z), dx, dy, dz).unwrap();
+        part = boolean_union(&mut k, part, block).unwrap();
+    }
+    let joint = pick(&k, &part, [35.0, 50.0, 10.0]);
+    let supports = edge::faces(&part, joint, None).unwrap();
+    let before = smb(&k, &part);
+    let size = ChamferSize::Distances([4.0; 2]);
+    let err = weld_bead_body(&mut k, &mut part, &[joint], &[size], 1.0, &[], &[], SQUARE)
+        .err()
+        .unwrap();
+    assert_not_built(&err, WeldGap::FaceBeyondToe);
+    assert_eq!(named_edge(&err), Some(joint), "{err:?}");
+    let met = err
+        .site()
+        .and_then(|s| s.face)
+        .map(solidcore::error::TargetFace::id);
+    assert!(met.is_some_and(|f| !supports.contains(&f)), "{met:?}");
+    let mut flat =
+        weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &[], &[], SQUARE).unwrap();
+    assert_sound(&mut k, &mut flat, "the flat bead under the hook");
+    assert!(smb(&k, &part) == before, "the part changed");
+}
+
 /// The bound on a sagitta enclosed over a whole joint (`FootBlend::bound_over`) is no more
 /// than the bound read at any parameter of it, and within a ten-thousandth of their least:
 /// round the T-joint and a rod on a plate, concave and convex, against the least of 2001

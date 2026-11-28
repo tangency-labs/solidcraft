@@ -35,6 +35,12 @@ pub enum WeldGap {
     /// A tapered or rounded end of a bead on a joint that is not straight between two planes:
     /// only the planar sweep cuts those ends so far; the foot blend ends square.
     EndShapeOnCurvedJoint,
+    /// A convex bead (sagitta above 0), on a joint that is not a straight edge between two
+    /// planes, where another face of the part stands over the bead beyond a toe: it crosses
+    /// the toe's normal within the arc's reach (an undercut lip, a dovetail, a hem;
+    /// `crate::blend::foot_blend::FootBlend::toe_normals_clear`). The failure's site names
+    /// the edge, that face and the point.
+    FaceBeyondToe,
     /// A bead whose toe on one face is obtuse (its second leg at most its first times the
     /// cosine of the angle between the faces, or the other way round): the exact planar
     /// bead's surface is read through the chamfer's ball, which such legs fold. The failure's
