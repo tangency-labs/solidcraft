@@ -99,7 +99,10 @@
 //!   written).
 //! - **Cone intersection.** The cone's iso circle through a point
 //!   (`SmCone::CreateIsoCircleFromPoint`) is [`Cone::create_iso_circle_from_point`];
-//!   the cone is taken without owner (its zone tolerance finds no face).
+//!   the cone is taken without owner (its zone tolerance finds no face). Not upstream:
+//!   where the cone's straight boundary touches the sphere's great circle (one point of
+//!   `smgu_LineCoPlanarCircleIntersect`), its circles are `Tangent`, not `Crossing`, as
+//!   the general intersector types that contact.
 //! - **Small circles** (WR-79, #396, #2412): `IntersectWithPlane` and
 //!   `IntersectWithSphere` return a touching point only when the intersection circle's
 //!   own radius is within the tolerance. Upstream returns one whenever the gap to
@@ -1890,7 +1893,8 @@ impl Sphere {
     /// `other_uv_domain` (`IntersectWithCone`), and whether the general intersector is
     /// needed (when the sphere centre is not on the cone's axis): the circles of the
     /// cone through the points where the cone's straight boundary meets the sphere's
-    /// great circle, trimmed to this sphere. A cone farther than the sphere's reach
+    /// great circle, trimmed to this sphere, `Tangent` where the boundary touches that
+    /// circle and `Crossing` where it crosses it. A cone farther than the sphere's reach
     /// (or enclosing it) gives nothing. The tolerance is `approx_tol_3d`, else
     /// `SM_EFF_ZERO_SQRT`.
     ///
@@ -2038,6 +2042,7 @@ impl Sphere {
             self.radius,
             tol,
         )?;
+        let tangent = line_int.len() == 1;
 
         // for every ConeLine/SphereCircle intersection
         for t in line_int {
@@ -2104,6 +2109,17 @@ impl Sphere {
 
         // set associated output for each trimmed intersection curve
         Self::associate_outputs(k, out)?;
+
+        // (not upstream) the line touches the great circle where it has one point on it
+        // (`line_coplanar_circle_intersect` merges the two crossings into one there): the
+        // cone touches the sphere along the circle through it, a tangent curve
+        if tangent {
+            for ty in &mut out.curve_types {
+                if *ty == TsectCurveType::Crossing {
+                    *ty = TsectCurveType::Tangent;
+                }
+            }
+        }
 
         // all done
         Ok(false)

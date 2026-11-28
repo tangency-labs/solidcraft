@@ -69,6 +69,10 @@
 //!   (`revolved_contact_tol`), the generators of `intersect_revolved_into` are intersected
 //!   at the contact tolerance, so generators a hair less than tangent touch at one point
 //!   and the surfaces along one circle; bare surfaces keep upstream's crossings.
+//! - **One circle at a closed generator's seam** (not upstream). The generator intersection
+//!   reports a meeting at the seam of this surface's closed generator at both of its
+//!   ends; `intersect_revolved_into` takes it once, so a torus touching a coaxial cylinder
+//!   along its outer equator gives one tangent circle there, not two on top of each other.
 
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::CurvePropertyType;
@@ -1559,8 +1563,27 @@ pub(crate) fn intersect_revolved_into<T: Revolved + ?Sized, R: Revolved + ?Sized
         contact_tol,
     )?;
 
+    // (not upstream) a closed generator's two ends are one point, and a meeting there comes
+    // back at both (a torus touching a cylinder along its outer equator, its generator's
+    // seam): one circle for it, as for a meeting anywhere else
+    let this_closed = this_gen.is_closed(k, &this_ivl, 0.0)?;
+    let mut met: Vec<f64> = Vec::new();
+
     // for every genCurve/genCurve solution
     for solution in solutions.as_slice() {
+        if solution.solution_type == SolutionType::SingleValue {
+            let param = solution.start.param(0)?;
+            let at = if this_closed && param == this_ivl.max() {
+                this_ivl.min()
+            } else {
+                param
+            };
+            if met.contains(&at) {
+                continue;
+            }
+            met.push(at);
+        }
+
         // get Solution Start Points (statuses ignored upstream; the points are read)
         let start_point = this_gen.evaluate(k, solution.start.param(0)?, 1, true, true)?;
         let other_point = other_gen.evaluate(k, solution.start.param(1)?, 1, true, true)?;
