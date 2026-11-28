@@ -235,15 +235,8 @@ fn meshed(
     let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
     let started = web_time::Instant::now();
     let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect();
-    let mut scene = mesh_lines::prepare(
-        s,
-        &shown.state,
-        cmd,
-        model_chord_mm,
-        Ask { tangent_edges, sources: true },
-        |b| names.contains(b.name.as_str()),
-        refused,
-    )?;
+    let placed = mesh_lines::placed(s, &shown.state, |b| names.contains(b.name.as_str()), cmd)?;
+    let mut scene = mesh_lines::prepare_placed(&placed, cmd, model_chord_mm, Ask { tangent_edges, sources: true }, refused)?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
     if scene.placements.len() != shown.bodies.len() {
         return Err(bad(cmd, ONE_NAME));
@@ -251,6 +244,21 @@ fn meshed(
     // The scene places the shown bodies in the shown set's order, one placement each.
     for (placement, body) in scene.placements.iter_mut().zip(&shown.bodies) {
         placement.reference = body.reference;
+        if let Some(omit) = shown.section_edges.get(&body.index) {
+            omit.show_wall_edges(&mut placement.visibility, &mut placement.tangent);
+            for edge in &omit.omitted {
+                if let Some(slot) = placement.visibility.get_mut(*edge) {
+                    *slot = false;
+                }
+            }
+            placement.edge_clips.clone_from(&omit.partial);
+            placement.silhouette_clips.clone_from(&omit.silhouettes);
+            // Treat the suppressed joins as accounted for so the mesh cannot draw them again
+            // as silhouettes where a face of the cut is seen edge-on.
+            placement.joins.extend(&omit.faces);
+            placement.joins.sort_unstable();
+            placement.joins.dedup();
+        }
     }
     scene.reference_hides_model = reference_hides_model;
     let has_model = shown.bodies.iter().any(|b| !b.reference);
@@ -1007,7 +1015,13 @@ mod tests {
     fn a_view_without_a_parts_first_copy_prepares_the_next() {
         let (s, _) = crate::drawing_scene::tests::two_cubes();
         let (both, frame, request) = asked(&s, solidcraft_geom::drawing_view::NamedView::Front, false);
-        let second = ShownSet { state: both.state.clone(), bodies: both.bodies[1..].to_vec(), uncut: None, cut: Default::default() };
+        let second = ShownSet {
+            state: both.state.clone(),
+            bodies: both.bodies[1..].to_vec(),
+            uncut: None,
+            cut: Default::default(),
+            section_edges: Default::default(),
+        };
         let mut prepared = PreparedBodies::default();
         let drawn = |set: &ShownSet, prepared: &mut PreparedBodies| lines(&s, set, &frame, &request, prepared, "test").unwrap();
         let all = drawn(&both, &mut prepared);

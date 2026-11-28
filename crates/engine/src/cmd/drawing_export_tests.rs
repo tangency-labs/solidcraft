@@ -174,6 +174,816 @@ fn a_view_with_hidden_lines_exports_dashed() {
     assert_eq!(svg.as_bytes(), scene_svg(&s, sheet).as_slice());
 }
 
+/// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,
+/// and its vertical axis is model Z. The first leg at Z = 5 cuts Low (Z = 0..10), and the second
+/// at Z = 25 cuts High (Z = 20..30). A cut on either plane alone would hatch only one block.
+#[test]
+fn a_sheet_with_an_offset_section_exports_both_cuts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Low"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 0, 20], "body_name": "High", "operation": "new"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({
+            "parent": front["view"],
+            "line": {"kind": "offset", "points": [[-10, 5], [30, 5], [30, 25], [70, 25]], "arrows": "right"},
+            "place": {"at": [150, 90]},
+        }),
+    );
+    let params = json!({"sheet": ids::encode(sheet)});
+    let exported = run(&mut s, CMD, params.clone());
+    let view = exported["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    let svg = exported["svg"].as_str().unwrap();
+    assert!(svg.contains("<svg"));
+    assert_eq!(svg.as_bytes(), scene_svg(&s, sheet).as_slice());
+
+    let scene = run(&mut s, "drawing.scene", params);
+    let view = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    let hatches = view["hatches"].as_array().unwrap();
+    assert_eq!(hatches.len(), 2, "{view}");
+    for body in ["High", "Low"] {
+        let hatch = hatches.iter().find(|h| h["body"] == body).unwrap();
+        assert!(hatch["strokes"].as_u64().is_some_and(|n| n > 0), "{hatch}");
+    }
+}
+
+/// The jog through a rectangular block is a change of cutting plane. The resulting section
+/// hatches on both sides and omits the shoulder line (Suh, *Engineering Graphics & CADD*, §9.4.3).
+#[test]
+fn a_sheet_with_an_offset_section_omits_the_jogs_shoulder() {
+    use solidcore_record::Seg2;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({
+            "parent": ids::encode(front),
+            "line": {"kind": "offset", "points": [[-10, 5], [50, 5], [50, 15], [110, 15]], "arrows": "right"},
+            "place": {"at": [150, 90]},
+        }),
+    );
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+    assert_eq!(reply["svg"].as_str().map(str::as_bytes), Some(scene_svg(&s, sheet).as_slice()));
+
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let scene = sheet_scene(&s, sheet);
+    let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+    let lines = group.items.iter().filter_map(|item| match item {
+        Item::Stroke { path, .. } => Some(path),
+        _ => None,
+    });
+    // In the 100 mm long fixture, the jog is at model X = 50 mm. It projects to the view's
+    // paper centre at X = 150 mm. The only diagonal strokes of a rectangular section are hatch.
+    const JOG_X: f64 = 150.0;
+    const EPS: f64 = 1e-6;
+    let mut hatched = [false; 2];
+    for segment in lines.flatten() {
+        let Seg2::Line { a, b } = segment else { panic!("the section of a box has only straight lines: {segment:?}") };
+        let upright = (a.x - b.x).abs() < EPS;
+        let level = (a.y - b.y).abs() < EPS;
+        assert!(level || !upright || (a.x - JOG_X).abs() >= EPS, "a shoulder line at the jog: {segment:?}");
+        if !upright && !level {
+            hatched[0] |= a.x.min(b.x) < JOG_X - EPS;
+            hatched[1] |= a.x.max(b.x) > JOG_X + EPS;
+        }
+    }
+    assert_eq!(hatched, [true, true], "both sides of the jog are hatched");
+}
+
+/// A jog from solid material into a hole leaves a vertical edge between the cut face
+/// and the visible wall of the hole. Exercise both a planar wall and a cylindrical one.
+#[test]
+fn a_sheet_with_an_offset_section_keeps_the_jog_at_a_hole_wall() {
+    use solidcore_record::Seg2;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    let upright_edges = |pocket: bool| {
+        let mut s = Session::default();
+        let (length, width, jog) = if pocket { (100, 50, 60) } else { (80, 40, 59) };
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": 20, "body_name": "Block"}));
+        if pocket {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 15, "width": 15, "height": 30, "corner": [55, 20, -5], "operation": "cut", "targets": ["Block"]}),
+            );
+        } else {
+            for (x, y, diameter) in [(22, 12, 10), (59, 28, 14)] {
+                run(&mut s, "solid.hole", json!({"type": "simple", "diameter": diameter, "position": [x, y, 20], "direction": [0, 0, -1]}));
+            }
+        }
+        run(&mut s, "drawing.create", json!({}));
+        let sheet = s.drawing("test").unwrap().sheets[0].id;
+        let top = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [150, 170]}));
+        let section = run(
+            &mut s,
+            "drawing.view.section",
+            json!({
+                "parent": top["view"],
+                "line": {"kind": "offset", "points": [[-10, 12], [jog, 12], [jog, 28], [length + 10, 28]], "arrows": "right"},
+                "place": {"at": [150, 80]},
+            }),
+        );
+        let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+        let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+        assert_eq!(view["status"], "drawn", "{view}");
+        assert_eq!(reply["svg"].as_str().map(str::as_bytes), Some(scene_svg(&s, sheet).as_slice()));
+
+        let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+        let scene = sheet_scene(&s, sheet);
+        let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+        let mut upright: Vec<_> = group
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stroke { path, .. } => Some(path),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|seg| match seg {
+                Seg2::Line { a, b } if (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() > 1e-6 => Some((a.x * 1000.0).round() as i64),
+                _ => None,
+            })
+            .collect();
+        upright.sort_unstable();
+        upright.dedup();
+        upright
+    };
+
+    let pocket = upright_edges(true);
+    let bore = upright_edges(false);
+    // The 1:1 sections put model X = 50 and X = 40 at paper X = 150, respectively.
+    let pocket_outline = [100_000, 160_000, 170_000, 200_000]; // block sides, jog at 60, far pocket wall at 70
+    assert!(
+        pocket == pocket_outline && bore.contains(&169_000),
+        "pocket edges {pocket:?}, expected {pocket_outline:?}; bore edges {bore:?}, expected the jog at 169000"
+    );
+}
+
+/// The vertical strokes at the jog in the exported section scene, as sorted pairs of
+/// paper Y coordinates in micrometres.
+fn offset_jog_spans(s: &mut Session, length: i32, jog: i32, far_y: i32) -> Vec<(i64, i64)> {
+    use solidcore_record::Seg2;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    run(s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let top = run(s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [150, 170]}));
+    let section = run(
+        s,
+        "drawing.view.section",
+        json!({
+            "parent": top["view"],
+            "line": {"kind": "offset", "points": [[-10, 12], [jog, 12], [jog, far_y], [length + 10, far_y]], "arrows": "right"},
+            "place": {"at": [150, 80]},
+        }),
+    );
+    let reply = run(s, CMD, json!({"sheet": ids::encode(sheet)}));
+    let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    assert_eq!(reply["svg"].as_str().map(str::as_bytes), Some(scene_svg(s, sheet).as_slice()));
+
+    let scene = sheet_scene(s, sheet);
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+    // At 1:1, the box's centre in model X sits at paper X = 150 mm.
+    let jog_x = 150.0 + f64::from(jog) - f64::from(length) / 2.0;
+    const EPS: f64 = 1e-6;
+    let micrometres = |mm: f64| (mm * 1000.0).round() as i64;
+    let mut spans: Vec<_> = group
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Stroke { path, .. } => Some(path),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|seg| match seg {
+            Seg2::Line { a, b } if (a.x - jog_x).abs() < EPS && (b.x - jog_x).abs() < EPS && (a.y - b.y).abs() > EPS => {
+                Some((micrometres(a.y.min(b.y)), micrometres(a.y.max(b.y))))
+            }
+            _ => None,
+        })
+        .collect();
+    spans.sort_unstable();
+    spans.dedup();
+    spans
+}
+
+fn block_with_offset_section_pocket(bottom: i32, depth: i32) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 15, "width": 15, "height": depth, "corner": [55, 20, bottom], "operation": "cut", "targets": ["Block"]}),
+    );
+    s
+}
+
+#[test]
+fn a_sheet_with_an_offset_section_omits_the_jog_across_a_through_pocket() {
+    let mut s = block_with_offset_section_pocket(-5, 30);
+    // The jog crosses the pocket between Y = 20 and Y = 35. Both legs cut solid
+    // material at X = 60, so the projected section has no jog stroke there.
+    assert_eq!(offset_jog_spans(&mut s, 100, 60, 45), []);
+}
+
+#[test]
+fn a_sheet_with_an_offset_section_omits_the_jog_across_a_through_bore() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"type": "simple", "diameter": 14, "position": [59, 28, 20], "direction": [0, 0, -1]}));
+    // The bore on the jog spans Y = 21..35. The legs at Y = 12 and 38 both cut solid
+    // material at X = 59, so there is no visible boundary at the jog.
+    assert_eq!(offset_jog_spans(&mut s, 80, 59, 38), []);
+}
+
+#[test]
+fn a_sheet_with_an_offset_section_exports_when_the_jog_crosses_a_shallow_blind_bore() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 6, "base": [40, 10, 15], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [150, 170]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({
+            "parent": top["view"],
+            "line": {"kind": "offset", "points": [[-10, 2], [40, 2], [40, 38], [90, 38]], "arrows": "right"},
+            "place": {"at": [150, 80]},
+        }),
+    );
+
+    let params = json!({"sheet": ids::encode(sheet)});
+    let reply = run(&mut s, CMD, params.clone());
+    let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    assert_eq!(reply["svg"].as_str().map(str::as_bytes), Some(scene_svg(&s, sheet).as_slice()));
+
+    // The bore spans Y = 7..13. Both legs at Y = 2 and Y = 38 cut the plate.
+    let scene = run(&mut s, "drawing.scene", params);
+    let view = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    let hatches = view["hatches"].as_array().unwrap();
+    assert!(hatches.iter().any(|hatch| hatch["body"] == "Plate" && hatch["strokes"].as_u64().is_some_and(|n| n > 0)), "{view}");
+}
+
+#[test]
+fn a_sheet_with_an_offset_section_omits_jogs_tangent_to_a_bore() {
+    use solidcore_record::{Seg2, Vec2};
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_io::{DxfShape, read_dxf_file};
+
+    // The Ø6 hole touches the jog at X = 37 or 43 and stays between Y = 7 and 13.
+    // Either leg (Y = 2 or 38) cuts the full plate thickness at the jog.
+    // The same is true with the jog 0.01 mm inside or outside each tangent.
+    let mut failures = Vec::new();
+    for (bottom, height) in [(-5, 30), (15, 6)] {
+        for (jog, arrows) in
+            [(36.99, "right"), (37.0, "right"), (37.01, "right"), (37.0, "left"), (42.99, "left"), (43.0, "left"), (43.01, "left"), (43.0, "right")]
+        {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 20, "body_name": "Plate"}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"diameter": 6, "height": height, "base": [40, 10, bottom], "operation": "cut", "targets": ["Plate"]}),
+            );
+            run(&mut s, "drawing.create", json!({}));
+            let sheet = s.drawing("test").unwrap().sheets[0].id;
+            let top =
+                run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [150, 170]}));
+            let section = run(
+                &mut s,
+                "drawing.view.section",
+                json!({
+                    "parent": top["view"],
+                    "line": {"kind": "offset", "points": [[-10, 2], [jog, 2], [jog, 38], [90, 38]], "arrows": arrows},
+                    "place": {"at": [150, 80]},
+                }),
+            );
+
+            // At 1:1 the plate centre at X = 40 maps to paper X = 150.
+            // The 20 mm plate thickness maps to paper Y = 70..90.
+            const EPS: f64 = 1e-6;
+            let jog_x = 110.0 + jog;
+            let is_jog = |a: Vec2, b: Vec2| {
+                (a.x - jog_x).abs() < EPS
+                    && (b.x - jog_x).abs() < EPS
+                    && (a.y - b.y).abs() > EPS
+                    && (70.0 - EPS..=90.0 + EPS).contains(&a.y)
+                    && (70.0 - EPS..=90.0 + EPS).contains(&b.y)
+            };
+            let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+            let scene = sheet_scene(&s, sheet);
+            let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+            let scene_jog = group.items.iter().any(|item| match item {
+                Item::Stroke { path, .. } => path.iter().any(|seg| matches!(seg, Seg2::Line { a, b } if is_jog(*a, *b))),
+                _ => false,
+            });
+
+            let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "dxf"}));
+            let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+            assert_eq!(view["status"], "drawn", "{view}");
+            let dxf = read_dxf_file(reply["dxf"].as_str().unwrap()).unwrap();
+            let dxf_jog = dxf.entities().iter().filter(|e| dxf.layer(e.layer()).unwrap().name() == "VISIBLE").any(|e| match e.geometry() {
+                DxfShape::Line(a, b) => is_jog(*a, *b),
+                DxfShape::Polyline { points } => points.windows(2).any(|pair| is_jog(pair[0], pair[1])),
+                _ => false,
+            });
+
+            if scene_jog || dxf_jog {
+                failures.push((bottom, jog, arrows, scene_jog, dxf_jog));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "unexpected jog strokes (bore bottom, jog X, arrows, scene, DXF): {failures:?}");
+}
+
+#[test]
+fn a_sheet_with_an_offset_section_draws_only_the_jog_beside_a_blind_pocket() {
+    let mut s = block_with_offset_section_pocket(10, 15);
+    // Both legs cut material below Z = 10. Above that, the far leg is inside the pocket.
+    // This section looks along -Y with paper up along -Z, so the upper half of the
+    // block, Z = 10..20, projects to paper Y = 70..80 mm.
+    assert_eq!(offset_jog_spans(&mut s, 100, 60, 28), [(70_000, 80_000)]);
+}
+
+/// Intersect the rendered hatch strokes with two horizontal lines through a blind pocket.
+fn check_section_on_pocket_wall(kind: &str, points: Value, reference_hides_model: Option<bool>) {
+    use solidcore_record::Seg2;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 15, "width": 16, "height": 15, "corner": [55, 12, 10], "operation": "cut", "targets": ["Block"]}));
+    if reference_hides_model.is_some() {
+        let occurrence = run(&mut s, "component.create", json!({"name": "Mask"}))["occurrence"].as_u64().unwrap();
+        // Spans the viewing depth and covers only the middle 5 mm of the pocket floor.
+        run(&mut s, "solid.box", json!({"length": 5, "width": 60, "height": 4, "corner": [60, -5, 8], "body_name": "Bar", "operation": "new"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.bom_type", json!({"occurrence": occurrence, "bom_type": "reference"}));
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [150, 170]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({
+            "parent": top["view"], "line": {"kind": kind, "points": points, "arrows": "right"}, "place": {"at": [150, 80]}
+        }),
+    );
+    if let Some(hides) = reference_hides_model {
+        run(&mut s, "drawing.view.edit", json!({"view": section["view"], "set": {"reference_hides_model": hides, "reference_shown_percent": 100}}));
+    }
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let scene = sheet_scene(&s, sheet);
+    let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+    let mut upper = Vec::new();
+    let mut lower = Vec::new();
+    let mut floor = Vec::new();
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    const EPS: f64 = 1e-6;
+    for item in &group.items {
+        let Item::Stroke { path, pattern, .. } = item else { continue };
+        for seg in path {
+            let Seg2::Line { a, b } = seg else { panic!("unexpected curve in box section: {seg:?}") };
+            // At 1:1 model (x,z) appears at paper (100+x,90-z). Both planes cut solid
+            // below the pocket floor, so the jog at model X=60 cannot extend below Z=10.
+            if kind == "offset" && (a.x - 160.0).abs() < EPS && (b.x - 160.0).abs() < EPS && (b.y - a.y).abs() > EPS {
+                assert!(a.y.max(b.y) <= 80.0 + EPS, "jog through cut material: {seg:?}");
+            }
+            if pattern.is_none() {
+                if (a.y - 80.0).abs() < EPS && (b.y - 80.0).abs() < EPS {
+                    floor.push((a.x.min(b.x), a.x.max(b.x)));
+                }
+                for (x, spans) in [(155.0, &mut left), (170.0, &mut right)] {
+                    if (a.x - x).abs() < EPS && (b.x - x).abs() < EPS {
+                        spans.push((a.y.min(b.y), a.y.max(b.y)));
+                    }
+                }
+            }
+            // All model edges are horizontal or vertical. Only hatching is diagonal.
+            if (b.x - a.x).abs() < EPS || (b.y - a.y).abs() < EPS {
+                continue;
+            }
+            for (y, crossings) in [(75.0, &mut upper), (85.0, &mut lower)] {
+                let t = (y - a.y) / (b.y - a.y);
+                if (0.0..=1.0).contains(&t) {
+                    crossings.push(a.x + t * (b.x - a.x) - 100.0);
+                }
+            }
+        }
+    }
+    // The first offset leg ends at model X=60, so it contains the entire left side.
+    let mut visible = vec![(left, &[(70.0, 80.0)][..])];
+    if kind == "full" {
+        let expected_floor = if reference_hides_model == Some(true) { &[(155.0, 160.0), (165.0, 170.0)][..] } else { &[(155.0, 170.0)][..] };
+        visible.extend([(floor, expected_floor), (right, &[(70.0, 80.0)][..])]);
+    }
+    for (mut spans, expected) in visible {
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut joined: Vec<(f64, f64)> = Vec::new();
+        for (a, b) in spans {
+            if let Some(last) = joined.last_mut().filter(|last| a <= last.1 + EPS) {
+                last.1 = last.1.max(b);
+            } else {
+                joined.push((a, b));
+            }
+        }
+        assert_eq!(joined.len(), expected.len(), "visible outline {joined:?}, expected {expected:?}");
+        for ((a, b), (lo, hi)) in joined.iter().zip(expected) {
+            assert!((a - lo).abs() < EPS && (b - hi).abs() < EPS, "visible outline {joined:?}, expected {expected:?}");
+        }
+    }
+    // Above the floor only the two side columns are cut. Below it the floor itself
+    // must also be hatched, even though a pocket wall lies on the cutting plane.
+    for xs in [&upper, &lower] {
+        assert!(xs.iter().any(|x| (0.0..55.0).contains(x)), "no hatch left of pocket: {xs:?}");
+        assert!(xs.iter().any(|x| (70.0..100.0).contains(x)), "no hatch right of pocket: {xs:?}");
+    }
+    assert!(lower.iter().any(|x| (55.0..70.0).contains(x)), "no hatch beneath pocket: {lower:?}");
+    assert!(!upper.iter().any(|&x| x > 55.0 + EPS && x < 70.0 - EPS), "hatch on uncut pocket wall: {upper:?}");
+}
+
+#[test]
+fn a_full_section_on_a_pocket_wall_hatches_only_cut_material() {
+    check_section_on_pocket_wall("full", json!([[-10, 12], [110, 12]]), None);
+}
+
+#[test]
+fn an_offset_section_on_pocket_walls_hatches_only_cut_material() {
+    check_section_on_pocket_wall("offset", json!([[-10, 12], [60, 12], [60, 28], [110, 28]]), None);
+}
+
+#[test]
+fn a_full_section_near_a_pocket_wall_draws_the_boundary_of_the_hatch() {
+    for delta in [1e-7, -1e-7, 1e-6, 1e-5, 1e-4] {
+        let y = 12.0 + delta;
+        check_section_on_pocket_wall("full", json!([[-10, y], [110, y]]), None);
+    }
+}
+
+#[test]
+fn an_offset_section_near_a_pocket_wall_draws_the_boundary_of_the_hatch() {
+    for delta in [1e-7, -1e-7] {
+        let y = 12.0 + delta;
+        check_section_on_pocket_wall("offset", json!([[-10, y], [60, y], [60, 28], [110, 28]]), None);
+    }
+}
+
+#[test]
+fn a_full_section_on_a_pocket_wall_honours_reference_occlusion() {
+    for hides in [true, false] {
+        check_section_on_pocket_wall("full", json!([[-10, 12], [110, 12]]), Some(hides));
+    }
+}
+
+/// The first leg at Y = 0 misses both blocks, whose front wall is at Y = 3. For the wider
+/// block the second leg at Y = 10 exposes a cut face, so the jog at X = 0 marks the change
+/// in depth. For the narrower block the second leg removes the entire right half.
+#[test]
+fn a_sheet_with_an_offset_section_keeps_a_jog_beside_an_uncut_front_wall() {
+    use solidcore_record::Seg2;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    for (width, expected_x, hatched) in [(12, &[145.0, 150.0, 155.0][..], true), (5, &[147.5, 152.5][..], false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": width, "height": 5, "corner": [-5, 3, 0]}));
+        run(&mut s, "drawing.create", json!({}));
+        let sheet = s.drawing("test").unwrap().sheets[0].id;
+        let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [150, 150]}));
+        let section = run(
+            &mut s,
+            "drawing.view.section",
+            json!({
+                "parent": front["view"],
+                "line": {"kind": "offset", "points": [[-10, 0], [0, 0], [0, 10], [10, 10]], "arrows": "left"},
+                "place": {"at": [150, 90]},
+            }),
+        );
+        let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+        let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+        assert_eq!(view["status"], "drawn", "{view}");
+
+        let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+        let scene = sheet_scene(&s, sheet);
+        let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+        let lines = group.items.iter().filter_map(|item| match item {
+            Item::Stroke { path, .. } => Some(path),
+            _ => None,
+        });
+        const EPS: f64 = 1e-6;
+        let mut upright = Vec::new();
+        let mut has_hatch = false;
+        for segment in lines.flatten() {
+            let Seg2::Line { a, b } = segment else { panic!("the section of a box has only straight lines: {segment:?}") };
+            if (a.y - b.y).abs() > EPS {
+                if (a.x - b.x).abs() < EPS {
+                    upright.push(a.x);
+                } else {
+                    has_hatch = true;
+                }
+            }
+        }
+        assert_eq!(has_hatch, hatched, "block y-width {width}");
+        // The 1:1 view places the centre of the retained width at paper X = 150.
+        upright.sort_by(f64::total_cmp);
+        upright.dedup_by(|a, b| (*a - *b).abs() < EPS);
+        assert_eq!(upright.len(), expected_x.len(), "block y-width {width}: {upright:?}");
+        assert!(upright.iter().zip(expected_x).all(|(a, b)| (a - b).abs() < EPS), "block y-width {width}: {upright:?}");
+    }
+}
+
+struct ShallowBlindSectionCase<'a> {
+    name: &'a str,
+    holes: &'a [(f64, f64)],
+    pocket: Option<(f64, f64, f64)>,
+    jog_x: f64,
+    arrows: &'a str,
+    full_section: bool,
+    scale: &'a str,
+}
+
+fn check_shallow_blind_section(case: &ShallowBlindSectionCase<'_>) -> std::result::Result<(), String> {
+    use solidcore_record::{Seg2, Vec2};
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_io::{DxfShape, read_dxf_file};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 20, "body_name": "Plate"}));
+    for &(y, depth) in case.holes {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 6, "height": depth + 1.0, "base": [40.0, y, 20.0 - depth], "operation": "cut", "targets": ["Plate"]}),
+        );
+    }
+    if let Some((length, width, depth)) = case.pocket {
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "length": length,
+                "width": width,
+                "height": depth + 1.0,
+                "corner": [40.0 - length / 2.0, 20.0 - width / 2.0, 20.0 - depth],
+                "operation": "cut",
+                "targets": ["Plate"],
+            }),
+        );
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": case.scale, "position_mm": [150, 170]}));
+    let line = if case.full_section {
+        json!({"kind": "full", "points": [[case.jog_x, -10], [case.jog_x, 50]], "arrows": case.arrows})
+    } else {
+        json!({"kind": "offset", "points": [[-10, 2], [case.jog_x, 2], [case.jog_x, 38], [90, 38]], "arrows": case.arrows})
+    };
+    let section = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+    let svg_reply = s.execute(CMD, &json!({"sheet": ids::encode(sheet), "format": "svg"})).map_err(|e| format!("{}: {e}", case.name))?;
+    let view = svg_reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{}: {view}", case.name);
+    let hatches = view["hatches"].as_array().unwrap();
+    let plate_hatch = hatches.iter().find(|h| h["body"] == "Plate").unwrap();
+    assert!(plate_hatch["strokes"].as_u64().is_some_and(|n| n > 0), "{}: {plate_hatch}", case.name);
+    assert_eq!(svg_reply["svg"].as_str().map(str::as_bytes), Some(scene_svg(&s, sheet).as_slice()), "{}", case.name);
+
+    let (num, den) = case.scale.split_once(':').unwrap();
+    let factor = num.parse::<f64>().unwrap() / den.parse::<f64>().unwrap();
+    let paper_jog_x = 150.0 + factor * (case.jog_x - 40.0);
+    const EPS: f64 = 1e-6;
+    let y_lo = 80.0 - 10.0 * factor - EPS;
+    let y_hi = 80.0 + 10.0 * factor + EPS;
+    let is_jog = |a: Vec2, b: Vec2| {
+        (a.x - paper_jog_x).abs() < EPS
+            && (b.x - paper_jog_x).abs() < EPS
+            && (a.y - b.y).abs() > EPS
+            && (y_lo..=y_hi).contains(&a.y)
+            && (y_lo..=y_hi).contains(&b.y)
+    };
+
+    if !case.full_section {
+        let scene = sheet_scene(&s, sheet);
+        let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+        let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+        let mut hatched = [false; 2];
+        for segment in group
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stroke { path, .. } => Some(path),
+                _ => None,
+            })
+            .flatten()
+        {
+            if let Seg2::Line { a, b } = segment {
+                assert!(!is_jog(*a, *b), "{}: stray jog stroke at paper X = {paper_jog_x}: {segment:?}", case.name);
+                let upright = (a.x - b.x).abs() < EPS;
+                let level = (a.y - b.y).abs() < EPS;
+                if !upright && !level {
+                    hatched[0] |= a.x.min(b.x) < paper_jog_x - EPS;
+                    hatched[1] |= a.x.max(b.x) > paper_jog_x + EPS;
+                }
+            }
+        }
+        assert_eq!(hatched, [true, true], "{}: both sides of the jog are hatched", case.name);
+    }
+
+    let dxf_reply = s.execute(CMD, &json!({"sheet": ids::encode(sheet), "format": "dxf"})).map_err(|e| format!("{} (dxf): {e}", case.name))?;
+    let dxf_text = dxf_reply["dxf"].as_str().unwrap();
+    assert!(dxf_text.contains("$INSUNITS") && dxf_text.ends_with("EOF\n"), "{}: invalid DXF", case.name);
+    if !case.full_section {
+        let dxf = read_dxf_file(dxf_text).unwrap();
+        let dxf_jog = dxf.entities().iter().filter(|e| dxf.layer(e.layer()).unwrap().name() == "VISIBLE").any(|e| match e.geometry() {
+            DxfShape::Line(a, b) => is_jog(*a, *b),
+            DxfShape::Polyline { points } => points.windows(2).any(|pair| is_jog(pair[0], pair[1])),
+            _ => false,
+        });
+        assert!(!dxf_jog, "{}: stray jog stroke in DXF VISIBLE layer at paper X = {paper_jog_x}", case.name);
+    }
+    Ok(())
+}
+
+/// Regression test: offset sections whose jog crosses blind holes wholly between the legs
+/// must draw without collapsing, omit the jog stroke where both legs cut solid material, and export
+/// cleanly to both SVG and DXF across all 8 repro/control variants.
+#[test]
+fn a_sheet_with_an_offset_section_exports_across_all_shallow_blind_bore_variants() {
+    let cases = [
+        ShallowBlindSectionCase {
+            name: "1: depth 10 control",
+            holes: &[(10.0, 10.0)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "2: depth 5",
+            holes: &[(10.0, 5.0)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "3: two holes depths 5 and 10",
+            holes: &[(10.0, 5.0), (25.0, 10.0)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "4: three holes depths 5, 10 and 15",
+            holes: &[(10.0, 5.0), (20.0, 10.0), (30.0, 15.0)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "5: jog at x=41 off centre",
+            holes: &[(10.0, 5.0), (20.0, 10.0), (30.0, 15.0)],
+            pocket: None,
+            jog_x: 41.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "6: arrows left",
+            holes: &[(10.0, 5.0)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "left",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "7: jog at x=45 misses holes control",
+            holes: &[(10.0, 5.0), (20.0, 10.0), (30.0, 15.0)],
+            pocket: None,
+            jog_x: 45.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "8: full section at x=40 control",
+            holes: &[(10.0, 5.0), (20.0, 10.0), (30.0, 15.0)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: true,
+            scale: "1:1",
+        },
+    ];
+
+    let failures: Vec<String> = cases.iter().filter_map(|case| check_shallow_blind_section(case).err()).collect();
+    assert!(failures.is_empty(), "failing variants:\n{}", failures.join("\n"));
+}
+
+/// Additional coverage: very shallow blind holes (1.0, 0.5, 0.1 mm), a shallow blind
+/// pocket centred on the jog between legs, and multiple view scales (1:2, 2:1, 1:5).
+#[test]
+fn a_sheet_with_an_offset_section_exports_across_shallow_features_and_scales() {
+    let cases = [
+        ShallowBlindSectionCase {
+            name: "very shallow blind hole depth 1.0",
+            holes: &[(10.0, 1.0)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "very shallow blind hole depth 0.5",
+            holes: &[(10.0, 0.5)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "very shallow blind hole depth 0.1",
+            holes: &[(10.0, 0.1)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "shallow blind pocket depth 5 between legs",
+            holes: &[],
+            pocket: Some((10.0, 10.0, 5.0)),
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "jog at x=41 off centre with arrows left",
+            holes: &[(10.0, 5.0), (20.0, 10.0), (30.0, 15.0)],
+            pocket: None,
+            jog_x: 41.0,
+            arrows: "left",
+            full_section: false,
+            scale: "1:1",
+        },
+        ShallowBlindSectionCase {
+            name: "depth 5 blind bore at scale 1:2",
+            holes: &[(10.0, 5.0)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:2",
+        },
+        ShallowBlindSectionCase {
+            name: "depth 5 blind bore at scale 2:1",
+            holes: &[(10.0, 5.0)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "2:1",
+        },
+        ShallowBlindSectionCase {
+            name: "depth 5 blind bore at scale 1:5",
+            holes: &[(10.0, 5.0)],
+            pocket: None,
+            jog_x: 40.0,
+            arrows: "right",
+            full_section: false,
+            scale: "1:5",
+        },
+    ];
+
+    let failures: Vec<String> = cases.iter().filter_map(|case| check_shallow_blind_section(case).err()).collect();
+    assert!(failures.is_empty(), "failing cases:\n{}", failures.join("\n"));
+}
+
 /// A view that failed stops the export, and the refusal names it with why; a placeholder draws
 /// nothing and is exported all the same.
 #[test]

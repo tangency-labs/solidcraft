@@ -390,6 +390,22 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
     Ok((crate::route::boolean(body, &tool, BoolOp::Intersect)?, tool))
 }
 
+/// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
+/// construction face roles are cleared before the intersection.
+pub fn intersect_prism(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    region: &solidcore_record::Region2,
+    start: f64,
+    end: f64,
+) -> Result<Option<Body>> {
+    let tool = crate::build::extrude_whole_sides(plane, std::slice::from_ref(region), start, end, &|_, _| false)?
+        .pop()
+        .ok_or_else(|| KernelError::Failed("section prism".into()))?
+        .with_face_sources(None);
+    boolean(body, &tool, BoolOp::Intersect)
+}
+
 /// A box covering everything of `body` on one side of a plane, its start cap in the plane.
 pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
     body.require_brep("split")?;

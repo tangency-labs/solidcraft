@@ -406,6 +406,7 @@ pub use offset::with_same_surface;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::half_space;
+pub use ops::intersect_prism;
 pub use ops::join_apart;
 pub use ops::overlapping_piece_pairs;
 pub use ops::place_matrix;

@@ -22,6 +22,7 @@ use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
 
+use crate::drawing::cutting_line::CuttingLine;
 use crate::expr::{self, Kind, Value};
 use crate::lineage::Traced;
 use crate::{AxisRef, DocError, Document, Feature, FeatureId, FeatureKind, HoleKind, Operation, PlaneRef, ProfileSel, Result, ScaleAbout};
@@ -158,7 +159,7 @@ pub struct ModelBody {
     /// What cutting it by tools of a recipe gave (see [`ModelBody::cut`]), the latest first;
     /// shared like the mesh, so every unchanged copy of it in later models knows them too.
     cuts: Arc<std::sync::Mutex<Vec<Cut>>>,
-    /// What a section view's plane left of it (see [`ModelBody::section`]), the latest first;
+    /// What a section view's cut left of it (see [`ModelBody::section`]), the latest first;
     /// shared like the mesh.
     sections: Arc<std::sync::Mutex<Vec<(u64, Option<ModelBody>)>>>,
 }
@@ -214,18 +215,46 @@ impl ModelBody {
     /// remembers what each plane gave, so every unchanged copy of it is cut once per plane. The
     /// section has no key of its own, so no other body shares its geometry.
     pub fn section(&self, plane: &Plane) -> Result<Option<ModelBody>> {
+        self.cached_section(plane, None, || Ok(kernel::half_space(&self.body, plane, true)?.0))
+    }
+
+    /// What an offset section draws of this body. Intersect the exact body with the prism of
+    /// the cutting line's kept region, enclosing the body in the parent plane's depth direction.
+    pub fn offset_section(&self, line: &CuttingLine, parent: &Plane) -> Result<Option<ModelBody>> {
+        self.cached_section(parent, Some(line), || {
+            let bounds = self.body.exact_bounds()?;
+            let half = bounds.size() * 0.5;
+            let span = |axis: Vec3| half.dot(Vec3::new(axis.x.abs(), axis.y.abs(), axis.z.abs()));
+            let center = parent.to_local(bounds.center());
+            let reach = Vec2::new(span(parent.x), span(parent.y));
+            let region = line.kept(solidcraft_geom::Aabb2 { min: center - reach, max: center + reach })?;
+            let depth = parent.height(bounds.center());
+            let half_depth = span(parent.normal()) + 1.0;
+            Ok(kernel::intersect_prism(&self.body, parent, &region, depth - half_depth, depth + half_depth)?)
+        })
+    }
+
+    fn cached_section(
+        &self,
+        plane: &Plane,
+        line: Option<&CuttingLine>,
+        intersect: impl FnOnce() -> Result<Option<Body>>,
+    ) -> Result<Option<ModelBody>> {
         let key = self.geometry_key().map(|geometry| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (geometry, &self.name).hash(&mut h);
+            (geometry, &self.name, line.is_some()).hash(&mut h);
             [plane.origin, plane.x, plane.y].iter().flat_map(|v| [v.x, v.y, v.z]).for_each(|v| v.to_bits().hash(&mut h));
+            if let Some(line) = line {
+                (line.kind(), line.arrows()).hash(&mut h);
+                line.points().iter().flat_map(|p| [p.x, p.y]).for_each(|v| v.to_bits().hash(&mut h));
+            }
             h.finish()
         });
         let known = key.and_then(|k| self.sections.lock().ok().and_then(|s| s.iter().find(|(at, _)| *at == k).map(|(_, kept)| kept.clone())));
         if let Some(kept) = known {
             return Ok(kept);
         }
-        let (kept, _) = kernel::half_space(&self.body, plane, true)?;
-        let section = kept.map(|body| ModelBody {
+        let section = intersect()?.map(|body| ModelBody {
             source_name: self.source_name.clone(),
             source_transform: self.source_transform,
             component: self.component,
