@@ -37,6 +37,20 @@ row fail, safe graphics mode stays on until you click **Try full graphics**. A f
 launch that runs a minute without losing its device clears the failures. To try it yourself, tick
 Preferences › Graphics › **Start in safe graphics mode**; it applies to the next launch only.
 
+## "Using software rendering because the graphics driver failed a start-up test"
+
+Before the window opens, SolidCraft tests the graphics driver in a separate, hidden process: it
+makes the same graphics device the window would use, draws a small picture and reads it back. If
+that process crashes, hangs for a few seconds or draws the wrong colour, the driver could have
+taken SolidCraft down with it, so this launch opens on the software renderer instead and says so
+over the view. **Try again** tests the driver again and restarts. A test that only ran out of
+time is tried again at the next launch; a second one in a row is kept like a crash.
+
+The result is kept (in `gpu-probe.json` beside your settings) until SolidCraft or a graphics
+driver is updated, or a launch fails, so later launches don't wait for the test. The test uses
+your chosen graphics API. `WGPU_BACKEND` skips it (that API is used as it is),
+`SOLIDCRAFT_GPU_PROBE=off` skips it and `SOLIDCRAFT_GPU_PROBE=always` runs it every launch.
+
 ## A design won't open or hangs while opening
 
 - **A design that stopped the app while it was being reopened is skipped once.** If SolidCraft
