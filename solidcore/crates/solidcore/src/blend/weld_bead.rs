@@ -628,6 +628,10 @@ fn flat_plane(
         return Ok(None);
     };
     let net = s.control_point_net()?;
+    let y = normal.cross(dir).unitize()?;
+    // the support's normal: the part of `normal` square to `dir`, the normal of the plane
+    // `Plane::new(start, dir, y, ..)` builds, so the net is tested against that very plane
+    let normal = dir.cross(y).unitize()?;
     if !net.weights.iter().all(|&w| w > 0.0)
         || !net
             .points
@@ -636,7 +640,6 @@ fn flat_plane(
     {
         return Ok(None);
     }
-    let y = normal.cross(dir);
     // the domain reaches every control point, so every toe on the face lies inside it
     let reach = net
         .points
@@ -856,24 +859,34 @@ pub fn beads_apart(
             .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
             .map(|f| f.size)
     };
-    let mut frames = Vec::new();
-    let mut sagitta_refusal: Option<(f64, SolidError)> = None;
-    for (i, (&e, &size)) in edges.iter().zip(sizes).enumerate() {
-        let along = along.get(i).copied().flatten();
-        match frame(k, target, e, size, sagitta, along) {
-            Ok(f) => frames.push(f),
-            Err(err) => match sagitta_fit(&err) {
-                Some(fit) if sagitta_refusal.as_ref().is_none_or(|(kept, _)| fit < *kept) => {
-                    sagitta_refusal = Some((fit, err));
+    // the frames read the part on a copy (reading a face's binormal builds its surface cache
+    // and may make missing trim curves), so the part is left as it came, built or refused
+    let frames = target.with_rollback_untouched(
+        |target| {
+            let mut frames = Vec::new();
+            let mut sagitta_refusal: Option<(f64, SolidError)> = None;
+            for (i, (&e, &size)) in edges.iter().zip(sizes).enumerate() {
+                let along = along.get(i).copied().flatten();
+                match frame(k, target, e, size, sagitta, along) {
+                    Ok(f) => frames.push(f),
+                    Err(err) => match sagitta_fit(&err) {
+                        Some(fit)
+                            if sagitta_refusal.as_ref().is_none_or(|(kept, _)| fit < *kept) =>
+                        {
+                            sagitta_refusal = Some((fit, err));
+                        }
+                        Some(_) => {}
+                        None => return Err(err),
+                    },
                 }
-                Some(_) => {}
-                None => return Err(err),
-            },
-        }
-    }
-    if let Some((_, err)) = sagitta_refusal {
-        return Err(err);
-    }
+            }
+            match sagitta_refusal {
+                Some((_, err)) => Err(err),
+                None => Ok(frames),
+            }
+        },
+        |_| false,
+    )?;
     frames.iter().map(|f| f.sweep(k, 0.0, f.length)).collect()
 }
 

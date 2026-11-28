@@ -1685,3 +1685,29 @@ fn a_leg_below_the_sweep_s_resolution_is_refused_on_a_finer_part() {
         }
     }
 }
+
+/// Reading a face's binormal may make the edge uses' missing trim
+/// curves on the part; the frames read a copy, so a B-spline face with no trim curves, bent
+/// past the tolerance, is refused as `CurvedJoint` and leaves the part as it came. The same
+/// part, flat, builds and is left as it came too.
+#[test]
+fn a_b_spline_face_without_trim_curves_leaves_the_part_as_it_came() {
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for (times, builds) in [(2.0, false), (0.0, true)] {
+        let mut k = kernel();
+        let tol = corner(&mut k, FRAC_PI_2).0.tolerance();
+        let (mut b, e) = corner_as_flat_splines(&mut k, times * tol);
+        let uses: Vec<_> = b.edgeuses().ids().collect();
+        for eu in uses {
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        let before = smb(&k, &b);
+        let got = beads_apart(&mut k, &mut b, &[e], &[size], 0.0, &[]);
+        assert!(smb(&k, &b) == before, "{times}: the part changed");
+        if builds {
+            assert_eq!(got.unwrap().len(), 1);
+        } else {
+            assert_not_built(&got.unwrap_err(), WeldGap::CurvedJoint);
+        }
+    }
+}
