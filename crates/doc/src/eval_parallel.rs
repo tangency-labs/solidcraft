@@ -526,7 +526,7 @@ fn eval_component_chain(
                         vals,
                         f,
                         &mut next,
-                        &mut warning,
+                        (&mut warning, &[]),
                         &mut import_report,
                         &mut repair,
                         heal,
