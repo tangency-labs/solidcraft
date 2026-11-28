@@ -130,12 +130,19 @@ pub fn commands(app: &SolveApp, t: &TabSlot, inputs: &[SelInput], extra: &Map<St
     }
     // Edit Feature keeps each stored pick (its key and near point) in `extra`: a plate still
     // picked is sent back as it was, so its tools keep their names; a new one is a plain name.
+    // The selection holds world names, the picks source names: a plate inside a placed
+    // instance is matched through its world body's source name.
+    let world = crate::open_meshing::session_world(&app.session);
+    let source = |name: &str| world.bodies.iter().find(|b| b.name == name).and_then(|b| b.source_name.clone());
     let picks = |list: &str, names: Vec<String>| -> Value {
-        let stored = extra.get(list).and_then(Value::as_array);
-        names
-            .into_iter()
-            .map(|name| stored.and_then(|s| s.iter().find(|p| p["body"].as_str() == Some(name.as_str()))).cloned().unwrap_or_else(|| json!(name)))
-            .collect()
+        let stored = extra.get(list).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        stored_picks(
+            stored,
+            names.into_iter().map(|name| {
+                let src = source(&name);
+                (name, src)
+            }),
+        )
     };
     let mut args = Map::new();
     args.insert("tab_plates".into(), picks("tab_plates", tabs));
@@ -161,6 +168,19 @@ pub fn commands(app: &SolveApp, t: &TabSlot, inputs: &[SelInput], extra: &Map<St
         args.entry(k.clone()).or_insert_with(|| v.clone());
     }
     Ok(vec![(CMD.into(), Value::Object(args))])
+}
+
+/// The plates as sent: each picked plate (its world name, and its source name when it sits in
+/// a placed instance) takes the stored pick of the same body, by world name first and then by
+/// source name, each stored pick used once; a plate with none is a plain name.
+fn stored_picks(stored: &[Value], plates: impl IntoIterator<Item = (String, Option<String>)>) -> Value {
+    let mut used = vec![false; stored.len()];
+    let mut take = |body: &str| {
+        let i = stored.iter().enumerate().position(|(i, p)| !used[i] && p["body"].as_str() == Some(body))?;
+        used[i] = true;
+        Some(stored[i].clone())
+    };
+    plates.into_iter().map(|(name, source)| take(&name).or_else(|| source.as_deref().and_then(&mut take)).unwrap_or_else(|| json!(name))).collect()
 }
 
 /// Edit Feature: the dialog of a stored Tab and Slot, its plates picked and its rows as typed.
@@ -247,6 +267,29 @@ mod tests {
         t.layout = 1;
         let args = &commands(&app, &t, &inputs, &Map::new()).unwrap()[0].1;
         assert_eq!((args.get("count"), args["spacing"].as_str()), (None, Some("30 mm")), "{args}");
+    }
+}
+
+#[cfg(test)]
+mod pick_tests {
+    use super::stored_picks;
+    use serde_json::json;
+
+    /// A plate reselected in a placed instance (world name differs from its source name) keeps
+    /// its stored pick and key; an unknown plate is a plain name; a pick is used once.
+    #[test]
+    fn tab_slot_placed_plate_keeps_its_stored_pick() {
+        let stored = [json!({"body": "Plate", "key": 3, "near": [1.0, 2.0, 3.0]}), json!({"body": "Side", "key": 5})];
+        let sent = stored_picks(
+            &stored,
+            [
+                ("Frame:1/Plate".to_string(), Some("Plate".to_string())),
+                ("Side".to_string(), None),
+                ("Frame:2/Plate".to_string(), Some("Plate".to_string())),
+                ("New".to_string(), None),
+            ],
+        );
+        assert_eq!(sent, json!([stored[0], stored[1], "Frame:2/Plate", "New"]));
     }
 }
 
