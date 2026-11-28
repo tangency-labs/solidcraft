@@ -1,7 +1,8 @@
 //! Tack welds: the spans of each placement (the first tack at the start, count + length from end
-//! to end, one tack in the middle, a short joint, tacks that overlap, input refused); the domes
-//! on a T joint, a thin stem, a butt joint and a tube standing on a plate against their volumes,
-//! the parts unchanged; picked points moved onto the joint or refused; free-form and broken paths
+//! to end, one tack in the middle, a short joint, tacks that overlap in any order, a tack rounded
+//! past the end, input refused); the domes on a T joint, a thin stem, a butt joint and a tube
+//! standing on a plate against their volumes (the tube's tack meeting it along its length), the
+//! parts unchanged; picked points moved onto the joint or refused; free-form and broken paths
 //! refused; and the tack's weld symbol.
 
 use std::f64::consts::PI;
@@ -77,7 +78,23 @@ fn a_joint_shorter_than_a_tack_gets_one_tack_cut_to_it() {
 fn tacks_closer_than_their_length_overlap_with_a_notice() {
     let (spans, notices) = tack_spans(50.0, &TackPlacement::Pitch { length: L, pitch: 10.0 }).unwrap();
     assert_eq!(spans.len(), 4);
-    assert_eq!(notices, (1..4).map(|tack| TackNotice::Overlap { tack }).collect::<Vec<_>>());
+    assert_eq!(notices, (0..4).map(|tack| TackNotice::Overlap { tack }).collect::<Vec<_>>());
+}
+
+#[test]
+fn overlaps_are_found_whatever_the_order_of_the_tacks() {
+    let (_, notices) = clip(200.0, vec![[150.0, 170.0], [30.0, 50.0]]);
+    assert!(notices.is_empty(), "{notices:?}");
+    let (spans, notices) = clip(300.0, vec![[0.0, 100.0], [200.0, 210.0], [50.0, 60.0]]);
+    assert_eq!(spans, vec![[0.0, 100.0], [200.0, 210.0], [50.0, 60.0]]);
+    assert_eq!(notices, vec![TackNotice::Overlap { tack: 0 }, TackNotice::Overlap { tack: 2 }]);
+}
+
+#[test]
+fn a_tack_rounded_to_start_past_the_joint_s_end_is_not_made() {
+    let (spans, notices) = tack_spans(10_000.0, &TackPlacement::Pitch { length: 1e-6, pitch: 10_000.000_005 }).unwrap();
+    assert_eq!(spans, vec![[0.0, 1e-6]]);
+    assert!(notices.is_empty(), "{notices:?}");
 }
 
 #[test]
@@ -165,6 +182,14 @@ fn tacks_follow_a_tube_standing_on_a_plate() {
     for b in &tacks.bodies {
         let v = vol(b);
         assert!(v > 0.5 * flat && v < 1.5 * flat, "a tack by the tube: {v} against {flat}");
+    }
+    // the middle tack (centred at y = 10) meets the tube 4 either side, not only at its middle
+    for side in [-1.0, 1.0] {
+        let (sin, cos) = (side * 0.4_f64).sin_cos();
+        let on = [-10.0 * sin, 10.0 * cos, 1.0];
+        let by = [-10.05 * sin, 10.05 * cos, 1.0];
+        assert_eq!(tacks.bodies[1].classify_point(on.into()).unwrap(), PointClass::OnBoundary, "on the tube at {side}");
+        assert_eq!(tacks.bodies[1].classify_point(by.into()).unwrap(), PointClass::Inside, "by the tube at {side}");
     }
     same(&before, &[&plate, &rod]);
 }

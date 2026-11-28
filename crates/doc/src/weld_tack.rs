@@ -19,19 +19,23 @@
 //! A tack is a dome lying in the joint's corner: an ellipsoid centred on the joint at the
 //! tack's middle, `l / 2` along the joint's tangent there and `r = l / 2.25`
 //! ([`LENGTH_OVER_RADIUS`]) across it, with both parts taken away, then kept on the inner side
-//! of each face's tangent plane at that point, so it stays in the angle between the faces (a
-//! thin plate does not let it through to the far side). On a T joint that is a quarter of the
-//! ellipsoid, on a butt joint a half; on a tube standing on a plate it follows the tube.
+//! of each flat face's plane, so it stays in the angle between the faces (a thin plate does not
+//! let it through to the far side). A curved face gets no such plane, which would leave a gap
+//! where the face curves away from it: the dome keeps the face itself, and of what is left only
+//! the piece in the joint's corner stays (not one through a thin curved wall). On a T joint that
+//! is a quarter of the ellipsoid, on a butt joint a half; on a tube standing on a plate it meets
+//! the tube all along.
 //!
 //! Length + pitch puts the first tack at the joint's start and leaves what is over at its end;
 //! count + length puts the first and last tack at the joint's ends (one tack: in the middle); a
-//! picked point gets a tack centred on the joint's nearest place to it.
+//! picked point gets a tack centred on the joint's nearest place to it. A tack that would start
+//! at or past the joint's end (only a pitch a hair under the room left rounds to one) is not made.
 //!
 //! # Off by a little
 //!
-//! A tack running past the joint's end is cut there, tacks that overlap are built, and a point
-//! off the joint is moved onto it: each with a notice. A point farther from the joint than a
-//! tack is long is refused.
+//! A tack running past the joint's end is cut there, tacks that overlap (in any order) are
+//! built, and a point off the joint is moved onto it: each with a notice. A point farther from
+//! the joint than a tack is long is refused.
 //!
 //! # Not covered
 //!
@@ -42,7 +46,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use solidcore_record::Plane;
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, BoolOp, KernelError, affine, half_space};
+use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, half_space};
 
 use crate::weld_seam::{add, len, scale, sub};
 
@@ -122,7 +126,7 @@ pub struct TackJoint<'a> {
 pub enum TackNotice {
     /// Tack `tack` ran past an end of the joint and was cut there to `length`.
     Cut { tack: usize, length: f64 },
-    /// Tack `tack` overlaps the tack before it.
+    /// Tack `tack` overlaps another tack.
     Overlap { tack: usize },
     /// Tack `tack`'s point lay `distance` off the joint and was moved onto it.
     Moved { tack: usize, distance: f64 },
@@ -276,20 +280,32 @@ pub fn tack_spans(length: f64, placement: &TackPlacement) -> Result<(Vec<[f64; 2
     Ok(clip(length, starts.into_iter().map(|s| [s, s + l]).collect()))
 }
 
-/// The spans cut to `[0, length]`, with a notice for each one cut and each one that overlaps the
-/// one before it.
+/// The spans cut to `[0, length]`, in their order, with a notice for each one cut and each one
+/// that overlaps another (whatever their order); a span left with no length is dropped.
 fn clip(length: f64, spans: Vec<[f64; 2]>) -> (Vec<[f64; 2]>, Vec<TackNotice>) {
     let mut notices = Vec::new();
     let mut out: Vec<[f64; 2]> = Vec::new();
-    for (i, [a, b]) in spans.into_iter().enumerate() {
+    for [a, b] in spans {
         let span = [a.max(0.0), b.min(length)];
-        if span != [a, b] {
-            notices.push(TackNotice::Cut { tack: i, length: span[1] - span[0] });
+        if span[1] <= span[0] {
+            continue;
         }
-        if out.last().is_some_and(|before| span[0] < before[1]) {
-            notices.push(TackNotice::Overlap { tack: i });
+        if span != [a, b] {
+            notices.push(TackNotice::Cut { tack: out.len(), length: span[1] - span[0] });
         }
         out.push(span);
+    }
+    // by start: a span overlaps one starting no later when it starts before the farthest end so
+    // far, and one starting later when the next start is before its end
+    let mut order: Vec<usize> = (0..out.len()).collect();
+    order.sort_by(|&i, &j| out[i][0].total_cmp(&out[j][0]));
+    let mut farthest = f64::NEG_INFINITY;
+    for (k, &i) in order.iter().enumerate() {
+        let [a, b] = out[i];
+        if a < farthest || order.get(k + 1).is_some_and(|&j| out[j][0] < b) {
+            notices.push(TackNotice::Overlap { tack: i });
+        }
+        farthest = farthest.max(b);
     }
     (out, notices)
 }
@@ -333,6 +349,7 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
         }
         _ => tack_spans(path.length, placement)?,
     };
+    // stable: per tack, cut before overlap before moved
     notices.sort_by_key(|n| match *n {
         TackNotice::Cut { tack, .. } | TackNotice::Overlap { tack } | TackNotice::Moved { tack, .. } => tack,
     });
@@ -345,7 +362,7 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
 }
 
 /// Tack `i`: the ellipsoid of `length` along the path at `s` and radius `r` across it, less the
-/// parts, kept on the inner side of each face's tangent plane there.
+/// parts, kept on the inner side of each flat face's plane, and only its piece in the corner.
 fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64) -> Result<Body> {
     let (p, t) = path.at(s)?;
     let mut normals = [[0.0; 3]; 2];
@@ -364,10 +381,27 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64) -
     for part in if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] } {
         body = solidcraft_kernel::boolean(&body, part, BoolOp::Cut)?.ok_or(TackRefusal::Buried { tack: i })?;
     }
-    for n in normals {
-        // each face's tangent plane through p; keep the side its outward normal points to
-        let plane = Plane::from_normal(p.into(), n).ok_or(TackRefusal::Invalid("a face's tangent plane the kernel cannot make"))?;
+    for (n, &(part, face)) in normals.into_iter().zip(&joint.faces) {
+        // a curved face's tangent plane would cut the dome off where the face curves away
+        if part.face_plane_normal(face)?.is_none() {
+            continue;
+        }
+        // the flat face's plane; keep the side its outward normal points to
+        let plane = Plane::from_normal(p.into(), n).ok_or(TackRefusal::Invalid("a face's plane the kernel cannot make"))?;
         body = half_space(&body, &plane, true)?.0.ok_or(TackRefusal::Buried { tack: i })?;
+    }
+    let lumps = body.lumps()?;
+    if lumps.len() > 1 {
+        // the piece in the corner, not one through a thin wall
+        let corner = add(p, scale(into, r / 2.0));
+        let mut kept = None;
+        for lump in lumps {
+            if lump.classify_point(corner.into())? == PointClass::Inside {
+                kept = Some(lump);
+                break;
+            }
+        }
+        body = kept.ok_or(TackRefusal::Buried { tack: i })?;
     }
     Ok(body)
 }
