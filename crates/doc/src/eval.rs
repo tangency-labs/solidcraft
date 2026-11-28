@@ -3583,7 +3583,7 @@ impl PlacementReads {
             }
             L::FaceOffset { body, from, .. } => {
                 self.body(doc, st, body);
-                self.link(doc, st, from);
+                self.link_with_pins(doc, st, from, pinned_sketches);
             }
             // In the sketch's own frame: the component's origin, axes and planes, its own axes, text.
             // A construction point is kept in its own component's frame: the sketch reads where
