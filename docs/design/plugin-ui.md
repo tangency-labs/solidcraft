@@ -104,46 +104,18 @@ interface ui {
 There are no list-valued props. Where a control needs several items (a choice's options, tabs),
 they are child nodes (`option`, `tab`), which keeps every form a plain tree.
 
-## The readable form: KDL
+## Authoring: JSON, with typed layers over it
 
-Plugin authors, and the people reviewing a plugin, read and write panels by hand. What they see in
-the docs and in a package is a **KDL** layout file (`layouts/<panel>.kdl`). KDL is a small,
-documented node language ([kdl.dev](https://kdl.dev), spec 2.0) whose shape is our tree.
+**The manifest stays JSON, and is unchanged.** `plugin.json` (metadata, permissions,
+capabilities, entries and their input schemas) is out of scope for this note.
 
-**The manifest stays JSON.** `plugin.json` (metadata, permissions, capabilities, entries and their
-input schemas) is unchanged by this note. The readable form is only for the panel layouts authors
-write by hand; a manifest names a `.kdl` layout file the way #23337 names a JSON one.
-
-| KDL | Tree |
-|---|---|
-| node name | `control` |
-| `id="..."` | `id` |
-| other `name=value` properties | props |
-| `{ ... }` block | `children` |
-| `(bind)"/path"` | a bound prop: `{"bind": "/path"}` |
-
-Refused, so that a KDL file and its JSON are always the same tree: positional arguments, a
-property given twice (KDL itself would keep the last), any type annotation other than `(bind)`,
-and `#null` (leave the prop out instead).
-
-```kdl
-// layouts/drill.kdl: a small drilling panel.
-column id="drill" {
-    label id="title" text="Peck drilling" role="heading"
-    line id="mode" {
-        checkbox id="peck" label="Peck" value=(bind)"/peck" on_change="set_peck"
-        checkbox id="coolant" label="Coolant" value=(bind)"/coolant" on_change="set_coolant"
-    }
-    slider id="depth" label="Peck depth" unit="length" min=0.5 max=10 step=0.5 value=(bind)"/depth" on_change="set_depth"
-    label id="hint" text="Retracts fully after each peck." role="hint"
-    line id="actions" {
-        button id="preview" label="Preview" on_press="preview"
-        button id="post" label="Post" tone="primary" on_press="post"
-    }
-}
-```
-
-The same panel as JSON, which the host reads after parsing the KDL:
+**One primary authoring path: the JSON tree.** A panel is written as the same JSON the host reads,
+inline in the manifest or in its own layout file (#23337). The generated JSON Schema (below) gives
+editors completion, hover docs and red squiggles for an unknown control, prop or value, so the file
+is pleasant to write by hand. One format means the docs, the install screen, the approval hash,
+`plugin test`, a reviewer and an agent all read exactly the text the plugin ships, with no second
+grammar to learn, parse or keep 1:1. Values with a `unit` are stored in millimetres or degrees, as
+all panel data is (RFC 0015 section 1), and shown in the user's units.
 
 ```json
 {"control": "column", "id": "drill", "children": [
@@ -162,44 +134,48 @@ The same panel as JSON, which the host reads after parsing the KDL:
 ]}
 ```
 
-Values with a `unit` are stored in millimetres or degrees, as all panel data is (RFC 0015 section
-1), and shown in the user's units: `min=0.5` is 0.5 mm, shown as 0.02 in to someone working in
-inches.
+A list that follows data is a `repeat`, with one `template` child per kind of item. Inside a
+template a bind is relative to the item, and an event's `path` names the item's field
+(`/ops/3/depth`):
 
-A list that follows data is a `repeat`, with one template per kind of item:
-
-```kdl
-repeat id="ops" bind="/ops" kind_field="kind" {
-    template kind="pocket" {
-        slider id="depth" label="Depth" unit="length" min=0 max=50 value=(bind)"depth" on_change="op_edit"
-    }
-    template kind="drill" {
-        checkbox id="peck" label="Peck" value=(bind)"peck" on_change="op_edit"
-    }
-}
+```json
+{"control": "repeat", "id": "ops", "bind": "/ops", "kind_field": "kind", "children": [
+  {"control": "template", "id": "pocket", "kind": "pocket", "children": [
+    {"control": "slider", "id": "depth", "label": "Depth", "unit": "length", "min": 0, "max": 50,
+     "value": {"bind": "depth"}, "on_change": "op_edit"}
+  ]},
+  {"control": "template", "id": "drill", "kind": "drill", "children": [
+    {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "peck"}, "on_change": "op_edit"}
+  ]}
+]}
 ```
 
-Inside a template, a bind is relative to the item, and an event's `path` names the item's field
-(`/ops/3/depth`).
+**Thin typed layers, generated from the same markers, that only ever produce that JSON:**
 
-Why KDL and not the alternatives:
+- **Rust (wasm plugins): a `panel!` macro**, in the style of maud, over generated builder types.
+  Control names and prop names are checked by the compiler, because the macro's rules and the
+  builders are generated from the vocabulary: a control or prop the kit doesn't expose doesn't
+  compile. Values (a choice's options, ranges) are checked by the same validator as any JSON.
 
-- **JSON** is what we have today. It is fine for machines, but a panel of 40 rows is a wall of
-  brackets and quotes that nobody reviews line by line. It stays the wire format.
-- **TOML** is good for flat settings and bad at trees: nested children become `[[a.b.c]]` headers
-  and the shape of the panel is lost.
-- **YAML** has the shape, but its implicit typing (`no` is false, `1.10` is a number) is a bug
-  source we don't need, and an indentation slip silently moves a control.
-- **A Rhai builder** (`column("drill", [checkbox("peck").label("Peck"), ...])`) reads well and fits
-  the lean towards Rhai for plugin scripting. But it is code. The install screen, the approval
-  hash, `plugin test` and an agent all need to read a panel without running anything, so a layout
-  is data. When scripting lands, a Rhai (or Monty) script may *build* the same tree and send it with
-  `set-controls`; the generated types below give it a typed builder, and what it sends is checked
-  exactly like a KDL file.
+  ```rust
+  let tree = panel! {
+      column(id = "gear") {
+          label(id = "title", text = "Gear", role = "heading")
+          slider(id = "teeth", label = "Teeth", min = 6, max = 120, step = 1, value = Bind("/teeth"), on_change = "set_teeth")
+          button(id = "make", label = "Make gear", tone = "primary", on_press = "make")
+      }
+  };
+  // `tree` is a serde_json::Value: exactly the JSON above, ready for `set-controls`.
+  ```
 
-KDL has one specification and a maintained Rust parser (`kdl`, Apache-2.0). The mapping is one
-small function in `craft-plugin`, and printing JSON as KDL for the docs is the same function
-backwards.
+- **TypeScript:** generated interfaces, one per control, for tools and agents that build trees.
+- **Rhai, only if #23175 lands:** the same generated builders exposed to scripts. It is optional;
+  nothing here depends on it.
+
+Why not a separate readable syntax (KDL, TOML, YAML): each adds a second grammar and parser that
+must stay exactly 1:1 with the JSON, and the review, hash and agent paths would still read the JSON
+underneath. With a schema, JSON is readable enough by hand, and Rust authors get a nicer form still
+through the macro, checked at compile time.
 
 ## Where the vocabulary comes from
 
@@ -259,11 +235,11 @@ From the same table, the xtask also writes `docs/plugin-ui/generated/`:
 1. `solidcraft-ui.v<N>.schema.json`, a JSON Schema per version, for editors and authors. It
    describes shapes and values; the rules a schema can't express (unique ids, caps, declared
    entries) are the validator's.
-2. `solidcraft-ui.d.ts` and `solidcraft_ui.rs`: TypeScript and Rust types and builders for plugin
-   authors (`Button::new("post").label("Post").tone(Tone::Primary).on_press("post")`). A kit test
+2. `solidcraft-ui.d.ts` and `solidcraft_ui.rs`: TypeScript types, and Rust builders with the
+   `panel!` macro (`Button::new("post").label("Post").tone("primary").on_press("post")`). A kit test
    compiles the Rust file.
 3. `controls.md`, the reference page: each control with its summary, props, defaults, events, the
-   version it arrived in, and its KDL and JSON forms.
+   version it arrived in, and its JSON and `panel!` forms.
 
 The host's dispatch (control name to `draw`) comes from the list at compile time, so it can't
 drift. CI fails with "run `cargo xtask plugin-ui`" when a generated file is stale, as the TypeScript
@@ -305,12 +281,12 @@ the real gate.
 
 **#23337, layouts in their own file, is the first user.** Its file mechanism (path rules, the
 per-file and per-plugin budgets, reading at manifest load so install review and the approval hash
-see the whole layout) is how a `.kdl` layout reaches the host:
+see the whole layout) is how a control tree reaches the host:
 
 1. #23337 lands as it is, for JSON layout files.
 2. The prototype (below) adds `controls` panels behind the plugin-panel path.
-3. A layout file may then be `layouts/<panel>.kdl` or `.json` holding a control tree; inline
-   manifest layouts stay JSON. The job-list book example moves to a `.kdl` file.
+3. A layout file may then hold a control tree, as may an inline layout. The job-list book example
+   moves to one.
 
 **`ui_version: 1` panels keep working, through one renderer.** At load the host translates each v1
 widget into the tree, with ids `v1-<node index>` (v1 nodes have none), and keeps v1's own limits
@@ -337,7 +313,7 @@ the schema (a `number` property is a `number`, a string `oneOf` a `choice`, and 
 and panels share one vocabulary and one renderer. `x-solidcraft-choice` (#23421) becomes the mapping
 "this property is drawn by the `icon_choices` control" and is kept for the plugins that use it. New
 presentations are chosen by naming a control, never by a new `x-solidcraft-*` annotation. Later an
-entry may ship an optional `dialog` layout (a KDL tree bound to its schema's properties) for a
+entry may ship an optional `dialog` layout (a control tree bound to its schema's properties) for a
 dialog that wants sections or another order.
 
 ## Prior art
@@ -363,14 +339,14 @@ Stacked on this note, behind the plugin-panel path:
 - Four kit controls opt in: `label` (`ui_kit::text`), `button` (`ui_kit::button`), `checkbox`
   (`ui_kit::checkbox`) and `slider` (`ui_kit::slider` in `ui_kit::row`), plus the `column` and
   `line` containers.
-- `cargo xtask plugin-ui` generates the JSON Schema, the TypeScript and Rust types and the
-  reference page for them, and a kit test fails when they are stale.
+- `cargo xtask plugin-ui` generates the JSON Schema, the TypeScript types, the Rust builders with
+  the `panel!` macro, and the reference page for them, and a kit test fails when they are stale.
 - A `controls` panel widget (manifest JSON, `ui_version` 2) holds a tree. `craft-plugin` checks its
   shape and entries at install; the kit checks it against the vocabulary and draws it; press and
   change events go by node id to the named entries, and the host resolves them from the declared
   tree.
 - An example plugin panel draws from a tree and receives the events, in a test.
 
-Not in the prototype: KDL, `repeat`, the WIT form and `set-controls`, the shared headless validator
+Not in the prototype: `repeat`, the WIT form and `set-controls`, the shared headless validator
 crate, units on sliders, the v1 translation, and the dialog migration. They follow once the note is
 merged.
