@@ -12,6 +12,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use crate::math::det;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::clip::FloatClip;
@@ -279,7 +280,7 @@ pub fn circle_sides(r: f64, chord: f64) -> Option<usize> {
     if !(r.is_finite() && r > chord) {
         return Some(fewest);
     }
-    let half = (1.0 - chord / r).clamp(-1.0, 1.0).acos();
+    let half = det::acos((1.0 - chord / r).clamp(-1.0, 1.0));
     let n = (std::f64::consts::PI / half).ceil();
     if n.is_finite() {
         Some((n as usize).clamp(fewest, most))
@@ -320,7 +321,7 @@ pub fn disk_around(c: P2, r: f64, chord: f64) -> Region {
     let Some(n) = circle_sides(r + chord, chord) else {
         return Vec::new();
     };
-    regular(c, r / (std::f64::consts::PI / n as f64).cos(), n)
+    regular(c, r / det::cos(std::f64::consts::PI / n as f64), n)
 }
 
 /// The regular polygon of `n` vertices on the circle of radius `r` about `c`, one at angle 0.
@@ -328,7 +329,7 @@ fn regular(c: P2, r: f64, n: usize) -> Region {
     let outer = (0..n)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / n as f64;
-            [c[0] + r * a.cos(), c[1] + r * a.sin()]
+            [c[0] + r * det::cos(a), c[1] + r * det::sin(a)]
         })
         .collect();
     vec![Shape {
@@ -455,7 +456,7 @@ pub fn simplify_ring(ring: &[P2], tol: f64) -> Ring {
     let Some(&first) = ring.first() else {
         return ring.to_vec();
     };
-    let d2 = |p: P2| (p[0] - first[0]).powi(2) + (p[1] - first[1]).powi(2);
+    let d2 = |p: P2| det::powi(p[0] - first[0], 2) + det::powi(p[1] - first[1], 2);
     let far = (0..n)
         .max_by(|&i, &j| {
             let a = ring.get(i).map_or(0.0, |&p| d2(p));
@@ -503,7 +504,7 @@ fn rdp(pts: &[P2], tol: f64) -> Ring {
             continue;
         };
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let len = dx.hypot(dy).max(SHORTEST_CHORD);
+        let len = det::hypot(dx, dy).max(SHORTEST_CHORD);
         let mut best = (-1.0, 0usize);
         for k in i + 1..j {
             if let Some(&p) = pts.get(k) {
@@ -622,7 +623,7 @@ mod tests {
         let n = d[0].outer.len();
         assert_eq!(Some(n), circle_sides(r, 0.01));
         // inscribed polygon: n/2 r² sin(2π/n)
-        let want = n as f64 / 2.0 * r * r * (std::f64::consts::TAU / n as f64).sin();
+        let want = n as f64 / 2.0 * r * r * det::sin(std::f64::consts::TAU / n as f64);
         assert!(close(area(&d), want, 1e-9));
         assert!(std::f64::consts::PI * r * r - area(&d) < std::f64::consts::TAU * r * 0.01);
         assert!(disk([0.0, 0.0], 0.0, 0.01).is_empty());
@@ -636,7 +637,7 @@ mod tests {
         let ring = &d[0].outer;
         // pi / acos(1 - 0.005 / 2.005) = 44.47...: 45 sides
         assert_eq!(Some(ring.len()), circle_sides(r + chord, chord));
-        let from_c = |p: P2| (p[0] - c[0]).hypot(p[1] - c[1]);
+        let from_c = |p: P2| det::hypot(p[0] - c[0], p[1] - c[1]);
         for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
             // every vertex outside the circle by at most the chord, every side touching it at
             // its middle
@@ -675,7 +676,7 @@ mod tests {
         // the whole width inside, not a shortened piece
         let len: f64 = lines[0]
             .windows(2)
-            .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+            .map(|w| det::hypot(w[1][0] - w[0][0], w[1][1] - w[0][1]))
             .sum();
         assert!(close(len, 2.0, 1e-9), "{len}");
         assert!(clip_lines(&[vec![[5.0, 5.0], [6.0, 6.0]]], &r).is_empty());
@@ -762,11 +763,11 @@ mod tests {
         for i in 0..n {
             let (a, b) = (pts[i], pts[(i + 1) % n]);
             for c in [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]] {
-                let da = ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt();
-                let db = ((b[0] - c[0]).powi(2) + (b[1] - c[1]).powi(2)).sqrt();
+                let da = (det::powi(a[0] - c[0], 2) + det::powi(a[1] - c[1], 2)).sqrt();
+                let db = (det::powi(b[0] - c[0], 2) + det::powi(b[1] - c[1], 2)).sqrt();
                 if (da - delta).abs() < 1e-3 && (db - delta).abs() < 1e-3 {
                     let m = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
-                    let dm = ((m[0] - c[0]).powi(2) + (m[1] - c[1]).powi(2)).sqrt();
+                    let dm = (det::powi(m[0] - c[0], 2) + det::powi(m[1] - c[1], 2)).sqrt();
                     worst = worst.max(delta - dm);
                     on_arcs += 1;
                 }
