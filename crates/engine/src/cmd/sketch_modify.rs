@@ -2152,11 +2152,12 @@ fn corner_sides(sk: &Sketch, q: usize) -> Vec<usize> {
 
 /// Fillets and chamfers refuse a corner on an infinite line (#1359): it has no end there. The point
 /// form asks [`corner_sides`], as [`corner`] does, so an infinite construction line anchored at the
-/// corner does not refuse it: the corner is the two ordinary lines' (#23688).
+/// corner does not refuse it: the corner is the two ordinary lines' (#23688). No side of the corner
+/// may be infinite, however many curves meet there.
 fn refuse_infinite_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     let infinite = |c: usize| sk.curves.get(c).is_some_and(|c| c.infinite);
     let at_corner = match str_(p, "point").and_then(|r| sk.resolve_point(r)) {
-        Some(q) => matches!(corner_sides(sk, q)[..], [a, b] if infinite(a) || infinite(b)),
+        Some(q) => corner_sides(sk, q).into_iter().any(infinite),
         None => ["a", "b"].iter().any(|k| str_(p, k).and_then(|i| sk.curve_index(i)).is_some_and(infinite)),
     };
     if at_corner { Err(bad(cmd, "an infinite line has no corner to round or cut: make it a normal line first")) } else { Ok(()) }

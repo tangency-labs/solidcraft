@@ -584,6 +584,29 @@ fn a_corner_an_infinite_construction_line_starts_at_is_rounded_either_way() {
     assert!(centres.iter().all(|c| c.dist(want) < 1e-6), "{centres:?} vs {want:?}");
 }
 
+/// A corner still refuses an infinite line that is one of its sides, however many other curves meet
+/// there: rounding it would round a line with no end there (#1359). A saved sketch may hold a line
+/// marked infinite and not construction, and only a construction guide is left out of the sides
+/// (#23688).
+#[test]
+fn a_corner_refuses_an_infinite_side_among_other_curves() {
+    let mut s = new_sketch();
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.start", [0, 20]], "ids": ["b"]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 20], "end": "a.start", "through": [15, 5]}));
+    let sk = s.doc_mut().sketch_mut(id).unwrap();
+    let a = sk.curve_index("a").unwrap();
+    sk.curves[a].infinite = true;
+    s.refresh();
+    for (cmd, p) in
+        [("sketch.fillet", json!({"point": "a.start", "radius": 2})), ("sketch.chamfer.equal_distance", json!({"point": "a.start", "distance": 2}))]
+    {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("infinite"), "{cmd}: {e}");
+    }
+}
+
 #[test]
 fn an_offset_of_it_is_infinite_too() {
     let mut s = new_sketch();
