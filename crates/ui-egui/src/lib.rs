@@ -4261,6 +4261,10 @@ impl SolveApp {
 
     /// Everything shown as selected, including the Assistant's temporary highlights.
     pub fn highlighted(&self) -> Vec<solidcraft_engine::Sel> {
+        // A colour previewed on the picked objects shows as it is, not under the selection's blue.
+        if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Appearance(k)) if k.live) {
+            return Vec::new();
+        }
         let mut v = self.session.selection.clone();
         if joint_handles::began_on(self).is_some() {
             // While dragging a Move handle on the GPU motion table, sub-body highlights
