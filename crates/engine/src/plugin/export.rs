@@ -56,7 +56,12 @@ pub(super) fn refuse_unreadable(runtime: &RuntimeManifest) -> Result<()> {
 pub fn export_file(session: &mut Session, exporter: &FormatSlot, path: &str, options: &Value, overwrite: bool) -> Result<ExportedFile> {
     let file = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
     let requested_limits = super::messages::format_limits(session, &exporter.folder);
-    convert(session, exporter, path, options, overwrite).map_err(super::messages::named_with_limits(&exporter.name, Some(&file), true, requested_limits))
+    convert(session, exporter, path, options, overwrite).map_err(super::messages::named_with_limits(
+        &exporter.name,
+        Some(&file),
+        true,
+        requested_limits,
+    ))
 }
 
 fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &Value, overwrite: bool) -> Result<ExportedFile> {
