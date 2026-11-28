@@ -40,7 +40,8 @@ use crate::blend::fillet_section::certificate::{
 };
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::offset_box::{
-    offset_and_base_partials_over_piece, pw_is_far_from_origin,
+    offset_and_base_partials_over_piece, offset_and_base_partials_over_piece_shifted,
+    pw_is_far_from_origin,
 };
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::{
@@ -667,16 +668,17 @@ impl NetSurface {
         centre: bool,
     ) -> Result<Partials<Ivl>> {
         let n = &self.net;
+        let shift = if centre && !(a0 == a1 && b0 == b1) {
+            Shift::Middle
+        } else {
+            Shift::None
+        };
         // (an offset of exactly zero is its base, and evaluates as it, with no step-off)
         let Some(d) = self.offset.filter(|d| !(d.lo == 0.0 && d.hi == 0.0)) else {
-            let shift = if centre && !(a0 == a1 && b0 == b1) {
-                Shift::Middle
-            } else {
-                Shift::None
-            };
             return partials_over_piece(n, ku, kv, a0, a1, b0, b1, lk, None, shift);
         };
-        let (q, s) = offset_and_base_partials_over_piece(n, d, ku, kv, a0, a1, b0, b1, lk)?;
+        let (q, s) =
+            offset_and_base_partials_over_piece_shifted(n, d, ku, kv, a0, a1, b0, b1, lk, shift)?;
         let p = s.at(0, 0);
         let size = Ivl::from(p.x.mag().max(p.y.mag()).max(p.z.mag()));
         let pole = (Ivl::from(1.0) + size) * Ivl::from(10.0 * crate::math::EFF_ZERO * 1.0e3);
@@ -715,7 +717,7 @@ impl NetSurface {
         lk: usize,
         continuity: usize,
     ) -> Result<(Partials<Ivl>, f64)> {
-        self.partials_with(w, lk, continuity, self.far_from_origin)
+        self.partials_with(w, lk, continuity, false)
     }
 
     fn partials_with(
@@ -1257,13 +1259,13 @@ fn piece(
         ends = ends.max(g);
     }
     let span = Ivl::new(a, b);
-    let cd = curve_derivs_for_gap(cn, span, 2)?;
+    let cd = curve_derivs_over(cn, span, 2, None)?;
     let wd = uv_derivs_over(wn, span, 2)?;
     let (Some(c1), Some(c2)) = (cd.get(1), cd.get(2)) else {
         return Ok(None);
     };
     let h = Ivl::from(b) - Ivl::from(a);
-    let term = second_term(s, &wd, *c1, *c2, h, s.far_from_origin)?;
+    let term = second_term(s, &wd, *c1, *c2, h, false)?;
     Ok(term.and_then(|(term, slack)| PieceBound::with(ends, term, slack)))
 }
 
@@ -4228,8 +4230,13 @@ fn bisected_surface_gap_bound(
         return Ok(None);
     };
     // (the bound of the curve data `cn` against the net `net`, with the pieces closing at
-    // `enough`; infinite past `over`)
-    let run = |cn: &NurbsCurve, net: &NetSurface, enough: f64| -> Result<Option<f64>> {
+    // `enough`; infinite past `over_limit`)
+    let run = |cn: &NurbsCurve,
+               net: &NetSurface,
+               enough: f64,
+               over_limit: f64,
+               centre: bool|
+     -> Result<Option<f64>> {
         // (each piece with its ends' nearest points, its depth and its parent's slack, infinite
         // for a first piece)
         let mut stack: Vec<(f64, f64, [Point2; 2], u32, f64)> = Vec::new();
@@ -4248,11 +4255,11 @@ fn bisected_surface_gap_bound(
             let last = depth >= MAX_DEPTH || !(a < mid && mid < b) || made + 2 > MAX_PIECES;
             let mut slack = f64::INFINITY;
             pieces.set(pieces.get() + 1);
-            match surface_piece(cn, [a, b], net, ends, a, b) {
+            match surface_piece(cn, [a, b], net, ends, a, b, centre) {
                 Ok(Some(p)) => {
                     let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
                     seen = seen.max(p.ends);
-                    if seen > over {
+                    if seen > over_limit {
                         return Ok(Some(f64::INFINITY));
                     }
                     // (while the bound may still be at most `enough`, a piece above it is cut on)
@@ -4264,7 +4271,7 @@ fn bisected_surface_gap_bound(
                     let closed =
                         bound <= enough || bound <= seen || p.closes(parent, relative, at_least);
                     if last || closed {
-                        if bound > over {
+                        if bound > over_limit {
                             return Ok(Some(f64::INFINITY));
                         }
                         worst = worst.max(bound);
@@ -4301,8 +4308,39 @@ fn bisected_surface_gap_bound(
     } else {
         enough
     };
-    let first = run(&cn, &net, net_enough)?;
-    let Some(bound) = recentred_retry(first, [net_enough, over], &cn, &net, run)? else {
+    let net_over = if to_surface > 0.0 {
+        (Ivl::from(over) - Ivl::from(to_surface)).lo
+    } else {
+        over
+    };
+    // (#22467: when the caller only needs to prove the gap is within a finite `enough` and the
+    // pair is far from the origin, try a centred pass capped at `target` first so exact
+    // far-origin curves close without exhausting `MAX_PIECES` before `recentred_retry`. Any
+    // curve whose true gap exceeds `enough` aborts on the endpoint check and falls through to
+    // the uncentred pass, keeping exact raised tolerances bit-exact.)
+    let target = net_enough.min(net_over);
+    if net_enough.is_finite()
+        && target > 0.0
+        && (net.far_from_origin || curve_is_far_from_origin(&cn))
+    {
+        if let Some(b) = run(&cn, &net, net_enough, target, true)? {
+            if b.is_finite() && b <= target {
+                let bound = if to_surface == 0.0 {
+                    b
+                } else {
+                    (Ivl::from(b) + Ivl::from(to_surface)).hi
+                };
+                if bound.is_finite() && bound <= enough && bound <= over {
+                    return Ok(Some(bound));
+                }
+            }
+        }
+    }
+    let first = run(&cn, &net, net_enough, over, false)?;
+    let Some(bound) = recentred_retry(first, [net_enough, over], &cn, &net, |cn, net, enough| {
+        run(cn, net, enough, over, false)
+    })?
+    else {
         return Ok(None);
     };
     if to_surface == 0.0 || bound == f64::INFINITY {
@@ -4502,6 +4540,7 @@ fn surface_piece(
     [w0, w1]: [Point2; 2],
     a: f64,
     b: f64,
+    centre: bool,
 ) -> Result<Option<PieceBound>> {
     let mut ends = 0.0_f64;
     for t in [a, b] {
@@ -4522,7 +4561,11 @@ fn surface_piece(
     }
     let span = Ivl::new(a, b);
     let h = Ivl::from(b) - Ivl::from(a);
-    let cd = curve_derivs_for_gap(cn, span, 2)?;
+    let cd = if centre {
+        curve_derivs_for_gap(cn, span, 2)?
+    } else {
+        curve_derivs_over(cn, span, 2, None)?
+    };
     let (Some(c1), Some(c2)) = (cd.get(1).copied(), cd.get(2).copied()) else {
         return Ok(None);
     };
@@ -4532,10 +4575,11 @@ fn surface_piece(
         y: clamp_ivl(along(span, range, [w0.y, w1.y]), w0.y, w1.y),
         z: Ivl::from(0.0),
     };
+    let surf_centre = centre && s.far_from_origin;
     // (S o w)'' = S_uu u'^2 + 2 S_uv u'v' + S_vv v'^2 where the surface is C^1
     // across every knot line the box crosses; else g is Lipschitz, with the
     // one-sided first partials hulled
-    let term = match s.partials(&[w], 2, 1) {
+    let term = match s.partials_with(&[w], 2, 1, surf_centre) {
         Ok((p, slack)) => {
             let mut swpp = scaled(p.at(2, 0), u1 * u1);
             swpp = plus(swpp, scaled(p.at(1, 1), Ivl::from(2.0) * u1 * v1));
@@ -4547,7 +4591,7 @@ fn surface_piece(
         }
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => {
-            let (p, slack) = s.partials(&[w], 1, 0)?;
+            let (p, slack) = s.partials_with(&[w], 1, 0, surf_centre)?;
             let sw = plus(scaled(p.at(1, 0), u1), scaled(p.at(0, 1), v1));
             let Some(m) = norm_upper(minus(c1, sw)) else {
                 return Ok(None);
@@ -4571,7 +4615,7 @@ fn target_piece(
     b: f64,
 ) -> Result<Option<PieceBound>> {
     if let Prepared::Surface(s, w) = target {
-        return surface_piece(cn, range, s, *w, a, b);
+        return surface_piece(cn, range, s, *w, a, b, true);
     }
     let mut ends = 0.0_f64;
     for t in [a, b] {
@@ -6699,9 +6743,7 @@ pub fn crv_on_surf_trim_gap_bound(
         match c2 {
             Some(c2) if !corner => {
                 let cpp = plus(scaled(c2, p1 * p1), scaled(c1, p2));
-                let Some((term, slack)) =
-                    second_term(&face_net, &wd, cp, cpp, h, face_net.far_from_origin)?
-                else {
+                let Some((term, slack)) = second_term(&face_net, &wd, cp, cpp, h, false)? else {
                     return Ok(None);
                 };
                 Ok(PieceBound::with(ends, term, add(slack, c_slack)))

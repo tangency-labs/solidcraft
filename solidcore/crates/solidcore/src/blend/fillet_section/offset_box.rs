@@ -126,17 +126,34 @@ pub fn offset_and_base_partials_over_piece(
     vb: f64,
     lk: usize,
 ) -> Result<(Partials<Ivl>, Partials<Ivl>)> {
+    let shift = if pw_is_far_from_origin(&net.pw) && !(ua == ub && va == vb) {
+        Shift::Middle
+    } else {
+        Shift::None
+    };
+    offset_and_base_partials_over_piece_shifted(net, d, ku, kv, ua, ub, va, vb, lk, shift)
+}
+
+/// [`offset_and_base_partials_over_piece`] with an explicit rational-quotient `shift`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn offset_and_base_partials_over_piece_shifted(
+    net: &Nurbs,
+    d: Ivl,
+    ku: usize,
+    kv: usize,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+    shift: Shift,
+) -> Result<(Partials<Ivl>, Partials<Ivl>)> {
     if lk > 2 {
         return Err(SolidError::port_invariant(
             OP,
             "offset partials requested past second order",
         ));
     }
-    let shift = if pw_is_far_from_origin(&net.pw) && !(ua == ub && va == vb) {
-        Shift::Middle
-    } else {
-        Shift::None
-    };
     // Exact-zero offset identity (Q = S), not a tolerance.
     if d.lo == 0.0 && d.hi == 0.0 {
         let s = partials_over_piece(net, ku, kv, ua, ub, va, vb, lk, None, shift)?;
