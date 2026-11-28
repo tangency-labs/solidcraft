@@ -2494,6 +2494,18 @@ impl Ellipse {
     }
 }
 
+/// Not upstream (#18461): whether the angles `a_deg` and `b_deg` of `e` are one point to the
+/// scaled zero of coordinates as large as `scale`, `SM_EFF_ZERO * (1 + scale)`: the chord
+/// between them, at most the larger radius times the angle between them, is within it. An
+/// angle measured from a point is off by the rounding of its coordinates over the radius, so
+/// a small ellipse far from the origin cannot tell such angles apart.
+#[must_use]
+pub(crate) fn same_point_angles(e: &Ellipse, a_deg: f64, b_deg: f64, scale: f64) -> bool {
+    // (a radius may be signed)
+    let radius = max2(e.radius_x.abs(), e.radius_y.abs());
+    radius * ((a_deg - b_deg) * PI / 180.0).abs() <= EFF_ZERO * (1.0 + scale)
+}
+
 /// `SmPolarConversion::SetUpPolarConversion(cpQuadCircle, .., ..)` of `pc` for the
 /// ellipse `e`: the ellipse's own table (taken out for the call), or the table of a
 /// surface of revolution that owns the circle
@@ -2631,17 +2643,15 @@ pub(crate) fn set_up_polar_conversion(
         // watch out for tolerance creep: a measured end that is the STEP end to rounding
         // keeps the STEP end, by its angle (upstream) or, not upstream (#18461), where the
         // two are one point to the scaled zero of the measured point's coordinates
-        // (a radius may be signed)
-        let radius = max2(e.radius_x.abs(), e.radius_y.abs());
-        let same_end = |change_deg: f64, pnt: Point3| {
+        let same_end = |measured_deg: f64, step_deg: f64, pnt: Point3| {
+            let change_deg = measured_deg - step_deg;
             (change_deg < EFF_ZERO * 1000.0 && change_deg > -EFF_ZERO * 1000.0)
-                || radius * (change_deg * PI / 180.0).abs()
-                    <= EFF_ZERO * (1.0 + pnt.max_dimension())
+                || same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
         };
-        if same_end(lowest_deg - anal_ivl.min(), pnt1) {
+        if same_end(lowest_deg, anal_ivl.min(), pnt1) {
             lowest_deg = anal_ivl.min();
         }
-        if same_end(highest_deg - anal_ivl.max(), pnt2) {
+        if same_end(highest_deg, anal_ivl.max(), pnt2) {
             highest_deg = anal_ivl.max();
         }
 
