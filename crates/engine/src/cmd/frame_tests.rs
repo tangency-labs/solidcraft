@@ -7677,6 +7677,29 @@ fn a_member_is_coped_to_a_body_and_reads_as_changed() {
 }
 
 #[test]
+fn a_member_coped_to_a_channel_with_a_weld_gap_stands_off_every_face_it_meets() {
+    // A channel rail with root rounds across the bar's way (Auto corners: a body, not a member Trim/Extend
+    // rebuilds). Coped to it with a 2 mm gap, the bar stands 2 clear of every face of the channel it meets, its
+    // flanges' faces and their corners included: grown by 1.9 it misses the channel, by 2.1 it meets it.
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[130, -200, 0], [130, 200, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let channel = json!({"kind": "channel", "height": 60, "width": 45, "web": 5, "flange": 6, "root_radius": 4});
+    let c = made(&run(&mut s, "frame.member", json!({"sketch": "Rail", "profile": channel, "corner": "auto", "body_name": "Rail"})));
+    run(&mut s, "frame.trim", json!({"members": m, "to": {"body": c[0]}, "gap": 2}));
+    let st = s.model.state();
+    let (bar, rail) = (&st.body(&m[0]).unwrap().body, &st.body(&c[0]).unwrap().body);
+    let meets = |by: f64| {
+        let grown = solidcraft_kernel::offset_tool(bar, None, by, None).unwrap();
+        solidcraft_kernel::boolean(&grown, rail, solidcraft_kernel::BoolOp::Intersect).unwrap().is_some()
+    };
+    assert!(!meets(1.9) && meets(2.1));
+}
+
+#[test]
 fn a_cope_that_cannot_be_made_is_refused() {
     let mut s = Session::default();
     let (m, _, _) = bar_along_x(&mut s);
