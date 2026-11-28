@@ -786,6 +786,8 @@ pub struct ComputedCommands {
     computed: Session,
     steps: Vec<ComputedCommand>,
     editor_original: Option<Arc<Document>>,
+    /// The editor's own document: the steps the editor session recorded hold it.
+    editor_rollback: Option<Arc<Document>>,
 }
 
 struct ComputedCommand {
@@ -4261,7 +4263,12 @@ impl Session {
         if expected != *source.doc {
             return Err(EngineError::Other("the original editor model does not match its source design".into()));
         }
-        self.compute_commands_inner(commands, Some(original.doc.marker), Some(original), base)
+        let mut computed = self.compute_commands_inner(commands, Some(original.doc.marker), Some(original), base)?;
+        // The editor's own document: the steps the editor session recorded hold it, and a step
+        // the user made before the editor opened holds another document with the same content
+        // (#9223).
+        computed.editor_rollback = Some(source.doc.clone());
+        Ok(computed)
     }
 
     fn compute_commands_inner(
@@ -4342,7 +4349,7 @@ impl Session {
         }
         // What the source was primed with stays out of the session that is adopted (#6901).
         computed.unprime();
-        Ok(ComputedCommands { source: self, computed, steps, editor_original })
+        Ok(ComputedCommands { source: self, computed, steps, editor_original, editor_rollback: None })
     }
 
     /// Adopt evaluated commands only if their document and authoring context are still current.
@@ -4372,7 +4379,11 @@ impl Session {
             prepared.computed.plugin_state.publish_user_settings()?;
         }
         if let Some(original) = &prepared.editor_original {
-            self.restore_editor_history(&prepared.source.doc, original);
+            // The editor's own document: the steps the editor session recorded hold it. The
+            // live document is the editor's rollback plus the parameters the design gained
+            // since, so it is no use for telling the two apart (#9223).
+            let rollback = prepared.editor_rollback.as_ref().unwrap_or(&prepared.source.doc);
+            self.restore_editor_history(rollback, original);
         }
         // Visibility may have changed while the worker ran. Undoing its first command must
         // restore that current view, including sketches, folders and joint glyphs.
@@ -4557,7 +4568,17 @@ impl Session {
             source.clone()
         };
         for snapshot in self.undo.iter_mut().chain(&mut self.redo) {
-            if is_editor_rollback(&snapshot.doc, &rolled) {
+            // The editor's own document, by pointer: a step the editor session recorded holds
+            // it. A step the user made before the editor opened holds another document with the
+            // same content, and that one is the user's own (#9223).
+            let editor_rollback = Arc::ptr_eq(&snapshot.doc, source)
+                // A step taken after the design gained a parameter holds it: no step the user
+                // made before the editor opened can hold a parameter the design did not have
+                // yet. The step's own parameters are what counts: a redo step is a snapshot
+                // taken before an undo, so it holds the parameters the design had then, which
+                // the undo can take away again (#9223).
+                || (holds_gained_parameter(&snapshot.doc, pinned) && is_editor_rollback(&snapshot.doc, &rolled));
+            if editor_rollback {
                 snapshot.doc = restored_editor_document(original, &snapshot.doc);
             }
         }
@@ -5214,6 +5235,15 @@ fn is_editor_rollback(document: &Arc<Document>, rolled: &Arc<Document>) -> bool 
     let mut design = (**document).clone();
     design.params.truncate(rolled.params.len());
     design == **rolled
+}
+
+/// Whether the step holds a parameter the design did not have when the editor was opened: the
+/// design gained it while the editor was open (#9223), and only a step the editor session
+/// recorded can hold one. The step's own parameters are what counts, not the design's live ones:
+/// an undo can take a parameter away again, and the step that holds it was still taken while the
+/// editor was open.
+fn holds_gained_parameter(document: &Arc<Document>, pinned: usize) -> bool {
+    document.params.get(pinned..).is_some_and(|extra| !extra.is_empty())
 }
 
 /// The design a step of the editor's history is restored to: the design as it was when the

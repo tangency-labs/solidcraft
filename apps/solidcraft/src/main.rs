@@ -32,6 +32,7 @@ mod desktop_theme;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod desktop_transparency;
 mod device_lost;
+mod gpu_probe;
 #[cfg(target_os = "windows")]
 mod native_crash;
 #[cfg(target_os = "macos")]
@@ -1214,40 +1215,14 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
     }
 }
 
-/// HTTPS GET for the update check (docs/updates.md): certificates from the operating system, a
-/// 15 s limit, at most 1 MB, and no headers beyond what GitHub requires (a User-Agent without
-/// the version or anything about this machine, and the API's media type).
+/// HTTPS GET for the update check, using the engine's shared GitHub client.
 fn http_get(url: &str) -> Result<Vec<u8>, solidcraft_ui_egui::update::FetchError> {
-    use solidcraft_ui_egui::update::FetchError;
-    let mut response = http_call(url, std::time::Duration::from_secs(15))?;
-    response.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| FetchError::Failed(e.to_string()))
+    solidcraft_engine::plugin::github_http::get(url)
 }
 
-/// HTTPS download of an update package to `to` (docs/updates.md), reporting progress; stops when
-/// `progress` returns false. The caller verifies the file.
+/// HTTPS download of an update package, using the engine's shared GitHub client.
 fn http_download(url: &str, to: &std::path::Path, progress: &dyn Fn(u64, Option<u64>) -> bool) -> Result<(), solidcraft_ui_egui::update::FetchError> {
-    use solidcraft_ui_egui::update::FetchError;
-    use std::io::{Read, Write};
-    let fail = |e: String| FetchError::Failed(e);
-    let mut response = http_call(url, std::time::Duration::from_secs(30 * 60))?;
-    let total = response.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    let mut body = response.body_mut().with_config().limit(solidcraft_ui_egui::update::install::MAX_PACKAGE).reader();
-    let mut file = std::fs::File::create(to).map_err(|e| fail(format!("{}: {e}", to.display())))?;
-    let mut buf = vec![0u8; 1 << 16];
-    let mut done = 0u64;
-    loop {
-        let n = body.read(&mut buf).map_err(|e| fail(e.to_string()))?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(buf.get(..n).unwrap_or_default()).map_err(|e| fail(format!("{}: {e}", to.display())))?;
-        done += n as u64;
-        if !progress(done, total) {
-            return Err(fail("cancelled".into()));
-        }
-    }
-    file.sync_all().map_err(|e| fail(format!("{}: {e}", to.display())))?;
-    Ok(())
+    solidcraft_engine::plugin::github_http::download(url, to, progress)
 }
 
 /// HTTPS GET for Workshop links (docs/workshop-links.md): workshop.solidcraft.io only, no
@@ -1437,43 +1412,6 @@ impl solidcraft_ui_egui::agent_chat::backend::Secrets for Keychain {
     }
 }
 
-/// One GET to GitHub: a 200 answer, or why not (rate limits included).
-fn http_call(url: &str, timeout: std::time::Duration) -> Result<ureq::http::Response<ureq::Body>, solidcraft_ui_egui::update::FetchError> {
-    use solidcraft_ui_egui::update::FetchError;
-    use std::time::Duration;
-    let tls = ureq::tls::TlsConfig::builder()
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
-        .build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .https_only(true)
-        .http_status_as_error(false)
-        .timeout_global(Some(timeout))
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .user_agent("SolidCraft-update-check")
-        .max_redirects(3)
-        .build()
-        .into();
-    let response = agent
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .call()
-        .map_err(|e| FetchError::Failed(e.to_string()))?;
-    let status = response.status().as_u16();
-    let header = |k: &str| response.headers().get(k).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
-    if status == 429 || (status == 403 && (header("x-ratelimit-remaining") == Some(0) || header("retry-after").is_some())) {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let retry_after_s = header("retry-after").or_else(|| header("x-ratelimit-reset").map(|reset| reset.saturating_sub(now))).unwrap_or(3600);
-        return Err(FetchError::RateLimited { retry_after_s });
-    }
-    if status != 200 {
-        return Err(FetchError::Failed(format!("GitHub answered HTTP {status}")));
-    }
-    Ok(response)
-}
-
 /// The per-user settings folder: eframe's storage (`app.ron`) and the anti-aliasing preference.
 fn settings_dir() -> Result<Option<std::path::PathBuf>, String> {
     let selected = std::env::var_os("SOLIDCRAFT_SETTINGS_DIR");
@@ -1635,6 +1573,12 @@ impl Drop for DriverClient {
 }
 
 fn main() -> eframe::Result {
+    // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
+    // before anything else: no window, no crash handler, nothing written.
+    if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
+        let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
+        gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
+    }
     #[cfg(target_os = "macos")]
     objc2_foundation::NSProcessInfo::processInfo().setProcessName(objc2_foundation::ns_string!("SolidCraft"));
     mark("main");
@@ -1851,6 +1795,60 @@ fn main() -> eframe::Result {
     if safe {
         cpu_renderer = true;
     }
+    // The graphics start-up test (`gpu_probe`): the device the window would get, made and drawn
+    // with in a child process first. A driver that crashes, hangs or draws nothing there starts
+    // this launch on the software renderer instead of taking the app down.
+    // A launch that failed or lost its device: the next one on the graphics driver tests it again.
+    if previous_failed {
+        gpu_probe::forget(settings.as_deref());
+    }
+    let probe = if cpu_renderer {
+        gpu_probe::Choice::default()
+    } else {
+        let build = format!("{} {}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT);
+        let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
+        let choice = gpu_probe::run_for_launch(settings.as_deref(), backend_launch.backend.as_deref(), adapter.as_deref(), &build, previous_failed);
+        mark("graphics start-up test");
+        if !choice.waited.is_zero() {
+            solidcraft_engine::note!("SolidCraft graphics: start-up test took {:.0} ms", choice.waited.as_secs_f64() * 1000.0);
+        }
+        choice
+    };
+    let mut backend_attempt = backend_attempt;
+    if probe.software {
+        let why = probe.why.as_deref().unwrap_or_default();
+        log::warn!("graphics: the start-up test failed ({why}); using the software renderer");
+        solidcraft_engine::note!("SolidCraft graphics: start-up test failed ({why}); using the software renderer");
+        cpu_renderer = true;
+        // A newly chosen API that failed the test goes back to the one before; it is not
+        // confirmed by a launch that ran on the software renderer.
+        if let Some((path, attempt)) = backend_attempt.take()
+            && let Err(reason) = startup::rollback_backend_start(&path, &attempt)
+        {
+            log::warn!("graphics: could not restore the previous graphics API: {reason}");
+        }
+    }
+    let probe_note = probe
+        .why
+        .as_ref()
+        .filter(|_| probe.software)
+        .map(|why| format!("Using software rendering because the graphics driver failed a start-up test ({why})."));
+    let fallback_note = match (fallback_note, probe_note) {
+        (Some(note), Some(probe)) => Some(format!("{note} {probe}")),
+        (note, probe) => note.or(probe),
+    };
+    let probe_failed = probe.software;
+    // The full-graphics trial saved before the test is no attempt when the test picked software:
+    // the next launch must not count it as a failed one (`startup::SafeGraphics`).
+    if probe_failed
+        && tracked
+        && !safe
+        && let Some(path) = backend_path_for_safe.as_ref()
+        && let Err(reason) = startup::update_safe_graphics(path, startup::SafeGraphics::closed_normally)
+    {
+        log::warn!("graphics: safe graphics record not saved: {reason}");
+    }
+    let probe_confirm = probe.confirm.clone();
     let wgpu_options = wgpu_options(cpu_renderer, backend_launch.backend.as_deref());
     // Crashes leave a report in the crash folder (solidcraft_engine::crash, docs/crash-reports.md).
     let crashed = solidcraft_engine::crash::default_dir()
@@ -1950,7 +1948,8 @@ fn main() -> eframe::Result {
     let instance_dir = settings.clone();
     let attempt_in_app = backend_attempt.clone();
     // A tracked full-graphics launch reports how it went (`startup::SafeGraphics`).
-    let graphics_path_in_app = backend_path_for_safe.clone().filter(|_| !safe && tracked);
+    // Not a launch the start-up test put on the software renderer: it says nothing of full graphics.
+    let graphics_path_in_app = backend_path_for_safe.clone().filter(|_| !safe && tracked && !probe_failed);
     // A panic on the window's thread ends the app without `on_exit`; this disconnects from the
     // 3D mouse driver then too.
     #[cfg(target_os = "macos")]
@@ -2027,6 +2026,7 @@ fn main() -> eframe::Result {
         app.integrated_titlebar = cfg!(target_os = "macos");
         app.cpu_meshing = safe_mode || safe;
         app.safe_graphics = safe;
+        app.graphics_probe_failed = probe_failed;
         app.graphics_fallback = fallback_note.clone();
         let stored_ui = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(k)));
         restore_preferences(&mut app, stored_ui.as_deref(), graphics().as_ref(), safe_mode);
@@ -2062,6 +2062,10 @@ fn main() -> eframe::Result {
             lost_at: None,
             reason: String::new(),
         });
+        // The window's adapter is the one the start-up test passed on, or the next launch tests again.
+        if let (Some(path), Some(rs)) = (&probe_confirm, cc.wgpu_render_state.as_ref()) {
+            gpu_probe::confirm(path, &rs.adapter.get_info());
+        }
         let gpu_setup = cc.wgpu_render_state.as_ref().map(|rs| {
             app.services.graphics_adapters = rs
                 .available_adapters

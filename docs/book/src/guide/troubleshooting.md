@@ -51,6 +51,22 @@ SOLIDCRAFT_WINDOW_RUNNER=eframe solidcraft
 
 On Windows, set it for one launch in PowerShell with `$env:SOLIDCRAFT_WINDOW_RUNNER="eframe"; & "C:\Program Files\SolidCraft\solidcraft.exe"`.
 
+## "Using software rendering because the graphics driver failed a start-up test"
+
+Before the window opens, SolidCraft tests the graphics driver in a separate, hidden process: it
+makes the same graphics device the window would use, draws a small picture and reads it back. If
+that process crashes, hangs for a few seconds or draws the wrong colour, the driver could have
+taken SolidCraft down with it, so this launch opens on the software renderer instead and says so
+over the view. **Try again** tests the driver again and restarts. A test that only ran out of
+time is tried again at the next launch; a second one in a row is kept like a crash.
+
+The result is kept (in `gpu-probe.json` beside your settings) until SolidCraft or a graphics
+driver is updated, or a launch fails, so later launches don't wait for the test. The test uses
+your chosen graphics API. It doesn't run when there is nothing to test or it can't test what the
+window gets: in safe mode, with the software renderer chosen, with OpenGL chosen on Linux, and
+when `WGPU_BACKEND` names the API (that API is used as it is). `SOLIDCRAFT_GPU_PROBE=off` skips
+it and `SOLIDCRAFT_GPU_PROBE=always` runs it every launch.
+
 ## A design won't open or hangs while opening
 
 - **A design that stopped the app while it was being reopened is skipped once.** If SolidCraft

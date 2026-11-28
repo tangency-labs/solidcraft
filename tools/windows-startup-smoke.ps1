@@ -16,6 +16,10 @@ $cases = @(
     @{ Name = 'damaged graphics.json'; Graphics = '{"msaa":'; Env = @{}; Args = @(); Expect = 'SolidCraft graphics: ' },
     @{ Name = 'WGPU_BACKEND=dx12 with FXC'; Graphics = $null; Env = @{ WGPU_BACKEND = 'dx12'; WGPU_DX12_COMPILER = 'fxc' }; Args = @(); Expect = 'graphics: Dx12' },
     @{ Name = 'safe mode'; Graphics = '{"msaa":8,"backend":"vulkan"}'; Env = @{}; Args = @('--safe-mode'); Expect = 'graphics: Dx12' },
+    # The graphics start-up test's child crashes, or hangs past its limit: the app still opens, on
+    # the software renderer, and no crash report is written for the child.
+    @{ Name = 'start-up test crashes'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE = 'always'; SOLIDCRAFT_GPU_PROBE_FAKE = 'crash' }; Args = @(); Expect = 'start-up test failed' },
+    @{ Name = 'start-up test hangs'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE = 'always'; SOLIDCRAFT_GPU_PROBE_FAKE = 'hang'; SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS = '2000' }; Args = @(); Expect = 'start-up test failed' },
     # eframe's window runner, the escape hatch from our own (the default, which the cases above run).
     @{ Name = 'eframe window runner'; Graphics = $null; Env = @{ SOLIDCRAFT_WINDOW_RUNNER = 'eframe' }; Args = @(); Expect = 'SolidCraft graphics: ' }
 )
