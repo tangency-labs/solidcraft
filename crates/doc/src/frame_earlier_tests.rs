@@ -182,3 +182,29 @@ fn i_beams_fit_to_an_earlier_channel_with_a_gap_wider_than_its_root_radius() {
         assert!((g - (f + 10.0)).abs() < 1e-6, "with no gap the end is at {f}, with 10 at {g}");
     }
 }
+
+#[test]
+fn a_tube_passing_through_an_earlier_tube_stands_off_it_by_the_weld_gap() {
+    // A: one 40 tube along X, y −20…20. B: a 25 tube on a line crossing it, (300, −100) to (300, 100), fitted to A: A
+    // splits it in two, each piece welded to A's side. With no gap they end on A's sides, y = ∓20; with a 2 mm weld
+    // gap 2 short of them, y = ∓22, as B's free ends fitted to A are.
+    let pieces = |gap: &str| {
+        let mut doc = Document::new("through");
+        let a = doc.add_feature(lines_sketch(&[[[0.0, 0.0], [600.0, 0.0]]]), None).unwrap();
+        doc.add_feature(member(a, 40.0, serde_json::json!({"body_name": "A"})), None).unwrap();
+        let b = doc.add_feature(lines_sketch(&[[[300.0, -100.0], [300.0, 100.0]]]), None).unwrap();
+        doc.add_feature(member(b, 25.0, serde_json::json!({"corner": "butt", "fit_ends": true, "gap": gap, "body_name": "B"})), None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "gap {gap}: {:?}", model.results.iter().find(|r| r.error.is_some()));
+        let st = model.state();
+        let mut made: Vec<_> = st.bodies.iter().filter(|b| b.name.starts_with('B')).map(|b| b.body.exact_bounds().unwrap()).collect();
+        made.sort_by(|p, q| p.min.y.total_cmp(&q.min.y));
+        assert_eq!(made.len(), 2, "gap {gap}: {made:?}");
+        (made[0].max.y, made[1].min.y)
+    };
+    let (below, above) = pieces("0");
+    assert!((below + 20.0).abs() < 1e-6 && (above - 20.0).abs() < 1e-6, "{below} {above}");
+    let (below, above) = pieces("2");
+    assert!((below + 22.0).abs() < 1e-6 && (above - 22.0).abs() < 1e-6, "{below} {above}");
+}
