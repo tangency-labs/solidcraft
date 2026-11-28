@@ -402,11 +402,8 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     app.drawing_workspace.selection_seen = one;
     let state = &app.drawing_workspace;
     let ours = state.shown_for.is_some() && state.options.and_then(Tool::object) == state.shown_for;
-    let free = !state.settings_open
-        && state.add_sheet.is_none()
-        && state.first_sheet.is_none()
-        && state.placement.is_none()
-        && state.options.is_none();
+    let free =
+        !state.settings_open && state.add_sheet.is_none() && state.first_sheet.is_none() && state.placement.is_none() && state.options.is_none();
     if !ours && !free {
         app.drawing_workspace.shown_for = None;
         return;
@@ -908,11 +905,11 @@ struct SheetMenu {
     owner: (u64, u64),
     row: MenuRow,
     anchor: Rect,
-    keyboard_row: Option<usize>,
+    first: bool,
 }
 
 fn open_sheet_menu(app: &mut SolveApp, drawing: u64, row: MenuRow, anchor: Rect) {
-    app.drawing_workspace.sheet_menu = Some(SheetMenu { owner: (app.session.uid, drawing), row, anchor, keyboard_row: None });
+    app.drawing_workspace.sheet_menu = Some(SheetMenu { owner: (app.session.uid, drawing), row, anchor, first: true });
 }
 
 fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
@@ -926,24 +923,25 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     use ui_kit::Item;
-    let (heading, items) = match menu.row {
+    let items = match menu.row {
         MenuRow::Drawing => {
             // Each is off with the engine's own refusal (a sheet sketch open).
             let refusal = |id: &str| {
                 solidcraft_engine::find_command(id).and_then(|spec| spec.allowed(&app.session).err()).map(|why| crate::i18n::tr_diagnostic(&why))
             };
-            let items = vec![
+            vec![
+                Item::heading(&drawing.name),
                 Item::action(drawing_settings::COMMAND, app.tr("cmd.drawing_set"), "settings"),
                 Item::action(templates::APPLY, app.tr("cmd.drawing_template_apply"), "import").off_because(refusal(templates::APPLY)),
                 Item::action(templates::SAVE, app.tr("cmd.drawing_template_save"), "save").off_because(refusal(templates::SAVE)),
                 Item::sep(),
                 Item::action("delete", app.tr("cmd.drawing_delete"), "delete").off_because(refusal("drawing.delete")),
-            ];
-            (&drawing.name, items)
+            ]
         }
         MenuRow::Sheet(sheet_id) => {
             let Some(sheet) = drawing.sheets.iter().find(|sheet| sheet.id == sheet_id) else { return };
-            let items = vec![
+            vec![
+                Item::heading(&sheet.name),
                 Item::action("open_new", app.tr("sheet_views.open_new"), "sheet"),
                 Item::action("settings", app.tr("cmd.drawing_sheet_set"), "settings"),
                 Item::action("rename", app.tr_label("Rename"), "rename"),
@@ -953,29 +951,13 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
                 Item::sep(),
                 Item::action("delete", app.tr("cmd.drawing_sheet_delete"), "delete")
                     .off_because((drawing.sheets.len() <= 1).then(|| app.tr("ui.drawing_sheets.last_sheet").into())),
-            ];
-            (&sheet.name, items)
+            ]
         }
     };
-    let popup = Container::new(ctx, Surface::Popup)
-        .area(egui::Id::unique(("drawing_sheet_actions", menu.owner, menu.row)))
-        .fixed_pos(menu.anchor.right_bottom())
-        .constrain(true)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            ui_kit::Menu::show(ui, ui_kit::LIST_W, |ui| {
-                ui_kit::Menu::heading(ui, heading);
-                let enabled = items.iter().map(|item| item.enabled && !item.is_sep()).collect::<Vec<_>>();
-                let keyboard_pick = ui_kit::Menu::navigate(ctx, &enabled, &mut menu.keyboard_row)
-                    .then(|| menu.keyboard_row.and_then(|index| items.get(index)).cloned())
-                    .flatten();
-                items
-                    .iter()
-                    .enumerate()
-                    .fold(keyboard_pick, |chosen, (index, item)| ui_kit::menu::list_row_lit(ui, item, menu.keyboard_row == Some(index)).or(chosen))
-            })
-        });
-    if let Some(action) = popup.inner {
+    let id = egui::Id::unique(("drawing_sheet_actions", menu.owner, menu.row));
+    let output = ui_kit::Menu::popup(ctx, id, ui_kit::MenuAnchor::Rect(menu.anchor), &items, menu.first);
+    menu.first = false;
+    if let Some(action) = output.picked {
         if action.id == "delete" {
             app.drawing_workspace.delete = Some((document, drawing_id, menu.row));
             return;
@@ -1009,12 +991,7 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     }
-    let escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    let outside = ctx.input(|input| {
-        input.pointer.any_pressed()
-            && input.pointer.interact_pos().is_some_and(|point| !menu.anchor.contains(point) && !popup.response.rect.contains(point))
-    });
-    if !escape && !outside {
+    if !output.close {
         app.drawing_workspace.sheet_menu = Some(menu);
     }
 }
@@ -1142,16 +1119,27 @@ fn strip_drag(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect) {
         app.preferences.drawing_sheet_dock = target.into();
     }
     // Keyboard-accessible alternative to dragging, like History's layout menu.
-    ui_kit::Menu::context(&drag, |ui| dock_menu(app, ui));
+    if let Some(item) = ui_kit::Menu::context_items(&drag, &dock_items(app)) {
+        apply_dock_item(app, &item);
+    }
 }
 
-fn dock_menu(app: &mut SolveApp, ui: &mut egui::Ui) {
-    for (value, label) in [("top", "Dock at top"), ("bottom", "Dock at bottom"), ("under_browser", "Dock beneath Browser")] {
-        if ui_kit::button(ui, solidcraft_ui_text::tr_label(label), ui_kit::Button::Enabled(value != "under_browser" || app.ui.show_browser)).clicked()
-        {
-            app.preferences.drawing_sheet_dock = value.into();
-            ui.close();
-        }
+fn dock_items(app: &SolveApp) -> Vec<ui_kit::Item> {
+    [("top", "Dock at top"), ("bottom", "Dock at bottom"), ("under_browser", "Dock beneath Browser")]
+        .into_iter()
+        .map(|(value, label)| {
+            let mut item =
+                ui_kit::Item::action(value, solidcraft_ui_text::tr_label(label), "").on_if(value != "under_browser" || app.ui.show_browser);
+            item.checked = Some(app.preferences.drawing_sheet_dock == value);
+            item.radio = true;
+            item
+        })
+        .collect()
+}
+
+fn apply_dock_item(app: &mut SolveApp, item: &ui_kit::Item) {
+    if matches!(item.id.as_str(), "top" | "bottom" | "under_browser") {
+        app.preferences.drawing_sheet_dock.clone_from(&item.id);
     }
 }
 
@@ -1194,11 +1182,14 @@ pub fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, domain: Rect) {
             let buttons = |app: &mut SolveApp, ui: &mut egui::Ui| {
                 icon_action(ui, "drawing:sheets:add", "plus", "Add sheet (not implemented)", false);
                 let management = icon_action(ui, "drawing:sheets:manage", "dots", "Manage sheets and docking", true);
-                Container::new(ui.ctx(), Surface::Popup).menu(&management).frame(ui_kit::Menu::frame()).show(|ui| {
-                    ui_kit::button(ui, solidcraft_ui_text::tr_label("Manage sheets (not implemented)"), ui_kit::Button::Enabled(false));
-                    ui.separator();
-                    dock_menu(app, ui);
-                });
+                let mut items = vec![
+                    ui_kit::Item::action("manage", solidcraft_ui_text::tr_label("Manage sheets (not implemented)"), "").on_if(false),
+                    ui_kit::Item::sep(),
+                ];
+                items.extend(dock_items(app));
+                if let Some(item) = ui_kit::Menu::button_items(&management, &items) {
+                    apply_dock_item(app, &item);
+                }
                 if icon_action(ui, "drawing:sheets:settings", "settings", "Sheet Settings", true).clicked() {
                     toggle_sheet_settings(app);
                 }
