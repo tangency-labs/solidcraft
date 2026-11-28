@@ -1931,7 +1931,7 @@ mod tests {
     const BOSS_EDGE: Vec3 = Vec3::new(26.796894836538296, -10.5, -12.0);
 
     /// The chamfer `d` of the boss's base edge on the rounded plate, measured along each face
-    /// - `d` along the plate's front face (the plane y = -10.5) and `d` of arc round the
+    /// `d` along the plate's front face (the plane y = -10.5) and `d` of arc round the
     /// boss's circle. Its contact on the plane `p` and on the boss's circle `q` (in xy), and the
     /// area of its section between the plane, the chamfer's line from `p` to `q` and the circle.
     fn boss_chamfer_section(d: f64) -> ((f64, f64), (f64, f64), f64) {
@@ -3968,7 +3968,7 @@ mod tests {
     }
 
     /// Equal distances on a cylinder meeting a sphere are measured along each face's own curve
-    /// - 0.3 along the cylinder and 0.3 along the sphere's arc, 0.4314074 off the pin
+    /// 0.3 along the cylinder and 0.3 along the sphere's arc, 0.4314074 off the pin
     /// (the issue's closed form), where the planar offsets took 0.5731503. 0.1 takes 0.0472649.
     #[test]
     fn an_equal_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
@@ -4091,7 +4091,7 @@ mod tests {
 
     /// The lens where two balls overlap (radius 3 about the origin, radius 2.5 about (4, 0, 0),
     /// turned about the x axis), its rim chamfered by equal distances along both spheres' arcs
-    /// - The section is the rim `E`, the arc on each sphere to its foot (angles
+    /// The section is the rim `E`, the arc on each sphere to its foot (angles
     /// `phi - d / R` and `phi + d / R` about the centres), and the chord between the feet:
     /// `pi` times the integral of `r^2 dx` round it is what the chamfer takes off.
     #[test]

@@ -8306,7 +8306,7 @@ const HALF_CAPSULE: f64 = 0.5 * PI * 25.0 * 10.0 + 2.0 * PI * 125.0 / 3.0;
 /// turn, and a chamfer at a wedge of pi has no definition. A sphere's normal is now enclosed
 /// by its definition, `S - c`, and every arc is bounded at a right angle. At that wedge the
 /// size is the setback along the cut face and the second is arc length round the curved faces
-/// - The chamfer takes off the section of [`capsule_chamfer_section`] along the two
+/// The chamfer takes off the section of [`capsule_chamfer_section`] along the two
 /// lines (10 each) and, by Pappus, turned through pi about each sphere's centre.
 #[test]
 fn an_unequal_chamfer_of_a_half_capsule_s_outline_is_measured_at_a_right_angle() {
