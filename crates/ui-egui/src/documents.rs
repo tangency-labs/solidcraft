@@ -1729,6 +1729,16 @@ fn views_of(app: &SolveApp, design: usize) -> Option<&ViewSet> {
     if design == app.docs.active { Some(&app.docs.views) } else { app.docs.slots.get(design)?.as_ref().map(|slot| &slot.views) }
 }
 
+/// The window's device was replaced (`SolveApp::device_replaced`): every view of the shown design,
+/// the one on screen and the tiles beside it, builds and uploads its scenes again. Other designs'
+/// views upload again when shown (`switch_to`).
+pub(crate) fn forget_view_uploads(app: &mut SolveApp) {
+    app.viewport.invalidate_view_uploads();
+    for look in app.docs.navigation.values_mut() {
+        look.scenes = Default::default();
+    }
+}
+
 /// Live root-window slots across all designs. Closed views retain their camera/navigation,
 /// but their consumed upload slots must be fresh before Reopen can draw them again.
 pub(crate) fn live_view_picture_slots(app: &mut SolveApp) -> Vec<u64> {
@@ -5079,6 +5089,26 @@ mod tests {
             assert!(Arc::ptr_eq(expected, &actual));
         }
         assert_eq!(app.viewport.upload_keys_for_test(), [0; 4], "reopening regenerates every consumed upload");
+    }
+
+    /// A replaced graphics device holds nothing the views uploaded: the view on screen and the
+    /// tiles beside it all build and upload their scenes again.
+    #[test]
+    fn a_replaced_device_uploads_every_shown_view_again() {
+        let mut app = app();
+        let root = app.docs.views.active().id;
+        let tile = view_duplicate(&mut app, root).unwrap();
+        let mut shown = ViewLook::from_ui(&app.ui);
+        let _ = shown.scenes.mark_uploaded_for_test(41);
+        shown.scenes.swap(&mut app.viewport);
+        let mut beside = ViewLook::from_ui(&app.ui);
+        let _ = beside.scenes.mark_uploaded_for_test(42);
+        app.docs.navigation.insert(tile, beside);
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [41; 3]);
+        app.device_replaced();
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [0; 3], "the view on screen uploads again");
+        assert_eq!(app.docs.navigation[&tile].scenes.upload_keys_for_test(), [0; 4], "the tile uploads again");
+        assert!(app.viewport.gpu_preparing, "the view says it is being prepared until the new pipelines are in");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

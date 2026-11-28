@@ -141,6 +141,10 @@ impl runner::App for OnRunner {
     fn on_exit(&mut self) {
         self.app.on_exit();
     }
+    fn device_recreated(&mut self, _ctx: &egui::Context, render_state: Option<&eframe::egui_wgpu::RenderState>) {
+        self.frame.wgpu_render_state = render_state.cloned();
+        self.app.device_recreated(render_state);
+    }
 }
 
 /// Run the window on our own runner, as `eframe::run_native` would with `options` and `creator`:
@@ -185,7 +189,7 @@ pub fn run(
     let failed_in_create = failed.clone();
     let wake = wake.clone();
     let ran = runner::run(run_options, move |created: Created| {
-        let Created { ctx, render_state, waker, window } = created;
+        let Created { ctx, render_state, waker, window, reset } = created;
         wake.set(move || waker.run_logic());
         if let Some(memory) = settings.kv.get(EGUI_MEMORY).and_then(|m| ron::from_str::<egui::Memory>(m).ok()) {
             ctx.memory_mut(|m| *m = memory);
@@ -199,7 +203,11 @@ pub fn run(
         let mut frame = eframe::Frame::_new_kittest();
         frame.wgpu_render_state = render_state;
         match made {
-            Ok(app) => Box::new(OnRunner { app, frame, settings, ctx, persist_window }),
+            Ok(mut app) => {
+                // A lost device is replaced here, not by a restart (`device_recovery`).
+                app.recovery.reset = Some(reset);
+                Box::new(OnRunner { app, frame, settings, ctx, persist_window })
+            }
             Err(e) => {
                 *failed_in_create.borrow_mut() = Some(e.to_string());
                 Box::new(Closing)

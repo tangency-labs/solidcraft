@@ -21,7 +21,10 @@ $cases = @(
     @{ Name = 'start-up test crashes'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE = 'always'; SOLIDCRAFT_GPU_PROBE_FAKE = 'crash' }; Args = @(); Expect = 'start-up test failed' },
     @{ Name = 'start-up test hangs'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE = 'always'; SOLIDCRAFT_GPU_PROBE_FAKE = 'hang'; SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS = '2000' }; Args = @(); Expect = 'start-up test failed' },
     # eframe's window runner, the escape hatch from our own (the default, which the cases above run).
-    @{ Name = 'eframe window runner'; Graphics = $null; Env = @{ SOLIDCRAFT_WINDOW_RUNNER = 'eframe' }; Args = @(); Expect = 'SolidCraft graphics: ' }
+    @{ Name = 'eframe window runner'; Graphics = $null; Env = @{ SOLIDCRAFT_WINDOW_RUNNER = 'eframe' }; Args = @(); Expect = 'SolidCraft graphics: ' },
+    # The device lost three times on our own runner (the default): each time a new one draws, the
+    # design is unchanged, and the session ends on the software renderer (WARP here).
+    @{ Name = 'device lost three times'; Graphics = $null; Env = @{}; Args = @(); Expect = 'making a new one'; Lose = 3 }
 )
 
 $failed = @()
@@ -79,6 +82,35 @@ foreach ($case in $cases) {
         if (-not ($reply -like '*"ok":true*') -or -not (Test-Path $shot)) { throw "no frame drawn: $reply" }
         # Start to the first frame on screen, for comparing startups (control channel up, then a screenshot).
         Write-Host ("startup to first frame: {0} ms" -f $clock.ElapsedMilliseconds)
+        if ($case.Lose) {
+            $script:next = 10
+            $call = {
+                param($method, $params)
+                $script:next += 1
+                $writer.WriteLine((@{ id = $script:next; method = $method; params = $params } | ConvertTo-Json -Compress))
+                $reader.ReadLine()
+            }
+            $before = ((& $call 'document.revision' @{}) | ConvertFrom-Json).result | ConvertTo-Json -Compress
+            $state = ''
+            for ($i = 1; $i -le $case.Lose; $i++) {
+                Write-Host "lose device ${i}: $(& $call 'ui.gpu_fixture' @{ action = 'lose_device' })"
+                $until = (Get-Date).AddSeconds(90)
+                do {
+                    Start-Sleep -Milliseconds 500
+                    # A frame drawn (a screenshot asks for one), then what it drew.
+                    $null = & $call 'ui.screenshot' @{ path = $shot }
+                    $state = & $call 'ui.gpu_fixture' @{ action = 'state' }
+                } until ((($state -like ('*"replaced":' + $i + ',*')) -and ($state -like '*"preparing":false*') -and ($state -like '*"drawing":true*')) -or (Get-Date) -gt $until)
+                Write-Host "after loss ${i}: $state"
+                if (-not ($state -like ('*"replaced":' + $i + ',*'))) { throw "lost device $i was not replaced: $state" }
+                if (-not ($state -like '*"drawing":true*')) { throw "the 3D view draws nothing after lost device ${i}: $state" }
+                $reply = & $call 'ui.screenshot' @{ path = $shot }
+                if (-not ($reply -like '*"ok":true*')) { throw "no frame after lost device ${i}: $reply" }
+            }
+            if (-not ($state -like '*"software":true*')) { throw "not on the software renderer after $($case.Lose) lost devices: $state" }
+            $after = ((& $call 'document.revision' @{}) | ConvertFrom-Json).result | ConvertTo-Json -Compress
+            if ($after -ne $before) { throw "the design changed across the lost devices: $before -> $after" }
+        }
         $writer.WriteLine((@{ id = 2; method = 'app.quit'; params = @{ force = $true } } | ConvertTo-Json -Compress))
         Write-Host "quit: $($reader.ReadLine())"
         $client.Close()
