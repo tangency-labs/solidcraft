@@ -681,4 +681,4 @@ Section 1's hand-written `widget` list is replaced by a vocabulary generated fro
 plugin names a kit control and its props, and the host draws that exact control. The design, the
 readable KDL layout form, versioning and the migration of `ui_version` 1 panels are in
 [`docs/design/plugin-ui.md`](../design/plugin-ui.md). Data binding, keys, `repeat`,
-`update-layout`, docking and the limits above are unchanged.
+`update-layout`, docking and the data limits above are unchanged; the note gives the caps for version 2 trees.
