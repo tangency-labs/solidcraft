@@ -2306,7 +2306,7 @@ mod tests {
         /// fails here until it is removed from it.
         #[test]
         fn a_model_is_computed_without_the_display_crates() {
-            const DOCUMENT_VALUES: [&str; 13] = [
+            const DOCUMENT_VALUES: [&str; 14] = [
                 "appearance.rs",
                 "document.rs",
                 "drawing_view.rs",
@@ -2320,6 +2320,7 @@ mod tests {
                 "render_settings.rs",
                 "render_surface.rs",
                 "render_texture_resources.rs",
+                "wood_grain.rs",
             ];
             let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/doc/src");
             let mut pending = vec![src.clone()];
