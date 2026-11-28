@@ -799,7 +799,7 @@ mod tests {
             let mut size = egui::Vec2::ZERO;
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 let before = ui.min_rect();
-                preview(ui, &form, false, choice, &|_, _| Some(10.0));
+                preview(&solidcraft_engine::doc::Document::new("preview"), ui, &form, false, choice, &|_, _| Some(10.0));
                 size = ui.min_rect().size() - before.size();
             });
             // egui hands back a texture delta this test never uploads; epaint panics when one is
@@ -839,7 +839,9 @@ mod tests {
                     egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 20.0, 700.0))), ..Default::default() },
                     |ui| {
                         ui.set_width(width);
-                        crate::ui_kit::scope(ui, |ui| rows(ui, &mut kind, false, &|_, _| Some(10.0)));
+                        crate::ui_kit::scope(ui, |ui| {
+                            rows(&solidcraft_engine::doc::Document::new("preview"), ui, &mut kind, false, &|_, _| Some(10.0))
+                        });
                     },
                 );
                 output.textures_delta.clear();
