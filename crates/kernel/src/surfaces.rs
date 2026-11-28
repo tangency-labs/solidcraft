@@ -30,6 +30,9 @@ use crate::{KernelError, Result, record};
 impl Body {
     /// A surface body: some shell does not close (an edge bounds a face on one side only).
     pub fn is_surface(&self) -> bool {
+        if let Some(sheet) = self.held_body().and_then(|h| h.is_sheet()) {
+            return sheet;
+        }
         // Topology only: a placed copy answers from its part's record without moving its own.
         !self.is_mesh() && self.record.topology().edges.iter().any(|e| e.uses.len() == 1)
     }
@@ -295,6 +298,29 @@ fn uv_box(loops: &[b::Loop]) -> Option<[[f64; 2]; 2]> {
 /// record does (so a history in the record's order is the body's): the record is the body's own.
 fn record_body(r: &Brep) -> Result<(Body, bool)> {
     Ok((Body::from_record(r.clone())?, true))
+}
+
+/// Morph `target` by mapping `base`'s face `base_face` onto `control`'s face `control_face`
+/// through [`solidcore_ops::morph::morph_by_surface`].
+pub fn morph_surface(
+    target: &Body,
+    base: &Body,
+    base_face: usize,
+    control: &Body,
+    control_face: usize,
+    options: &solidcore_ops::morph::MorphOptions,
+) -> Result<Body> {
+    if crate::watch::cancelled() {
+        return Err(crate::watch::cancelled_error("morph"));
+    }
+    target.require_brep("Morph")?;
+    base.require_brep("Morph base surface")?;
+    control.require_brep("Morph target surface")?;
+    let record = crate::guard("Morph", || {
+        solidcore_ops::morph::morph_by_surface(target.record(), base.record(), base_face, control.record(), control_face, options)
+            .map_err(|e| KernelError::Failed(format!("Morph: {e}")))
+    })?;
+    Body::from_record(record)
 }
 
 /// `body` with the history `h` over operands of `counts` faces and edges when its order is the
@@ -577,6 +603,53 @@ pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     let chosen = picked_faces(body, at)?;
     let r = body.record();
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
+}
+
+/// The three faces of a surface body rounded between two surfaces, each as its own surface body:
+/// the face at `a`, the face at `b` and the round (the face the body's history says the fillet
+/// made from an edge), in that order. Their histories are over `[body]`. A point nearer the round
+/// than to its own face, or two points on one face, are refused.
+pub fn rounded_parts(body: &Body, a: Vec3, b: Vec3) -> Result<[Body; 3]> {
+    body.require_brep("rounded parts")?;
+    let r = body.record();
+    let history = body.history().ok_or_else(|| invalid("the body has no history to tell its round by"))?;
+    let rounds: Vec<usize> =
+        history.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { .. }))).map(|(k, _)| k).collect();
+    if rounds.len() > 1 {
+        return Err(invalid("a blend with more than one seam is not supported yet: pick surfaces that meet along one edge"));
+    }
+    if r.faces.len() != 3 {
+        return Err(invalid("the body is not two surfaces and a round between them"));
+    }
+    let Some(&round) = rounds.first() else {
+        return Err(invalid("the body has no round"));
+    };
+    let (fa, fb) = picks_off_the_rounds(body, a, b, &[round])?;
+    Ok([taken(body, r, &[(fa, false)])?, taken(body, r, &[(fb, false)])?, taken(body, r, &[(round, false)])?])
+}
+
+/// The faces at `a` and `b` of a surface body rounded between two surfaces, refused when either
+/// point is nearer a round (a face the body's history says a fillet or chamfer made from an edge)
+/// than to its own face, or both are on one face: the check [`rounded_parts`] makes, for a body
+/// that is kept whole.
+pub fn check_round_picks(body: &Body, a: Vec3, b: Vec3) -> Result<()> {
+    body.require_brep("rounded picks")?;
+    let history = body.history().ok_or_else(|| invalid("the body has no history to tell its round by"))?;
+    let rounds: Vec<usize> =
+        history.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { .. }))).map(|(k, _)| k).collect();
+    if rounds.is_empty() {
+        return Err(invalid("the body has no round"));
+    }
+    picks_off_the_rounds(body, a, b, &rounds).map(|_| ())
+}
+
+/// The faces nearest `a` and `b`, when neither is one of `rounds` and they differ.
+fn picks_off_the_rounds(body: &Body, a: Vec3, b: Vec3, rounds: &[usize]) -> Result<(usize, usize)> {
+    let (fa, fb) = (nearest_face(body, a)?, nearest_face(body, b)?);
+    if rounds.contains(&fa) || rounds.contains(&fb) || fa == fb {
+        return Err(invalid("pick a point on each surface that is farther from the seam than the radius"));
+    }
+    Ok((fa, fb))
 }
 
 /// A body's faces taken apart: each picked face (by points on it; every face when none are given)
@@ -1052,6 +1125,71 @@ pub fn extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) 
     sheet_of(pieces, false, &[])
 }
 
+/// [`extrude_sheet`] with leaning walls: the side walls of [`crate::extrude_tapered_between`]'s
+/// solids, without their caps. Each region stands as drawn on `plane` moved `start` along its
+/// normal and is swept from there to `end` (offsets in mm), its walls leaning by `taper` as they
+/// go (radians; positive grows the region, so its outer wall leans out and the walls of its holes
+/// lean in), its sharp corners closed by its rule in `corners` (one a region, as each solid
+/// takes its own). Every loop closes: a wall leans away from the inside of its loop, which an
+/// open chain does not have. Each region's solid is built and its caps left out, so what the
+/// solid refuses (a taper that closes the region before the far end, a hole that meets the outer
+/// wall) is refused here for the same reason. The walls form one surface body facing out of the
+/// regions; each face comes from the profile segments the solid's wall does, numbered through
+/// the regions in order (each its outer loop, then its holes).
+pub fn extrude_sheet_tapered(plane: &Plane, regions: &[Region2], corners: &[crate::DraftCorner], start: f64, end: f64, taper: f64) -> Result<Body> {
+    if !crate::build::frame_ok(plane) {
+        return Err(invalid("extrude frame is not finite and orthonormal"));
+    }
+    if !(start.is_finite() && end.is_finite() && start.abs() < 1e7 && end.abs() < 1e7) {
+        return Err(invalid("extrude distance is not finite"));
+    }
+    if regions.is_empty() || regions.len() > MAX_CHAINS {
+        return Err(invalid("pick the profiles to extrude"));
+    }
+    if corners.len() != regions.len() {
+        return Err(invalid("a tapered extrude takes one corner rule for each profile"));
+    }
+    let loops: Vec<Vec<Seg2>> = crate::numbered::profile_loops(regions).map(|l| l.segs.clone()).collect();
+    check_chains(&loops, "extrude")?;
+    let closes = |c: &Vec<Seg2>| c.first().zip(c.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= 1e-6);
+    if !loops.iter().all(closes) {
+        return Err(invalid("a taper needs closed profiles: a chain of curves is open"));
+    }
+    let base = plane.offset(start);
+    let sign = if end >= start { 1.0 } else { -1.0 };
+    let mut pieces = Vec::with_capacity(regions.len());
+    // The number of the region's first segment among all the regions' segments.
+    let mut first = 0;
+    for (region, corner) in regions.iter().zip(corners) {
+        let solid = crate::extrude_tapered_between(&base, region, 0.0, (end - start).abs(), 0.0, sign, taper, *corner)?;
+        let made = solid.history().ok_or_else(|| failed("surface extrude: the tapered solid has no history"))?;
+        let is_cap = |f: &FaceProv| f.origins.iter().any(|o| matches!(o, FaceOrigin::Cap { .. }));
+        let walls: Vec<(usize, bool)> = made.faces.iter().enumerate().filter(|(_, f)| !is_cap(f)).map(|(i, _)| (i, false)).collect();
+        // A solid stands on its start cap: with none found the caps are not known, and the
+        // faces would not be the walls alone.
+        if walls.is_empty() || walls.len() == made.faces.len() {
+            return Err(failed("surface extrude: the walls of the tapered solid could not be told from its caps"));
+        }
+        let c = Parts::of(solid.record(), &walls)?.canonical()?;
+        // Each wall as the solid's history has it, its segments numbered through the regions.
+        let through = |o: &FaceOrigin| match *o {
+            FaceOrigin::Profile { segment } => FaceOrigin::Profile { segment: segment + first },
+            other => other,
+        };
+        let from: Option<Vec<FaceProv>> = c
+            .faces
+            .iter()
+            .map(|part| {
+                let wall = made.faces.get(walls.get(*part)?.0)?;
+                Some(FaceProv { origins: wall.origins.iter().map(through).collect(), change: wall.change })
+            })
+            .collect();
+        pieces.push((c.brep, from.ok_or_else(|| failed("surface extrude: a wall of the tapered solid has no history"))?));
+        first += region.loops().map(|l| l.segs.len()).sum::<usize>();
+    }
+    sheet_of(pieces, false, &[])
+}
+
 /// The sheet SMLib revolves from the sketch segments `segs` on `plane` about the axis through
 /// `origin` along the unit `axis` (in the plane) by `angle` radians (right-handed, up to a turn),
 /// with no caps, as its record: a surface builder's sector.
@@ -1215,7 +1353,7 @@ pub fn loft_sheet(sections: &[(Plane, Vec<Seg2>)]) -> Result<Body> {
     loft_sheet_with_rails(sections, &[], crate::RailFit::Scale)
 }
 
-/// [`loft_sheet`] following one or two guide rails (polylines from the first section to the last,
+/// [`loft_sheet`] following 1…16 guide rails (polylines from the first section to the last,
 /// through every section's curve; see [`crate::loft_rails`]), `fit` saying how they reshape the
 /// sections between. Without rails, the plain sheet loft.
 ///
@@ -1231,6 +1369,46 @@ pub fn loft_sheet_with_rails_legacy_sides(sections: &[(Plane, Vec<Seg2>)], rails
     lofted_sheet(sections, rails, fit, false)
 }
 
+/// A section of a surface loft in space: either a planar chain of sketch segments on its plane,
+/// or a chain of 3D sketch curves ([`crate::PointPath`]).
+#[derive(Clone, Debug)]
+pub enum SpaceLoftSection {
+    Planar { plane: Plane, segs: Vec<Seg2> },
+    Space(crate::PointPath),
+}
+
+/// [`loft_sheet_with_rails`] for sections that include 3D sketch curves (or mixed planar and 3D
+/// sketch sections), all open, following 1…16 guide rails (`fit` saying how they reshape the
+/// sections between). Closed sections are refused.
+pub fn loft_sheet_space_with_rails(sections: &[SpaceLoftSection], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
+    lofted_sheet_space(sections, rails, fit, true)
+}
+
+/// [`loft_sheet_space_with_rails`] as designs saved before `faced` built it: each wall along the
+/// normal of the surface SMLib skins it with.
+pub fn loft_sheet_space_with_rails_legacy_sides(sections: &[SpaceLoftSection], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
+    lofted_sheet_space(sections, rails, fit, false)
+}
+
+/// Whether the ends of an ordered planar section meet, at the sketch chain's join tolerance.
+/// This distinguishes a loop from an open chain; it does not validate the section.
+#[must_use]
+pub fn loft_section_closed(chain: &[Seg2]) -> bool {
+    solidcore_ops::sweep::loft_section_closed(chain, 1e-6)
+}
+
+/// An uncapped loft through two closed planar sketch sections with a single G1 end. The
+/// original segments are the position constraints and name the walls; `tangent_at` selects
+/// section 0 or 1, `crown` shapes that end, and `faced` sets the side of the sheet as in
+/// [`loft_sheet_with_rails`].
+pub fn loft_sheet_planar_g1(sections: &[(Plane, Vec<Seg2>); 2], tangent_at: usize, crown: f64, faced: bool) -> Result<Body> {
+    let sections = sections.each_ref().map(|(plane, chain)| solidcore_ops::sweep::LoftSection { plane: *plane, segs: chain.clone() });
+    let ops = |e| failed(format!("surface loft: {e}"));
+    let (r, sources) = solidcore_ops::sweep::loft_sheet_planar_g1(&sections, tangent_at, crown, faced).map_err(ops)?;
+    let h = sources.iter().map(record::profile).collect();
+    sheet_of(vec![(r, h)], false, &[])
+}
+
 fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate::RailFit, faced: bool) -> Result<Body> {
     if sections.len() < 2 || sections.len() > 50 {
         return Err(invalid("a loft needs 2…50 sections"));
@@ -1238,7 +1416,7 @@ fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate
     let closed: Vec<bool> = sections
         .iter()
         .map(|(_, c)| match (c.first(), c.last()) {
-            (Some(f), Some(l)) if c.len() <= 4096 => Ok(l.end().dist(f.start()) <= 1e-6),
+            (Some(_), Some(_)) if c.len() <= 4096 => Ok(loft_section_closed(c)),
             _ => Err(invalid("a loft section has no curves, or too many")),
         })
         .collect::<Result<_>>()?;
@@ -1253,6 +1431,14 @@ fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate
         check_chains(std::slice::from_ref(chain), "loft")?;
     }
     let matched = if all_closed { closed_sections(sections)? } else { open_sections(sections)? };
+    if rails.len() > 2 {
+        // solidcore's skin is open, so a closed loop's sheet is not built along three or more rails.
+        if all_closed {
+            return Err(KernelError::Failed("not supported yet: a sheet loft of closed sections along three or more guide rails".into()));
+        }
+        let skin = crate::smlib_sweeps::skin_sections(&matched)?;
+        return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false)?)?, &[]);
+    }
     let lofted = crate::loft_rails::railed(&matched, all_closed, rails, fit)?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
@@ -1285,6 +1471,44 @@ fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate
     }
 }
 
+fn lofted_sheet_space(sections: &[SpaceLoftSection], rails: &[Vec<Vec3>], fit: crate::RailFit, faced: bool) -> Result<Body> {
+    if sections.len() < 2 || sections.len() > 50 {
+        return Err(invalid("a loft needs 2…50 sections"));
+    }
+    let matched = open_space_sections(sections)?;
+    if rails.len() > 2 {
+        let skin = crate::smlib_sweeps::skin_sections(&matched)?;
+        return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false)?)?, &[]);
+    }
+    let lofted = crate::loft_rails::railed(&matched, false, rails, fit)?;
+    let curves: usize = lofted.iter().map(Vec::len).sum();
+    if curves > solidcore_ops::sweep::MAX_CURVES {
+        return Err(invalid(format!(
+            "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
+            solidcore_ops::sweep::MAX_CURVES
+        )));
+    }
+    let (r, sources) = imp::lofted(&lofted)?;
+    let h = match sources {
+        Some(faces) => {
+            let n = matched.first().map_or(0, |s| s.curves.len());
+            faces
+                .iter()
+                .map(|cs| {
+                    let ks: BTreeSet<usize> = cs.iter().filter_map(|c| c.checked_rem(n)).collect();
+                    record::profile(ks.iter().flat_map(|k| matched.iter().filter_map(|s| s.numbers.get(*k)).flatten()))
+                })
+                .collect()
+        }
+        None => vec![record::generated(Vec::new()); r.faces.len()],
+    };
+    let sheet = sheet_of(vec![(r, h)], false, &[])?;
+    match matched.first() {
+        Some(first) if faced => faced_at_section(sheet, first, false),
+        _ => Ok(sheet),
+    }
+}
+
 /// The lofted sheet `sheet` with each face turned over where it faces away from the side its
 /// first section `first` gives it: each segment's direction crossed with the section plane's
 /// normal, that direction counted counter-clockwise about the normal when the section is
@@ -1292,18 +1516,24 @@ fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: crate
 /// solidcore judges the faces through it (`Query::faces_against`); a face no sample lies on
 /// keeps its side. The history is carried through the turn.
 fn faced_at_section(sheet: Body, first: &crate::loft_rails::Section, closed: bool) -> Result<Body> {
+    let Some(plane) = first.plane else {
+        return Ok(sheet);
+    };
+    if first.segs.is_empty() {
+        return Ok(sheet);
+    }
     let backwards = closed && solidcore_record::Loop2 { segs: first.segs.clone() }.signed_area() < 0.0;
     let samples: Vec<(Vec3, Vec3)> = first
         .segs
         .iter()
         .map(|s| {
-            let d = first.plane.dir_to_world(s.derivative(0.5));
-            (first.plane.to_world(s.point_at(0.5)), if backwards { d * -1.0 } else { d })
+            let d = plane.dir_to_world(s.derivative(0.5));
+            (plane.to_world(s.point_at(0.5)), if backwards { d * -1.0 } else { d })
         })
         .collect();
     let r = sheet.record();
     let accept = 4.0 * r.edges.iter().map(|e| e.tolerance).fold(r.tolerance, f64::max).max(1e-6);
-    let against = solidcore_ops::query::Query::new(r).faces_against(first.plane.normal(), &samples, accept);
+    let against = solidcore_ops::query::Query::new(r).faces_against(plane.normal(), &samples, accept);
     if against.is_empty() {
         return Ok(sheet);
     }
@@ -1350,6 +1580,115 @@ fn open_sections(sections: &[(Plane, Vec<Seg2>)]) -> Result<Vec<crate::loft_rail
         prev = ends(&segs);
         let pieces: Vec<Seg2> = segs.iter().map(|(s, _)| *s).collect();
         out.push(crate::loft_rails::Section::of(plane, &pieces, segs.iter().map(|(_, k)| vec![*k]).collect())?);
+    }
+    Ok(out)
+}
+
+/// Open planar or 3D sketch sections converted to exact homogeneous NURBS curves, split (longest
+/// curve first) until every section has the same curve count, and turned so each runs the way the
+/// one before it does. Closed sections are refused.
+fn open_space_sections(sections: &[SpaceLoftSection]) -> Result<Vec<crate::loft_rails::Section>> {
+    struct Raw {
+        plane: Option<Plane>,
+        items: Vec<(solidcraft_geom::bspline::CurveN<4>, Option<Seg2>, usize)>,
+    }
+    let mut raw: Vec<Raw> = Vec::with_capacity(sections.len());
+    let mut offset = 0usize;
+    for sec in sections {
+        match sec {
+            SpaceLoftSection::Planar { plane, segs } => {
+                if !crate::build::frame_ok(plane) {
+                    return Err(invalid("a loft section's frame is not finite and orthonormal"));
+                }
+                if segs.is_empty() || segs.len() > 4096 {
+                    return Err(invalid("a loft section has no curves, or too many"));
+                }
+                check_chains(std::slice::from_ref(segs), "loft")?;
+                if loft_section_closed(segs) {
+                    return Err(KernelError::Failed("not supported yet: a closed section in a loft through 3D sketch curves".into()));
+                }
+                let mut items = Vec::with_capacity(segs.len());
+                for (i, s) in segs.iter().enumerate() {
+                    let c = crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)?;
+                    items.push((c, Some(*s), offset + i));
+                }
+                offset += segs.len();
+                raw.push(Raw { plane: Some(*plane), items });
+            }
+            SpaceLoftSection::Space(path) => {
+                let segs = path.segs()?;
+                if segs.is_empty() || segs.len() > 4096 {
+                    return Err(invalid("a loft section has no curves, or too many"));
+                }
+                let (Some(first), Some(last)) = (segs.first(), segs.last()) else {
+                    return Err(invalid("a loft section has no curves, or too many"));
+                };
+                if first.start().dist(last.end()) <= 1e-6 {
+                    return Err(KernelError::Failed("not supported yet: a closed section in a loft through 3D sketch curves".into()));
+                }
+                let mut items = Vec::with_capacity(segs.len());
+                for (i, s) in segs.iter().enumerate() {
+                    let c = crate::loft_rails::path_seg_nurbs(s)?;
+                    items.push((c, None, offset + i));
+                }
+                offset += segs.len();
+                raw.push(Raw { plane: None, items });
+            }
+        }
+    }
+    let n = raw.iter().map(|s| s.items.len()).max().unwrap_or(0);
+    let mut out = Vec::with_capacity(raw.len());
+    let mut prev: Option<(Vec3, Vec3)> = None;
+    for mut sec in raw {
+        while sec.items.len() < n {
+            let Some(i) = sec
+                .items
+                .iter()
+                .enumerate()
+                .max_by(|a, b| crate::loft_rails::curve_length(&a.1.0).total_cmp(&crate::loft_rails::curve_length(&b.1.0)))
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let Some((c, seg_opt, k)) = sec.items.get(i).cloned() else { break };
+            let pair = match (sec.plane, seg_opt) {
+                (Some(plane), Some(s)) => {
+                    let (a, b) = s.split_half();
+                    let ca = crate::loft_rails::nurbs(&crate::freeform::segment(&plane, &a)?.0)?;
+                    let cb = crate::loft_rails::nurbs(&crate::freeform::segment(&plane, &b)?.0)?;
+                    [(ca, Some(a), k), (cb, Some(b), k)]
+                }
+                _ => {
+                    let (ca, cb) = crate::loft_rails::split_curve_half(&c)?;
+                    [(ca, None, k), (cb, None, k)]
+                }
+            };
+            sec.items.splice(i..=i, pair);
+        }
+        let ends = |items: &[(solidcraft_geom::bspline::CurveN<4>, Option<Seg2>, usize)]| {
+            let (s, _) = crate::loft_rails::curve_ends(&items.first()?.0)?;
+            let (_, e) = crate::loft_rails::curve_ends(&items.last()?.0)?;
+            Some((s, e))
+        };
+        if let (Some((ps, pe)), Some((s, e))) = (prev, ends(&sec.items))
+            && s.dist(ps) + e.dist(pe) > s.dist(pe) + e.dist(ps)
+        {
+            sec.items = sec
+                .items
+                .into_iter()
+                .rev()
+                .map(|(c, seg_opt, k)| Ok((crate::loft_rails::reverse_curve(&c)?, seg_opt.map(|s| s.reversed()), k)))
+                .collect::<Result<_>>()?;
+        }
+        prev = ends(&sec.items);
+        let segs: Vec<Seg2> = if sec.plane.is_some() && sec.items.iter().all(|(_, s, _)| s.is_some()) {
+            sec.items.iter().filter_map(|(_, s, _)| *s).collect()
+        } else {
+            Vec::new()
+        };
+        let curves = sec.items.iter().map(|(c, _, _)| c.clone()).collect();
+        let numbers = sec.items.iter().map(|(_, _, k)| vec![*k]).collect();
+        out.push(crate::loft_rails::Section { plane: sec.plane, curves, numbers, segs });
     }
     Ok(out)
 }
@@ -1806,6 +2145,122 @@ mod tests {
         let closed = stitch(&[&walls, &bottom, &top], 1e-6).unwrap();
         assert!(!closed.is_surface());
         assert!(rel(measure(&closed).unwrap().volume, 400.0) < 1e-9);
+    }
+
+    /// Tapered sheets against their closed forms. A square of side a leaning out by α over a
+    /// height h: four trapezoids between sides a and a + 2 h tan α, each h / cos α tall along the
+    /// slope, so 4 (a + h tan α) h / cos α. A circle: a cone's frustum, π (r + r′) h / cos α with
+    /// r′ = r + h tan α. A profile with a hole: its hole's wall leans the other way, as on
+    /// [`crate::extrude_tapered`]'s solid, whose area less its two caps the walls have. The loop
+    /// at the start is the profile as drawn, whichever way the sheet goes from there.
+    #[test]
+    fn extrude_sheet_tapered_walls_have_their_closed_form_areas() {
+        use std::f64::consts::PI;
+        let corner = [crate::DraftCorner::default()];
+        let sq = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
+            holes: vec![],
+        };
+        let (h, alpha) = (10.0, 10f64.to_radians());
+        let grow = h * alpha.tan();
+        let walls = extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&sq), &corner, 0.0, h, alpha).unwrap();
+        assert!(walls.is_surface() && walls.face_count() == 4);
+        assert_eq!(walls.open_edge_count().unwrap(), 8, "open at both ends");
+        let m = measure(&walls).unwrap();
+        let want = 4.0 * (20.0 + grow) * h / alpha.cos();
+        assert!(rel(m.area, want) < 1e-9, "{} vs {want}", m.area);
+        // The top loop is the square grown by h tan α on every side; the bottom the square drawn.
+        assert!((m.bbox.min.x + grow).abs() < 1e-9 && (m.bbox.max.x - 20.0 - grow).abs() < 1e-9, "{:?}", m.bbox);
+        assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - h).abs() < 1e-9, "{:?}", m.bbox);
+        // A patch on each end closes it into the frustum, h/3 (A + A′ + √(A A′)): the walls
+        // face out of the profile.
+        let top = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(-grow, -grow),
+                Vec2::new(20.0 + grow, -grow),
+                Vec2::new(20.0 + grow, 20.0 + grow),
+                Vec2::new(-grow, 20.0 + grow),
+            ]),
+            holes: vec![],
+        };
+        let closed = stitch(&[&walls, &patch_region(&Plane::XY, &sq).unwrap(), &patch_region(&Plane::XY.offset(h), &top).unwrap()], 1e-6).unwrap();
+        assert!(!closed.is_surface());
+        let side = 20.0 + 2.0 * grow;
+        let volume = h / 3.0 * (400.0 + side * side + 20.0 * side);
+        assert!(rel(measure(&closed).unwrap().volume, volume) < 1e-9);
+        // Downward from 3 above the plane, leaning in: the square as drawn at 3, smaller at -7.
+        let down = measure(&extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&sq), &corner, 3.0, 3.0 - h, -alpha).unwrap()).unwrap();
+        let want = 4.0 * (20.0 - grow) * h / alpha.cos();
+        assert!(rel(down.area, want) < 1e-9, "{} vs {want}", down.area);
+        assert!((down.bbox.max.z - 3.0).abs() < 1e-9 && (down.bbox.min.z - 3.0 + h).abs() < 1e-9, "{:?}", down.bbox);
+        assert!(down.bbox.min.x.abs() < 1e-9 && (down.bbox.max.x - 20.0).abs() < 1e-9, "widest at the start: {:?}", down.bbox);
+        // A circle of radius 5 leaning in by 10° over 10: a cone's frustum.
+        let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, 5.0), holes: vec![] };
+        let cone = extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&disc), &corner, 0.0, h, -alpha).unwrap();
+        assert!(cone.is_surface());
+        let m = measure(&cone).unwrap();
+        let want = PI * (5.0 + 5.0 - grow) * h / alpha.cos();
+        assert!(rel(m.area, want) < 1e-3, "{} vs {want}", m.area); // (measured on meshes)
+        assert!((m.bbox.max.x - 5.0).abs() < 1e-6, "{:?}", m.bbox);
+        // The square with a round hole, 5° outward: the walls of the solid, which is the solid's
+        // area less its caps (the ring at the bottom, the grown square less the shrunk hole on top).
+        let ring = Region2 { outer: sq.outer.clone(), holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 4.0)] };
+        let beta = 5f64.to_radians();
+        let g = h * beta.tan();
+        let sheet = extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&ring), &corner, 0.0, h, beta).unwrap();
+        assert!(sheet.is_surface());
+        let want = 4.0 * (20.0 + g) * h / beta.cos() + PI * (4.0 + 4.0 - g) * h / beta.cos();
+        let area = measure(&sheet).unwrap().area;
+        assert!(rel(area, want) < 1e-3, "{area} vs {want}");
+        let solid = measure(&crate::extrude_tapered(&Plane::XY, &ring, h, 1.0, beta, corner[0]).unwrap()).unwrap().area;
+        let caps = (400.0 - PI * 16.0) + ((20.0 + 2.0 * g).powi(2) - PI * (4.0 - g).powi(2));
+        assert!(rel(area, solid - caps) < 1e-3, "{area} vs {}", solid - caps);
+        // A circle of radius r leaning in by 60° closes at its centre r / tan 60° up, before the
+        // far end: the sheet is the cone to that apex, as the solid's is, π r · r / sin 60°.
+        let steep = 60f64.to_radians();
+        let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, 5.0), holes: vec![] };
+        let m = measure(&extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&disc), &corner, 0.0, h, -steep).unwrap()).unwrap();
+        let want = PI * 5.0 * 5.0 / steep.sin();
+        assert!(rel(m.area, want) < 1e-3, "{} vs {want}", m.area);
+        assert!((m.bbox.max.z - 5.0 / steep.tan()).abs() < 1e-6 && m.bbox.min.z.abs() < 1e-6, "{:?}", m.bbox);
+    }
+
+    /// What a tapered sheet refuses: a loop that does not close, a taper of a right angle or
+    /// more, a taper that runs a hole into the outer wall (as the solid refuses it), no distance,
+    /// and numbers that are not finite.
+    #[test]
+    fn extrude_sheet_tapered_refuses_bad_input() {
+        let corner = [crate::DraftCorner::default()];
+        let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, 5.0), holes: vec![] };
+        let one = std::slice::from_ref(&disc);
+        assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, 0.1).is_ok());
+        // A square of side 20 with a hole of radius 4 at its middle, leaning in by 30° over 10:
+        // the sides come in 5.77 and the hole grows by as much, so they meet (10 − 5.77 < 4 + 5.77).
+        let ring = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
+            holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 4.0)],
+        };
+        assert!(
+            extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&ring), &corner, 0.0, 10.0, -30f64.to_radians()).is_err(),
+            "the hole meets the outer wall"
+        );
+        assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, std::f64::consts::FRAC_PI_2).is_err());
+        assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, 10.0, f64::NAN).is_err());
+        assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 2.0, 2.0, 0.1).is_err());
+        assert!(extrude_sheet_tapered(&Plane::XY, one, &corner, 0.0, f64::INFINITY, 0.1).is_err());
+        assert!(extrude_sheet_tapered(&Plane::XY, &[], &[], 0.0, 10.0, 0.1).is_err());
+        assert!(extrude_sheet_tapered(&Plane::XY, one, &[], 0.0, 10.0, 0.1).is_err(), "no corner rule for the profile");
+        let open = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) },
+                    Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) },
+                ],
+            },
+            holes: vec![],
+        };
+        let e = extrude_sheet_tapered(&Plane::XY, &[open], &corner, 0.0, 10.0, 0.1).unwrap_err();
+        assert!(e.to_string().contains("closed"), "{e}");
     }
 
     /// Sheets revolved about the sketch's y axis, against their analytic areas: a cylinder (and a
@@ -2557,6 +3012,111 @@ mod tests {
         let two = copy_faces(&b, &[Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0)]).unwrap();
         let v = measure(&thicken(&two, 1.0, false).unwrap()).unwrap().volume;
         assert!(rel(v, 210.0) < 1e-9, "{v}");
+    }
+
+    /// A small round patch of a sphere shell's face, cut by a cylinder about a radial line,
+    /// thickened by 0.03 (#23077: across the face's seam the wall merge's topology test left
+    /// an offset face on a surface turned the whole way round under its old domain, and the
+    /// export refused its trims as off the spline's knot range). The cap: polar angles 0 to
+    /// 0.5 between radii `outer` − 1 and `outer`, revolved a whole turn about Z, so its seam
+    /// lies in the XZ plane at x > 0. The patch: the outer face within a = 2.655 of the radial
+    /// line at polar angle 0.25, in the seam's plane (two faces, across the seam) and turned 1
+    /// rad about Z (one face, off it). The same case thickened out is a kernel case
+    /// (`shell/23077-thicken-sphere-patch-across-its-seam*`); this one goes through
+    /// SolidCraft's export, where the refusal was met.
+    ///
+    /// Thicken offsets the face along its normals, radially, and closes its sides along them:
+    /// thickened from radius R0 to R1 the slab is the cone of half angle α (sin α = a/R, the
+    /// patch's rim) between them, 2π(1 − cos α)(R1³ − R0³)/3, with R0, R1 = R, R + t out and
+    /// R ∓ t/2 half each way. Inside the rim, the slab within r < a of the line is
+    /// 2π/3·[ρ³ − (ρ² − r²)^(3/2)] from R0 to R1, wherever the seam runs (the issue's off-seam
+    /// slices, 0.178217758, 0.411164981 and 0.060449535 between radii 0, 1.375, 2.5 and 2.625
+    /// on the R 52.5 face, are these).
+    ///
+    /// The bound, from the input's tolerance τ (the patch's largest edge tolerance), never the
+    /// result's: the measure integrates to 10⁻⁸ relative. A rim within τ of both the sphere
+    /// and the cylinder r (normals at 90° − α_r, sin α_r = r/R) lies at most
+    /// τ(1 + sin α_r)/cos α_r from the exact circle along the sphere; the walls carry it out
+    /// radially, by at most R1/R, and the walls are at most 2πr·t·R1/R across, so the volume
+    /// moves by at most 2πr·t·(R1/R)²·τ(1 + sin α_r)/cos α_r. The result's own edge
+    /// tolerances stay within τ·R1/R, the offset of the input's.
+    fn thicken_a_sphere_patch_across_its_seam(outer: f64) {
+        use crate::profiles::{ProfileCurve, revolve_curves};
+        use std::f64::consts::{PI, TAU};
+        let (a, t, top, inner) = (2.655, 0.03, 0.5f64, outer - 1.0);
+        let arc = |r: f64| ProfileCurve::Arc { center: [0.0; 3], axis: [0.0, 1.0, 0.0], reference: [0.0, 0.0, 1.0], radius: r, start: 0.0, end: top };
+        let at = |r: f64| [r * top.sin(), 0.0, r * top.cos()];
+        // 1 − (1 − x)^(3/2) without cancellation.
+        let shell = |x: f64| -(1.5 * (-x).ln_1p()).exp_m1();
+        let tau = |b: &Body| b.record().edges.iter().map(|e| e.tolerance).fold(b.record().tolerance, f64::max);
+        let profile = [
+            ProfileCurve::Line { start: [0.0, 0.0, inner], end: [0.0, 0.0, outer] },
+            arc(outer),
+            ProfileCurve::Line { start: at(outer), end: at(inner) },
+            arc(inner),
+        ];
+        let cap = revolve_curves(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, false, None).unwrap();
+        let face = (0..cap.face_count())
+            .find(|f| measure(&crate::offset_surface(&cap, &[*f], 0.0, 0.01).unwrap()).unwrap().bbox.max.z > outer - 0.1)
+            .unwrap();
+        let sheet = crate::offset_surface(&cap, &[face], 0.0, 0.01).unwrap();
+        // The slab from R0 to R1 (its cone, and within r of the line), and the bound above.
+        let cone = |r0: f64, r1: f64| {
+            let s = a / outer;
+            2.0 * PI * s * s / (1.0 + (1.0 - s * s).sqrt()) * (r1.powi(3) - r0.powi(3)) / 3.0
+        };
+        let within = |r: f64, r0: f64, r1: f64| 2.0 * PI / 3.0 * (r1.powi(3) * shell((r / r1).powi(2)) - r0.powi(3) * shell((r / r0).powi(2)));
+        let bound = |v: f64, r: f64, r1: f64, tau: f64| {
+            let s = r / outer;
+            1e-8 * v + 2.0 * PI * r * t * (r1 / outer).powi(2) * tau * (1.0 + s) / (1.0 - s * s).sqrt()
+        };
+        for (turn, counts, what) in [(0.0f64, [2, 3, 6, 8, 4], "across the seam"), (1.0, [1, 1, 3, 3, 2], "off the seam")] {
+            let what = format!("R {outer}, {what}");
+            let dir = Vec3::new(0.25f64.sin() * turn.cos(), 0.25f64.sin() * turn.sin(), 0.25f64.cos());
+            let tube = |r: f64| cylinder(dir * (outer - 20.0), dir, r, 40.0).unwrap();
+            let patch = crate::boolean(&sheet, &tube(a), crate::BoolOp::Intersect).unwrap().unwrap();
+            assert_eq!([patch.face_count(), patch.edge_count()], [counts[0], counts[1]], "{what}: the patch");
+            let tau0 = tau(&patch);
+            eprintln!("{what}: τ = {tau0}");
+            let mut sides = vec![(t, false, outer, outer + t)];
+            if turn == 0.0 {
+                sides.push((t, true, outer - t / 2.0, outer + t / 2.0));
+            }
+            for (thickness, symmetric, r0, r1) in sides {
+                let what = format!("{what}, symmetric {symmetric}");
+                let slab = thicken(&patch, thickness, symmetric).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(!slab.is_surface() && slab.validity().is_empty(), "{what}: {:?}", slab.validity());
+                assert_eq!([slab.face_count(), slab.edge_count(), slab.vertex_count()], [counts[2], counts[3], counts[4]], "{what}");
+                assert!(tau(&slab) <= tau0 * r1 / outer, "{what}: the slab's tolerance {} past {tau0}", tau(&slab));
+                let (v, want) = (measure(&slab).unwrap().volume, cone(r0, r1));
+                let room = bound(want, a, r1, tau0);
+                eprintln!("{what}: {v} vs {want}: off by {:e}, bound {room:e}", (v - want).abs());
+                assert!((v - want).abs() <= room, "{what}: {v} vs {want}");
+                if symmetric || turn != 0.0 {
+                    continue;
+                }
+                // The slab across the seam, cut within 1.375, 2.5 and 2.625 of the line.
+                for r in [1.375, 2.5, 2.625] {
+                    let core = crate::boolean(&slab, &tube(r), crate::BoolOp::Intersect).unwrap().unwrap();
+                    assert!(core.validity().is_empty(), "{what}, within {r}: {:?}", core.validity());
+                    let (v, want) = (measure(&core).unwrap().volume, within(r, r0, r1));
+                    let room = bound(want, r, r1, tau0);
+                    eprintln!("{what}, within {r}: {v} vs {want}: off by {:e}, bound {room:e}", (v - want).abs());
+                    assert!((v - want).abs() <= room, "{what}, within {r}: {v} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn thicken_a_sphere_patch_across_its_faces_seam() {
+        thicken_a_sphere_patch_across_its_seam(52.5);
+    }
+
+    /// The face of the cap below, R 50 (#23077 found it refused the same way).
+    #[test]
+    fn thicken_a_sphere_patch_across_the_seam_of_the_face_below() {
+        thicken_a_sphere_patch_across_its_seam(50.0);
     }
 
     #[test]

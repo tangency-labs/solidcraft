@@ -95,7 +95,10 @@
 //!   `SetProps_Stage2` keeps in the face properties hold the handles only: a later
 //!   caller that resolves their curves needs the curves of the `SeamCheck`.
 //!   `SplitAtSeam`'s merges (`merge_seam_intervals`) rebuild them from the face's
-//!   surface as this function builds them.
+//!   surface as this function builds them. Not upstream (tangency-labs/solidcraft#11574):
+//!   a native cone's seam meets the face's edges as its ruling ([`Surface::seam_ruling`],
+//!   the seam parameter for parameter), which the classification intersects in the seam's
+//!   place ([`ClassGeometry::intersect_curve`]); everything else reads the seam itself.
 //! - **[`BrepSeamObjects`] as merge objects.** Over `&mut Brep`
 //!   ([`BrepSeamObjects::for_merge`]) they are the [`MergeIntervalBrep`] of
 //!   `SplitAtSeam`'s `MergeIntervals`: its edits notify into the objects' own empty
@@ -116,7 +119,12 @@
 //! - **`GetLoopCrossings`** (`intersect.curve_class_p4`) returns its touch lists, which
 //!   `HasSeamProblem` stores in the face properties' U or V lists; its status is ignored
 //!   as upstream (an ignored error leaves both lists empty, as its own initialisation
-//!   does).
+//!   does). Not upstream (tangency-labs/solidcraft#11574): it runs only when something
+//!   reads the lists. Properties `HasSeamProblem` makes for itself and drops
+//!   (`FaceProps::touch_lists_read` false) are read only by its doubly periodic cases, so
+//!   on a surface periodic in one direction the classification leaves them empty. The
+//!   lists change no classification and no seam verdict there. With
+//!   `Kernel::memoize_curve_caches` off they are collected anyway.
 
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::Curve;
@@ -142,6 +150,7 @@ use crate::math::{Point3, Vec3};
 use crate::math::{BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::profile::profile_scope;
 use crate::query::face::p2::{
     curve_on_classify_mut, face_cache_tree, face_surface_cache, point_classify, BrepCacheFace,
     CurveOnClassifyBrep, CurveOnClassifyCache, CurveOnClassifyObjects, FaceBrep, FaceSurfaceCache,
@@ -1468,6 +1477,9 @@ struct WithSeam<'a, R, O> {
     inner: R,
     seam: Option<(O, &'a Curve)>,
     seam_uv: Option<(O, &'a Curve)>,
+    /// Not upstream: the seam's ruling ([`Surface::seam_ruling`]), which the edge
+    /// intersection takes in the seam's place ([`ClassGeometry::intersect_curve`]).
+    seam_ruling: Option<&'a Curve>,
 }
 
 impl<R: core::ops::Deref, O: ClassObject> ClassGeometry<O> for WithSeam<'_, R, O>
@@ -1481,6 +1493,12 @@ where
             }
         }
         self.inner.curve(o)
+    }
+    fn intersect_curve(&self, o: O) -> Option<&Curve> {
+        match (self.seam, self.seam_ruling) {
+            (Some((h, _)), Some(ruling)) if h == o => Some(ruling),
+            _ => self.inner.intersect_curve(o),
+        }
     }
     fn surface(&self, o: O) -> Option<&Surface> {
         self.inner.surface(o)
@@ -1665,6 +1683,7 @@ pub(crate) fn merge_seam_intervals<O: LoopObject>(
         seam_uv: seam
             .as_ref()
             .and_then(|(uv, _)| O::temporary(ui, ClassObjectKind::Curve).map(|h| (h, uv))),
+        seam_ruling: None,
     };
     Ok(c.merge_intervals_mut_with_partial(k, &mut objects, vertices_only))
 }
@@ -1793,13 +1812,17 @@ fn classify_seam<O: LoopObject, M: CurveOnClassifyBrep<O>>(
     outer_loop_only: bool,
     loops: &[LoopId],
     props: &mut FaceProps<O>,
+    touches_read: bool,
 ) -> Result<(CurveClassification<O>, bool, bool, bool, SeamCurves, bool)> {
-    // Build SeamConst curve
-    let seam = objects
+    profile_scope!(k, "topology::face::classify_seam");
+    // Build SeamConst curve, and its ruling on a cone (`Surface::seam_ruling`)
+    let surface = objects
         .classify_surface(f)?
-        .ok_or_else(|| null("HasSeamProblem: face without surface"))?
+        .ok_or_else(|| null("HasSeamProblem: face without surface"))?;
+    let seam = surface
         .create_seam_curve(k, dir, periodic)?
         .ok_or_else(|| null("HasSeamProblem: periodic surface without seam curve"))?;
+    let ruling = surface.seam_ruling(k, dir, &seam)?;
     let seam_uv = seam.uv_curve().clone();
     let interval = seam.natural_interval();
     let seam = Curve::from(seam);
@@ -1818,6 +1841,7 @@ fn classify_seam<O: LoopObject, M: CurveOnClassifyBrep<O>>(
         inner: objects,
         seam: Some((seam_h, &seam)),
         seam_uv: Some((seam_uv_h, &seam_uv)),
+        seam_ruling: ruling.as_ref(),
     };
 
     // build Seam classification object (owning the curve, edge not modified)
@@ -1840,8 +1864,12 @@ fn classify_seam<O: LoopObject, M: CurveOnClassifyBrep<O>>(
         _ => {}
     }
 
-    // How many times is the Seam crossed by loop
-    get_loop_crossings(k, &objects, &class, loops, props, dir)?;
+    // How many times is the Seam crossed by loop (the touch lists, for a reader of them:
+    // `has_seam_problem_mut`'s `touches_read`)
+    if touches_read {
+        profile_scope!(k, "topology::face::seam_loop_crossings");
+        get_loop_crossings(k, &objects, &class, loops, props, dir)?;
+    }
 
     let mut boundary = None;
     let mut checked = Vec::new();
@@ -2333,6 +2361,9 @@ pub fn has_seam_problem_mut<O: LoopObject, M: CurveOnClassifyBrep<O>>(
         p
     } else {
         local_props = FaceProps::new();
+        // made for this call and dropped after it: nothing reads its touch lists past
+        // this call's own doubly periodic cases (`touches_read` below)
+        local_props.touch_lists_read = false;
         &mut local_props
     };
     if props.prop_stage < PropStage::Stage2A {
@@ -2396,6 +2427,15 @@ pub fn has_seam_problem_mut<O: LoopObject, M: CurveOnClassifyBrep<O>>(
 
     // arrive here when HasSeamProblems() is called from SetProps_Stage2
 
+    // Not upstream: the seams' touch lists are read by the doubly periodic cases below and
+    // by the properties' later stages (`LoopProps::set_props`, stage 3's loop
+    // classification). Properties made for this call alone reach neither, unless the
+    // surface is doubly periodic by the flags used below.
+    // (a shortcut that never changes a result: with `Kernel::memoize_curve_caches` off the
+    // lists are collected anyway, to check that)
+    let touches_read =
+        !k.memoize_curve_caches || props.touch_lists_read || (periodic_u && periodic_v);
+
     // periodic in U
     if periodic_u {
         let (class, crossed, missing, near_miss, curves, boundary_touches) = classify_seam(
@@ -2408,6 +2448,7 @@ pub fn has_seam_problem_mut<O: LoopObject, M: CurveOnClassifyBrep<O>>(
             outer_loop_only,
             &loops,
             props,
+            touches_read,
         )?;
         out.class_u = class;
         out.seam_u = Some(curves);
@@ -2427,6 +2468,7 @@ pub fn has_seam_problem_mut<O: LoopObject, M: CurveOnClassifyBrep<O>>(
             outer_loop_only,
             &loops,
             props,
+            touches_read,
         )?;
         out.class_v = class;
         out.seam_v = Some(curves);
@@ -3130,6 +3172,7 @@ fn on_natural_domain_side(k: &Kernel, b: &Brep, f: FaceId, uv: Point2) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
     use crate::math::{Point3, Vec3};
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::nurbs_crv::allocate_nurb_curve;
@@ -3651,5 +3694,110 @@ mod tests {
                 "through {through:?}: {solutions:?}"
             );
         }
+    }
+
+    /// One line of the solution types and their line parameters (`parameters[0]`).
+    fn line_solutions(solutions: &[crate::geom::solution_array::Solution<SideHandle>]) -> String {
+        if solutions.is_empty() {
+            return "none".to_string();
+        }
+        solutions
+            .iter()
+            .map(|sol| match sol.solution_type {
+                SolutionType::RangeOfValues => format!(
+                    "RangeOfValues({}..{})",
+                    sol.start.parameters[0], sol.end.parameters[0]
+                ),
+                other => format!("{other:?}({})", sol.start.parameters[0]),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// A near-axial line through a cylinder's seam is one point on the side, not a range and not
+    /// nothing.
+    ///
+    /// Radius 20, height 40, axis +Z, base at the origin (`create_cylinder`). Closed form: on
+    /// x^2 + y^2 = 400 the line (20 + t sin phi, 0, 20 + t cos phi) meets the infinite cylinder
+    /// at t = 0 and at t = -40/sin phi. t = 0 is on the side (z = 20). The other root has
+    /// |t| = 40/|sin phi|, which for phi <= 1e-3 is at least about 40000, so z is far outside
+    /// [0, 40]. The finite side therefore meets the line once, at t = 0: a
+    /// `SolutionType::SingleValue` whose line parameter is that t. A `RangeOfValues` alone is
+    /// the line lying on the face, which is not a meeting. The same line rotated 33 degrees off
+    /// the seam, through (20 cos 33 degrees, 20 sin 33 degrees, 20) in direction
+    /// (sin phi cos 33 degrees, sin phi sin 33 degrees, cos phi), is that same single meeting.
+    #[test]
+    fn a_near_axial_line_through_a_cylinders_seam_is_a_point() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 20.0, 40.0)
+                .unwrap();
+        let sides: Vec<_> = crate::topology::brep::p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    crate::topology::face::surface(&b, *f)
+                        .unwrap()
+                        .map(Surface::kind),
+                    Some(crate::surface::surface::SurfaceKind::Cone(c)) if c.is_cylinder()
+                )
+            })
+            .collect();
+        assert_eq!(sides.len(), 1, "one cylindrical side: {sides:?}");
+        let side = sides[0];
+        let s = crate::topology::face::surface(&b, side).unwrap().unwrap();
+        let handle = SideHandle(s.natural_uv_domain_with_nurb(&k).unwrap());
+        let domain = crate::topology::face::uv_domain(&b, side).unwrap();
+        let tol = crate::topology::face::tolerance(&b, side).unwrap();
+        // (place, azimuth off the +X seam in degrees, tilt phi off +Z in radians).
+        let cases: [(&str, f64, f64); 9] = [
+            ("seam", 0.0, 1e-6),
+            ("seam", 0.0, 5e-6),
+            ("seam", 0.0, 1e-4),
+            ("seam", 0.0, 1e-3),
+            ("off seam", 33.0, 1e-7),
+            ("off seam", 33.0, 1e-6),
+            ("off seam", 33.0, 5e-6),
+            ("off seam", 33.0, 1e-4),
+            ("off seam", 33.0, 1e-3),
+        ];
+        let mut report = Vec::new();
+        let mut failed = false;
+        for (place, azimuth_deg, phi) in cases {
+            let azimuth = azimuth_deg.to_radians();
+            let (sin_a, cos_a) = det::sin_cos(azimuth);
+            let (sin_p, cos_p) = det::sin_cos(phi);
+            let through = Point3::new(20.0 * cos_a, 20.0 * sin_a, 20.0);
+            let direction = Vec3::new(sin_p * cos_a, sin_p * sin_a, cos_p);
+            let line = match global_line_intersect(
+                &k, &mut b, side, handle, &domain, through, direction, None, false, tol,
+            ) {
+                Err(error) => {
+                    failed = true;
+                    format!("FAIL {place} phi={phi:.1e}: error {error:?}")
+                }
+                Ok(solutions) => {
+                    let described = line_solutions(solutions.as_slice());
+                    let kept = solutions.as_slice().iter().any(|sol| {
+                        sol.solution_type == SolutionType::SingleValue
+                            && sol.start.parameters[0].abs() <= 1e-6
+                    });
+                    if !kept {
+                        failed = true;
+                    }
+                    format!(
+                        "{} {place} phi={phi:.1e}: {described}",
+                        if kept { "PASS" } else { "FAIL" }
+                    )
+                }
+            };
+            report.push(line);
+        }
+        assert!(
+            !failed,
+            "a near-axial line through a cylinder seam is a point:\n{}",
+            report.join("\n")
+        );
     }
 }
