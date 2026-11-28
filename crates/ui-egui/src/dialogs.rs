@@ -1748,7 +1748,7 @@ impl Dialog {
         d.sync_thread(s);
         d.sync_material(s);
         d.advance();
-        // As-built opens on Components until they hold two components (#21842).
+        // As-built opens on Components until they hold exactly two components (#21842, #23704).
         if crate::dialogs_assembly::as_built_wants_components(s, &d) {
             d.active = 0;
         }
@@ -10189,6 +10189,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     FilletFit::Exact => None,
                     FilletFit::Reduce => Some("reduce"),
                     FilletFit::Taper => Some("taper"),
+                    FilletFit::KeepEdge => Some("keep_edge"),
                 };
                 if let Some(mode) = mode {
                     d.extra.insert("fit".into(), json!(mode));

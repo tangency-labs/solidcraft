@@ -7566,6 +7566,72 @@ fn walls_at_90_and_60_degrees_close_their_corner_either_way_round() {
     }
 }
 
+/// #23534: a 48 × 81 base standing at y = 92 (T = R = g = 2.5, K 0.325), a floor `floor` deep
+/// on its bottom edge, a web 15 high on its left edge (on its right edge, `right`), and, unless
+/// `wall` is false, a wall 33.5 high on the web's free edge, parallel to the base: all at 90°,
+/// outside, flipped, their heights to the outer face. The part's volume, its faces, edges and
+/// vertices, and the length of its last bend.
+fn floor_web_and_wall(floor: f64, right: bool, wall: bool) -> (f64, [u64; 3], f64) {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"active": true, "bend_radius": "2.5 mm", "k_factor": 0.325, "name": "Blech", "thickness": "2.5 mm"}));
+    run(&mut s, "sketch.create", json!({"name": "S", "offset": -92, "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[-0.5, 5], [47.5, 5], [47.5, 86], [-0.5, 86]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"name": "Base", "rule": "Blech", "sketch": "S"}));
+    // The right side mirrors the left about x = 23.5, the base's middle.
+    let x = |x: f64| if right { 47.0 - x } else { x };
+    let flange = |at: [f64; 3], height: f64| json!({"angle": "90 deg", "edges": [at], "flip": true, "height": height, "height_from": "outer", "position": "outside", "type": "edge"});
+    run(&mut s, "sheet.flange", flange([23.75, 92.0, 5.0], floor));
+    run(&mut s, "sheet.flange", flange([x(-0.5), 92.0, 45.75], 15.0));
+    if wall {
+        run(&mut s, "sheet.flange", flange([x(-5.5), 77.0, 45.75], 33.5));
+    }
+    let what = format!("floor {floor}, right {right}, wall {wall}");
+    assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{what}: {m}");
+    assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1), "{what}");
+    let count = |k: &str| m["total"][k].as_u64().unwrap_or(u64::MAX);
+    let last_bend = bend_lengths(&mut s).last().copied().unwrap_or(f64::NAN);
+    (m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN), [count("faces"), count("edges"), count("vertices")], last_bend)
+}
+
+/// #23534: a wall on the free edge of a web whose corner with a floor is mitred builds, however
+/// deep the floor. The floor and the web close their corner with a rip that runs up the web's
+/// whole side; the wall, set out by the thickness to its outer sharp, used to add a strip to the
+/// web past that rip's end, which the rip's cut never reached. The strip lay under the wall's
+/// bend, on the bend's end face, and the sew refused the two ("sew: ambiguous edge contact"). A
+/// floor 14.9 deep (shorter than the web) left the web set back past the rip and built. The web
+/// on the right edge has the rip at the other end of its free edge.
+///
+/// By hand: the corner's rip keeps each of the two walls (g/2)·√2 = 1.767767 off its mitre line,
+/// whose corner lies T = 2.5 past the base's edge (the outer sharps), so the web runs on
+/// T − (g/2)·√2 = 0.732233 below the base's bottom edge, and the wall's bend along its free edge
+/// is L = 81.732233 long. The wall adds its bend, a ring sector L·(π/2)·(R + T/2)·T, and its leg,
+/// 33.5 − (R + T) = 28.5 out from the bend, L·28.5·T: 85.976216·L = 7027.028087, whatever the
+/// floor reaches under it. The part has the same faces, edges and vertices with either floor,
+/// with the wall and without it, on either side.
+#[test]
+fn a_wall_on_a_web_mitred_to_a_floor_builds_whatever_the_floor_reaches_under_it() {
+    let (t, r, g) = (2.5, 2.5, 2.5);
+    let l = 81.0 + t - (g / 2.0) * 2.0_f64.sqrt();
+    let want = l * t * (FRAC_PI_2 * (r + t / 2.0) + (33.5 - (r + t)));
+    assert!((want - 7027.028087).abs() < 1e-5, "{want}");
+    for right in [false, true] {
+        let (deep, deep_counts, deep_bend) = floor_web_and_wall(92.0, right, true);
+        let (deep_without, deep_without_counts, _) = floor_web_and_wall(92.0, right, false);
+        let (shallow, shallow_counts, shallow_bend) = floor_web_and_wall(14.9, right, true);
+        let (shallow_without, shallow_without_counts, _) = floor_web_and_wall(14.9, right, false);
+        assert!((deep_bend - l).abs() < 1e-6 && (shallow_bend - l).abs() < 1e-6, "right {right}: {deep_bend} {shallow_bend} vs {l}");
+        // The measure follows the bends by facets.
+        let (added, added_shallow) = (deep - deep_without, shallow - shallow_without);
+        assert!(rel(added, want) < 1e-4, "right {right}: {added} vs {want}");
+        assert!(rel(added, added_shallow) < 1e-9, "right {right}: {added} vs {added_shallow}");
+        assert_eq!(deep_counts, shallow_counts, "right {right}");
+        assert_eq!(deep_without_counts, shallow_without_counts, "right {right}");
+    }
+}
+
 /// The bends' lengths in the flat pattern, in the order the bends were made.
 fn bend_lengths(s: &mut Session) -> Vec<f64> {
     flat(s)["bends"].as_array().cloned().unwrap_or_default().iter().map(|b| b["length"].as_f64().unwrap_or(f64::NAN)).collect()
@@ -8332,6 +8398,102 @@ fn edge_flange_material_outside_and_tangent_positions_start_the_bend_where_they_
     let saved = serde_json::to_value(s.doc.features.last().map(|f| f.kind.clone())).unwrap_or_default();
     assert_eq!(saved["position"], "inside");
     assert!((bbox(&mut s)["min"][1].as_f64().unwrap_or(f64::NAN)).abs() < 1e-6);
+}
+
+#[test]
+fn edge_flange_offset_moves_the_bend_out_past_its_position() {
+    // T = 2, R = 2, K = 0.4, height 20 from the outer sharp on the edge y = 0, as above. An
+    // offset d moves the bend d further out than the position starts it, and the base grows by
+    // that strip: the least y and the flat both move by d, and the volume by 100·d·T.
+    let (t, r, k) = (2.0, 2.0, 0.4);
+    for deg in [90.0f64, 120.0] {
+        let th = deg.to_radians();
+        let half = (th / 2.0).tan();
+        for (position, setback) in [("inside", (r + t) * half), ("outside", 0.0), ("material_outside", r * half), ("tangent", r + t)] {
+            let mut s = Session::default();
+            r2_base(&mut s);
+            run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": format!("{deg} deg"), "position": position}));
+            let plain = volume(&mut s);
+            for d in [3.0, -0.5] {
+                let what = format!("{deg}° {position} offset {d}");
+                let mut s = Session::default();
+                r2_base(&mut s);
+                run(
+                    &mut s,
+                    "sheet.flange",
+                    json!({"edges": [[50, 0, 2]], "height": 20, "angle": format!("{deg} deg"), "position": position, "offset": format!("{d} mm")}),
+                );
+                let least_y = bbox(&mut s)["min"][1].as_f64().unwrap_or(f64::NAN);
+                let reach = setback - d - (r + t);
+                assert!((least_y - reach).abs() < 1e-6, "{what}: least y {least_y}, want {reach}");
+                let length = flat(&mut s)["flat_size_mm"][1].as_f64().unwrap_or(f64::NAN);
+                let want = 60.0 - setback + d + th * (r + k * t) + 20.0 - (r + t) * half;
+                assert!((length - want).abs() < 1e-6, "{what}: flat {length}, want {want}");
+                assert!(rel(volume(&mut s), plain + 100.0 * d * t) < 1e-6, "{what}: volume {}, want {}", volume(&mut s), plain + 100.0 * d * t);
+                let saved = serde_json::to_value(s.doc.features.last().map(|f| f.kind.clone())).unwrap_or_default();
+                assert_eq!(saved["offset"], format!("{d} mm"), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn edge_flange_offset_past_the_bend_band_keeps_the_rim_names() {
+    let names = |offset: Option<&str>| {
+        let mut s = Session::default();
+        r2_base(&mut s);
+        let mut p = json!({"edges": [[50, 0, 2]], "height": 20, "position": "outside"});
+        if let Some(d) = offset {
+            p["offset"] = json!(d);
+        }
+        run(&mut s, "sheet.flange", p);
+        let state = s.model.state();
+        let mut names = solidcraft_doc::naming::face_names(&state.bodies[0]).as_ref().clone();
+        names.sort_unstable();
+        names
+    };
+    let plain = names(None);
+    assert!(plain.iter().all(|n| !n.contains("/?")), "{plain:?}");
+    for d in ["3 mm", "20 mm", "-6.5 mm"] {
+        assert_eq!(names(Some(d)), plain, "offset {d}");
+    }
+}
+
+#[test]
+fn edge_flange_offset_is_a_parameter_carries_down_a_chain_and_is_saved_only_when_given() {
+    let (t, r, k) = (2.0, 2.0, 0.4);
+    let ba = FRAC_PI_2 * (r + k * t);
+    // No offset: nothing saved, and the flat is the outside position's.
+    let mut s = Session::default();
+    r2_base(&mut s);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "position": "outside"}));
+    let saved = serde_json::to_value(s.doc.features.last().map(|f| f.kind.clone())).unwrap_or_default();
+    assert!(saved.get("offset").is_none(), "{saved}");
+    let plain = flat(&mut s)["flat_size_mm"][1].as_f64().unwrap_or(f64::NAN);
+    assert!((plain - (60.0 + ba + 16.0)).abs() < 1e-6, "{plain}");
+    // The offset is the feature's last input: changing it rebuilds the flange.
+    let mut s = Session::default();
+    r2_base(&mut s);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "position": "outside", "offset": "3 mm"}));
+    let names = s.doc.features.last().map(|f| f.param_names.clone()).unwrap_or_default();
+    let last = names.last().cloned().unwrap_or_default();
+    run(&mut s, "parameters.change", json!({"name": last, "expression": "5 mm"}));
+    let moved = flat(&mut s)["flat_size_mm"][1].as_f64().unwrap_or(f64::NAN);
+    assert!((moved - (plain + 5.0)).abs() < 1e-6, "{moved}");
+    // A chain: each further bend takes the first one's offset, on the far edge of the one before.
+    let mut s = Session::default();
+    r2_base(&mut s);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "position": "outside", "offset": "1 mm", "then": [{"height": 15}]}));
+    let kinds: Vec<Value> = s.doc.features.iter().rev().take(2).map(|f| serde_json::to_value(&f.kind).unwrap_or_default()).collect();
+    assert!(kinds.iter().all(|v| v["offset"] == "1 mm"), "{kinds:?}");
+    // Refusals leave the design as it was: a base flange takes no offset, and an offset is a length.
+    let mut s = Session::default();
+    r2_base(&mut s);
+    let features = s.doc.features.len();
+    let e = s.execute("sheet.flange", &json!({"sketch": "Base", "offset": "3 mm"})).unwrap_err().to_string();
+    assert!(e.contains("`offset` is only for edge flanges"), "{e}");
+    assert!(s.execute("sheet.flange", &json!({"edges": [[50, 0, 2]], "height": 20, "offset": "30 deg"})).is_err());
+    assert_eq!(s.doc.features.len(), features);
 }
 
 /// A new fold refuses a `fixed` point in a cut-out or past the outline, leaving the design
