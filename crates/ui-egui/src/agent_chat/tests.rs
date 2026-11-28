@@ -8608,3 +8608,76 @@ fn background_foreground_only_commands_and_screenshots_refuse_without_touching_a
         assert!(err.contains("no renderer is installed"), "unexpected ui.render error: {render_reply}");
     }
 }
+
+/// Revoking a plugin grant in Preferences while a background tab job is in flight must stay
+/// revoked when the job finishes (including pre-`apply_policy` refusals and `document.list`),
+/// while a successful `plugin.revoke` on a background tab removes only the revoked plugin id.
+#[test]
+fn background_tab_never_restores_revoked_plugin_grants_and_only_propagates_revoke() {
+    let (mut app, _script_a, ctx) = app_with_script();
+    let (tx_a, rx_a) = channel();
+    app.agent_chat.tools_rx = Some(rx_a);
+    app.preferences.ai_permissions = agents::Mode::All;
+
+    let grant = solidcraft_engine::plugin::Grants { command_groups: std::collections::BTreeSet::from(["file".to_owned()]), ..Default::default() };
+    app.preferences.plugin_grants.insert("sample".into(), grant.clone());
+    app.preferences.plugin_grants.insert("keeper".into(), grant);
+    app.session.plugin_state.grants.clone_from(&app.preferences.plugin_grants);
+
+    let (block_tx, block_rx) = std::sync::mpsc::channel::<()>();
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    app.preferences.agent_off_thread = true;
+    app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(block_rx)));
+
+    send(&mut app, &ctx, "build in background".into());
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+
+    // Queue an off-thread `Ahead` job plus pre-`apply_policy` requests (`document.list`,
+    // `engine.commands`, and a foreground-only refusal) on the background tab.
+    let ahead = ask(&tx_a, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert!(app.docs.background_mut().next().is_some_and(|slot| slot.jobs.chat_jobs.job.is_some()), "Ahead job should be in flight");
+
+    // Revoke `"sample"` in Preferences while the background tab still holds the stale grant map.
+    crate::prefs::set(&mut app, &json!({"plugin_grants": {"keeper": {"command_groups": ["file"]}}})).unwrap();
+    assert!(!app.preferences.plugin_grants.contains_key("sample"));
+    assert!(app.preferences.plugin_grants.contains_key("keeper"));
+
+    // Release the off-thread job and also run pre-`apply_policy` requests on the background tab.
+    drop(block_tx);
+    let list_reply = ask(&tx_a, "engine.execute", json!({"command": "document.list", "params": {}}));
+    let cmds_reply = ask(&tx_a, "engine.execute", json!({"command": "engine.commands", "params": {}}));
+    let refused_reply = ask(&tx_a, "engine.execute", json!({"command": "view.pick", "params": {}}));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut replies = [None, None, None, None];
+    while replies.iter().any(Option::is_none) && std::time::Instant::now() < deadline {
+        frame(&mut app);
+        app.poll_control_jobs(&ctx);
+        for (slot, rx) in replies.iter_mut().zip([&ahead, &list_reply, &cmds_reply, &refused_reply]) {
+            if slot.is_none()
+                && let Ok(v) = rx.try_recv()
+            {
+                *slot = Some(v);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(replies[0].as_ref().unwrap()["ok"], true, "{:?}", replies[0]);
+    assert_eq!(replies[1].as_ref().unwrap()["ok"], true, "{:?}", replies[1]);
+    assert_eq!(replies[2].as_ref().unwrap()["ok"], true, "{:?}", replies[2]);
+    assert_eq!(replies[3].as_ref().unwrap()["ok"], false, "{:?}", replies[3]);
+
+    // The revoke in Preferences must still hold across both Preferences and the active session.
+    assert!(!app.preferences.plugin_grants.contains_key("sample"), "stale background map must not restore revoked grant");
+    assert!(!app.session.plugin_state.grants.contains_key("sample"), "active session must not regain revoked grant");
+    assert!(app.preferences.plugin_grants.contains_key("keeper"), "unrelated grants must stay intact");
+
+    // A successful `plugin.revoke` on the background tab propagates as a removal of that id only.
+    let revoke = ask(&tx_a, "engine.execute", json!({"command": "plugin.revoke", "params": {"id": "keeper"}}));
+    frame(&mut app);
+    let revoke_reply = revoke.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(revoke_reply["ok"], true, "{revoke_reply}");
+    assert_eq!(revoke_reply["result"]["revoked"], true, "{revoke_reply}");
+    assert!(!app.preferences.plugin_grants.contains_key("keeper"), "background plugin.revoke must remove the revoked grant");
+    assert!(!app.session.plugin_state.grants.contains_key("keeper"));
+}

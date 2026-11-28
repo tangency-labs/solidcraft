@@ -1187,17 +1187,26 @@ impl SolveApp {
         &mut self,
         saved_events: Vec<crate::control::BackgroundSavedEvent>,
         saved_recent_paths: Vec<String>,
-        grants_changed: Option<std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>>,
+        revoked_plugins: Vec<String>,
     ) {
         if !saved_events.is_empty() || !saved_recent_paths.is_empty() {
             crate::control::post_background_saved(self, saved_events, saved_recent_paths);
         }
-        if let Some(grants) = grants_changed {
-            self.session.plugin_state.grants = grants;
-            if let Err(e) = crate::plugins::persist_grants(self) {
-                log::warn!("plugins: {e}");
+        if !revoked_plugins.is_empty() {
+            self.session.plugin_state.grants.clone_from(&self.preferences.plugin_grants);
+            let mut removed = false;
+            for id in &revoked_plugins {
+                removed |= self.session.plugin_state.grants.remove(id).is_some();
+                for slot in self.docs.background_mut() {
+                    slot.session.plugin_state.grants.remove(id);
+                }
             }
-            crate::plugin_slots::invalidate(self);
+            if removed {
+                if let Err(e) = crate::plugins::persist_grants(self) {
+                    log::warn!("plugins: {e}");
+                }
+                crate::plugin_slots::invalidate(self);
+            }
         }
     }
 
@@ -1216,7 +1225,7 @@ impl SolveApp {
         let persist_design_present = self.services.persist_design.is_some();
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
-        let (saved_events, saved_recent_paths, grants_changed) = {
+        let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
             let mut bg = crate::control::BackgroundContext {
                 preferences,
@@ -1235,7 +1244,7 @@ impl SolveApp {
                 inspection_versions: &mut plugins.inspection_versions,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
-                grants_changed: None,
+                revoked_plugins: Vec::new(),
             };
             for slot in docs.background_mut() {
                 if !slot.jobs.chat_jobs.answering.is_empty() {
@@ -1374,9 +1383,9 @@ impl SolveApp {
                 slot.session.model.keep(None);
                 let _ = job.req.reply.send(reply);
             }
-            (bg.saved_events, bg.saved_recent_paths, bg.grants_changed)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, grants_changed);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
         if need_repaint {
             ctx.request_repaint();
         } else if need_poll_repaint {
@@ -1404,7 +1413,7 @@ impl SolveApp {
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
-        let (saved_events, saved_recent_paths, grants_changed) = {
+        let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
             let mut bg = crate::control::BackgroundContext {
                 preferences,
@@ -1423,7 +1432,7 @@ impl SolveApp {
                 inspection_versions: &mut plugins.inspection_versions,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
-                grants_changed: None,
+                revoked_plugins: Vec::new(),
             };
             for slot in docs.background_mut() {
                 for _ in 0..PER_FRAME {
@@ -1464,9 +1473,9 @@ impl SolveApp {
                     let _ = req.reply.send(reply);
                 }
             }
-            (bg.saved_events, bg.saved_recent_paths, bg.grants_changed)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, grants_changed);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
         if need_repaint {
             ctx.request_repaint();
         }

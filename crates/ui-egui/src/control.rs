@@ -1950,7 +1950,7 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) inspection_versions: &'a mut std::collections::BTreeMap<(u64, String), usize>,
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
-    pub(crate) grants_changed: Option<std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants>>,
+    pub(crate) revoked_plugins: Vec<String>,
 }
 
 /// Publish save notifications and recent-file entries collected from background tabs.
@@ -2012,9 +2012,6 @@ pub(crate) fn handle_background_slot(slot: &mut crate::documents::DocSlot, bg: &
     });
     agent_chat.clear_model_changes();
     session.set_background_checks(background);
-    if bg.preferences.plugin_grants != session.plugin_state.grants {
-        bg.grants_changed = Some(session.plugin_state.grants.clone());
-    }
     reply
 }
 
@@ -2293,6 +2290,12 @@ fn execute_background(
                 && let Some(pid) = v.pointer("/manifest/id").and_then(Value::as_str)
             {
                 bg.inspection_versions.insert((session.uid, pid.to_owned()), crate::control_job::next_plugin_inspection());
+            }
+            if id.eq_ignore_ascii_case("plugin.revoke")
+                && v.get("revoked").and_then(Value::as_bool) == Some(true)
+                && let Some(pid) = v.get("id").and_then(Value::as_str)
+            {
+                bg.revoked_plugins.push(pid.to_owned());
             }
             if matches!(id, "file.save" | "file.save_as") {
                 let disk = session.disk.as_ref().map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
