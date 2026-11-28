@@ -17,8 +17,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{DIBSECTION, DeleteObject, GetObjectW, HBITMAP, HGDIOBJ};
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, CoInitializeEx, IClassFactory, IStream, LOCKTYPE, STATFLAG, STATSTG, STGC, STGM_READ, STREAM_SEEK, STREAM_SEEK_CUR,
-    STREAM_SEEK_END, STREAM_SEEK_SET,
+    COINIT_APARTMENTTHREADED, CoInitializeEx, IAgileObject, IClassFactory, IStream, LOCKTYPE, STATFLAG, STATSTG, STGC, STGM_READ, STREAM_SEEK,
+    STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithStream;
@@ -428,4 +428,17 @@ fn the_factory_and_the_handler_answer_only_their_own_interfaces() {
     assert_eq!(provider.cast::<IClassFactory>().map(|_| ()).map_err(|e| e.code()), Err(E_NOINTERFACE));
     drop((provider, factory));
     assert_eq!(can_unload(), S_OK, "nothing is left alive");
+}
+
+#[test]
+fn the_provider_is_apartment_bound_not_agile() {
+    let _serial = serial();
+    let factory = factory();
+    let provider: IThumbnailProvider = unsafe { factory.CreateInstance(None) }.unwrap();
+    assert_eq!(provider.cast::<IAgileObject>().map(|_| ()).map_err(|e| e.code()), Err(E_NOINTERFACE));
+    // IID_IMarshal, queried raw: its Rust type sits behind a windows feature this crate does not enable.
+    let marshal = GUID::from_u128(0x0000_0003_0000_0000_c000_0000_0000_0046);
+    let mut out = std::ptr::null_mut();
+    assert_eq!(unsafe { provider.query(&marshal, &mut out) }, E_NOINTERFACE);
+    assert!(out.is_null());
 }
