@@ -15,6 +15,7 @@ mod i18n;
 mod icons;
 mod kernel_cases;
 mod kernel_corpus;
+mod kernel_coupling;
 mod kernel_ladder;
 mod known_failing;
 mod layers;
@@ -49,7 +50,9 @@ commands:
   ui-containers   enforce the universal container for all UI hosts and the kit's tooltips
   layers          enforce the crate dependency layering (plan/architecture.md §3)
                   and the per-crate count of paths into solidcore internals (xtask/solidcore-paths.txt);
-                  `layers --paths [crate]` lists those paths
+                  `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet
+                  (xtask/kernel-coupling.txt): app crates' solidcore dependencies and references only fall;
+                  `layers --kernel-coupling-shrink` lowers its lines to today's counts
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
@@ -191,6 +194,8 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("layers") => match rest.first() {
             Some(&"--paths") => cmd_solidcore_paths(rest.get(1).copied()),
+            Some(&"--kernel-coupling-shrink") => cmd_kernel_coupling(true),
+            Some(&"--kernel-coupling-print") => cmd_kernel_coupling(false),
             _ => cmd_layers(),
         },
         Some("shared") => shared::run(&root()),
@@ -352,17 +357,38 @@ fn cmd_layers() -> Result<(), String> {
     let adapter = std::fs::read_to_string(root().join(layers::ADAPTER_LIST)).map_err(|e| format!("{}: {e}", layers::ADAPTER_LIST))?;
     violations.extend(layers::adapter_check(&crates, &adapter));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
-    let paths = solidcore_paths::counts(&solidcore_paths::scan(
-        &root(),
-        &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?),
-        &layers::parse_public(&layers::read_public(&root())?),
-    )?);
+    // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
+    // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
+    let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
+    let public = layers::parse_public(&layers::read_public(&root())?);
+    let paths: std::collections::BTreeMap<String, usize> = all
+        .iter()
+        .map(|(c, sites)| (c.clone(), sites.iter().filter(|s| !solidcore_paths::is_public(&s.path, &public)).count()))
+        .filter(|(_, n)| *n > 0)
+        .collect();
     let baseline = std::fs::read_to_string(root().join(solidcore_paths::BASELINE)).map_err(|e| format!("{}: {e}", solidcore_paths::BASELINE))?;
     println!("\nPaths into solidcore internals, by crate ({}):", solidcore_paths::BASELINE);
     for (c, n) in &paths {
         println!("  {c:<26} {n}");
     }
     violations.extend(solidcore_paths::check(&paths, &baseline));
+    let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
+    let allowlist = std::fs::read_to_string(root().join(kernel_coupling::ALLOWLIST)).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
+    let verdict = kernel_coupling::check(&coupling, &allowlist);
+    println!(
+        "\nApp crates' coupling to solidcore ({}): {} direct dependencies, {} references in {} crates",
+        kernel_coupling::ALLOWLIST,
+        coupling.deps.len(),
+        coupling.refs.values().sum::<usize>(),
+        coupling.refs.len()
+    );
+    if !verdict.shrunk.is_empty() {
+        println!("update the allowlist: the coupling fell, so lower {} (`cargo xtask layers --kernel-coupling-shrink`):", kernel_coupling::ALLOWLIST);
+        for s in &verdict.shrunk {
+            println!("  - {s}");
+        }
+    }
+    violations.extend(verdict.errors);
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering or solidcore seam violations.", crates.len());
@@ -374,6 +400,29 @@ fn cmd_layers() -> Result<(), String> {
         }
         Err(format!("{} layering violation(s)", violations.len()))
     }
+}
+
+/// `cargo xtask layers --kernel-coupling-shrink`: lower xtask/kernel-coupling.txt to today's
+/// coupling (never adds or raises a line). `--kernel-coupling-print`: print today's coupling in the
+/// allowlist's format, without writing.
+fn cmd_kernel_coupling(write: bool) -> Result<(), String> {
+    let crates = layers::from_metadata(&metadata()?, Some(&root()))?;
+    let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
+    let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
+    if !write {
+        print!("{}", kernel_coupling::render(&now));
+        return Ok(());
+    }
+    let path = root().join(kernel_coupling::ALLOWLIST);
+    let old = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
+    let new = kernel_coupling::shrink(&now, &old);
+    if new == old {
+        println!("{} is already at today's coupling", kernel_coupling::ALLOWLIST);
+    } else {
+        std::fs::write(&path, new).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
+        println!("lowered {}", kernel_coupling::ALLOWLIST);
+    }
+    Ok(())
 }
 
 /// `cargo xtask layers --paths [crate path]`: every path into solidcore internals the layers check

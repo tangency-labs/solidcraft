@@ -52,7 +52,7 @@ pub fn solidcore_idents(manifests: &[(String, String)]) -> Vec<String> {
 /// Whether a full path (`solidcore::eval::plan`) is public. A public-list entry is a crate name
 /// (`solidcore-ops`, matching every path into that crate) or a module path (`solidcore::foo`,
 /// matching that module and everything under it).
-fn is_public(path: &str, public: &[String]) -> bool {
+pub fn is_public(path: &str, public: &[String]) -> bool {
     let krate = path.split("::").next().unwrap_or(path).replace('_', "-");
     public.iter().any(|p| if p.contains("::") { path == p || path.starts_with(&format!("{p}::")) } else { *p == krate })
 }

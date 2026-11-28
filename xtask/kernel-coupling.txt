@@ -1,0 +1,40 @@
+# The kernel-coupling ratchet: what each app crate uses of solidcore today. The goal is that
+# SolidCraft builds and runs with solidcore removed: app crates reach a kernel only through
+# crates/kernel-api (docs/design/kernel-layer.md §3). App crates are every crate outside solidcore/,
+# crates/kernel-api and the solidcore adapter (crates/kernel, crates/smlib). Lines:
+#   dep <crate path> <solidcore crate>   a direct Cargo.toml dependency, of any kind
+#   refs <crate path> <count>            paths into solidcore* crates in its code, public or not
+# `cargo xtask layers` (xtask/src/kernel_coupling.rs) fails on a dependency not listed here and on
+# a count above its line. The list only shrinks: when your change removes coupling, the check
+# prints "update the allowlist", and `cargo xtask layers --kernel-coupling-shrink` lowers the lines
+# for you. Never add or raise a line.
+dep apps/solidcraft-cli solidcore-record
+dep crates/develop solidcore-record
+dep crates/doc solidcore-record
+dep crates/dynamics solidcore-record
+dep crates/engine solidcore-record
+dep crates/geom solidcore-record
+dep crates/geom solidcore-tess
+dep crates/gpu solidcore-record
+dep crates/io solidcore-record
+dep crates/render solidcore-record
+dep crates/sketch solidcore-record
+dep crates/ui-egui solidcore-record
+dep crates/viewport solidcore-record
+dep crates/viewport solidcore-tess
+dep crates/viewport-gpu solidcore-record
+dep crates/viewport-gpu solidcore-tess
+refs apps/solidcraft-cli 20
+refs crates/develop 33
+refs crates/doc 673
+refs crates/dynamics 5
+refs crates/engine 1258
+refs crates/geom 181
+refs crates/gpu 21
+refs crates/io 185
+refs crates/render 89
+refs crates/sketch 153
+refs crates/ui-egui 734
+refs crates/viewport 17
+refs crates/viewport-gpu 59
+refs tools/bench/tess 2
