@@ -884,6 +884,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     // A value that is no boolean stays in the options, for the engine's own check of them.
     let new_tab =
         id == "doc.open" && matches!(options.get("new_tab"), Some(serde_json::Value::Bool(_))) && options.remove("new_tab") == Some(json!(true));
+    let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session).then(|| app.docs.active_tab());
     let request = Request {
         path: path.into(),
         kind,
@@ -898,7 +899,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         param_check,
         note: None,
         serial: crate::operations::serial(),
-        tab: None,
+        tab,
         tries: 0,
         new_tab_at,
         auto_verify: false,
@@ -1761,6 +1762,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
         return Land::Gone;
     }
     match r.request.kind {
+        Kind::Open if r.request.chat_turn.is_some() && r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) => Land::Wait,
         Kind::Open | Kind::Recover { .. } if quiet(app, r) => Land::Now,
         Kind::Open | Kind::Recover { .. } => Land::Behind,
         _ if r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) || !quiet(app, r) => Land::Wait,

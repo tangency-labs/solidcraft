@@ -2316,11 +2316,14 @@ pub fn apply_new_design(app: &mut SolveApp) {
 /// ([`template::is_assembly`]), in the preferred projection and the interface font when that is a
 /// family (drawings name fonts by family, never a file), unless it names them. A template it names
 /// keeps its own projection and font.
-pub fn new_drawing_params(app: &SolveApp, mut params: Value) -> Value {
+pub fn new_drawing_params(app: &SolveApp, params: Value) -> Value {
+    new_drawing_params_for(&app.session.doc, &app.preferences, params)
+}
+
+pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: &Prefs, mut params: Value) -> Value {
     let Some(given) = params.as_object_mut() else { return params };
     if !given.contains_key("template") {
-        let p = &app.preferences;
-        let chosen = if template::is_assembly(&app.session.doc) { &p.assembly_drawing_template } else { &p.part_drawing_template };
+        let chosen = if template::is_assembly(doc) { &p.assembly_drawing_template } else { &p.part_drawing_template };
         given.insert("template".into(), json!(chosen));
         given.entry("projection").or_insert_with(|| json!(p.default_projection));
         let font = p.ui_font.trim();
