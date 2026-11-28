@@ -5498,21 +5498,39 @@ fn a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyo
         let want = input + 100.0 * area + k * moment;
         let v = b.volume(1e-12).unwrap();
         assert!(rel(v, want) < 1e-11, "{name}: {v} {want}");
+        // the rails' distance from E on either face: t, or the chamfer's 2
+        let foot = match kind {
+            Blend::Round => size * (th / 2.0).tan(),
+            _ => size,
+        };
+        let (out, up) = (foot * th.sin(), foot * th.cos());
         let (kn, brep) = kernel_copy(&b);
-        let mut blends = 0;
+        let near = |a: Vec3, p: [f64; 3]| (a - Vec3::new(p[0], p[1], p[2])).length() < 1e-9;
+        let (mut blends, mut box_end, mut taper_end) = (0, 0, 0);
         for &f in brep.face_list() {
+            let bb = face_bounding_box(&kn, &brep, f, true).unwrap();
+            let (lo, hi) = (bb.min(), bb.max());
             match brep.face(f).unwrap().surface.as_ref().unwrap().kind() {
-                SurfaceKind::Plane(_) => {}
+                SurfaceKind::Plane(_) => {
+                    // the box's end x = 50 grown over the cap, out to the rail on the block
+                    if near(lo, [50.0, -25.0 - out, 0.0]) && near(hi, [50.0, 25.0, 10.0 + up]) {
+                        box_end += 1;
+                    }
+                    // the block's tapered end grown down over the cap to the rail on the box
+                    let from = [-50.0 - d, -25.0 - d, 10.0 - foot];
+                    if near(lo, from) && near(hi, [-50.0 + foot * k, 25.0 + d, 20.0]) {
+                        taper_end += 1;
+                    }
+                }
                 SurfaceKind::Cone(c) if kind == Blend::Round => {
                     assert!(c.is_cylinder(), "{name}: the round on a cone");
                     // from the tapered end's reach past x = -50 to the box's end, from the
                     // rail on the box's side to the rail on the block's
-                    let t = size * (th / 2.0).tan();
-                    let lo = Vec3::new(-50.0 - t * th.sin(), -25.0 - t * th.sin(), 10.0 - t);
-                    let hi = Vec3::new(50.0, -25.0, 10.0 + t * th.cos());
-                    let bb = face_bounding_box(&kn, &brep, f, true).unwrap();
-                    assert!((bb.min() - lo).length() < 1e-9, "{name}: {bb:?}");
-                    assert!((bb.max() - hi).length() < 1e-9, "{name}: {bb:?}");
+                    assert!(
+                        near(lo, [-50.0 - out, -25.0 - out, 10.0 - foot]),
+                        "{name}: {bb:?}"
+                    );
+                    assert!(near(hi, [50.0, -25.0, 10.0 + up]), "{name}: {bb:?}");
                     blends += 1;
                 }
                 _ => panic!(
@@ -5522,6 +5540,7 @@ fn a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyo
             }
         }
         assert_eq!(blends, usize::from(kind == Blend::Round), "{name}");
+        assert_eq!((box_end, taper_end), (1, 1), "{name}");
     }
     // the two long edges, each its own round as above; the short edge x = 50, of length 50
     let (area, moment) = round(2.0);
