@@ -25,6 +25,7 @@
 use crate::curve::curve::Curve;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::nurbs::b_spline_curve::Tessellation;
 use crate::query::api_queries::brep_bounding_box;
 use crate::topology::brep::p1 as brep1;
@@ -402,7 +403,7 @@ fn drop_repeats(r: Ring) -> Ring {
 }
 
 fn near(a: P2, b: P2, tol: f64) -> bool {
-    (a[0] - b[0]).hypot(a[1] - b[1]) <= tol
+    det::hypot(a[0] - b[0], a[1] - b[1]) <= tol
 }
 
 /// How close (mm) the ends and middles of two polylines of one face must be for them to be
@@ -475,7 +476,7 @@ fn chain(mut pieces: Vec<Ring>, tol: f64) -> Result<Vec<Ring>, f64> {
             continue;
         };
         if !near(start, end, tol) {
-            return Err((start[0] - end[0]).hypot(start[1] - end[1]));
+            return Err(det::hypot(start[0] - end[0], start[1] - end[1]));
         }
         cur.pop();
         if cur.len() >= 3 {
@@ -487,7 +488,7 @@ fn chain(mut pieces: Vec<Ring>, tol: f64) -> Result<Vec<Ring>, f64> {
 
 /// The free polyline whose start (or end, `true`) is nearest to `p`, within `tol`.
 fn nearest_end(pieces: &[Ring], p: P2, tol: f64) -> Option<(usize, bool)> {
-    let d = |q: Option<&P2>| q.map_or(f64::INFINITY, |q| (q[0] - p[0]).hypot(q[1] - p[1]));
+    let d = |q: Option<&P2>| q.map_or(f64::INFINITY, |q| det::hypot(q[0] - p[0], q[1] - p[1]));
     let mut best: Option<(f64, usize, bool)> = None;
     for (i, r) in pieces.iter().enumerate() {
         for (dist, rev) in [(d(r.first()), false), (d(r.last()), true)] {
@@ -896,7 +897,7 @@ mod tests {
     /// The farthest the points of `ring` and the middles of its sides are from the circle of
     /// radius `r` about `c`.
     fn off_circle(ring: &Ring, c: P2, r: f64) -> f64 {
-        let off = |p: P2| ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs();
+        let off = |p: P2| (det::hypot(p[0] - c[0], p[1] - c[1]) - r).abs();
         ring.iter()
             .zip(ring.iter().cycle().skip(1))
             .map(|(a, b)| off(*a).max(off([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0])))
@@ -965,8 +966,8 @@ mod tests {
     /// distance from (x, z) is at least the distance to the curve.
     fn onto_spiric(mut x: f64, mut z: f64) -> (f64, f64) {
         for _ in 0..8 {
-            let rho = x.hypot(30.0);
-            let s = (rho - 40.0).hypot(z - 20.0);
+            let rho = det::hypot(x, 30.0);
+            let s = det::hypot(rho - 40.0, z - 20.0);
             let g = ((rho - 40.0) / s * x / rho, (z - 20.0) / s);
             let step = (s - 15.0) / (g.0 * g.0 + g.1 * g.1);
             x -= step * g.0;
@@ -983,7 +984,7 @@ mod tests {
         } else {
             0.0
         };
-        (p[0] - a[0] - t * d[0]).hypot(p[1] - a[1] - t * d[1])
+        det::hypot(p[0] - a[0] - t * d[0], p[1] - a[1] - t * d[1])
     }
 
     #[test]
@@ -1004,7 +1005,7 @@ mod tests {
                 for t in [0.0, 0.25, 0.5, 0.75] {
                     let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
                     let (x, z) = onto_spiric(p[0], p[1]);
-                    worst = worst.max((p[0] - x).hypot(p[1] - z));
+                    worst = worst.max(det::hypot(p[0] - x, p[1] - z));
                 }
             }
             assert!(
@@ -1012,13 +1013,16 @@ mod tests {
                 "chord {chord}: the outline is {worst} off the curve"
             );
             // and every point of the exact curve lies within the chord of the outline
-            let t0 = (-10.0_f64 / 15.0).acos();
+            let t0 = det::acos(-10.0_f64 / 15.0);
             let mut missed: f64 = 0.0;
             for i in 0..=2000 {
                 let t = -t0 + 2.0 * t0 * f64::from(i) / 2000.0;
-                let rho = 40.0 + 15.0 * t.cos();
+                let rho = 40.0 + 15.0 * det::cos(t);
                 let x = (rho * rho - 900.0).max(0.0).sqrt();
-                for p in [[x, 20.0 + 15.0 * t.sin()], [-x, 20.0 + 15.0 * t.sin()]] {
+                for p in [
+                    [x, 20.0 + 15.0 * det::sin(t)],
+                    [-x, 20.0 + 15.0 * det::sin(t)],
+                ] {
                     let near = ring
                         .iter()
                         .zip(ring.iter().cycle().skip(1))
@@ -1050,7 +1054,7 @@ mod tests {
                 let fine = sample_curve(&k, c, 1e-5).unwrap();
                 for q in &fine.points {
                     let (x, z) = onto_spiric(q.x, q.z);
-                    worst = worst.max((q.x - x).hypot(q.z - z));
+                    worst = worst.max(det::hypot(q.x - x, q.z - z));
                 }
             }
             assert!(
@@ -1067,7 +1071,7 @@ mod tests {
             (0..=8)
                 .map(|i| {
                     let t = f64::from(i) * PI / 8.0;
-                    [r * t.cos(), r * t.sin()]
+                    [r * det::cos(t), r * det::sin(t)]
                 })
                 .collect()
         };
@@ -1212,7 +1216,7 @@ mod tests {
         assert_eq!(res.parts.len(), 10, "{:?}", res.warnings);
         // the layer at height h is the disc of radius sqrt(15^2 - (h - 15)^2)
         for (p, z) in res.parts.iter().zip(&at) {
-            let want = PI * (225.0 - (z - 15.0).powi(2));
+            let want = PI * (225.0 - det::powi(z - 15.0, 2));
             let a = region::shape_area(&p.shape);
             assert!(close(a, want, disc_slack(15.0)), "z = {z}: {a} want {want}");
         }
