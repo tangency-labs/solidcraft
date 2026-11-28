@@ -108,7 +108,11 @@ they are child nodes (`option`, `tab`), which keeps every form a plain tree.
 
 Plugin authors, and the people reviewing a plugin, read and write panels by hand. What they see in
 the docs and in a package is a **KDL** layout file (`layouts/<panel>.kdl`). KDL is a small,
-documented node language ([kdl.dev](https://kdl.dev), spec 2.0) whose shape is our tree:
+documented node language ([kdl.dev](https://kdl.dev), spec 2.0) whose shape is our tree.
+
+**The manifest stays JSON.** `plugin.json` (metadata, permissions, capabilities, entries and their
+input schemas) is unchanged by this note. The readable form is only for the panel layouts authors
+write by hand; a manifest names a `.kdl` layout file the way #23337 names a JSON one.
 
 | KDL | Tree |
 |---|---|
