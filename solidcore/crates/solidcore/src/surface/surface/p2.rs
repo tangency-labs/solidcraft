@@ -10213,12 +10213,12 @@ mod order_dependence_tests {
         s
     }
 
-    /// The surface of revolution of the line x = 12 from z = -5 to 5 about the z axis.
-    fn revolved_line(k: &Kernel) -> Surface {
+    /// The surface of revolution of the line x = `x` from z = -5 to 5 about the z axis.
+    fn revolved_line(k: &Kernel, x: f64) -> Surface {
         let line = NurbCurve::new(
             vec![
-                CPoint::new(12.0, 0.0, -5.0, 1.0),
-                CPoint::new(12.0, 0.0, 5.0, 1.0),
+                CPoint::new(x, 0.0, -5.0, 1.0),
+                CPoint::new(x, 0.0, 5.0, 1.0),
             ],
             1,
             vec![0.0, 0.0, 1.0, 1.0],
@@ -10267,6 +10267,18 @@ mod order_dependence_tests {
         b: &Surface,
         want: &[(f64, f64)],
     ) -> Vec<String> {
+        typed_circle_failures(k, what, a, b, want, TsectCurveType::Crossing)
+    }
+
+    /// [`circle_failures`] with each circle of type `ty`.
+    fn typed_circle_failures(
+        k: &Kernel,
+        what: &str,
+        a: &Surface,
+        b: &Surface,
+        want: &[(f64, f64)],
+        ty: TsectCurveType,
+    ) -> Vec<String> {
         let mut failures = Vec::new();
         let (da, db) = (
             a.natural_uv_domain_with_nurb(k).unwrap(),
@@ -10292,7 +10304,7 @@ mod order_dependence_tests {
                 failures.push(format!("{what}, {order} order: analytic circles {kinds:?}"));
                 continue;
             }
-            if out.curve_types != vec![TsectCurveType::Crossing; want.len()] {
+            if out.curve_types != vec![ty; want.len()] {
                 failures.push(format!("{what}, {order} order: {:?}", out.curve_types));
             }
             let mut curves = points(k, out);
@@ -10358,7 +10370,7 @@ mod order_dependence_tests {
             &k,
             "torus/revolved line",
             &torus(&k),
-            &revolved_line(&k),
+            &revolved_line(&k, 12.0),
             &[(-s5, 12.0), (s5, 12.0)],
         ));
         // and rho = 10 + z: 2z² = 9
@@ -10380,6 +10392,41 @@ mod order_dependence_tests {
             &sphere(&k, 10.0),
             &[(-z, rho), (z, rho)],
         ));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A sphere and a cylinder of its radius about one axis touch along the sphere's
+    /// equator, and the torus touches the cylinders rho = 13 and rho = 7 and the revolved
+    /// line x = 13 along its outer and inner equators: each pair meets in one circle at
+    /// z = 0, typed `Tangent`, the same in either order.
+    #[test]
+    fn coaxial_tangent_pairs_give_one_tangent_circle_in_either_order() {
+        let k = Kernel::default();
+        let mut failures = Vec::new();
+        // x² + y² + z² = 25 and rho = 5: z² = 0
+        failures.extend(typed_circle_failures(
+            &k,
+            "sphere/cylinder of its radius",
+            &sphere(&k, 5.0),
+            &cylinder(&k, 5.0),
+            &[(0.0, 5.0)],
+            TsectCurveType::Tangent,
+        ));
+        // (rho - 10)² + z² = 9 and rho = 10 ± 3: z² = 0
+        for (what, other, rho) in [
+            ("torus/cylinder outside", cylinder(&k, 13.0), 13.0),
+            ("torus/cylinder inside", cylinder(&k, 7.0), 7.0),
+            ("torus/revolved line outside", revolved_line(&k, 13.0), 13.0),
+        ] {
+            failures.extend(typed_circle_failures(
+                &k,
+                what,
+                &torus(&k),
+                &other,
+                &[(0.0, rho)],
+                TsectCurveType::Tangent,
+            ));
+        }
         assert!(failures.is_empty(), "{failures:#?}");
     }
 }
