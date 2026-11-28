@@ -14070,12 +14070,23 @@ fn feature_tools_with_constructor(
             // it (the pick snaps onto the wall) takes that face, as the plain To does: its surface is the
             // one carried on, not the wall's.
             let (to_face, to_end_face) = match (to_face, extent.to) {
-                (Some(face), Some(p)) if extent.extend_to_face => match edge_pick(&tst, face, p.0, n)? {
+                (Some(face), Some(p)) if extent.extend_to_face => match edge_pick(&tst, face, p.0, n, Some(pick_reach(&tst, face)))? {
                     EdgePick::Face(end) => (Some((face.0, end)), Some((face.0, end))),
                     EdgePick::NotEdge | EdgePick::Both => (to_face, to_end_face),
                 },
                 _ => (to_face, to_end_face),
             };
+            // The plain To does as well: a pick on the edge between a wall the extrusion runs along and a
+            // face that can end it takes that face, by the pick's own reach ([`pick_reach`]), unless the
+            // design was built when the pick was moved off the edge.
+            let mut to_end_face = to_end_face;
+            if let (Some(face), Some(p)) = (to_end_face, extent.to)
+                && !extent.pick_clamped
+                && runs_along(&tst, face, n)
+                && let EdgePick::Face(end) = edge_pick(&tst, face, p.0, n, Some(pick_reach(&tst, face)))?
+            {
+                to_end_face = Some((face.0, end));
+            }
             // The body the extent runs to: a Join to it joins that body too (#6424), unless the
             // design was built before it did (#8151).
             to_body.extend(to_face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone()));
@@ -14348,7 +14359,7 @@ fn feature_tools_with_constructor(
                 }
                 // To a curved face (the first side's end): that side runs past the face, as a
                 // one-sided taper does, and is cut back to it before the sides are joined.
-                let target = curved.and_then(|bi| tst.bodies.get(bi)).zip(to_face).zip(extent.to);
+                let target = curved.and_then(|bi| tst.bodies.get(bi)).zip(to_end_face).zip(extent.to);
                 let b = match target {
                     Some(((tb, (_, fi)), p)) if b != 0.0 => {
                         b.signum() * tapered_reach(&ss, &regions, (tb, fi, p.0, to_offset), base, b.signum(), b.abs(), taper, extent.corner)?
@@ -14475,7 +14486,7 @@ fn feature_tools_with_constructor(
                         None => 0.0,
                     };
                 // To a curved face the tool runs past the face and is cut back to it once built.
-                let target = curved.and_then(|bi| tst.bodies.get(bi)).zip(to_face).zip(extent.to);
+                let target = curved.and_then(|bi| tst.bodies.get(bi)).zip(to_end_face).zip(extent.to);
                 let len = match target {
                     Some(((tb, (_, fi)), p)) => tapered_reach(&ss, &regions, (tb, fi, p.0, to_offset), base, sign, len, taper, extent.corner)?,
                     None => len,
@@ -14700,7 +14711,7 @@ fn feature_tools_with_constructor(
                 tools = join_apart_tools(tools)?;
             }
             if let Some(tb) = curved.and_then(|bi| tst.bodies.get(bi))
-                && let Some((_, fi)) = to_face
+                && let Some((_, fi)) = to_end_face
                 && let Some(p) = extent.to
             {
                 let start = if hi > 0.0 { lo + off } else { hi + off };
@@ -17951,6 +17962,9 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             // wall. A point named after a face square to the extrusion follows that face.
             Some(hit)
                 if normal.is_some_and(|d| plane_along(&fst, (hit.body, hit.face), d) && on_edge_without_cap(&fst, (hit.body, hit.face), *p, d)) => {}
+            // An extrude's To or From pick that lies on its face stays where it was made, not moved clear of
+            // the face's edges, unless the design was built when it was.
+            Some(hit) if hit.on_point && matches!(&f.kind, FeatureKind::Extrude { extent, .. } if !extent.pick_clamped) => {}
             Some(hit) => {
                 if let Some(note) = hit.note(n) {
                     notes.push(note);
@@ -19868,6 +19882,38 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
     near.len() > 1 && normals.iter().any(|fnrm| fnrm.dot(n).abs() < 1e-6) && !normals.iter().any(|fnrm| fnrm.cross(n).len() < 1e-6)
 }
 
+/// The unit normal of `surface` at the point of it nearest `p`, up to its sign (which side of the solid it
+/// faces is not read): `None` for a point on its axis or centre, where it has none.
+fn surface_normal_at(surface: &kernel::FaceSurface, p: Vec3) -> Option<Vec3> {
+    use kernel::FaceSurface as S;
+    let radial = |origin: Vec3, axis: Vec3| {
+        let a = axis.normalized()?;
+        let w = p - origin;
+        (w - a * w.dot(a)).normalized()
+    };
+    match surface {
+        S::Plane { normal, .. } => normal.vec().normalized(),
+        S::Cylinder { origin, axis, .. } => radial(*origin, axis.vec()),
+        S::Cone { apex, axis, half_angle } => {
+            let a = axis.vec().normalized()?;
+            let (s, c) = half_angle.sin_cos();
+            (radial(*apex, a)? * c - a * s).normalized()
+        }
+        S::Sphere { center, .. } => (p - *center).normalized(),
+        S::Torus { center, axis, major, .. } => {
+            let a = axis.vec().normalized()?;
+            let ring = *center + radial(*center, a)? * *major;
+            (p - ring).normalized()
+        }
+    }
+}
+
+/// How near an edge a pick lies for it to be on it: the body's own tolerance, ten times. A pick is exact
+/// (it is kept where it was made, `Extent::pick_clamped`), so near is not on.
+fn pick_reach(st: &ModelState, face: (usize, usize)) -> f64 {
+    st.bodies.get(face.0).map_or(0.0, |b| 10.0 * b.body.record().tolerance.max(1e-7))
+}
+
 /// What a To pick on or near an edge between faces stands for.
 enum EdgePick {
     /// Not an edge pick: the face the pick resolved to stands.
@@ -19885,7 +19931,7 @@ enum EdgePick {
 /// and clearly nearer than any edge between other faces (a pick midway between two edges is none of them).
 /// Of the faces at that edge, the one the extrusion does not run along ends the cut; two flat faces at an
 /// angle that both can, a ridge or a valley, are [`EdgePick::Both`].
-fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> Result<EdgePick> {
+fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3, reach: Option<f64>) -> Result<EdgePick> {
     let Some(b) = st.bodies.get(face.0) else { return Ok(EdgePick::NotEdge) };
     if b.body.is_mesh() {
         return Ok(EdgePick::NotEdge);
@@ -19895,7 +19941,7 @@ fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> Result<
         record.edges.get(e).map(|e| e.uses.iter().map(|u| u.face as usize).collect()).unwrap_or_default()
     };
     let Some((d, e)) = kernel::comb_edge_near(&b.body, p)? else { return Ok(EdgePick::NotEdge) };
-    if d > crate::appearance::pick_tolerance(b) {
+    if d > crate::appearance::pick_tolerance(b).min(reach.unwrap_or(f64::INFINITY)) {
         return Ok(EdgePick::NotEdge);
     }
     let mut at = faces_of(e);
@@ -19919,16 +19965,17 @@ fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> Result<
         [only] => Ok(EdgePick::Face(*only)),
         [] => Ok(EdgePick::NotEdge),
         many => {
-            let normals: Vec<Vec3> = many
-                .iter()
-                .filter_map(|f| match kernel::face_surface(&b.body, *f) {
-                    Some(kernel::FaceSurface::Plane { normal, .. }) => Some(normal.vec()),
-                    _ => None,
+            // Faces that meet smoothly at the pick (their normals there parallel) are one surface; any two
+            // that do not, a ridge, a valley or two cones of different slope, leave no face to choose.
+            let normals: Vec<Option<Vec3>> =
+                many.iter().map(|f| kernel::face_surface(&b.body, *f).and_then(|surface| surface_normal_at(&surface, p))).collect();
+            let smooth = normals.iter().enumerate().all(|(i, a)| {
+                normals.iter().skip(i + 1).all(|c| match (a, c) {
+                    (Some(a), Some(c)) => a.cross(*c).len() < 1e-3,
+                    _ => false,
                 })
-                .collect();
-            let angled =
-                normals.len() == many.len() && normals.iter().enumerate().any(|(i, a)| normals.iter().skip(i + 1).any(|c| a.cross(*c).len() > 1e-6));
-            Ok(if angled { EdgePick::Both } else { EdgePick::NotEdge })
+            });
+            Ok(if smooth { EdgePick::NotEdge } else { EdgePick::Both })
         }
     }
 }

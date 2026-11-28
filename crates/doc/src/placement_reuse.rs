@@ -138,6 +138,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 corner: _,
                 to_body_apart: _,
                 from_level: _,
+                pick_clamped: _,
                 picked_placements: _,
                 one_sided_direction: _,
                 to_ref: _,
