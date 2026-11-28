@@ -11,7 +11,7 @@ use super::near::{sweeps, NearEdge};
 use super::rows::plan_rows_zoned;
 use super::spans::{clean_ends, row_spans, row_zone};
 use super::{HingeSlot, LivingHingeError, LivingHingePlan, LivingHingeSpec, CHORD, GRAZE, ON_EDGE};
-use crate::math::Vec2;
+use crate::math::{det, Vec2};
 use crate::prism::profile::{Loop2, Region2, Seg2};
 
 /// The box of `loops` in the frame; an arc counts its ends and the points where it is furthest
@@ -41,7 +41,12 @@ pub fn frame_box(loops: &[Vec<NearEdge>]) -> FrameBox {
                 start,
                 sweep,
             } => {
-                let at = |a: f64| (center.0 + radius * a.cos(), center.1 + radius * a.sin());
+                let at = |a: f64| {
+                    (
+                        center.0 + radius * det::cos(a),
+                        center.1 + radius * det::sin(a),
+                    )
+                };
                 add(at(start));
                 add(at(start + sweep));
                 for quarter in 0_i32..4 {
@@ -72,7 +77,7 @@ pub fn near_loop(lp: &Loop2) -> Option<Vec<NearEdge>> {
 /// leaves `p` as it is, bit for bit.
 #[must_use]
 pub fn frame_point(p: (f64, f64), angle: f64) -> (f64, f64) {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = det::sin_cos(angle);
     (p.0 * c + p.1 * s, p.1 * c - p.0 * s)
 }
 
@@ -119,7 +124,12 @@ fn arc_ends(edge: &NearEdge) -> Option<((f64, f64), (f64, f64))> {
             start,
             sweep,
         } => {
-            let at = |a: f64| (center.0 + radius * a.cos(), center.1 + radius * a.sin());
+            let at = |a: f64| {
+                (
+                    center.0 + radius * det::cos(a),
+                    center.1 + radius * det::sin(a),
+                )
+            };
             Some((at(start), at(start + sweep)))
         }
         NearEdge::Line(..) | NearEdge::Chord(..) => None,
@@ -130,7 +140,7 @@ fn arc_ends(edge: &NearEdge) -> Option<((f64, f64), (f64, f64))> {
 fn snap_end(edge: &mut NearEdge, last: bool, to: (f64, f64)) {
     if let NearEdge::Line(a, b) | NearEdge::Chord(a, b) = edge {
         let p = if last { b } else { a };
-        if (p.0 - to.0).hypot(p.1 - to.1) <= ON_EDGE {
+        if det::hypot(p.0 - to.0, p.1 - to.1) <= ON_EDGE {
             *p = to;
         }
     }
@@ -163,7 +173,7 @@ fn distance(p: (f64, f64), edge: &NearEdge) -> f64 {
             } else {
                 0.0
             };
-            (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+            det::hypot(p.0 - a.0 - t * dx, p.1 - a.1 - t * dy)
         }
         NearEdge::Arc {
             center,
@@ -172,14 +182,17 @@ fn distance(p: (f64, f64), edge: &NearEdge) -> f64 {
             sweep,
         } => {
             let (dx, dy) = (p.0 - center.0, p.1 - center.1);
-            if sweeps(start, sweep, dy.atan2(dx)) {
-                (dx.hypot(dy) - radius).abs()
+            if sweeps(start, sweep, det::atan2(dy, dx)) {
+                (det::hypot(dx, dy) - radius).abs()
             } else {
-                let at = |a: f64| (center.0 + radius * a.cos(), center.1 + radius * a.sin());
+                let at = |a: f64| {
+                    (
+                        center.0 + radius * det::cos(a),
+                        center.1 + radius * det::sin(a),
+                    )
+                };
                 let (e0, e1) = (at(start), at(start + sweep));
-                (p.0 - e0.0)
-                    .hypot(p.1 - e0.1)
-                    .min((p.0 - e1.0).hypot(p.1 - e1.1))
+                det::hypot(p.0 - e0.0, p.1 - e0.1).min(det::hypot(p.0 - e1.0, p.1 - e1.1))
             }
         }
     }
@@ -197,7 +210,12 @@ fn probes(edge: &NearEdge) -> [(f64, f64); 3] {
             start,
             sweep,
         } => {
-            let at = |a: f64| (center.0 + radius * a.cos(), center.1 + radius * a.sin());
+            let at = |a: f64| {
+                (
+                    center.0 + radius * det::cos(a),
+                    center.1 + radius * det::sin(a),
+                )
+            };
             [at(start), at(start + sweep / 2.0), at(start + sweep)]
         }
     }
@@ -371,11 +389,11 @@ fn critical_vs(a: &[Vec<NearEdge>], b: &[Vec<NearEdge>]) -> Vec<f64> {
                 start,
                 sweep,
             } => {
-                vs.push(center.1 + radius * start.sin());
-                vs.push(center.1 + radius * (start + sweep).sin());
+                vs.push(center.1 + radius * det::sin(start));
+                vs.push(center.1 + radius * det::sin(start + sweep));
                 for t in [FRAC_PI_2, -FRAC_PI_2] {
                     if sweeps(start, sweep, t) {
-                        vs.push(center.1 + radius * t.sin());
+                        vs.push(center.1 + radius * det::sin(t));
                     }
                 }
             }

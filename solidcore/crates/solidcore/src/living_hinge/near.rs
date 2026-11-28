@@ -8,6 +8,7 @@
 use std::f64::consts::TAU;
 
 use super::{CHORD, GRAZE, MIN_CROSSING, ON_EDGE};
+use crate::math::det;
 
 /// An edge in the hinge frame, `(u, v)` coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,7 +47,7 @@ fn disc(p: (f64, f64), v: f64, q: f64) -> Option<(f64, f64)> {
 /// as the origin so that large coordinates keep their clearance; the end discs are joined to it.
 fn near_line(a: (f64, f64), b: (f64, f64), v: f64, q: f64) -> Option<(f64, f64)> {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let len = dx.hypot(dy);
+    let len = det::hypot(dx, dy);
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     let mut take = |iv: Option<(f64, f64)>| {
@@ -120,7 +121,7 @@ fn near_arc(
         // centre's foot, so the arc's set is cut only where an end's ray meets the row.
         let mut cuts = vec![0.0];
         for a in [start, start + sweep] {
-            let (s, c) = a.sin_cos();
+            let (s, c) = det::sin_cos(a);
             if s != 0.0 && (dy / s) > 0.0 {
                 cuts.push(dy * c / s);
             }
@@ -135,13 +136,18 @@ fn near_arc(
                     continue;
                 }
                 let mid = (x0 + x1) / 2.0;
-                if sweeps(start, sweep, dy.atan2(mid)) {
+                if sweeps(start, sweep, det::atan2(dy, mid)) {
                     out.push((center.0 + x0, center.0 + x1));
                 }
             }
         }
     }
-    let end = |a: f64| (center.0 + radius * a.cos(), center.1 + radius * a.sin());
+    let end = |a: f64| {
+        (
+            center.0 + radius * det::cos(a),
+            center.1 + radius * det::sin(a),
+        )
+    };
     out.extend(disc(end(start), v, q));
     out.extend(disc(end(start + sweep), v, q));
     merge(out)
@@ -231,7 +237,7 @@ pub fn clean_crossing(
         return false;
     };
     let into = if air_below { hi - x } else { x - lo };
-    if into > rho / MIN_CROSSING.sin() + GRAZE {
+    if into > rho / det::sin(MIN_CROSSING) + GRAZE {
         return false;
     }
     if crossings
@@ -270,7 +276,7 @@ mod tests {
 
     #[test]
     fn an_edge_at_sixty_degrees_reaches_rho_over_sin() {
-        let (s, c) = (60f64.to_radians()).sin_cos();
+        let (s, c) = det::sin_cos(60f64.to_radians());
         let e = NearEdge::Line((-10.0 * c, -10.0 * s), (10.0 * c, 10.0 * s));
         let h = 1.4 / s;
         same(&near_set(&e, 0.0, 1.4), &[(-h, h)]);
@@ -345,7 +351,7 @@ mod tests {
             &others
         ));
         // An edge at 30 degrees to the row reaches rho / sin 30 = 2.8 > 1.617 into the material.
-        let (s, c) = (30f64.to_radians()).sin_cos();
+        let (s, c) = det::sin_cos(30f64.to_radians());
         let slant = NearEdge::Line((-10.0 * c, 50.0 - 10.0 * s), (10.0 * c, 50.0 + 10.0 * s));
         let chain = near_set(&slant, 50.0, 1.4);
         assert!(!clean_crossing(0.0, true, 1.4, &chain, &[0.0], &[]));

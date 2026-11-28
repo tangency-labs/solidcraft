@@ -14,6 +14,7 @@
 use super::near::{clean_crossing, merge, near_set, near_union, NearEdge};
 use super::rows::RowSpan;
 use super::{G1_TOL, ON_EDGE};
+use crate::math::det;
 
 /// Whether `p` lies above the row `v` (a point on it counts as below).
 fn above(p: (f64, f64), v: f64) -> bool {
@@ -50,7 +51,12 @@ fn arc_crossings(
     out: &mut Vec<f64>,
 ) {
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
-    let point = |a: f64| (center.0 + radius * a.cos(), center.1 + radius * a.sin());
+    let point = |a: f64| {
+        (
+            center.0 + radius * det::cos(a),
+            center.1 + radius * det::sin(a),
+        )
+    };
     // At most a full turn: more would only trace the circle again.
     let sweep = sweep.clamp(-TAU, TAU);
     let end = start + sweep;
@@ -74,7 +80,7 @@ fn arc_crossings(
     for w in cuts.windows(2) {
         let &[a, b] = w else { continue };
         if above(point(a), v) != above(point(b), v) {
-            let side = ((a + b) / 2.0).cos().signum();
+            let side = det::cos((a + b) / 2.0).signum();
             out.push(center.0 + side * dx);
         }
     }
@@ -96,13 +102,13 @@ fn tangent(edge: &NearEdge, at_end: bool) -> (f64, f64) {
     match *edge {
         NearEdge::Line(a, b) | NearEdge::Chord(a, b) => {
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-            let n = dx.hypot(dy);
+            let n = det::hypot(dx, dy);
             (dx / n, dy / n)
         }
         NearEdge::Arc { start, sweep, .. } => {
             let a = if at_end { start + sweep } else { start };
             let s = sweep.signum();
-            (-a.sin() * s, a.cos() * s)
+            (-det::sin(a) * s, det::cos(a) * s)
         }
     }
 }
@@ -110,7 +116,7 @@ fn tangent(edge: &NearEdge, at_end: bool) -> (f64, f64) {
 /// Whether `next` continues `prev` with a turn of at most `G1_TOL` (one chain, design 2).
 fn smooth(prev: &NearEdge, next: &NearEdge) -> bool {
     let (a, b) = (tangent(prev, true), tangent(next, false));
-    let turn = (a.0 * b.1 - a.1 * b.0).atan2(a.0 * b.0 + a.1 * b.1).abs();
+    let turn = det::atan2(a.0 * b.1 - a.1 * b.0, a.0 * b.0 + a.1 * b.1).abs();
     turn <= G1_TOL
 }
 

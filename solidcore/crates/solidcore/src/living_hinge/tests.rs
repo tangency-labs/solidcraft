@@ -6,6 +6,7 @@
 
 use super::lattice::{FrameBox, Lattice};
 use super::*;
+use crate::math::det;
 
 const TOL: f64 = 1e-9;
 
@@ -782,8 +783,8 @@ fn line_ends_are_snapped_onto_an_arcs_ends() {
     };
     let edges = near_loop(&lp).unwrap();
     let end = (
-        2.0 * std::f64::consts::PI.cos(),
-        2.0 * std::f64::consts::PI.sin(),
+        2.0 * det::cos(std::f64::consts::PI),
+        2.0 * det::sin(std::f64::consts::PI),
     );
     assert_eq!(edges.get(1), Some(&NearEdge::Line(end, (2.0, 0.0))));
     // A line further than ON_EDGE stays where it is.
