@@ -51,10 +51,17 @@
 //!   two sides beside it meet). The curves through it cross it at the point itself, so the side
 //!   stays one point; the surface is singular there, as a three-sided tensor patch must be.
 //!
-//! Continuity conditions may sit on curves of one direction only (on two boundaries that meet
-//! at a corner the cross derivatives would also have to agree on the twist there: not supported
-//! yet), and only on the first and last curves of that direction. Closed curves are not
-//! supported yet.
+//! - Conditions may sit on the first and last curves of both directions (#23840). Where two
+//!   conditioned curves meet, the surface has one twist (its mixed second derivative), and each
+//!   cross-boundary field has its own there. In the tangent plane the two are free; along the
+//!   normal each face fixes its field's (its second fundamental form on the two curves'
+//!   tangents: S. A. Coons, 1967, the twist compatibility of a patch with cross-boundary
+//!   derivatives). The twist is the mean of the two fields', and both fields, and the curves
+//!   that end on the other's curve, are fitted to it. Where the faces bend alike at the corner
+//!   the surface is tangent to both exactly to the fit; where they differ, the mean bends each
+//!   field off its face within the first span of its fit only, which refines until the field is
+//!   within its tolerance. G2 on curves of both directions is not supported yet, and closed
+//!   curves are not supported yet.
 //!
 //! Deviations: none (no upstream counterpart). Refusals are [`NetworkRefusal`]s naming each
 //! curve by its family and its index in the caller's list ([`CurveId`]), where the SolidCraft
@@ -295,8 +302,11 @@ pub enum NetworkRefusal {
         /// The curve.
         curve: CurveId,
     },
-    /// Continuity conditions on curves of both directions.
+    /// Continuity conditions on curves of both directions, with fewer than two curves in one of
+    /// them.
     ConditionsBothWays,
+    /// G2 on curves of both directions (their corners are not built yet).
+    CurvatureBothWays,
     /// Fewer than two curves in one direction and no crossing curves.
     TooFewCurves,
     /// One curve in one direction, crossed, with no condition.
@@ -1305,11 +1315,24 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         }
     }
     let conditioned = |ts: &[Track]| ts.iter().any(|t| t.condition.is_some());
-    if conditioned(&us) && conditioned(&vs) {
-        return refuse(NetworkRefusal::ConditionsBothWays);
+    let both = conditioned(&us) && conditioned(&vs);
+    if both {
+        // Conditions on curves of both directions meet at corners: two curves each way, and
+        // G1 only (the corners of G2 on both are not built yet).
+        if us.len() < 2 || vs.len() < 2 {
+            return refuse(NetworkRefusal::ConditionsBothWays);
+        }
+        if us
+            .iter()
+            .chain(&vs)
+            .any(|t| t.continuity() == Continuity::G2)
+        {
+            return refuse(NetworkRefusal::CurvatureBothWays);
+        }
     }
-    // Conditions go on the u-curves, and there are two u-curves where possible.
-    if conditioned(&vs) || (us.len() < 2 && vs.len() >= 2 && !conditioned(&us)) {
+    // Conditions go on the u-curves (on both directions when both carry some), and there are
+    // two u-curves where possible.
+    if (conditioned(&vs) && !both) || (us.len() < 2 && vs.len() >= 2 && !conditioned(&us)) {
         std::mem::swap(&mut us, &mut vs);
     }
     let size = us
@@ -1497,6 +1520,20 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             0
         },
     ];
+    // Conditions only on the first and last v-curve.
+    for (j, t) in vs.iter().enumerate() {
+        if t.condition.is_some() && j != 0 && j + 1 != nv {
+            return refuse(NetworkRefusal::ConditionInside { curve: t.id });
+        }
+    }
+    let end_order_v = [
+        vs.first().map_or(0, |t| t.continuity().order()),
+        if nv >= 2 {
+            vs.last().map_or(0, |t| t.continuity().order())
+        } else {
+            0
+        },
+    ];
 
     // Network parameters (a point has no positions along it to average).
     let rows: Vec<Vec<f64>> = x
@@ -1565,18 +1602,428 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         vp.push(placement(t, &nodes, &cross)?);
     }
 
-    // The operators across: Π_v over the u-curves (with the end conditions), Π_u over the v-curves.
+    // The operators across: Π_v over the u-curves and Π_u over the v-curves, each with the end
+    // conditions of the curves it interpolates; and the plain ones (values at the crossings only)
+    // the corrections are interpolated with. With conditions on the u-curves only, Π_u is plain.
     let across_v = Across::new(&vbar, end_order)?;
     let across_u = if nv >= 1 {
+        Some(Across::new(&ubar, end_order_v)?)
+    } else {
+        None
+    };
+    let plain_u = if nv >= 1 {
         Some(Across::new(&ubar, [0, 0])?)
     } else {
         None
     };
+    let plain_v = if end_order_v == [0, 0] {
+        None
+    } else {
+        Some(Across::new(&vbar, [0, 0])?)
+    };
 
     // Cross-boundary conditions: for each conditioned end, the frame along it, the natural
+    // derivatives, and the corrections that make them agree with the crossing curves.
+    let ends = end_conditions(
+        &mut us,
+        &up,
+        &vbar,
+        &mut vs,
+        &vp,
+        &ubar,
+        end_order,
+        size,
+        plain_u.as_ref(),
+    )?;
+    let ends_v = if end_order_v == [0, 0] {
+        vec![None, None]
+    } else {
+        end_conditions(
+            &mut vs,
+            &vp,
+            &ubar,
+            &mut us,
+            &up,
+            &vbar,
+            end_order_v,
+            size,
+            plain_v.as_ref(),
+        )?
+    };
+
+    // The twist at each corner where a conditioned u-curve meets a conditioned v-curve
+    // (`twist[eu][ev]`, each end 0 or 1, #23840): the mean of the two cross-boundary fields'
+    // derivatives there. Both fields, and the curves that end on the other's curve, are fitted
+    // to it, so the surface has that one twist. Its part along the normal is each face's own
+    // (their second fundamental forms on the two curves' tangents); where the two differ, the
+    // mean bends each field off its face within the first span of its fit only, and the fit
+    // refines until the field is within its tolerance.
+    let mut twist = [[None::<Vec3>; 2]; 2];
+    for (eu, cu) in ends.iter().enumerate() {
+        for (ev, cv) in ends_v.iter().enumerate() {
+            let (Some(cu), Some(cv)) = (cu, cv) else {
+                continue;
+            };
+            let du = end_slope(
+                cu,
+                &mut us,
+                &up,
+                plain_u.as_ref(),
+                if ev == 0 { 0.0 } else { 1.0 },
+            )?;
+            let dv = end_slope(
+                cv,
+                &mut vs,
+                &vp,
+                plain_v.as_ref(),
+                if eu == 0 { 0.0 } else { 1.0 },
+            )?;
+            if let Some(slot) = twist.get_mut(eu).and_then(|r| r.get_mut(ev)) {
+                *slot = Some((du + dv) * 0.5);
+            }
+        }
+    }
+    let twist_at = |eu: usize, ev: usize| twist.get(eu).and_then(|r| r.get(ev)).copied().flatten();
+    // The derivative a field's fit takes at the ends of its curve: the twist where a conditioned
+    // curve of the other direction ends it.
+    let field_ders = |other: [usize; 2], at: &dyn Fn(usize) -> Option<Vec3>| -> [Vec<Vec3>; 2] {
+        [0, 1].map(|e| {
+            if other.get(e).copied().unwrap_or(0) >= 1 {
+                at(e).into_iter().collect()
+            } else {
+                Vec::new()
+            }
+        })
+    };
+    // The v-direction fields at each u-curve's crossing: the end derivatives of its fit.
+    let mut cross_ders_v: Vec<[Vec3; 2]> = vec![[Vec3::ZERO; 2]; nu];
+    for cond in ends_v.iter().flatten() {
+        for (i, cd) in cross_ders_v.iter_mut().enumerate() {
+            let (d1, _) = cond.derivatives(&mut vs, &vp, plain_v.as_ref(), param(&vbar, i)?)?;
+            if let Some(slot) = cd.get_mut(cond.end) {
+                *slot = d1;
+            }
+        }
+    }
+
+    // Fit the u-direction: the u-curves, then each condition's first and second derivatives.
+    let mut base_u: Vec<f64> = vec![0.0, 1.0];
+    base_u.extend(ubar.iter().copied());
+    if let Some(au) = &across_u {
+        base_u.extend(au.knots());
+    }
+    if let Some(au) = &plain_u {
+        base_u.extend(au.knots());
+    }
+    base_u.extend(joint_breaks(&us, &up));
+    let base_u = sorted_breaks(base_u);
+    let (u_space, u_ctrl) = {
+        let us_cell = std::cell::RefCell::new(&mut us);
+        let up_ref = &up;
+        let mut targets: Vec<Target> = Vec::new();
+        for i in 0..nu {
+            let (cid, joint) = {
+                let tracks = us_cell.borrow();
+                let t = tracks.get(i).ok_or_else(|| internal("a curve index"))?;
+                (t.id, t.joint)
+            };
+            let cell = &us_cell;
+            let cd = cross_ders_v.get(i).copied().unwrap_or([Vec3::ZERO; 2]);
+            let ders = field_ders(end_order_v, &|e| cd.get(e).copied());
+            targets.push(Target {
+                what: Fitted::Curve(cid),
+                value: Box::new(move |t| {
+                    let mut tracks = cell.borrow_mut();
+                    let place = up_ref.get(i).ok_or_else(|| internal("a placement index"))?;
+                    place.point(track(&mut tracks, i)?, t)
+                }),
+                ders,
+                tol: tol.fit,
+                joint,
+            });
+        }
+        for cond in ends.iter().flatten() {
+            let cid = us_cell
+                .borrow()
+                .get(cond.curve)
+                .map(|t| t.id)
+                .ok_or_else(|| internal("a curve index"))?;
+            let scale = cond.scale(&mut us_cell.borrow_mut(), up_ref, plain_u.as_ref())?;
+            for order in 1..=cond.order {
+                let cell = &us_cell;
+                let au = plain_u.as_ref();
+                let ders = field_ders(end_order_v, &|e| twist_at(cond.end, e));
+                let tolerance = scale.get(order - 1).copied().unwrap_or(1e-9) * 1e-4;
+                targets.push(Target {
+                    what: Fitted::CrossTangent(cid),
+                    value: Box::new(move |t| {
+                        let mut tracks = cell.borrow_mut();
+                        let (d1, d2) = cond.derivatives(&mut tracks, up_ref, au, t)?;
+                        Ok(if order == 1 { d1 } else { d2 })
+                    }),
+                    ders,
+                    tol: tolerance,
+                    joint: None,
+                });
+            }
+        }
+        fit_direction(&base_u, end_order_v, &mut targets)?
+    };
+    // Which fitted function is which: the u-curves, then per conditioned end its derivatives.
+    let mut der_index: [[Option<usize>; 2]; 2] = [[None; 2]; 2];
+    let mut next = nu;
+    for cond in ends.iter().flatten() {
+        for order in 1..=cond.order {
+            if let Some(slot) = der_index
+                .get_mut(cond.end)
+                .and_then(|e| e.get_mut(order - 1))
+            {
+                *slot = Some(next);
+            }
+            next += 1;
+        }
+    }
+    let u_fn = |d: Datum, a: usize| -> Step<Vec3> {
+        let k = match d {
+            Datum::Curve(i) => Some(i),
+            Datum::Der { end, order } => der_index
+                .get(end)
+                .and_then(|e| e.get(order.wrapping_sub(1)))
+                .copied()
+                .flatten(),
+            Datum::Zero => None,
+        };
+        Ok(k.and_then(|k| u_ctrl.get(k))
+            .and_then(|c| c.get(a))
+            .copied()
+            .unwrap_or(Vec3::ZERO))
+    };
+    // P_u: across v, column by column of the u-direction control points.
+    let nu_ctrl = u_space.count();
+    let mut pu: Vec<Vec<Vec3>> = Vec::new();
+    for a in 0..nu_ctrl {
+        pu.push(across_v.fit(|d| u_fn(d, a))?);
+    }
+    let v_op_space = across_v.space().clone();
+    let Some(across_u) = across_u else {
+        // Curves in one direction only: the skinned surface.
+        return surface(&u_space, &v_op_space, &pu);
+    };
+
+    // The derivative data at each crossing of a conditioned boundary, exactly as the fitted
+    // functions take them there.
+    let mut cross_ders: Vec<[[Vec3; 2]; 2]> = vec![[[Vec3::ZERO; 2]; 2]; nv];
+    for cond in ends.iter().flatten() {
+        for (j, cd) in cross_ders.iter_mut().enumerate() {
+            let (d1, d2) = cond.derivatives(&mut us, &up, plain_u.as_ref(), param(&ubar, j)?)?;
+            if let Some(slot) = cd.get_mut(cond.end) {
+                *slot = [d1, d2];
+            }
+        }
+    }
+
+    // Fit the v-direction: the v-curves, with the conditioned ends' derivatives.
+    let mut base_v: Vec<f64> = vec![0.0, 1.0];
+    base_v.extend(vbar.iter().copied());
+    base_v.extend(across_v.knots());
+    base_v.extend(joint_breaks(&vs, &vp));
+    let mut base_v = sorted_breaks(base_v);
+    let (v_space, v_ctrl) = {
+        let vs_cell = std::cell::RefCell::new(&mut vs);
+        let vp_ref = &vp;
+        let mut targets: Vec<Target> = Vec::new();
+        for (j, cd) in cross_ders.iter().enumerate() {
+            let (cid, joint) = {
+                let tracks = vs_cell.borrow();
+                let t = tracks.get(j).ok_or_else(|| internal("a curve index"))?;
+                (t.id, t.joint)
+            };
+            let cell = &vs_cell;
+            let take = |e: usize| -> Vec<Vec3> {
+                let n = end_order.get(e).copied().unwrap_or(0);
+                cd.get(e)
+                    .map(|d| d.iter().take(n).copied().collect())
+                    .unwrap_or_default()
+            };
+            let ders = [take(0), take(1)];
+            targets.push(Target {
+                what: Fitted::Curve(cid),
+                value: Box::new(move |t| {
+                    let mut tracks = cell.borrow_mut();
+                    let place = vp_ref.get(j).ok_or_else(|| internal("a placement index"))?;
+                    place.point(track(&mut tracks, j)?, t)
+                }),
+                ders,
+                tol: tol.fit,
+                joint,
+            });
+        }
+        for cond in ends_v.iter().flatten() {
+            let cid = vs_cell
+                .borrow()
+                .get(cond.curve)
+                .map(|t| t.id)
+                .ok_or_else(|| internal("a curve index"))?;
+            let scale = cond.scale(&mut vs_cell.borrow_mut(), vp_ref, plain_v.as_ref())?;
+            let cell = &vs_cell;
+            let av = plain_v.as_ref();
+            let tolerance = scale.first().copied().unwrap_or(1e-9) * 1e-4;
+            let ders = field_ders(end_order, &|e| twist_at(e, cond.end));
+            targets.push(Target {
+                what: Fitted::CrossTangent(cid),
+                value: Box::new(move |t| {
+                    let mut tracks = cell.borrow_mut();
+                    cond.derivatives(&mut tracks, vp_ref, av, t).map(|d| d.0)
+                }),
+                ders,
+                tol: tolerance,
+                joint: None,
+            });
+        }
+        if let Some(av) = &plain_v {
+            base_v.extend(av.knots());
+        }
+        fit_direction(&base_v, end_order, &mut targets)?
+    };
+    // Which fitted function is which: the v-curves, then per conditioned end its field.
+    let mut der_index_v: [Option<usize>; 2] = [None; 2];
+    for (k, cond) in ends_v.iter().flatten().enumerate() {
+        if let Some(slot) = der_index_v.get_mut(cond.end) {
+            *slot = Some(nv + k);
+        }
+    }
+    let nv_ctrl = v_space.count();
+    // P_v: across u, row by row of the v-direction control points.
+    let mut pv_rows: Vec<Vec<Vec3>> = Vec::new();
+    for b in 0..nv_ctrl {
+        pv_rows.push(across_u.fit(|d| {
+            match d {
+                Datum::Curve(j) => v_ctrl
+                    .get(j)
+                    .and_then(|c| c.get(b))
+                    .copied()
+                    .ok_or_else(|| internal("a v-curve")),
+                Datum::Der { end, order: 1 } => Ok(der_index_v
+                    .get(end)
+                    .copied()
+                    .flatten()
+                    .and_then(|k| v_ctrl.get(k))
+                    .and_then(|c| c.get(b))
+                    .copied()
+                    .unwrap_or(Vec3::ZERO)),
+                _ => Ok(Vec3::ZERO),
+            }
+        })?);
+    }
+    // P_uv: the crossing points (and cross derivatives) across v, then across u.
+    let mut cols: Vec<Vec<Vec3>> = Vec::new();
+    for (j, cd) in cross_ders.iter().enumerate() {
+        cols.push(across_v.fit(|d| {
+            match d {
+                Datum::Curve(i) => cross_at(&x, i, j).map(|c| c.at),
+                Datum::Der { end, order } => Ok(cd
+                    .get(end)
+                    .and_then(|e| e.get(order.wrapping_sub(1)))
+                    .copied()
+                    .unwrap_or(Vec3::ZERO)),
+                Datum::Zero => Ok(Vec3::ZERO),
+            }
+        })?);
+    }
+    let mut cols_v: [Option<Vec<Vec3>>; 2] = [None, None];
+    for cond in ends_v.iter().flatten() {
+        let col = across_v.fit(|d| match d {
+            Datum::Curve(i) => Ok(cross_ders_v
+                .get(i)
+                .and_then(|cd| cd.get(cond.end))
+                .copied()
+                .unwrap_or(Vec3::ZERO)),
+            Datum::Der { end, order: 1 } => Ok(twist_at(end, cond.end).unwrap_or(Vec3::ZERO)),
+            _ => Ok(Vec3::ZERO),
+        })?;
+        if let Some(slot) = cols_v.get_mut(cond.end) {
+            *slot = Some(col);
+        }
+    }
+    let nvop = v_op_space.count();
+    let mut puv_rows: Vec<Vec<Vec3>> = Vec::new();
+    for b in 0..nvop {
+        puv_rows.push(across_u.fit(|d| {
+            match d {
+                Datum::Curve(j) => cols
+                    .get(j)
+                    .and_then(|c| c.get(b))
+                    .copied()
+                    .ok_or_else(|| internal("a crossing")),
+                Datum::Der { end, order: 1 } => Ok(cols_v
+                    .get(end)
+                    .and_then(Option::as_ref)
+                    .and_then(|c| c.get(b))
+                    .copied()
+                    .unwrap_or(Vec3::ZERO)),
+                _ => Ok(Vec3::ZERO),
+            }
+        })?);
+    }
+    // Into the common space KU × KV and summed.
+    let u_op_space = across_u.space().clone();
+    let pu_full: Vec<Vec<Vec3>> = pu
+        .iter()
+        .map(|col| embed(&v_op_space, col, &v_space))
+        .collect::<Result<_>>()?;
+    let pv_cols = transpose(
+        &pv_rows
+            .iter()
+            .map(|row| embed(&u_op_space, row, &u_space))
+            .collect::<Result<Vec<_>>>()?,
+    );
+    let puv_rows_u: Vec<Vec<Vec3>> = puv_rows
+        .iter()
+        .map(|row| embed(&u_op_space, row, &u_space))
+        .collect::<Result<_>>()?;
+    let puv_cols: Vec<Vec<Vec3>> = transpose(&puv_rows_u)
+        .iter()
+        .map(|col| embed(&v_op_space, col, &v_space))
+        .collect::<Result<_>>()?;
+    let mut net = Vec::new();
+    for a in 0..nu_ctrl {
+        let col: Vec<Vec3> = (0..nv_ctrl)
+            .map(|b| {
+                let get = |m: &Vec<Vec<Vec3>>| {
+                    m.get(a)
+                        .and_then(|c| c.get(b))
+                        .copied()
+                        .unwrap_or(Vec3::ZERO)
+                };
+                get(&pu_full) + get(&pv_cols) - get(&puv_cols)
+            })
+            .collect();
+        net.push(col);
+    }
+    surface(&u_space, &v_space, &net)
+}
+
+/// The conditioned ends of the curves `ts` (placed by `tp`, at `own` across them), crossed by
+/// the curves `os` (placed by `op`, at `along` on each curve of `ts`): at each, the face's frame,
+/// the crossing curves' derivatives checked against it, and the corrections that make the
+/// natural derivatives agree with them, interpolated by `plain` (values at `along` only).
+#[allow(clippy::too_many_arguments)]
+fn end_conditions(
+    ts: &mut [Track],
+    tp: &[Placement],
+    own: &[f64],
+    os: &mut [Track],
+    op: &[Placement],
+    along: &[f64],
+    order: [usize; 2],
+    size: f64,
+    plain: Option<&Across>,
+) -> Step<Vec<Option<EndCondition>>> {
+    // Cross-boundary conditions: for each conditioned end, the frame along it, the natural
     // derivatives, and the corrections that make them agree with the v-curves at the crossings.
+    let (nu, nv) = (ts.len(), os.len());
     let mut ends: Vec<Option<EndCondition>> = vec![None, None];
-    for (end, &order) in end_order.iter().enumerate() {
+    for (end, &order) in order.iter().enumerate() {
         if order == 0 {
             continue;
         }
@@ -1591,19 +2038,19 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         };
         if nu >= 2 {
             let k = if end == 0 { 1 } else { nu - 2 };
-            cond.neighbour = Some((k, (param(&vbar, k)? - param(&vbar, i)?).abs()));
+            cond.neighbour = Some((k, (param(own, k)? - param(own, i)?).abs()));
         }
-        let ul = track(&mut us, i)?.id;
-        let continuity = track(&mut us, i)?.continuity();
+        let ul = track(ts, i)?.id;
+        let continuity = track(ts, i)?.continuity();
         // The v-curves where they meet this boundary: their derivatives, checked against the face.
         let mut values: Vec<[f64; 4]> = Vec::new();
         for j in 0..nv {
-            let xj = param(&ubar, j)?;
-            let frame = end_frame(&mut us, &up, i, xj)?;
-            let vt = track(&mut vs, j)?;
+            let xj = param(along, j)?;
+            let frame = end_frame(ts, tp, i, xj)?;
+            let vt = track(os, j)?;
             let vl = vt.id;
-            let place = vp.get(j).ok_or_else(|| internal("a placement index"))?;
-            let (d1, d2) = place.ders(vt, param(&vbar, i)?)?;
+            let place = op.get(j).ok_or_else(|| internal("a placement index"))?;
+            let (d1, d2) = place.ders(vt, param(own, i)?)?;
             let len = d1.length();
             if !gt(len, 0.0) {
                 return refuse(NetworkRefusal::NoDirection { v: vl, u: ul });
@@ -1652,15 +2099,15 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
     }
     // Corrections: Π_u through (crossing value − natural value), so each function hits the
     // v-curves' own derivatives at the crossings.
-    if let Some(au) = &across_u {
+    if let Some(au) = plain {
         for slot in &mut ends {
             let Some(mut cond) = slot.take() else {
                 continue;
             };
             let mut diffs: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-            for (&xj, at) in ubar.iter().zip(&cond.at) {
-                let frame = end_frame(&mut us, &up, cond.curve, xj)?;
-                let natural = cond.natural(&mut us, &up, &frame, xj)?;
+            for (&xj, at) in along.iter().zip(&cond.at) {
+                let frame = end_frame(ts, tp, cond.curve, xj)?;
+                let natural = cond.natural(ts, tp, &frame, xj)?;
                 for ((d, a), n) in diffs.iter_mut().zip(at).zip(natural) {
                     d.push(a - n);
                 }
@@ -1677,238 +2124,26 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             *slot = Some(cond);
         }
     }
-
-    // Fit the u-direction: the u-curves, then each condition's first and second derivatives.
-    let mut base_u: Vec<f64> = vec![0.0, 1.0];
-    base_u.extend(ubar.iter().copied());
-    if let Some(au) = &across_u {
-        base_u.extend(au.knots());
-    }
-    base_u.extend(joint_breaks(&us, &up));
-    let base_u = sorted_breaks(base_u);
-    let (u_space, u_ctrl) = {
-        let us_cell = std::cell::RefCell::new(&mut us);
-        let up_ref = &up;
-        let mut targets: Vec<Target> = Vec::new();
-        for i in 0..nu {
-            let (cid, joint) = {
-                let tracks = us_cell.borrow();
-                let t = tracks.get(i).ok_or_else(|| internal("a curve index"))?;
-                (t.id, t.joint)
-            };
-            let cell = &us_cell;
-            targets.push(Target {
-                what: Fitted::Curve(cid),
-                value: Box::new(move |t| {
-                    let mut tracks = cell.borrow_mut();
-                    let place = up_ref.get(i).ok_or_else(|| internal("a placement index"))?;
-                    place.point(track(&mut tracks, i)?, t)
-                }),
-                ders: [Vec::new(), Vec::new()],
-                tol: tol.fit,
-                joint,
-            });
-        }
-        for cond in ends.iter().flatten() {
-            let cid = us_cell
-                .borrow()
-                .get(cond.curve)
-                .map(|t| t.id)
-                .ok_or_else(|| internal("a curve index"))?;
-            let scale = cond.scale(&mut us_cell.borrow_mut(), up_ref, across_u.as_ref())?;
-            for order in 1..=cond.order {
-                let cell = &us_cell;
-                let au = across_u.as_ref();
-                let tolerance = scale.get(order - 1).copied().unwrap_or(1e-9) * 1e-4;
-                targets.push(Target {
-                    what: Fitted::CrossTangent(cid),
-                    value: Box::new(move |t| {
-                        let mut tracks = cell.borrow_mut();
-                        let (d1, d2) = cond.derivatives(&mut tracks, up_ref, au, t)?;
-                        Ok(if order == 1 { d1 } else { d2 })
-                    }),
-                    ders: [Vec::new(), Vec::new()],
-                    tol: tolerance,
-                    joint: None,
-                });
-            }
-        }
-        fit_direction(&base_u, [0, 0], &mut targets)?
-    };
-    // Which fitted function is which: the u-curves, then per conditioned end its derivatives.
-    let mut der_index: [[Option<usize>; 2]; 2] = [[None; 2]; 2];
-    let mut next = nu;
-    for cond in ends.iter().flatten() {
-        for order in 1..=cond.order {
-            if let Some(slot) = der_index
-                .get_mut(cond.end)
-                .and_then(|e| e.get_mut(order - 1))
-            {
-                *slot = Some(next);
-            }
-            next += 1;
-        }
-    }
-    let u_fn = |d: Datum, a: usize| -> Step<Vec3> {
-        let k = match d {
-            Datum::Curve(i) => Some(i),
-            Datum::Der { end, order } => der_index
-                .get(end)
-                .and_then(|e| e.get(order.wrapping_sub(1)))
-                .copied()
-                .flatten(),
-            Datum::Zero => None,
-        };
-        Ok(k.and_then(|k| u_ctrl.get(k))
-            .and_then(|c| c.get(a))
-            .copied()
-            .unwrap_or(Vec3::ZERO))
-    };
-    // P_u: across v, column by column of the u-direction control points.
-    let nu_ctrl = u_space.count();
-    let mut pu: Vec<Vec<Vec3>> = Vec::new();
-    for a in 0..nu_ctrl {
-        pu.push(across_v.fit(|d| u_fn(d, a))?);
-    }
-    let v_op_space = across_v.space().clone();
-    let Some(across_u) = across_u else {
-        // Curves in one direction only: the skinned surface.
-        return surface(&u_space, &v_op_space, &pu);
-    };
-
-    // The derivative data at each crossing of a conditioned boundary, exactly as the fitted
-    // functions take them there.
-    let mut cross_ders: Vec<[[Vec3; 2]; 2]> = vec![[[Vec3::ZERO; 2]; 2]; nv];
-    for cond in ends.iter().flatten() {
-        for (j, cd) in cross_ders.iter_mut().enumerate() {
-            let (d1, d2) = cond.derivatives(&mut us, &up, Some(&across_u), param(&ubar, j)?)?;
-            if let Some(slot) = cd.get_mut(cond.end) {
-                *slot = [d1, d2];
-            }
-        }
-    }
-
-    // Fit the v-direction: the v-curves, with the conditioned ends' derivatives.
-    let mut base_v: Vec<f64> = vec![0.0, 1.0];
-    base_v.extend(vbar.iter().copied());
-    base_v.extend(across_v.knots());
-    base_v.extend(joint_breaks(&vs, &vp));
-    let base_v = sorted_breaks(base_v);
-    let (v_space, v_ctrl) = {
-        let vs_cell = std::cell::RefCell::new(&mut vs);
-        let vp_ref = &vp;
-        let mut targets: Vec<Target> = Vec::new();
-        for (j, cd) in cross_ders.iter().enumerate() {
-            let (cid, joint) = {
-                let tracks = vs_cell.borrow();
-                let t = tracks.get(j).ok_or_else(|| internal("a curve index"))?;
-                (t.id, t.joint)
-            };
-            let cell = &vs_cell;
-            let take = |e: usize| -> Vec<Vec3> {
-                let n = end_order.get(e).copied().unwrap_or(0);
-                cd.get(e)
-                    .map(|d| d.iter().take(n).copied().collect())
-                    .unwrap_or_default()
-            };
-            let ders = [take(0), take(1)];
-            targets.push(Target {
-                what: Fitted::Curve(cid),
-                value: Box::new(move |t| {
-                    let mut tracks = cell.borrow_mut();
-                    let place = vp_ref.get(j).ok_or_else(|| internal("a placement index"))?;
-                    place.point(track(&mut tracks, j)?, t)
-                }),
-                ders,
-                tol: tol.fit,
-                joint,
-            });
-        }
-        fit_direction(&base_v, end_order, &mut targets)?
-    };
-    let nv_ctrl = v_space.count();
-    // P_v: across u, row by row of the v-direction control points.
-    let mut pv_rows: Vec<Vec<Vec3>> = Vec::new();
-    for b in 0..nv_ctrl {
-        pv_rows.push(across_u.fit(|d| {
-            match d {
-                Datum::Curve(j) => v_ctrl
-                    .get(j)
-                    .and_then(|c| c.get(b))
-                    .copied()
-                    .ok_or_else(|| internal("a v-curve")),
-                _ => Ok(Vec3::ZERO),
-            }
-        })?);
-    }
-    // P_uv: the crossing points (and cross derivatives) across v, then across u.
-    let mut cols: Vec<Vec<Vec3>> = Vec::new();
-    for (j, cd) in cross_ders.iter().enumerate() {
-        cols.push(across_v.fit(|d| {
-            match d {
-                Datum::Curve(i) => cross_at(&x, i, j).map(|c| c.at),
-                Datum::Der { end, order } => Ok(cd
-                    .get(end)
-                    .and_then(|e| e.get(order.wrapping_sub(1)))
-                    .copied()
-                    .unwrap_or(Vec3::ZERO)),
-                Datum::Zero => Ok(Vec3::ZERO),
-            }
-        })?);
-    }
-    let nvop = v_op_space.count();
-    let mut puv_rows: Vec<Vec<Vec3>> = Vec::new();
-    for b in 0..nvop {
-        puv_rows.push(across_u.fit(|d| {
-            match d {
-                Datum::Curve(j) => cols
-                    .get(j)
-                    .and_then(|c| c.get(b))
-                    .copied()
-                    .ok_or_else(|| internal("a crossing")),
-                _ => Ok(Vec3::ZERO),
-            }
-        })?);
-    }
-    // Into the common space KU × KV and summed.
-    let u_op_space = across_u.space().clone();
-    let pu_full: Vec<Vec<Vec3>> = pu
-        .iter()
-        .map(|col| embed(&v_op_space, col, &v_space))
-        .collect::<Result<_>>()?;
-    let pv_cols = transpose(
-        &pv_rows
-            .iter()
-            .map(|row| embed(&u_op_space, row, &u_space))
-            .collect::<Result<Vec<_>>>()?,
-    );
-    let puv_rows_u: Vec<Vec<Vec3>> = puv_rows
-        .iter()
-        .map(|row| embed(&u_op_space, row, &u_space))
-        .collect::<Result<_>>()?;
-    let puv_cols: Vec<Vec<Vec3>> = transpose(&puv_rows_u)
-        .iter()
-        .map(|col| embed(&v_op_space, col, &v_space))
-        .collect::<Result<_>>()?;
-    let mut net = Vec::new();
-    for a in 0..nu_ctrl {
-        let col: Vec<Vec3> = (0..nv_ctrl)
-            .map(|b| {
-                let get = |m: &Vec<Vec<Vec3>>| {
-                    m.get(a)
-                        .and_then(|c| c.get(b))
-                        .copied()
-                        .unwrap_or(Vec3::ZERO)
-                };
-                get(&pu_full) + get(&pv_cols) - get(&puv_cols)
-            })
-            .collect();
-        net.push(col);
-    }
-    surface(&u_space, &v_space, &net)
+    Ok(ends)
 }
 
-/// A conditioned end of the u-direction: which curve, the derivative orders, its neighbouring
+/// The derivative of a conditioned end's field (its first cross derivative) along its curve at
+/// the end `x` of the network parameter (0 or 1), by a one-sided difference of second order.
+fn end_slope(
+    c: &EndCondition,
+    ts: &mut [Track],
+    tp: &[Placement],
+    plain: Option<&Across>,
+    x: f64,
+) -> Step<Vec3> {
+    let h = 1e-4;
+    let sense = if x <= 0.0 { 1.0 } else { -1.0 };
+    let mut f = |t: f64| c.derivatives(ts, tp, plain, t).map(|d| d.0);
+    let (f0, f1, f2) = (f(x)?, f(x + sense * h)?, f(x + 2.0 * sense * h)?);
+    Ok((f0 * -3.0 + f1 * 4.0 - f2) * (sense / (2.0 * h)))
+}
+
+/// A conditioned end of a direction: which curve, the derivative orders, its neighbouring
 /// curve (and the parameter gap to it) for the natural tangent, the scalar values the v-curves
 /// give at each crossing (`[a, c, kb, kt]`: the tangent's outward and along-curve components, the
 /// second derivative's), and the corrections to the natural values (control values across u).
@@ -2789,11 +3024,12 @@ mod tests {
     }
 
     /// G1 on a curve and a cross curve that meet at a corner (#23840): the surface leaves both
-    /// faces tangent to them, within the kernel's angle tolerance (0.5°), all along both
-    /// edges; where the faces bend alike at the corner, exactly to the fit.
+    /// faces tangent to them all along both edges, within 0.01° (the fit's own tolerance, 1e-4
+    /// of the cross derivative, is about 0.006°), also where the faces bend differently at the
+    /// corner (the saddle), which the twist leaves to the fit's first span.
     #[test]
     fn conditions_on_both_ways_leave_both_faces_tangent() {
-        for (c, within) in [(0.0, 0.01), (0.01, 0.5)] {
+        for c in [0.0, 0.01] {
             let s = both_ways(c);
             let (du, dv) = domain(&s);
             for k in 0..=40 {
@@ -2802,10 +3038,10 @@ mod tests {
                 // along the first u-curve the plane's normal; along the first v-curve the saddle's
                 let p = eval(&s, u, dv[0]);
                 let off_u = normal_off(&s, u, dv[0], v(0.0, 0.0, 1.0));
-                assert!(off_u < within, "c = {c}: {off_u}° off the plane at {p:?}");
+                assert!(off_u < 0.01, "c = {c}: {off_u}° off the plane at {p:?}");
                 let q = eval(&s, du[0], w);
                 let off_v = normal_off(&s, du[0], w, v(-c * q.y, 0.0, 1.0));
-                assert!(off_v < within, "c = {c}: {off_v}° off the saddle at {q:?}");
+                assert!(off_v < 0.01, "c = {c}: {off_v}° off the saddle at {q:?}");
             }
         }
     }
@@ -2875,12 +3111,12 @@ mod tests {
             matches!(twice, NetworkRefusal::CrossTwice { .. }),
             "{twice:?}"
         );
-        // Conditions on both directions.
+        // G2 on both directions: the corners of G2 both ways are not built yet.
         let cond = |a: [f64; 3], b: [f64; 3]| {
             let (a, b) = (Vec3::from(a), Vec3::from(b));
             NetworkCurve {
                 curve: Box::new(F(move |t: f64| lerp(a, b, t))),
-                condition: Some((Continuity::G1, Box::new(Plane) as Box<dyn CrossFace>)),
+                condition: Some((Continuity::G2, Box::new(Plane) as Box<dyn CrossFace>)),
             }
         };
         let both = refused(
@@ -2893,7 +3129,7 @@ mod tests {
                 l([10.0, 0.0, 0.0], [10.0, 5.0, 0.0]),
             ],
         );
-        assert_eq!(both, NetworkRefusal::ConditionsBothWays);
+        assert_eq!(both, NetworkRefusal::CurvatureBothWays);
         let bad_tol = network_surface(
             vec![
                 l([0.0; 3], [1.0, 0.0, 0.0]),

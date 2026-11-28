@@ -167,7 +167,8 @@ fn describe(r: BoundaryRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Ker
         R::CrossedOutOfOrder { curve } => invalid(format!("{} is crossed out of order", label(curve))),
         R::TooManyCurves => KernelError::TooLarge(format!("more than {MAX_NETWORK_CURVES} curves in one direction")),
         R::Closed { curve } => unsupported(format!("{} is closed: closed curves in a boundary surface", label(curve))),
-        R::ConditionsBothWays => unsupported("continuity conditions on curves of both directions (on two boundaries that meet at a corner)".into()),
+        R::ConditionsBothWays => unsupported("continuity conditions on curves of both directions with fewer than two curves in one of them".into()),
+        R::CurvatureBothWays => unsupported("curvature (G2) continuity on curves of both directions; use Tangent there".into()),
         R::TooFewCurves => invalid("a boundary surface needs two curves in one direction, or crossing curves".into()),
         R::OneCurve => invalid("a boundary surface needs two curves in one direction".into()),
         R::PointMisplaced => invalid("a point can stand for one side of the patch only, with curves running from it to the side across".into()),
@@ -824,6 +825,49 @@ mod tests {
             boundary_join(&base, &boundary_surface(&[far(), line3("other", Vec3::new(0.0, 20.0, 5.0), Vec3::new(10.0, 20.0, 5.0))], &[]).unwrap())
                 .is_err()
         );
+    }
+
+    /// #23840: Tangent on a curve and a cross curve that meet at a corner. An L-shaped flat sheet
+    /// with a square notch, the notch's two edges G1 (one a curve, one a cross curve) and two
+    /// lines closing it: the patch is the flat square z = 0 from (20, 20) to (40, 40), tangent to
+    /// the sheet along both edges. It was refused: "continuity conditions on curves of both
+    /// directions".
+    #[test]
+    fn tangent_on_a_curve_and_a_cross_curve_that_meet_at_a_corner() {
+        let l = Loop2::polygon(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(40.0, 0.0),
+            Vec2::new(40.0, 20.0),
+            Vec2::new(20.0, 20.0),
+            Vec2::new(20.0, 40.0),
+            Vec2::new(0.0, 40.0),
+        ]);
+        let sheet = patch_region(&Plane::XY, &Region2 { outer: l, holes: vec![] }).unwrap();
+        let edge =
+            |at: Vec3| BoundaryCurve { label: "notch".into(), source: CurveSource::Edges { body: &sheet, at: vec![at] }, continuity: Continuity::G1 };
+        let body = boundary_surface(
+            &[edge(Vec3::new(30.0, 20.0, 0.0)), line3("top", Vec3::new(20.0, 40.0, 0.0), Vec3::new(40.0, 40.0, 0.0))],
+            &[edge(Vec3::new(20.0, 30.0, 0.0)), line3("side", Vec3::new(40.0, 20.0, 0.0), Vec3::new(40.0, 40.0, 0.0))],
+        )
+        .unwrap();
+        assert!(body.is_surface() && body.face_count() == 1);
+        let s = face_surface(&body);
+        let [[u0, u1], [v0, v1]] = body.record().faces[0].domain;
+        for i in 0..=10 {
+            for j in 0..=10 {
+                let q = s.point([u0 + (u1 - u0) * i as f64 / 10.0, v0 + (v1 - v0) * j as f64 / 10.0]).unwrap();
+                assert!(q.z.abs() < 1e-9, "{q:?} off the sheet's plane");
+                assert!((20.0 - 1e-6..=40.0 + 1e-6).contains(&q.x) && (20.0 - 1e-6..=40.0 + 1e-6).contains(&q.y), "{q:?} outside the notch");
+            }
+        }
+        let base = face_surface(&sheet);
+        for k in 0..=10 {
+            let t = 20.0 + 2.0 * k as f64;
+            for p in [Vec3::new(t, 20.0, 0.0), Vec3::new(20.0, t, 0.0)] {
+                let a = normal_angle(&base, &s, p);
+                assert!(a < 0.01, "{a}° off the sheet at {p:?}");
+            }
+        }
     }
 
     /// Normal curvature of `s` at the point nearest `p` in the direction `w` (projected into the
