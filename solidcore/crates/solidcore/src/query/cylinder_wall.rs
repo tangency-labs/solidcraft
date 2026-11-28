@@ -22,6 +22,7 @@ use crate::cell_grid::{CellGridError, CylinderWall};
 use crate::eval::Surface as Record;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::Point2;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{evaluate_surface_normal, evaluate_surface_point};
@@ -41,7 +42,7 @@ fn refuse(reason: &str) -> CellGridError {
 }
 
 /// A kernel failure while reading the wall, as the cell grid's refusal.
-fn kernel_err(e: crate::error::SolidError) -> CellGridError {
+fn kernel_err(e: &crate::error::SolidError) -> CellGridError {
     CellGridError::Parameter(format!("the wall could not be read: {e}"))
 }
 
@@ -68,13 +69,13 @@ fn kind_name(s: &Record) -> &'static str {
 
 /// The record label of face `f`: what the face is, with the record's own frame.
 fn label(k: &Kernel, b: &Brep, f: FaceId) -> Result<Record, CellGridError> {
-    let face = b.face(f).map_err(kernel_err)?;
+    let face = b.face(f).map_err(|e| kernel_err(&e))?;
     let surface = face
         .surface
         .as_ref()
         .ok_or_else(|| refuse("the picked face has no surface"))?;
     Ok(record_face(k, surface, &face.uv_domain)
-        .map_err(kernel_err)?
+        .map_err(|e| kernel_err(&e))?
         .surface)
 }
 
@@ -114,26 +115,28 @@ fn toward_axis(
     axis_point: Vec3,
     axis: Vec3,
 ) -> Result<bool, CellGridError> {
-    let face = b.face(f).map_err(kernel_err)?;
+    let face = b.face(f).map_err(|e| kernel_err(&e))?;
     let d = &face.uv_domain;
     let uv = Point2::new(0.5 * (d.u_min() + d.u_max()), 0.5 * (d.v_min() + d.v_max()));
     let surface = face.surface.as_ref();
-    let point = evaluate_surface_point(k, surface, uv).map_err(kernel_err)?;
-    let normal = evaluate_surface_normal(k, surface, uv).map_err(kernel_err)?;
+    let point = evaluate_surface_point(k, surface, uv).map_err(|e| kernel_err(&e))?;
+    let normal = evaluate_surface_normal(k, surface, uv).map_err(|e| kernel_err(&e))?;
     // The use on the outside (the infinite region's shell) sees the face from out of the
     // material: its `Same` orientation means the surface normal points out of the solid.
     let fu = outer_faceuse(b, f)
-        .map_err(kernel_err)?
+        .map_err(|e| kernel_err(&e))?
         .ok_or_else(|| refuse("the picked face is not in a shell"))?;
-    let same = b.faceuse(fu).map_err(kernel_err)?.orientation == OrientType::Same;
+    let same = b.faceuse(fu).map_err(|e| kernel_err(&e))?.orientation == OrientType::Same;
     let outward = if same { normal } else { normal * -1.0 };
-    material_toward_axis(axis_point, axis, point, outward).map_err(kernel_err)
+    material_toward_axis(axis_point, axis, point, outward).map_err(|e| kernel_err(&e))
 }
 
 /// The distinct edges of face `f`'s loops.
 fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>, CellGridError> {
     let mut out: Vec<EdgeId> = Vec::new();
-    for e in crate::topology::face::p4::edges(b, f, None, false, None).map_err(kernel_err)? {
+    for e in
+        crate::topology::face::p4::edges(b, f, None, false, None).map_err(|e| kernel_err(&e))?
+    {
         if !out.contains(&e) {
             out.push(e);
         }
@@ -150,8 +153,8 @@ fn axial_span(
 ) -> Result<Option<[f64; 2]>, CellGridError> {
     let mut span: Option<[f64; 2]> = None;
     for e in face_edges(b, g)? {
-        for v in edge_vertices(b, e).map_err(kernel_err)? {
-            let p: Point3 = b.vertex(v).map_err(kernel_err)?.point;
+        for v in edge_vertices(b, e).map_err(|e| kernel_err(&e))? {
+            let p: Point3 = b.vertex(v).map_err(|e| kernel_err(&e))?.point;
             let z = (p - axis_point).dot(axis);
             span = Some(match span {
                 None => [z, z],
@@ -209,7 +212,7 @@ pub fn cylinder_wall(
     }
 
     // One loop: a second loop is an opening in the wall.
-    if b.face(face).map_err(kernel_err)?.loops.len() != 1 {
+    if b.face(face).map_err(|e| kernel_err(&e))?.loops.len() != 1 {
         return Err(refuse(SPLIT));
     }
 
@@ -217,31 +220,33 @@ pub fn cylinder_wall(
     let mut seams = 0usize;
     let mut rims: Vec<Rim> = Vec::new();
     for e in face_edges(b, face)? {
-        let faces = edge_faces(b, e).map_err(kernel_err)?;
+        let faces = edge_faces(b, e).map_err(|e| kernel_err(&e))?;
         let others: Vec<FaceId> = faces.iter().copied().filter(|&g| g != face).collect();
         if others.is_empty() {
             seams += 1;
             continue;
         }
-        let vertices = edge_vertices(b, e).map_err(kernel_err)?;
-        if vertices.len() != 1 || others.len() != 1 {
+        let vertices = edge_vertices(b, e).map_err(|e| kernel_err(&e))?;
+        let ([vertex], [other]) = (vertices.as_slice(), others.as_slice()) else {
             return Err(refuse(PARTIAL));
-        }
-        let p: Point3 = b.vertex(vertices[0]).map_err(kernel_err)?.point;
+        };
+        let p: Point3 = b.vertex(*vertex).map_err(|e| kernel_err(&e))?.point;
         let z = (p - axis_point).dot(axis);
-        let ang = k.tolerances.ang_tol_rad().sin();
+        let ang = det::sin(k.tolerances.ang_tol_rad());
         // A neighbour the record cannot label is not a planar cap: the end counts as closed.
-        let open = label(k, b, others[0])
+        let open = label(k, b, *other)
             .ok()
             .and_then(|s| plane_normal(&s))
             .is_some_and(|n| n.cross(axis).length() <= ang);
         rims.push(Rim { z, open });
     }
-    if seams != 1 || rims.len() != 2 {
+    rims.sort_by(|a, c| a.z.total_cmp(&c.z));
+    let [lo, hi] = rims.as_slice() else {
+        return Err(refuse(PARTIAL));
+    };
+    if seams != 1 {
         return Err(refuse(PARTIAL));
     }
-    rims.sort_by(|a, c| a.z.total_cmp(&c.z));
-    let (lo, hi) = (&rims[0], &rims[1]);
     if hi.z - lo.z <= tol {
         return Err(refuse(PARTIAL));
     }
@@ -255,7 +260,7 @@ pub fn cylinder_wall(
     };
 
     // Every other face: on the same cylinder (a split wall), or the wall's other surface.
-    let ang = k.tolerances.ang_tol_rad().sin();
+    let ang = det::sin(k.tolerances.ang_tol_rad());
     let mut facing: Option<f64> = None;
     for g in b.faces().ids() {
         if g == face {
@@ -285,7 +290,7 @@ pub fn cylinder_wall(
             },
         };
         if facing_cylinders(k, &this, &other)
-            .map_err(kernel_err)?
+            .map_err(|e| kernel_err(&e))?
             .is_none()
         {
             continue;

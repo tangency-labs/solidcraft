@@ -3911,7 +3911,7 @@ mod wall_tests {
 
     /// `v` turned right-handed by `angle` about the unit `k`.
     fn turn(k: [f64; 3], v: [f64; 3], angle: f64) -> [f64; 3] {
-        let (s, c) = angle.sin_cos();
+        let (s, c) = crate::math::det::sin_cos(angle);
         let kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
         let kxv = [
             k[1] * v[2] - k[2] * v[1],
@@ -4220,9 +4220,25 @@ mod wall_tests {
     fn a_bore_unrolls_the_other_way_round_and_its_sectors_follow() {
         let (outside, inside) = (tube(), bore());
         let a = 0.1_f64;
-        let [x, z] = unroll_point(&outside, [30.0 * a.cos(), 30.0 * a.sin(), 5.0]).unwrap();
+        let [x, z] = unroll_point(
+            &outside,
+            [
+                30.0 * crate::math::det::cos(a),
+                30.0 * crate::math::det::sin(a),
+                5.0,
+            ],
+        )
+        .unwrap();
         assert!((x - 3.0).abs() < 1e-12 && (z - 5.0).abs() < 1e-12);
-        let [x, _] = unroll_point(&inside, [27.0 * a.cos(), 27.0 * a.sin(), 5.0]).unwrap();
+        let [x, _] = unroll_point(
+            &inside,
+            [
+                27.0 * crate::math::det::cos(a),
+                27.0 * crate::math::det::sin(a),
+                5.0,
+            ],
+        )
+        .unwrap();
         assert!((x - (TAU * 27.0 - 2.7)).abs() < 1e-9, "{x}");
         let spec = closing_spec(&inside);
         let plan = plan_wall(&inside, &spec, WallDepth::Through).unwrap();

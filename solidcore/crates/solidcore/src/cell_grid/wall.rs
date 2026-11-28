@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+use crate::math::det;
 use crate::math::Vec2;
 use crate::prism::profile::{Loop2, Seg2};
 
@@ -161,7 +162,7 @@ pub fn closing_steps(spec: &CellGridSpec, circumference: f64) -> Result<(i64, i6
         let (ar, br) = (a.round(), b.round());
         let rx = ar * v1.x + br * v2.x - c;
         let ry = ar * v1.y + br * v2.y;
-        if (ar != 0.0 || br != 0.0) && rx.hypot(ry) <= 1e-9 * c {
+        if (ar != 0.0 || br != 0.0) && det::hypot(rx, ry) <= 1e-9 * c {
             return Ok((ar as i64, br as i64));
         }
     }
@@ -206,7 +207,7 @@ fn not_closing(spec: &CellGridSpec, c: f64, v1: Vec2, v2: Vec2) -> CellGridError
     );
     // The shortest lattice translation along x (the period round the wall) and the least x step
     // between columns, both found among small step combinations.
-    let scale = v1.x.hypot(v1.y).max(v2.x.hypot(v2.y));
+    let scale = det::hypot(v1.x, v1.y).max(det::hypot(v2.x, v2.y));
     let mut period = f64::INFINITY;
     let mut column = f64::INFINITY;
     for a in -PERIOD_SEARCH..=PERIOD_SEARCH {
@@ -367,21 +368,20 @@ pub fn plan_wall(
             r_in.to_bits(),
             r_out.to_bits(),
         ];
-        let master = match keys.get(&key) {
-            Some(&m) => m,
-            None => {
-                let m = out.masters.len() as u32;
-                out.masters.push(SectorMaster {
-                    plane_origin: wall.axis_point,
-                    plane_x: wall.x_dir,
-                    plane_y: wall.axis,
-                    section_lo: [r_in, 0.0],
-                    section_hi: [r_out, height],
-                    sweep,
-                });
-                keys.insert(key, m);
-                m
-            }
+        let master = if let Some(&m) = keys.get(&key) {
+            m
+        } else {
+            let m = out.masters.len() as u32;
+            out.masters.push(SectorMaster {
+                plane_origin: wall.axis_point,
+                plane_x: wall.x_dir,
+                plane_y: wall.axis,
+                section_lo: [r_in, 0.0],
+                section_hi: [r_out, height],
+                sweep,
+            });
+            keys.insert(key, m);
+            m
         };
         // The master spans angles REVOLVE_SIGN * [0, sweep] (right-handed about the axis); the
         // cell spans sigma * [x0 / r, x1 / r].
@@ -480,12 +480,12 @@ pub fn unroll_point(wall: &CylinderWall, p: [f64; 3]) -> Result<[f64; 2], CellGr
     let d = sub(p, wall.axis_point);
     let z = dot(d, wall.axis);
     let (u, v) = (dot(d, wall.x_dir), dot(d, wall.tangent));
-    if !(u.hypot(v) > wall.tol) {
+    if !(det::hypot(u, v) > wall.tol) {
         return Err(CellGridError::Parameter(
             "the point is on the wall's axis".into(),
         ));
     }
-    let mut angle = v.atan2(u);
+    let mut angle = det::atan2(v, u);
     if angle < 0.0 {
         angle += TAU;
     }
@@ -612,7 +612,7 @@ fn cell_box(cell: &GridCell, tol: f64) -> Option<[f64; 4]> {
 /// the unit `k`, then shifts by `shift` along `k`.
 fn placement(q: [f64; 3], k: [f64; 3], angle: f64, shift: f64) -> [[f64; 4]; 4] {
     let [x, y, z] = k;
-    let (s, c) = angle.sin_cos();
+    let (s, c) = det::sin_cos(angle);
     let d = 1.0 - c;
     let rows = [
         [c + x * x * d, x * y * d - z * s, x * z * d + y * s],
