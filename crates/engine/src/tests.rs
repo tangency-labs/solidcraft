@@ -18,6 +18,10 @@ mod weld_tests {
             assert_eq!(settings.root_gap, Some(0.));
             assert!(settings.add_fillet);
         }
+        for root in solidcraft_doc::weld::ROOTS {
+            s.execute("weld.create", &json!({"weld_type":"butt", "root":root})).unwrap();
+            assert_eq!(s.doc.welds.last().unwrap().settings.root, *root);
+        }
         s.execute("weld.create", &json!({"weld_type":"fillet", "size":{"a":3,"z1":4,"z2":6,"s":5}})).unwrap();
         assert_eq!(s.doc.welds.last().unwrap().settings.size["z2"], 6.);
         for mode in ["pitch", "count", "points"] {
@@ -33,6 +37,7 @@ mod weld_tests {
             json!({"weld_type":"butt","penetration":"partial"}),
             json!({"weld_type":"butt","size":{"h":1,"s":2}}),
             json!({"weld_type":"butt","root":"unknown"}),
+            json!({"weld_type":"butt","root":"as_welded","picks":{"backing":[{"point":[0,0,0]}]}}),
             json!({"weld_type":"butt","root_gap":-1}),
             json!({"weld_type":"butt","root_gap":"1/0"}),
             json!({"weld_type":"fillet","symbol_standard":"jis"}),

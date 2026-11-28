@@ -129,7 +129,8 @@ pub struct WeldCreateParams {
     pub groove: Option<String>,
     /// Butt penetration: full (default, no s) or partial (requires s).
     pub penetration: Option<String>,
-    /// Butt root: as_welded (default), melt_through or backing_run.
+    /// Butt root: as_welded (default), melt_through, backing_run, backing_permanent (backing strip
+    /// left in place, ISO 2553 M) or backing_removable (taken off after welding, MR).
     pub root: Option<String>,
     /// Tack placement: pitch (default), count or points. Size n is a positive integer.
     pub tack_mode: Option<String>,
@@ -137,7 +138,8 @@ pub struct WeldCreateParams {
     pub root_gap: Option<LengthExpr>,
     /// Add a fillet to the butt weld. Default: false.
     pub add_fillet: Option<bool>,
-    /// Pick groups: line, groove, point, hole, ring or area. Default: empty.
+    /// Pick groups: line, groove, point, hole, ring, area or backing (the face of a butt weld's
+    /// backing strip, with a backing root). Default: empty.
     #[serde(default)]
     pub picks: Option<BTreeMap<String, Vec<WeldPickParams>>>,
     /// Type-specific positive sizes: a,z,z1,z2,h,s,d,w,t,l,e (length expressions), n (unitless positive integer).
