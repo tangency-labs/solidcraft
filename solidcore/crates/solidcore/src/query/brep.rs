@@ -2413,6 +2413,46 @@ mod tests {
         }
     }
 
+    /// At each latitude and longitude, the ray passes the centre at distance `offset`
+    /// and at ray parameter 20. Its squared distance to the centre is therefore
+    /// `offset² + (t - 20)²`, including when the ray lies in the seam plane.
+    fn check_sphere_silhouette_hits(inset: f64, expected: &[f64]) {
+        let mut k = Kernel::default();
+        for latitude in [0.0_f64, 45.0] {
+            let (sin_lat, cos_lat) = det::sin_cos(latitude.to_radians());
+            for longitude in [0.0_f64, 30.0, 90.0, 200.0] {
+                let mut ball =
+                    crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 2.0)
+                        .unwrap();
+                let (sin_lon, cos_lon) = det::sin_cos(longitude.to_radians());
+                let radial = Vec3::new(cos_lon, sin_lon, 0.0);
+                let axis = Vec3::new(0.0, 0.0, 1.0);
+                let foot = (cos_lat * radial + sin_lat * axis) * (2.0 - inset);
+                let direction = -sin_lat * radial + cos_lat * axis;
+                let ray = Ray::new(foot - 20.0 * direction, direction).unwrap();
+                let hits = face_hits(&k, &mut ball, ray).unwrap();
+                let case = (inset, latitude, longitude);
+                assert_eq!(hits.len(), expected.len(), "{case:?}: {hits:?}");
+                for (hit, distance) in hits.iter().zip(expected) {
+                    assert!((hit.distance - distance).abs() < 1e-9, "{case:?}: {hits:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ray_just_inside_a_sphere_silhouette_crosses_twice_on_and_off_the_seam() {
+        for inset in [1e-7, 1e-6] {
+            let half = (inset * (4.0_f64 - inset)).sqrt();
+            check_sphere_silhouette_hits(inset, &[20.0 - half, 20.0 + half]);
+        }
+    }
+
+    #[test]
+    fn a_tangent_ray_touches_a_sphere_once_on_and_off_the_seam() {
+        check_sphere_silhouette_hits(0.0, &[20.0]);
+    }
+
     /// #21621 and the #22030 reviews: shallow rays through a cylinder's side. On the
     /// cylinder of radius r and height 4r about z, the ray through p = r(cos t, sin t, 0) +
     /// (0, 0, 2r) on its side along d = c r̂ + s t̂ + ẑ (r̂ and t̂ the radial and tangent
