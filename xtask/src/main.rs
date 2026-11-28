@@ -52,7 +52,8 @@ commands:
                   and the per-crate count of paths into solidcore internals (xtask/solidcore-paths.txt);
                   `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet
                   (xtask/kernel-coupling.txt): app crates' solidcore dependencies and references only fall;
-                  `layers --kernel-coupling-shrink` lowers its lines to today's counts
+                  `layers --kernel-coupling-shrink` lowers its lines to today's counts,
+                  `layers --kernel-coupling-print` prints today's coupling in its format
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
@@ -332,7 +333,8 @@ fn cmd_action_matrix(bless: bool, results: Option<&str>, from: Option<&str>) -> 
 }
 
 fn cmd_layers() -> Result<(), String> {
-    let crates = layers::from_metadata(&metadata()?, Some(&root()))?;
+    let meta = metadata()?;
+    let crates = layers::from_metadata(&meta, Some(&root()))?;
     println!("Dependency layering (plan/architecture.md §3)\n");
     println!("{:<28} {:<14} workspace deps", "crate", "layer");
     for c in &crates {
@@ -359,7 +361,7 @@ fn cmd_layers() -> Result<(), String> {
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
     // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
     // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
-    let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
+    let all = solidcore_paths::scan(&root(), &kernel_coupling::idents(&layers::read_solidcore_manifests(&root())?, &meta), &[])?;
     let public = layers::parse_public(&layers::read_public(&root())?);
     let paths: std::collections::BTreeMap<String, usize> = all
         .iter()
@@ -406,8 +408,9 @@ fn cmd_layers() -> Result<(), String> {
 /// coupling (never adds or raises a line). `--kernel-coupling-print`: print today's coupling in the
 /// allowlist's format, without writing.
 fn cmd_kernel_coupling(write: bool) -> Result<(), String> {
-    let crates = layers::from_metadata(&metadata()?, Some(&root()))?;
-    let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
+    let meta = metadata()?;
+    let crates = layers::from_metadata(&meta, Some(&root()))?;
+    let all = solidcore_paths::scan(&root(), &kernel_coupling::idents(&layers::read_solidcore_manifests(&root())?, &meta), &[])?;
     let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
     if !write {
         print!("{}", kernel_coupling::render(&now));

@@ -7,7 +7,8 @@
 # `cargo xtask layers` (xtask/src/kernel_coupling.rs) fails on a dependency not listed here and on
 # a count above its line. The list only shrinks: when your change removes coupling, the check
 # prints "update the allowlist", and `cargo xtask layers --kernel-coupling-shrink` lowers the lines
-# for you. Never add or raise a line.
+# for you. Never add or raise a line; the one exception is a crate that moves or splits, whose
+# lines follow it with the same totals.
 dep apps/solidcraft-cli solidcore-record
 dep crates/develop solidcore-record
 dep crates/doc solidcore-record
