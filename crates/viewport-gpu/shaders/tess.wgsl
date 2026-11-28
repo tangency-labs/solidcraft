@@ -418,6 +418,14 @@ fn collapsed_boundary(s: Surface, u: f32, v: f32) -> bool {
     }
     return false;
 }
+// Whether `(u, v)` is at an end of a revolution's profile: a pole of a sphere or the apex of a
+// cone when the profile meets the axis. f32 rounding leaves a tiny tangent there, so the
+// normal is taken from a step inside, as before.
+fn revolved_end(s: Surface, u: f32, v: f32) -> bool {
+    if (s.kind != REVOLVED) { return false; }
+    let t = select(u, v, s.swap != 0u);
+    return t <= data[s.knots_u + s.pu] || t >= data[s.knots_u + s.nu];
+}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -428,7 +436,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s = surfaces[vert.surface];
     let d = derivs(s, vert.u, vert.v);
     var n = oriented(s, stable_normal(d.du, d.dv).xyz);
-    if (collapsed_boundary(s, vert.u, vert.v)) { n = vec3<f32>(0.0); }
+    if (collapsed_boundary(s, vert.u, vert.v) || revolved_end(s, vert.u, vert.v)) { n = vec3<f32>(0.0); }
     if (!(dot(n, n) > 0.0) || !d.ok) {
         // The first interior normal can be ill-conditioned at a higher-order
         // pole. Require agreement across bounded increasing interior steps.
