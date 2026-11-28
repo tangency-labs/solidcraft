@@ -1364,7 +1364,7 @@ fn a_far_from_origin_cylindrical_cavity_keeps_its_void_orientation() {
             assert!(read.failures.is_empty(), "tilted={tilted} flip={flip_oriented}: {:?}", read.failures);
             assert_eq!(read.solids.len(), 1);
             let mut back = solidcore_convert::brep::to_kernel_body(&mut kernel, &read.solids[0].brep, true).unwrap();
-            let mass = brep_mass_properties_default(&mut kernel, &mut back, 1e-8, 1.0, origin).unwrap();
+            let mass = brep_mass_properties_default(&kernel, &mut back, 1e-8, 1.0, origin).unwrap();
             assert!(
                 (mass.properties.volume - expected).abs() <= 1e-4,
                 "tilted={tilted} flip={flip_oriented}: volume {} != expected {expected}",
