@@ -8976,8 +8976,9 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
 }
 
 /// A Join whose material meets none of its targets still joins it, to the first target as a
-/// separate piece (see `apply_traced`), and so does an Emboss, which raises its profiles with a Join
-/// and has no operation to pick (#23375): a valid body in several pieces, but rarely what was meant
+/// separate piece (see `apply_traced`), and so do an Emboss (#23375), a Rib, a Mirror of a Rib and
+/// a raised Cell Grid, which join with no operation to pick (#23673): a valid body in several
+/// pieces, but rarely what was meant
 /// when Join was left on by mistake. Says so when a feature's Join leaves the bodies it changed
 /// in more pieces than they had (#4434). Combine joins the bodies it is given, apart or not.
 fn note_join_apart(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
@@ -8985,12 +8986,18 @@ fn note_join_apart(doc: &Document, before: &ModelState, after: &ModelState, f: &
     if bodies.is_empty() && features.iter().filter_map(|id| doc.feature(id.0)).any(|source| {
         !source.suppressed && matches!(source.kind, FeatureKind::Extrude { operation: Operation::Join, .. })
     }));
-    let emboss = matches!(&f.kind, FeatureKind::Emboss { deboss: false, .. });
-    if feature_operation(f) != Some(Operation::Join) && !mirrored_join && !emboss {
+    let picked_join = feature_operation(f) == Some(Operation::Join) || mirrored_join;
+    // An Emboss, a Rib and a raised Cell Grid join with no operation to pick, and a Mirror of a
+    // Rib joins its copies the same way (#23673).
+    let always_joins = |g: &Feature| feature_operation(g).is_none() && feature_op(g).0 == Operation::Join;
+    let mirrored_fixed = matches!(&f.kind, FeatureKind::Mirror { features, bodies, .. }
+        if bodies.is_empty() && features.iter().filter_map(|id| doc.feature(id.0)).any(|source| !source.suppressed && always_joins(source)));
+    let fixed_join = matches!(&f.kind, FeatureKind::Emboss { deboss: false, .. }) || feature_op(f).0 == Operation::Join || mirrored_fixed;
+    if !picked_join && !fixed_join {
         return;
     }
-    // The Emboss window has no New Body to point to.
-    let hint = if emboss { "" } else { " (New Body makes it a body of its own)" };
+    // Only a window with an operation to pick has a New Body to point to.
+    let hint = if picked_join { " (New Body makes it a body of its own)" } else { "" };
     for (name, n) in join_pieces_added(before, after) {
         append_warning(warning, format!("the joined piece doesn't touch `{name}`, so `{name}` is now in {n} separate pieces{hint}"));
     }
@@ -15623,6 +15630,35 @@ fn pattern_bodies(
             }
         }
     }
+    // Validate every intended name before copying anything. Templates bypass stored legacy
+    // names so growing and shrinking a pattern cannot change a survivor's name.
+    let template = match &f.kind {
+        FeatureKind::Pattern { body_name_template, join, .. } => {
+            if body_name_template.is_some() && *join {
+                return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
+            }
+            body_name_template.as_deref()
+        }
+        _ => None,
+    };
+    let mut template_names = Vec::new();
+    if let Some(template) = template {
+        if template.trim().is_empty() {
+            return Err(DocError::Invalid("body_name_template must be a nonempty string".into()));
+        }
+        if bodies.len().saturating_mul(mats.len()) > 1 && !template.contains("{i}") {
+            return Err(DocError::Invalid("body_name_template must contain {i} when creating more than one copy".into()));
+        }
+        let mut taken: std::collections::HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+        for i in 1..=bodies.len().saturating_mul(mats.len()) {
+            let name = template.replace("{i}", &i.to_string()).trim().to_string();
+            if !taken.insert(name.clone()) {
+                return Err(DocError::Invalid(format!("Body name `{name}` is already in use")));
+            }
+            template_names.push(name);
+        }
+    }
+    let mut template_names = template_names.into_iter();
     let run_one = |&(s, k): &(usize, usize)| -> Result<Body> {
         let Some(Ok(p)) = prepared.get(s) else { return Err(DocError::Invalid("pattern body".into())) };
         let Some(&local) = p.locals.get(k) else { return Err(DocError::Invalid("pattern transform".into())) };
@@ -15648,6 +15684,10 @@ fn pattern_bodies(
         let p = match entry {
             Ok(p) => p,
             Err(PatternPrepError::Missing { error: e, .. } | PatternPrepError::WrongPlacement(e) | PatternPrepError::LeftOut(e)) => {
+                // Preparation failures keep the same template slots as transform failures.
+                for _ in 0..mats.len() {
+                    let _ = template_names.next();
+                }
                 skipped.push(n.to_string());
                 left_out.push(s);
                 first_error.get_or_insert(e);
@@ -15667,6 +15707,11 @@ fn pattern_bodies(
             }
         }
         if let Some(e) = body_err {
+            if template.is_some() {
+                for _ in 0..mats.len() {
+                    let _ = template_names.next();
+                }
+            }
             // Only once every copy of this body is made: a body that fails leaves none behind.
             skipped.push(n.to_string());
             left_out.push(s);
@@ -15676,7 +15721,11 @@ fn pattern_bodies(
         for (k, (body, local)) in copies.into_iter().enumerate() {
             let copy = moved_copy(&p.mb, body, k + 1);
             let slot = pattern_name_slot(f.body_names.len(), count, mats.len(), s, k, f.pattern_names_in_order);
-            let name = pattern_copy_name(&mut names, f, slot, &p.mb.name);
+            let name = if template.is_some() {
+                template_names.next().ok_or_else(|| DocError::Invalid("missing pattern copy name".into()))?
+            } else {
+                pattern_copy_name(&mut names, f, slot, &p.mb.name)
+            };
             copy_sheet(st, &p.mb.name, &name, &local);
             let mut mb = ModelBody::traced_new(name, copy, f.id);
             // A copy is its source moved: it is drawn from the source's triangles and display plans,
@@ -18900,10 +18949,16 @@ fn nearest_object_face(b: &ModelBody, p: Vec3, normal: Option<Vec3>) -> Option<(
 /// cut the face away there: the copy still ends at the face the feature names, as the feature
 /// did, not at a face that later feature left at the point, such as a chamfer's slope (#17692).
 fn object_face(st: &ModelState, name: Option<&str>, p: Vec3, normal: Option<Vec3>) -> Option<(usize, usize)> {
-    if let Some(n) = name.filter(|n| !n.is_empty())
-        && let Some(hit) = crate::naming::locate_face(st, n, p)
-    {
-        return Some((hit.body, hit.face));
+    if let Some(n) = name.filter(|n| !n.is_empty()) {
+        if let Some(hit) = crate::naming::locate_face(st, n, p) {
+            return Some((hit.body, hit.face));
+        }
+        // The face split in pieces, the point maybe on none of them: its surface is theirs, not
+        // that of whichever other face is now nearest the point, such as the wall of the cut that
+        // split it (#23612).
+        if let Some(piece) = crate::name_lookup::nearest_split_face_piece(st, n, p) {
+            return Some(piece);
+        }
     }
     face_at(st, p, normal)
 }
@@ -20876,7 +20931,10 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Pattern { features, pattern, bodies, placements, components, join, .. } => {
+        FeatureKind::Pattern { features, pattern, bodies, placements, components, join, body_name_template, .. } => {
+            if body_name_template.is_some() && (bodies.is_empty() || !components.is_empty() || *join) {
+                return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
+            }
             // Component placements are reconciled on the document after evaluation (#12116).
             if !components.is_empty() {
                 let _ = pattern_transforms(doc, vals, st, f.component, pattern)?;
