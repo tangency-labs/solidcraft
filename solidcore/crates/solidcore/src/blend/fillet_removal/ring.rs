@@ -244,6 +244,12 @@ fn apex_point(axis: Axis, [r, z]: [f64; 2], at: Point3) -> Point3 {
     axis.origin + axis.dir * z + radial * r
 }
 
+/// Not upstream: whether `s` is a cone about `axis` that is no cylinder, a chamfer's bevel: a
+/// wall (a cylinder) or a floor (a plane) between two coaxial neighbours is no chamfer.
+fn bevel_about(s: &Surface, axis: &Axis, tol: f64) -> bool {
+    matches!(s.kind(), SurfaceKind::Cone(c) if !c.is_cylinder()) && profile_line(s, axis, tol).is_some()
+}
+
 /// Not upstream: whether the apex `(r, z)` lies off the axis and, at each rail of `face`,
 /// past the rail from the neighbour across it: on the neighbour's continuation, not within it.
 fn apex_past_rails(
@@ -660,7 +666,9 @@ impl RingFilletRemoval {
         let Ok((axis, apex)) = coaxial_apex(s0, s1, tol_3d) else {
             return Ok(None);
         };
-        if !apex_past_rails(k, scratch, face, &axis, apex, tol_3d)? {
+        if !bevel_about(face_surface(scratch, face)?, &axis, tol_3d)
+            || !apex_past_rails(k, scratch, face, &axis, apex, tol_3d)?
+        {
             return Ok(None);
         }
         let mut removal = Self::new(face, tol_3d).for_rails(RingRails::Chamfer);

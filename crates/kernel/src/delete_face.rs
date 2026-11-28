@@ -1699,6 +1699,20 @@ mod tests {
         assert!(e.contains("to remove a tangent chain of rounds, select all the round faces"), "{e}");
     }
 
+    /// The wall of a wide hole under its chamfer is no chamfer either, though the chamfer's cone
+    /// would reach the bottom (at r 6): it keeps the curved-neighbour refusal.
+    #[test]
+    fn deleting_the_wall_under_a_wide_hole_chamfer_is_still_refused() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 10.0, 7.0).unwrap();
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        let chamfered = chamfer(&holed, &[Vec3::new(30.0, 15.0, 5.0)], 1.0).unwrap();
+        let wall = cylinder_faces(&chamfered);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let e = delete_faces(&chamfered, &wall).unwrap_err().to_string();
+        assert!(e.contains("to remove a tangent chain of rounds, select all the round faces"), "{e}");
+    }
+
     /// A flat face beside curved faces is no round: the planar healer's refusal stands, and
     /// fillet removal is not asked.
     #[test]

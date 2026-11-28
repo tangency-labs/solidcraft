@@ -2519,7 +2519,7 @@ mod tests {
         }
     }
 
-    /// A box's vertical edge chamfer: long edges along `x = 10`, `y = 0`; short along z.
+    /// A box's vertical edge chamfer: its two long sides (8) run along z, its two short ends (1.4) along x.
     fn box_chamfer() -> [Across; 4] {
         let z = Vec3::new(0.0, 0.0, 1.0);
         let x = Vec3::new(1.0, 0.0, 0.0);
