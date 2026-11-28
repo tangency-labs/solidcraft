@@ -2631,7 +2631,8 @@ pub(crate) fn set_up_polar_conversion(
         // watch out for tolerance creep: a measured end that is the STEP end to rounding
         // keeps the STEP end, by its angle (upstream) or, not upstream (#18461), where the
         // two are one point to the scaled zero of the measured point's coordinates
-        let radius = max2(e.radius_x, e.radius_y);
+        // (a radius may be signed)
+        let radius = max2(e.radius_x.abs(), e.radius_y.abs());
         let same_end = |change_deg: f64, pnt: Point3| {
             (change_deg < EFF_ZERO * 1000.0 && change_deg > -EFF_ZERO * 1000.0)
                 || radius * (change_deg * PI / 180.0).abs()
