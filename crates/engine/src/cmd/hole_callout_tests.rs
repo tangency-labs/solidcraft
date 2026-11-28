@@ -896,10 +896,22 @@ fn a_disc_across_a_counterbore_mouth_is_not_an_open_counterbore() {
 #[test]
 fn material_off_the_axis_inside_a_counterbore_or_its_bore_is_not_invisible() {
     for (label, command, params) in [
-        ("offset disc across the axis", "solid.cylinder", json!({"base": [18, 15, 30], "axis": [0, 0, 1], "diameter": 6, "height": 0.2, "operation": "join"})),
-        ("off-axis pin in the mouth", "solid.cylinder", json!({"base": [20.5, 15, 30], "axis": [0, 0, 1], "diameter": 2, "height": 0.2, "operation": "join"})),
+        (
+            "offset disc across the axis",
+            "solid.cylinder",
+            json!({"base": [18, 15, 30], "axis": [0, 0, 1], "diameter": 6, "height": 0.2, "operation": "join"}),
+        ),
+        (
+            "off-axis pin in the mouth",
+            "solid.cylinder",
+            json!({"base": [20.5, 15, 30], "axis": [0, 0, 1], "diameter": 2, "height": 0.2, "operation": "join"}),
+        ),
         ("small box in the mouth", "solid.box", json!({"corner": [16, 14, 30], "length": 4, "width": 2, "height": 0.2, "operation": "join"})),
-        ("box in the counterbore cavity", "solid.box", json!({"corner": [14, 14, 27.5], "length": 2, "width": 2, "height": 0.5, "operation": "join"})),
+        (
+            "box in the counterbore cavity",
+            "solid.box",
+            json!({"corner": [14, 14, 27.5], "length": 2, "width": 2, "height": 0.5, "operation": "join"}),
+        ),
         ("box in the bore", "solid.box", json!({"corner": [14, 14, 15], "length": 2, "width": 2, "height": 1, "operation": "join"})),
     ] {
         let mut s = Session::default();

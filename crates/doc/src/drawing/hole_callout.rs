@@ -578,11 +578,8 @@ fn stray_bore(st: &ModelState, id: u64, holes: &[Vec3], dir: Vec3, r: f64) -> bo
 fn volume_in_hole(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, form: &Form, depth: Option<f64>) -> f64 {
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
     use solidcraft_kernel::BoolOp;
-    let bodies: Vec<_> = st
-        .bodies
-        .iter()
-        .filter(|b| !b.body.is_mesh() && crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix)))
-        .collect();
+    let bodies: Vec<_> =
+        st.bodies.iter().filter(|b| !b.body.is_mesh() && crate::naming::face_names(b).iter().any(|n| n.starts_with(prefix))).collect();
     // How far a through hole is followed: across the biggest of its bodies.
     let reach = bodies
         .iter()
