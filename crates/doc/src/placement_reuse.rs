@@ -505,7 +505,16 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && points.as_ref().is_none_or(|sp| own_sketch(doc, components, sp.sketch.0, f.component))
                 && boolean_targets_local(doc, before, f, Operation::Cut, &[])
         }
-        FeatureKind::Pattern { features, pattern, bodies, placements, components: pat_components, occurrences: _, join: _ } => {
+        FeatureKind::Pattern {
+            body_name_template: _,
+            features,
+            pattern,
+            bodies,
+            placements,
+            components: pat_components,
+            occurrences: _,
+            join: _,
+        } => {
             if !no_attachments(f) || !pat_components.is_empty() || !placements.is_empty() {
                 return false;
             }

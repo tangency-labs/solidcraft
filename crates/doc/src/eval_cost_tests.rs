@@ -8945,6 +8945,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
     let base_pat = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(base_cut)],
                 pattern: serde_json::from_value(serde_json::json!({
                     "type": "rectangular",
@@ -9465,6 +9466,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
         let pat_id = doc
             .add_feature(
                 FeatureKind::Pattern {
+                    body_name_template: None,
                     features: vec![FeatureId(cut_id)],
                     pattern: serde_json::from_value(serde_json::json!({
                         "type": "rectangular",
