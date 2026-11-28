@@ -345,6 +345,9 @@ fn project_records(
             }
             DxfShape::SourcePolyline { vertices, closed } => {
                 let count = if *closed { vertices.len() } else { vertices.len().saturating_sub(1) };
+                // Repeated INSERTs must pay for every segment examined, even
+                // if coincident vertices produce no sketch geometry.
+                visit(work, count)?;
                 for i in 0..count {
                     let (Some(a), Some(b)) = (vertices.get(i), vertices.get((i + 1) % vertices.len())) else { continue };
                     if a.at.dist(b.at) < 1e-12 {

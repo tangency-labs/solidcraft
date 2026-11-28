@@ -3819,6 +3819,22 @@ mod tests {
     }
 
     #[test]
+    fn source_polyline_projection_charges_even_coincident_segments() {
+        for closed in [false, true] {
+            let text = format!(
+                "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n3\n70\n{}\n10\n0\n20\n0\n10\n0\n20\n0\n10\n0\n20\n0\n0\nENDSEC\n0\nEOF\n",
+                usize::from(closed)
+            );
+            let mut file = read_dxf_file_with_profile(&text, DxfReadProfile::SketchImport).unwrap();
+            let cost = 1 + if closed { 3 } else { 2 };
+            file.set_source_work(MAX_WORK - cost);
+            assert!(file.sketch_geometry().unwrap().is_empty());
+            file.set_source_work(MAX_WORK - cost + 1);
+            assert!(file.sketch_geometry().unwrap_err().to_string().contains("too complex"));
+        }
+    }
+
+    #[test]
     fn source_insert_checks_aggregate_variable_payload_before_first_expanded_array_clone() {
         // 1,000 points a copy, and as many copies as the copy budget takes plus 1,000: the
         // payload of all of them is past the budget.
