@@ -2396,9 +2396,11 @@ fn gpu_ready(a: &mut App, gpu: &GpuSetup, built: solidcraft_ui_egui::WgpuBuilt) 
 }
 
 /// The window's graphics setup: eframe's own (`WgpuConfiguration::default()`), which lets wgpu
-/// pick the backends (`WGPU_BACKEND`, else every one it was built with) and the adapter (a
-/// high-performance one, `WGPU_POWER_PREF` aside), with wgpu's default limits, flags and
-/// present mode. Only two things are ours, both the user's choice:
+/// pick the adapter (a high-performance one, `WGPU_POWER_PREF` aside), with wgpu's default
+/// limits, flags and present mode. The backends are wgpu's (`WGPU_BACKEND`, else every one it
+/// was built with), except on Windows, where Automatic starts D3D12 alone, as Firefox's WebGPU
+/// does there (`startup::window_backends`). Otherwise only two things are ours, both the user's
+/// choice:
 /// - `preference` (`graphics.json`'s `backend`, Preferences › Graphics › Graphics API: `dx12`,
 ///   `vulkan`, `gl` or a comma list) starts those backends, unless `WGPU_BACKEND` names others;
 ///   Preferences' adapter (or `WGPU_ADAPTER_NAME`) is taken when it is there.
@@ -3218,8 +3220,9 @@ mod viewport_tests {
 
 #[cfg(test)]
 mod msaa_tests {
-    /// The window's setup is eframe's own: wgpu's backends, adapter choice, instance flags and
-    /// present mode. Only the user's choice of API changes the backends. The device request is
+    /// The window's setup is eframe's own: wgpu's adapter choice, instance flags and present
+    /// mode, and wgpu's backends except on Windows, where Automatic is D3D12 alone. The user's
+    /// choice of API names the backends. The device request is
     /// egui-wgpu's with `window_device_request`'s two targeted changes (tested in viewport-gpu).
     #[test]
     fn the_window_uses_eframes_own_wgpu_setup() {
@@ -3230,7 +3233,11 @@ mod msaa_tests {
         if std::env::var_os("WGPU_ADAPTER_NAME").is_none() {
             assert!(setup.native_adapter_selector.is_none(), "wgpu picks the adapter");
         }
-        assert_eq!(setup.instance_descriptor.backends, stock_setup.instance_descriptor.backends);
+        if std::env::var_os(crate::startup::WGPU_BACKEND_ENV).is_none() && cfg!(target_os = "windows") {
+            assert_eq!(setup.instance_descriptor.backends, eframe::wgpu::Backends::DX12, "Automatic on Windows: no Vulkan or OpenGL driver");
+        } else {
+            assert_eq!(setup.instance_descriptor.backends, stock_setup.instance_descriptor.backends);
+        }
         assert_eq!(setup.instance_descriptor.flags, stock_setup.instance_descriptor.flags);
         assert_eq!(setup.power_preference, stock_setup.power_preference);
         assert_eq!(ours.surface.present_mode, stock.surface.present_mode);

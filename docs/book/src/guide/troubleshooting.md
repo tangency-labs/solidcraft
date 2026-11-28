@@ -167,18 +167,19 @@ A graphics driver can crash the app while it starts, before SolidCraft can show 
 old Intel Vulkan driver, `igvk64.dll`, did). Windows' Event Viewer names the driver under
 *Windows Logs › Application* ("Faulting module name").
 
-SolidCraft lets wgpu, its graphics library, choose the graphics API and the graphics card, the
-same way any app built on it does: on Windows it looks at Vulkan, Direct3D 12 and OpenGL and
-takes the most capable card, on macOS Metal, on Linux Vulkan, then OpenGL. Choosing the API in
-**Preferences > Graphics > Graphics API**, or setting `WGPU_BACKEND`, starts only that one.
+SolidCraft lets wgpu, its graphics library, choose the graphics card. On Windows it starts
+Direct3D 12 alone, as Firefox does with the same library, so the Vulkan and OpenGL drivers are
+not loaded unless you choose them; on macOS it uses Metal, on Linux Vulkan, then OpenGL.
+Choosing the API in **Preferences > Graphics > Graphics API**, or setting `WGPU_BACKEND`,
+starts only that one.
 
 If the window can't open, SolidCraft starts once more on the software renderer, which doesn't
 depend on the graphics driver. After a launch that failed to come up or lost its graphics device,
 the next one starts in safe graphics mode on the software renderer.
 
 Choose **Preferences > Graphics > Graphics API** to select an API for the next start.
-The page shows the current API separately from the saved choice. **Automatic** keeps
-the Windows order above. **Vulkan** enables GPU path tracing when the graphics device
+The page shows the current API separately from the saved choice. **Automatic** is
+Direct3D 12 on Windows. **Vulkan** enables GPU path tracing when the graphics device
 supports it. **Direct3D 12** and **OpenGL** remain available for compatibility.
 
 Use **Restart now** to apply the saved choice. SolidCraft asks about unsaved designs
