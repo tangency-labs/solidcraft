@@ -34,10 +34,12 @@
 //!   without region), or an object the removal holds as a defect, each keeping
 //!   `SM_ERR_NULL_POINTER`.
 //! - **Domains before trims.** `DoRemoval` grows each tangent face's UV domain to take in
-//!   the sharp edge before it makes the edge's UV trims there, from the edge's drops onto the
-//!   face's surface found with the other stages. The fork makes the trims first, and a trim
-//!   is made within its face's domain: on a face whose domain stops at the rail the trim
-//!   stays at the rail, and the edge's tolerance is widened to twice the gap between them.
+//!   the sharp edge before it makes the edge's UV trims there, as the chain removal opens
+//!   its supports (`support_domain`, `include_trim`). The fork makes the trims first, and a
+//!   trim is made within its face's domain: on a face whose domain stops at the rail the
+//!   trim stays at the rail, and the edge's tolerance is widened to twice the gap between
+//!   them. The sharp edge is proved to lie on both surfaces before the edit, and after its
+//!   trims it is no wider than the tolerance or the rail it took over.
 //! - No recursion.
 
 use super::{
@@ -126,7 +128,7 @@ pub struct RingFilletRemoval {
     /// `m_pNewEdgeCurve`: the sharp edge, starting and ending at the new vertex, running
     /// as rail 0.
     new_edge_curve: Option<Curve>,
-    /// Not upstream: each tangent face's UV domain with the sharp edge in it.
+    /// Not upstream: the UV domain of each tangent face's surface that takes in the sharp edge.
     tan_domains: [Option<Extent2d>; 2],
     /// `m_bNotExact`.
     not_exact: bool,
@@ -368,6 +370,55 @@ fn chamfer_about(
     }
     let rails = profile_rails(k, b, face, axis)?;
     Ok(apex_past_rails(&rails, apex, tol) && shorter_than_neighbours(k, b, &rails, axis, tol)?)
+}
+
+/// Not upstream: the axis and the profile rails of `face` when it is chamfer-like: closed
+/// rails that are not tangent ([`RingFilletRemoval::bounded_as_ring`]) between two faces
+/// whose surfaces meet in an apex about the curved one's axis ([`coaxial_apex`]), itself
+/// about that axis, the apex past both its rails ([`apex_past_rails`]).
+fn chamfer_like(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<Option<(Axis, Vec<ProfileRail>)>> {
+    if !RingFilletRemoval::bounded_as_ring(k, b, Some(face), RingRails::Chamfer)? {
+        return Ok(None);
+    }
+    let mut across: Vec<FaceId> = Vec::new();
+    for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
+        for f in edge_faces(b, e)? {
+            if f != face && !across.contains(&f) {
+                across.push(f);
+            }
+        }
+    }
+    let [f0, f1] = across.as_slice() else {
+        return Ok(None);
+    };
+    let (s0, s1) = (face_surface(b, *f0)?, face_surface(b, *f1)?);
+    let Ok((axis, apex)) = coaxial_apex(s0, s1, tol) else {
+        return Ok(None);
+    };
+    if profile_line(face_surface(b, face)?, &axis, tol).is_none() {
+        return Ok(None);
+    }
+    let rails = profile_rails(k, b, face, &axis)?;
+    Ok(apex_past_rails(&rails, apex, tol).then_some((axis, rails)))
+}
+
+/// Not upstream, a heuristic: of two chamfer-like faces across a rail only their widths tell
+/// the chamfer from the wall or floor beside it, so `face` is taken for the chamfer beside
+/// `beside` only when their kinds say so too: a cone that is no cylinder beside a cylinder or
+/// a plane.
+fn bevel_beside_wall(b: &Brep, face: FaceId, beside: FaceId) -> Result<bool> {
+    let bevel = matches!(face_surface(b, face)?.kind(), SurfaceKind::Cone(c) if !c.is_cylinder());
+    let wall = match face_surface(b, beside)?.kind() {
+        SurfaceKind::Plane(_) => true,
+        SurfaceKind::Cone(c) => c.is_cylinder(),
+        _ => false,
+    };
+    Ok(bevel && wall)
 }
 
 /// `pE->GetFaces(sFaces)`.
@@ -713,9 +764,9 @@ impl RingFilletRemoval {
     }
 
     /// Not upstream: whether `face` is a ring chamfer, decided from its geometry before any
-    /// stage runs: closed rails that are not tangent ([`Self::bounded_as_ring`]) between two
-    /// faces whose surfaces meet in an apex about the curved one's axis ([`coaxial_apex`]),
-    /// and that is a chamfer about it ([`chamfer_about`]).
+    /// stage runs: chamfer-like ([`chamfer_like`]), the bevel of any chamfer-like face across
+    /// a rail ([`bevel_beside_wall`]), and narrower than both neighbours
+    /// ([`shorter_than_neighbours`]).
     /// For a ring chamfer, `CollectRingTopology` on `scratch`, a copy standing for the B-rep,
     /// whose refusals are then the ring removal's own; `None` for any other face.
     fn ring_chamfer(
@@ -724,25 +775,17 @@ impl RingFilletRemoval {
         face: FaceId,
         tol_3d: f64,
     ) -> Result<Option<Self>> {
-        if !Self::bounded_as_ring(k, scratch, Some(face), RingRails::Chamfer)? {
+        let Some((axis, rails)) = chamfer_like(k, scratch, face, tol_3d)? else {
             return Ok(None);
-        }
-        let mut across: Vec<FaceId> = Vec::new();
-        for e in crate::topology::face::p4::edges(scratch, face, None, false, None)? {
-            for f in edge_faces(scratch, e)? {
-                if f != face && !across.contains(&f) {
-                    across.push(f);
-                }
+        };
+        for rail in &rails {
+            if chamfer_like(k, scratch, rail.across, tol_3d)?.is_some()
+                && !bevel_beside_wall(scratch, face, rail.across)?
+            {
+                return Ok(None);
             }
         }
-        let [f0, f1] = across.as_slice() else {
-            return Ok(None);
-        };
-        let (s0, s1) = (face_surface(scratch, *f0)?, face_surface(scratch, *f1)?);
-        let Ok((axis, apex)) = coaxial_apex(s0, s1, tol_3d) else {
-            return Ok(None);
-        };
-        if !chamfer_about(k, scratch, face, &axis, apex, tol_3d)? {
+        if !shorter_than_neighbours(k, scratch, &rails, &axis, tol_3d)? {
             return Ok(None);
         }
         let mut removal = Self::new(face, tol_3d).for_rails(RingRails::Chamfer);
@@ -1214,20 +1257,20 @@ impl RingFilletRemoval {
             // (a copy without its face, as the intersection's)
             let surf = face_surface(b, face)?.clone();
             let natural = surf.natural_uv_domain_with_nurb(k)?;
-            let mut domain = crate::topology::face::p2::uv_domain(b, face)?;
             for kk in 0..=16u32 {
                 let p = sharp.evaluate_point(k, ivl.evaluate(f64::from(kk) / 16.0))?;
                 let drop =
                     surf.drop_point::<NoObject>(k, p, &natural, &DropPointOptions::default())?;
-                if !drop.success {
+                // (a drop held at the domain's boundary succeeds, away from the edge)
+                if !drop.success || drop.gap > tol {
                     return Err(stopped(RemovalStop::SharpEdgeDropStopped));
                 }
-                domain.add_point(drop.result_uv);
             }
             *self
                 .tan_domains
                 .get_mut(ii)
-                .ok_or_else(|| null("side index"))? = Some(domain);
+                .ok_or_else(|| null("side index"))? =
+                Some(super::chain_edit::support_domain(k, &surf, &sharp)?);
         }
         self.new_edge_curve = Some(sharp);
         Ok(())
@@ -1587,17 +1630,23 @@ impl RingFilletRemoval {
 
         // UV trims of the sharp edge on both tangent faces, and their domains to take
         // them in.
+        // (nothing above writes the tangent faces' domains)
         for ii in 0..2 {
             if let Some(domain) = self.tan_domains.get(ii).copied().flatten() {
-                crate::topology::face::p2::set_uv_domain(b, self.tan_face(ii)?, &domain)?;
+                super::chain_edit::include_trim(k, b, self.tan_face(ii)?, domain)?;
             }
         }
+        let rail_tol = edge::tolerance(b, survive_edge)?;
         let uses = b.edge(survive_edge)?.edgeuses.clone();
         for &eu in &uses {
             get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
             if eu1::uv_trim_curve(b, eu)?.0.is_none() {
                 return Err(uv_trim_not_made(eu));
             }
+        }
+        // A trim widens its edge to twice its distance from the face.
+        if edge::tolerance(b, survive_edge)? > max2(rail_tol, self.tol_3d) {
+            return Err(stopped(RemovalStop::SharpEdgeOffItsFaces));
         }
         for ii in 0..2 {
             let face = self.tan_face(ii)?;
@@ -2077,18 +2126,17 @@ mod tests {
             .unwrap();
         let [r, z] = classified.apex.unwrap();
         assert!((r - 6.0).abs() < 1e-9 && (z - 4.0).abs() < 1e-9, "{r} {z}");
-        let (faces, widest) = (b.face_list().len(), widest_edge_tolerance(&b));
+        let faces = b.face_list().len();
+        assert!(widest_edge_tolerance(&b) <= tol);
         crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, flat, None).unwrap();
         assert_eq!(b.face_list().len(), faces - 1);
         let after = widest_edge_tolerance(&b);
-        assert!(after <= widest, "{after} {widest}");
+        assert!(after <= tol, "{after} {tol}");
     }
 
     /// A dovetail post (the cone `r = 4 + z / 2` under z 4) whose top edge is cut back to a
-    /// cylinder (r 5.5): the cylinder is a ring chamfer with apex `(6, 4)`; taken off, the
-    /// edge is sharp.
-    #[test]
-    fn a_cylinder_bevel_on_a_dovetail_edge_is_a_ring_chamfer() {
+    /// cylinder (r 5.5), and the cylinder.
+    fn dovetail_with_a_cylinder_bevel() -> (Kernel, Brep, FaceId) {
         use crate::boolean::api_brep::boolean_intersection;
         use crate::primitive::api_primitives::{create_cone, create_cylinder};
         let mut k = Kernel::default();
@@ -2106,22 +2154,40 @@ mod tests {
                 _ => false,
             })
             .unwrap();
-        let tol = crate::topology::face::p2::tolerance(&b, bevel).unwrap();
-        let mut asked = b.clone_standing_for_self().unwrap();
-        let classified = RingFilletRemoval::ring_chamfer(&k, &mut asked, bevel, tol)
-            .unwrap()
-            .unwrap();
-        let [r, z] = classified.apex.unwrap();
-        assert!((r - 6.0).abs() < 1e-9 && (z - 4.0).abs() < 1e-9, "{r} {z}");
-        let (faces, widest) = (b.face_list().len(), widest_edge_tolerance(&b));
-        crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, bevel, None).unwrap();
-        assert_eq!(b.face_list().len(), faces - 1);
-        let after = widest_edge_tolerance(&b);
-        assert!(after <= widest, "{after} {widest}");
+        (k, b, bevel)
     }
 
-    /// A removal leaves no edge wider than the widest before it: the sharp edge lies on both
-    /// its faces.
+    /// The dovetail's cylinder bevel and the cone under it are each chamfer-like, and a
+    /// cylinder beside a cone is taken for the wall: Delete Face leaves it to the four-sided
+    /// removal's refusal. The ring removal asked for it takes it off, apex `(6, 4)`, and the
+    /// sharp edge lies on both faces though each stopped at the bevel.
+    #[test]
+    fn a_cylinder_bevel_on_a_dovetail_edge_is_taken_off_only_by_the_ring_removal_itself() {
+        let (k, b, bevel) = dovetail_with_a_cylinder_bevel();
+        let tol = crate::topology::face::p2::tolerance(&b, bevel).unwrap();
+        let mut asked = b.clone_standing_for_self().unwrap();
+        let classified = RingFilletRemoval::ring_chamfer(&k, &mut asked, bevel, tol).unwrap();
+        assert!(classified.is_none());
+        let (mut k, mut b, bevel) = dovetail_with_a_cylinder_bevel();
+        let faces = b.face_list().len();
+        let refusal = crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, bevel, None)
+            .unwrap_err();
+        assert_eq!(refusal.kind(), crate::error::ErrorKind::NotARemovableFillet);
+        assert_eq!(b.face_list().len(), faces);
+
+        assert!(widest_edge_tolerance(&b) <= tol);
+        let mut removal = RingFilletRemoval::new(bevel, tol).for_rails(RingRails::Chamfer);
+        removal.remove_face(&mut k, &mut b).unwrap();
+        b.refresh_cached_topology();
+        let [r, z] = removal.apex.unwrap();
+        assert!((r - 6.0).abs() < 1e-9 && (z - 4.0).abs() < 1e-9, "{r} {z}");
+        assert_eq!(b.face_list().len(), faces - 1);
+        let sharp = edge::tolerance(&b, removal.sharp_edge().unwrap()).unwrap();
+        assert!(sharp <= tol, "{sharp} {tol}");
+        let after = widest_edge_tolerance(&b);
+        assert!(after <= tol, "{after} {tol}");
+    }
+
     fn widest_edge_tolerance(b: &Brep) -> f64 {
         b.edge_list()
             .iter()

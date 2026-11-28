@@ -9311,6 +9311,37 @@ fn delete_fillet_chain_takes_a_box_edge_chamfer_off() {
     assert!((v - 8000.0).abs() < 1e-6 * 8000.0, "{v}");
 }
 
+/// The faces under a chamfered cube edge are no chamfers: each is 18 wide beside a chamfer
+/// 2.8 wide, though the chamfer's plane and the face beyond meet past it. They are refused as
+/// before chamfers were removed, and the body is left as it was.
+#[test]
+fn delete_fillet_chain_refuses_the_faces_under_a_box_edge_chamfer() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let edge = nearest_edge(&cube, [10.0, 20.0, 20.0]);
+    blend(&cube, Blend::Chamfer, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+    for axis in [1, 2] {
+        let (under, order) = record_faces_where(&cube, |s| match s {
+            S::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            } => {
+                let n = Vec3::new(u_axis[0], u_axis[1], u_axis[2])
+                    .cross(Vec3::new(v_axis[0], v_axis[1], v_axis[2]));
+                [n.x, n.y, n.z][axis].abs() > 1.0 - 1e-9 && (origin[axis] - 20.0).abs() < 1e-9
+            }
+            _ => false,
+        });
+        assert_eq!(under.len(), 1, "{axis}: {under:?}");
+        let before = cube.to_record().unwrap().0;
+        let removed = blend::delete_fillet_chain(&cube, &order, &under).unwrap();
+        assert!(removed.is_none(), "{axis}");
+        assert_eq!(cube.to_record().unwrap().0, before, "{axis}");
+    }
+}
+
 /// A hole's chamfer is a ring chamfer between the plate's top and the hole's wall: its sharp
 /// edge is the circle where the two meet, and taking it off gives the plain hole back.
 #[test]

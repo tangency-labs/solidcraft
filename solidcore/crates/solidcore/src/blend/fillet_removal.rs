@@ -2214,6 +2214,10 @@ struct Across {
     tangent: Vec3,
     len: f64,
     straight: bool,
+    /// The edge's middle.
+    at: Point3,
+    /// From the edge's line square to it, to the farthest vertex of the face across.
+    reach: Vec3,
 }
 
 /// Whether two opposite edges of a chamfer face are its sides (the chamfer runs along them).
@@ -2237,11 +2241,36 @@ fn pair_meets(a: &Across, b: &Across, tol: f64) -> Meet {
     let parallel = na.cross(nb).length() * a.len.max(b.len) <= tol;
     let along_a = a.len * a.tangent.dot(nb).abs() <= tol;
     let along_b = b.len * b.tangent.dot(na).abs() <= tol;
-    if !parallel && along_a && along_b {
+    if !parallel
+        && along_a
+        && along_b
+        && past_and_narrower(a, b, nb, tol)
+        && past_and_narrower(b, a, na, tol)
+    {
         Meet::Yes
     } else {
         Meet::No
     }
+}
+
+/// As the ring chamfer's rules, in the section square to the edges: whether the sharp line,
+/// where the face across `e` meets `other`'s (of normal `other_normal`), lies past `e` on its
+/// face's continuation, and the face between the edges is narrower than the face across `e`
+/// (a heuristic: a face under a chamfer is no chamfer).
+fn past_and_narrower(e: &Across, other: &Across, other_normal: Vec3, tol: f64) -> bool {
+    let reach = e.reach.length();
+    if reach <= tol {
+        return false;
+    }
+    let into = e.reach * (1.0 / reach);
+    let turn = other_normal.dot(into);
+    if turn.abs() <= EFF_ZERO {
+        return false;
+    }
+    let sharp = other_normal.dot(other.at - e.at) / turn;
+    let between = other.at - e.at;
+    let width = (between - e.tangent * between.dot(e.tangent)).length();
+    sharp < -tol && width + tol < reach
 }
 
 /// Which opposite pair of a chamfer's edges are its sides.
@@ -2302,12 +2331,25 @@ fn chamfer_sides(k: &Kernel, b: &Brep, face: FaceId, edges: [EdgeId; 4]) -> Resu
             }
             _ => (0.0, false),
         };
+        let at = edge_curve(b, e)?.evaluate_point(k, t)?;
+        let mut reach = Vec3::ZERO;
+        for other in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            for v in edge::vertices(b, other, None)?.into_iter().flatten() {
+                let to = vertex::point(b, v)? - at;
+                let square = to - tangent * to.dot(tangent);
+                if square.length() > reach.length() {
+                    reach = square;
+                }
+            }
+        }
         tols.push(tol);
         across.push(Across {
             plane_normal,
             tangent,
             len,
             straight,
+            at,
+            reach,
         });
     }
     let ([a0, a1, a2, a3], [t0, t1, t2, t3]) = (across.as_slice(), tols.as_slice()) else {
@@ -2510,12 +2552,14 @@ mod tests {
         assert_eq!(curved_side_edge(false, None).cause(), None);
     }
 
-    fn plane_edge(normal: Vec3, tangent: Vec3, len: f64) -> Across {
+    fn plane_edge(normal: Vec3, tangent: Vec3, len: f64, at: [f64; 3], reach: [f64; 3]) -> Across {
         Across {
             plane_normal: Some(normal),
             tangent,
             len,
             straight: true,
+            at: Point3::new(at[0], at[1], at[2]),
+            reach: Vec3::new(reach[0], reach[1], reach[2]),
         }
     }
 
@@ -2524,11 +2568,30 @@ mod tests {
         let z = Vec3::new(0.0, 0.0, 1.0);
         let x = Vec3::new(1.0, 0.0, 0.0);
         let long = 8.0;
+        // between the faces x = 10 (from y = 1) and y = 0 (from x = 9), each 9 wide
         [
-            plane_edge(x, z, long),
-            plane_edge(Vec3::new(0.0, 0.0, -1.0), x, 1.4),
-            plane_edge(Vec3::new(0.0, -1.0, 0.0), z, long),
-            plane_edge(Vec3::new(0.0, 0.0, 1.0), x, 1.4),
+            plane_edge(x, z, long, [10.0, 1.0, 4.0], [0.0, 9.0, 0.0]),
+            plane_edge(
+                Vec3::new(0.0, 0.0, -1.0),
+                x,
+                1.4,
+                [9.5, 0.5, 0.0],
+                [0.0, 9.0, 0.0],
+            ),
+            plane_edge(
+                Vec3::new(0.0, -1.0, 0.0),
+                z,
+                long,
+                [9.0, 0.0, 4.0],
+                [-9.0, 0.0, 0.0],
+            ),
+            plane_edge(
+                Vec3::new(0.0, 0.0, 1.0),
+                x,
+                1.4,
+                [9.5, 0.5, 8.0],
+                [0.0, 9.0, 0.0],
+            ),
         ]
     }
 
@@ -2561,11 +2624,36 @@ mod tests {
         let b = 0.8_f64.sqrt();
         let y = Vec3::new(0.0, 1.0, 0.0);
         let x = Vec3::new(1.0, 0.0, 0.0);
+        // each side runs 3 down its slope from the top's edge
         let top = [
-            plane_edge(Vec3::new(a, 0.0, b), y, 2.0),
-            plane_edge(Vec3::new(0.0, a, b), x, 2.0),
-            plane_edge(Vec3::new(-a, 0.0, b), y, 2.0),
-            plane_edge(Vec3::new(0.0, -a, b), x, 2.0),
+            plane_edge(
+                Vec3::new(a, 0.0, b),
+                y,
+                2.0,
+                [1.0, 0.0, 0.0],
+                [3.0 * b, 0.0, -3.0 * a],
+            ),
+            plane_edge(
+                Vec3::new(0.0, a, b),
+                x,
+                2.0,
+                [0.0, 1.0, 0.0],
+                [0.0, 3.0 * b, -3.0 * a],
+            ),
+            plane_edge(
+                Vec3::new(-a, 0.0, b),
+                y,
+                2.0,
+                [-1.0, 0.0, 0.0],
+                [-3.0 * b, 0.0, -3.0 * a],
+            ),
+            plane_edge(
+                Vec3::new(0.0, -a, b),
+                x,
+                2.0,
+                [0.0, -1.0, 0.0],
+                [0.0, -3.0 * b, -3.0 * a],
+            ),
         ];
         let tol = 1e-6;
         let m = [
@@ -2582,10 +2670,10 @@ mod tests {
         let x = Vec3::new(1.0, 0.0, 0.0);
         let y = Vec3::new(0.0, 1.0, 0.0);
         let face = [
-            plane_edge(x, y, 10.0),
-            plane_edge(y, x, 10.0),
-            plane_edge(-x, y, 10.0),
-            plane_edge(-y, x, 10.0),
+            plane_edge(x, y, 10.0, [10.0, 5.0, 0.0], [0.0, 0.0, -10.0]),
+            plane_edge(y, x, 10.0, [5.0, 10.0, 0.0], [0.0, 0.0, -10.0]),
+            plane_edge(-x, y, 10.0, [0.0, 5.0, 0.0], [0.0, 0.0, -10.0]),
+            plane_edge(-y, x, 10.0, [5.0, 0.0, 0.0], [0.0, 0.0, -10.0]),
         ];
         let tol = 1e-6;
         let m = [
@@ -2594,6 +2682,68 @@ mod tests {
         ];
         assert_eq!(m, [Meet::No, Meet::No]);
         assert_eq!(decide_sides(m), Err(R::NoTangentEdge));
+    }
+
+    /// The front of a cube (20) under a 2 mm chamfer of its top edge: the bottom and the
+    /// chamfer's plane meet 18 past it, but it is 18 wide and the chamfer 2.8.
+    #[test]
+    fn a_face_under_a_chamfer_is_no_chamfer() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let h = 0.5_f64.sqrt();
+        let bottom = plane_edge(
+            Vec3::new(0.0, 0.0, -1.0),
+            x,
+            20.0,
+            [10.0, 0.0, 0.0],
+            [0.0, 20.0, 0.0],
+        );
+        let chamfer = plane_edge(
+            Vec3::new(0.0, -h, h),
+            x,
+            20.0,
+            [10.0, 0.0, 18.0],
+            [0.0, 2.0, 2.0],
+        );
+        assert_eq!(pair_meets(&bottom, &chamfer, 1e-6), Meet::No);
+        // the chamfer itself, between the top (from y = 2) and the front (from z = 18)
+        let top = plane_edge(
+            Vec3::new(0.0, 0.0, 1.0),
+            x,
+            20.0,
+            [10.0, 2.0, 20.0],
+            [0.0, 18.0, 0.0],
+        );
+        let front = plane_edge(
+            Vec3::new(0.0, -1.0, 0.0),
+            x,
+            20.0,
+            [10.0, 0.0, 18.0],
+            [0.0, 0.0, -18.0],
+        );
+        assert_eq!(pair_meets(&top, &front, 1e-6), Meet::Yes);
+    }
+
+    /// A V groove's flank (from the rim at y = -1 down to the bottom at y = 0, z = -1): the top
+    /// and the other flank meet at the other rim, within the other flank, not past the bottom.
+    #[test]
+    fn a_groove_flank_is_no_chamfer() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let h = 0.5_f64.sqrt();
+        let top = plane_edge(
+            Vec3::new(0.0, 0.0, 1.0),
+            x,
+            20.0,
+            [10.0, -1.0, 0.0],
+            [0.0, -9.0, 0.0],
+        );
+        let other = plane_edge(
+            Vec3::new(0.0, -h, h),
+            x,
+            20.0,
+            [10.0, 0.0, -1.0],
+            [0.0, 1.0, 1.0],
+        );
+        assert_eq!(pair_meets(&top, &other, 1e-6), Meet::No);
     }
 
     #[test]

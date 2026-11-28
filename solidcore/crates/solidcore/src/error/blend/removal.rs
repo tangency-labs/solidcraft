@@ -260,9 +260,12 @@ pub enum RemovalStop {
     /// The drop of rail 0's middle onto the sharp curve stopped
     /// ([`ErrorKind::NotConverged`]).
     SharpDropStopped,
-    /// The drop of the sharp edge onto a tangent face's surface stopped
-    /// ([`ErrorKind::NotConverged`]).
+    /// The drop of the sharp edge onto a tangent face's surface stopped, or ended farther
+    /// from the edge than the tolerance ([`ErrorKind::NotConverged`]).
     SharpEdgeDropStopped,
+    /// The sharp edge's UV trims left it wider than the tolerance and than the rail it took
+    /// over ([`ErrorKind::NotWithinTolerance`]).
+    SharpEdgeOffItsFaces,
     /// The drop of the new corner onto a side edge failed ([`ErrorKind::Failed`]; the
     /// drop's error is kept as the cause).
     SideEdgeDropFailed,
@@ -318,6 +321,7 @@ impl RemovalStop {
             Self::SharpCurveNotDecided => ErrorKind::NotConverged,
             Self::SharpDropStopped => ErrorKind::NotConverged,
             Self::SharpEdgeDropStopped => ErrorKind::NotConverged,
+            Self::SharpEdgeOffItsFaces => ErrorKind::NotWithinTolerance,
             Self::SideEdgeDropFailed => ErrorKind::Failed,
             Self::SideEdgeDropStopped => ErrorKind::NotConverged,
             Self::SideExtensionNotFound => ErrorKind::NotFound,
@@ -402,7 +406,10 @@ impl RemovalStop {
             }
             Self::SharpDropStopped => "the drop of a rail onto the sharp curve stopped",
             Self::SharpEdgeDropStopped => {
-                "the drop of the sharp edge onto a tangent face's surface stopped"
+                "the drop of the sharp edge onto a tangent face's surface stopped or ended off it"
+            }
+            Self::SharpEdgeOffItsFaces => {
+                "the sharp edge lies farther from its faces than the tolerance"
             }
             Self::SideEdgeDropFailed => "the drop of the new corner onto a side edge failed",
             Self::SideEdgeDropStopped => "the drop of the new corner onto a side edge stopped",

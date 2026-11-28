@@ -5240,6 +5240,11 @@ mod tests {
                 ErrorKind::NotConverged,
                 SM_ERR,
             ),
+            (
+                RemovalStop::SharpEdgeOffItsFaces,
+                ErrorKind::NotWithinTolerance,
+                SM_ERR,
+            ),
             (RemovalStop::SideEdgeDropFailed, ErrorKind::Failed, SM_ERR),
             (
                 RemovalStop::SideEdgeDropStopped,
