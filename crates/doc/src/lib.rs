@@ -162,6 +162,7 @@ pub mod thread_forms;
 pub mod tolerance;
 pub mod weld_fusion;
 pub mod weld_groove;
+pub mod weld_groove_revolved;
 pub mod weld_plug;
 pub mod weld_projection;
 pub mod weld_seam;
