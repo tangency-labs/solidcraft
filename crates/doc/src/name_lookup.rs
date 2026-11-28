@@ -1006,6 +1006,11 @@ fn feature_is_rib(b: &ModelBody, fid: u64) -> bool {
     history_feature(b, fid).is_some_and(|f| matches!(f.kind, FeatureKind::Rib { .. }))
 }
 
+/// Whether feature `fid` that made/modified body `b` is a sheet metal feature.
+fn feature_is_sheet(b: &ModelBody, fid: u64) -> bool {
+    history_feature(b, fid).is_some_and(|f| f.kind.is_sheet())
+}
+
 /// Feature `fid` in the history of body `b`: the features that made or changed it, latest first.
 fn history_feature(b: &ModelBody, fid: u64) -> Option<&crate::Feature> {
     let mut origin = b.names.origin.as_deref();
@@ -1593,7 +1598,10 @@ fn numbered_rib_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
 /// rib `F7` made; any other side, to the face with that name, or, when none has it, to the pieces
 /// of the face it is a piece of: a piece told apart by the faces around it names the rib's faces
 /// the old way too (`F2:inner(F1:-z)#[F2:inner(F1:+x),F7:face:2]`). The edge is the one exact edge
-/// between such faces that the saved point lies on, as [`recover_positional_edge`] finds one.
+/// between such faces that the saved point lies on, as [`recover_positional_edge`] finds one. A
+/// sheet feature's faces saved by their numbers (`F3:face:7|F3:face:8`, as builds before #6748
+/// named them, see [`numbered_sheet_face`]) answer the same way, unless the feature still numbers
+/// a face of the body.
 fn recover_numbered_rib_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
     if b.body.is_mesh() || !near.is_finite() || b.body.face_count() > MAX_PROJECTION_RECOVERY_FACES {
         return None;
@@ -1601,7 +1609,9 @@ fn recover_numbered_rib_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Ed
     let parts = split_top_level_bars(strip_edge_number(name));
     let [fa, fb] = parts.as_slice() else { return None };
     let names = naming::names(b);
-    let rib = |part: &str| numbered_face_feature(part).filter(|fid| feature_is_rib(b, *fid) && !names.faces.iter().any(|own| own == part));
+    let numbers = |fid: u64| names.faces.iter().any(|own| numbered_face_feature(own) == Some(fid));
+    let renamed = |fid: u64| feature_is_rib(b, fid) || (feature_is_sheet(b, fid) && !numbers(fid));
+    let rib = |part: &str| numbered_face_feature(part).filter(|fid| renamed(*fid) && !names.faces.iter().any(|own| own == part));
     if rib(fa).is_none() && rib(fb).is_none() {
         return None;
     }
@@ -1839,11 +1849,33 @@ fn resuffixed_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec
 
 /// The one piece of a split face that point `p` lies on (exactly, as [`on_face`] decides), when
 /// the stored name `name` is the whole face's (not a piece told apart by its neighbours, nor a name
-/// saved before format 14), and all the faces answering to it are on one body. `None` when the
-/// point lies on none of them or on several (an edge they share), or the pieces are on several
-/// bodies.
+/// saved before format 14), and all the faces answering to it are on one body. When the point lies
+/// on none of them, the piece nearest it ([`nearest_split_face_piece`]): the cut that split the
+/// face now also covers the point (it was picked between two letters, and new words put a letter
+/// there), and every piece lies on the face's surface, which is all a level reference stands for.
+/// `None` when the point lies on several (an edge they share), or the pieces are on several bodies.
 fn split_face_piece(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
-    if name.is_empty() || !p.is_finite() || legacy_name(name).is_some() || crate::sheet::split_sheet_face_name(name).is_some() || qualified(name) {
+    if !p.is_finite() {
+        return None;
+    }
+    let (bi, pieces) = split_face_pieces(st, name)?;
+    let b = st.bodies.get(bi)?;
+    let mut on = pieces.into_iter().filter_map(|f| on_face(b, f, p));
+    match (on.next(), on.next()) {
+        (Some((face, point)), None) => Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true }),
+        (Some(_), Some(_)) => None,
+        (None, _) => {
+            let (_, face) = nearest_split_face_piece(st, name, p)?;
+            let point = b.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?.to.into();
+            Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: false })
+        }
+    }
+}
+
+/// The body and the faces of the pieces the face named `name` is split into, when it is the whole
+/// face's name and all of them (two or more) are on one body.
+fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)> {
+    if name.is_empty() || legacy_name(name).is_some() || crate::sheet::split_sheet_face_name(name).is_some() || qualified(name) {
         return None;
     }
     let mut pieces: Vec<(usize, usize)> = Vec::new();
@@ -1855,40 +1887,21 @@ fn split_face_piece(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
     if pieces.len() < 2 || pieces.iter().any(|(other, _)| *other != bi) {
         return None;
     }
-    let b = st.bodies.get(bi)?;
-    let mut on = pieces.iter().filter_map(|&(_, f)| on_face(b, f, p));
-    match (on.next(), on.next()) {
-        (Some((face, point)), None) => return Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true }),
-        (Some(_), Some(_)) => return None,
-        (None, _) => {}
-    }
-    let face = level_piece_nearest(b, &pieces, p)?;
-    let point = solidcraft_kernel::point_closest(p, &b.body, solidcraft_kernel::Members::Faces(&[face])).ok()??.to;
-    Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: false })
+    Some((bi, pieces.into_iter().map(|(_, f)| f).collect()))
 }
 
-/// The piece of a split flat face nearest `p`, when `p` lies on none of them but on the plane
-/// they all lie on: the cut that split the face now covers the point (the saved point was
-/// between two letters, and new words put a letter there). Every piece then stands for the same
-/// level, so which one is taken does not change where an extrude starts or ends. The kernel
-/// decides both: each piece is square to the first piece's normal at no distance from `p`, within
-/// the face's own tolerance ([`solidcraft_kernel::Body::face_square_level`]). `None` for a piece
-/// that is not flat, or off that plane.
-fn level_piece_nearest(b: &ModelBody, pieces: &[(usize, usize)], p: Vec3) -> Option<usize> {
-    let (_, first) = *pieces.first()?;
-    let normal = b.body.face_plane_normal(first).ok()??;
-    let mut nearest: Option<(usize, f64)> = None;
-    for &(_, face) in pieces {
-        let level = b.body.face_square_level(face, Vec3::from(normal.value), p).ok()??;
-        if level.level.abs() > level.tolerance {
-            return None;
-        }
-        let distance = solidcraft_kernel::point_closest(p, &b.body, solidcraft_kernel::Members::Faces(&[face])).ok()??.distance;
-        if nearest.is_none_or(|(_, d)| distance < d) {
-            nearest = Some((face, distance));
-        }
-    }
-    nearest.map(|(face, _)| face)
+/// The piece of a split face nearest `p`, `(body index, face index)`, for a point that lies on none
+/// of them: an extrude's To face stands for its surface, which every piece lies on, and a pattern's
+/// copy keeps the pick where the seed's cut has since taken the face away (#23612).
+pub(crate) fn nearest_split_face_piece(st: &ModelState, name: &str, p: Vec3) -> Option<(usize, usize)> {
+    let (bi, pieces) = split_face_pieces(st, name)?;
+    let b = st.bodies.get(bi)?;
+    pieces
+        .into_iter()
+        // On the exact face as trimmed; a piece the solve gives nothing for is passed over.
+        .filter_map(|f| b.body.closest_to_point(&[f], &[], p.into()).ok().flatten().map(|c| (c.distance, f)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, f)| (bi, f))
 }
 
 fn locate_face_on_body_with(st: &ModelState, body: Option<&str>, name: &str, p: Vec3, round: bool) -> Option<FaceHit> {
