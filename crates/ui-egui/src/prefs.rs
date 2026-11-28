@@ -13370,7 +13370,7 @@ mod tests {
         }
         let output = draw();
         for label in [
-            "Zoom per Mitteltaste umkehren",
+            "Creo (Zoom per Mitteltaste umkehren)",
             solidcraft_ui_text::tr("prefs.gesture_orbit"),
             solidcraft_ui_text::tr("prefs.gesture_pan"),
             solidcraft_ui_text::tr("prefs.gesture_zoom"),

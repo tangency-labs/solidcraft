@@ -3211,7 +3211,7 @@
   "nav.orbit_cursor_wrap.label": "ドラッグ中にカーソルを反対側へ移す",
   "nav.perspective.sketch": "スケッチ編集中は平行投影で表示されます。透視投影に切り替えるにはスケッチを終了してください。",
   "nav.right-drag-orbit.help": "右ドラッグで回転、中ドラッグまたはCtrl/Cmd+右ドラッグでパン、ホイールでズーム",
-  "nav.right-drag-orbit.label": "右ドラッグで回転",
+  "nav.right-drag-orbit.label": "Onshape (右ドラッグで回転)",
   "nav.right_drag_orbits.help": "オフ：右ドラッグではカメラは動かず、右ボタンはコンテキストメニューを開くだけです。マウス割り当てで SolidWorks を選ぶとオフになります。",
   "nav.right_drag_orbits.label": "右ドラッグで回転",
   "nav.solidworks.help": "中ドラッグで回転、Ctrl+中ドラッグでパン、Shift+中ドラッグでズーム、右ドラッグで回転。",

@@ -13,7 +13,7 @@
     "keymap.from_profile": "Z profilu {profile}",
     "move.keep_axes": "Osy ponechat s tělesem",
     "nav.right-drag-orbit.help": "Tažení pravým otáčí; tažení prostředním nebo Ctrl/Cmd+tažení pravým posouvá; kolečko přibližuje",
-    "nav.right-drag-orbit.label": "Otáčení pravým tlačítkem",
+    "nav.right-drag-orbit.label": "Onshape (Otáčení pravým tlačítkem)",
     "plugin_install.replace": "Nahradit",
     "plugin_install.update": "Aktualizovat",
     "plugin_install.version_comparison": "Nainstalováno: {installed}. Nová: {new}.",

@@ -3211,7 +3211,7 @@
   "nav.orbit_cursor_wrap.label": "Wrap the cursor while dragging",
   "nav.perspective.sketch": "Sketch editing uses orthographic view. Finish the sketch to switch perspective.",
   "nav.right-drag-orbit.help": "Right drag orbits; middle drag or Ctrl/Cmd+right drag pans; wheel zooms",
-  "nav.right-drag-orbit.label": "Right-drag orbit",
+  "nav.right-drag-orbit.label": "Onshape (Right-drag orbit)",
   "nav.right_drag_orbits.help": "Off: a right drag leaves the camera alone and the right button only opens the context menu. Picking the SolidWorks mouse mapping turns it off.",
   "nav.right_drag_orbits.label": "Right drag orbits",
   "nav.solidworks.help": "Middle drag orbits, Ctrl+middle pans, Shift+middle zooms, right drag orbits",

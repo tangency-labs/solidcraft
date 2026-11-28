@@ -3175,7 +3175,7 @@
   "nav.orbit_cursor_wrap.label": "Mauszeiger beim Umkreisen über den Rand versetzen",
   "nav.perspective.sketch": "Beim Bearbeiten einer Skizze wird die orthografische Ansicht verwendet. Beenden Sie die Skizze, um die Perspektive umzuschalten.",
   "nav.right-drag-orbit.help": "Ziehen mit der rechten Maustaste dreht die Ansicht; Ziehen mit der mittleren Maustaste oder Strg/Cmd und der rechten Maustaste verschiebt sie; das Mausrad zoomt",
-  "nav.right-drag-orbit.label": "Ansicht mit rechter Maustaste drehen",
+  "nav.right-drag-orbit.label": "Onshape (Ansicht mit rechter Maustaste drehen)",
   "nav.right_drag_orbits.help": "Aus: rechtes Ziehen lässt die Kamera unverändert, die rechte Maustaste öffnet nur das Kontextmenü. Die Mausbelegung SolidWorks schaltet es beim Auswählen aus.",
   "nav.right_drag_orbits.label": "Rechtes Ziehen dreht",
   "nav.solidworks.help": "Mittlere Maustaste dreht, Strg+Mitte verschiebt, Umschalt+Mitte zoomt, rechte Maustaste dreht",

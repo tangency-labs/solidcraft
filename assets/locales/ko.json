@@ -3202,7 +3202,7 @@
   "nav.orbit_cursor_wrap.label": "궤도 회전 중 커서를 반대쪽으로 넘기기",
   "nav.perspective.sketch": "스케치 편집 중에는 직교 뷰를 사용합니다. 원근 뷰를 전환하려면 스케치를 마치세요.",
   "nav.right-drag-orbit.help": "오른쪽 버튼 드래그로 회전, 가운데 버튼 드래그 또는 Ctrl/Cmd+오른쪽 버튼 드래그로 이동, 휠로 확대/축소",
-  "nav.right-drag-orbit.label": "오른쪽 버튼 드래그로 회전",
+  "nav.right-drag-orbit.label": "Onshape (오른쪽 버튼 드래그로 회전)",
   "nav.right_drag_orbits.help": "끄면 오른쪽 드래그는 카메라에 영향을 주지 않고 오른쪽 버튼은 컨텍스트 메뉴만 엽니다. SolidWorks 마우스 매핑을 선택하면 꺼집니다.",
   "nav.right_drag_orbits.label": "오른쪽 드래그로 회전",
   "nav.solidworks.help": "가운데 드래그는 회전, Ctrl+가운데 드래그는 이동, Shift+가운데 드래그는 확대/축소, 오른쪽 드래그는 회전입니다",
