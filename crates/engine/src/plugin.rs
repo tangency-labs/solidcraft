@@ -855,7 +855,7 @@ pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
 mod panels;
-pub use panels::{PanelPackage, PanelSnapshot, sync_panels};
+pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]

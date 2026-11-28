@@ -169,17 +169,11 @@ fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
         return;
     }
     let open = open_plugins(app);
-    for (id, package) in &state.panels {
-        if open.contains(id)
-            && !app.preferences.disabled_plugins.contains(id)
-            && app.preferences.plugin_grants.get(id) == state.grants.get(id)
-            && app.preferences.plugin_grants.get(id).and_then(|grant| grant.package_hash.as_deref()) == Some(package.approval.as_str())
-            && let Some(live) = app.session.plugin_state.panels.get_mut(id).filter(|live| live.approval == package.approval)
-        {
-            // Adopt data only: a listener cannot change placement or declarations.
-            live.data.clone_from(&package.data);
-        }
-    }
+    let Some(candidate) = panel_candidate(app, &state, &open) else {
+        app.plugins.events.retry(job.notification, app.now);
+        return;
+    };
+    app.session.plugin_state.panels = candidate.plugin_state.panels;
     let ids: std::collections::BTreeSet<_> =
         app.session.plugin_state.listener_failures.keys().chain(state.listener_failures.keys()).cloned().collect();
     for id in ids {
@@ -198,16 +192,33 @@ fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
             }
         }
     }
-    if job.notification.token == Some(app.session.design_token()) {
-        Arc::make_mut(&mut state.listener_data).retain(|key, _| {
-            key.split_once('.').is_some_and(|(id, _)| {
-                app.preferences.plugin_grants.get(id).is_some_and(|grant| grant.package_hash.is_some())
-                    && app.preferences.plugin_grants.get(id) == state.grants.get(id)
-                    && !app.preferences.disabled_plugins.contains(id)
-            })
-        });
-        panel_data(app, state.listener_data);
+    panel_data(app, candidate.plugin_state.listener_data);
+}
+
+/// Validate the exact combination that will be published, including closed panels' live data.
+pub(crate) fn panel_candidate(app: &SolveApp, state: &AppState, open: &std::collections::BTreeSet<String>) -> Option<solidcraft_engine::Session> {
+    let mut candidate = app.session.scratch();
+    for (id, package) in &state.panels {
+        if open.contains(id)
+            && !app.preferences.disabled_plugins.contains(id)
+            && app.preferences.plugin_grants.get(id) == state.grants.get(id)
+            && app.preferences.plugin_grants.get(id).and_then(|grant| grant.package_hash.as_deref()) == Some(package.approval.as_str())
+            && let Some(live) = candidate.plugin_state.panels.get_mut(id).filter(|live| live.approval == package.approval)
+        {
+            // Adopt data only: a listener cannot change placement or declarations.
+            live.data.clone_from(&package.data);
+        }
     }
+    candidate.plugin_state.listener_data = state.listener_data.clone();
+    Arc::make_mut(&mut candidate.plugin_state.listener_data).retain(|key, _| {
+        key.split_once('.').is_some_and(|(id, _)| {
+            app.preferences.plugin_grants.get(id).is_some_and(|grant| grant.package_hash.is_some())
+                && app.preferences.plugin_grants.get(id) == state.grants.get(id)
+                && !app.preferences.disabled_plugins.contains(id)
+        })
+    });
+    solidcraft_engine::plugin::check_retained_data(&candidate).ok()?;
+    Some(candidate)
 }
 
 #[cfg(test)]

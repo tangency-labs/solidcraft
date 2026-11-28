@@ -2675,3 +2675,48 @@ fn design_notifications_coalesce_changes_during_a_running_listener() {
         panic!("the coalesced follow-up must drain the entire burst");
     });
 }
+
+#[test]
+fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
+    use solidcraft_engine::plugin::{PanelPackage, ui};
+    fn package(panels: usize) -> PanelPackage {
+        let mut data = std::collections::BTreeMap::new();
+        for index in 0..panels {
+            let mut panel = ui::PanelData::default();
+            panel.set_data(&[ui::Datum { path: "/text".into(), value: ui::UiValue::Text("x".repeat(900 * 1024)) }]).unwrap();
+            // Leave updates pending: those bytes count before the next rendering frame.
+            data.insert(format!("panel{index}"), panel);
+        }
+        PanelPackage {
+            name: "Budget test".into(),
+            approval: "approved".into(),
+            declarations: ui::Declarations::default(),
+            data,
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        }
+    }
+    let mut h = Harness::new();
+    for (id, count) in [("a", 8), ("b", 8), ("c", 1)] {
+        h.app.session.plugin_state.panels.insert(id.into(), package(count));
+        h.app
+            .preferences
+            .plugin_grants
+            .insert(id.into(), solidcraft_engine::plugin::Grants { package_hash: Some("approved".into()), ..Default::default() });
+    }
+    let mut result = h.app.session.plugin_state.clone();
+    result.grants = h.app.preferences.plugin_grants.clone();
+    result.panels.insert("a".into(), package(1));
+    result.panels.insert("c".into(), package(8));
+    let all_open = ["a", "b", "c"].into_iter().map(String::from).collect();
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &all_open).unwrap();
+    assert_eq!(candidate.plugin_state.panels, result.panels, "all-open results are adopted unchanged");
+    let before = h.app.session.plugin_state.panels.clone();
+    let remaining = ["b", "c"].into_iter().map(String::from).collect();
+    assert!(crate::plugin_events::panel_candidate(&h.app, &result, &remaining).is_none(), "keeping A's live data would exceed 16 MiB");
+    assert_eq!(h.app.session.plugin_state.panels, before, "rejected candidates publish nothing");
+    // A worker retried with A closed must keep its eight live panels in its budget.
+    result.panels = before.clone();
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
+    assert_eq!(candidate.plugin_state.panels, before);
+}

@@ -131,7 +131,7 @@ pub(super) fn set_data(session: Option<&mut Session>, panel: &str, updates: &[ui
 }
 
 /// Count the logical snapshots, including pending frame updates, before retaining them.
-pub(super) fn check_retained_data(session: &Session) -> craft_plugin::Result<()> {
+pub fn check_retained_data(session: &Session) -> craft_plugin::Result<()> {
     let data: BTreeMap<_, BTreeMap<_, _>> = session
         .plugin_state
         .panels
