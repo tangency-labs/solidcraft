@@ -5,6 +5,7 @@
 //! A turn is given by its columns: where X, Y and Z go. Moved from SolidCraft's Arrange command,
 //! which worked these out itself.
 
+use crate::math::det;
 use crate::math::Vec3;
 
 /// No turn.
@@ -51,7 +52,7 @@ pub fn parallel(a: Vec3, b: Vec3, tol: f64) -> bool {
 #[must_use]
 pub fn turned_about(axis: Vec3, angle: f64, v: Vec3) -> Vec3 {
     let Some(k) = unit(axis) else { return v };
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = det::sin_cos(angle);
     v * cos + k.cross(v) * sin + k * (k.dot(v) * (1.0 - cos))
 }
 
@@ -73,10 +74,12 @@ pub fn pointing_down(n: Vec3) -> [Vec3; 3] {
         return IDENTITY;
     }
     let axis = unit(n.cross(down)).unwrap_or(Vec3::new(1.0, 0.0, 0.0));
-    let angle = cos.acos();
+    let angle = det::acos(cos);
     // Rodrigues' formula.
     let turn = |v: Vec3| {
-        v * angle.cos() + axis.cross(v) * angle.sin() + axis * (axis.dot(v) * (1.0 - angle.cos()))
+        v * det::cos(angle)
+            + axis.cross(v) * det::sin(angle)
+            + axis * (axis.dot(v) * (1.0 - det::cos(angle)))
     };
     IDENTITY.map(turn)
 }
@@ -88,11 +91,11 @@ pub fn pointing_down(n: Vec3) -> [Vec3; 3] {
 pub fn squared_up(rotation: [Vec3; 3], edge: Vec3) -> [Vec3; 3] {
     let [r0, r1, r2] = rotation;
     let e = r0 * edge.x + r1 * edge.y + r2 * edge.z;
-    if e.x.hypot(e.y) <= 1e-9 {
+    if det::hypot(e.x, e.y) <= 1e-9 {
         return rotation;
     }
-    let a = -e.y.atan2(e.x);
-    let (c, sn) = (a.cos(), a.sin());
+    let a = -det::atan2(e.y, e.x);
+    let (c, sn) = (det::cos(a), det::sin(a));
     rotation.map(|v| Vec3::new(c * v.x - sn * v.y, sn * v.x + c * v.y, v.z))
 }
 
@@ -109,7 +112,7 @@ pub fn axis_angle(r: [Vec3; 3]) -> (Vec3, f64) {
     // Entry (i, j) is r[j][i]; the skew part is 2 sin(angle) times the axis.
     let skew = Vec3::new(r1.z - r2.y, r2.x - r0.z, r0.y - r1.x);
     let (sin, cos) = (skew.length() / 2.0, (trace - 1.0) / 2.0);
-    let angle = sin.atan2(cos);
+    let angle = det::atan2(sin, cos);
     if angle < 1e-12 {
         return (Vec3::new(0.0, 0.0, 1.0), 0.0);
     }

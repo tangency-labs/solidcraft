@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicBool;
 use crate::math::Vec2;
 
 use super::*;
+use crate::math::det;
 
 fn v(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -25,7 +26,7 @@ fn item(shape: Shape2, quantity: usize, rotations_deg: &[f64]) -> ArrangeItem {
 
 fn ngon(n: usize, r: f64) -> Shape2 {
     let pts: Vec<(f64, f64)> = (0..n)
-        .map(|i| (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos())
+        .map(|i| det::sin_cos(i as f64 / n as f64 * std::f64::consts::TAU))
         .map(|(s, c)| (r * c, r * s))
         .collect();
     poly(&pts)
@@ -67,7 +68,7 @@ fn placed_rings(items: &[ArrangeItem], p: &Placement2) -> Vec<Vec<(f64, f64)>> {
     let Some(it) = items.get(p.item) else {
         return Vec::new();
     };
-    let (s, c) = p.angle.sin_cos();
+    let (s, c) = det::sin_cos(p.angle);
     std::iter::once(&it.shape.outer)
         .chain(&it.shape.holes)
         .map(|r| {
@@ -90,7 +91,7 @@ fn point_seg(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     } else {
         (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l).clamp(0.0, 1.0)
     };
-    ((p.0 - a.0 - t * dx).powi(2) + (p.1 - a.1 - t * dy).powi(2)).sqrt()
+    (det::powi(p.0 - a.0 - t * dx, 2) + det::powi(p.1 - a.1 - t * dy, 2)).sqrt()
 }
 
 fn orient(p: (f64, f64), q: (f64, f64), r: (f64, f64)) -> f64 {
@@ -100,7 +101,7 @@ fn orient(p: (f64, f64), q: (f64, f64), r: (f64, f64)) -> f64 {
 /// Whether a-b and c-d cross, each end more than `eps` off the other's line.
 fn proper_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64), eps: f64) -> bool {
     let len = |p: (f64, f64), q: (f64, f64)| {
-        ((q.0 - p.0).powi(2) + (q.1 - p.1).powi(2))
+        (det::powi(q.0 - p.0, 2) + det::powi(q.1 - p.1, 2))
             .sqrt()
             .max(f64::MIN_POSITIVE)
     };
@@ -150,7 +151,7 @@ fn size(rings: &[Vec<(f64, f64)>]) -> f64 {
         lo = (lo.0.min(x), lo.1.min(y));
         hi = (hi.0.max(x), hi.1.max(y));
     }
-    ((hi.0 - lo.0).powi(2) + (hi.1 - lo.1).powi(2)).sqrt()
+    (det::powi(hi.0 - lo.0, 2) + det::powi(hi.1 - lo.1, 2)).sqrt()
 }
 
 /// Points a hair off every edge on the material side (`out`: the other side), at several places
@@ -799,7 +800,7 @@ fn sheets_that_are_not_upright_rectangles_still_fill() {
         &ArrangeOptions::default(),
     );
     assert!(r.placed.len() >= 15, "only {}", r.placed.len());
-    let (s, c) = 2f64.to_radians().sin_cos();
+    let (s, c) = det::sin_cos(2f64.to_radians());
     let tilted = Shape2 {
         outer: Shape2::rectangle(40.0, 30.0)
             .outer
@@ -1198,7 +1199,7 @@ fn obstacles_stand_where_they_are_and_parts_keep_clear() {
 
 fn polar(r: f64, deg: f64) -> Vec2 {
     let t = deg.to_radians();
-    v(r * t.cos(), r * t.sin())
+    v(r * det::cos(t), r * det::sin(t))
 }
 
 fn pairs(r: &[Vec2]) -> Vec<(f64, f64)> {
@@ -1306,8 +1307,8 @@ fn coarsening_fills_dents_the_spacing_shuts_and_keeps_the_rest() {
     let angles: Vec<f64> = c
         .outer
         .iter()
-        .filter(|p| p.x.hypot(p.y) > 40.0)
-        .map(|p| p.y.atan2(p.x).to_degrees().rem_euclid(360.0))
+        .filter(|p| det::hypot(p.x, p.y) > 40.0)
+        .map(|p| det::atan2(p.y, p.x).to_degrees().rem_euclid(360.0))
         .collect();
     for from in (0..270).step_by(45) {
         assert!(

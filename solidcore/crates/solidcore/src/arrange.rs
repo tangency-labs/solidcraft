@@ -672,7 +672,7 @@ const PI: f64 = std::f64::consts::PI;
 const ANGLE_TOL: f64 = 1e-9;
 
 fn angle(p: P) -> f64 {
-    p.y.atan2(p.x).rem_euclid(TAU)
+    det::atan2(p.y, p.x).rem_euclid(TAU)
 }
 
 /// The material at corner `w` (between the edges to `prev` and `next`, the material on side
@@ -1493,7 +1493,7 @@ fn sin_cos_deg(deg: f64) -> (f64, f64) {
         90.0 => (1.0, 0.0),
         180.0 => (0.0, -1.0),
         270.0 => (-1.0, 0.0),
-        _ => deg.to_radians().sin_cos(),
+        _ => det::sin_cos(deg.to_radians()),
     }
 }
 
@@ -1936,7 +1936,7 @@ impl Ctx<'_> {
             let (prev, w, next) = ring.corner(i);
             let wedge = Wedge::at(prev, w, next, side);
             let mid = wedge.start + wedge.width / 2.0;
-            let at = w.add(P::new(-mid.cos(), -mid.sin()).scale(push));
+            let at = w.add(P::new(-det::cos(mid), -det::sin(mid)).scale(push));
             for (v, mine) in &own {
                 // Corners whose materials would overlap where they meet cannot touch there.
                 if !wedge.meets(*mine) {
@@ -2290,6 +2290,7 @@ impl Rng {
     }
 }
 
+use crate::math::det;
 pub use coarsen::{coarsen, COARSEN_BUDGET};
 
 /// The line `by` inside a sheet's closed ring, to show its margin: an outer ring moved inward, a

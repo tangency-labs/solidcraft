@@ -1,6 +1,7 @@
 use super::*;
 use crate::eval::Curve;
 use crate::hlr::body::{Edge, Face, OrientedEdge, Vertex};
+use crate::math::det;
 
 /// A body written face by face: each face is its plane (origin, u, v), its loops as corner lists
 /// running counter-clockwise about u × v, and the side its shell uses.
@@ -261,10 +262,10 @@ fn a_curved_edge_is_integrated_on_the_curve() {
     let hole: Vec<[f64; 3]> = (0..n)
         .map(|k| {
             let t = -std::f64::consts::TAU * f64::from(k) / f64::from(n);
-            [20.0 + r * t.cos(), 10.0 + r * t.sin(), 0.0]
+            [20.0 + r * det::cos(t), 10.0 + r * det::sin(t), 0.0]
         })
         .collect();
-    let polygon = 0.5 * f64::from(n) * r * r * (std::f64::consts::TAU / f64::from(n)).sin();
+    let polygon = 0.5 * f64::from(n) * r * r * det::sin(std::f64::consts::TAU / f64::from(n));
     let mut f = Fixture::new();
     let outer = f.lines(&[
         [0.0, 0.0, 0.0],

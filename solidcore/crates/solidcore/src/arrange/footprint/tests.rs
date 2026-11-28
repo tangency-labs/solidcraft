@@ -1,4 +1,5 @@
 use super::*;
+use crate::math::det;
 
 fn line(a: (f64, f64), b: (f64, f64)) -> Seg2 {
     Seg2::Line {
@@ -84,9 +85,9 @@ fn arcs_are_flattened_within_the_reported_error() {
     // Every corner of the outline is on the true curve, within the error.
     for p in &f.shape.outer {
         let d = if p.x < 0.0 {
-            ((p.x).hypot(p.y - 10.0) - 10.0).abs()
+            (det::hypot(p.x, p.y - 10.0) - 10.0).abs()
         } else if p.x > 50.0 {
-            ((p.x - 50.0).hypot(p.y - 10.0) - 10.0).abs()
+            (det::hypot(p.x - 50.0, p.y - 10.0) - 10.0).abs()
         } else {
             p.y.min(20.0 - p.y).abs()
         };
@@ -102,7 +103,7 @@ fn a_curve_drawn_as_many_short_lines_is_flattened_within_the_reported_error() {
     let n = 4_500;
     let at = |k: usize| {
         let a = std::f64::consts::TAU * k as f64 / n as f64;
-        (40.0 * a.cos(), 40.0 * a.sin())
+        (40.0 * det::cos(a), 40.0 * det::sin(a))
     };
     let c: Vec<Seg2> = (0..n).map(|k| line(at(k), at(k + 1))).collect();
     let f = outline_of(&c).unwrap();
@@ -116,7 +117,7 @@ fn a_curve_drawn_as_many_short_lines_is_flattened_within_the_reported_error() {
     // Every corner of the outline is on the rim, and every rim corner is within the error of
     // the outline's edges.
     for p in &f.shape.outer {
-        assert!((p.x.hypot(p.y) - 40.0).abs() < 1e-9, "{p:?}");
+        assert!((det::hypot(p.x, p.y) - 40.0).abs() < 1e-9, "{p:?}");
     }
     let r = &f.shape.outer;
     for k in 0..n {

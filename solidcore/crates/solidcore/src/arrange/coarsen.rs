@@ -20,6 +20,7 @@ use std::collections::BinaryHeap;
 use crate::math::Vec2;
 
 use super::{is_simple, Shape2, MAX_COORD, MAX_CORNERS};
+use crate::math::det;
 
 /// How much area other parts could use a coarsened outline may lose, over its own area.
 pub const COARSEN_BUDGET: f64 = 1e-3;
@@ -79,7 +80,7 @@ pub fn coarsen(shape: &Shape2, reach: f64, budget: f64) -> Shape2 {
 /// Whether every corner of `fine` is inside `coarse` or on its edge (to within rounding).
 fn surrounds(coarse: &[Vec2], fine: &[Vec2]) -> bool {
     let (lo, hi) = bounds(fine);
-    let tol = 1e-9 * (hi.x - lo.x).hypot(hi.y - lo.y).max(1e-9);
+    let tol = 1e-9 * det::hypot(hi.x - lo.x, hi.y - lo.y).max(1e-9);
     fine.iter().all(|q| {
         let mut inside = false;
         for (a, b) in sides(coarse) {
@@ -446,7 +447,7 @@ impl Links {
 fn shrink(ring: Vec<Vec2>, room: &Room, allowed: f64) -> Option<Vec<Vec2>> {
     let n = ring.len();
     let (lo, hi) = bounds(&ring);
-    let tol = 1e-9 * (hi.x - lo.x).hypot(hi.y - lo.y).max(1e-9);
+    let tol = 1e-9 * det::hypot(hi.x - lo.x, hi.y - lo.y).max(1e-9);
     let mut ring = Links {
         bounds: (lo, hi),
         pos: ring,
@@ -590,7 +591,7 @@ fn touch(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2, tol: f64) -> bool {
         } else {
             0.0
         };
-        (p.x - a.x - t * dx).hypot(p.y - a.y - t * dy) <= tol
+        det::hypot(p.x - a.x - t * dx, p.y - a.y - t * dy) <= tol
     };
     near(a0, b0, b1) || near(a1, b0, b1) || near(b0, a0, a1) || near(b1, a0, a1)
 }

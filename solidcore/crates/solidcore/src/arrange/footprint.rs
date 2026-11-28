@@ -25,6 +25,7 @@ use crate::arrange::{Shape2, MAX_CORNERS};
 use crate::cell_grid::check_seg;
 use crate::develop::seg::SegMeasure;
 use crate::hlr::{self, Brep, HlrError, Options, Placement, View};
+use crate::math::det;
 use crate::math::{Vec2, Vec3};
 use crate::prism::profile::Seg2;
 
@@ -286,7 +287,7 @@ impl Welder {
                         if self
                             .pts
                             .get(i)
-                            .is_some_and(|q| (q.x - p.x).hypot(q.y - p.y) <= self.tol)
+                            .is_some_and(|q| det::hypot(q.x - p.x, q.y - p.y) <= self.tol)
                         {
                             return i;
                         }
@@ -423,7 +424,7 @@ fn outer_ring(segs: &[(Vec2, Vec2)], tol: f64) -> Option<Vec<Vec2>> {
     // counter-clockwise from the way back. At the start the way back points straight up.
     let angle = |from: usize, to: usize| {
         let (a, b) = (pt(from), pt(to));
-        (b.y - a.y).atan2(b.x - a.x)
+        det::atan2(b.y - a.y, b.x - a.x)
     };
     let tau = std::f64::consts::TAU;
     let (mut prev_dir, mut at) = (std::f64::consts::FRAC_PI_2, start);
@@ -500,13 +501,13 @@ fn on_segment(p: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
     } else {
         0.0
     };
-    (p.x - a.x - t * dx).hypot(p.y - a.y - t * dy) <= tol
+    det::hypot(p.x - a.x - t * dx, p.y - a.y - t * dy) <= tol
 }
 
 /// Whether `p` lies on segment c-d within `tol`, away from both its ends.
 fn on_inside(p: Vec2, c: Vec2, d: Vec2, tol: f64) -> bool {
-    (p.x - c.x).hypot(p.y - c.y) > tol
-        && (p.x - d.x).hypot(p.y - d.y) > tol
+    det::hypot(p.x - c.x, p.y - c.y) > tol
+        && det::hypot(p.x - d.x, p.y - d.y) > tol
         && on_segment(p, c, d, tol)
 }
 
@@ -525,7 +526,7 @@ fn crossing(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2, tol: f64) -> Option<Vec2> {
     }
     let t = d1 / (d1 - d2);
     let x = Vec2::new(a0.x + (a1.x - a0.x) * t, a0.y + (a1.y - a0.y) * t);
-    let away = |p: Vec2| (x.x - p.x).hypot(x.y - p.y) > tol;
+    let away = |p: Vec2| det::hypot(x.x - p.x, x.y - p.y) > tol;
     (away(a0) && away(a1) && away(b0) && away(b1) && x.x.is_finite() && x.y.is_finite())
         .then_some(x)
 }
@@ -569,7 +570,7 @@ fn thin(ring: &[Vec2], tol: f64) -> Vec<Vec2> {
 
 fn tidy(ring: &[Vec2], tol: f64) -> Vec<Vec2> {
     prune(ring, |a, p, b| {
-        (p.x - a.x).hypot(p.y - a.y) <= tol || to_segment(a, b, p) <= tol
+        det::hypot(p.x - a.x, p.y - a.y) <= tol || to_segment(a, b, p) <= tol
     })
 }
 
@@ -583,7 +584,7 @@ fn to_segment(a: Vec2, b: Vec2, p: Vec2) -> f64 {
     } else {
         0.0
     };
-    (p.x - (a.x + dx * t)).hypot(p.y - (a.y + dy * t))
+    det::hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t))
 }
 
 /// `ring` with corners taken off while `drop(before, corner, after)` says so, first corner first,

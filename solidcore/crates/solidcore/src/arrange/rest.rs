@@ -16,6 +16,7 @@ use crate::arrange::Shape2;
 use crate::eval::Surface;
 use crate::hlr::body::{Brep, Loop};
 use crate::hlr::curve::C3;
+use crate::math::det;
 use crate::math::{Vec2, Vec3};
 
 /// A body as its flat sides are read from it: its faces and curves, and whether its shell uses
@@ -452,7 +453,7 @@ fn face_rings(body: Body<'_>, i: usize, o: Vec3, e1: Vec3, e2: Vec3) -> Option<L
                     far + 64.0 * f64::EPSILON * scale.max(1.0)
                 } else {
                     let pm = flat(c.at((a + b) * 0.5));
-                    (pm.x - (pa.x + pb.x) * 0.5).hypot(pm.y - (pa.y + pb.y) * 0.5)
+                    det::hypot(pm.x - (pa.x + pb.x) * 0.5, pm.y - (pa.y + pb.y) * 0.5)
                 }
             };
             if !matches!(c, C3::Line { .. }) {
@@ -524,7 +525,7 @@ fn to_chord(a: Vec2, b: Vec2, p: Vec2) -> f64 {
     } else {
         0.0
     };
-    (p.x - (a.x + dx * t)).hypot(p.y - (a.y + dy * t))
+    det::hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t))
 }
 
 /// Each side of the closed ring `r`: a corner and the next, the last back to the first.
