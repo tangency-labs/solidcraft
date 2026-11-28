@@ -206,7 +206,7 @@ impl Shadow {
     pub fn new(body: &Brep, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Self, FootprintError> {
         crate::record_check::validate(body)
             .map_err(|_| solidcore::hlr::HlrError::Invalid("portable B-rep"))?;
-        let b = crate::hlr::kernel_body(body)?;
+        let b = crate::hlr::kernel_body(body, &|| cancel())?;
         Ok(Shadow(kf::Shadow::new(&b, cancel)?))
     }
 }
@@ -284,7 +284,7 @@ pub struct FlatFace {
 /// `body` in the kernel's kinds with the side its shells use each face on (`true` where no
 /// shell says), or `None` when its geometry isn't one the kernel's kinds hold.
 fn rest_body(body: &Brep) -> Option<(solidcore::hlr::Brep, Vec<bool>)> {
-    let b = crate::hlr::kernel_body(body).ok()?;
+    let b = crate::hlr::kernel_body(body, &|| false).ok()?;
     let mut forward = vec![true; body.faces.len()];
     for shell in &body.shells {
         if let Shell::Faces { faces, .. } = shell {
