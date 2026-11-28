@@ -9213,6 +9213,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let picked = hover.filter(|_| {
         inside
             && app.viewport.boxsel.is_none()
+            && !sketch_dragging(app)
             && !crate::joint_drag::active(app)
             && !joint_handle_pointer
             && !navigating
@@ -9900,6 +9901,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             let on_geometry = matches!(hit, Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
             crate::dim_view::drag_start(app, *a, q, on_geometry);
         }
+        if sketch_dragging(app) {
+            app.viewport.hover = None;
+        }
         if crate::sketch3d::dragging()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
             && let Some(p) = hover
@@ -9950,6 +9954,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 _ => {}
             }
             if let Some((id, _, _, _, _)) = &app.viewport.point_drag {
+                app.viewport.hover = None;
+                crate::drag_snap::reset_drag();
                 let link = crate::sketch_view::active_sketch(app).and_then(|sid| app.session.doc.sketch(sid).ok()).and_then(|sk| {
                     let link = sk
                         .curve_index(id)
@@ -10018,7 +10024,20 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Err(_) => drag_from,
                 }
             };
+            let before_pts: Vec<Vec2> = {
+                let st = crate::open_meshing::shown_world(app);
+                crate::sketch_view::active_sketch(app)
+                    .and_then(|s| st.sketch(s))
+                    .map(|ss| ss.sketch.points.iter().map(|p| p.pos).collect())
+                    .unwrap_or_default()
+            };
             let mut at = run_drag(app, from, q);
+            {
+                let st = crate::open_meshing::session_world(&app.session);
+                if let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid)) {
+                    crate::drag_snap::record_moved(&before_pts, &ss.sketch);
+                }
+            }
             // If an existing constraint prevented the geometry from reaching the snap target,
             // fall back to the unsnapped drag position and drop the snap so it never flickers.
             if let Some(s) = &snap {
@@ -10048,7 +10067,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let _ = app.session.execute("sketch.drag_end", &json!({ "constraint": crate::drag_snap::release() }));
                 app.session.undo.truncate(depth + 1);
             }
-            crate::drag_snap::clear();
+            crate::drag_snap::reset_drag();
             app.viewport.point_drag = None;
             crate::sketch_text_move::end_drag(app);
             crate::dim_view::drag_end();
@@ -10061,7 +10080,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // drag continues afterwards.
     if app.viewport.point_drag.is_some() && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         app.viewport.point_drag = None;
-        crate::drag_snap::clear();
+        crate::drag_snap::reset_drag();
         let _ = app.session.execute("sketch.drag_end", &json!({}));
         crate::sketch_text_move::end_drag(app);
     }
@@ -11498,18 +11517,26 @@ fn grid_centre(tf: Vec3, back: Vec3, n: Vec3, ext: f64) -> Vec3 {
     if len > ext && len > 0.0 { under + along * (ext / len) } else { under + along }
 }
 
+/// Whether any interactive sketch drag is active (geometry, dimension label, text handle, or 3D sketch).
+pub(crate) fn sketch_dragging(app: &SolveApp) -> bool {
+    app.viewport.point_drag.is_some() || crate::dim_view::dragging() || crate::sketch_text_handles::dragging(app) || crate::sketch3d::dragging()
+}
+
 /// Hover feedback for the active sketch's points and curves (drawn on top of everything).
 fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // While a dimension's value is typed the open sketch is drawn at that value, but hover follows
     // the design: a highlight there would trace a curve where none is drawn. Other sketches are
     // drawn where they are.
+    // While dragging sketch geometry, `drag_snap::show` highlights the active snap target;
+    // suppress regular hover highlights so lagging geometry under the pointer never flickers (#23697).
+    if sketch_dragging(app) {
+        return;
+    }
     let previewed = crate::dim_view::previewed_sketch(app);
-    let dragging = app.viewport.point_drag.is_some();
     let col = Tokens::get().hover_profile_edge;
     let st = crate::open_meshing::shown_world(app);
     let hover = app.viewport.hover.as_ref().filter(|h| {
         !matches!(h, Hit::SketchCurve { sketch, .. } | Hit::SketchMidpoint { sketch, .. } | Hit::SketchPoint { sketch, .. } if previewed == Some(*sketch))
-            && !(dragging && matches!(h, Hit::SketchMidpoint { .. }))
     });
     match hover {
         Some(Hit::SketchPoint3d { at, .. } | Hit::PlacedSketchPoint { at, .. }) => {
