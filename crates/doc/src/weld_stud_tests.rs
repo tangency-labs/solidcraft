@@ -8,7 +8,8 @@ use solidcore_record::Vec3;
 use solidcraft_kernel::{SmlibCheck, box_solid, cylinder, validity};
 
 use super::*;
-use crate::weld_stake::WELD_TOLERANCE;
+use crate::weld::WeldSettings;
+use crate::weld_tolerance::Level;
 
 fn volume(b: &Body) -> f64 {
     b.volume_at(1e-9).unwrap()
@@ -122,9 +123,10 @@ fn the_collar_is_the_same_from_the_foot_edge_the_side_face_and_a_point() {
     let (rp, rs) = (plate.record().clone(), stud.record().clone());
     let want = collar_volume(10.0, StudCollar { outer: 13.0, height: 4.0 });
     let face = top(&plate);
-    let from_edge = stud_site_from_edge(&stud, foot_edge(&stud, 0.0), &plate, face, StudProcess::DrawnArc, None, WELD_TOLERANCE).unwrap();
-    let from_side = stud_site_from_side(&stud, side(&stud), &plate, face, StudProcess::DrawnArc, None, WELD_TOLERANCE).unwrap();
-    let at_point = stud_site_at_point(&plate, face, [0.0, 0.0, 0.0], 10.0, StudProcess::DrawnArc, None, WELD_TOLERANCE).unwrap();
+    let from_edge =
+        stud_site_from_edge(&stud, foot_edge(&stud, 0.0), &plate, face, StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C).unwrap();
+    let from_side = stud_site_from_side(&stud, side(&stud), &plate, face, StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C).unwrap();
+    let at_point = stud_site_at_point(&plate, face, [0.0, 0.0, 0.0], 10.0, StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C).unwrap();
     for (s, what) in [(&from_edge, "edge"), (&from_side, "side"), (&at_point, "point")] {
         check(&s.body, what);
         close(volume(&s.body), want, 1e-7, what);
@@ -137,13 +139,25 @@ fn the_collar_is_the_same_from_the_foot_edge_the_side_face_and_a_point() {
 }
 
 #[test]
-fn a_foot_off_the_face_builds_within_the_tolerance_and_is_refused_beyond_it() {
-    let (plate, stud) = scene(0.05);
-    let s = stud_site_from_edge(&stud, foot_edge(&stud, 0.05), &plate, top(&plate), StudProcess::DrawnArc, None, WELD_TOLERANCE).unwrap();
-    assert!(s.notices.is_empty(), "{:?}", s.notices);
-    let (plate, stud) = scene(0.6);
-    let got = stud_site_from_edge(&stud, foot_edge(&stud, 0.6), &plate, top(&plate), StudProcess::DrawnArc, None, WELD_TOLERANCE);
-    assert!(matches!(got, Err(StudRefusal::OffFace { gap }) if (gap - 0.6).abs() < 1e-9), "{got:?}");
+fn a_foot_off_the_face_is_bridged_by_the_collar_and_refused_past_it() {
+    let s = |foot: f64| {
+        let (plate, stud) = scene(foot);
+        stud_site_from_edge(&stud, foot_edge(&stud, foot), &plate, top(&plate), StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C)
+    };
+    assert!(s(0.05).unwrap().notices.is_empty(), "within the gap band");
+    let bridged = s(0.6).unwrap();
+    check(&bridged.body, "bridged");
+    assert!(matches!(bridged.notices[..], [StudNotice::Gap { by }] if (by - 0.6).abs() < 1e-9), "{:?}", bridged.notices);
+    // the collar is 4 high (ISO 13918 UD, d 10)
+    let got = s(4.5);
+    assert!(matches!(got, Err(StudRefusal::OffFace { gap, .. }) if (gap - 4.5).abs() < 1e-9), "{got:?}");
+}
+
+#[test]
+fn a_collar_past_the_face_s_edge_is_refused_with_the_diameter_that_fits() {
+    let (plate, _) = scene(0.0);
+    let got = stud_site_at_point(&plate, top(&plate), [12.0, 0.0, 0.0], 10.0, StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C);
+    assert!(matches!(got, Err(StudRefusal::CollarPastEdge { fits }) if (fits - 6.0).abs() < 1e-6), "{got:?}");
 }
 
 #[test]
@@ -152,18 +166,24 @@ fn a_leaning_stud_builds_round_its_axis_with_a_notice() {
     let lean = 2.0_f64.to_radians();
     let stud = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(lean.sin(), 0.0, lean.cos()), 5.0, 14.0).unwrap();
     let foot = stud.edges(0.01).unwrap().iter().find(|e| e.mid.z.abs() < 0.5).unwrap().index;
-    let s = stud_site_from_edge(&stud, foot, &plate, top(&plate), StudProcess::DrawnArc, None, WELD_TOLERANCE).unwrap();
+    let s = stud_site_from_edge(&stud, foot, &plate, top(&plate), StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C).unwrap();
     check(&s.body, "leaning");
-    assert!(matches!(s.notices[..], [StudNotice::Tilted { by }] if (by - lean).abs() < 1e-9), "{:?}", s.notices);
+    assert!(matches!(s.notices[..], [StudNotice::Tilted { degrees }] if (degrees - 2.0).abs() < 1e-9), "{:?}", s.notices);
 }
 
 #[test]
 fn a_face_that_is_not_round_is_refused() {
     let (plate, stud) = scene(0.0);
     let face = top(&plate);
-    assert!(matches!(stud_site_from_side(&plate, face, &plate, face, StudProcess::DrawnArc, None, WELD_TOLERANCE), Err(StudRefusal::NotRound(_))));
+    assert!(matches!(
+        stud_site_from_side(&plate, face, &plate, face, StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C),
+        Err(StudRefusal::NotRound(_))
+    ));
     let straight = stud.edges(0.01).unwrap().iter().find(|e| (e.mid.z - 7.0).abs() < 1e-6).map(|e| e.index);
     if let Some(e) = straight {
-        assert!(matches!(stud_site_from_edge(&stud, e, &plate, face, StudProcess::DrawnArc, None, WELD_TOLERANCE), Err(StudRefusal::NotRound(_))));
+        assert!(matches!(
+            stud_site_from_edge(&stud, e, &plate, face, StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C),
+            Err(StudRefusal::NotRound(_))
+        ));
     }
 }

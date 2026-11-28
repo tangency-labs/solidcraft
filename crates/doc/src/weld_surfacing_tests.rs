@@ -5,10 +5,12 @@
 
 use std::f64::consts::PI;
 
+use crate::weld_tolerance::Level;
 use solidcore_record::{Loop2, Vec2};
 use solidcraft_kernel::{SmlibCheck, box_solid, cylinder, validity};
 
 use super::*;
+use crate::weld::WeldSettings;
 
 fn volume(b: &Body) -> f64 {
     b.volume_at(1e-9).unwrap()
@@ -45,13 +47,13 @@ fn slab(l: f64, w: f64, r: f64, round: bool) -> f64 {
 fn a_layer_on_a_flat_face_with_each_kind_of_edge() {
     let part = block();
     let before = part.record().clone();
-    let square = surfacing(&part, &[TOP], None, &style(3.0, 1, LayerEdges::Square)).unwrap();
+    let square = surfacing(&part, &[TOP], None, &style(3.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
     check(&square.layers[0], "square");
     close(volume(&square.layers[0]), 40.0 * 25.0 * 3.0, 1e-9, "square");
     let bb = square.layers[0].exact_bounds().unwrap();
     assert!((bb.min.z - 10.0).abs() < 1e-9 && (bb.max.z - 13.0).abs() < 1e-9, "away from the material: {bb:?}");
     for (edges, round) in [(LayerEdges::Rounded, true), (LayerEdges::RunOut, false)] {
-        let s = surfacing(&part, &[TOP], None, &style(3.0, 1, edges)).unwrap();
+        let s = surfacing(&part, &[TOP], None, &style(3.0, 1, edges), &WeldSettings::default(), Level::C).unwrap();
         check(&s.layers[0], "edged");
         assert!(s.notices.is_empty(), "{:?}", s.notices);
         close(volume(&s.layers[0]), slab(40.0, 25.0, 3.0, round), 1e-9, "edged");
@@ -62,7 +64,7 @@ fn a_layer_on_a_flat_face_with_each_kind_of_edge() {
 #[test]
 fn two_layers_are_two_bodies() {
     let part = block();
-    let s = surfacing(&part, &[TOP], None, &style(2.0, 2, LayerEdges::Square)).unwrap();
+    let s = surfacing(&part, &[TOP], None, &style(2.0, 2, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
     assert_eq!(s.layers.len(), 2);
     for l in &s.layers {
         check(l, "layer");
@@ -71,7 +73,7 @@ fn two_layers_are_two_bodies() {
     let bb = s.layers[1].exact_bounds().unwrap();
     assert!((bb.min.z - 12.0).abs() < 1e-9 && (bb.max.z - 14.0).abs() < 1e-9, "{bb:?}");
     // rounded: only the outermost layer's edges, radius one layer
-    let s = surfacing(&part, &[TOP], None, &style(2.0, 2, LayerEdges::Rounded)).unwrap();
+    let s = surfacing(&part, &[TOP], None, &style(2.0, 2, LayerEdges::Rounded), &WeldSettings::default(), Level::C).unwrap();
     close(volume(&s.layers[0]), 40.0 * 25.0 * 2.0, 1e-9, "inner layer");
     // the whole 4 thick, its top edges rounded at r 2: strips lose (1 - pi / 4) r²; below the full
     // height the kernel blends each corner with a sphere, keeping an eighth of a ball, pi r³ / 6, of
@@ -87,17 +89,24 @@ fn a_round_region_of_the_face() {
     let plane = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
     let regions = [Region2 { outer: Loop2::circle(Vec2::new(20.0, 12.5), 8.0), holes: vec![] }];
     let region = SurfacingRegion { plane: &plane, regions: &regions };
-    let s = surfacing(&part, &[TOP], Some(region), &style(3.0, 1, LayerEdges::Square)).unwrap();
+    let s = surfacing(&part, &[TOP], Some(region), &style(3.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
     check(&s.layers[0], "region");
     close(volume(&s.layers[0]), PI * 64.0 * 3.0, 1e-9, "region");
     // rounded: a cylinder of radius 5 and a quarter torus round it (Pappus)
-    let s = surfacing(&part, &[TOP], Some(region), &style(3.0, 1, LayerEdges::Rounded)).unwrap();
+    let s = surfacing(&part, &[TOP], Some(region), &style(3.0, 1, LayerEdges::Rounded), &WeldSettings::default(), Level::C).unwrap();
     let want = PI * 25.0 * 3.0 + 2.0 * PI * (5.0 + 4.0 * 3.0 / (3.0 * PI)) * (PI * 9.0 / 4.0);
     close(volume(&s.layers[0]), want, 1e-7, "rounded region");
     let far = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
     let off = [Region2 { outer: Loop2::circle(Vec2::new(200.0, 12.5), 8.0), holes: vec![] }];
     assert!(matches!(
-        surfacing(&part, &[TOP], Some(SurfacingRegion { plane: &far, regions: &off }), &style(3.0, 1, LayerEdges::Square)),
+        surfacing(
+            &part,
+            &[TOP],
+            Some(SurfacingRegion { plane: &far, regions: &off }),
+            &style(3.0, 1, LayerEdges::Square),
+            &WeldSettings::default(),
+            Level::C
+        ),
         Err(SurfacingRefusal::RegionOff)
     ));
 }
@@ -105,7 +114,7 @@ fn a_round_region_of_the_face() {
 #[test]
 fn a_shaft_a_bore_and_a_bore_the_layer_closes() {
     let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 20.0).unwrap();
-    let s = surfacing(&shaft, &[[4.0, 0.0, 10.0]], None, &style(2.0, 1, LayerEdges::Square)).unwrap();
+    let s = surfacing(&shaft, &[[4.0, 0.0, 10.0]], None, &style(2.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
     check(&s.layers[0], "shaft");
     close(volume(&s.layers[0]), PI * (36.0 - 16.0) * 20.0, 1e-9, "shaft");
     let bored = |r: f64| {
@@ -113,16 +122,16 @@ fn a_shaft_a_bore_and_a_bore_the_layer_closes() {
         let hole = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0), r, 22.0).unwrap();
         solidcraft_kernel::boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap()
     };
-    let s = surfacing(&bored(5.0), &[[5.0, 0.0, 10.0]], None, &style(2.0, 1, LayerEdges::Square)).unwrap();
+    let s = surfacing(&bored(5.0), &[[5.0, 0.0, 10.0]], None, &style(2.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
     close(volume(&s.layers[0]), PI * (25.0 - 9.0) * 20.0, 1e-9, "bore");
-    let got = surfacing(&bored(2.5), &[[2.5, 0.0, 10.0]], None, &style(3.0, 1, LayerEdges::Square));
+    let got = surfacing(&bored(2.5), &[[2.5, 0.0, 10.0]], None, &style(3.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C);
     assert!(matches!(got, Err(SurfacingRefusal::TooThick { fits }) if fits > 2.4 && fits < 2.5), "{got:?}");
 }
 
 #[test]
 fn two_faces_across_an_edge_take_one_layer() {
     let part = block();
-    let s = surfacing(&part, &[TOP, [40.0, 12.5, 5.0]], None, &style(3.0, 1, LayerEdges::Square)).unwrap();
+    let s = surfacing(&part, &[TOP, [40.0, 12.5, 5.0]], None, &style(3.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
     check(&s.layers[0], "two faces");
     // the top, the side, and the square corner between them
     close(volume(&s.layers[0]), 40.0 * 25.0 * 3.0 + 25.0 * 10.0 * 3.0 + 3.0 * 3.0 * 25.0, 1e-9, "two faces");
@@ -132,22 +141,81 @@ fn two_faces_across_an_edge_take_one_layer() {
 fn bead_rows_lie_within_the_layer() {
     let part = block();
     let rows = Rows { width: FIRST_ROW_WIDTH, overlap: FIRST_ROW_OVERLAP, along: None };
-    let s = surfacing(&part, &[TOP], None, &SurfacingStyle { thickness: 3.0, layers: 1, edges: LayerEdges::Square, rows: Some(rows) }).unwrap();
+    let s = surfacing(
+        &part,
+        &[TOP],
+        None,
+        &SurfacingStyle { thickness: 3.0, layers: 1, edges: LayerEdges::Square, rows: Some(rows) },
+        &WeldSettings::default(),
+        Level::C,
+    )
+    .unwrap();
     check(&s.layers[0], "rows");
     let v = volume(&s.layers[0]);
     assert!(v > 0.5 * 3000.0 && v < 3000.0, "{v}");
     let bb = s.layers[0].exact_bounds().unwrap();
     assert!(bb.min.z >= 10.0 - 1e-9 && bb.max.z <= 13.0 + 1e-9 && bb.min.x >= -1e-9 && bb.max.x <= 40.0 + 1e-9, "{bb:?}");
     let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 20.0).unwrap();
-    let got =
-        surfacing(&shaft, &[[4.0, 0.0, 10.0]], None, &SurfacingStyle { thickness: 1.0, layers: 1, edges: LayerEdges::Square, rows: Some(rows) });
+    let got = surfacing(
+        &shaft,
+        &[[4.0, 0.0, 10.0]],
+        None,
+        &SurfacingStyle { thickness: 1.0, layers: 1, edges: LayerEdges::Square, rows: Some(rows) },
+        &WeldSettings::default(),
+        Level::C,
+    );
     assert!(matches!(got, Err(SurfacingRefusal::RowsNeedFlat)), "{got:?}");
 }
 
 #[test]
 fn bad_input_is_refused() {
     let part = block();
-    assert!(matches!(surfacing(&part, &[], None, &style(3.0, 1, LayerEdges::Square)), Err(SurfacingRefusal::Invalid(_))));
-    assert!(matches!(surfacing(&part, &[TOP], None, &style(0.0, 1, LayerEdges::Square)), Err(SurfacingRefusal::Invalid(_))));
-    assert!(matches!(surfacing(&part, &[TOP], None, &style(3.0, 0, LayerEdges::Square)), Err(SurfacingRefusal::Invalid(_))));
+    assert!(matches!(
+        surfacing(&part, &[], None, &style(3.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C),
+        Err(SurfacingRefusal::Invalid(_))
+    ));
+    assert!(matches!(
+        surfacing(&part, &[TOP], None, &style(0.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C),
+        Err(SurfacingRefusal::Invalid(_))
+    ));
+    assert!(matches!(
+        surfacing(&part, &[TOP], None, &style(3.0, 0, LayerEdges::Square), &WeldSettings::default(), Level::C),
+        Err(SurfacingRefusal::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_region_within_the_tolerance_of_the_face_s_edges_lays_the_whole_face() {
+    let part = block();
+    let plane = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
+    let near = |m: f64| {
+        [Region2 {
+            outer: Loop2::polygon(&[Vec2::new(m, m), Vec2::new(40.0 - m, m), Vec2::new(40.0 - m, 25.0 - m), Vec2::new(m, 25.0 - m)]),
+            holes: vec![],
+        }]
+    };
+    let regions = near(0.05);
+    let s = surfacing(
+        &part,
+        &[TOP],
+        Some(SurfacingRegion { plane: &plane, regions: &regions }),
+        &style(3.0, 1, LayerEdges::Square),
+        &WeldSettings::default(),
+        Level::C,
+    )
+    .unwrap();
+    close(volume(&s.layers[0]), 40.0 * 25.0 * 3.0, 1e-9, "snapped to the whole face");
+    assert!(matches!(s.notices[..], [SurfacingNotice::RegionSnapped { .. }]), "{:?}", s.notices);
+    let regions = near(1.0);
+    let s = surfacing(
+        &part,
+        &[TOP],
+        Some(SurfacingRegion { plane: &plane, regions: &regions }),
+        &style(3.0, 1, LayerEdges::Square),
+        &WeldSettings::default(),
+        Level::C,
+    )
+    .unwrap();
+    close(volume(&s.layers[0]), 38.0 * 23.0 * 3.0, 1e-9, "a region 1 inside is built as drawn");
+    assert!(s.notices.is_empty(), "{:?}", s.notices);
 }

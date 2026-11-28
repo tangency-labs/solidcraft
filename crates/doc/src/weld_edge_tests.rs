@@ -9,8 +9,9 @@ use solidcore_record::Vec3;
 use solidcraft_kernel::{SmlibCheck, box_solid, validity};
 
 use super::*;
+use crate::weld::WeldSettings;
 use crate::weld_seam::Turn;
-use crate::weld_stake::WELD_TOLERANCE;
+use crate::weld_tolerance::Level;
 
 fn volume(b: &Body) -> f64 {
     b.volume_at(1e-9).unwrap()
@@ -43,7 +44,7 @@ fn end(b: &Body, x: f64, y: f64) -> usize {
 }
 
 fn straight(across: [f64; 2], face: EdgeFace) -> EdgeWeld {
-    EdgeWeld { start: [3.0, 0.0, 0.0], path: vec![SeamPiece::Line { to: [3.0, 30.0, 0.0] }], normal: [0.0, 0.0, 1.0], across, face }
+    EdgeWeld { start: [3.0, 0.0, 0.0], path: vec![SeamPiece::Line { to: [3.0, 30.0, 0.0] }], normal: [0.0, 0.0, 1.0], across: vec![across], face }
 }
 
 #[test]
@@ -71,7 +72,7 @@ fn a_cap_along_a_line_then_an_arc_follows_the_path() {
         start: [0.0, 0.0, 0.0],
         path: vec![SeamPiece::Line { to: [0.0, 30.0, 0.0] }, SeamPiece::Arc { center: [-10.0, 30.0, 0.0], to: [-10.0, 40.0, 0.0], turn: Turn::Left }],
         normal: [0.0, 0.0, 1.0],
-        across: [-3.0, 3.0],
+        across: vec![[-3.0, 3.0]],
         face: EdgeFace::Convex { height: 1.5 },
     };
     let e = edge_weld(&weld).unwrap();
@@ -87,7 +88,7 @@ fn a_cap_wraps_round_a_corner_with_a_notice() {
         start: [0.0, 0.0, 0.0],
         path: vec![SeamPiece::Line { to: [0.0, 30.0, 0.0] }, SeamPiece::Line { to: [30.0, 30.0, 0.0] }],
         normal: [0.0, 0.0, 1.0],
-        across: [-3.0, 3.0],
+        across: vec![[-3.0, 3.0]],
         face: EdgeFace::Convex { height: 1.5 },
     };
     let e = edge_weld(&weld).unwrap();
@@ -106,7 +107,7 @@ fn an_arc_tighter_than_the_cap_is_refused() {
         start: [0.0, 0.0, 0.0],
         path: vec![SeamPiece::Arc { center: [-2.0, 0.0, 0.0], to: [-2.0, 2.0, 0.0], turn: Turn::Left }],
         normal: [0.0, 0.0, 1.0],
-        across: [-3.0, 3.0],
+        across: vec![[-3.0, 3.0]],
         face: EdgeFace::Convex { height: 1.0 },
     };
     assert!(matches!(edge_weld(&weld), Err(EdgeRefusal::ArcTighterThanCap { piece: 0 })));
@@ -127,7 +128,7 @@ fn on_two(second: f64, gap: f64, face: Option<EdgeFace>) -> Result<Edge> {
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0 + gap, 6.0 + gap, second));
     let (ra, rb) = (a.record().clone(), b.record().clone());
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5 + gap, 15.0) }];
-    let got = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], face, WELD_TOLERANCE);
+    let got = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], face, &WeldSettings::default(), Level::C);
     assert_eq!(a.record(), &ra, "plate 1 changed");
     assert_eq!(b.record(), &rb, "plate 2 changed");
     got
@@ -151,7 +152,7 @@ fn three_plates_take_one_cap() {
         EdgePlate { body: &b, end: end(&b, 1.5, 15.0) },
         EdgePlate { body: &c, end: end(&c, 2.5, 15.0) },
     ];
-    let e = edge_weld_on(&plates, [0.0, 0.0, 0.0], &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }], None, WELD_TOLERANCE).unwrap();
+    let e = edge_weld_on(&plates, [0.0, 0.0, 0.0], &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C).unwrap();
     close(volume(&e.body), segment(3.0, 0.75) * 30.0, 1e-9, "three plates");
 }
 
@@ -163,13 +164,64 @@ fn ends_apart_within_the_tolerance_are_flush() {
 
 #[test]
 fn a_step_less_than_the_cap_is_filled_with_a_notice() {
-    let e = on_two(-0.6, 0.0, None).unwrap();
+    let e = on_two(-0.8, 0.0, None).unwrap();
     check(&e.body, "step");
-    assert!(matches!(e.notices[..], [EdgeNotice::Step { by }] if (by - 0.6).abs() < 1e-9), "{:?}", e.notices);
+    // ISO 5817 row 3.1 at level C on 3 thick plates: 0.2 + 0.15 t = 0.65 silent; level D's 0.95 not passed
+    assert!(matches!(e.notices[..], [EdgeNotice::Step { by, outside: None }] if (by - 0.8).abs() < 1e-9), "{:?}", e.notices);
     // the cap stands on the lower end and never runs into the higher plate
     let higher = plate(0.0, 3.0, 0.0);
     let into = solidcraft_kernel::boolean(&e.body, &higher, BoolOp::Intersect).unwrap();
     assert!(into.is_none_or(|b| volume(&b) < 1e-9), "the cap runs into the higher plate");
+}
+
+#[test]
+fn a_step_past_level_d_names_the_standard() {
+    let e = on_two(-1.0, 0.0, None).unwrap();
+    assert!(matches!(e.notices[..], [EdgeNotice::Step { outside: Some(s), .. }] if s.contains("ISO 5817")), "{:?}", e.notices);
+}
+
+#[test]
+fn a_gap_within_a_tenth_of_the_thinner_plate_is_silent() {
+    let e = on_two(0.0, 0.2, None).unwrap();
+    assert!(e.notices.is_empty(), "{:?}", e.notices);
+}
+
+#[test]
+fn plates_reaching_into_each_other_give_a_notice() {
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(2.7, 5.7, 0.0));
+    let plates = [EdgePlate { body: &a, end: end(&a, 1.0, 15.0) }, EdgePlate { body: &b, end: end(&b, 5.0, 15.0) }];
+    let e = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C).unwrap();
+    check(&e.body, "overlap");
+    assert!(matches!(e.notices[..], [EdgeNotice::Overlap { by }] if (by - 0.3).abs() < 1e-9), "{:?}", e.notices);
+}
+
+#[test]
+fn a_leaning_end_gives_a_notice() {
+    // plate 2 turned 2 degrees about the y axis through the middle of its end
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    let th = 2.0_f64.to_radians();
+    let (c, s) = (th.cos(), th.sin());
+    let turn = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [4.5 - 4.5 * c, 0.0, 4.5 * s, 1.0]];
+    let b = solidcraft_kernel::transform_matrix(&b, turn).unwrap();
+    let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5, 15.0) }];
+    let e = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C).unwrap();
+    check(&e.body, "leaning end");
+    assert!(e.notices.iter().any(|n| matches!(n, EdgeNotice::Tilt { degrees } if (degrees - 2.0).abs() < 1e-6)), "{:?}", e.notices);
+}
+
+#[test]
+fn a_stack_that_widens_along_the_path_takes_each_width_with_a_notice() {
+    // plate 2 is 3 wide for y below 10 and 3.5 wide above; the path turns into its second piece at 15
+    let a = plate(0.0, 3.0, 0.0);
+    let near = box_solid(Vec3::new(3.0, 0.0, -15.0), Vec3::new(6.0, 10.0, 0.0)).unwrap();
+    let wide = box_solid(Vec3::new(3.0, 10.0, -15.0), Vec3::new(6.5, 30.0, 0.0)).unwrap();
+    let b = solidcraft_kernel::union_all(&[&near, &wide]).unwrap();
+    let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5, 5.0) }];
+    let path = [SeamPiece::Line { to: [3.0, 15.0, 0.0] }, SeamPiece::Line { to: [3.0, 30.0, 0.0] }];
+    let e = edge_weld_on(&plates, [3.0, 0.0, 0.0], &path, None, &WeldSettings::default(), Level::C).unwrap();
+    check(&e.body, "widening");
+    assert!(matches!(e.notices[..], [EdgeNotice::Drift { by }] if (by - 0.5).abs() < 1e-9), "{:?}", e.notices);
+    close(volume(&e.body), segment(6.0, 1.5) * 15.0 + segment(6.5, 1.5) * 15.0, 1e-9, "each piece its own width");
 }
 
 #[test]
@@ -192,7 +244,7 @@ fn one_plate_is_refused() {
     let a = plate(0.0, 3.0, 0.0);
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }];
     assert!(matches!(
-        edge_weld_on(&plates, [0.0, 0.0, 0.0], &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }], None, WELD_TOLERANCE),
+        edge_weld_on(&plates, [0.0, 0.0, 0.0], &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C),
         Err(EdgeRefusal::OnePlate)
     ));
 }

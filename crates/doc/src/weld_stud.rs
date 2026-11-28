@@ -14,6 +14,13 @@
 //! face, `height` up the stud, its outside a convex circular arc (Q175, as a ceramic ferrule forms
 //! it) meeting the face square at the toe. Display only: the parts are never changed.
 //!
+//! # Where it sits
+//!
+//! The tolerances are the stud rows of [`crate::weld_tolerance`] (Q190): a foot standing off the
+//! face past the gap band is bridged by the collar, with a notice, while the gap is less than the
+//! collar's height; a foot sunk into the face and a stud leaning past ISO 13920's angle give a
+//! notice; a collar reaching past the face's edge is refused with the outer diameter that fits.
+//!
 //! # Sizes
 //!
 //! [`proposed_collar`]: drawn arc stud welding with a ceramic ferrule or shielding gas (ISO 4063
@@ -30,8 +37,10 @@ use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, KernelError, affine};
 
+use crate::weld::WeldSettings;
 use crate::weld_seam::{add, scale};
 use crate::weld_spot::positive;
+use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
 
 /// Why a stud weld is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -46,9 +55,14 @@ pub enum StudRefusal {
     /// The face the stud stands on is not flat.
     #[error("the face the stud stands on is not flat: stud welds on curved faces are not built yet")]
     FaceNotFlat,
-    /// The stud's foot stands `gap` off the face.
-    #[error("the stud's foot stands {gap} off the face: move it down onto the face")]
-    OffFace { gap: f64 },
+    /// The stud's foot stands `gap` off the face: as much as the collar is high or more, so no
+    /// collar reaches the face.
+    #[error("the stud's foot stands {gap} off the face, more than the collar bridges: move it down by at least {by}")]
+    OffFace { gap: f64, by: f64 },
+    /// The collar reaches past the edge of the face the stud stands on; `fits` is the largest outer
+    /// diameter that stays on it.
+    #[error("the collar reaches past the face's edge: an outer diameter of at most {fits} fits")]
+    CollarPastEdge { fits: f64 },
     /// The stud's axis does not meet the face square, and its foot was given by its side face.
     #[error("the stud is not square to the face: pick its foot edge instead")]
     NotSquare,
@@ -133,9 +147,11 @@ pub struct StudWeld {
 /// Something about a stud weld the user should know, though it builds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StudNotice {
-    /// The stud's axis leans `by` (radians) off the face's normal; the collar is built round the
-    /// stud's axis.
-    Tilted { by: f64 },
+    /// The stud's axis leans `degrees` off the face's normal; the collar is built round the stud's
+    /// axis.
+    Tilted { degrees: f64 },
+    /// The stud's foot stands `by` above the face; the collar bridges the gap.
+    Gap { by: f64 },
     /// The stud's foot lies `by` into the face.
     Sunk { by: f64 },
 }
@@ -186,12 +202,14 @@ pub fn stud_weld(weld: &StudWeld) -> Result<Body> {
 }
 
 /// The stud weld on the stud whose foot is circular edge `edge` of `stud`, standing on record face
-/// `face` of `base`, with `collar` (`None` opens [`proposed_collar`] for `process`). `tolerance` is
-/// the weld tolerance (Q135). Both bodies are read, never changed.
+/// `face` of `base`, with `collar` (`None` opens [`proposed_collar`] for `process`). The tolerances
+/// are the stud rows of [`crate::weld_tolerance`] in `settings`' standard at `level`, with the user's
+/// own values (Q135, Q190). Both bodies are read, never changed.
 ///
 /// # Errors
 /// [`StudRefusal::NotRound`] for an edge that is not a circle, [`StudRefusal::FaceNotFlat`],
-/// [`StudRefusal::OffFace`] for a foot standing off the face by more than the tolerance; those of
+/// [`StudRefusal::OffFace`] for a foot standing off the face by the collar's height or more,
+/// [`StudRefusal::CollarPastEdge`] for a collar reaching past the face's edge; those of
 /// [`stud_weld`] otherwise.
 pub fn stud_site_from_edge(
     stud: &Body,
@@ -200,13 +218,14 @@ pub fn stud_site_from_edge(
     face: usize,
     process: StudProcess,
     collar: Option<StudCollar>,
-    tolerance: f64,
+    settings: &WeldSettings,
+    level: Level,
 ) -> Result<Stud> {
     let Some(RecordCurve::Circle { frame, radius }) = stud.record().edges.get(edge).map(|e| &e.curve) else {
         return Err(StudRefusal::NotRound("edge"));
     };
     let axis = cross(frame.x_axis, frame.y_axis);
-    on_face(base, face, frame.origin, axis, 2.0 * radius, process, collar, tolerance)
+    on_face(base, face, frame.origin, axis, 2.0 * radius, process, collar, settings, level)
 }
 
 /// The stud weld on the stud whose round side is record face `side` of `stud`, standing on record
@@ -222,18 +241,19 @@ pub fn stud_site_from_side(
     face: usize,
     process: StudProcess,
     collar: Option<StudCollar>,
-    tolerance: f64,
+    settings: &WeldSettings,
+    level: Level,
 ) -> Result<Stud> {
     let Some(Surface::Cylinder { frame, radius }) = stud.record().faces.get(side).map(|f| &f.surface) else {
         return Err(StudRefusal::NotRound("side face"));
     };
     let axis = cross(frame.x_axis, frame.y_axis);
     // where the axis meets the face's plane: the face's level along the axis from the frame
-    let Some(level) = base.face_square_level(face, vec3(axis), vec3(frame.origin))? else {
+    let Some(meet) = base.face_square_level(face, vec3(axis), vec3(frame.origin))? else {
         return Err(StudRefusal::NotSquare);
     };
-    let foot = add(frame.origin, scale(axis, level.level));
-    on_face(base, face, foot, axis, 2.0 * radius, process, collar, tolerance)
+    let foot = add(frame.origin, scale(axis, meet.level));
+    on_face(base, face, foot, axis, 2.0 * radius, process, collar, settings, level)
 }
 
 /// The stud weld of a stud of `diameter` at `point` on record face `face` of `base`, with no stud
@@ -248,12 +268,13 @@ pub fn stud_site_at_point(
     diameter: f64,
     process: StudProcess,
     collar: Option<StudCollar>,
-    tolerance: f64,
+    settings: &WeldSettings,
+    level: Level,
 ) -> Result<Stud> {
     let Some(n) = base.face_plane_normal(face)? else {
         return Err(StudRefusal::FaceNotFlat);
     };
-    on_face(base, face, point, n.value, diameter, process, collar, tolerance)
+    on_face(base, face, point, n.value, diameter, process, collar, settings, level)
 }
 
 /// The stud weld of a stud of `diameter` whose foot's middle is `at` and axis `axis`, on record face
@@ -266,37 +287,54 @@ fn on_face(
     diameter: f64,
     process: StudProcess,
     collar: Option<StudCollar>,
-    tolerance: f64,
+    settings: &WeldSettings,
+    level: Level,
 ) -> Result<Stud> {
-    if !positive(tolerance) || !positive(diameter) {
-        return bad("a weld tolerance or stud diameter that is not finite and positive");
+    if !positive(diameter) {
+        return bad("a stud diameter that is not finite and positive");
     }
+    let tol = profiles::zone_tolerance()?;
+    let collar = collar.unwrap_or_else(|| proposed_collar(diameter, process));
+    let sizes = Sizes { t: diameter, reach: Some(collar.height), ..Sizes::default() };
+    let band = |d: Deviation| settings.tolerance(Joint::Stud, d, sizes, level);
+    let silent = |d: Deviation| band(d).map_or(tol, |b| b.silent.max(tol));
     let Some(n) = base.face_plane_normal(face)? else {
         return Err(StudRefusal::FaceNotFlat);
     };
     let n = n.value;
-    let Some(level) = base.face_square_level(face, vec3(n), vec3(at))? else {
+    let Some(square) = base.face_square_level(face, vec3(n), vec3(at))? else {
         return Err(StudRefusal::FaceNotFlat);
     };
-    // the face lies `level` from the foot along n: below it (negative) the foot stands off
+    // the face lies `square.level` from the foot along n: below it (negative) the foot stands off
     let mut notices = Vec::new();
-    if -level.level > tolerance {
-        return Err(StudRefusal::OffFace { gap: -level.level });
+    let gap = -square.level;
+    if gap > silent(Deviation::Gap) {
+        if gap >= collar.height {
+            return Err(StudRefusal::OffFace { gap, by: gap - collar.height + tol });
+        }
+        notices.push(StudNotice::Gap { by: gap });
     }
-    if level.level > tolerance {
-        notices.push(StudNotice::Sunk { by: level.level });
+    if square.level > silent(Deviation::Overlap) {
+        notices.push(StudNotice::Sunk { by: square.level });
     }
     let [a, _] = affine::orthonormal_axes(axis, [1.0, 0.0, 0.0]).or_else(|_| affine::orthonormal_axes(axis, [0.0, 1.0, 0.0]))?;
     let [n, _] = affine::orthonormal_axes(n, [1.0, 0.0, 0.0]).or_else(|_| affine::orthonormal_axes(n, [0.0, 1.0, 0.0]))?;
     // the stud's axis out of the face, and how far it leans
     let along = affine::distance_along([0.0; 3], n, a);
     let a = if along < 0.0 { scale(a, -1.0) } else { a };
-    let lean = along.abs().clamp(-1.0, 1.0).acos();
-    if lean * diameter > tolerance {
-        notices.push(StudNotice::Tilted { by: lean });
+    let lean = along.abs().min(1.0).acos().to_degrees();
+    if lean > band(Deviation::Tilt).map_or(0.0, |b| b.silent) {
+        notices.push(StudNotice::Tilted { degrees: lean });
     }
-    let collar = collar.unwrap_or_else(|| proposed_collar(diameter, process));
-    let body = stud_weld(&StudWeld { at: add(at, scale(n, level.level)), axis: a, diameter, collar })?;
+    // the collar stays on the face: its outer radius within the face's edge
+    let foot = add(at, scale(n, square.level));
+    let rim = base.rim_edges(&[face])?;
+    if let Some(edge) = base.closest_to_point(&[], &rim, foot)?
+        && collar.outer / 2.0 > edge.distance + silent(Deviation::Toe)
+    {
+        return Err(StudRefusal::CollarPastEdge { fits: 2.0 * edge.distance });
+    }
+    let body = stud_weld(&StudWeld { at: foot, axis: a, diameter, collar })?;
     Ok(Stud { body, notices })
 }
 

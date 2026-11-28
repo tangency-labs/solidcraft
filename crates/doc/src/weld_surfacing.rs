@@ -18,6 +18,9 @@
 //! `width` wide, one every `width (1 - overlap)` across the face, along the face's longest edge or
 //! a direction given, met with the smooth layer's room. Display only: the part is never changed.
 //!
+//! A region whose outline comes within the surfacing drift tolerance ([`crate::weld_tolerance`],
+//! Q190) of the picked faces' edges all round is snapped to the whole faces, with a notice.
+//!
 //! # Not covered
 //!
 //! Bead rows on flat faces only.
@@ -27,8 +30,10 @@ use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, affine};
 
+use crate::weld::WeldSettings;
 use crate::weld_seam::{add, scale, sub};
 use crate::weld_spot::positive;
+use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
 
 /// The layer thickness a new surfacing weld opens with when nothing was used before (Q172).
 pub const FIRST_THICKNESS: f64 = 3.0;
@@ -119,6 +124,9 @@ pub struct SurfacingRegion<'a> {
 pub enum SurfacingNotice {
     /// The edges asked for were refused by the kernel, in its words; they stay square.
     EdgesSquare { why: String },
+    /// The region came within `within` of the picked faces' edges all round, so the whole faces
+    /// were laid.
+    RegionSnapped { within: f64 },
 }
 
 /// A surfacing weld's layers, innermost first, and what the user should know about them.
@@ -136,7 +144,14 @@ pub struct Surfacing {
 /// [`SurfacingRefusal::TooThick`] where the layers close up on themselves;
 /// [`SurfacingRefusal::RegionOff`]; [`SurfacingRefusal::RowsNeedFlat`]. The errors of the kernel
 /// calls otherwise.
-pub fn surfacing(part: &Body, points: &[[f64; 3]], region: Option<SurfacingRegion>, style: &SurfacingStyle) -> Result<Surfacing> {
+pub fn surfacing(
+    part: &Body,
+    points: &[[f64; 3]],
+    region: Option<SurfacingRegion>,
+    style: &SurfacingStyle,
+    settings: &WeldSettings,
+    level: Level,
+) -> Result<Surfacing> {
     let t = style.thickness;
     if points.is_empty() || !points.iter().flatten().all(|v| v.is_finite()) {
         return bad("no picked face, or a point that is not finite");
@@ -162,8 +177,9 @@ pub fn surfacing(part: &Body, points: &[[f64; 3]], region: Option<SurfacingRegio
         }
     };
     let outer = thick(total)?;
+    let mut notices = Vec::new();
     let clip = match region {
-        Some(r) => Some(region_prism(r, &outer)?),
+        Some(r) => snapped(region_prism(r, &outer)?, &outer, t, settings, level, &mut notices)?,
         None => None,
     };
     let cut = |b: Body| -> Result<Body> {
@@ -173,7 +189,6 @@ pub fn surfacing(part: &Body, points: &[[f64; 3]], region: Option<SurfacingRegio
         }
     };
 
-    let mut notices = Vec::new();
     let mut layers = Vec::new();
     let mut below: Option<Body> = None;
     for k in 1..=style.layers {
@@ -241,6 +256,34 @@ fn edged(part: &Body, layer: &Body, t: f64, edges: LayerEdges) -> std::result::R
         LayerEdges::Square => Ok(layer.clone()),
     };
     made.map_err(|e| e.to_string())
+}
+
+/// `prism` as the region to cut the layers to, or `None` where it covers the picked faces whole or
+/// all but within the surfacing drift tolerance of their edges ([`crate::weld_tolerance`], Q190): then
+/// the whole faces are laid, with a notice in the latter case.
+///
+/// shortcut: a region within the tolerance of the faces' edges along part of its outline only is
+/// built as drawn; snap that part too when a reviewer or user asks (needs the outline split).
+fn snapped(prism: Body, outer: &Body, t: f64, settings: &WeldSettings, level: Level, notices: &mut Vec<SurfacingNotice>) -> Result<Option<Body>> {
+    let Some(rest) = solidcraft_kernel::boolean(outer, &prism, BoolOp::Cut)? else {
+        return Ok(None);
+    };
+    let tol = profiles::zone_tolerance()?;
+    let within = settings.tolerance(Joint::Surfacing, Deviation::Drift, Sizes { t, ..Sizes::default() }, level).map_or(tol, |b| b.silent.max(tol));
+    let b = prism.exact_bounds()?;
+    let mid = [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, (b.min.z + b.max.z) / 2.0];
+    let mut at = Vec::new();
+    for f in 0..prism.face_count() {
+        if let Some(c) = prism.closest_to_point(&[f], &[], mid)? {
+            at.push(Vec3::new(c.to[0], c.to[1], c.to[2]));
+        }
+    }
+    let grown = solidcraft_kernel::offset_faces(&prism, &at, within)?;
+    if solidcraft_kernel::boolean(&rest, &grown, BoolOp::Cut)?.is_none() {
+        notices.push(SurfacingNotice::RegionSnapped { within });
+        return Ok(None);
+    }
+    Ok(Some(prism))
 }
 
 /// The prism of `region` standing square to its plane through all of `layers`.
