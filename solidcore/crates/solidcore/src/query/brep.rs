@@ -2453,6 +2453,30 @@ mod tests {
         check_sphere_silhouette_hits(0.0, &[20.0]);
     }
 
+    #[test]
+    fn a_sphere_ray_keeps_a_graze_or_origin_contact_within_the_zone_tolerance() {
+        let mut k = Kernel::default();
+        let cases: [(Point3, Vec3, &[f64]); 3] = [
+            // The ray points away from the sphere. Its closest point is its real start.
+            (Point3::new(2.000_005, 0.0, 0.0), Vec3::X, &[0.0]),
+            // The minimum gap is at the equator, inside and outside the zone tolerance.
+            (Point3::new(2.000_005, 0.0, -20.0), Vec3::Z, &[20.0]),
+            (Point3::new(2.000_02, 0.0, -20.0), Vec3::Z, &[]),
+        ];
+        for (origin, direction, expected) in cases {
+            let mut ball =
+                crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 2.0).unwrap();
+            let hits = face_hits(&k, &mut ball, Ray::new(origin, direction).unwrap()).unwrap();
+            assert_eq!(hits.len(), expected.len(), "{origin:?}: {hits:?}");
+            for (hit, distance) in hits.iter().zip(expected) {
+                assert!(
+                    (hit.distance - distance).abs() < 1e-9,
+                    "{origin:?}: {hits:?}"
+                );
+            }
+        }
+    }
+
     /// #21621 and the #22030 reviews: shallow rays through a cylinder's side. On the
     /// cylinder of radius r and height 4r about z, the ray through p = r(cos t, sin t, 0) +
     /// (0, 0, 2r) on its side along d = c r̂ + s t̂ + ẑ (r̂ and t̂ the radial and tangent
