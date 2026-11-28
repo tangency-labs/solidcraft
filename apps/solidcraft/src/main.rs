@@ -1634,7 +1634,26 @@ impl Drop for DriverClient {
     }
 }
 
+/// Ends the process with the CLI's status.
+///
+/// `main` returns the window's [`eframe::Result`], which carries no status of its own, and
+/// `process::exit` skips the flush the runtime does when `main` returns.
+#[cfg(target_os = "macos")]
+fn cli_exit(code: std::process::ExitCode) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(if code == std::process::ExitCode::SUCCESS { 0 } else { 1 })
+}
+
 fn main() -> eframe::Result {
+    // One engine binary serves the window and the CLI on macOS: SolidCraft.app's
+    // Contents/MacOS/solidcraft-cli starts this program with `--cli` (packaging/macos/package.sh),
+    // so the bundle does not carry a second copy of the engine.
+    #[cfg(target_os = "macos")]
+    if solidcraft_cli::invoked_as_cli() {
+        cli_exit(solidcraft_cli::run());
+    }
     #[cfg(target_os = "macos")]
     objc2_foundation::NSProcessInfo::processInfo().setProcessName(objc2_foundation::ns_string!("SolidCraft"));
     mark("main");

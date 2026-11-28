@@ -9,9 +9,19 @@ default-run = "solidcraft-cli"
 [lints]
 workspace = true
 
+[lib]
+name = "solidcraft_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "solidcraft-cli"
 path = "src/main.rs"
+
+# The `solidcraft-cli` inside SolidCraft.app: it starts the app's own executable as the CLI, so the
+# bundle holds one copy of the engine (packaging/macos/package.sh). Not shipped anywhere else.
+[[bin]]
+name = "solidcraft-cli-bundle"
+path = "src/bundle_stub.rs"
 
 [features]
 default = ["raytrace-cpu", "profile"]

@@ -6026,6 +6026,7 @@ dependencies = [
  "signal-hook",
  "smed-client",
  "solidcraft-3dx-client",
+ "solidcraft-cli",
  "solidcraft-control",
  "solidcraft-engine",
  "solidcraft-gpu",

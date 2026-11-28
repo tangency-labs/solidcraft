@@ -164,7 +164,7 @@ rm -rf "$WORK"
 mkdir -p "$WORK/bin"
 # The Quick Look extensions (apps/solidcraft-quicklook): Finder icons and Space previews of designs.
 EXTENSIONS=(thumbnail preview)
-for bin in solidcraft solidcraft-cli solidcraft-thumbnail-extension solidcraft-preview-extension; do
+for bin in solidcraft solidcraft-cli solidcraft-cli-bundle solidcraft-thumbnail-extension solidcraft-preview-extension; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
   lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
@@ -172,8 +172,8 @@ for bin in solidcraft solidcraft-cli solidcraft-thumbnail-extension solidcraft-p
 done
 # The CLI ships without its symbol table, as on Linux (packaging/linux/package.sh): the names were
 # about 86 MB of each architecture and kept its Python wheels over PyPI's 100 MB limit. Stripped
-# here, before anything is signed, so the app's copy, the CLI zip and the wheels carry the same
-# signed bytes.
+# here, before anything is signed, so the CLI zip and the wheels carry the same signed bytes. (The
+# app bundle does not carry this binary: see its solidcraft-cli below.)
 strip "$WORK/bin/solidcraft-cli"
 codesign --force --sign - --timestamp=none "$WORK/bin/solidcraft-cli" # runnable here (Apple silicon) until signed for good below
 
@@ -183,7 +183,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$WORK/bin/solidcraft" "$APP/Contents/MacOS/SolidCraft"
 # solidcraft-cli next to the app, as every other package has it: the agent chat starts it as the
 # agent's MCP server (`solidcraft-cli mcp --connect`) and looks for it beside the running program.
-cp "$WORK/bin/solidcraft-cli" "$APP/Contents/MacOS/solidcraft-cli"
+# It is the launcher (apps/solidcraft-cli/src/bundle_stub.rs), not a second engine: the launcher
+# starts this app's own executable as the CLI (`SolidCraft --cli …`), so the app holds one copy of
+# the engine (about 0.86 GB) instead of two (about 1.36 GB).
+cp "$WORK/bin/solidcraft-cli-bundle" "$APP/Contents/MacOS/solidcraft-cli"
 # Apple-compiled layered icon and older-macOS fallback (regeneration: assets/README.md).
 # Keep compiled resources so packaging also works on runners with older Xcode versions.
 cp "$ROOT/assets/icons/app/macos/exports/Assets.car" "$APP/Contents/Resources/Assets.car"
