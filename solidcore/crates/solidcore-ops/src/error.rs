@@ -231,6 +231,18 @@ pub enum Error {
         /// The join's index: after piece `join`.
         join: usize,
     },
+    /// A sweep turning with its path whose section reaches further in than an arc of the path
+    /// is round: past the arc's centre, where that part of the section would turn back through
+    /// the walls either side (no solid). `piece` is the arc's index in the path, `reach` how
+    /// far in from the path the section reaches there, `radius` the arc's radius.
+    SectionPastCorner {
+        /// The arc's index in the path.
+        piece: usize,
+        /// How far in from the path the section reaches, toward the arc's centre.
+        reach: f64,
+        /// The arc's radius.
+        radius: f64,
+    },
     /// The curves bounding a patch (`crate::surface`) that do not meet end to end: the end of
     /// curve `join` is not proved within the model's zone tolerance of an end of the next one
     /// (for the last join, `join + 1` the number of curves, of the first), `gap` apart (the
@@ -593,6 +605,7 @@ impl Error {
             Error::DraftCornerRefused { .. } => "DraftCornerRefused",
             Error::PathUndecided { .. } => "PathUndecided",
             Error::PathGap { .. } => "PathGap",
+            Error::SectionPastCorner { .. } => "SectionPastCorner",
             Error::BoundaryGap { .. } => "BoundaryGap",
             Error::NoCrossing { .. } => "NoCrossing",
             Error::NetworkGap { .. } => "NetworkGap",
@@ -1181,6 +1194,14 @@ impl std::fmt::Display for Error {
                 f,
                 "the sweep path's pieces {join} and {} do not meet",
                 join.saturating_add(1)
+            ),
+            Error::SectionPastCorner {
+                piece,
+                reach,
+                radius,
+            } => write!(
+                f,
+                "the sweep's section reaches {reach} in from the path, past the centre of its arc {piece} of radius {radius}"
             ),
             Error::BoundaryGap { join, gap } => write!(
                 f,

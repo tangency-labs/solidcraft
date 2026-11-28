@@ -26,7 +26,7 @@ mod solidcraft_fixes;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_ops::sweep::{
-    arcs_on_one_circle, curves_meet, extrude, face_section, join_arcs, join_profile_arcs, loft,
+    arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs, join_profile_arcs, loft,
     loft_sheet, loft_to_point, loft_to_point_through, planar_faces, project_curves, revolve,
     screw_sweep, sweep_placed, sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends,
     Join, PathCheck, SweepFrame, SweepRoute, Verdict,
@@ -34,7 +34,7 @@ use solidcore_ops::sweep::{
 use solidcore_ops::sweep::{
     loft_with_ends, screw_sweep_with, LoftEnd, ScrewSweepOptions, ScrewWalls,
 };
-use solidcore_ops::{make_box, Body, CheckLevel, Error};
+use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
 const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
@@ -2511,7 +2511,7 @@ fn closed_sweep(name: &str, profile: &[Curve], path: &[Curve], want: f64) -> (Bo
 /// path), `4 (2 (40 - 4) + 2 (20 - 4) + 4 pi)`, with the walls of the 4 profile edges along
 /// the 9 pieces less the 4 corners' inner walls: 32 faces. Its neighbours: inner radius 1e-6
 /// either way, the outside one still a solid; 0.1 past the centres the inner wall turns back
-/// through itself, and that stays with the curve sweep.
+/// through itself, and the sweep is refused with that reach and the corner radius.
 #[test]
 fn a_closed_sweep_whose_inner_edge_lies_on_the_corner_centres_is_a_solid() {
     rig_fixes();
@@ -2536,14 +2536,7 @@ fn a_closed_sweep_whose_inner_edge_lies_on_the_corner_centres_is_a_solid() {
         );
     }
     let past = sweep_placed(&across(-10.0, 2.1, 1.0), &path, SweepFrame::Follow, true);
-    // past the centres the curve sweep answers as it always did: the exact route is only the
-    // fallback where the curve sweep refuses
-    assert!(
-        past.as_ref().map_or(true, |(_, _, r)| *r
-            == SweepRoute::Curve(SweepFrame::Follow)),
-        "{:?}",
-        past.as_ref().map(|(_, _, r)| r)
-    );
+    past_corner(&past, 1, 2.1, 2.0);
 }
 
 /// Corner radii 0.5 to 5 with the profile's inner edge on the corner centres (half width the
@@ -2723,6 +2716,28 @@ fn r3_lip() -> Vec<Curve> {
     polygon(&yz.map(|[y, z]| [-19.5, y, z]))
 }
 
+/// The refusal of a section reaching `reach` in from the path round its arc `piece` of
+/// `radius` (to 1e-12, the reach and radius computed from the inputs' doubles).
+fn past_corner(
+    got: &Result<(Body, [Affine; 3], SweepRoute), Error>,
+    piece: usize,
+    reach: f64,
+    radius: f64,
+) {
+    match got {
+        Err(Error::SectionPastCorner {
+            piece: p,
+            reach: d,
+            radius: r,
+        }) => {
+            assert_eq!(*p, piece, "the arc");
+            assert!((d - reach).abs() < 1e-12, "reach {d} vs {reach}");
+            assert!((r - radius).abs() < 1e-12, "radius {r} vs {radius}");
+        }
+        _ => panic!("want refused past arc {piece}: {}", built(got)),
+    }
+}
+
 /// What a sweep gave, for a failing assertion.
 fn built(got: &Result<(Body, [Affine; 3], SweepRoute), Error>) -> String {
     match got {
@@ -2739,16 +2754,25 @@ fn built(got: &Result<(Body, [Affine; 3], SweepRoute), Error>) -> String {
 /// (tangency-labs/solidcore#3294: 3.6 in, R3 corners; tangency-labs/solidcraft#23824: a
 /// rectangle 2.1 or 3 each side of a path with R2 corners). Round each corner the section's
 /// part past the corner's centre turns back through the walls beside it: no solid, so the
-/// sweep is refused.
+/// sweep is refused, also by the curve sweep alone (SolidCraft's route round a closed path).
 #[test]
 fn a_section_reaching_past_a_closed_paths_corner_centres_is_refused() {
     rig_fixes();
     let got = sweep_placed(&r3_lip(), &r3_perimeter(), SweepFrame::Follow, true);
-    assert!(got.is_err(), "the lip: {}", built(&got));
+    past_corner(&got, 1, 3.6, 3.0);
+    let got = curve_sweep(
+        &r3_lip(),
+        &r3_perimeter(),
+        SweepFrame::Follow,
+        true,
+        Contract::Closed,
+    )
+    .map(|(b, placed)| (b, placed, SweepRoute::Curve(SweepFrame::Follow)));
+    past_corner(&got, 1, 3.6, 3.0);
     let path = rounded_rectangle(20.0, 10.0, 2.0);
     for w in [2.1, 3.0] {
         let got = sweep_placed(&across(-10.0, w, 1.0), &path, SweepFrame::Follow, true);
-        assert!(got.is_err(), "half width {w}: {}", built(&got));
+        past_corner(&got, 1, w, 2.0);
     }
 }
 
@@ -2772,7 +2796,7 @@ fn an_open_sweep_whose_section_reaches_past_a_corner_centre_is_refused() {
         line([12.0, -8.0, 0.0], [12.0, 10.0, 0.0]),
     ];
     let got = sweep_placed(&across(-10.0, 2.1, 1.0), &path, SweepFrame::Follow, true);
-    assert!(got.is_err(), "half width 2.1: {}", built(&got));
+    past_corner(&got, 1, 2.1, 2.0);
     let (b, _, route) = sweep_placed(&across(-10.0, 1.9, 1.0), &path, SweepFrame::Follow, true)
         .expect("half width 1.9 builds");
     assert_eq!(route, SweepRoute::Segments);
