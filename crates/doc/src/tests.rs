@@ -1583,7 +1583,7 @@ fn block_with_a_refused_join() -> Document {
     let mut doc = Document::new("refused join");
     boxed(&mut doc, 0, "Before", -60.0, &["Before"]);
     let step: std::sync::Arc<str> = include_str!("../../../tests/step-regressions/block_edge_off_its_face.step").into();
-    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None };
+    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
     let block = doc.add_feature(kind, Some("Block")).unwrap();
     doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
     let join = serde_json::json!({"type": "box", "corner": [15.0, 25.0, 5.0], "length": "10", "width": "10", "height": "10", "operation": "join"});

@@ -1757,7 +1757,14 @@ mod tests {
         let step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n".repeat(64);
         let mut doc = Document::new("Reuse");
         doc.add_feature(
-            FeatureKind::Import { file: "reuse.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "reuse.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -1776,6 +1783,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -1874,7 +1882,14 @@ mod tests {
         crate::limits::test_cap::set(Some(1 << 20));
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "huge.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "huge.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -1927,7 +1942,14 @@ mod tests {
         let mut doc = Document::new("Deferred source");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2364,7 +2386,14 @@ mod tests {
         let mut doc = Document::new("Native cache");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2467,6 +2496,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.clone()),
+            body_index: None,
         };
         doc.add_feature(kind, None).unwrap();
         let volume = |doc: &Document| {
@@ -2507,7 +2537,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&[&named], "named").unwrap();
         let mut doc = Document::new("Named colours");
         doc.add_feature(
-            FeatureKind::Import { file: "named.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "named.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2610,6 +2647,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -3396,6 +3434,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -3565,8 +3604,14 @@ mod tests {
         let records =
             Arc::new(solidcraft_kernel::ImportRecords { bodies: vec![body], tree: Vec::new(), warnings: Vec::new(), system: String::new() });
         let mut doc = document();
-        let kind =
-            FeatureKind::Import { file: "block.FCStd".into(), step: "".into(), components: Vec::new(), skip: Vec::new(), records: Some(records) };
+        let kind = FeatureKind::Import {
+            file: "block.FCStd".into(),
+            step: "".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: Some(records),
+            body_index: None,
+        };
         doc.add_feature(kind, Some("Imported block")).unwrap();
         let entries = parts(&write_design_container(&doc).unwrap());
         let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
@@ -3682,7 +3727,14 @@ mod tests {
 
     /// An import kept as these records.
     fn records_import(records: &Arc<solidcraft_kernel::ImportRecords>) -> FeatureKind {
-        FeatureKind::Import { file: "many.FCStd".into(), step: "".into(), components: Vec::new(), skip: Vec::new(), records: Some(records.clone()) }
+        FeatureKind::Import {
+            file: "many.FCStd".into(),
+            step: "".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: Some(records.clone()),
+            body_index: None,
+        }
     }
 
     /// The parts of a design made a newer build's, by a container format this build does not know.
@@ -4457,7 +4509,14 @@ mod tests {
         let mut doc = Document::new("Bomb");
         let step = format!("ISO-10303-21;{}", " ".repeat(64 << 20));
         doc.add_feature(
-            FeatureKind::Import { file: "bomb.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "bomb.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -4844,7 +4903,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&bodies.iter().collect::<Vec<_>>(), "SolidCraft storage benchmark").unwrap();
         let mut doc = Document::new("Generated STEP benchmark");
         doc.add_feature(
-            FeatureKind::Import { file: "generated.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "generated.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();

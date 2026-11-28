@@ -138,6 +138,7 @@ pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;
 pub use file::runs_plugin_exporter;
 pub use file::runs_plugin_importer;
+pub use file::staged_step_body_index;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;

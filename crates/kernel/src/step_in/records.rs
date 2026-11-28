@@ -340,7 +340,7 @@ pub fn records_import_shared(records: &ImportRecords) -> Result<Arc<StepImport>>
 /// parallelism when multiple independent imports decode concurrently.
 pub fn records_import_shared_with_workers(records: &ImportRecords, workers: usize) -> Result<Arc<StepImport>> {
     let text = records_text(records)?;
-    let key = super::text_key(&text);
+    let key = super::text_key(&text, None);
     // Records are made into bodies as they are, whatever the heal preference
     // ([`crate::heals_tolerance_defects`]): never healed, so cached as a read that does not heal.
     if let Some(imp) = super::recent(key, false) {
@@ -380,7 +380,7 @@ pub fn records_noted(mut records: ImportRecords, imp: &StepImport, notes: Vec<St
     records.warnings.extend(notes);
     let text = records_text(&records)?;
     let noted = Arc::new(noted);
-    super::remember(super::text_key(&text), false, &noted, text.len() <= super::KEEP_SMALL_BYTES);
+    super::remember(super::text_key(&text, None), false, &noted, text.len() <= super::KEEP_SMALL_BYTES);
     Ok((records, noted))
 }
 

@@ -283,7 +283,14 @@ fn trial(
     let free = |doc: &Document, n: String| if taken(doc, &n) { solidcraft_doc::copy_name(&n, |c| taken(doc, c)) } else { n };
     let base_name = free(&doc, format!("{name} Base"));
     let base = doc.add_feature(
-        FeatureKind::Import { file: name.to_string(), step: frozen.step.clone(), components: Vec::new(), skip: Vec::new(), records: None },
+        FeatureKind::Import {
+            file: name.to_string(),
+            step: frozen.step.clone(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        },
         Some(&base_name),
     )?;
     if let Some(f) = doc.feature_mut(base) {

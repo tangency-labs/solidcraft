@@ -112,7 +112,14 @@ pub(crate) enum Tree<'a> {
 /// bodies are meshes (a KiCad board's substrate next to its copper).
 pub(crate) fn add_step_in_component(s: &mut Session, component: u64, file: &str, step: String, feature_name: &str) -> Result<u64> {
     let imp = solidcraft_kernel::step_import_shared(&step).map_err(|e| EngineError::Other(format!("import: {e}")))?;
-    let kind = FeatureKind::Import { file: file.to_string(), step: step.into(), components: imp.tree.clone(), skip: Vec::new(), records: None };
+    let kind = FeatureKind::Import {
+        file: file.to_string(),
+        step: step.into(),
+        components: imp.tree.clone(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
     let id = s.doc_mut().add_feature(kind, Some(feature_name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = component;
@@ -159,13 +166,15 @@ impl Plan {
         Some(Plan { slots, places, bodies, skip: Vec::new() })
     }
 
-    fn of(imp: &StepImport) -> Plan {
+    /// `selected`: the import reads one body occurrence of the file (`body_index`), so a root it
+    /// keeps is the import's own component only when the file had no other root.
+    fn of(imp: &StepImport, selected: bool) -> Plan {
         let mut plan = Plan::default();
         // One root product is the import's own component; several are components under it.
         // (A root whose solids all failed holds no component.)
         let roots: Vec<&StepNode> = imp.tree.iter().filter(|n| has_bodies(n, 0)).collect();
         let nodes: Vec<&StepNode> = match roots.as_slice() {
-            [root] => root.children.iter().collect(),
+            [root] if !selected || imp.report.single_root => root.children.iter().collect(),
             roots => roots.to_vec(),
         };
         let mut seen: HashMap<u64, usize> = HashMap::new();
@@ -400,7 +409,8 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         return false;
     }
     let old_skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
-    let mut new_skip: std::collections::HashSet<u64> = Plan::of(imp).skip.into_iter().collect();
+    let mut new_skip: std::collections::HashSet<u64> =
+        Plan::of(imp, matches!(f.kind, FeatureKind::Import { body_index: Some(_), .. })).skip.into_iter().collect();
     // A flat import (`flatten`) built the later instances a nested one skips: a body only `imp`
     // has is then built too.
     let flat = new_skip.iter().any(|k| matched.by_new.get(*k as usize).copied().flatten().is_some_and(|old| !old_skip.contains(&(old as u64))));
@@ -470,7 +480,8 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
         .iter()
         .enumerate()
         .filter_map(|(i, f)| match &f.kind {
-            FeatureKind::Import { step, components, .. } if !f.suppressed && !step.is_empty() && !components.is_empty() => Some(i),
+            // A selected import keeps the tree and slots of its own read: it is not realigned with a whole one.
+            FeatureKind::Import { step, components, body_index: None, .. } if !f.suppressed && !step.is_empty() && !components.is_empty() => Some(i),
             _ => None,
         })
         .collect();
@@ -614,7 +625,7 @@ pub(crate) fn add_into_component(
 ) -> Result<(u64, Placed)> {
     let (plan, imp, prepared) = match tree {
         Tree::Flat(prepared) => (Plan::default(), None, prepared),
-        Tree::Step(imp) => (Plan::of(imp), Some(imp), None),
+        Tree::Step(imp) => (Plan::of(imp, matches!(kind, FeatureKind::Import { body_index: Some(_), .. })), Some(imp), None),
         // The Import feature builds every body where the file places it, in the import's frame:
         // with nothing to move and nothing skipped, that is the flat import.
         Tree::StepFlat(imp) => (Plan::default(), Some(imp), None),
@@ -999,5 +1010,5 @@ impl Session {
 
 /// Repeated STEP assembly placements omitted by the Import feature.
 pub(crate) fn step_skip(import: &StepImport) -> Vec<u64> {
-    Plan::of(import).skip
+    Plan::of(import, false).skip
 }
