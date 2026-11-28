@@ -1234,7 +1234,7 @@ impl FilletSolver {
             *n = (c0 - foot).unitize()?;
         }
         let [n0, n1] = inward;
-        let wedge = PI - n0.dot(n1).clamp(-1.0, 1.0).acos();
+        let wedge = PI - det::acos(n0.dot(n1).clamp(-1.0, 1.0));
         let offsets = signed.map(f64::abs);
         let chamfer = match ops.solver().chamfer {
             Some(c) if c.holds(offsets) => c,
