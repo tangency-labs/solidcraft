@@ -2423,6 +2423,7 @@ impl ImportLayout {
         }
         let mut source = f.clone();
         source.body_names.clear();
+        source.requested_body_names.clear();
         if let FeatureKind::Import { skip, .. } = &mut source.kind {
             skip.clear();
         }
@@ -2707,6 +2708,20 @@ fn hash_feature_json(f: &Feature, steps: &ImportDigests, h: &mut impl Hasher) ->
 }
 
 fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
+    // Requests record the user's naming intent; only the evaluated pins affect evaluation.
+    // Strip provenance for every kind, including imports and sketches, without changing
+    // document serialization or the full Feature equality used by history and script replay.
+    let definition;
+    let f = if f.requested_body_names.is_empty() {
+        f
+    } else {
+        definition = {
+            let mut feature = f.clone();
+            feature.requested_body_names.clear();
+            feature
+        };
+        &definition
+    };
     if matches!(&f.kind, FeatureKind::MeshImport { .. }) {
         let mut g = f.clone();
         let mut digests = Vec::new();
