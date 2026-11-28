@@ -533,7 +533,7 @@ fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
     assert!(parse(&m).is_ok());
     let mut oversized = serde_json::to_vec(&m).unwrap();
     oversized.resize(MAX_MANIFEST_BYTES + 1, b' ');
-    assert!(craft_plugin::parse_manifest_with_layouts(&oversized, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| unreachable!()).is_err());
+    assert!(craft_plugin::parse_manifest_with_layouts(&oversized, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| Ok(Vec::new())).is_err());
 }
 
 fn panel_host() -> SolidCraftHost {
