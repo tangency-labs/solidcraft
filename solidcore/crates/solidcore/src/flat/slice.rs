@@ -13,6 +13,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use crate::math::det;
 use serde::{Deserialize, Serialize};
 
 use super::finish::LABEL_MARGIN;
@@ -808,7 +809,7 @@ pub fn spread_points(r: &[Shape], n: usize) -> Vec<P2> {
         cand.iter().map(|p| p[0]).sum::<f64>() / m,
         cand.iter().map(|p| p[1]).sum::<f64>() / m,
     ];
-    let d2 = |p: P2, q: P2| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
+    let d2 = |p: P2, q: P2| det::powi(p[0] - q[0], 2) + det::powi(p[1] - q[1], 2);
     let pick = |score: &dyn Fn(P2) -> f64| -> Option<(P2, f64)> {
         let mut best: Option<(P2, f64)> = None;
         for &p in &cand {
@@ -889,14 +890,14 @@ fn bridges(reg: &[Shape], p: P2, width: f64) -> Region {
     for piece in region::pieces(reg, 0.0) {
         let mut best: Option<(f64, P2)> = None;
         for &q in &piece.outer {
-            let d = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2);
+            let d = det::powi(q[0] - p[0], 2) + det::powi(q[1] - p[1], 2);
             if best.is_none_or(|(b, _)| d < b) {
                 best = Some((d, q));
             }
         }
         let Some((_, q)) = best else { continue };
         let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
-        let len = dx.hypot(dy);
+        let len = det::hypot(dx, dy);
         if len < 1e-6 {
             continue;
         }
@@ -1516,10 +1517,10 @@ mod tests {
             }
             let n = 720_u32;
             let at_phi = |phi: f64, sign: f64| {
-                let rho = big + small * phi.cos();
+                let rho = big + small * det::cos(phi);
                 [
                     uc + sign * (rho * rho - a * a).max(0.0).sqrt(),
-                    c[2] + small * phi.sin(),
+                    c[2] + small * det::sin(phi),
                 ]
             };
             let rings: Vec<Ring> = if a < big - small {
@@ -1532,7 +1533,7 @@ mod tests {
                     })
                     .collect()
             } else {
-                let phi0 = ((a - big) / small).clamp(-1.0, 1.0).acos();
+                let phi0 = det::acos(((a - big) / small).clamp(-1.0, 1.0));
                 let mut ring: Ring = (0..n)
                     .map(|k| at_phi(-phi0 + 2.0 * phi0 * f64::from(k) / f64::from(n), 1.0))
                     .collect();
@@ -1739,7 +1740,7 @@ mod tests {
         } else {
             0.0
         };
-        (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+        det::hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
     }
 
     #[test]
@@ -1794,7 +1795,7 @@ mod tests {
         // the rod goes through the middle of the slices, (y, z) = (30, 20)
         let hole = &slices[0].shape.holes[0];
         for q in hole {
-            let r = (q[0] - 30.0).hypot(q[1] - 20.0);
+            let r = det::hypot(q[0] - 30.0, q[1] - 20.0);
             assert!(close(r, 4.1, 1e-3), "{r}"); // rod radius + half the play
         }
         let spacer = of_kind(&res, PartKind::Spacer)[0];
@@ -2770,10 +2771,13 @@ mod tests {
         // count either way, so within a grid step of the middle)
         let one = spread_points(&sq, 1);
         assert_eq!(one.len(), 1);
-        assert!((one[0][0] - 20.0).hypot(one[0][1] - 20.0) <= 1.5, "{one:?}");
+        assert!(
+            det::hypot(one[0][0] - 20.0, one[0][1] - 20.0) <= 1.5,
+            "{one:?}"
+        );
         let two = spread_points(&sq, 2);
         assert_eq!(two.len(), 2);
-        let d = (two[0][0] - two[1][0]).hypot(two[0][1] - two[1][1]);
+        let d = det::hypot(two[0][0] - two[1][0], two[0][1] - two[1][1]);
         assert!(d > 50.0, "{two:?}");
         assert!(spread_points(&sq, 0).is_empty());
         assert!(spread_points(&[], 3).is_empty());
