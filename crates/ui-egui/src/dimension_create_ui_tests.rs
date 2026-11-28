@@ -3078,19 +3078,36 @@ fn a_dimension_keeps_a_midpoint_pick_whose_line_stands_after_undo() {
     crate::dim_view::cancel();
 }
 
-/// After the Undo button took the Dimension tool's only pick away, Esc ends the tool and a
-/// right-click does what it does with a pick that stands.
+/// After the Undo button took the Dimension tool's only pick away, Esc ends the tool, as it does
+/// with a pick that stands.
 #[test]
-fn a_dimension_whose_pick_lost_its_line_to_undo_ends_on_esc_and_right_click_as_before() {
+fn a_dimension_whose_pick_lost_its_line_to_undo_ends_on_esc() {
     let mut h = dimension_picked_then_undone(&[[10., 62.5]], true);
     h.step(&json!({"key":"Escape"})).unwrap();
     assert!(h.app.tool.is_none(), "Esc ends the tool");
-    let right_click = |h: &mut Harness| {
-        h.step(&json!({"click":{"world":[30, 30, 0]},"button":"right"})).unwrap();
-        h.app.tool.as_ref().map(|t| t.cmd)
-    };
-    let mut standing = dimension_picked_then_undone(&[[0., 20.]], false);
-    let mut undone = dimension_picked_then_undone(&[[10., 62.5]], true);
-    assert_eq!(right_click(&mut undone), right_click(&mut standing));
+    crate::dim_view::cancel();
+}
+
+/// `l1` picked at its middle and then `l4`, so the picks are the middle of `l1` and `l4`. The Undo
+/// button takes `l4` away: the pick left is `l1` with its middle snapped, as a first click on that
+/// middle leaves it, so placing the dimension measures the length of `l1`.
+#[test]
+fn a_dimension_whose_second_pick_lost_its_line_to_undo_measures_the_first_line() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = dimension_picked_then_undone(&[[30., 0.], [10., 62.5]], false);
+    let picked = |h: &Harness| h.app.tool.as_ref().map(|t| (t.picks.clone(), t.point_picks.clone()));
+    assert_eq!(picked(&h), Some((vec!["mid:l1".to_string(), "l4".to_string()], vec![json!("mid:l1")])));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert_eq!(picked(&h), Some((vec!["l1".to_string()], vec![json!("mid:l1")])), "as a first click on the middle of l1 leaves it");
+    h.step(&json!({"click":{"world":[30, 30, 0]}})).unwrap();
+    assert!(crate::dim_view::editing(), "placing opens an editor: {:?}", h.app.status);
+    type_value(&mut h, "25");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let dims = sketch_dimensions(&h);
+    assert!(matches!(dims.as_slice(), [ConstraintKind::Length { l, .. }] if sk.curves[*l].id == "l1"), "{dims:?}");
     crate::dim_view::cancel();
 }

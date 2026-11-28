@@ -2230,8 +2230,10 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
 /// stale id on every try: the Undo button can take away a picked curve and leaves the tool on
 /// (#23086). The constraint tools that pick entities (Parallel, Coincident, ...) drop theirs too, a
 /// preselected pick included, and Horizontal and Vertical their first point (#23602). The
-/// construction line tools drop a lost reference curve, and a segment's start with it (#23702). An
-/// origin axis pick (`x`, `y` or a JSON reference) is kept. Run on every frame before the value
+/// construction line tools drop a lost reference curve, and a segment's start with it (#23702).
+/// The Dimension tool drops a lost pick and the line middles (`mid:<line>`) it snapped to on a lost
+/// line; a `mid:<line>` pick stands while its line does (#23903). An origin axis pick (`x`, `y` or
+/// a JSON reference) is kept. Run on every frame before the value
 /// boxes are decided, so 2-Tangent Circle's Radius box goes with the pair. After a drop the boxes
 /// start over and true is returned, for the caller to show the hint.
 pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
@@ -2279,6 +2281,15 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     });
     let mut flags = keep.iter();
     t.picks.retain(|_| flags.next().copied().unwrap_or(true));
+    // A dimension's first pick turns into its line's middle when a second entity joins; the middle
+    // stays among the snapped points. With the second one gone, the pick is the line again, as a
+    // first click on the middle leaves it.
+    if dimension
+        && let [only] = t.picks.as_mut_slice()
+        && let Some(line) = only.strip_prefix("mid:").map(str::to_string)
+    {
+        *only = line;
+    }
     crate::sketch_dims::reset(t);
     // A constraint tool ends on a right-click whatever it holds; only a tool that applies on one
     // keeps on for it, and a construction line tool, whose right-click clears its reference and
