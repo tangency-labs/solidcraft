@@ -2343,10 +2343,12 @@ mod tests {
         width: f64,
         angle_deg: f64,
     ) -> (Surface, Surface, Point3, Point3) {
+        use crate::math::det;
+
         let p = Point3::new;
         let w = core::f64::consts::FRAC_1_SQRT_2;
         let a0 = -10.0_f64.to_radians();
-        let (s0, c0) = a0.sin_cos();
+        let (s0, c0) = det::sin_cos(a0);
         let mut pts = Vec::new();
         for (rho, z) in [(r, -width), (r + width, 0.0)] {
             let (p0x, p0y) = (rho * s0, rho * c0);
@@ -2370,7 +2372,7 @@ mod tests {
         })
         .unwrap();
         let theta = angle_deg.to_radians();
-        let y_plane = r * theta.cos();
+        let y_plane = r * det::cos(theta);
         let (x0, x1) = (-0.5 * r, r + width + 0.5 * r);
         let (z0, z1) = (-width - 0.5 * r, 0.5 * r);
         let end = BSplineSurface::create_bilinear_surface(
@@ -2380,7 +2382,7 @@ mod tests {
             p(x1, y_plane, z1),
         )
         .unwrap();
-        let start = p(r * theta.sin(), y_plane, -width);
+        let start = p(r * det::sin(theta), y_plane, -width);
         let other = p(
             ((r + width) * (r + width) - y_plane * y_plane).sqrt(),
             y_plane,
@@ -2397,10 +2399,12 @@ mod tests {
         round_r: f64,
         angle_deg: f64,
     ) -> (Surface, Surface, Point3, Point3) {
+        use crate::math::det;
+
         let p = Point3::new;
         let w = core::f64::consts::FRAC_1_SQRT_2;
         let a0 = -10.0_f64.to_radians();
-        let (s0, c0) = a0.sin_cos();
+        let (s0, c0) = det::sin_cos(a0);
         let mut pts = Vec::new();
         let mut weights = Vec::new();
         for (rho, z, wu) in [(r, -round_r, 1.0), (r, 0.0, w), (r + round_r, 0.0, 1.0)] {
@@ -2426,7 +2430,7 @@ mod tests {
         })
         .unwrap();
         let theta = angle_deg.to_radians();
-        let y_plane = r * theta.cos();
+        let y_plane = r * det::cos(theta);
         let (x0, x1) = (-0.5 * r, r + round_r + 0.5 * r);
         let (z0, z1) = (-round_r - 0.5 * r, 0.5 * r);
         let end = BSplineSurface::create_bilinear_surface(
@@ -2436,7 +2440,7 @@ mod tests {
             p(x1, y_plane, z1),
         )
         .unwrap();
-        let start = p(r * theta.sin(), y_plane, -round_r);
+        let start = p(r * det::sin(theta), y_plane, -round_r);
         let other = p(
             ((r + round_r) * (r + round_r) - y_plane * y_plane).sqrt(),
             y_plane,
@@ -2452,9 +2456,11 @@ mod tests {
     /// station count instead of exhausting the 1024-span budget.
     #[test]
     fn a_chamfer_rib_at_a_shallow_transverse_crossing_certifies_cleanly() {
+        use crate::math::det;
+
         let k = Kernel::default();
         let r = 0.45;
-        let protrusion = r * (1.0 - 0.64_f64.to_radians().cos());
+        let protrusion = r * (1.0 - det::cos(0.64_f64.to_radians()));
         assert!(
             (protrusion - 2.8e-5).abs() < 1e-6,
             "expected ~28 nm protrusion, got {protrusion:e}"
@@ -2470,7 +2476,7 @@ mod tests {
                 assert!(bound <= tol, "w={width} angle={angle_deg}: {bound:e}");
                 let cpts = rib.curve_3d.number_control_points().unwrap();
                 assert!(cpts <= 64, "w={width} angle={angle_deg}: {cpts} cpts");
-                let y_plane = r * angle_deg.to_radians().cos();
+                let y_plane = r * det::cos(angle_deg.to_radians());
                 let exact = |t: f64| {
                     let u = rib.fillet_uv.evaluate_point(t).unwrap().x;
                     let rho = r + width * u;
@@ -2501,6 +2507,8 @@ mod tests {
     /// the hyperbolic knee, while preserving exact 0 deg tangent ends.
     #[test]
     fn a_round_rib_at_a_shallow_transverse_crossing_certifies_cleanly() {
+        use crate::math::det;
+
         let k = Kernel::default();
         for (r, round_r, tol) in [(0.45, 0.2, 1e-6), (12.5, 2.0, 1e-5)] {
             for angle_deg in [0.0, 0.05, 0.64, 2.0] {
@@ -2515,10 +2523,10 @@ mod tests {
                 assert!(bound <= tol, "r={r} angle={angle_deg}: {bound:e}");
                 let cpts = rib.curve_3d.number_control_points().unwrap();
                 assert!(cpts <= 128, "r={r} angle={angle_deg}: {cpts} cpts");
-                let y_plane = r * angle_deg.to_radians().cos();
+                let y_plane = r * det::cos(angle_deg.to_radians());
                 let exact = |t: f64| {
                     let q = fillet.evaluate_point(&k, Point2::new(t, 0.0)).unwrap();
-                    let rho = q.x.hypot(q.y);
+                    let rho = det::hypot(q.x, q.y);
                     let x = (rho * rho - y_plane * y_plane).max(0.0).sqrt();
                     Point3::new(x, y_plane, q.z)
                 };

@@ -960,15 +960,21 @@ fn revolved_arc_surface(
     spans: &[(f64, f64, f64)],
     swap_uv: bool,
 ) -> BSplineSurface {
+    use solidcore::math::det;
+
     let (x, y, z) = tilted();
     let a0 = gen_start_deg.to_radians();
     let a1 = gen_end_deg.to_radians();
     let am = 0.5 * (a0 + a1);
-    let wg = (0.5 * (a1 - a0)).cos();
+    let wg = det::cos(0.5 * (a1 - a0));
     let gen = [
-        (major + minor * a0.cos(), minor * a0.sin(), 1.0),
-        (major + minor * am.cos() / wg, minor * am.sin() / wg, wg),
-        (major + minor * a1.cos(), minor * a1.sin(), 1.0),
+        (major + minor * det::cos(a0), minor * det::sin(a0), 1.0),
+        (
+            major + minor * det::cos(am) / wg,
+            minor * det::sin(am) / wg,
+            wg,
+        ),
+        (major + minor * det::cos(a1), minor * det::sin(a1), 1.0),
     ];
 
     let mut sweep_rows: Vec<(Vec3, f64)> = Vec::new();
@@ -978,13 +984,13 @@ fn revolved_arc_surface(
         let th0 = angle.to_radians();
         let th1 = (angle + span_deg).to_radians();
         let thm = 0.5 * (th0 + th1);
-        let ws = (0.5 * span_deg.to_radians()).cos();
+        let ws = det::cos(0.5 * span_deg.to_radians());
         if idx == 0 {
-            sweep_rows.push((x * th0.cos() + y * th0.sin(), 1.0));
+            sweep_rows.push((x * det::cos(th0) + y * det::sin(th0), 1.0));
             sweep_knots.extend([k0, k0, k0]);
         }
-        sweep_rows.push(((x * thm.cos() + y * thm.sin()) * (1.0 / ws), ws));
-        sweep_rows.push((x * th1.cos() + y * th1.sin(), 1.0));
+        sweep_rows.push(((x * det::cos(thm) + y * det::sin(thm)) * (1.0 / ws), ws));
+        sweep_rows.push((x * det::cos(th1) + y * det::sin(th1), 1.0));
         if idx + 1 == spans.len() {
             sweep_knots.extend([k1, k1, k1]);
         } else {
