@@ -661,7 +661,7 @@ fn fit_direction(base: &[f64], ders: [usize; 2], targets: &mut [Target]) -> Spli
 }
 
 /// A point for a message, each coordinate to a thousandth of a millimetre.
-fn point_text(p: Vec3) -> String {
+pub(crate) fn point_text(p: Vec3) -> String {
     let c = |x: f64| (x * 1000.0).round() / 1000.0 + 0.0;
     format!("({}, {}, {})", c(p.x), c(p.y), c(p.z))
 }
