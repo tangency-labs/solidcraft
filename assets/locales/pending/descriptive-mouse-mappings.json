@@ -11,7 +11,7 @@
     "nav.preset.openscad": "Left-drag orbit",
     "nav.preset.solidworks": "Middle orbit, Shift zoom",
     "nav.preset.tinkercad": "Right orbit, Shift pan",
-    "nav.right_drag_orbits.disabled_help": "Off: a right drag leaves the camera alone and the right button only opens the context menu. Some mouse mappings turn this off.",
+    "nav.right_drag_orbits.disabled_help": "When off, the mouse preset skips right-drag orbit. Right-click can still open the context menu. Some presets turn this off.",
     "nav.zoom_drag_horizontal.label": "Horizontal drag zoom"
   },
   "ar": {
@@ -26,7 +26,7 @@
     "nav.preset.openscad": "تدوير بالسحب بالزر الأيسر",
     "nav.preset.solidworks": "تدوير بالزر الأوسط، تكبير مع Shift",
     "nav.preset.tinkercad": "تدوير بالزر الأيمن، تحريك مع Shift",
-    "nav.right_drag_orbits.disabled_help": "عند الإيقاف، لا يحرّك السحب بالزر الأيمن الكاميرا، ويفتح الزر الأيمن قائمة السياق فقط. توقف بعض تعيينات الفأرة هذا الخيار.",
+    "nav.right_drag_orbits.disabled_help": "عند إيقاف هذا الخيار، لا يدوّر إعداد الفأرة المسبق العرض بالسحب بالزر الأيمن. يظل من الممكن فتح قائمة السياق بالنقر بزر الفأرة الأيمن. توقف بعض الإعدادات المسبقة هذا الخيار.",
     "nav.zoom_drag_horizontal.label": "تكبير بالسحب الأفقي"
   },
   "de": {
@@ -41,7 +41,7 @@
     "nav.preset.openscad": "Drehen mit linker Maustaste",
     "nav.preset.solidworks": "Mitte drehen, Shift zoomen",
     "nav.preset.tinkercad": "Rechts drehen, Shift verschieben",
-    "nav.right_drag_orbits.disabled_help": "Aus: Ziehen mit der rechten Maustaste bewegt die Kamera nicht. Die rechte Maustaste öffnet nur das Kontextmenü. Einige Mausbelegungen schalten dies aus.",
+    "nav.right_drag_orbits.disabled_help": "Wenn diese Option deaktiviert ist, entfällt in der Mausbelegung das Drehen der Ansicht durch Ziehen mit der rechten Maustaste. Ein Rechtsklick kann weiterhin das Kontextmenü öffnen. Einige Mausbelegungen schalten diese Option aus.",
     "nav.zoom_drag_horizontal.label": "Horizontaler Ziehzoom"
   },
   "he": {
@@ -56,7 +56,7 @@
     "nav.preset.openscad": "סיבוב בגרירה בלחצן השמאלי",
     "nav.preset.solidworks": "סיבוב בלחצן האמצעי, זום עם Shift",
     "nav.preset.tinkercad": "סיבוב בלחצן הימני, הזזה עם Shift",
-    "nav.right_drag_orbits.disabled_help": "כשהאפשרות כבויה, גרירה בלחצן הימני אינה מזיזה את המצלמה והלחצן הימני פותח רק את תפריט ההקשר. חלק ממיפויי העכבר מכבים אפשרות זו.",
+    "nav.right_drag_orbits.disabled_help": "כשהאפשרות כבויה, הגדרת העכבר המוגדרת מראש אינה מסובבת את התצוגה בגרירה בלחצן הימני. לחיצה ימנית עדיין יכולה לפתוח את תפריט ההקשר. חלק מהגדרות העכבר המוגדרות מראש מכבות אפשרות זו.",
     "nav.zoom_drag_horizontal.label": "זום בגרירה אופקית"
   },
   "ja": {
@@ -71,7 +71,7 @@
     "nav.preset.openscad": "左ドラッグで回転",
     "nav.preset.solidworks": "中ドラッグで回転、Shiftでズーム",
     "nav.preset.tinkercad": "右ドラッグで回転、Shiftでパン",
-    "nav.right_drag_orbits.disabled_help": "オフの場合、右ドラッグでカメラは動かず、右ボタンはコンテキストメニューだけを開きます。一部のマウス割り当てではオフになります。",
+    "nav.right_drag_orbits.disabled_help": "オフの場合、マウスプリセットでは右ドラッグで視点を回転しません。右クリックで引き続きコンテキストメニューを開けます。一部のプリセットではこの設定がオフになります。",
     "nav.zoom_drag_horizontal.label": "横ドラッグでズーム"
   },
   "ko": {
@@ -86,7 +86,7 @@
     "nav.preset.openscad": "왼쪽 드래그로 회전",
     "nav.preset.solidworks": "가운데로 회전, Shift로 확대",
     "nav.preset.tinkercad": "오른쪽으로 회전, Shift로 이동",
-    "nav.right_drag_orbits.disabled_help": "끄면 오른쪽 드래그로 카메라가 움직이지 않고 오른쪽 버튼은 상황에 맞는 메뉴만 엽니다. 일부 마우스 매핑에서는 이 옵션이 꺼집니다.",
+    "nav.right_drag_orbits.disabled_help": "이 옵션을 끄면 마우스 프리셋에서 오른쪽 버튼을 드래그해도 뷰가 회전하지 않습니다. 오른쪽 버튼을 클릭하면 여전히 상황에 맞는 메뉴를 열 수 있습니다. 일부 프리셋은 이 옵션을 끕니다.",
     "nav.zoom_drag_horizontal.label": "가로 드래그 확대"
   },
   "vi": {
@@ -101,7 +101,7 @@
     "nav.preset.openscad": "Kéo nút trái để xoay",
     "nav.preset.solidworks": "Nút giữa xoay, Shift thu phóng",
     "nav.preset.tinkercad": "Nút phải xoay, Shift dịch chuyển",
-    "nav.right_drag_orbits.disabled_help": "Khi tắt, kéo nút phải không di chuyển camera và nút phải chỉ mở menu ngữ cảnh. Một số cấu hình chuột tắt tùy chọn này.",
+    "nav.right_drag_orbits.disabled_help": "Khi tắt tùy chọn này, cấu hình chuột không xoay góc nhìn khi kéo bằng nút phải. Bạn vẫn có thể nhấp chuột phải để mở menu ngữ cảnh. Một số cấu hình tắt tùy chọn này.",
     "nav.zoom_drag_horizontal.label": "Thu phóng bằng cách kéo ngang"
   },
   "zh": {
@@ -116,7 +116,7 @@
     "nav.preset.openscad": "左键拖动旋转",
     "nav.preset.solidworks": "中键旋转，Shift 缩放",
     "nav.preset.tinkercad": "右键旋转，Shift 平移",
-    "nav.right_drag_orbits.disabled_help": "关闭时，右键拖动不会移动相机，右键仅打开上下文菜单。某些鼠标映射会关闭此选项。",
+    "nav.right_drag_orbits.disabled_help": "关闭此选项后，鼠标预设中的右键拖动不会环绕旋转视图。仍可右键单击打开上下文菜单。某些预设会关闭此选项。",
     "nav.zoom_drag_horizontal.label": "水平拖动缩放"
   }
 }
