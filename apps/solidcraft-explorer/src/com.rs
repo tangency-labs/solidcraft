@@ -61,7 +61,8 @@ fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 /// The thumbnail handler: the stream `Initialize` gave it, read when `GetThumbnail` asks.
-#[implement(IInitializeWithStream, IThumbnailProvider)]
+/// Not agile: the class is registered Apartment, and the provider keeps the stream it was given.
+#[implement(IInitializeWithStream, IThumbnailProvider, Agile = false)]
 struct Provider {
     stream: Mutex<Option<IStream>>,
     _live: Live,
