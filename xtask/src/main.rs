@@ -361,7 +361,7 @@ fn cmd_layers() -> Result<(), String> {
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
     // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
     // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
-    let all = solidcore_paths::scan(&root(), &kernel_coupling::idents(&layers::read_solidcore_manifests(&root())?, &meta), &[])?;
+    let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
     let public = layers::parse_public(&layers::read_public(&root())?);
     let paths: std::collections::BTreeMap<String, usize> = all
         .iter()
@@ -391,6 +391,7 @@ fn cmd_layers() -> Result<(), String> {
         }
     }
     violations.extend(verdict.errors);
+    violations.extend(kernel_coupling::renamed(&meta, &root()));
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering or solidcore seam violations.", crates.len());
@@ -410,7 +411,7 @@ fn cmd_layers() -> Result<(), String> {
 fn cmd_kernel_coupling(write: bool) -> Result<(), String> {
     let meta = metadata()?;
     let crates = layers::from_metadata(&meta, Some(&root()))?;
-    let all = solidcore_paths::scan(&root(), &kernel_coupling::idents(&layers::read_solidcore_manifests(&root())?, &meta), &[])?;
+    let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
     let now = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
     if !write {
         print!("{}", kernel_coupling::render(&now));
