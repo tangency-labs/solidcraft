@@ -2,9 +2,17 @@
 //! checked by hand; a gap and an overlap measured, the reach honoured; the joints moving and
 //! turning with the parts (T216).
 
+use solidcore_record::Vec3;
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{affine, box_solid, transform_matrix};
 
 use super::*;
+
+/// Record face `f`'s outward unit normal, when it is planar.
+fn normal(b: &Body, f: usize) -> Option<Vec3> {
+    let p = b.planar_face(f)?;
+    p.x.cross(p.y).normalized()
+}
 
 /// A box from corner `a` to corner `b`.
 fn cuboid(a: [f64; 3], b: [f64; 3]) -> Body {
@@ -13,7 +21,7 @@ fn cuboid(a: [f64; 3], b: [f64; 3]) -> Body {
 
 /// The face of box `b` whose outward normal is `n`.
 fn face(b: &Body, n: [f64; 3]) -> usize {
-    (0..b.record().faces.len()).find(|&f| plane(b, f).is_some_and(|(_, m)| m.dot(Vec3::from(n)) > 1.0 - 1e-9)).unwrap()
+    (0..b.record().faces.len()).find(|&f| normal(b, f).is_some_and(|m| m.dot(Vec3::from(n)) > 1.0 - 1e-9)).unwrap()
 }
 
 fn length(j: &FoundJoint) -> f64 {
