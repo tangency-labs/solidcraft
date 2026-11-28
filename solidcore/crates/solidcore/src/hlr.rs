@@ -3211,31 +3211,42 @@ fn classify_point_counted(
                     let c = f.surface.normal(h.uv)?.dot(dl).abs();
                     (c > 0.).then(|| f.bound / c)
                 };
+                // The ray's point at `lam`, its signed distance from the surface along the normal
+                // at the surface's point nearest it from `h`; `None` where there is no normal.
+                let side = |lam: f64, h: &Hit| -> Option<f64> {
+                    let q = p0 + dl * lam;
+                    let uv = f.surface.inverse(q, Some(h.uv))?;
+                    Some((q - f.surface.point(uv)).dot(f.surface.normal(uv)?))
+                };
+                // Hits nearer the point than `start` are its own surface or rounding.
+                let start = if is_own { own_eps } else { ctx.eps_own };
                 for h in &hits {
                     let p = f.surface.point(h.uv);
                     // Closer than its margin to the face's boundary, or to `start`, the hit
                     // decides nothing: the face itself may pass on either side of the point, or
-                    // miss the ray. So does a hit with another crossing of the same surface within
-                    // twice their margins: the ray passes it less than ε deep (a parabola through
-                    // two crossings is their distance times its slope over 4 deep), and the face
-                    // may miss it. A ray within ε of a face's surface that never crosses it is
+                    // miss the ray. A ray within ε of a face's surface that never crosses it is
                     // not seen here.
                     let Some(margin) = margin_of(h) else {
                         uncertain = true;
                         continue;
                     };
-                    if margin > 0.
-                        && hits.iter().any(|g| {
-                            !std::ptr::eq(g, h)
-                                && margin_of(g)
-                                    .is_none_or(|m| (g.lam - h.lam).abs() < 2. * (margin + m))
-                        })
-                    {
-                        uncertain = true;
-                        continue;
+                    // The face, within ε of its surface, crosses the ray between two of its
+                    // points only where those lie more than ε from the surface on its two sides.
+                    // They are measured twice the margin before the hit (not before `start`) and
+                    // after it, whatever the surface's shape between: a ray that passes it less
+                    // than ε deep, between two crossings or near one where first order fails, has
+                    // a point within ε of it there, and the face may miss the ray.
+                    if margin > 0. {
+                        let before = side((h.lam - 2. * margin).max(start), h);
+                        let after = side(h.lam + 2. * margin, h);
+                        let crosses = before.zip(after).is_some_and(|(a, b)| {
+                            a.abs() > f.bound && b.abs() > f.bound && (a < 0.) != (b < 0.)
+                        });
+                        if !crosses {
+                            uncertain = true;
+                            continue;
+                        }
                     }
-                    // Hits nearer the point than `start` are its own surface or rounding.
-                    let start = if is_own { own_eps } else { ctx.eps_own };
                     let tol = 2. * f.trim.chord_error + 1e-7 * (f.hi - f.lo).len() + margin;
                     // A hit on the boundary is uncertain on either side of it, so the parity test
                     // is left out there: its cost grows with the boundary around the hit, all of a

@@ -3,7 +3,8 @@
 //! kinds ([`crate::eval::geometry`]). `solidcore-ops`' `hlr` fills it from a record through
 //! `solidcore-convert`; a blend face comes as its NURBS form, its net B, with B's certified bound
 //! ε from the blend's definition S ([`Face::bound`]), and the drawing widens what it reads on B
-//! by ε: its curves' accuracy, and its ray tests to first order
+//! by ε: its curves' accuracy, and its ray tests (a hit on B decides only where the ray lies more
+//! than ε from B on either side of it; a ray within ε of B that never crosses it is not seen)
 //! (docs/definitions-and-certificates.md §3.7, §7 invariant 2).
 
 use crate::eval::{Curve, Surface};
