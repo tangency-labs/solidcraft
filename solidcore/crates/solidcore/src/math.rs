@@ -175,12 +175,12 @@ pub fn compose_turn(first: Vec3, radians: f64, world: Vec3, turn: f64) -> Option
         return Some((b, turn));
     }
     // Quaternion product: the new world turn acts last, hence multiplies on the left.
-    let (s, c) = (radians * 0.5).sin_cos();
-    let (t, d) = (turn * 0.5).sin_cos();
+    let (s, c) = det::sin_cos(radians * 0.5);
+    let (t, d) = det::sin_cos(turn * 0.5);
     let (u, v) = (a * s, b * t);
     let vector = u * d + v * c + v.cross(u);
     Some(match vector.length_and_unit() {
-        Some((len, axis)) => (axis, 2.0 * len.atan2(c * d - v.dot(u))),
+        Some((len, axis)) => (axis, 2.0 * det::atan2(len, c * d - v.dot(u))),
         None => (b, 0.0),
     })
 }
@@ -1821,7 +1821,7 @@ mod tests {
     #[test]
     fn a_plane_brought_onto_a_line_tilts_the_least_and_holds_it() {
         let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-12;
-        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let (c, s) = (det::cos(30f64.to_radians()), det::sin(30f64.to_radians()));
         let (at, dir) = (Point3::new(1.0, 2.0, 3.0), Vec3::new(0.0, c, s));
         let (o, x, y) = plane_onto_line(Point3::ZERO, Vec3::X, Vec3::Y, at, dir).unwrap();
         let n = x.cross(y);
