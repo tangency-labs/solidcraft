@@ -11835,6 +11835,7 @@ fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32) {
 /// The standalone points of the finished sketches shown (placed with Point, not a curve's
 /// ends or centres), in world space: they can still be picked (a hole's centre), so they are
 /// drawn too (#3267). Not the sketch's origin, or its points while it hides them.
+#[cfg(test)]
 pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
     standalone_sketch_points(app).into_iter().map(|(_, p)| p).collect()
 }
