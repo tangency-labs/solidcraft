@@ -45,6 +45,10 @@
 //! path; every trim piece also ends at each crossing of its trim with a surface v knot
 //! line, banded or not, as the outer integrand has a kink there (crossings found by sign
 //! change between samples of each trim span, as `trim_curve_breaks` finds them).
+//! On a plane evaluated without clamping and with no thickness, each iso-u integrand is a
+//! polynomial of degree 3 at most in v, and along a straight trim the outer one of degree 4
+//! at most: those levels take one 3-point Gauss piece each (`gauss3_integrate`, exact to
+//! degree 5), no adaptive rule (tangency-labs/solidcore#3325).
 //! An edge's tube area, volume and moments each have an error scale of their own size
 //! (#2887): upstream's are `BIG_DOUBLE`, so only the edge's length was under error control.
 //! Not upstream (#16735): `brep_properties` closes every volume-bounding face onto its
@@ -926,13 +930,72 @@ struct IsoLine<'a> {
     accuracy: f64,
     /// the components' error scales
     scale: &'a [f64],
+    /// whether every iso-u integrand is a polynomial of degree 3 at most in v
+    /// ([`polynomial_iso_lines`]), integrated by one 3-point Gauss piece ([`gauss3_integrate`])
+    polynomial: bool,
+}
+
+/// Not upstream (tangency-labs/solidcore#3325): whether every iso-u integrand of a face on
+/// `surface` with `trims` (their lowest v `base_v`) and `thickness` is a polynomial of degree
+/// 3 at most in v, and its integral from `base_v` one of degree 4 at most in `(u, v)`.
+///
+/// It is where the surface is a plane evaluated without clamping and the face has no
+/// thickness. A plane's point `O + u su X + v sv Y` is affine in `(u, v)`, its partials
+/// `su X` and `sv Y` constant, and so is the area element `|S_u x S_v|` and the unit normal.
+/// [`OdeIsoCurveLength`]'s components without thickness are then the area element times a
+/// polynomial of the point of degree 2 at most (the area and its first and second moments),
+/// or the volume element `z n_z |S_u x S_v|`, of degree 1, times one of degree 2 at most (the
+/// volume and its first and second moments): degree 3 at most in v, and in `(u, v)`.
+///
+/// The plane's evaluation clamps a point outside its analytic domain unless out-of-bounds
+/// evaluation is on; clamped, the point is not affine. So either that flag is on, or every
+/// point read lies in the domain: the trims' control points proved inside it
+/// ([`trims_past`]; a straight or curved trim with positive weights lies in their convex
+/// hull) and `base_v` in its v range, so each iso-u segment, from `(u, base_v)` to a trim
+/// point `(u, v)`, lies in it too. A thick face's offset surfaces and every other kind of
+/// surface keep the adaptive rules.
+///
+/// # Errors
+///
+/// Those of [`trims_past`].
+fn polynomial_iso_lines(
+    surface: &Surface,
+    trims: &[Curve],
+    base_v: f64,
+    thickness: f64,
+) -> Result<bool> {
+    use crate::surface::surface::SurfaceKind;
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(false);
+    };
+    // (written so a NaN thickness is not taken as none)
+    if thickness.partial_cmp(&EFF_ZERO) != Some(core::cmp::Ordering::Less) {
+        return Ok(false);
+    }
+    if plane.is_out_of_bounds_enabled() {
+        return Ok(true);
+    }
+    let domain = plane.step_uv_domain();
+    let (u, v) = (
+        (domain.u_min(), domain.u_max()),
+        (domain.v_min(), domain.v_max()),
+    );
+    Ok(v.0 <= base_v && base_v <= v.1 && trims_past(trims, u, v)?.is_none())
+}
+
+/// Whether `trim` is a non-rational curve of degree 1: affine in its parameter between its
+/// knots, where its pieces break ([`trim_curve_breaks`]). A curve whose degree or weights
+/// cannot be read is not.
+fn straight(trim: &Curve) -> bool {
+    matches!(trim.degree(), Ok(1)) && matches!(trim.is_rational(), Ok(false))
 }
 
 /// The trim pieces' integrand at `t` on `trim` into `dy` (`SmODEAreaIFEO::Evaluate`):
 /// the iso-u integral at the trim point `(u, v)` from `v = base` to `v`, times the trim's
 /// `-du/dt`. Zero, without the iso-u integral, where `du/dt` is exactly zero or the trim
 /// point is on its base (`v = base`: a zero-width iso-u integral). The iso-u
-/// integral is taken by [`kronrod_integrate`] piece by piece between the surface's v knots
+/// integral is taken by [`kronrod15_integrate`] (by [`gauss3_integrate`] where
+/// `iso.polynomial`) piece by piece between the surface's v knots
 /// between `base` and `v` (WR-494), at `iso.accuracy`; one running down (a trim point
 /// below its base) is the negated integral up. `scratch` holds the iso integrand's
 /// values.
@@ -977,21 +1040,27 @@ fn trim_integrand(
     }
     let eval = OdeIsoCurveLength::new(k, iso.surface, p0.x, iso.origin, iso.thickness, iso.layout);
     let mut v0 = lo;
+    let mut integrand = |v: f64, g: &mut [f64]| -> Result<()> {
+        eval.evaluate(v, scratch)?;
+        for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
+            *d = *x;
+        }
+        Ok(())
+    };
     // the 15-point rule: an iso-u line up a smooth surface that is no polynomial (a sphere's
     // rational form, a cylinder's quarter turn) takes the 7-point rule's pieces about as
     // often as upstream's Runge-Kutta steps; the 15-point rule, exact to degree 22, a fifth
-    // of the evaluations on a sphere at the app's accuracy
+    // of the evaluations on a sphere at the app's accuracy. A polynomial line of degree 3 at
+    // most (a plane's, `polynomial_iso_lines`) one 3-point Gauss piece, exact to degree 5.
     for v1 in surface_knots_inside(k, iso.surface, SurfParamType::V, lo, hi)?
         .into_iter()
         .chain(core::iter::once(hi))
     {
-        kronrod15_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, |v, g| {
-            eval.evaluate(v, scratch)?;
-            for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
-                *d = *x;
-            }
-            Ok(())
-        })?;
+        if iso.polynomial {
+            gauss3_integrate(k, (v0, v1), dy, &mut integrand)?;
+        } else {
+            kronrod15_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, &mut integrand)?;
+        }
         v0 = v1;
     }
     for d in dy.iter_mut() {
@@ -1227,6 +1296,54 @@ where
     }
     Ok(())
 }
+/// Not upstream (tangency-labs/solidcore#3325): the integral of `integrand` (writing `dy` at
+/// `x`) from `a` to `b` added into `y`, by one piece of the 3-point Gauss rule embedded in
+/// [`KRONROD_NODES`] (nodes `0, ±sqrt(3/5)`), exact on polynomials of degree 5: no error
+/// estimate and no halving, so only for an integrand shown polynomial of degree 5 at most
+/// on `(a, b)`. Summed about the centre node's value as [`kronrod_integrate`] sums its
+/// rules, so a constant integrand gives exactly the width times it. Cancellation is polled
+/// once.
+///
+/// # Errors
+///
+/// Those of `integrand`, and a non-finite value (`MassFailure::Integrand`).
+fn gauss3_integrate<F>(
+    k: &Kernel,
+    (a, b): (f64, f64),
+    y: &mut [f64],
+    mut integrand: F,
+) -> Result<()>
+where
+    F: FnMut(f64, &mut [f64]) -> Result<()>,
+{
+    use crate::mass::integrator::OP_INTEGRAND;
+    k.check_cancelled(OP)?;
+    let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+    let ([_, _, x, _], [_, _, w, _]) = (KRONROD_NODES, GAUSS_WEIGHTS);
+    let n = y.len();
+    let mut centre = vec![0.0; n];
+    let mut sum = vec![0.0; n];
+    let mut dy = vec![0.0; n];
+    integrand(mid, &mut centre)?;
+    if !centre.iter().all(|v| v.is_finite()) {
+        return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
+    }
+    for side in [-1.0, 1.0] {
+        dy.fill(0.0);
+        integrand(mid + side * x * half, &mut dy)?;
+        if !dy.iter().all(|v| v.is_finite()) {
+            return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
+        }
+        for ((s, d), c) in sum.iter_mut().zip(&dy).zip(&centre) {
+            *s += w * (*d - *c);
+        }
+    }
+    for ((total, s), c) in y.iter_mut().zip(&sum).zip(&centre) {
+        *total += half * (2.0 * *c + *s);
+    }
+    Ok(())
+}
+
 /// A NaN accuracy would pass every piece's error test (`estimate > NaN` is false) and an
 /// infinite one would hold no piece to any: neither asks for an accuracy.
 fn valid_accuracy(accuracy: f64) -> Result<()> {
@@ -1362,6 +1479,7 @@ pub fn boundary_properties(
         layout: &layout,
         accuracy: accuracy / 10.0,
         scale: &scale,
+        polynomial: polynomial_iso_lines(surface, trims, base_v, thickness)?,
     };
 
     let mut y = vec![0.0; layout.num_components];
@@ -1406,11 +1524,28 @@ pub fn boundary_properties(
             // piece when no piece is halved. Neither level's nodes reach a piece's ends,
             // so no sample is read at a knot of the trim, or at a piece's end on a surface
             // knot line.
+            // Where the iso integral is a polynomial of degree 4 at most in `(u, v)`
+            // (`polynomial_iso_lines`) and the trim straight, `(u, v)` affine along the
+            // piece, the integrand (that integral times the constant `-du/dt`) is one of
+            // degree 4 at most in `t`: one 3-point Gauss piece, exact to degree 5
+            // (tangency-labs/solidcore#3325; 9 iso evaluations, not 7 x 15 at the least).
             let base = floor(band);
             span_y.fill(0.0);
-            kronrod_integrate(k, a, b, accuracy / 10.0, &scale, &mut span_y, |t, dy| {
-                trim_integrand(k, &iso, trim, base, t, &mut scratch, dy)
-            })?;
+            let mut integrand =
+                |t: f64, dy: &mut [f64]| trim_integrand(k, &iso, trim, base, t, &mut scratch, dy);
+            if iso.polynomial && straight(trim) {
+                gauss3_integrate(k, (a, b), &mut span_y, &mut integrand)?;
+            } else {
+                kronrod_integrate(
+                    k,
+                    a,
+                    b,
+                    accuracy / 10.0,
+                    &scale,
+                    &mut span_y,
+                    &mut integrand,
+                )?;
+            }
             for (total, part) in trim_y.iter_mut().zip(span_y.iter()) {
                 *total += *part;
             }
@@ -1820,7 +1955,7 @@ fn polynomial_strip(
     (e0, e1): (f64, f64),
 ) -> bool {
     use crate::surface::surface::SurfaceKind;
-    let straight_trim = matches!(trim.degree(), Ok(1)) && matches!(trim.is_rational(), Ok(false));
+    let straight_trim = straight(trim);
     let polynomial_edge =
         matches!(curve.degree(), Ok(1 | 2)) && matches!(curve.is_rational(), Ok(false));
     let one_span = curve
@@ -3447,6 +3582,42 @@ mod tests {
             assert!((rule(nodes, gauss, dg + 1) - exact(dg + 1)).abs() > 1e-15);
         }
     }
+    /// `gauss3_integrate`'s single piece integrates `x^n` exactly to degree 5 (to rounding:
+    /// three terms summing to at most `(b - a) M^n` in size, `M` the larger end's size,
+    /// through fewer than 16 roundings each, as is the closed form) and a constant
+    /// exactly, and misses degree 6 by its error term `(b - a)^7 f^(6) / 2016000`
+    /// (about 0.22 here): it is kept to integrands shown of degree 5 at most.
+    #[test]
+    fn the_fixed_gauss_piece_is_exact_to_degree_five() {
+        let k = Kernel::default();
+        let (a, b) = (-0.5_f64, 2.0_f64);
+        for n in 0..=6 {
+            let mut y = [0.0];
+            gauss3_integrate(&k, (a, b), &mut y, |x, dy| {
+                dy[0] = det::powi(x, n);
+                Ok(())
+            })
+            .unwrap();
+            let exact = (det::powi(b, n + 1) - det::powi(a, n + 1)) / f64::from(n + 1);
+            let err = (y[0] - exact).abs();
+            let bound =
+                crate::mass::integrator::gamma(32) * (b - a) * det::powi(b.abs().max(a.abs()), n);
+            if n <= 5 {
+                assert!(err <= bound, "degree {n}: {} vs {exact}", y[0]);
+            } else {
+                assert!(err > 0.1, "degree {n}: {} vs {exact}", y[0]);
+            }
+        }
+        for c in [1.0, 100.0, 20_000.0, -50.0, 1.0 / 3.0] {
+            let mut y = [0.0];
+            gauss3_integrate(&k, (a, b), &mut y, |_, dy| {
+                dy[0] = c;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(y[0], (b - a) * c, "{c}");
+        }
+    }
     /// A strip's correspondence keeps its ends and the points where it bends: a line keeps
     /// only its ends, one kink only it, a curve every point, and a table of no width in the
     /// trim's parameter every point.
@@ -3665,6 +3836,7 @@ mod tests {
             layout: &layout,
             accuracy: 1e-10,
             scale: &scale,
+            polynomial: false,
         };
         let trim = Curve::from(crate::curve::line::Line::from_points(
             Point3::new(0.5, f64::NAN, 0.0),
