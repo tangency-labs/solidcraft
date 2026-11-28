@@ -1071,3 +1071,47 @@ fn a_distant_cubic_loop_is_apart_by_its_box() {
     assert!(boxes_apart(&slot, &pocket(100.0, 60.0), 1e-6));
     assert!(!boxes_apart(&slot, &pocket(10.0, 25.0), 1e-6));
 }
+
+/// A radius-10 disk meets the strip [-20, 20] × [-1, 1]: from (0, 10) on the disk's edge the
+/// intersection lies 9 away (at (0, 1)), though the quarter arc from (10, 0) to (0, 10) has an
+/// end inside the strip; only the arc's piece inside the strip is measured.
+#[test]
+fn an_arc_with_one_end_inside_is_measured_only_inside() {
+    use crate::math::Point2;
+    use crate::prism::profile::{Loop2, Region2, Seg2};
+    let quarter = core::f64::consts::FRAC_PI_2;
+    let disk = Region2 {
+        outer: Loop2 {
+            segs: (0..4)
+                .map(|i| Seg2::Arc {
+                    center: Point2::new(0.0, 0.0),
+                    radius: 10.0,
+                    start: f64::from(i) * quarter,
+                    sweep: quarter,
+                })
+                .collect(),
+        },
+        holes: vec![],
+    };
+    let c = [
+        Point2::new(-20.0, -1.0),
+        Point2::new(20.0, -1.0),
+        Point2::new(20.0, 1.0),
+        Point2::new(-20.0, 1.0),
+    ];
+    let band = Region2 {
+        outer: Loop2 {
+            segs: (0..4)
+                .map(|i| Seg2::Line {
+                    a: c[i],
+                    b: c[(i + 1) % 4],
+                })
+                .collect(),
+        },
+        holes: vec![],
+    };
+    let q = Point2::new(0.0, 10.0);
+    assert!((clipped_distance(&disk, &band, q) - 9.0).abs() < 1e-9);
+    assert!((clipped_distance(&band, &disk, q) - 9.0).abs() < 1e-9);
+    assert_eq!(clipped_distance(&disk, &band, Point2::new(3.0, 0.5)), 0.0);
+}

@@ -1551,58 +1551,172 @@ fn closed_holds(r: &crate::prism::profile::Region2, q: crate::math::Point2) -> b
 }
 
 /// The distance from `q` to `a ∩ b`: 0 inside both, else to the nearest piece of either's
-/// boundary lying in the other. Lines are split where they cross the other's lines; other
-/// segments are kept whole when an end lies in the other. Infinite when they share nothing.
+/// boundary lying in the other. Lines and arcs are split where they cross the lines or circles
+/// carrying the other's lines and arcs, and only the pieces whose middle lies in the other are
+/// measured; other segments are kept whole when an end lies in the other. Infinite when they
+/// share nothing.
 fn clipped_distance(
     a: &crate::prism::profile::Region2,
     b: &crate::prism::profile::Region2,
     q: crate::math::Point2,
 ) -> f64 {
-    use crate::prism::profile::Seg2;
     if closed_holds(a, q) && closed_holds(b, q) {
         return 0.0;
     }
     let pieces = |x: &crate::prism::profile::Region2, y: &crate::prism::profile::Region2| {
         let mut best = f64::INFINITY;
         for g in x.loops().flat_map(|l| l.segs.iter()) {
-            let Seg2::Line { a: p0, b: p1 } = *g else {
+            if !g.is_line_or_arc() {
                 let (s0, s1) = (g.start(), g.end());
                 if closed_holds(y, s0) || closed_holds(y, s1) {
                     best = best.min(seg_distance(g, q));
                 }
                 continue;
-            };
-            let (ex, ey) = (p1.x - p0.x, p1.y - p0.y);
+            }
             let mut ts = vec![0.0, 1.0];
             for h in y.loops().flat_map(|l| l.segs.iter()) {
-                if let Seg2::Line { a: c, b: d } = *h {
-                    let (fx, fy) = (d.x - c.x, d.y - c.y);
-                    let den = ex * fy - ey * fx;
-                    if den.abs() > f64::EPSILON * (ex.hypot(ey) * fx.hypot(fy)).max(1.0) {
-                        let (gx, gy) = (c.x - p0.x, c.y - p0.y);
-                        let t = (gx * fy - gy * fx) / den;
-                        let u = (gx * ey - gy * ex) / den;
-                        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-                            ts.push(t);
-                        }
-                    }
-                }
+                ts.extend(
+                    carrier_crossings(g, h)
+                        .into_iter()
+                        .filter_map(|c| param_on(g, c))
+                        .filter(|t| (0.0..=1.0).contains(t)),
+                );
             }
             ts.sort_by(f64::total_cmp);
-            let at = |t: f64| crate::math::Point2::new(p0.x + t * ex, p0.y + t * ey);
             for (&t0, &t1) in ts.iter().zip(ts.iter().skip(1)) {
-                if closed_holds(y, at(0.5 * (t0 + t1))) {
-                    let piece = Seg2::Line {
-                        a: at(t0),
-                        b: at(t1),
-                    };
-                    best = best.min(seg_distance(&piece, q));
+                if t1 > t0 && closed_holds(y, g.point_at(0.5 * (t0 + t1))) {
+                    best = best.min(seg_distance(&sub_seg(g, t0, t1), q));
                 }
             }
         }
         best
     };
     pieces(a, b).min(pieces(b, a))
+}
+
+/// The points where the lines or circles carrying the lines or arcs `g` and `h` cross (none for
+/// parallel lines, concentric circles or other segments).
+fn carrier_crossings(
+    g: &crate::prism::profile::Seg2,
+    h: &crate::prism::profile::Seg2,
+) -> Vec<crate::math::Point2> {
+    use crate::math::Point2;
+    use crate::prism::profile::Seg2;
+    let line_circle = |p: Point2, e: Point2, c: Point2, r: f64| {
+        let (ex, ey) = (e.x - p.x, e.y - p.y);
+        let l2 = ex * ex + ey * ey;
+        if l2.is_nan() || l2 <= 0.0 {
+            return Vec::new();
+        }
+        let s = ((c.x - p.x) * ex + (c.y - p.y) * ey) / l2;
+        let (fx, fy) = (p.x + s * ex, p.y + s * ey);
+        let h2 = r * r - ((fx - c.x).powi(2) + (fy - c.y).powi(2));
+        if h2.is_nan() || h2 < 0.0 {
+            return Vec::new();
+        }
+        let k = h2.sqrt() / l2.sqrt();
+        vec![
+            Point2::new(fx + k * ex, fy + k * ey),
+            Point2::new(fx - k * ex, fy - k * ey),
+        ]
+    };
+    match (*g, *h) {
+        (Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: c, b: d }) => {
+            let (ex, ey) = (p1.x - p0.x, p1.y - p0.y);
+            let (fx, fy) = (d.x - c.x, d.y - c.y);
+            let den = ex * fy - ey * fx;
+            if den.abs() > f64::EPSILON * (ex.hypot(ey) * fx.hypot(fy)).max(1.0) {
+                let t = ((c.x - p0.x) * fy - (c.y - p0.y) * fx) / den;
+                vec![Point2::new(p0.x + t * ex, p0.y + t * ey)]
+            } else {
+                Vec::new()
+            }
+        }
+        (Seg2::Line { a: p, b: e }, Seg2::Arc { center, radius, .. })
+        | (Seg2::Arc { center, radius, .. }, Seg2::Line { a: p, b: e }) => {
+            line_circle(p, e, center, radius)
+        }
+        (
+            Seg2::Arc {
+                center: c1,
+                radius: r1,
+                ..
+            },
+            Seg2::Arc {
+                center: c2,
+                radius: r2,
+                ..
+            },
+        ) => {
+            let d = (c2.x - c1.x).hypot(c2.y - c1.y);
+            if d.is_nan() || d <= 0.0 || d > r1 + r2 || d < (r1 - r2).abs() {
+                return Vec::new();
+            }
+            let (ux, uy) = ((c2.x - c1.x) / d, (c2.y - c1.y) / d);
+            let m = (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
+            let k = (r1 * r1 - m * m).max(0.0).sqrt();
+            let (mx, my) = (c1.x + ux * m, c1.y + uy * m);
+            vec![
+                Point2::new(mx - uy * k, my + ux * k),
+                Point2::new(mx + uy * k, my - ux * k),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The parameter of `c` on the line or arc `g` (as [`Seg2::point_at`] reads it): its projection
+/// on a line, its angle from the start over the sweep on an arc. `None` for a degenerate line or
+/// arc, or another segment.
+///
+/// [`Seg2::point_at`]: crate::prism::profile::Seg2::point_at
+fn param_on(g: &crate::prism::profile::Seg2, c: crate::math::Point2) -> Option<f64> {
+    use crate::prism::profile::Seg2;
+    match *g {
+        Seg2::Line { a, b } => {
+            let (ex, ey) = (b.x - a.x, b.y - a.y);
+            let l2 = ex * ex + ey * ey;
+            (l2 > 0.0).then(|| ((c.x - a.x) * ex + (c.y - a.y) * ey) / l2)
+        }
+        Seg2::Arc {
+            center,
+            start,
+            sweep,
+            ..
+        } => {
+            let ang = (c.y - center.y).atan2(c.x - center.x);
+            let rel = if sweep >= 0.0 {
+                (ang - start).rem_euclid(core::f64::consts::TAU)
+            } else {
+                (start - ang).rem_euclid(core::f64::consts::TAU)
+            };
+            (sweep != 0.0).then(|| rel / sweep.abs())
+        }
+        _ => None,
+    }
+}
+
+/// The piece of the line or arc `g` from parameter `t0` to `t1` (`g` itself for another segment).
+fn sub_seg(g: &crate::prism::profile::Seg2, t0: f64, t1: f64) -> crate::prism::profile::Seg2 {
+    use crate::prism::profile::Seg2;
+    match *g {
+        Seg2::Line { .. } => Seg2::Line {
+            a: g.point_at(t0),
+            b: g.point_at(t1),
+        },
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => Seg2::Arc {
+            center,
+            radius,
+            start: start + sweep * t0,
+            sweep: sweep * (t1 - t0),
+        },
+        _ => *g,
+    }
 }
 
 /// A face bounding the strip Σ across it (along `w`), as [`eased_edge`] reads it.
