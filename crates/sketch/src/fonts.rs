@@ -114,7 +114,26 @@ pub fn font_file_path(name: &str) -> Option<PathBuf> {
 /// be slanted instead. A variable face without a bold face of its own is set to Bold on its
 /// weight axis. A bold style the font does not have is an error (bold is not made up).
 pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<(FontData, bool)> {
+    font_data_styled_in(name, bold, italic, font_dirs)
+}
+
+fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl Fn() -> Vec<PathBuf>) -> Result<(FontData, bool)> {
     let trimmed = name.map(str::trim).unwrap_or("");
+    // An explicit request for the built-in family's bold style can use the
+    // installed family. Keep unstyled and unnamed text on the embedded font.
+    if bold
+        && !trimmed.is_empty()
+        && normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY)
+        && let Some((mut data, face_bold, face_italic)) = find_style_in(&dirs(), DEFAULT_FONT_FAMILY, bold, italic)?
+    {
+        if face_bold {
+            return Ok((data, italic && !face_italic));
+        }
+        if let Some(weight) = variable_bold(&data) {
+            data.weight = Some(weight);
+            return Ok((data, italic && !face_italic));
+        }
+    }
     let installed = !(trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY) || is_path(trimmed));
     if !installed || !(bold || italic) {
         let mut data = font_data(name)?;
@@ -131,14 +150,19 @@ pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<
             } else {
                 format!("the font file `{trimmed}`")
             };
-            return Err(SketchError::Invalid(format!("{which} has no bold face: choose an installed font, or its bold file")));
+            let hint = if trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY) {
+                "choose an installed font, for example Liberation Sans Bold if installed, or its bold file"
+            } else {
+                "choose an installed font, or its bold file"
+            };
+            return Err(SketchError::Invalid(format!("{which} has no bold face: {hint}")));
         }
         return Ok((data, italic && !face_italic));
     }
     if trimmed.len() > MAX_FONT_NAME {
         return Err(SketchError::Invalid("the font name is too long".into()));
     }
-    let Some((mut data, face_bold, face_italic)) = find_style_in(&font_dirs(), trimmed, bold, italic)? else {
+    let Some((mut data, face_bold, face_italic)) = find_style_in(&dirs(), trimmed, bold, italic)? else {
         return Err(SketchError::Invalid(format!("unknown font `{trimmed}`: not an installed font family, and not a .ttf/.otf file path")));
     };
     if bold && !face_bold {
@@ -832,6 +856,34 @@ mod tests {
         assert!(font_file_path(&format!("/{}.ttf", "a".repeat(MAX_FONT_NAME))).is_some());
         assert_eq!(font_file_path(&format!("/{}.ttf", "a".repeat(MAX_FONT_PATH))), None);
         assert_eq!(font_file_path(&"a".repeat(MAX_FONT_NAME + 1)), None);
+    }
+
+    #[test]
+    fn explicitly_named_liberation_sans_can_use_its_installed_bold_face() {
+        // A temporary font fixture with the embedded family's names and a
+        // bold style flag. Its outlines are immaterial to font selection.
+        let root = std::env::temp_dir().join(format!("solidcraft-liberation-bold-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("LiberationSans-Bold.ttf");
+        let mut bytes = DEFAULT_FONT.to_vec();
+        let table_count = usize::from(u16::from_be_bytes(bytes[4..6].try_into().unwrap()));
+        let os2 = (0..table_count).map(|i| 12 + 16 * i).find(|&i| bytes.get(i..i + 4) == Some(b"OS/2")).unwrap();
+        let selection = u32::from_be_bytes(bytes[os2 + 8..os2 + 12].try_into().unwrap()) as usize + 62;
+        let flags = (u16::from_be_bytes(bytes[selection..selection + 2].try_into().unwrap()) | (1 << 5)) & !(1 << 6);
+        bytes[selection..selection + 2].copy_from_slice(&flags.to_be_bytes());
+        assert!(ttf_parser::Face::parse(&bytes, 0).unwrap().is_bold());
+        std::fs::write(&file, &bytes).unwrap();
+
+        let dirs = || vec![root.clone()];
+        let (data, slanted) = font_data_styled_in(Some("Liberation Sans"), true, false, dirs).unwrap();
+        assert_eq!(data.path(), Some(file.as_path()));
+        assert!(!slanted);
+        assert!(ttf_parser::Face::parse(data.bytes(), data.index).unwrap().is_bold());
+        assert!(font_data_styled_in(Some("Liberation Sans"), false, false, dirs).unwrap().0.path().is_none());
+        assert!(font_data_styled_in(None, true, false, dirs).is_err());
+        let missing = font_data_styled_in(Some("Liberation Sans"), true, false, Vec::new).err().unwrap();
+        assert!(missing.to_string().contains("Liberation Sans Bold"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
