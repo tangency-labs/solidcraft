@@ -842,18 +842,20 @@ fn a_spot_near_a_dome_s_rim_is_refused_with_the_distance_to_the_line() {
     assert!(spot_site_curved(both, 1, face, p, 0.99 * want).is_ok());
 }
 
-/// A spot whose line passes the dome's rim closer than the marks' edge zone reaches: the site's
-/// room is the distance from the line to the rim, and the marks held to it
-/// ([`SpotStyle::within`]) build on both faces, the edge zone out to the room, each zone its
-/// closed form and outside its sheet.
+/// A spot whose line passes a rim closer than the marks' edge zone reaches: the site's room is
+/// the distance from the line to the nearest rim, and the marks held to it
+/// ([`SpotStyle::within`]) build on both outer faces, the edge zone out to the room, each zone its
+/// closed form and outside its sheet. The nearest rim is the faying face's (the upper shell is
+/// the smaller), so neither outer face's rim cuts into a mark: marks follow the face's normals,
+/// so on a concave face a rim at the room would trim the mark's inner side.
 #[test]
 fn near_a_dome_s_rim_the_marks_held_to_the_room_build() {
-    let lower = dome(50.0, 51.5, 0.5);
+    let lower = dome(50.0, 51.5, 0.6);
     let upper = dome(51.5, 52.5, 0.5);
     let both: &[&Body] = &[&lower, &upper];
-    // the line 1.02 d / 2 from the inner sphere's rim (R 50, 0.5 from the pole)
+    // the line 1.02 d / 2 from the upper shell's inner rim (R 51.5, 0.5 from the pole)
     let room = 1.02 * D / 2.0;
-    let dir = radial(0.5 - (room / 50.0).asin(), 1.0);
+    let dir = radial(0.5 - (room / 51.5).asin(), 1.0);
     let (face, p) = first_hit(&upper, dir.map(|v| 60.0 * v), dir.map(|v| -v));
     let site = spot_site_curved(both, 1, face, p, D).unwrap();
     assert!((site.room - room).abs() < 1e-6, "room {} != {room}", site.room);
