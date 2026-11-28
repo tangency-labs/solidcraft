@@ -2394,121 +2394,38 @@ fn c3_make_intersector<'s>(
     Ok(fi)
 }
 
-/// Whether `tip` is an `OnVertex` contact where a linear fillet/chamfer trace should start
-/// from the regular end rather than out of the tangent point:
-/// - the target vertex is shared by more than one edge between the solver's two faces (e.g. a
-///   figure-8 tangent seam where tracing out of the vertex admits competing branches), or
-/// - another face incident to the target vertex meets the solver's two faces transversely
-///   (non-tangentially) at that vertex, clipping a branch of the surface intersection (e.g.
-///   `fillets/14283-chamfer-tangent-bore-edges`, where the bottom `z = 0` plane cuts across
-///   the cylinder/torus tangency).
+/// The vertices a tip's rails run to.
+fn rail_far_ends(
+    fillets: &FilletBrep,
+    tip: crate::topology::VertexId,
+) -> Result<Vec<crate::topology::VertexId>> {
+    let mut ends = Vec::new();
+    for e in crate::topology::vertex::edges(fillets.brep(), tip, None)? {
+        let (a, b) = crate::topology::vertex::edge_vertex_pair(fillets.brep(), e)?;
+        ends.extend([a, b].into_iter().flatten().filter(|v| *v != tip));
+    }
+    Ok(ends)
+}
+
+/// Another blend's on-vertex tip shares a rail end with this one.
 ///
-/// A single-branch degenerate tangent cusp where every other incident face is tangent to the
-/// solver's faces (such as two tangent fillets meeting smoothly on a common wall) keeps
-/// upstream's rule of tracing out of the tangent point toward the regular end.
-fn on_vertex_starts_from_regular(
-    solver: &FilletSolver,
-    cx: &Cx<'_>,
-    st: &CalcState,
-    tip: TsRef,
+/// The tangent bore seam (#20026) chamfers two edges that meet at one point on the
+/// periodic seam: their rails start at the same pair of vertices, and each tip is
+/// on-vertex at its own original vertex. Two loft creases also each end on-vertex, but
+/// their rails are their own, and each trace still starts at its own tip. Decided on the
+/// rails' vertices, not on distances.
+fn another_on_vertex_tip_shares_a_rail_end(
+    fillets: &FilletBrep,
+    vertex: crate::topology::VertexId,
 ) -> Result<bool> {
-    use crate::blend::fillet_geom::p1::FilletVertexType;
-    use crate::error::{ignored, EntityRef};
-    use crate::intersect::surface_intersector::p1::SrfIndex;
-    use crate::topology::{
-        edge as topo_edge, edgeuse::p1 as topo_eu, face::p2 as topo_face, vertex as topo_vertex,
-    };
-
-    let TsRef::Vertexuse(vu) = tip else {
-        return Ok(false);
-    };
-    let Some(vertex) = cx.fillets.brep().vertexuse(vu)?.vertex else {
-        return Ok(false);
-    };
-    let fv = cx.fillets.fillet_vertex(vertex)?;
-    if fv.fillet_vertex_type() != FilletVertexType::OnVertex {
-        return Ok(false);
-    }
-    let Some(EntityRef::Vertex(target_vertex)) = fv.point_class_object() else {
-        return Ok(false);
-    };
-    let (Some(eu0), Some(eu1)) = (solver.edgeuse(0)?, solver.edgeuse(1)?) else {
-        return Ok(false);
-    };
-    let (Some(f0), Some(f1)) = (
-        topo_eu::face(cx.target, eu0)?,
-        topo_eu::face(cx.target, eu1)?,
-    ) else {
-        return Ok(false);
-    };
-    if f0 == f1 {
-        return Ok(false);
-    }
-    let mut shared_edges = 0_usize;
-    let mut other_faces = Vec::new();
-    for edge in topo_vertex::edges(cx.target, target_vertex, None)? {
-        let faces = topo_edge::faces(cx.target, edge, None)?;
-        if faces.contains(&f0) && faces.contains(&f1) {
-            shared_edges += 1;
-            if shared_edges > 1 {
-                return Ok(true);
-            }
-        }
-        for face in faces {
-            if face != f0 && face != f1 && !other_faces.contains(&face) {
-                other_faces.push(face);
-            }
-        }
-    }
-    if other_faces.is_empty() {
-        return Ok(false);
-    }
-
-    let tip_pnt = st.store.get(cx.fillets, tip)?;
-    let [base0, base1] = &st.base_surfaces;
-    let eval_unit_normal = |surface: &Surface, uv: Point2| -> Result<Option<Vec3>> {
-        for side in [Side::Left, Side::Right] {
-            if let Some(n) = ignored(surface.evaluate_normal(cx.k, uv, side, side))? {
-                if let Ok(unit) = n.unitize() {
-                    return Ok(Some(unit));
-                }
-            }
-        }
-        Ok(None)
-    };
-    let base_normal = match eval_unit_normal(base0, tip_pnt.uv_pos(SrfIndex::First))? {
-        Some(n) => Some(n),
-        None => eval_unit_normal(base1, tip_pnt.uv_pos(SrfIndex::Second))?,
-    };
-    let Some(base_normal) = base_normal else {
-        return Ok(false);
-    };
-
-    let vertex_pt = topo_vertex::point(cx.target, target_vertex)?;
-    let sin_tol = 0.035_f64.max(st.trace.angle_tol);
-    for other_face in other_faces {
-        let Some(surface) = topo_face::surface(cx.target, other_face)? else {
-            continue;
-        };
-        let other_normal = if let SurfaceKind::Plane(plane) = surface.kind() {
-            plane.evaluate_normal().unitize().ok()
-        } else {
-            let dom = surface.natural_uv_domain_with_nurb(cx.k)?;
-            let dropped = ignored(surface.drop_point::<NoObject>(
-                cx.k,
-                vertex_pt,
-                &dom,
-                &DropPointOptions::default(),
-            ))?;
-            match dropped.filter(|d| d.success) {
-                Some(d) => eval_unit_normal(surface, d.result_uv)?,
-                None => None,
-            }
-        };
-        if let Some(other_normal) = other_normal {
-            if base_normal.cross(other_normal).length() > sin_tol {
-                return Ok(true);
-            }
+    let ends = rail_far_ends(fillets, vertex)?;
+    for (id, other) in fillets.fillet_vertices() {
+        if id != vertex
+            && other.fillet_vertex_type()
+                == crate::blend::fillet_geom::p1::FilletVertexType::OnVertex
+            && rail_far_ends(fillets, id)?.iter().any(|v| ends.contains(v))
+        {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -2517,7 +2434,8 @@ fn on_vertex_starts_from_regular(
 /// :2054-2090: the trace locals (tolerances, `sDir = sPVSt[1]`); a TANGENT last point
 /// reverses `st.tsect_pnts`, sets `sDir = -sPVEn[1]` and `bReverseTracing`; the local
 /// extension flags from the solver's. Not upstream (WR-603): a TANGENT first point starts
-/// the trace toward the next point.
+/// the trace toward the next point. Not upstream (#20026): when another blend's
+/// on-vertex tip shares a rail end with this one, the trace starts at the regular end.
 fn c3_trace_start(
     ops: &mut dyn FilletSolverOps,
     cx: &mut Cx<'_>,
@@ -2533,6 +2451,11 @@ fn c3_trace_start(
 
     // Check the last TsectPnt to see if it is degenerate (at a surf/surf tangency
     // point). If so, reverse the tracing to avoid its early termination.
+    // #20026: two linear chamfers whose on-vertex tips share a rail end (the inner edges of a
+    // tangent bore seam) start at the regular end. The offsets admit more than one
+    // intersection direction there, and the regular end's edge tangent selects the
+    // branch. A loft ruling's tip is the only on-vertex point there, even when other
+    // creases are chamfered with it, and the intersection leaves along the chord.
     st.trace.reverse_tracing = false;
     let mut start_from = st.tsect_pnts.last();
     if matches!(solver.fsg, Some(super::p1::FilletSurfaceGenerator::Linear)) {
@@ -2543,11 +2466,16 @@ fn c3_trace_start(
             let first_tangent = tangent(*first)?;
             if first_tangent != tangent(*last)? {
                 let tip = if first_tangent { first } else { last };
-                if on_vertex_starts_from_regular(solver, cx, st, *tip)? {
-                    // Start from the regular end rather than out of the degenerate tangent
-                    // vertex when multiple shared edges compete at the vertex or a
-                    // transverse face clips the tangent contact.
-                    start_from = Some(first);
+                if let TsRef::Vertexuse(vu) = tip {
+                    let vertex = cx.fillets.brep().vertexuse(*vu)?.vertex;
+                    if let Some(vertex) = vertex {
+                        if cx.fillets.fillet_vertex(vertex)?.fillet_vertex_type()
+                            == crate::blend::fillet_geom::p1::FilletVertexType::OnVertex
+                            && another_on_vertex_tip_shares_a_rail_end(cx.fillets, vertex)?
+                        {
+                            start_from = Some(first);
+                        }
+                    }
                 }
             }
         }
@@ -2942,228 +2870,6 @@ mod tests_c3 {
         assert!(st.tsect_pnts.is_empty());
         assert!(!st.trace.reverse_tracing);
         assert_eq!(st.trace.dir, st.pv_start[1]);
-    }
-
-    fn linear_on_vertex_starts_from_regular_case(
-        k: &Kernel,
-        branches: usize,
-        bases: [Surface; 2],
-        other_face_surface: Option<Surface>,
-        tip_first: bool,
-    ) -> bool {
-        use crate::blend::fillet_geom::p1::{FilletVertex, FilletVertexType, FilletVertexuse};
-        use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
-        use crate::error::EntityRef;
-        use crate::intersect::point_class::PointClassType;
-        use crate::intersect::surface_intersector::p1::SrfIndex;
-        use crate::topology::{
-            Edgeuse, EdgeuseOwner, Face, Faceuse, Loopuse, ShellId, Vertexuse, VertexuseOwner,
-        };
-
-        let mut target = Brep::new();
-        let f0 = target
-            .add_face_record(Face::new(ShellId::from_index(0)))
-            .unwrap();
-        let f1 = target
-            .add_face_record(Face::new(ShellId::from_index(0)))
-            .unwrap();
-        let v_cusp = target.add_vertex(Point3::ZERO).unwrap();
-        let mut solver_eus = None;
-        for branch in 0..branches {
-            let y = if branch == 0 { 1.0 } else { 2.0 };
-            let v_end = target.add_vertex(Vec3::new(0.0, y, 0.0)).unwrap();
-            let edge = target.add_edge(v_cusp, v_end).unwrap();
-            let mut pair = Vec::new();
-            for face in [f0, f1] {
-                let fu = target
-                    .add_faceuse_record(Faceuse {
-                        face: Some(face),
-                        ..Faceuse::default()
-                    })
-                    .unwrap();
-                let lu = target
-                    .add_loopuse_record(Loopuse {
-                        faceuse: Some(fu),
-                        ..Loopuse::default()
-                    })
-                    .unwrap();
-                let eu = target
-                    .add_edgeuse_record(Edgeuse {
-                        edge: Some(edge),
-                        owner: EdgeuseOwner::Loopuse(Some(lu)),
-                        ..Edgeuse::default()
-                    })
-                    .unwrap();
-                let vu = target
-                    .add_vertexuse_record(Vertexuse {
-                        vertex: Some(v_cusp),
-                        owner: VertexuseOwner::Edgeuse(Some(eu)),
-                        ..Vertexuse::default()
-                    })
-                    .unwrap();
-                target.vertex_mut(v_cusp).unwrap().vertexuses.push(vu);
-                target.edge_mut(edge).unwrap().edgeuses.push(eu);
-                pair.push(eu);
-            }
-            if solver_eus.is_none() {
-                solver_eus = Some([pair[0], pair[1]]);
-            }
-        }
-        if let Some(other_surface) = other_face_surface {
-            let mut face_rec = Face::new(ShellId::from_index(0));
-            face_rec.surface = Some(other_surface);
-            let f_other = target.add_face_record(face_rec).unwrap();
-            let v_side = target.add_vertex(Vec3::new(1.0, 0.0, 0.0)).unwrap();
-            let side_edge = target.add_edge(v_cusp, v_side).unwrap();
-            for face in [f0, f_other] {
-                let fu = target
-                    .add_faceuse_record(Faceuse {
-                        face: Some(face),
-                        ..Faceuse::default()
-                    })
-                    .unwrap();
-                let lu = target
-                    .add_loopuse_record(Loopuse {
-                        faceuse: Some(fu),
-                        ..Loopuse::default()
-                    })
-                    .unwrap();
-                let eu = target
-                    .add_edgeuse_record(Edgeuse {
-                        edge: Some(side_edge),
-                        owner: EdgeuseOwner::Loopuse(Some(lu)),
-                        ..Edgeuse::default()
-                    })
-                    .unwrap();
-                let vu = target
-                    .add_vertexuse_record(Vertexuse {
-                        vertex: Some(v_cusp),
-                        owner: VertexuseOwner::Edgeuse(Some(eu)),
-                        ..Vertexuse::default()
-                    })
-                    .unwrap();
-                target.vertex_mut(v_cusp).unwrap().vertexuses.push(vu);
-                target.edge_mut(side_edge).unwrap().edgeuses.push(eu);
-            }
-        }
-
-        let mut fillets = FilletBrep::new();
-        let fv_id = fillets.brep_mut().add_vertex(Point3::ZERO).unwrap();
-        let vu_tip = fillets
-            .brep_mut()
-            .add_vertexuse_record(Vertexuse {
-                vertex: Some(fv_id),
-                ..Vertexuse::default()
-            })
-            .unwrap();
-        let mut fv = FilletVertex::new(k, None);
-        fv.set_fillet_vertex_type(FilletVertexType::OnVertex);
-        fv.set_point_class(PointClassType::Vertex, Some(EntityRef::Vertex(v_cusp)));
-        fillets.insert_fillet_vertex(fv_id, fv);
-        let mut fvu = FilletVertexuse::new();
-        fvu.tsect_pnt_mut().point_type = IntersectionPointType::TangentPoint;
-        *fvu.tsect_pnt_mut().uv_pos_mut(SrfIndex::First) = Point2::new(0.0, 0.0);
-        fillets.insert_fillet_vertexuse(vu_tip, fvu);
-
-        let [a, b] = bases;
-        let mut fs = solver(k, &a, &b);
-        fs.solver.fsg = Some(FilletSurfaceGenerator::Linear);
-        let [eu0, eu1] = solver_eus.unwrap();
-        fs.solver.edgeuses = [Some(eu0), Some(eu1)];
-
-        let mut st = state(line(), [a, b]);
-        let mut regular = TsectPnt::new();
-        regular.point_type = IntersectionPointType::Crossing;
-        *regular.uv_pos_mut(SrfIndex::First) = Point2::new(0.6, 0.7);
-        let reg_ref = st.store.alloc(regular);
-        let tip_ref = TsRef::Vertexuse(vu_tip);
-        st.tsect_pnts = if tip_first {
-            vec![tip_ref, reg_ref]
-        } else {
-            vec![reg_ref, tip_ref]
-        };
-
-        let mut cx = Cx {
-            k,
-            target: &mut target,
-            fillets: &mut fillets,
-            solvers: GeometrySolvers::Indexed(&[]),
-            error_info: None,
-        };
-        c3_trace_start(&mut fs, &mut cx, &mut st).unwrap();
-        st.tsect_pnts[0] == reg_ref
-    }
-
-    #[test]
-    fn linear_on_vertex_tangent_point_starts_from_regular_end_only_for_multiple_branches() {
-        let k = Kernel::default();
-        for (branches, expect_regular_first) in [(1_usize, false), (2, true)] {
-            for tip_first in [true, false] {
-                let (a, b) = planes();
-                let regular_first = linear_on_vertex_starts_from_regular_case(
-                    &k,
-                    branches,
-                    [a, b],
-                    None,
-                    tip_first,
-                );
-                assert_eq!(
-                    regular_first, expect_regular_first,
-                    "branches={branches}, tip_first={tip_first}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn linear_on_vertex_tangent_point_starts_from_regular_end_only_for_transverse_clip_face() {
-        let k = Kernel::default();
-        let curved_a = || {
-            bilinear([
-                [0.0, 0.0, 0.0],
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [1.0, 1.0, 0.5],
-            ])
-        };
-        let curved_b = || {
-            bilinear([
-                [0.0, 0.0, 0.0],
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [1.0, 1.0, -0.5],
-            ])
-        };
-        assert!(!curved_a().is_planar(&k, 0.001).unwrap().is_planar);
-        assert!(!curved_b().is_planar(&k, 0.001).unwrap().is_planar);
-
-        for tip_first in [true, false] {
-            let (tangent_wall, transverse_clip) = analytic_planes();
-            // Single shared edge between two curved surfaces clipped by a transverse face
-            // starts from the regular end (`fillets/14283-chamfer-tangent-bore-edges`).
-            assert!(
-                linear_on_vertex_starts_from_regular_case(
-                    &k,
-                    1,
-                    [curved_a(), curved_b()],
-                    Some(transverse_clip),
-                    tip_first,
-                ),
-                "transverse clip face, tip_first={tip_first}"
-            );
-            // Single shared edge between two curved fillets meeting smoothly on a common
-            // tangent wall keeps cusp tracing (`chamfer_chain_ending_at_single_branch_tangent_cusp`).
-            assert!(
-                !linear_on_vertex_starts_from_regular_case(
-                    &k,
-                    1,
-                    [curved_a(), curved_b()],
-                    Some(tangent_wall),
-                    tip_first,
-                ),
-                "tangent wall face, tip_first={tip_first}"
-            );
-        }
     }
 }
 
