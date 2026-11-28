@@ -911,6 +911,109 @@ fn a_ray_passing_a_surface_less_than_its_bound_deep_decides_nothing() {
     }
 }
 
+/// The patch z = 0.0075 (x⁴ − 1) over x in [-2, 2], y in [-1, 1]: a quartic Bézier in x (its
+/// control heights 0.0075 (16 (−1)^i − 1), the blossom of (4u − 2)⁴ at 0 and 1), linear in y.
+fn quartic_dip() -> Brep {
+    let z = |i: usize| 0.0075 * (if i % 2 == 0 { 16. } else { -16. } - 1.);
+    let row = |y: f64| -> Vec<[f64; 3]> {
+        [-2., -1., 0., 1., 2.]
+            .iter()
+            .enumerate()
+            .map(|(i, x)| [*x, y, z(i)])
+            .collect()
+    };
+    let knots = vec![0., 0., 0., 0., 0., 1., 1., 1., 1., 1.];
+    let (near, far) = (row(-1.), row(1.));
+    let p = [near[0], near[4], far[4], far[0]];
+    let edges = vec![
+        Edge {
+            vertices: [0, 1],
+            curve: Curve::Spline {
+                knots: knots.clone(),
+                points: near.clone(),
+            },
+        },
+        Edge {
+            vertices: [1, 2],
+            curve: Curve::Line {
+                start: p[1],
+                end: p[2],
+            },
+        },
+        Edge {
+            vertices: [2, 3],
+            curve: Curve::Spline {
+                knots: knots.clone(),
+                points: far.iter().rev().copied().collect(),
+            },
+        },
+        Edge {
+            vertices: [3, 0],
+            curve: Curve::Line {
+                start: p[3],
+                end: p[0],
+            },
+        },
+    ];
+    let face = Face {
+        loops: vec![(0..4).map(|e| uses(e, true)).collect()],
+        surface: Surface::Spline {
+            u_knots: knots,
+            v_knots: vec![0., 0., 1., 1.],
+            points: near.iter().zip(&far).map(|(a, b)| vec![*a, *b]).collect(),
+        },
+        forward: true,
+    };
+    Brep {
+        shells: vec![Shell {
+            vertices: p.to_vec(),
+            edges,
+            faces: vec![face],
+        }],
+    }
+}
+
+/// A ray that passes a freeform surface less than ε deep decides nothing, whatever the surface's
+/// shape between its crossings: seen along −x, the edge x = −3, z = 0, y in [-0.5, 0.5] (edge 7
+/// of a box) is behind [`quartic_dip`], whose z = 0 crossings at x = ±1 are 2 apart and which
+/// dips only 0.0075 below the ray between them. With ε = 0.01 the face may be z + 0.01, above
+/// z = 0 everywhere, and miss the ray: uncertain. With ε = 0.005 every face within it still dips
+/// 0.0025 below z = 0 and crosses: hidden, as at ε = 0.
+#[test]
+fn a_ray_passing_a_freeform_surface_less_than_its_bound_deep_decides_nothing() {
+    let view = View::new(Vec3::new(-1., 0., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let opts = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    for (eps, want) in [
+        (0.01, Visibility::Uncertain),
+        (0.005, Visibility::Hidden),
+        (0., Visibility::Hidden),
+    ] {
+        let back = prepare(&cuboid([-4., -0.5, -1.], [-3., 0.5, 0.]), &opts).unwrap();
+        let dip = super::prepare(&bounded(&quartic_dip(), |_| eps), &opts).unwrap();
+        let d = hidden_lines(
+            &[back, dip],
+            &[identity(0, [0.; 3]), identity(1, [0.; 3])],
+            &view,
+            &opts,
+            &never,
+        )
+        .unwrap();
+        // Edge 7 joins corners 5 (-3, -0.5, 0) and 7 (-3, 0.5, 0).
+        let got: Vec<Visibility> = edge_line(&d, 0, 7)
+            .pieces
+            .iter()
+            .map(|p| p.visibility)
+            .collect();
+        assert!(
+            !got.is_empty() && got.iter().all(|v| *v == want),
+            "ε {eps}: {got:?}"
+        );
+    }
+}
+
 /// A curve on a surface within `bound` of its face: an exact one is bounded by it, a bounded or
 /// sampled one grows by it, and nothing changes at 0.
 #[test]
