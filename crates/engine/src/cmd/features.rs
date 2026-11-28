@@ -208,7 +208,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "corner?: rolling|g2 (rolling, the default: the corners where three blended edges meet are pieces of the rolling ball's sphere, tangent to each blend; a curvature round's corners are always g2 patches, between its own sections; g2: each corner where three or more rounded edges meet, and every edge there is rounded, is set back (1.5 × the radius along each edge unless `setbacks` names it) and filled with a patch meeting the rounds and the faces round it to the second order (curvature-continuous seams, clear of the points where a round's section ends on a face), constant-radius exact fillets only, refused where it cannot be built); ",
             "setbacks?: [{vertex: [x,y,z], distance: expr}, …] (corner setbacks: the corner at the vertex nearest `vertex`, where every edge meeting it is rounded, starts its patch `distance` along each of those edges from the vertex, past where the rounds would meet (past the radius at a square corner), so the rounds blend through a larger patch; one distance for all of a corner's edges; constant-radius exact fillets only; with `corner: g2`, the G2 patch's corners); ",
             "turn?: mitre|swept (where two rounds turn round a sharp, straight, convex side edge square to both on a plane, such as the rounds along a boss's base at its upright edges: mitre, the default, runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus; swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal or the side edge is concave, curved or tangent); ",
-            "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
+            "fit?: exact|reduce|taper|keep_edge (keep_edge: a concave edge whose flat wall is lower than the radius is rounded by a round tangent to the floor only, ending on the wall's top edge, so the top face and its edge stay as they are; the wall needs a straight top edge parallel to the edge and each end square to the edge or an upright face bounding the floor, such as a ring's cylinder; every other edge is rounded as usual; constant radius only; exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
         )),
     CommandSpec::new("solid.chamfer", "Chamfer", crate::checked!("solid.chamfer", chamfer)).begins_edit()
         .at("SOLID", "MODIFY")
@@ -261,6 +261,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names] | components: [names]; ",
+            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
             "dir1: [x,y,z]; ",
             "count1; ",
             "spacing1; ",
@@ -284,6 +285,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names] | components: [names]; ",
+            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
             "axis: X|Y|Z | construction axis name (followed when edited) | {origin, dir} (origin coordinates may be length expressions; the pattern follows them) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); ",
             "count; ",
             "angle? (default 360 deg; partial arcs include both ends); ",
@@ -298,6 +300,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names]; ",
+            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
             "path_sketch: sketch; ",
             "path: [curve ids in order]; ",
             "path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves, starting at the chain's end nearest the first point, or a closed chain at its point nearest the first point); ",
@@ -398,7 +401,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "single_face_selection?: bool (default false; true requires exactly one entry in faces and keeps single-face replacement when editing); ",
             "shared options apply to every face, automatic size fits each independently; ",
             "cosmetic replies include threads for faces and retain thread as the first; ",
-            "form?: metric|unified|trapezoidal|acme|buttress|buttress_asme|bspp|rp|bspt|npt|custom (default: the one `designation` names, else metric; square is refused: no current standard defines it); ",
+            "form?: metric|unified|trapezoidal|acme|buttress|buttress_asme|bspp|rp|bspt|npt (default: the one `designation` names, else metric; square is refused: no current standard defines it); ",
             "designation?: the size, as its standard writes it: metric \"M8\", \"M8x1\", \"M16xPh3P1.5\" (ISO 68-1, ISO 261, ISO 965-1), optionally then an ISO 965-1 tolerance class after a hyphen, \"M8-6g\", \"M8x1-6H\", \"M10x1.25-5g6g\" (e, f, g or h on a shaft, G or H in a hole; kept in the callout, refused on the wrong side, changes no geometry); ",
             "unified \"1/4-20 UNC-2A\", \"#10-32 UNF\" (ASME B1.1, 60 degrees; <size>-<TPI> UNC|UNF|UNEF|UN, optional -1A/-2A/-3A external or -1B/-2B/-3B internal, class retained; size #0..#12 or fractional/decimal inches, major from size, pitch exactly 25.4/TPI; automatic unified uses nearest catalogued UNC, default automatic remains metric); ",
             "trapezoidal \"Tr20x4\", \"Tr40x14(P7)\" (ISO 2904, ISO 2903); ",
@@ -2001,6 +2004,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         symmetric_offset,
         through_all,
         second_follows_first: false,
+        through_all_to_corner: through_all,
         taper,
         taper2,
         corner,
@@ -3031,10 +3035,11 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some("exact") => solidcraft_doc::FilletFit::Exact,
         Some("reduce") => solidcraft_doc::FilletFit::Reduce,
         Some("taper") => solidcraft_doc::FilletFit::Taper,
-        Some(o) => return Err(bad(cmd, format!("unknown fit `{o}` (exact, reduce or taper)"))),
+        Some("keep_edge") => solidcraft_doc::FilletFit::KeepEdge,
+        Some(o) => return Err(bad(cmd, format!("unknown fit `{o}` (exact, reduce, taper or keep_edge)"))),
     };
     if !fit.is_exact() && !style.is_constant() {
-        return Err(bad(cmd, "`fit: reduce` and `fit: taper` take a constant radius"));
+        return Err(bad(cmd, "`fit: reduce`, `fit: taper` and `fit: keep_edge` take a constant radius"));
     }
     // What fills the corners where three blended edges meet.
     let corner = match str_(p, "corner").map(str::to_ascii_lowercase).as_deref() {
@@ -3750,6 +3755,86 @@ pub(crate) fn axis_line_object(o: &Value) -> std::result::Result<(Vec3, Vec3), &
     Ok((origin, dir))
 }
 
+/// A mirror plane given by name is read where its plane is (a construction plane in its own
+/// component's frame, an origin plane in the active component's), not in the frame of the
+/// features it mirrors: put it into `target`, the frame the mirror is authored in, as an
+/// explicit plane when the two frames differ.
+fn mirror_plane_into(s: &Session, kind: &mut FeatureKind, target: &solidcraft_doc::Mat) {
+    use solidcraft_doc::PlaneRef;
+    let FeatureKind::Mirror { plane, .. } = kind else { return };
+    let (source, found) = match &*plane {
+        PlaneRef::Construction { feature, placement: None } => {
+            let Some(f) = s.doc.feature(feature.0) else { return };
+            let source =
+                if f.component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(f.component) };
+            let state = s.model.state();
+            let found = state.construct.iter().find(|c| c.feature == f.id).and_then(|c| match &c.geom {
+                solidcraft_doc::construct::ConstructGeom::Plane(p) => Some(*p),
+                _ => None,
+            });
+            (source, found)
+        }
+        PlaneRef::Origin { name } => (s.active_component_frame(), solidcore_record::Plane::named(name)),
+        _ => return,
+    };
+    let alike = |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
+    if alike(&source, target) {
+        return;
+    }
+    let local = found.and_then(|p| {
+        let inverse = solidcraft_doc::mat_inverse(target)?;
+        solidcraft_doc::map_plane(&inverse, &solidcraft_doc::map_plane(&source, &p)?)
+    });
+    if let Some(local) = local {
+        *plane = PlaneRef::Custom { plane: local };
+    }
+}
+
+/// Add a mirror or pattern of `features`, in the component those features belong to. Its
+/// geometry replays theirs in that component's own frame, so the plane, axis and directions have
+/// to be in that frame too: a copy made from a placed component's features in another component
+/// (the root, say) would otherwise build local geometry about a world plane or axis.
+/// `kind` is in the world, or in the active component's frame when `frames` mapped it. Features
+/// of two components are refused.
+fn add_copy_of_features(s: &mut Session, p: &Value, mut kind: FeatureKind, features: &[solidcraft_doc::FeatureId], cmd: &str) -> Result<Value> {
+    let mut owners: Vec<u64> = features.iter().filter_map(|f| s.doc.feature(f.0)).map(|f| f.component).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    let owner = match owners.as_slice() {
+        [] => s.active_component,
+        [one] => *one,
+        // Features of several components keep the replay's own mapping, as before.
+        _ => return add_feature(s, p, kind),
+    };
+    if !crate::frames::placed(s) {
+        return add_feature(s, p, kind);
+    }
+    if owner == s.active_component {
+        // Authored in the active component's frame, where `frames` leaves a named plane as it is.
+        let target = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
+        mirror_plane_into(s, &mut kind, &target);
+        return add_feature(s, p, kind);
+    }
+    // Only features that make bodies of their own are copied in their component's frame. A join,
+    // cut or round acts on bodies that may belong to other components, which replay maps itself.
+    let own_bodies = features.iter().all(|f| s.model.state().bodies.iter().any(|b| b.feature == f.0));
+    if !own_bodies {
+        return add_feature(s, p, kind);
+    }
+    let owner_frame = s.placed_document().component_transform(owner);
+    let to_owner = solidcraft_doc::mat_inverse(&owner_frame)
+        .ok_or_else(|| bad(cmd, "the component holding the features to copy is in a singular frame, so the copy cannot be placed"))?;
+    // From the frame the kind is in to the owner's.
+    let from = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
+    kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
+    mirror_plane_into(s, &mut kind, &owner_frame);
+    let saved = (s.active_component, s.active_occurrence_path.take());
+    s.active_component = owner;
+    let reply = add_feature_in(s, p, kind, false);
+    (s.active_component, s.active_occurrence_path) = saved;
+    reply
+}
+
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116). Path
 /// occurrences stay one-shot beside the picked placement (main).
@@ -3769,21 +3854,31 @@ fn finish_pattern(
     if join && !(comps.is_empty() && paths.is_empty()) {
         return Err(bad("pattern", "`join` joins bodies: a pattern of components places occurrences, which are not joined"));
     }
+    let body_name_template = match p.get("body_name_template") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(template)) if !template.trim().is_empty() => Some(template.clone()),
+        Some(_) => return Err(bad("pattern", "body_name_template must be a nonempty string")),
+    };
+    if body_name_template.is_some() && (bodies.is_empty() || !comps.is_empty() || !paths.is_empty() || join) {
+        return Err(bad("pattern", "body_name_template requires separate body copies (join: false)"));
+    }
+    if body_name_template.is_some() && p.get("body_names").is_some_and(|v| !v.is_null()) {
+        return Err(bad("pattern", "give either body_names or body_name_template, not both"));
+    }
     if comps.is_empty() && paths.is_empty() {
         let copied = bodies.clone();
-        let mut reply = add_feature(
-            s,
-            p,
-            FeatureKind::Pattern {
-                features,
-                pattern,
-                bodies: bodies.into_iter().map(BodyName).collect(),
-                placements,
-                components: Vec::new(),
-                occurrences: Vec::new(),
-                join,
-            },
-        )?;
+        let sources = features.clone();
+        let kind = FeatureKind::Pattern {
+            body_name_template,
+            features,
+            pattern,
+            bodies: bodies.into_iter().map(BodyName).collect(),
+            placements,
+            components: Vec::new(),
+            occurrences: Vec::new(),
+            join,
+        };
+        let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern")?;
         // The pattern is added either way: when it made no copies (the feature failed to
         // evaluate) or an uneven number of them, there is nothing to tell the copies apart by
         // and they keep no look, as before. (Appearance copy from main.)
@@ -3816,7 +3911,16 @@ fn finish_pattern(
         let mut reply = add_feature(
             s,
             p,
-            FeatureKind::Pattern { features, pattern, bodies: Vec::new(), placements: Vec::new(), components, occurrences: Vec::new(), join: false },
+            FeatureKind::Pattern {
+                body_name_template: None,
+                features,
+                pattern,
+                bodies: Vec::new(),
+                placements: Vec::new(),
+                components,
+                occurrences: Vec::new(),
+                join: false,
+            },
         )?;
         let made = s
             .doc
@@ -4166,8 +4270,9 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         resolve_explicit_placements(s, bodies, explicit_placements, cmd)?
     };
-    let mut reply =
-        add_feature(s, p, FeatureKind::Mirror { features, plane, bodies: bodies.iter().cloned().map(BodyName).collect(), combine, placements })?;
+    let sources = features.clone();
+    let kind = FeatureKind::Mirror { features, plane, bodies: bodies.iter().cloned().map(BodyName).collect(), combine, placements };
+    let mut reply = add_copy_of_features(s, p, kind, &sources, cmd)?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
         copies_keep_looks(s, &reply, &bodies)?;
@@ -5241,6 +5346,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => None,
     };
     let thread = str_(p, "thread").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let evaluated_thread = thread.as_deref().map(|t| s.doc.eval_thread_designation(t, &s.doc.param_values().0));
     let hand = match str_(p, "hand") {
         None | Some("right") => solidcraft_doc::thread_forms::ThreadHand::Right,
         Some("left") => solidcraft_doc::thread_forms::ThreadHand::Left,
@@ -5249,7 +5355,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if thread.is_none() && hand != solidcraft_doc::thread_forms::ThreadHand::Right {
         return Err(bad(cmd, "`hand` needs `thread` (a tapped hole)"));
     }
-    if let Some(t) = &thread
+    if let Some(t) = &evaluated_thread
         && solidcraft_doc::parse_tapped_thread(t).is_none()
     {
         return Err(bad(
@@ -5261,7 +5367,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     }
     // The tolerance class the thread's standard gives (#16336): checked here, saved as written.
     let thread_class = str_(p, "thread_class").map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
-    match (&thread_class, thread.as_deref().and_then(solidcraft_doc::parse_tapped_thread)) {
+    match (&thread_class, evaluated_thread.as_deref().and_then(solidcraft_doc::parse_tapped_thread)) {
         (None, _) => {}
         (Some(_), None) => return Err(bad(cmd, "`thread_class` needs `thread` (a tapped hole)")),
         (Some(class), Some(tapped)) => tapped.check_class(class).map_err(|e| bad(cmd, e))?,
@@ -5378,7 +5484,10 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if matches!(p.get("diameter"), Some(Value::Number(_))) && expr(p, "diameter").is_none() {
         return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
     }
-    let diameter = match (expr(p, "diameter"), &thread, str_(p, "clearance")) {
+    let auto_thread_diameter = expr(p, "diameter").is_none()
+        && str_(p, "clearance").is_none()
+        && thread.as_deref().is_some_and(|t| solidcraft_doc::parse_tapped_thread(t).is_none());
+    let diameter = match (expr(p, "diameter"), &evaluated_thread, str_(p, "clearance")) {
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
@@ -5398,7 +5507,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
     // A tapped hole drilled to another size than the tap maker's: from the thread's minor
     // diameter to 5% over that drill.
-    if let (Some(t), Some(_)) = (&thread, expr(p, "diameter"))
+    if let (Some(t), Some(_)) = (&evaluated_thread, expr(p, "diameter"))
         && let Some(size) = solidcraft_doc::parse_tapped_thread(t)
     {
         let given = s.doc.eval(&diameter, Kind::Length).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
@@ -5531,6 +5640,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             to: to.map(FacePick),
             references,
             old_surface_start,
+            auto_thread_diameter,
             hardware,
         },
     )
@@ -6205,6 +6315,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     }
     use solidcraft_doc::thread_forms::{SteepFlank, ThreadForm, ThreadHand, ThreadTip};
     let designation = str_(p, "designation").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let evaluated_designation = designation.as_deref().map(|text| s.doc.eval_thread_designation(text, &s.doc.param_values().0));
     // Resolve and store the form at creation or redefinition, including an inferred Unified
     // designation. Evaluation must not reinterpret an older Thread that saved no form.
     let form = match str_(p, "form") {
@@ -6216,7 +6327,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
                 ),
             )
         })?,
-        None => designation.as_deref().and_then(ThreadForm::of_designation).unwrap_or_default(),
+        None => evaluated_designation.as_deref().and_then(ThreadForm::of_designation).unwrap_or_default(),
     };
     if let Some(why) = form.refused() {
         return Err(bad(cmd, why));
@@ -6225,7 +6336,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => 1,
         Some(v) => v.as_u64().filter(|n| (1..=8).contains(n)).ok_or_else(|| bad(cmd, "`starts` must be a whole number from 1 to 8"))? as u32,
     };
-    if let Some(t) = &designation {
+    if let Some(t) = &evaluated_designation {
         form.parse(t, starts).map_err(|e| bad(cmd, e))?;
     }
     let hand = match str_(p, "hand") {

@@ -1751,7 +1751,7 @@ impl Dialog {
         d.sync_thread(s);
         d.sync_material(s);
         d.advance();
-        // As-built opens on Components until they hold two components (#21842).
+        // As-built opens on Components until they hold exactly two components (#21842, #23704).
         if crate::dialogs_assembly::as_built_wants_components(s, &d) {
             d.active = 0;
         }
@@ -7458,7 +7458,15 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
 /// A wrapped Emboss edit keeps its profile guide in the saved author occurrence.
 /// An invalid saved context must not draw the guide at a different occurrence.
 pub(crate) fn emboss_profile_plane(app: &SolveApp, sketch: u64) -> Result<Option<solidcore_record::Plane>, String> {
-    let Some(dialog) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Emboss { .. })) else { return Ok(None) };
+    let Some(dialog) = app.dialog.as_ref() else { return Ok(None) };
+    emboss_plane_of(app, dialog, sketch)
+}
+
+/// [`emboss_profile_plane`] for `dialog`, which a placement handle's drag has taken out of the app.
+pub(crate) fn emboss_plane_of(app: &SolveApp, dialog: &Dialog, sketch: u64) -> Result<Option<solidcore_record::Plane>, String> {
+    if !matches!(dialog.kind, Kind::Emboss { .. }) {
+        return Ok(None);
+    }
     let Some((feature, _)) = dialog.editing else { return Ok(None) };
     let Some(feature) = app.session.doc.feature(feature) else { return Err("the edited feature is missing".into()) };
     let FeatureKind::Emboss { sketch: source, face: Some(face), .. } = &feature.kind else { return Ok(None) };
@@ -8625,8 +8633,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     if let Some(error) = opts.custom_thread.as_ref().and_then(|draft| draft.error.as_ref()) {
                         return Err(error.clone());
                     }
-                    solidcraft_engine::doc::parse_tapped_thread(&opts.thread)
-                        .ok_or("select a valid metric or catalogued UNC/UNF, G, Rp, Rc or NPT thread size")?;
+                    crate::dialogs_thread::tapped_size(&s.doc, &opts.thread)?;
                     params["thread"] = json!(opts.thread.trim());
                     if !opts.thread_full_depth {
                         params["thread_depth"] = json!(opts.thread_depth.trim());
@@ -10188,6 +10195,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     FilletFit::Exact => None,
                     FilletFit::Reduce => Some("reduce"),
                     FilletFit::Taper => Some("taper"),
+                    FilletFit::KeepEdge => Some("keep_edge"),
                 };
                 if let Some(mode) = mode {
                     d.extra.insert("fit".into(), json!(mode));
@@ -10336,6 +10344,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             // Not in the Hole window yet: an edit keeps it (`timeline.redefine`).
             thread_class: _,
             old_surface_start: _,
+            auto_thread_diameter,
             // A hole with hardware is edited in the Hardware window (above).
             hardware: _,
         } => {
@@ -10352,11 +10361,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     opts.hand = *hand;
                     opts.modeled = *modeled;
                     opts.ease_out = crate::dialogs_thread::Ease::of(ease_out);
-                    // A saved drill other than the tap maker's for the size stays the hole's
-                    // (an older design's d - P metric drill among them).
-                    let saved = s.doc.eval(diameter, ValueKind::Length).ok();
-                    let tabulated = solidcraft_engine::doc::parse_tapped_thread(th).map(|t| t.tap_drill);
-                    if saved.zip(tabulated).is_none_or(|(a, b)| (a - b).abs() > 1e-9) {
+                    // Automatic drills follow the evaluated size on rebuild. Explicit drills
+                    // stay explicit, even when they equal the table's current value.
+                    if !auto_thread_diameter {
                         opts.drill = Some(diameter.to_string());
                     }
                 }

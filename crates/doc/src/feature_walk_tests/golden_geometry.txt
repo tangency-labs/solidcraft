@@ -2,6 +2,8 @@ newer_file_feature
 frame_end_cap
   moves: ends[0].plane.axis_dir[0], ends[0].plane.axis_dir[1], ends[0].plane.axis_origin[0], ends[0].plane.axis_origin[1], ends[0].plane.axis_origin[2]
 frame_member_turn
+form
+  moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
 dogbone
   moves: along[0], along[2], edges[0][0], edges[0][1], edges[0][2], faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
@@ -229,6 +231,12 @@ surface_offset
   face points: [0, 0, 0]
 surface_midsurface
   moves: faces[0][0], faces[0][1], faces[0][2], faces[1][0], faces[1][1], faces[1][2]
+  face points: [0, 0, 0], [0, 0, 0]
+surface_fillet
+  moves: a.point[0], a.point[1], a.point[2], b.point[0], b.point[1], b.point[2]
+  face points: [0, 0, 0], [0, 0, 0]
+surface_chamfer
+  moves: a.point[0], a.point[1], a.point[2], b.point[0], b.point[1], b.point[2]
   face points: [0, 0, 0], [0, 0, 0]
 surface_blend
   moves: align[0][0], align[0][1], align[0][2], align[1][0], align[1][1], align[1][2], from.edges[0][0], from.edges[0][1], from.edges[0][2], seam[0][0], seam[0][1], seam[0][2], seam[1][0], seam[1][1], seam[1][2], to.edges[0][0], to.edges[0][1], to.edges[0][2]

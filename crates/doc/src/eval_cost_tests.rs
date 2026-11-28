@@ -2673,6 +2673,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2732,6 +2733,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2772,6 +2774,122 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
     let body = &result.state.body("Part").unwrap().body;
     assert!(!super::checked_thread_output(body), "the pattern's receipt ends with its scope");
     kernel::check_kept(body).unwrap();
+}
+
+/// Different points on the same cylindrical interval create just one marking.
+fn tapped_plate() -> Document {
+    let mut doc = Document::new("tapped plate");
+    block(&mut doc, "Plate", Vec3::ZERO, [90.0, 30.0, 10.0]);
+    doc
+}
+
+/// Centres of the seed and its three +X copies on the top face.
+fn tapped_spots() -> [Vec3; 4] {
+    [10.0, 30.0, 50.0, 70.0].map(|x| Vec3::new(x, 10.0, 10.0))
+}
+
+/// An M8 hole at `at`, drilled 8 mm deep with the metric tap drill. `modelled` cuts the groove
+/// (thread depth 6 mm); otherwise the hole is the same drill with no thread.
+fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
+    let diameter = crate::metric_tap_drill(8.0, 1.25).to_string();
+    FeatureKind::Hole {
+        position: FacePick(at),
+        at: None,
+        direction: crate::dir_expr(-Vec3::Z),
+        diameter: diameter.into(),
+        depth: Some("8".into()),
+        hole: HoleKind::default(),
+        points: None,
+        auto_thread_diameter: false,
+        thread: modelled.then(|| "M8".into()),
+        thread_depth: modelled.then(|| "6".into()),
+        hand: crate::thread_forms::ThreadHand::Right,
+        thread_class: None,
+        modeled: modelled,
+        ease_out: None,
+        to: None,
+        references: Vec::new(),
+        old_surface_start: false,
+        hardware: None,
+    }
+}
+
+/// Rectangular pattern of `feature` only: +X, four instances, 20 mm apart.
+fn pattern_along_x(feature: u64) -> FeatureKind {
+    FeatureKind::Pattern {
+        body_name_template: None,
+        features: vec![FeatureId(feature)],
+        pattern: PatternKind::Rectangular {
+            dir1: Dir(Vec3::X),
+            count1: "4".into(),
+            spacing1: "20".into(),
+            dir2: None,
+            count2: None,
+            spacing2: None,
+            alignment: solidcraft_sketch::PatternAlignment::Right,
+            alignment2: Default::default(),
+            reversed: false,
+            reversed2: false,
+            distance1: Default::default(),
+            distance2: Default::default(),
+            extent1: None,
+            extent2: None,
+            copy_at_end1: false,
+            copy_at_end2: false,
+            spacing_list1: Vec::new(),
+            spacing_list2: Vec::new(),
+        },
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: Vec::new(),
+        occurrences: Vec::new(),
+        join: false,
+    }
+}
+
+fn built(doc: &Document) -> Model {
+    let mut model = Model::new();
+    model.evaluate(doc);
+    assert!(model.results.iter().all(|result| result.error.is_none()), "{:?}", model.results);
+    model
+}
+
+/// Every modelled copy of a tapped hole on one plate shares one thread boolean.
+#[test]
+fn a_pattern_of_modelled_tapped_holes_cuts_each_body_once() {
+    let mut doc = tapped_plate();
+    let hole = doc.add_feature(m8_hole(Vec3::new(10.0, 10.0, 10.0), true), None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_eq!(model.result(hole).unwrap().error, None);
+    let pattern = doc.add_feature(pattern_along_x(hole), None).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert_eq!(model.result(pattern).unwrap().error, None);
+    let grooved = volume(&model, "Plate");
+    let mut plain = tapped_plate();
+    for at in tapped_spots() {
+        plain.add_feature(m8_hole(at, false), None).unwrap();
+    }
+    let plain = volume(&built(&plain), "Plate");
+    assert!(plain - grooved >= 1.0, "grooves remove material the plain bores do not: plain {plain}, grooved {grooved}");
+    assert_eq!(work.thread_cuts, 1, "every copy on one body shares one cut, got {}", work.thread_cuts);
+}
+
+/// The patterned plate matches four separate modelled holes at the same spots.
+#[test]
+fn a_pattern_of_modelled_tapped_holes_matches_separate_holes() {
+    let mut patterned = tapped_plate();
+    let hole = patterned.add_feature(m8_hole(Vec3::new(10.0, 10.0, 10.0), true), None).unwrap();
+    patterned.add_feature(pattern_along_x(hole), None).unwrap();
+    let patterned = built(&patterned);
+    let mut separate = tapped_plate();
+    for at in tapped_spots() {
+        separate.add_feature(m8_hole(at, true), None).unwrap();
+    }
+    let separate = built(&separate);
+    let (patterned_volume, separate_volume) = (volume(&patterned, "Plate"), volume(&separate, "Plate"));
+    let scale = patterned_volume.abs().max(separate_volume.abs());
+    assert!((patterned_volume - separate_volume).abs() < 1e-6 * scale, "{patterned_volume} vs {separate_volume}");
 }
 
 /// Different points on the same cylindrical interval create just one marking.
@@ -3241,6 +3359,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        auto_thread_diameter: false,
         hardware: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -3386,6 +3505,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        auto_thread_diameter: false,
         hardware: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -3472,6 +3592,7 @@ fn a_flange_lays_its_sheet_out_once() {
         height_from: None,
         bend_relief_shape: None,
         corners: Vec::new(),
+        offset: None,
     };
     for p in [Vec3::new(75.0, 0.0, 2.5), Vec3::new(75.0, 100.0, 2.5), Vec3::new(0.0, 50.0, 2.5), Vec3::new(150.0, 50.0, 2.5)] {
         // The pick is named as the engine names it, on the model as it is.
@@ -4355,6 +4476,58 @@ fn a_hole_whose_run_on_column_cannot_be_built_keeps_its_run_on() {
     let (top, near) = super::hole_run_on(&state, &Plane::XY, 3.0, 1.0);
     assert!((top - 0.25).abs() < 1e-6, "top {top}");
     assert!(near.is_empty());
+}
+
+#[test]
+fn form_face_names_use_the_author_frame_and_only_the_named_support_body() {
+    for placed in [false, true] {
+        let mut doc = Document::new("Form support naming");
+        let author = if placed {
+            let component = doc.add_component(Some("Author"), 0).unwrap();
+            place(&mut doc, component, rigid(Vec3::new(80.0, 20.0, 5.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2));
+            component
+        } else {
+            0
+        };
+        let mut state = ModelState::default();
+        let support = kernel::box_solid(Vec3::new(78.0, 17.0, 0.0), Vec3::new(88.0, 27.0, 2.0)).unwrap();
+        state.bodies.push(ModelBody::new("Support".into(), support, 100));
+        let framed = crate::eval::state_in_frame(&doc, &state, author).unwrap();
+        let body = framed.body("Support").unwrap();
+        let top = (0..body.body.face_count()).find(|&i| body.body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        let (profile, cage) = forms::Profile::seed(body, top, [2, 2], 0).unwrap();
+        let forms::SupportRef::Face { name, .. } = &profile.source else {
+            panic!("face support");
+        };
+        let expected = name.clone();
+        let distractor = ModelBody::new("Flush unrelated".into(), body.body.clone(), 200);
+        drop(framed);
+        doc.body_components.insert("Flush unrelated".into(), author);
+        state.bodies.insert(0, distractor);
+        let kind = FeatureKind::Form {
+            definition: Box::new(forms::Definition {
+                cage,
+                parameters: Default::default(),
+                profile: Some(Box::new(profile)),
+                imported: None,
+                pipe: None,
+                matching: None,
+                placement: Default::default(),
+                symmetry: None,
+                hierarchy: None,
+            }),
+            tolerance: "0.01 mm".into(),
+            operation: Operation::NewBody,
+            targets: vec![],
+        };
+        assert_eq!(face_point_names(&doc, &state, &kind, author).unwrap(), vec![expected]);
+        state.bodies.retain(|body| body.name != "Support");
+        assert_eq!(
+            face_point_names(&doc, &state, &kind, author).unwrap(),
+            vec![String::new()],
+            "a missing support must not fall through to the flush body"
+        );
+    }
 }
 
 /// A cover can shorten the run-on below a nearer piece. The hole still checks whether its
@@ -5894,6 +6067,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
     let pattern_b = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(thread_b)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -6129,6 +6303,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
     let pat_c = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(cut_c)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -6252,6 +6427,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         (sk, id)
     };
     let rect_pattern = |src: u64| FeatureKind::Pattern {
+        body_name_template: None,
         features: vec![FeatureId(src)],
         pattern: PatternKind::Rectangular {
             dir1: Dir(Vec3::Y),

@@ -3,6 +3,8 @@ frame_end_cap
   remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
 frame_member_turn
   remap_refs: member.feature
+form
+  remap_bodies: targets[0]
 dogbone
   remap_bodies: body
 frame_gusset
@@ -247,6 +249,10 @@ surface_offset
   remap_bodies: body
 surface_midsurface
   remap_bodies: body
+surface_fillet
+  remap_bodies: a.body, b.body
+surface_chamfer
+  remap_bodies: a.body, b.body
 surface_blend
   remap_bodies: from.body
 surface_boundary
