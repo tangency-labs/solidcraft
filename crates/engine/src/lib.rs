@@ -4434,8 +4434,6 @@ impl Session {
         } else {
             source.clone()
         };
-        // The parameters the design gained while the editor was open (#9223).
-        let gained = self.doc.params.get(pinned..).unwrap_or_default();
         for snapshot in self.undo.iter_mut().chain(&mut self.redo) {
             // The editor's own document, by pointer: a step the editor session recorded holds
             // it. A step the user made before the editor opened holds another document with the
@@ -4443,8 +4441,10 @@ impl Session {
             let editor_rollback = Arc::ptr_eq(&snapshot.doc, source)
                 // A step taken after the design gained a parameter holds it: no step the user
                 // made before the editor opened can hold a parameter the design did not have
-                // yet.
-                || (holds_gained_parameter(&snapshot.doc, pinned, gained) && is_editor_rollback(&snapshot.doc, &rolled));
+                // yet. The step's own parameters are what counts: a redo step is a snapshot
+                // taken before an undo, so it holds the parameters the design had then, which
+                // the undo can take away again (#9223).
+                || (holds_gained_parameter(&snapshot.doc, pinned) && is_editor_rollback(&snapshot.doc, &rolled));
             if editor_rollback {
                 snapshot.doc = restored_editor_document(original, &snapshot.doc);
             }
@@ -5083,11 +5083,13 @@ fn is_editor_rollback(document: &Arc<Document>, rolled: &Arc<Document>) -> bool 
     design == **rolled
 }
 
-/// Whether the design holds a parameter the editor's design did not have: the design gained it
-/// while the editor was open (#9223), and only a step the editor session recorded can hold one.
-fn holds_gained_parameter(document: &Arc<Document>, pinned: usize, gained: &[solidcraft_doc::Param]) -> bool {
-    let Some(extra) = document.params.get(pinned..) else { return false };
-    !extra.is_empty() && gained.starts_with(extra)
+/// Whether the step holds a parameter the design did not have when the editor was opened: the
+/// design gained it while the editor was open (#9223), and only a step the editor session
+/// recorded can hold one. The step's own parameters are what counts, not the design's live ones:
+/// an undo can take a parameter away again, and the step that holds it was still taken while the
+/// editor was open.
+fn holds_gained_parameter(document: &Arc<Document>, pinned: usize) -> bool {
+    document.params.get(pinned..).is_some_and(|extra| !extra.is_empty())
 }
 
 /// The design a step of the editor's history is restored to: the design as it was when the
