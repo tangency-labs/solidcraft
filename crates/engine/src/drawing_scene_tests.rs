@@ -226,7 +226,7 @@ fn bytes(scene: &Scene) -> String {
 
 /// `record`'s title block text with no cells, in the built-in font: its labels only.
 fn labels(record: &Sheet) -> Set {
-    block_text(record, &Lettering { units: String::new(), language: String::new(), font: String::new() }, &[], true).unwrap().0
+    block_text(record, &Lettering { units: String::new(), language: String::new(), font: String::new(), ends: Vec::new() }, &[], true).unwrap().0
 }
 
 /// `group` without its text: a title block's lines and symbol, as its layout draws them.
@@ -3446,16 +3446,21 @@ fn a_dimensions_text_is_in_the_reply_and_the_export() {
     assert_eq!(exported["dimensions"][0]["drawn"], json!(true), "{exported}");
 }
 
-/// A dimension's text is set in its drawing's language and font: changing either reads it again,
-/// as changing the units does.
+/// A dimension's text is set in its drawing's language and font, and its lines end as its sheet
+/// says: changing any of them reads it again, as changing the units does.
 #[test]
-fn a_new_language_or_font_reads_the_dimensions_again() {
+fn a_new_language_font_or_end_style_reads_the_dimensions_again() {
     let (mut s, sheet, [front, _]) = front_and_top();
     let id = top_edge(&mut s, front);
     settled(&mut s, sheet);
     assert!(extract(&mut s, sheet).unwrap().stale_dimensions.is_empty());
-    for change in [json!({"language": "de"}), json!({"font": solidcraft_sketch::DEFAULT_FONT_FAMILY})] {
-        run(&mut s, "drawing.set", change.clone());
+    let changes = [
+        ("drawing.set", json!({"language": "de"})),
+        ("drawing.set", json!({"font": solidcraft_sketch::DEFAULT_FONT_FAMILY})),
+        ("drawing.sheet.set", json!({"sheet": ids::encode(sheet), "terminator": "oblique"})),
+    ];
+    for (command, change) in changes {
+        run(&mut s, command, change.clone());
         assert_eq!(extract(&mut s, sheet).unwrap().stale_dimensions, vec![id], "{change}");
         let again = settled(&mut s, sheet);
         assert!(again.stale_dimensions.is_empty() && again.dimensions.iter().any(|d| d.dimension == id && d.drawn), "{change}");

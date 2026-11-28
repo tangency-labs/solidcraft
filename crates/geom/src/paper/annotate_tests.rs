@@ -94,6 +94,47 @@ fn oblique_strokes_dots_and_none() {
     valid(items);
 }
 
+#[test]
+fn an_open_circle_is_an_outline_and_its_line_stops_at_the_rim() {
+    // A 2 mm circle at (5, 5) on a line from (5, 0): the line stops 1 mm short, at (5, 4).
+    let (items, stop) = Terminator::Circle { diameter_mm: 2.0 }.place(p(5.0, 5.0), p(5.0, 0.0), 0.25).unwrap();
+    let Item::Stroke { path, closed, width_mm, .. } = &items[0] else { panic!("a stroke") };
+    assert_eq!((items.len(), *closed, *width_mm, stop), (1, true, 0.25, p(5.0, 4.0)));
+    assert!(path.iter().all(|s| matches!(s, Seg2::Arc { center, radius, .. } if *center == p(5.0, 5.0) && *radius == 1.0)));
+    let outline = Loop2 { segs: path.clone() };
+    assert!((outline.signed_area().abs() - PI).abs() < 1e-9);
+    // As a leader's end: the line runs from the rim, not through the circle.
+    let drawn = leader(&[p(5.0, 5.0), p(5.0, 0.0)], None, Terminator::Circle { diameter_mm: 2.0 }).items().unwrap();
+    let Item::Stroke { path, .. } = &drawn[0] else { panic!("the leader's line") };
+    assert_eq!(ends(path), vec![piece(5.0, 4.0, 5.0, 0.0)]);
+    valid(items);
+}
+
+#[test]
+fn end_styles_save_by_name_and_draw_their_terminators() {
+    assert_eq!(EndStyle::default(), EndStyle::FilledArrow);
+    for (style, name) in EndStyle::ALL.into_iter().zip(EndStyle::NAMES) {
+        assert_eq!(style.name(), name);
+        assert_eq!(serde_json::to_value(style).unwrap(), serde_json::json!(name));
+        assert_eq!(serde_json::from_value::<EndStyle>(serde_json::json!(name)).unwrap(), style);
+    }
+    assert!(serde_json::from_value::<EndStyle>(serde_json::json!("filled")).is_err());
+    let (arrow_mm, angle, dot_mm) = (3.0, FRAC_PI_6, 1.25);
+    let made: Vec<Terminator> = EndStyle::ALL.iter().map(|s| s.terminator(arrow_mm, angle, dot_mm)).collect();
+    assert_eq!(
+        made,
+        vec![
+            arrow(ArrowShape::Filled, 3.0, FRAC_PI_6),
+            arrow(ArrowShape::Closed, 3.0, FRAC_PI_6),
+            arrow(ArrowShape::Open, 3.0, FRAC_PI_6),
+            Terminator::Oblique { length_mm: 3.0 },
+            Terminator::Dot { diameter_mm: 1.25 },
+            Terminator::Circle { diameter_mm: 1.25 },
+            Terminator::None,
+        ]
+    );
+}
+
 fn leader(points: &[Vec2], landing_mm: Option<f64>, terminator: Terminator) -> Leader {
     Leader { points: points.to_vec(), landing_mm, terminator, width_mm: 0.25 }
 }
@@ -134,11 +175,13 @@ fn every_check_holds_at_its_bounds() {
         arrow(ArrowShape::Open, ok, FRAC_PI_4).place(at, from, 0.25).unwrap();
         Terminator::Oblique { length_mm: ok }.place(at, from, 0.25).unwrap();
         Terminator::Dot { diameter_mm: ok }.place(at, from, 0.25).unwrap();
+        Terminator::Circle { diameter_mm: ok }.place(at, from, 0.25).unwrap();
     }
     for bad in [0.0, -0.0, -1.0, 5000f64.next_up(), f64::NAN, f64::INFINITY] {
         assert_eq!(refused(arrow(ArrowShape::Open, bad, FRAC_PI_4)), "an arrowhead is above 0 and at most 5000 mm long", "{bad}");
         assert_eq!(refused(Terminator::Oblique { length_mm: bad }), "an oblique stroke is above 0 and at most 5000 mm long", "{bad}");
         assert_eq!(refused(Terminator::Dot { diameter_mm: bad }), "a dot is above 0 and at most 5000 mm across", "{bad}");
+        assert_eq!(refused(Terminator::Circle { diameter_mm: bad }), "an open circle is above 0 and at most 5000 mm across", "{bad}");
         let landing = leader(&[at, p(10.0, 0.0)], Some(bad), Terminator::None).items().unwrap_err().0;
         assert_eq!(landing, "a landing is above 0 and at most 5000 mm long", "{bad}");
     }

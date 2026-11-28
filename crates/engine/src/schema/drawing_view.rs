@@ -17,6 +17,7 @@ use solidcraft_doc::drawing::view::{Beside, Diagonal, QuarterTurn, ViewPlace};
 use solidcraft_doc::drawing_view::{HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, Shows, TangentEdges, ViewDirection, ViewSettings};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale};
+use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::paper::{MAX_DASH_MM, ObjectKind};
 use solidcraft_geom::section::CurveAccuracy;
@@ -286,6 +287,33 @@ impl JsonSchema for LineGroupParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"description": "An ISO 128 line group, by its wide line in millimetres.", "type": "string", "enum": LineGroup::NAMES})
+    }
+}
+
+/// How dimension lines and leaders end, by name. Every command that takes one refuses anything
+/// else in these words, after the key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndStyleParam(pub EndStyle);
+
+impl<'de> Deserialize<'de> for EndStyleParam {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde_json::from_value(Value::deserialize(d)?).map(EndStyleParam).map_err(|_| {
+            let (last, rest) = EndStyle::NAMES.split_last().map_or(("", &[][..]), |(last, rest)| (*last, rest));
+            serde::de::Error::custom(format!("must be one of {} or {last}", rest.join(", ")))
+        })
+    }
+}
+
+impl JsonSchema for EndStyleParam {
+    fn schema_name() -> Cow<'static, str> {
+        "EndStyle".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "How dimension lines and leaders end: a filled, closed or open arrowhead, an oblique stroke, a dot, an open circle or none.",
+            "type": "string",
+            "enum": EndStyle::NAMES
+        })
     }
 }
 

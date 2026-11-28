@@ -1610,6 +1610,7 @@ fn hostile_params_never_panic() {
         "target",
         "targets",
         "teeth",
+        "terminator",
         "text",
         "thickness",
         "through",

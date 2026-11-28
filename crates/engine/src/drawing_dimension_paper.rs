@@ -14,7 +14,7 @@ use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Re
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::annotate::{ArrowShape, Terminator};
+use solidcraft_geom::paper::annotate::{ArrowShape, DOT_PER_LINE_WIDTH, EndStyle, Terminator};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
@@ -23,8 +23,18 @@ use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextSt
 
 /// A dimension's sizes on paper, with its text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
-/// A filled arrowhead, its line stopped at its base by [`stop_at_base`]: a note's leader ends in it too.
+/// A filled arrowhead, its line stopped at its base by [`stop_at_base`]: what a drawing's lines end
+/// in unless it chooses another style ([`terminator`]).
 pub(crate) const ARROW: Terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: SIZES.arrow, angle: PI / 9.0 };
+
+/// What a dimension line or a leader `line_mm` wide ends in for `style`: an arrowhead of
+/// [`ARROW`]'s size, an oblique stroke as long, or a dot or an open circle [`DOT_PER_LINE_WIDTH`]
+/// line widths across. The layout doesn't change with it: the text and the arrows' sides are where a
+/// filled arrowhead puts them.
+pub(crate) fn terminator(style: EndStyle, line_mm: f64) -> Terminator {
+    let Terminator::Arrow { length_mm, angle, .. } = ARROW else { return ARROW };
+    style.terminator(length_mm, angle, DOT_PER_LINE_WIDTH * line_mm)
+}
 /// The gap between a text and the line beside it: a dimension's, a note's leader's and a balloon's circle's.
 pub(crate) const GAP_MM: f64 = SIZES.gap;
 /// The height of a dimension's capitals, and a note's unless it sets its own.
@@ -160,9 +170,16 @@ pub struct OnPaper {
 }
 
 /// `dimension`, read as `resolved`, on the view through `frame` (centred on the view), its lines in
-/// `group` and its text in the drawing's `lettering`: its group, or `None` when what it measures has no place to draw on the
-/// view: it wasn't found again, or it is a single point there.
-pub fn paper_group(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame, group: LineGroup, lettering: &PaperFonts) -> Option<OnPaper> {
+/// `group` ending in `end` and its text in the drawing's `lettering`: its group, or `None` when what
+/// it measures has no place to draw on the view: it wasn't found again, or it is a single point there.
+pub fn paper_group(
+    dimension: &Dimension,
+    resolved: &Resolved,
+    frame: &ViewFrame,
+    group: LineGroup,
+    end: EndStyle,
+    lettering: &PaperFonts,
+) -> Option<OnPaper> {
     let line_mm = LineKind::Thin.width_mm(group);
     let on: Vec<Vec2> = resolved.points.iter().map(|p| frame.to_paper(*p)).collect();
     let set = |text: Option<&str>| Text::set(text, TEXT_MM, lettering, &TextStyle::default());
@@ -181,15 +198,18 @@ pub fn paper_group(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame
     }
     let Drawn { mut lines, arrows, texts, fonts, why, pending, mut laid } = drawn;
     laid.arrows.clone_from(&arrows);
+    let end = terminator(end, line_mm);
+    let mut marks = Vec::new();
     for (tip, dir) in &arrows {
-        lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir));
+        let (mark, stop) = end.place(*tip, *tip - *dir, line_mm).ok()?;
+        let back = tip.dist(stop);
+        lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir, back));
+        marks.extend(mark);
     }
     laid.painted_dimension_lines =
         laid.lines.iter().zip(&lines).filter(|((role, _), _)| *role == LineRole::Dimension).map(|(_, line)| line.clone()).collect();
     let mut items: Vec<Item> = lines.iter().filter_map(|line| stroke(line, line_mm)).collect();
-    for (tip, dir) in &arrows {
-        items.extend(ARROW.place(*tip, *tip - *dir, line_mm).ok()?.0);
-    }
+    items.extend(marks);
     items.extend(texts);
     Some(OnPaper { group: Group { object: dimension.id, kind: ObjectKind::Dimension, items }, fonts, why, pending, layout: laid })
 }
@@ -544,23 +564,28 @@ fn at_of(place: &TextPlace) -> Option<Vec2> {
     }
 }
 
-/// Ends `line` at the base of the arrowhead on its end, if it runs into one there, so no line shows
-/// beside the arrowhead's tip. A line running on through a tip, to a tail, stays whole, and so does
-/// an extension line that only starts where the arrow is, as its offset is so small.
-fn stop_at_base(line: &mut Vec<Vec2>, tip: Vec2, dir: Vec2) {
+/// Ends `line` `back` short of the tip on its end, if it runs into one there: at a closed or filled
+/// arrowhead's base or an open circle's rim, so no line shows inside the mark. A `back` of 0 (an open
+/// arrowhead, an oblique stroke, a dot, none) leaves it whole. A line running on through a tip, to a
+/// tail, stays whole, and so does an extension line that only starts where the arrow is, as its
+/// offset is so small.
+fn stop_at_base(line: &mut Vec<Vec2>, tip: Vec2, dir: Vec2, back: f64) {
+    if back <= 0.0 {
+        return;
+    }
     let runs_in = |ends: &mut dyn Iterator<Item = &Vec2>| {
         let end = ends.next().is_some_and(|p| p.dist(tip) <= SAME_POINT_MM);
         end && ends.next().and_then(|p| (tip - *p).normalized()).is_some_and(|u| u.dot(dir) > 0.5)
     };
     if runs_in(&mut line.iter().rev()) {
         // An arc's points under the arrowhead go too.
-        while line.last().is_some_and(|p| p.dist(tip) < SIZES.arrow) {
+        while line.last().is_some_and(|p| p.dist(tip) < back) {
             line.pop();
         }
-        line.push(tip - dir * SIZES.arrow);
+        line.push(tip - dir * back);
     } else if runs_in(&mut line.iter()) {
         line.reverse();
-        stop_at_base(line, tip, dir);
+        stop_at_base(line, tip, dir, back);
     }
 }
 

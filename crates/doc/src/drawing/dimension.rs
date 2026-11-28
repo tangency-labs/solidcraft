@@ -237,6 +237,9 @@ pub struct Dimension {
     /// drawing ([`Drawing::showing`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_model: Option<ModelDimension>,
+    /// How its dimension lines end, over its sheet's end style ([`super::Drawing::dimension_terminator`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminator: Option<solidcraft_geom::paper::annotate::EndStyle>,
 }
 
 /// One of the model's own dimensions, by what defines it: ids, so it is still the same one after

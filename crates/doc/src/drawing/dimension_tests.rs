@@ -71,6 +71,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             override_text: None,
             last_good: None,
             from_model: None,
+            terminator: None,
         })]);
     }
     d.validate().unwrap();
@@ -146,6 +147,36 @@ fn dimensions_save_what_they_measure_and_read_back_as_saved() {
         "sheets": [{"id": "0000000000001", "name": "S", "sheet": {"size": {"standard": "a4"}}}]
     });
     assert!(Drawing::from_json(&older.to_string()).unwrap().dimensions.is_empty());
+}
+
+/// A drawing saved before end styles reads with none, ends every line in a filled arrow and saves
+/// the same bytes again. A sheet's style and a dimension's own save by name and read back; the
+/// dimension's wins over its sheet's, and a name no style has is refused.
+#[test]
+fn end_styles_save_by_name_and_older_drawings_keep_filled_arrows() {
+    use solidcraft_geom::paper::annotate::EndStyle;
+    let (d, [linear, length, _]) = measured();
+    let saved = d.to_json().unwrap();
+    assert!(!saved.contains("terminator"), "no end style, none written");
+    let reopened = Drawing::from_json(&saved).unwrap();
+    assert_eq!(reopened.to_json().unwrap(), saved);
+    assert!(reopened.dimensions.iter().all(|one| reopened.dimension_terminator(one) == EndStyle::FilledArrow));
+    assert_eq!(reopened.sheet_terminator(0), EndStyle::FilledArrow);
+
+    let mut v = file(&d);
+    v["sheets"][0]["terminator"] = json!("oblique");
+    dim(&mut v, &ids::encode(linear))["terminator"] = json!("dot");
+    let styled = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(styled.sheet_terminator(0), EndStyle::Oblique);
+    assert_eq!(styled.dimension_terminator(styled.dimension(linear).unwrap()), EndStyle::Dot);
+    assert_eq!(styled.dimension_terminator(styled.dimension(length).unwrap()), EndStyle::Oblique, "the sheet's");
+    assert_eq!(Drawing::from_json(&styled.to_json().unwrap()).unwrap(), styled);
+    assert_eq!(file(&styled)["sheets"][0]["terminator"], json!("oblique"));
+
+    let unknown = refused(&d, |v| v["sheets"][0]["terminator"] = json!("arrow"));
+    assert!(unknown.contains("arrow"), "{unknown}");
+    let unknown = refused(&d, |v| dim(v, &ids::encode(linear))["terminator"] = json!(3));
+    assert_ne!(unknown, "read");
 }
 
 /// What reading refuses, each rule by name, on both sides of every cap: the view a dimension is
@@ -287,6 +318,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         override_text: None,
         last_good: None,
         from_model: None,
+        terminator: None,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -326,6 +358,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         override_text: None,
         last_good: None,
         from_model: None,
+        terminator: None,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -370,8 +403,18 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
     };
     let origin = corner(&["F1:front|F1:bottom", "F1:front|F1:left"]);
     let kind = DimensionKind::Baseline { origin, targets: vec![hole(4), hole(3), hole(5), hole(3)], direction: LinearDirection::Horizontal };
-    let dimension =
-        Dimension { id, view, kind, offset_mm: 8.0, text: TextPlace::Centred, decimals: 1, override_text: None, last_good: None, from_model: None };
+    let dimension = Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 8.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        last_good: None,
+        from_model: None,
+        terminator: None,
+    };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
     let set_id = ids::encode(id);
@@ -420,8 +463,18 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
     let origin = corner(&["F1:front|F1:bottom", "F1:front|F1:left"]);
     let target = ModelPoint { centre: true, ..corner(&["F3:hole|F1:front"]) };
     let kind = DimensionKind::Ordinate { origin, targets: vec![target], direction: LinearDirection::Vertical };
-    let dimension =
-        Dimension { id, view, kind, offset_mm: 8.0, text: TextPlace::Centred, decimals: 1, override_text: None, last_good: None, from_model: None };
+    let dimension = Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 8.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        last_good: None,
+        from_model: None,
+        terminator: None,
+    };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
     let set_id = ids::encode(id);
@@ -471,6 +524,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             override_text: None,
             last_good: None,
             from_model: None,
+            terminator: None,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -515,6 +569,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         override_text: None,
         last_good: None,
         from_model: None,
+        terminator: None,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);

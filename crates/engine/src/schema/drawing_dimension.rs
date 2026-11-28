@@ -14,9 +14,10 @@ use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
+use solidcraft_geom::paper::annotate::EndStyle;
 
 use super::Point2;
-use super::drawing_view::ViewIdParam;
+use super::drawing_view::{EndStyleParam, ViewIdParam};
 use crate::params;
 
 /// The most edges a corner given by its edges may list before it is refused unread.
@@ -465,6 +466,10 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub override_text: Option<String>,
+    /// How its dimension lines end, over its sheet's: by default as its sheet's do.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "EndStyleParam")]
+    pub terminator: Option<EndStyleParam>,
     /// Where its text's centre goes, in paper mm from the sheet's lower-left corner, as edit's drag
     /// takes it: it sets `offset_mm` and `text`, so the Dimension tool places a new one where the
     /// pointer is.
@@ -518,6 +523,9 @@ pub struct DimensionSet {
     /// Text shown instead of the number, or `null` to show the number again.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub override_text: Option<Option<String>>,
+    /// How its dimension lines end, or `null` to end them as its sheet's do.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub terminator: Option<Option<EndStyleParam>>,
     /// A linear, length, chain or set dimension's.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
@@ -634,6 +642,9 @@ pub struct DimensionResult {
     pub view: String,
     /// The record, as the drawing saves it.
     pub record: Value,
+    /// How its dimension lines end: its own end style, else its sheet's.
+    #[schemars(with = "EndStyleParam")]
+    pub terminator: EndStyle,
     /// `ok`, `overridden`, `ambiguous`, `suppressed`, `failed`, `lost` or `unmeasurable`.
     pub status: String,
     /// Why it failed, is lost or is unmeasurable.

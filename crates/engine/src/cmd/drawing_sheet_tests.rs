@@ -1,4 +1,5 @@
 use serde_json::json;
+use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
 
 use super::*;
@@ -91,6 +92,33 @@ fn a_new_sheet_takes_the_line_group_of_the_sheet_it_follows() {
     run(&mut s, "drawing.sheet.add", json!({"line_group": null}));
     let groups: Vec<Option<LineGroup>> = sheets(&s).iter().map(|sheet| sheet.line_group).collect();
     assert_eq!(groups, [Some(LineGroup::Mm0_35), Some(LineGroup::Mm0_35), Some(LineGroup::Mm2), None]);
+}
+
+/// A sheet sets how its dimension lines and leaders end, or `null` ends them with a filled arrow
+/// again, each one undo step; a new sheet takes the style of the sheet it follows, unless told
+/// another; anything but an end style's name is refused.
+#[test]
+fn a_sheet_sets_how_its_dimension_lines_end() {
+    let mut s = drawing_session();
+    let steps = s.undo.len();
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["sheets"][0]["terminator"], Value::Null, "a filled arrow");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "terminator": "oblique"}));
+    assert_eq!((sheets(&s)[0].terminator, s.undo.len()), (Some(EndStyle::Oblique), steps + 1));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["sheets"][0]["terminator"], "oblique");
+    run(&mut s, "drawing.sheet.add", json!({}));
+    run(&mut s, "drawing.sheet.add", json!({"terminator": "open_circle"}));
+    let styles: Vec<Option<EndStyle>> = sheets(&s).iter().map(|sheet| sheet.terminator).collect();
+    assert_eq!(styles, [Some(EndStyle::Oblique), Some(EndStyle::Oblique), Some(EndStyle::OpenCircle)]);
+    let steps = s.undo.len();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "terminator": null}));
+    assert_eq!((sheets(&s)[0].terminator, s.undo.len()), (None, steps + 1));
+    for bad in [json!("filled"), json!("Dot"), json!(1), json!([])] {
+        let why = refused(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "terminator": bad}));
+        assert!(
+            why.ends_with("`terminator` must be one of filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none"),
+            "{bad}: {why}"
+        );
+    }
 }
 
 /// A sheet's id comes from the session's id source: two sessions seeded alike and run alike give

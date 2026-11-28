@@ -147,6 +147,7 @@ impl Fixture {
             override_text,
             last_good: None,
             from_model: None,
+            terminator: None,
         })]);
         self.d.validate().unwrap();
         id

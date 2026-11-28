@@ -13,6 +13,7 @@ use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
     drawing_view::Scale,
+    paper::annotate::EndStyle,
     table::Heading,
     title_block::{self, TitleBlock},
 };
@@ -473,6 +474,28 @@ pub(super) struct DimensionEdit {
     offset: String,
     decimals: usize,
     text: String,
+    /// 0 for its sheet's, else one past its place in `EndStyle::ALL`.
+    ends: usize,
+}
+
+/// What a list calls each way dimension lines and leaders can end, in the order of `EndStyle::ALL`.
+fn end_style_labels() -> [&'static str; 7] {
+    EndStyle::ALL.map(|style| {
+        tr(match style {
+            EndStyle::FilledArrow => "ui.drawing_panel.end_filled_arrow",
+            EndStyle::ClosedArrow => "ui.drawing_panel.end_closed_arrow",
+            EndStyle::OpenArrow => "ui.drawing_panel.end_open_arrow",
+            EndStyle::Oblique => "ui.drawing_panel.end_oblique",
+            EndStyle::Dot => "ui.drawing_panel.end_dot",
+            EndStyle::OpenCircle => "ui.drawing_panel.end_open_circle",
+            EndStyle::None => "ui.drawing_panel.none",
+        })
+    })
+}
+
+/// A dimension's own end style as the editor's list counts it: 0 for its sheet's.
+fn ends_choice(style: Option<EndStyle>) -> usize {
+    style.and_then(|style| EndStyle::ALL.iter().position(|each| *each == style)).map_or(0, |at| at + 1)
 }
 
 /// A length typed in the Offset field: a number of millimetres, with or without its unit.
@@ -491,9 +514,9 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             DimensionKind::Angle { .. } => 2,
             _ => 0,
         };
-        Some((kind, item.offset_mm, usize::from(item.decimals), item.override_text.clone().unwrap_or_default()))
+        Some((kind, item.offset_mm, usize::from(item.decimals), item.override_text.clone().unwrap_or_default(), ends_choice(item.terminator)))
     });
-    let Some((kind, offset, decimals, text)) = placed else {
+    let Some((kind, offset, decimals, text, ends)) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked());
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
@@ -501,6 +524,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         offset: format!("{offset} mm"),
         decimals,
         text: text.clone(),
+        ends,
     });
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui.add_enabled_ui(false, |ui| {
@@ -517,6 +541,10 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         edit.decimals = edit.decimals.min(labels.len() - 1);
         ui_kit::choice_row(ui, tr("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
         ui_kit::text_row(ui, tr("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
+        let mut ends_labels = vec![tr("ui.drawing_panel.as_sheet")];
+        ends_labels.extend(end_style_labels());
+        edit.ends = edit.ends.min(ends_labels.len() - 1);
+        ui_kit::choice_row(ui, tr("ui.drawing_panel.line_ends"), "drawing:dimension:ends", &mut edit.ends, &ends_labels);
         let valid = offset_mm(&edit.offset).is_some();
         ui.separator();
         ui.horizontal(|ui| {
@@ -542,6 +570,10 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     let typed = edit.text.trim();
     if typed != text {
         set.insert("override_text".into(), if typed.is_empty() { Value::Null } else { json!(typed) });
+    }
+    if edit.ends != ends {
+        let style = edit.ends.checked_sub(1).and_then(|at| EndStyle::ALL.get(at));
+        set.insert("terminator".into(), style.map_or(Value::Null, |style| json!(style.name())));
     }
     if (!apply && !ok) || set.is_empty() {
         app.drawing_workspace.dimension_edit = Some(edit);
@@ -1136,6 +1168,27 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     ui_kit::below_row_control(ui, template, ui.available_width(), |ui| {
         settings_note(ui, "ui.drawing_settings.template_help");
     });
+    next_sheet_section(ui, "ui.drawing_panel.annotation");
+    let labels = end_style_labels();
+    let current = sheet.terminator.unwrap_or_default();
+    let mut ends = None;
+    ui_kit::row(ui, tr("ui.drawing_panel.line_ends"), |ui| {
+        let shown = EndStyle::ALL.iter().position(|style| *style == current).and_then(|at| labels.get(at)).copied().unwrap_or_default();
+        ui_kit::dropdown_menu(ui, "drawing_sheet_line_ends", shown, |ui| {
+            for (style, label) in EndStyle::ALL.into_iter().zip(labels) {
+                if ui_kit::list_picker(ui, &format!("drawing_sheet_line_ends_{}", style.name()), label, style == current).clicked() {
+                    if style != current {
+                        ends = Some(style);
+                    }
+                    ui.close();
+                }
+            }
+        });
+    });
+    if let Some(style) = ends {
+        // A filled arrow is what a sheet without a choice draws, so it is saved as none.
+        change_sheet(app, sheet.id, "terminator", if style == EndStyle::default() { Value::Null } else { json!(style.name()) });
+    }
     next_sheet_section(ui, "ui.drawing_panel.counting");
     let mut count = !sheet.excluded.count;
     if ui_kit::checkbox(ui, tr("ui.drawing_panel.count_sheet"), &mut count).changed() {

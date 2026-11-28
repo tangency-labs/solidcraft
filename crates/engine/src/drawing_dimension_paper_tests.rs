@@ -17,7 +17,7 @@ fn view_at(scale: &str) -> ViewFrame {
 }
 
 fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension {
-    Dimension { id: 7, view: 8, kind, offset_mm, text, decimals: 2, override_text: None, last_good: None, from_model: None }
+    Dimension { id: 7, view: 8, kind, offset_mm, text, decimals: 2, override_text: None, last_good: None, from_model: None, terminator: None }
 }
 
 fn edge() -> ModelEdge {
@@ -52,7 +52,7 @@ fn length(direction: LinearDirection) -> DimensionKind {
 
 /// `dimension` on paper in the built-in font, in English.
 fn laid(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame) -> Option<OnPaper> {
-    paper_group(dimension, resolved, frame, LineGroup::DEFAULT, &PaperFonts::new("", "en", true))
+    paper_group(dimension, resolved, frame, LineGroup::DEFAULT, EndStyle::default(), &PaperFonts::new("", "en", true))
 }
 
 fn drawn(kind: DimensionKind, offset: f64, points: &[[f64; 2]], text: &str, scale: &str) -> Group {
@@ -83,8 +83,16 @@ pub(crate) fn measured(text: &str) -> f64 {
 fn a_dimensions_lines_are_its_groups_thin_line() {
     let widths = |group| {
         let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
-        let drawn =
-            paper_group(&d, &read(&[[0.0, 0.0], [40.0, 0.0]], "40.00"), &view_at("1:1"), group, &PaperFonts::new("", "en", true)).unwrap().group;
+        let drawn = paper_group(
+            &d,
+            &read(&[[0.0, 0.0], [40.0, 0.0]], "40.00"),
+            &view_at("1:1"),
+            group,
+            EndStyle::default(),
+            &PaperFonts::new("", "en", true),
+        )
+        .unwrap()
+        .group;
         let strokes = drawn.items.iter().filter_map(|i| match i {
             Item::Stroke { width_mm, .. } => Some(*width_mm),
             _ => None,
@@ -94,6 +102,28 @@ fn a_dimensions_lines_are_its_groups_thin_line() {
     let (default, wide) = (widths(LineGroup::DEFAULT), widths(LineGroup::Mm0_7));
     assert!(!default.is_empty() && default.len() == wide.len());
     assert!(default.iter().all(|w| *w == 0.25) && wide.iter().all(|w| *w == 0.35), "{default:?} {wide:?}");
+}
+
+/// How a dimension's lines end moves nothing else: whatever the style, its text sits in the same box
+/// and its arrows' tips are where a filled arrowhead puts them, on a span the arrows fit inside and on
+/// one too short for them.
+#[test]
+fn a_dimensions_text_and_tips_stay_put_whatever_its_lines_end_in() {
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    for (span, text) in [(40.0, "40.00"), (4.0, "4.00")] {
+        let at = |end| {
+            let on =
+                paper_group(&d, &read(&[[0.0, 0.0], [span, 0.0]], text), &view_at("1:1"), LineGroup::DEFAULT, end, &PaperFonts::new("", "en", true))
+                    .unwrap();
+            let texts: Vec<TextRun> = runs(&on.group).into_iter().cloned().collect();
+            (on.layout.text_boxes, on.layout.arrows, texts)
+        };
+        let filled = at(EndStyle::FilledArrow);
+        assert!(!filled.0.is_empty() && !filled.1.is_empty(), "{span}: {filled:?}");
+        for end in EndStyle::ALL {
+            assert_eq!(at(end), filled, "{span} mm, {}", end.name());
+        }
+    }
 }
 
 /// A group's lines, each point by point, and its arrowheads' tips.

@@ -142,7 +142,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
     let ids = |d: &Drawing| d.dimensions.iter().map(|d| d.id).collect::<Vec<_>>();
     let before = ids(&record);
     let kind = record.dimensions[0].kind.clone();
-    let new = NewDimension { view, kind, offset_mm: None, text: None, decimals: None, override_text: None, choose_diameter: false };
+    let new = NewDimension { view, kind, offset_mm: None, text: None, decimals: None, override_text: None, terminator: None, choose_diameter: false };
     let (dimension, read) = placed(&mut s, &mut record, ADD, new).unwrap().unwrap_or_else(|e| panic!("{}", e.error()));
     assert!(!before.contains(&dimension.id) && read.is_some_and(|r| r.status == Status::Ok));
     assert_eq!(ids(&record), before);
@@ -415,6 +415,31 @@ fn an_edit_names_what_it_changed_and_the_same_again_changes_nothing() {
     assert_eq!((s.undo.len(), s.drawing("test").unwrap().to_json().unwrap()), (steps + 1, bytes), "nothing changed: no undo step");
     assert_eq!(edit(&mut s, &id, json!({"override_text": null}))["changed"], json!(["override_text"]));
     reads(&run(&mut s, INSPECT, json!({"dimension": id})), 80.0, "80.0");
+}
+
+/// A dimension ends its lines as its sheet does until it is given a style of its own; `null` hands
+/// it back to the sheet's, and an unknown name is refused.
+#[test]
+fn a_dimension_ends_its_lines_as_its_sheet_does_or_as_it_is_told() {
+    let (mut s, view) = front_view();
+    let plain = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+    assert_eq!(plain["terminator"], "filled_arrow", "{plain}");
+    assert!(plain["record"].get("terminator").is_none(), "not saved until chosen: {plain}");
+    let dotted = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": {"length": {"edge": [40, 0, 30]}}, "terminator": "dot"}));
+    assert_eq!((dotted["terminator"].as_str(), dotted["record"]["terminator"].as_str()), (Some("dot"), Some("dot")), "{dotted}");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "terminator": "oblique"}));
+    let (plain_id, dotted_id) = (plain["dimension"].clone(), dotted["dimension"].clone());
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": plain_id}))["terminator"], "oblique", "the sheet's");
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": dotted_id}))["terminator"], "dot", "its own");
+    let steps = s.undo.len();
+    assert_eq!(edit(&mut s, &plain_id, json!({"terminator": "none"}))["changed"], json!(["terminator"]));
+    assert_eq!(edit(&mut s, &plain_id, json!({"terminator": "none"}))["changed"], json!([]));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    assert_eq!(edit(&mut s, &dotted_id, json!({"terminator": null}))["changed"], json!(["terminator"]));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": dotted_id}))["terminator"], "oblique", "back to the sheet's");
+    let p = json!({"view": ids::encode(view), "kind": {"length": {"edge": [40, 0, 30]}}, "terminator": "arrow"});
+    let why = refused(&mut s, p);
+    assert!(why.contains("`terminator`") || why.contains("must be one of"), "{why}");
 }
 
 /// A radial dimension on a hole through the box is a diameter by default (its rim is two halves,

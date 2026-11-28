@@ -61,6 +61,7 @@ use solidcore_record::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
+use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
@@ -332,6 +333,10 @@ pub struct Sheet {
     /// Its own line group: none follows the drawing's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_group: Option<LineGroup>,
+    /// How its dimension lines, leaders and balloons' leaders end, unless a dimension sets its own:
+    /// none is a filled arrow, as every drawing had before end styles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminator: Option<EndStyle>,
 }
 
 /// A component of one of the drawing's designs.
@@ -470,6 +475,7 @@ impl Drawing {
             documents: None,
             excluded: Excluded::default(),
             line_group: None,
+            terminator: None,
         };
         let drawing = Drawing {
             format: DRAWING.format_string(DRAWING.current()),
@@ -622,6 +628,23 @@ impl Drawing {
     /// The position of the sheet `named` names: by id, else by a name only one sheet has.
     pub fn sheet_index(&self, named: &str) -> Result<usize> {
         by_id::named_index(&self.sheets, named, "sheet", |sheet| sheet.id, |sheet| &sheet.name)
+    }
+
+    /// How the lines on the sheet at `at` in `sheets` end: its own end style, else a filled arrow.
+    pub fn sheet_terminator(&self, at: usize) -> EndStyle {
+        self.sheets.get(at).and_then(|sheet| sheet.terminator).unwrap_or_default()
+    }
+
+    /// How the dimension lines and leaders on view `view` end: its sheet's end style, else a filled
+    /// arrow.
+    pub fn view_terminator(&self, view: u64) -> EndStyle {
+        let sheet = self.view(view).map(|view| view.sheet);
+        self.sheets.iter().find(|one| Some(one.id) == sheet).and_then(|one| one.terminator).unwrap_or_default()
+    }
+
+    /// How `dimension`'s lines end: its own end style, else its view's ([`Drawing::view_terminator`]).
+    pub fn dimension_terminator(&self, dimension: &Dimension) -> EndStyle {
+        dimension.terminator.unwrap_or_else(|| self.view_terminator(dimension.view))
     }
 
     /// Whether `id` names an object a sheet shows.
