@@ -82,7 +82,6 @@ use crate::surface::surface::Surface;
 use crate::sweep::api_brep::create_linear_sweep;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{Brep, EdgeId, FaceId, VertexId};
 use core::f64::consts::TAU;
 
@@ -359,6 +358,7 @@ fn frame(
     size: ChamferSize,
     sagitta: f64,
     along: Option<FaceId>,
+    within: &[BeadSpan],
 ) -> Result<Frame> {
     let curve = target
         .edge(edge_id)?
@@ -415,7 +415,9 @@ fn frame(
         if !planar {
             return Err(not_built(WeldGap::CurvedJoint, at_edge));
         }
-        let eval = evaluate_binormal(k, target, eu, middle, true, &BinormalOptions::default())?;
+        // on a copy of the part: the reading would attach uv trim curves to edge uses that
+        // have none, and a weld leaves the part as it came
+        let eval = crate::blend::foot_blend::binormal_reading(k, target, eu, middle)?;
         let surface = target
             .face(face)?
             .surface
@@ -478,14 +480,20 @@ fn frame(
     let Ok(offsets) = chamfer.offsets() else {
         return Err(not_built(WeldGap::ObtuseToe, at_edge));
     };
-    toes_on_faces(
-        k,
-        target,
-        edge_id,
-        [(face1, &s1, u1, d1), (face2, &s2, u2, d2)],
-        start,
-        run,
-    )?;
+    // over what the bead covers: all of the edge, or its spans (a toe off its face where
+    // no span runs is no toe of the bead's)
+    let whole = [BeadSpan::WHOLE];
+    let covered: &[BeadSpan] = if within.is_empty() { &whole } else { within };
+    for span in covered {
+        toes_on_faces(
+            k,
+            target,
+            edge_id,
+            [(face1, &s1, u1, d1), (face2, &s2, u2, d2)],
+            start + run * span.from,
+            run * (span.to - span.from),
+        )?;
+    }
     // a sagitta past its bound: refused with the bound, the size that builds
     if let Err(refused) = (BeadDefinition { chamfer, sagitta }).check() {
         return Err(sagitta_refusal(edge_id, refused.bound));
@@ -870,7 +878,7 @@ pub fn beads_apart(
     let mut refusal: Option<(f64, SolidError)> = None;
     for (i, (&e, &size)) in edges.iter().zip(sizes).enumerate() {
         let along = along.get(i).copied().flatten();
-        match frame(k, target, e, size, sagitta, along) {
+        match frame(k, target, e, size, sagitta, along, &[]) {
             Ok(f) => frames.push(f),
             Err(err) => match sagitta_fit_of(&err) {
                 Some(fit) if refusal.as_ref().is_none_or(|(kept, _)| fit < *kept) => {
@@ -922,7 +930,7 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 ///
 /// A weld never changes the part it lies on: `target`'s geometry and topology are left as
 /// they were whether the bead is built or refused (it is mutable for the edges' binormals,
-/// asked in 3D only, and for the classification of the toes on their faces, which builds
+/// read on copies of it, and for the classification of the toes on their faces, which builds
 /// nothing on it).
 ///
 /// # Errors
@@ -1040,7 +1048,7 @@ pub fn bead_body(
         // a sagitta too large is kept until every joint's frame is made, and refused with the
         // smallest fit over all of them (each the exact bead's own bound), as `beads_apart`
         // refuses it
-        match frame(k, target, e, *size, sagitta, first) {
+        match frame(k, target, e, *size, sagitta, first, &spans) {
             Ok(f) => frames.push(f),
             Err(refused) => match sagitta_fit_of(&refused) {
                 Some(fit) if refusal.as_ref().is_none_or(|(kept, _)| fit < *kept) => {

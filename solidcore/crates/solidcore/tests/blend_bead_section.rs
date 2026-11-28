@@ -973,8 +973,14 @@ fn a_rounded_span_ends_within_a_reach_and_short_spans_are_refused() {
     let (mut b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
     for ends in [BeadEnd::Taper, BeadEnd::Round] {
-        let r = shaped_span(&mut k, &mut b, edge, 1.0, (0.5, 0.52), ends);
-        assert!(r.is_err(), "{ends:?}: a 2 mm span was built");
+        let err = shaped_span(&mut k, &mut b, edge, 1.0, (0.5, 0.52), ends)
+            .err()
+            .unwrap_or_else(|| panic!("{ends:?}: a 2 mm span was built"));
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{ends:?}: {err:?}");
+        assert!(
+            format!("{err:?}").contains("a span shorter than its two ends need"),
+            "{ends:?}: {err:?}"
+        );
     }
 }
 
@@ -1270,6 +1276,7 @@ fn beads_that_meet_at_a_vertex_are_refused_naming_it() {
     )
     .err()
     .unwrap();
+    assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
     let named = err
         .site()
         .and_then(|s| s.vertex)
@@ -2038,6 +2045,21 @@ fn a_flat_bead_united_with_a_block_keeps_its_record() {
             let again = rebuilt.procedural_blend().unwrap().foot_blend().unwrap();
             assert_eq!(again.legs(), [4.0, 6.0], "{first} first");
             assert_eq!(again.sagitta(), 0.0, "{first} first");
+            // the plane is checked to a rounding of 1e-8 (1 + the net's size): a record whose
+            // tolerance is below that rounding is refused, not passed at a tolerance the
+            // check does not reach
+            let mut fine = rec.clone();
+            fine.tol = 1e-9;
+            let err = foot_blend_rebuild(&k, &fine).err().unwrap();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidInput,
+                "{first} first: {err:?}"
+            );
+            assert!(
+                format!("{err:?}").contains("a rounding larger than its tolerance"),
+                "{first} first: {err:?}"
+            );
         }
     }
 }
@@ -2249,8 +2271,13 @@ fn a_stitch_too_deep_names_the_least_depth_of_its_spans() {
         [(0.76, 0.82), (0.84, 0.90), (0.92, 0.98)],
     ] {
         let mut depth = |spans: &[(f64, f64)]| {
-            let fit = bead(spans, -1.3).err()?.fit()?;
-            (fit.measure == FitMeasure::Sagitta).then_some(fit.size)
+            let refused = bead(spans, -1.3).err()?;
+            let fit = refused.fit();
+            assert!(
+                fit.is_some_and(|f| f.measure == FitMeasure::Sagitta),
+                "{spans:?} refused without a depth: {refused}"
+            );
+            fit.map(|f| f.size)
         };
         let alone: Vec<f64> = stitch.iter().filter_map(|&s| depth(&[s])).collect();
         let least = alone.iter().copied().fold(f64::INFINITY, f64::min);
@@ -2628,8 +2655,13 @@ fn a_sagitta_too_large_for_several_joints_is_refused_with_the_smallest_fit() {
         weld_bead_body(&mut k, &mut part, edges, &sizes, h, &[], &[], SQUARE)
     };
     let depth = |refused: Result<Brep, SolidError>| {
-        let fit = refused.err()?.fit()?;
-        (fit.measure == FitMeasure::Sagitta).then_some(fit.size)
+        let refused = refused.err()?;
+        let fit = refused.fit();
+        assert!(
+            fit.is_some_and(|f| f.measure == FitMeasure::Sagitta),
+            "refused without a depth: {refused}"
+        );
+        fit.map(|f| f.size)
     };
     let alone: Vec<f64> = joints
         .iter()
@@ -2895,6 +2927,15 @@ fn a_toe_in_a_notch_of_its_face_is_refused_with_the_leg_that_fits() {
     // the full legs: only the toes the bead covers are checked
     let clear = [BeadSpan::new(0.0, 0.25).unwrap()];
     assert!(weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &clear, SQUARE).is_ok());
+    assert!(smb(&k, &b) == before, "the part changed");
+    // the same with a tapered end and a sagitta, where the bead is the planar sweep cut at
+    // its ends (z 0 to 39 or 61 to 100: clear of the notch, long enough for the taper): its
+    // frame reads the toes over the span too, not over the whole edge
+    let clear = [BeadSpan::new(0.0, 0.39).unwrap()];
+    let ends = [BeadEnd::Taper, BeadEnd::Square];
+    if let Err(e) = weld_bead_body(&mut k, &mut b, &[edge], &[size], 1.0, &[], &clear, ends) {
+        panic!("the tapered span clear of the notch: {e:?}");
+    }
     assert!(smb(&k, &b) == before, "the part changed");
 }
 
@@ -3177,7 +3218,8 @@ fn walls_on_a_floor(k: &mut Kernel) -> Brep {
 /// some edge uses' uv curves (the walls on a floor: the classification would make them in the
 /// part, so such a toe is classified on a copy of the part, which is dropped) keeps its file
 /// byte for byte, whether its bead is built or refused for a toe past
-/// its face (the wall runs 40 mm up from the joint here, so the refusal names 40 mm). Toes on
+/// its face (the wall runs 40 mm up from the joint here, so the refusal names 40 mm), and
+/// under a bead with shaped ends, whose planar frame reads the edge's binormal. Toes on
 /// a face's boundary (the bead's last station, where the wall ends) count as on the face.
 #[test]
 fn a_part_without_some_uv_curves_is_only_read() {
@@ -3198,6 +3240,15 @@ fn a_part_without_some_uv_curves_is_only_read() {
         assert_sound(&mut k, &mut body, &format!("the bead on the walls, h {h}"));
         assert!(smb(&k, &part) == before, "h {h}: the walls changed");
     }
+    // a bead with shaped ends is the planar sweep, whose frame reads the edge's binormal:
+    // on a copy too, whether that bead is built or refused
+    let ends = [BeadEnd::Taper; 2];
+    let shaped = weld_bead_body(&mut k, &mut part, &[edge], &[size], 1.0, &[], &[], ends);
+    assert!(
+        smb(&k, &part) == before,
+        "the walls changed under a bead with tapered ends ({})",
+        if shaped.is_ok() { "built" } else { "refused" }
+    );
     let size = ChamferSize::Distances([45.0; 2]);
     let err = weld_bead_body(&mut k, &mut part, &[edge], &[size], 0.0, &[], &[], SQUARE)
         .err()
@@ -3424,8 +3475,10 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
 /// face and a leg below 45. A bead at the leg named builds: it is not refused for that side
 /// again. (The largest leg that finds its toes there, 17.314, is not one the feet are proved
 /// at; while that leg was named, the bead at it was refused.) Along the joint's other face
-/// the refusal is the foot's solve's own and is not this test's. The tubes' file is
-/// unchanged.
+/// the foot's solve does not converge and the bead is refused as `StationDidNotConverge`
+/// with no size: the defect of #23874, recorded here as it is today. When #23874 is fixed
+/// that face is to be refused as `NoToeAtLeg` with a proved leg too, and this test is to be
+/// rewritten. The tubes' file is unchanged.
 #[test]
 fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
     use solidcore::blend::fillet_executive::NoRoomReason;
@@ -3454,6 +3507,14 @@ fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
             err.blend_failure(),
             Some(BlendFailure::NoRoom(NoRoomReason::NoToeAtLeg))
         ) {
+            assert!(
+                matches!(
+                    err.blend_failure(),
+                    Some(BlendFailure::StationDidNotConverge { .. })
+                ),
+                "{err:?}"
+            );
+            assert!(err.fit().is_none(), "{err:?}");
             println!("a leg of 45 along {face:?}: {err}");
             continue;
         }

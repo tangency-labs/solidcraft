@@ -263,7 +263,7 @@ fn dropped(
 /// # Errors
 ///
 /// Those of the evaluation and of the copy.
-fn binormal_reading(
+pub(crate) fn binormal_reading(
     k: &Kernel,
     target: &mut Brep,
     eu: crate::topology::EdgeuseId,
@@ -1640,7 +1640,9 @@ impl FootBlend {
                 leg: leg2,
             },
         ];
-        least_bound(&pieces, &sides, &leader, self.arc_bound(sagitta))
+        least_bound(&pieces, &sides, &leader, self.arc_bound(sagitta), &|| {
+            k.check_cancelled(OP)
+        })
     }
 
     /// Checks that each toe lies on its face of `target` at the legs `legs`: at
@@ -3278,8 +3280,16 @@ impl FootBlendDefinition {
                 "a foot blend's net is a B-spline surface or a plane",
             ));
         }
-        let rebuilt = self.rebuild(k)?;
         let eps = self.allowance();
+        // a plane is taken where the net's control points lie within the rounding `eps` of
+        // it: that is no proof of a tolerance below `eps` (a leader three kilometres from
+        // the origin has a rounding above 0.01)
+        if matches!(net.kind(), SurfaceKind::Plane(_)) && eps > self.tol {
+            return Err(refuse(
+                "a foot blend's plane is checked to a rounding larger than its tolerance",
+            ));
+        }
+        let rebuilt = self.rebuild(k)?;
         match net.kind() {
             SurfaceKind::BSpline(form) => {
                 match crate::surface::procedural_blend::corner::net_distance(&rebuilt, form) {
@@ -3312,15 +3322,21 @@ impl FootBlendDefinition {
     /// rebuilt ([`FootBlendDefinition::rebuild`]) has every control point within
     /// [`FootBlendDefinition::allowance`] of the plane and positive weights, so it lies in
     /// its control points' convex hull and no point of it is farther from the plane. A flat
-    /// bead on a straight joint between two planes is such a net. The test
-    /// [`FootBlendDefinition::recertify`] runs on a plane.
+    /// bead on a straight joint between two planes is such a net. Not where that allowance
+    /// is above the definition's own tolerance: the plane would then be taken at a distance
+    /// the tolerance does not cover. The test [`FootBlendDefinition::recertify`] runs on a
+    /// plane.
     ///
     /// # Errors
     ///
     /// Those of the rebuild: the definition's own refusals, not "not a plane".
     pub fn lies_in_plane(&self, k: &Kernel, plane: &crate::surface::plane::Plane) -> Result<bool> {
+        let eps = self.allowance();
+        if eps > self.tol {
+            return Ok(false);
+        }
         let rebuilt = self.rebuild(k)?;
-        Ok(net_in_plane(&rebuilt, plane, self.allowance()))
+        Ok(net_in_plane(&rebuilt, plane, eps))
     }
 
     /// Whether the definition follows a motion of its net with the scale `scale`: none, or 1
@@ -3622,7 +3638,7 @@ mod tests {
         ] {
             let pieces = [piece(from, to, legs, 0.0)];
             for arc in [ArcBound::Concave, ArcBound::Overhang] {
-                let (lower, _) = least_bound(&pieces, &both, &leader, arc)
+                let (lower, _) = least_bound(&pieces, &both, &leader, arc, &|| Ok(()))
                     .unwrap()
                     .unwrap_or_else(|why| panic!("{arc:?} {from}..{to}: {why}"));
                 assert!(
@@ -4491,6 +4507,7 @@ fn least_bound(
     sides: &[BoundSide<'_>; 2],
     leader: &crate::blend::fillet_section::certificate::NurbsCurve,
     arc: ArcBound,
+    poll: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<(f64, f64), &'static str>> {
     // (piece, from, to, halvings, the lower end of the part it was cut from)
     let mut work: Vec<(&BoundPiece, f64, f64, usize, Option<f64>)> = Vec::new();
@@ -4510,6 +4527,7 @@ fn least_bound(
     let mut parts = 0_usize;
     while !work.is_empty() {
         while let Some((piece, from, to, depth, parent)) = work.pop() {
+            poll()?;
             parts += 1;
             let mid = 0.5 * (from + to);
             if let Some((lower, above)) = part_bound(piece, sides, leader, from, to, arc)? {
@@ -4961,6 +4979,7 @@ impl FootBlend {
         // the last foot on the form: the next piece's start, to place it near
         let mut guess: Option<Point2> = None;
         while let Some((a, b, depth)) = work.pop() {
+            k.check_cancelled(OP)?;
             let (Some(&fa), Some(&fb)) = (a.feet.get(i), b.feet.get(i)) else {
                 return Err(defect("a station lacked the foot of a support it is proved on, though every station is built with both"));
             };
@@ -5078,9 +5097,10 @@ impl FootBlend {
         let mut rise: Option<bool> = None;
         let mut halvings = 0;
         while let Some((lo, hi, depth)) = work.pop() {
+            k.check_cancelled(OP)?;
             let normals = (
-                self.root_normal_over(k, &first, lo, hi)?,
-                self.root_normal_over(k, &second, lo, hi)?,
+                self.root_normal_over(k, &first, &leader, lo, hi)?,
+                self.root_normal_over(k, &second, &leader, lo, hi)?,
             );
             let sign = if let (Some(n1), Some(n2)) = normals {
                 let over = curve_derivs_over(&leader, Ivl::new(lo, hi), 1, None)?;
@@ -5127,11 +5147,9 @@ impl FootBlend {
     }
 
     /// The normal `S_u × S_v` of `support`'s form (in the form's own sense), enclosed over
-    /// the root's path between the leader's parameters `lo` and `hi`: the roots at the two
-    /// ends placed on the form and joined by the straight line between them in the form's
-    /// parameters, the path [`FootBlend::prove_chain`] takes for the root; the normal is
-    /// enclosed over the box that holds that line. `None` where a root does not drop onto the
-    /// form or the form's partials are not enclosed over the box.
+    /// the root's place on the form for every parameter of the leader's piece `lo..hi`: over
+    /// the box [`FootBlend::root_box`] proves the root in. `None` where that box is not
+    /// proved or the form's partials are not enclosed over it.
     ///
     /// # Errors
     ///
@@ -5140,25 +5158,133 @@ impl FootBlend {
         &self,
         k: &Kernel,
         support: &ProofSupport,
+        leader: &crate::blend::fillet_section::certificate::NurbsCurve,
         lo: f64,
         hi: f64,
     ) -> Result<Option<crate::blend::fillet_section::series::V3<Ivl>>> {
         let (from, _) = self.root_at(k, lo)?;
         let (to, _) = self.root_at(k, hi)?;
-        let Some(ra) = support.place(k, from, None)? else {
+        let Some(held) = Self::root_box(k, support, leader, [from, to], [lo, hi])? else {
             return Ok(None);
         };
-        let Some(rb) = support.place(k, to, Some(ra))? else {
-            return Ok(None);
-        };
-        let rb = support.unwrapped(rb, ra);
-        let path = [
-            Ivl::new(ra.x.min(rb.x), ra.x.max(rb.x)),
-            Ivl::new(ra.y.min(rb.y), ra.y.max(rb.y)),
-        ];
         Ok(support
-            .partials(path, 1)?
+            .partials(held, 1)?
             .map(|p| icross(p.at(1, 0), p.at(0, 1))))
+    }
+
+    /// The box of `support`'s form that holds the root's place on it for every parameter of
+    /// the leader's piece `piece`, proved: Krawczyk's test as [`FootBlend::prove_piece`] runs
+    /// it for a foot, about the straight path between the two ends' roots (`ends`) placed on
+    /// the form, `x(t) = x̃ + s (t − t̃) + δ`, on the equations `w·a = 0`, `w·b = 0` with
+    /// `w = S(x(t)) − e(t)` in its centred form and `a`, `b` the form's two partials at the
+    /// path's middle, held fixed. A pass proves, for every `t` of the piece, one point of the
+    /// form in the box, and no other, at which `S − e(t)` is square to `a` and `b`: the root
+    /// itself where the leader lies on the form, and its foot on the form where it lies off
+    /// it by the edge's tolerance. The box is that path's plus the correction's: the line
+    /// between the ends' roots alone does not hold a root that curves between them on the
+    /// form. `None` where a root does not drop onto the form or the test does not pass.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and the enclosures.
+    fn root_box(
+        k: &Kernel,
+        support: &ProofSupport,
+        leader: &crate::blend::fillet_section::certificate::NurbsCurve,
+        ends: [Point3; 2],
+        piece: [f64; 2],
+    ) -> Result<Option<[Ivl; 2]>> {
+        use crate::blend::fillet_section::certificate::curve_derivs_over;
+        use crate::blend::fillet_section::series::V3;
+        use crate::geom::krawczyk::{inverse_of_columns2, krawczyk_region};
+        let ([from, to], [lo, hi]) = (ends, piece);
+        let Some(ua) = support.place(k, from, None)? else {
+            return Ok(None);
+        };
+        let Some(ub) = support.place(k, to, Some(ua))? else {
+            return Ok(None);
+        };
+        let ub = support.unwrapped(ub, ua);
+        let span = hi - lo;
+        if span == 0.0 {
+            return Ok(None);
+        }
+        let tm = 0.5 * (lo + hi);
+        let dt = Ivl::new(lo, hi) - Ivl::from(tm);
+        let mid = [0.5 * (ua.x + ub.x), 0.5 * (ua.y + ub.y)];
+        let slope = [(ub.x - ua.x) / span, (ub.y - ua.y) / span];
+        let at_mid = curve_derivs_over(leader, Ivl::from(tm), 1, None)?;
+        let over = curve_derivs_over(leader, Ivl::new(lo, hi), 1, None)?;
+        let (Some(&em), Some(&rate_e)) = (at_mid.first(), over.get(1)) else {
+            return Ok(None);
+        };
+        let [m0, m1] = mid.map(Ivl::from);
+        let [s0, s1] = slope.map(Ivl::from);
+        // the two fixed directions: the form's partials at the path's middle
+        let Some(here) = support.partials([m0, m1], 1)? else {
+            return Ok(None);
+        };
+        let fixed = |v: V3<Ivl>| V3 {
+            x: Ivl::from(v.x.mid()),
+            y: Ivl::from(v.y.mid()),
+            z: Ivl::from(v.z.mid()),
+        };
+        let (along_u, along_v) = (fixed(here.at(1, 0)), fixed(here.at(0, 1)));
+        let scale = |v: V3<Ivl>, by: Ivl| V3 {
+            x: v.x * by,
+            y: v.y * by,
+            z: v.z * by,
+        };
+        let add = |p: V3<Ivl>, q: V3<Ivl>| V3 {
+            x: p.x + q.x,
+            y: p.y + q.y,
+            z: p.z + q.z,
+        };
+        // w at t̃ over the δ box; its rate w′ along the path and S's first partials, over the
+        // box the path sweeps with δ
+        let centred = |delta: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 4]>> {
+            let [d0, d1] = delta;
+            let Some(at) = support.partials([m0 + d0, m1 + d1], 0)? else {
+                return Ok(None);
+            };
+            let swept = [m0 + d0 + s0 * dt, m1 + d1 + s1 * dt];
+            let Some(p) = support.partials(swept, 1)? else {
+                return Ok(None);
+            };
+            let (su, sv) = (p.at(1, 0), p.at(0, 1));
+            let rate = isub(add(scale(su, s0), scale(sv, s1)), rate_e);
+            Ok(Some([isub(at.at(0, 0), em), rate, su, sv]))
+        };
+        // the equations centred along the path: w(t̃)·a + (w′·a) (t − t̃), and b's
+        let value = |delta: [Ivl; 2]| -> Result<Option<[Ivl; 2]>> {
+            Ok(centred(delta)?.map(|[wm, rate, ..]| {
+                [
+                    idot(wm, along_u) + idot(rate, along_u) * dt,
+                    idot(wm, along_v) + idot(rate, along_v) * dt,
+                ]
+            }))
+        };
+        let jacobian = |delta: [Ivl; 2]| -> Result<Option<[[Ivl; 2]; 2]>> {
+            // by columns: the partials in δ_u, then in δ_v
+            Ok(centred(delta)?.map(|[_, _, su, sv]| {
+                [
+                    [idot(su, along_u), idot(su, along_v)],
+                    [idot(sv, along_u), idot(sv, along_v)],
+                ]
+            }))
+        };
+        // the preconditioner: the Jacobian's middle inverted
+        let Some(j) = jacobian([Ivl::from(0.0); 2])? else {
+            return Ok(None);
+        };
+        let middle = j.map(|col| col.map(Ivl::mid));
+        let Some(c) = inverse_of_columns2(&middle) else {
+            return Ok(None);
+        };
+        let Some(([d0, d1], _)) = krawczyk_region::<2>([0.0; 2], c, &value, &jacobian)? else {
+            return Ok(None);
+        };
+        Ok(Some([m0 + d0 + s0 * dt, m1 + d1 + s1 * dt]))
     }
 
     /// Krawczyk's test for one support's foot over a piece `[ta, tb]` of the leader, `fa` and

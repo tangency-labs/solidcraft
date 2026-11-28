@@ -327,7 +327,10 @@ rolling-ball blend, which it leaves unchanged.
   no piece would be proved. A periodic support's box across its seam is cut there; past a
   non-periodic support's knots its end piece is continued. The corner's rise, (n₁ × n₂)·e′ with
   the supports' normals over the root's path, is proved to keep one sign apart from the sides,
-  on pieces of the joint that no leg sets (`FootBlend::prove_rise`): where it is not decided the
+  on pieces of the joint that no leg sets (`FootBlend::prove_rise`); each normal is enclosed
+  over the box its support's form holds the root in for every parameter of the piece, itself
+  proved by Krawczyk's test (`FootBlend::root_box`), not over the line between the piece's
+  two ends' roots, which a root that curves on the form leaves. Where the rise is not decided the
   refusal is its own and names no size, so it cannot move a leg's fit. On the T-joint (4 mm
   legs) the whole joint takes 354 pieces, both sides counted, none halved.
 - **The net's feet from the proof.** The stations of the net, and the midpoints it is sampled
@@ -376,7 +379,8 @@ were changed is refused. A flat bead's face that a boolean copies can be a plane
 recognises a flat net): the copy is that plane only where the definition's net is proved to lie in
 it, every control point of the rebuilt net within the same 10⁻⁸ (1 + the net's size) of the plane
 and its weights positive (`FootBlendDefinition::lies_in_plane`: a certificate, the convex hull, not
-the recogniser's samples); otherwise, and for any other analytic, the copy stays the exact
+the recogniser's samples), and only where that rounding is not above the definition's tolerance (a
+plane is never passed at a tolerance its check does not reach); otherwise, and for any other analytic, the copy stays the exact
 B-spline. A plane's record holds the plane's NURBS form with the label `Plane`, and its net is
 accepted on reading by the same certificate. A moved bead keeps its motions, replayed on the rebuilt net; its supports
 and leader stay where it was made, so the definition names no support of the moved face
