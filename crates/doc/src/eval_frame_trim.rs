@@ -191,27 +191,6 @@ enum Tool {
     Line(Vec3, Vec3),
 }
 
-impl Tool {
-    /// The plane a point or line target cuts a member along `dir` (its line's unit direction)
-    /// in: square to the member through a point; through a line, the plane nearest square to
-    /// the member (its normal the member's direction less its part along the line). None for
-    /// a member or plane target, which the kernel takes as it is.
-    fn plane_for(&self, dir: Vec3, member: &str) -> Result<Option<Plane>> {
-        let degenerate = || DocError::Invalid(format!("the end plane for `{member}` is degenerate"));
-        match *self {
-            Tool::Member { .. } | Tool::Plane(_) => Ok(None),
-            Tool::Point(q) => Plane::from_normal(q, dir).map(Some).ok_or_else(degenerate),
-            Tool::Line(at, along) => {
-                let n = dir - along * dir.dot(along);
-                if !(n.len() > 1e-9) {
-                    return Err(DocError::Invalid(format!("the line runs along `{member}`, so it gives no end: pick a line across it")));
-                }
-                Plane::from_normal(at, n).map(Some).ok_or_else(degenerate)
-            }
-        }
-    }
-}
-
 /// Evaluate a `FrameTrim` feature: rebuild each member with the end that meets each target moved
 /// to it, `gap` short of it. The member keeps its body's name and its record.
 pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
@@ -260,10 +239,6 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                     let (at, along) =
                         crate::construct::line(ctx, &line.0).map_err(|e| DocError::Invalid(format!("the line to trim to is gone ({e})")))?;
-                    let along = along
-                        .normalized()
-                        .filter(|_| at.is_finite())
-                        .ok_or_else(|| DocError::Invalid("the line to trim to has no direction".into()))?;
                     Ok(Tool::Line(at, along))
                 }
             })
@@ -280,12 +255,10 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let laid = lay.member(&rec.line).ok_or_else(|| DocError::Unknown(format!("line `{}` of {}", rec.line, r.feature)))?;
         // Its own ends are checked before its targets, as they always were.
         laid.axis(&rec.ends)?;
-        // The planes this member's point and line targets cut it in (none for the others).
-        let own = tools.iter().map(|t| t.plane_for(laid.member.dir, &m.name)).collect::<Result<Vec<_>>>()?;
         // The targets as the trim workflow takes them: a member (its layout and its ends as they
         // are now) or a plane.
         let mut targets = Vec::with_capacity(tools.len());
-        for (tool, own) in tools.iter().zip(&own) {
+        for tool in &tools {
             targets.push(match tool {
                 Tool::Member { at, side } => {
                     if at.record == m.record {
@@ -297,7 +270,8 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     Target::Member { member: &tm.member, ends: &tr.ends, side: side.map(side_choice) }
                 }
                 Tool::Plane(pl) => Target::Plane(pl),
-                Tool::Point(_) | Tool::Line(..) => Target::Plane(own.as_ref().ok_or_else(|| DocError::Invalid("trim target plane".into()))?),
+                Tool::Point(at) => Target::Point(*at),
+                Tool::Line(at, along) => Target::Line { at: *at, along: *along },
             });
         }
         let cuts = solidcraft_kernel::trim_member(&laid.member, &rec.ends, end_choice(*end), &targets, gap).map_err(|why| match why {
@@ -307,6 +281,9 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     DocError::Invalid(format!("that side of `{}` faces away from the member trimmed to it", at.name))
                 }
                 (Some(Tool::Member { at, .. }), why) => refused(st.frame_members.get(at.record).map_or("", |r| r.line.as_str()), why),
+                (Some(Tool::Line(..)), MemberRefusal::RunsAlong) => {
+                    DocError::Invalid(format!("the line runs along `{}`, so it gives no end: pick a line across it", m.name))
+                }
                 (_, why) => refused(&rec.line, why),
             },
             TrimRefusal::SameEnd { first, second, end } => DocError::Invalid(format!(
