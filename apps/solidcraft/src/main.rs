@@ -1960,8 +1960,8 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "windows")]
     winit::platform::windows::set_touchpad_wheels(true);
     mark("run_native");
-    // eframe runs the window unless our own runner is asked for (`own_runner::ENV`).
-    let own_runner = own_runner::chosen();
+    // Our own runner runs the window, unless eframe is asked for or safe mode is on (`own_runner::chosen`).
+    let own_runner = own_runner::chosen(safe);
     #[cfg(all(unix, not(target_os = "macos")))]
     let own_x11 = x11;
     #[cfg(not(all(unix, not(target_os = "macos"))))]

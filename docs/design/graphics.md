@@ -114,7 +114,8 @@ check something, it says "we believe" or is left out.
 | Start-up probe child process | `apps/solidcraft/src/gpu_probe.rs` | in progress |
 | Software after one failed start | `startup::SafeGraphics`, `startup::begin` | on main |
 | Crash recording before graphics | `solidcraft_engine::crash`, `native_crash` | on main |
-| Device recovery on our runner | `crates/window-gpu` | planned (the runner is on main, opt-in) |
+| Our own window runner as the default | `apps/solidcraft/src/own_runner.rs`, `crates/window-gpu` | on main (R5; `SOLIDCRAFT_WINDOW_RUNNER=eframe` runs eframe's) |
+| Device recovery on our runner | `crates/window-gpu` | planned |
 | Watchdog restart after a hard crash | | in progress |
 | Targeted fixes behind detection | `crates/viewport-gpu` (`window_device_request`) | on main ([#23466](https://github.com/tangency-labs/solidcraft/pull/23466)) |
 | vendor/egui freeze | `vendor/egui` | in force |
@@ -191,7 +192,7 @@ Today a lost device closes the app, keeping unsaved changes for recovery, and st
 most stock eframe allows: its painter owns the device and surface.
 
 Our own runner (`crates/window-gpu`: a copy of egui-wgpu 0.37's painter on its public API, plus
-`runner`) is on main behind `SOLIDCRAFT_WINDOW_RUNNER=own`. Because we own the painter there, it can
+`runner`) runs the window by default (R5, 5.2). Because we own the painter there, it can
 do what browsers do:
 
 1. On loss, request a new device from the same adapter (or the next one).
@@ -287,20 +288,22 @@ is cheaper and good enough.
   would move to the child.
 - The wasm build has no processes; it stays on the in-process path.
 
-### 5.2 R5: our runner as the default
+### 5.2 R5: our runner as the default (on main)
 
-Today eframe runs the window and `SOLIDCRAFT_WINDOW_RUNNER=own` runs ours. Making ours the default:
+Our own runner runs the window by default (owner, 2026-11-28). eframe's still runs it when
+`SOLIDCRAFT_WINDOW_RUNNER=eframe` is set, and in safe graphics mode (asked for, or after a failed
+start), so a start our runner can't make still has a way in (`own_runner::chosen`).
 
-- **Buys** device recovery in process (3.6), which stock eframe can't do. It also lets the last
-  egui-wgpu patches (`winit.rs` clamp, acquire-first, frame compositor hooks; `Callback::downcast_ref`)
-  and eframe patches go, so `vendor/egui` becomes stock.
-- **Before it ships:** startup runs green on Windows, macOS and Linux on the own runner; window
-  handle uses that still need eframe's `Frame` (Windows work-area fit, X11 bring-forward;
-  [#23748](https://github.com/tangency-labs/solidcraft/pull/23748),
-  [#23766](https://github.com/tangency-labs/solidcraft/pull/23766)); a look at the first frame,
-  which was about 2 s slower on WARP in the Windows startup smoke; a before/after crash and frame
-  time note on ordinary hardware.
-- It changes the default path for everyone, so it goes out through the tester ring first.
+- **Buys** device recovery in process (3.6), which stock eframe can't do, pop-out windows that
+  don't halve the main window's frame rate, and the blur through our own hook. It also lets the
+  last egui-wgpu patches (`winit.rs` clamp, acquire-first, frame compositor hooks;
+  `Callback::downcast_ref`) and eframe patches go once eframe's runner is no longer needed.
+- **Checked before:** startup on Windows, macOS and Linux on both runners
+  (`tools/windows-startup-smoke.ps1`, `tools/startup-smoke.py`), the window-handle uses
+  ([#23748](https://github.com/tangency-labs/solidcraft/pull/23748)), the first window size
+  ([#23766](https://github.com/tangency-labs/solidcraft/pull/23766)), and first-frame and frame
+  times on an integrated GPU, all equal to eframe's.
+- It reaches everyone through a prerelease first, so testers see it before the release does.
 
 ### 5.3 Upstream issues to file or track
 
