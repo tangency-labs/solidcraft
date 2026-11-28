@@ -802,10 +802,6 @@ impl AgentChat {
         self.model_changes_shown = None;
     }
 
-    pub(crate) fn active_turn(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
-        self.turn.as_ref().map(|t| Arc::clone(&t.active))
-    }
-
     pub(crate) fn disconnect_endpoint(&mut self, session: &mut solidcraft_engine::Session, id: &str) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         settings::forget_card_listing(&mut self.settings, id);
