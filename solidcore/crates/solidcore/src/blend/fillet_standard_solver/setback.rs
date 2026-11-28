@@ -1481,6 +1481,7 @@ mod tests {
     use super::*;
     use crate::blend::fillet_custom_solver::SurfaceId;
     use crate::intersect::surface_intersector::p1::SrfIndex;
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
     use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
     use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
@@ -2289,7 +2290,7 @@ mod tests {
         let w = 0.5_f64.sqrt();
         let at = |deg: f64, rho: f64| {
             let a = deg.to_radians();
-            Point3::new(rho * a.cos(), rho * a.sin(), z)
+            Point3::new(rho * det::cos(a), rho * det::sin(a), z)
         };
         let (mut cps, mut ws) = (vec![at(start_deg, r)], vec![1.0]);
         let mut knots = vec![0.0];
@@ -2411,17 +2412,17 @@ mod tests {
     /// The edge's angle at s.
     fn angle_at(edge: &BSplineCurve, s: f64) -> f64 {
         let c = edge.evaluate_point(s).unwrap();
-        c.y.atan2(c.x)
+        det::atan2(c.y, c.x)
     }
 
     /// A point's angle about the axis.
     fn angle_of(p: Point3) -> f64 {
-        p.y.atan2(p.x)
+        det::atan2(p.y, p.x)
     }
 
     /// The closed-form feet at the angle θ.
     fn feet_at_angle(theta: f64, d: [f64; 2]) -> [Point3; 2] {
-        let e = Vec3::new(theta.cos(), theta.sin(), 0.0);
+        let e = Vec3::new(det::cos(theta), det::sin(theta), 0.0);
         [
             e * (RIM_R - d[0]) + Vec3::Z * RIM_Z,
             e * RIM_R + Vec3::Z * (RIM_Z - d[1]),
@@ -2697,7 +2698,7 @@ mod tests {
         // (the tangents run along the trace: foot 0 from 135 degrees towards -45)
         let first = t.flushed.first().unwrap();
         let theta = angle_of(first.surface_pv[0][0][0]);
-        let tau = Vec3::new(-theta.sin(), theta.cos(), 0.0);
+        let tau = Vec3::new(-det::sin(theta), det::cos(theta), 0.0);
         assert!(
             (first.curve_pv[1] + tau).length() < 1e-9,
             "{:?}",
@@ -2901,9 +2902,9 @@ mod tests {
             if h - EFF_ZERO * cap <= 0.0 {
                 break;
             }
-            let dt = (h / r0).asin();
+            let dt = det::asin(h / r0);
             turned += dt;
-            moved += 2.0 * r0 * (0.5 * dt).sin();
+            moved += 2.0 * r0 * det::sin(0.5 * dt);
         }
         turned
     }
@@ -3049,7 +3050,7 @@ mod tests {
     /// The whole wall's parameters of a point on it (u a quarter per 90 degrees from -90).
     fn whole_wall_uv(h: &HalfRim, p: Point3) -> Point2 {
         let wall = h.fs.curve_based.solver.rail(1).unwrap();
-        let a = (p.y.atan2(p.x).to_degrees() + 90.0).rem_euclid(360.0) / 360.0;
+        let a = (det::atan2(p.y, p.x).to_degrees() + 90.0).rem_euclid(360.0) / 360.0;
         offset_local_point_solve(&h.k, wall, &h.domains[1], p, Point2::new(a, 0.9))
             .unwrap()
             .expect("on the wall")

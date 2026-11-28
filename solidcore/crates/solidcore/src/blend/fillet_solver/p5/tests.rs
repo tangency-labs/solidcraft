@@ -8,6 +8,7 @@ use crate::curve::curve::p2::OwnerChange;
 use crate::curve::line::Line;
 use crate::geom::attribute::ObjectKey;
 use crate::geom::object::ObjectRef;
+use crate::math::det;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::plane::Plane;
 use crate::topology::{
@@ -1350,7 +1351,7 @@ fn skewed_end_round_takes_its_closed_form(theta: f64) {
     use crate::curve::curve::Curve;
     use crate::math::{Point3, Vec3, PI};
     let mut k = Kernel::default();
-    let t = theta.tan();
+    let t = det::tan(theta);
     let line =
         |a: Point3, b: Point3| Curve::from(Line::create_line_segment(3, a, b, None).unwrap());
     let q = [
@@ -1402,7 +1403,7 @@ fn a_round_ending_on_an_end_face_skewed_by_a_hundredth_of_a_degree_takes_its_clo
 
 #[test]
 fn a_round_ending_on_an_end_face_skewed_by_one_and_a_half_tolerances_takes_its_closed_form() {
-    skewed_end_round_takes_its_closed_form((6e-5_f64 / 0.5).atan());
+    skewed_end_round_takes_its_closed_form(det::atan(6e-5_f64 / 0.5));
 }
 
 /// The walk's interval ends are one only where each rail's two ends are within the tolerance:

@@ -134,6 +134,7 @@ use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{max2, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -1600,7 +1601,7 @@ fn seam_side<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     }
     let dom = own.natural_uv_domain_with_nurb(k)?;
     let mut out = uv;
-    let length = tangent.x.hypot(tangent.y);
+    let length = det::hypot(tangent.x, tangent.y);
     for (param, lo, hi, t) in [
         (SurfParamType::U, dom.min().x, dom.max().x, tangent.x),
         (SurfParamType::V, dom.min().y, dom.max().y, tangent.y),

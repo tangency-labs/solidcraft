@@ -1306,22 +1306,26 @@ mod tests {
             cap: bool,
         ) {
             let r0 = (r * r - z0 * z0).sqrt();
-            let a0 = z0.atan2(r0);
-            let phi = 2.0 * (0.5 / r).asin();
+            let a0 = det::atan2(z0, r0);
+            let phi = 2.0 * det::asin(0.5 / r);
             let a1 = if cap { a0 + phi } else { a0 - phi };
-            let (p, e, s) = ([r0 - 1.0, z0], [r0, z0], [r * a1.cos(), r * a1.sin()]);
+            let (p, e, s) = (
+                [r0 - 1.0, z0],
+                [r0, z0],
+                [r * det::cos(a1), r * det::sin(a1)],
+            );
             let tri = 0.5 * ((e[0] - p[0]) * (s[1] - p[1]) - (s[0] - p[0]) * (e[1] - p[1])).abs();
             let tri_r = (p[0] + e[0] + s[0]) / 3.0;
-            let seg = 0.5 * r * r * (phi - phi.sin());
-            let seg_r = 4.0 * r * (0.5 * phi).sin().powi(3) / (3.0 * (phi - phi.sin()))
-                * (0.5 * (a0 + a1)).cos();
+            let seg = 0.5 * r * r * (phi - det::sin(phi));
+            let seg_r = 4.0 * r * det::powi(det::sin(0.5 * phi), 3) / (3.0 * (phi - det::sin(phi)))
+                * det::cos(0.5 * (a0 + a1));
             let c = r - z0;
             let cap_volume = PI * c * c * (3.0 * r - c) / 3.0;
             let kept = 0.5
                 * if cap {
                     cap_volume
                 } else {
-                    4.0 / 3.0 * PI * r.powi(3) - cap_volume
+                    4.0 / 3.0 * PI * det::powi(r, 3) - cap_volume
                 };
             let removed = PI * (tri * tri_r + seg * seg_r);
             let half = kept - removed;
@@ -1379,7 +1383,7 @@ mod tests {
             let bound = faces.iter().map(|f| f.1).fold(0.0, f64::max);
             // the chamfer's area: the chord PS turned about the axis at its midpoint's radius
             // (Pappus)
-            let chord = ((s[0] - p[0]).powi(2) + (s[1] - p[1]).powi(2)).sqrt();
+            let chord = (det::powi(s[0] - p[0], 2) + det::powi(s[1] - p[1], 2)).sqrt();
             let area = turns * PI * 0.5 * (p[0] + s[0]) * chord;
             let v = volume(&k, &mut b);
             assert!(
@@ -1750,7 +1754,7 @@ mod tests {
                             );
                             on_strip += 1;
                         } else {
-                            let axis = (p.x - 5.0).hypot(p.y);
+                            let axis = det::hypot(p.x - 5.0, p.y);
                             assert!(
                                 (axis - 5.0).abs() <= tol && p.x >= -tol && p.x <= 5.0 + tol,
                                 "{p:?} below the seam off the round"
@@ -2000,7 +2004,7 @@ mod tests {
                                         "{d:?}: {p:?} below the seam off the side face"
                                     );
                                 } else {
-                                    let axis = (p.x.abs() - (50.0 - r)).hypot(p.y - seam);
+                                    let axis = det::hypot(p.x.abs() - (50.0 - r), p.y - seam);
                                     assert!(
                                         (axis - r).abs() <= tol,
                                         "{d:?}: {p:?} past the seam off the round"
@@ -2198,7 +2202,8 @@ mod tests {
                     for e in crate::topology::face::p4::edges(&b, f, None, false, None).unwrap() {
                         let tol = edge::tolerance(&b, e).unwrap() + bound + 1e-9;
                         for p in along_edge(&k, &b, e) {
-                            let r = ((p.x - 40.0 * side).powi(2) + (p.y - 30.0).powi(2)).sqrt();
+                            let r =
+                                (det::powi(p.x - 40.0 * side, 2) + det::powi(p.y - 30.0, 2)).sqrt();
                             if (r - 10.0).abs() > tol || (p - o).dot(n).abs() <= tol {
                                 continue;
                             }
@@ -2288,8 +2293,8 @@ mod tests {
             let s = fs.edge_interval.evaluate(0.25);
             let jet = fs.jet(&k, s).unwrap();
             let c = jet.point;
-            let theta = (c.y - 30.0).atan2(c.x - 40.0);
-            let (ct, st) = (theta.cos(), theta.sin());
+            let theta = det::atan2(c.y - 30.0, c.x - 40.0);
+            let (ct, st) = (det::cos(theta), det::sin(theta));
             // the edge point is on the ellipse
             let ellipse = Point3::new(40.0 + 10.0 * ct, 30.0 + 10.0 * st, 12.0 + 8.0 * st);
             assert!(
@@ -2297,15 +2302,16 @@ mod tests {
                 "{c:?} off the ellipse {ellipse:?}"
             );
             let a = 156.25 / (ct * ct);
-            let x = (-200.0 + (200.0f64.powi(2) - 4.0 * a * (d[1] * d[1] - 200.0 - a)).sqrt())
+            let x = (-200.0
+                + (det::powi(200.0f64, 2) - 4.0 * a * (d[1] * d[1] - 200.0 - a)).sqrt())
                 / (2.0 * a);
-            let delta = x.acos();
+            let delta = det::acos(x);
             let on_cylinder = |dl: f64| {
                 let phi = theta + dl;
                 Point3::new(
-                    40.0 + 10.0 * phi.cos(),
-                    30.0 + 10.0 * phi.sin(),
-                    c.z - 12.5 * dl.sin() / ct,
+                    40.0 + 10.0 * det::cos(phi),
+                    30.0 + 10.0 * det::sin(phi),
+                    c.z - 12.5 * det::sin(dl) / ct,
                 )
             };
             let face_side = |p: Point3| p.z > 0.8 * (p.y - 15.0);

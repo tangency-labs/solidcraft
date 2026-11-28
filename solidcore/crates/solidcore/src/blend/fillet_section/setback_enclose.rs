@@ -85,6 +85,7 @@ use crate::geom::krawczyk::{
     Linearised,
 };
 use crate::kernel::Kernel;
+use crate::math::det;
 
 const OP: &str = "blend::fillet_section::setback_enclose";
 
@@ -363,7 +364,9 @@ fn projection_point(face: &Nurbs, c: &[[f64; 3]; 3], x: [f64; 2]) -> Point2Syste
 
 /// The four Chebyshev nodes in t.
 fn nodes() -> [f64; FEET_TM_N] {
-    core::array::from_fn(|i| ((2 * i + 1) as f64 * crate::math::PI / (2 * FEET_TM_N) as f64).cos())
+    core::array::from_fn(|i| {
+        det::cos((2 * i + 1) as f64 * crate::math::PI / (2 * FEET_TM_N) as f64)
+    })
 }
 
 /// `p0(t)`: the cubic in t through the roots `root(s_i, start)` at the Chebyshev nodes, each
@@ -395,7 +398,7 @@ fn chebyshev<const N: usize>(
     }
     // the monomial coefficients: V c = x, V[i][j] = t_i^j
     let vander: [[f64; FEET_TM_N]; FEET_TM_N] = core::array::from_fn(|i| {
-        core::array::from_fn(|j| ts.get(i).map_or(f64::NAN, |t| t.powi(j as i32)))
+        core::array::from_fn(|j| ts.get(i).map_or(f64::NAN, |t| det::powi(*t, j as i32)))
     });
     let mut out = [lift(0.0); N];
     for (o, v) in out.iter_mut().zip(&values) {
@@ -2416,7 +2419,7 @@ mod tests {
         let backward = [0.0, -1.0, 0.0];
         for (deg, want) in [(60.0_f64, Proof::Holds), (300.0, Proof::NotProved)] {
             let a = deg.to_radians();
-            let guess = [R * a.cos(), R * a.sin(), c[2]];
+            let guess = [R * det::cos(a), R * det::sin(a), c[2]];
             let foot = enclose_foot(&k, &cyl, &edge, R, at, uv_of(&cyl, guess))
                 .unwrap()
                 .unwrap();
@@ -2464,10 +2467,10 @@ mod tests {
         let (_, r) = radial(&edge, at.m);
         let d = 1.5_f64;
         let c = (2.0 * d * d - d * d * d / R).sqrt();
-        let beta = (0.5 * d / R).asin();
+        let beta = det::asin(0.5 * d / R);
         let ball_foot = |r: [f64; 3]| {
-            let rad = R - d * beta.sin();
-            [rad * r[0], rad * r[1], d * beta.cos()]
+            let rad = R - d * det::sin(beta);
+            [rad * r[0], rad * r[1], d * det::cos(beta)]
         };
         let x_m = [
             uv_of(&fl, [(R - d) * r[0], (R - d) * r[1], 0.0]),
@@ -2706,9 +2709,9 @@ mod tests {
                 if plane {
                     ([0.0, c[1] - side, c[2]], [0.0, -side, 0.0], 1.0)
                 } else {
-                    let th = 2.0 * (0.1_f64).asin();
+                    let th = 2.0 * det::asin(0.1_f64);
                     (
-                        [R * th.sin(), side * R * th.cos(), c[2]],
+                        [R * det::sin(th), side * R * det::cos(th), c[2]],
                         [1.0, 0.0, 0.0],
                         1.0,
                     )
