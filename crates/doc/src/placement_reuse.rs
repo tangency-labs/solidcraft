@@ -388,6 +388,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 to_ref,
                 from_ref,
                 extend_to_face: _,
+                through_all_to_corner: _,
             } = extent;
             no_attachments(f)
                 && to.is_none()
