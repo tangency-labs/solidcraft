@@ -1807,6 +1807,28 @@ fn resuffixed_face<'a>(
     on.next().filter(|_| on.next().is_none())
 }
 
+thread_local! {
+    /// Whether the feature being evaluated stores its face names the plain way ([`crate::Feature::plain_face_names`]):
+    /// set around a feature's evaluation by [`plain_face_names`].
+    static PLAIN_FACE_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Remember `plain` for every face name resolved while the returned guard lives: a feature whose
+/// stored names were saved before a copy could split the face they name still means, by such a
+/// name, the one piece its saved point lies on.
+pub(crate) fn plain_face_names(plain: bool) -> PlainFaceNames {
+    PlainFaceNames(PLAIN_FACE_NAMES.with(|c| c.replace(plain)))
+}
+
+/// Restores what [`plain_face_names`] replaced when it is dropped.
+pub(crate) struct PlainFaceNames(bool);
+
+impl Drop for PlainFaceNames {
+    fn drop(&mut self) {
+        PLAIN_FACE_NAMES.with(|c| c.set(self.0));
+    }
+}
+
 /// [`locate_face`] among `bodies` (with their indices): the one face the name finds there.
 fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)>, name: &str, pick: Option<Vec3>) -> Result<FaceHit, Miss> {
     if legacy_name(name).is_some() {
@@ -1870,9 +1892,25 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)>, name: &st
             });
         }
         // A name stored when the face was one face now matches a piece of every copy that ended
-        // on the same stop face: the pieces of one stem can be pieces of several faces, so the
-        // stored point cannot say which face the name meant (an edit can move another copy's
-        // piece onto it). Such a name asks for a reselection.
+        // on the same stop face: the pieces of one stem can be pieces of several faces, so a name
+        // saved after this asks for a reselection — no stored point can say which face it meant.
+        // A name saved before any copy split the face (the plain way) still means the one piece
+        // its saved point lies on, the face the build that saved it picked there.
+        if PLAIN_FACE_NAMES.with(|c| c.get()) && p.is_finite() {
+            let tolerance = saved_point_tolerance(b);
+            let mut on = None;
+            for face in pieces {
+                if let Some(point) = b.body.point_lies_on_face(face, p, tolerance).map_err(|_| Miss::Several)? {
+                    if on.is_some() {
+                        return Err(Miss::Several);
+                    }
+                    on = Some((face, point));
+                }
+            }
+            if let Some((face, point)) = on {
+                return Ok(FaceHit { body: *only, face, point, verified: names.verified(face), on_point: true });
+            }
+        }
         return Err(Miss::Several);
     }
     if level != Match::Exact || bodies.len() < faces.len() || pick.is_none() {
@@ -2224,10 +2262,21 @@ mod tests {
         let locate = |name: &str, p: Option<Vec3>| locate_in(std::iter::once((0, &body)), name, p).ok();
         // The pieces of one stem can be pieces of several faces (each copy of a source ends on
         // the same stop face), so a stored point — which an edit can move onto another copy's
-        // piece — cannot say which face a bare stem meant. It asks for a reselection, however
-        // many pieces the stored point lies on.
-        for p in [Some(Vec3::new(10., 3., 2.)), Some(Vec3::new(5., 3., 4.)), Some(Vec3::new(-10., 0., 0.)), None] {
+        // piece — cannot say which face a bare stem meant. A name saved after that asks for a
+        // reselection, however many pieces the stored point lies on.
+        for p in [Some(Vec3::new(10., 3., 2.)), Some(Vec3::new(5., 3., 4.)), Some(Vec3::new(10., 3., 4.)), Some(Vec3::new(-10., 0., 0.)), None] {
             assert!(locate("F1:side", p).is_none(), "the pieces stay apart: {p:?}");
+        }
+        // A name saved the plain way (before any copy split the face) still means the one piece
+        // its stored point lies on: the face the build that saved it picked there. A point on
+        // no piece, or on the edge two pieces share, still asks.
+        let _plain = plain_face_names(true);
+        let hit = locate("F1:side", Some(Vec3::new(10., 3., 2.))).expect("the piece at the saved point");
+        assert_eq!(naming::names(&body).faces[hit.face], "F1:side#[F5:side:l2]");
+        let hit = locate("F1:side", Some(Vec3::new(5., 3., 4.))).expect("the piece at the saved point");
+        assert_eq!(naming::names(&body).faces[hit.face], "F1:side#[F5:side:l1]");
+        for p in [Some(Vec3::new(10., 3., 4.)), Some(Vec3::new(-10., 0., 0.)), None] {
+            assert!(locate("F1:side", p).is_none(), "no piece or two pieces still ask: {p:?}");
         }
     }
 

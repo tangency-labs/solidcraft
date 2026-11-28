@@ -2001,6 +2001,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(picks_past_marker(cmd, &f.name, "picked faces"));
         } else {
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &s.model.state_before(id), &nf.kind, nf.component)?;
+            nf.plain_face_names = false;
         }
     }
     // A new To or From Object pick measures against the placements shown now (#16732).
@@ -3810,6 +3811,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
         slot.face_names = new.face_names;
+        slot.plain_face_names = new.plain_face_names;
         slot.param_names = param_names;
         if params.get("participants").is_some() || targets_are_participants {
             slot.participants = new.participants;

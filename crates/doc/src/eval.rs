@@ -16762,6 +16762,9 @@ fn thread_target_bodies<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
 /// it to be picked again), or when the frame the faces are looked up in cannot be made. A hole
 /// placed by length expressions is looked up where they evaluate in `vals`, not where it was made.
 fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
+    // The feature's stored face names resolve with its own plain marker: the incremental
+    // evaluator and the replay both come through here outside `eval_feature`.
+    let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     thread_target_bodies(doc, state, &f.kind)?;
     // Cylindrical emboss resolves its named face in the selected body's frame
     // and certifies an analytic anchor; mesh projection here would undo that.
@@ -19640,8 +19643,22 @@ fn eval_feature(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
-    let result =
-        eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources);
+    let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    let result = eval_feature_kind(
+        doc,
+        vals,
+        f,
+        st,
+        warning,
+        import_report,
+        repair,
+        heal,
+        prepared_meshes,
+        prepared_import,
+        previous_import,
+        history,
+        sources,
+    );
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
     }

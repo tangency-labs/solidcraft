@@ -2421,11 +2421,13 @@ fn a_respaced_pattern_offset_follows_the_numbered_wall_not_the_old_place() {
 }
 
 /// A bare name an unpatched release stored for a mirrored cap now matches the pieces of the
-/// face every copy ended on: the pieces of one stem can be pieces of several faces, so the name
-/// asks for a reselection rather than follow a stored point an edit could move onto another
-/// copy's piece. The same offset picked by its point alone still works.
+/// face every copy ended on. A name saved after this change asks for a reselection rather than
+/// follow a stored point an edit could move onto another copy's piece; a name saved before (the
+/// plain marker the format step writes) still means the one piece its saved point lies on, and
+/// a point on no piece or on several still asks. The same offset picked by its point alone
+/// always works.
 #[test]
-fn a_bare_name_of_a_mirrored_cap_split_from_its_original_asks_for_a_reselection() {
+fn a_bare_name_of_a_mirrored_cap_resolves_only_the_way_it_was_saved() {
     let mut s = Session::default();
     for (command, params) in [
         ("solid.cylinder", json!({"base":[-5,0,30],"axis":[1,0,0],"radius":10,"height":10,"body_name":"Bar"})),
@@ -2457,11 +2459,17 @@ fn a_bare_name_of_a_mirrored_cap_split_from_its_original_asks_for_a_reselection(
     let mut control = Session::new((*s.doc).clone());
     run(&mut control, "solid.offset_face", json!({"faces":[pick],"distance":0.25,"body":"Plate"}));
     let control = plate(&mut control);
-    assert!(rel(control["volume_mm3"].as_f64().unwrap(), plain["volume_mm3"].as_f64().unwrap()) > 1e-6, "the control actually offsets: {control} {plain}");
+    assert!(
+        rel(control["volume_mm3"].as_f64().unwrap(), plain["volume_mm3"].as_f64().unwrap()) > 1e-6,
+        "the control actually offsets: {control} {plain}"
+    );
     // The bare name the unpatched release saved for the mirrored cap, with the pick on it: the
     // copy's cap and the original's are now two pieces of the face they both ended on, and the
-    // pieces of one stem can be pieces of several faces, so the name asks for a reselection
-    // rather than follow a pick an edit could have moved onto another copy's piece.
+    // pieces of one stem can be pieces of several faces, so a name saved after this change asks
+    // for a reselection rather than follow a pick an edit could have moved onto another copy's
+    // piece. The plain marker the format step writes on an older design's features keeps such a
+    // stored name meaning the one piece its saved point lies on: the cap the release that saved
+    // it picked there, found again with no reselection.
     let mut edited = Session::new((*s.doc).clone());
     run(&mut edited, "solid.offset_face", json!({"faces":[pick],"distance":0.25,"body":"Plate"}));
     let mut doc = (*edited.doc).clone();
@@ -2469,12 +2477,30 @@ fn a_bare_name_of_a_mirrored_cap_split_from_its_original_asks_for_a_reselection(
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
     let result = reopened.model.results.last().unwrap();
     let error = result.error.as_ref().map(|e| format!("{e:?}")).unwrap_or_default();
-    assert!(result.error.is_some() && error.contains("reselect"), "the stored bare name asks for a reselection: {error}");
+    assert!(result.error.is_some() && error.contains("reselect"), "a name saved after the change asks for a reselection: {error}");
     let refused = plate(&mut reopened);
     assert!(
         rel(refused["volume_mm3"].as_f64().unwrap(), plain["volume_mm3"].as_f64().unwrap()) < 1e-9,
         "the refused design keeps the unoffset plate exactly: {refused} {plain}"
     );
+    // The same stored name in a design saved before the change, the marker the format step
+    // writes on it: it finds the cap its saved point lies on and offsets it, exactly as the
+    // unpatched release did. A point on no piece still asks.
+    doc.features.last_mut().unwrap().plain_face_names = true;
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    let result = reopened.model.results.last().unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let found = plate(&mut reopened);
+    assert!(
+        rel(found["volume_mm3"].as_f64().unwrap(), control["volume_mm3"].as_f64().unwrap()) < 1e-9,
+        "the plain name offsets the same cap the point does: {found} {control}"
+    );
+    let mut off: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    off["features"].as_array_mut().unwrap().last_mut().unwrap()["faces"] = json!([[75.0, 0.0, 20.0]]);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&off.to_string()).unwrap());
+    let result = reopened.model.results.last().unwrap();
+    let error = result.error.as_ref().map(|e| format!("{e:?}")).unwrap_or_default();
+    assert!(result.error.is_some() && error.contains("reselect"), "a point on no piece still asks: {error}");
 }
 
 /// A two-sided To Object cut, both of its stops removed before the pattern: every copy keeps
