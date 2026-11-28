@@ -61,11 +61,17 @@ fn decode(png: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let data = buffer.get(..info.buffer_size())?;
     // The transformations leave RGBA or grey with alpha, 8 bits a channel; anything else, or a
     // frame of another size, fails the length check below.
+    let pixels = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
     let rgba: Vec<u8> = match info.color_type {
-        png::ColorType::GrayscaleAlpha => data.as_chunks::<2>().0.iter().flat_map(|&[gray, alpha]| [gray, gray, gray, alpha]).collect(),
+        png::ColorType::GrayscaleAlpha => {
+            // Expanded to RGBA this takes 4 bytes a pixel, which the limit must cover too.
+            if pixels.checked_mul(4)? > DECODE_LIMIT {
+                return None;
+            }
+            data.as_chunks::<2>().0.iter().flat_map(|&[gray, alpha]| [gray, gray, gray, alpha]).collect()
+        }
         _ => data.to_vec(),
     };
-    let pixels = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
     (rgba.len() == pixels.checked_mul(4)?).then_some(rgba)
 }
 
