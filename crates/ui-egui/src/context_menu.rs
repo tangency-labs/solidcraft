@@ -3920,11 +3920,21 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
     let target = app.menu.target.clone();
     let mut list = items(app, &target);
     show_current_keys(app, &mut list);
+    let design_picker = target == Target::InsertDesign;
+    let picker_width = (screen.width() - 2.0 * MENU_SCREEN_GAP).clamp(1.0, 520.0);
+    let file_count = list.iter().filter(|i| i.id == "ui.insertOpenDesign").count();
+    let picker_height = list_height(&list) + file_count as f32 * (MenuItem::file_row_height() - 30.0);
+    let picker_room = (screen.height() - 2.0 * MENU_SCREEN_GAP).clamp(1.0, 560.0);
+    if design_picker {
+        crate::home::request_file_previews(app, ctx, list.iter().filter_map(|i| i.params.as_ref()?.get("path")?.as_str()));
+    }
     let mut picked: Option<Item> = None;
     let pointer = ctx.input(|i| i.pointer.latest_pos());
     let mut inside = app.menu.opener.is_some_and(|r| pointer.is_some_and(|p| r.contains(p)));
 
-    let list_at = if target == Target::Workspace {
+    let list_at = if design_picker {
+        screen.center() - vec2(picker_width, picker_height.min(picker_room)) * 0.5
+    } else if target == Target::Workspace {
         pos2(at.x.clamp(screen.left(), (screen.right() - 470.0).max(screen.left())), at.y)
     } else if app.menu.radial {
         let c = radial_center(at, screen);
@@ -3989,7 +3999,30 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
         .constrain(true)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            if target == Target::Workspace {
+            if design_picker {
+                crate::ui_kit::Menu::show(ui, picker_width, |ui| {
+                    egui::ScrollArea::vertical().max_height((picker_room - MENU_CHROME).max(1.0)).show(ui, |ui| {
+                        for (k, item) in list.iter().enumerate() {
+                            if item.id != "ui.insertOpenDesign" {
+                                picked = list_row_lit(ui, item, key_row == Some(k)).or(picked.take());
+                                continue;
+                            }
+                            let art = item
+                                .params
+                                .as_ref()
+                                .and_then(|params| params.get("path")?.as_str())
+                                .and_then(|path| crate::home::file_art(&app.home, path));
+                            let row = MenuItem::from_item(item, key_row == Some(k)).show_file(ui, art);
+                            if key_row == Some(k) && ui.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowDown)) {
+                                row.scroll_to_me(None);
+                            }
+                            if row.clicked() && item.enabled {
+                                picked = Some(item.clone());
+                            }
+                        }
+                    });
+                });
+            } else if target == Target::Workspace {
                 picked = workspace_menu(ui, &list, key_row, (screen.bottom() - list_at.y).max(160.0)).or(picked.take());
             } else {
                 // A menu taller than the window scrolls between full-width bars; a menu opened

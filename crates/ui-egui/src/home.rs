@@ -654,6 +654,18 @@ fn want(h: &mut HomeState, key: &str) {
     }
 }
 
+/// Share the Start page's saved-file previews with Insert Design.
+pub(crate) fn request_file_previews<'a>(app: &mut SolveApp, ctx: &egui::Context, paths: impl Iterator<Item = &'a str>) {
+    for path in paths {
+        want(&mut app.home, path);
+    }
+    poll(app, ctx);
+}
+
+pub(crate) fn file_art(home: &HomeState, path: &str) -> Option<crate::ui_kit::PreviewArt> {
+    texture(home.thumbs.get(path).and_then(Option::as_ref))
+}
+
 /// Open a built-in sample (a copy of the design made for its picture).
 pub fn open_sample(app: &mut SolveApp, i: usize) {
     match app.home.samples.get(&i) {
