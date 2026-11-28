@@ -46,9 +46,9 @@ impl JsonSchema for OffsetFrom {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "What to offset: {edge: [x, y, z]} (the face's edge through that point) or {sketch: id or name, curve: id} (a curve or 3D curve of another sketch lying on the face).",
+            "description": "What to offset: {edge: [x, y, z], body?} (the edge of the face nearest that point [x, y, z] in mm; refused when no edge of the face is near it) or {sketch: id or name, curve: id} (a curve or 3D curve of another sketch, earlier in the timeline than the active sketch, lying on the face).",
             "anyOf": [
-                {"type": "object", "properties": {"edge": point, "body": {"type": "string"}}, "required": ["edge"]},
+                {"type": "object", "properties": {"edge": point, "body": {"type": "string", "description": "The body the edge belongs to, which must be the face's body: any other name is refused. Default: the face's body."}}, "required": ["edge"]},
                 {"type": "object", "properties": {"sketch": {"type": ["string", "integer"]}, "curve": {"type": "string"}}, "required": ["sketch", "curve"]}
             ]
         })
@@ -64,13 +64,14 @@ impl JsonSchema for OffsetFrom {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = required)]
 pub struct OffsetCurveParams {
-    /// A point [x, y, z] in mm on the face. It also picks the side to offset to when the face lies
-    /// on both sides of the source (a curve inside the face); from an edge the curve goes into the
-    /// face.
+    /// A point [x, y, z] in mm on the face: it picks the face (the body's face nearest it). From a
+    /// sketch curve it also picks the side: the offset goes toward the side of the curve that the
+    /// point is on, and a point on the curve itself is refused. From an edge the point does not pick
+    /// the side: the offset always goes into the face.
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     pub face: Option<Point3>,
-    /// The face's body. Default: the body the point is on. Text only; anything else is read as
-    /// left out.
+    /// The face's body, by name. Default: the body nearest the `face` point. A name no body has is
+    /// read as left out, and so is anything that is not text.
     #[serde(default)]
     pub body: Option<String>,
     /// What to offset.
@@ -109,7 +110,8 @@ pub struct OffsetCurveResult {
     /// The largest distance (mm) found between the curve (a cubic B-spline through the exact
     /// offset points) and the true offset, measured between the points it was made through.
     pub deviation: f64,
-    /// The face's boundary cut the offset short (it would have left the face).
+    /// True when the face's boundary cut the offset short (it would have left the face), false
+    /// when the offset runs the source's whole length.
     pub clipped: bool,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
