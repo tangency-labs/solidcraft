@@ -1150,6 +1150,58 @@ fn read_journal_file(mut file: File) -> JournalRead {
     r
 }
 
+/// What a run that died left in its journal, read before [`install`] turns it into a report: what
+/// a restart after the crash tells the user (`apps/solidcraft/src/watchdog.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeadSession {
+    /// Changes made after the last recovery copy (autosave) or save: what the copy lacks. Counted
+    /// only while the journal recorded every command ([`DeadSession::complete`]).
+    pub changes_since_copy: usize,
+    /// The journal recorded every command since its base (it did not fill up or skip any).
+    pub complete: bool,
+    /// The command that was running when the run died, if one was.
+    pub in_flight: Option<String>,
+    /// The run died in its graphics: a startup step that is graphics ([`GRAPHICS_STEPS`]) or a
+    /// native crash in a graphics driver ([`GRAPHICS_MODULES`]).
+    pub graphics: bool,
+    /// A native crash handler recorded the crash (Windows, macOS).
+    pub native: bool,
+}
+
+/// The journal `run` left in the crash folder `dir`, once it has ended (nobody holds its lock):
+/// its process id, last written while the run lasted. `None` when there is none, or when it says
+/// the run ended cleanly or was reported already.
+pub fn dead_session(dir: &Path, run: &crate::recovery::Run) -> Option<DeadSession> {
+    let written = |p: &Path| {
+        fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())
+    };
+    let path = dead_journals(dir).into_iter().find(|p| journal_pid(p) == Some(run.pid) && written(p).is_some_and(|t| run.covers(t)))?;
+    let j = read_journal(&path);
+    if j.reported {
+        return None;
+    }
+    let native = fs::read(native_paths_for(&path).0).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object);
+    let step = j.phase.as_ref().map(|(p, _)| p.as_str()).filter(|p| *p != RUNNING);
+    let module = native.as_ref().and_then(|n| n.get("module")).and_then(Value::as_str).unwrap_or_default();
+    let short = module.rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
+    let graphics = step.is_some_and(|s| GRAPHICS_STEPS.contains(&s)) || (!short.is_empty() && GRAPHICS_MODULES.iter().any(|m| short.starts_with(m)));
+    Some(DeadSession {
+        changes_since_copy: j.replay.len(),
+        complete: j.complete,
+        in_flight: j.in_flight.as_ref().and_then(|c| c.get("command")).and_then(Value::as_str).map(|c| limited(c, 200)),
+        graphics,
+        native: native.is_some(),
+    })
+}
+
+/// The process id in a journal's name (`<time>-<pid>-<seq>.jsonl`).
+fn journal_pid(path: &Path) -> Option<u32> {
+    let stem = path.file_stem()?.to_str()?;
+    let mut parts = stem.rsplitn(3, '-');
+    let _seq = parts.next()?;
+    parts.next()?.parse().ok()
+}
+
 /// Journals of apps that are not running any more (nobody holds their lock).
 fn dead_journals(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir.join("sessions"))
