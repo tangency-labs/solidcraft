@@ -17,8 +17,8 @@ $cases = @(
     @{ Name = 'safe mode'; Graphics = '{"msaa":8,"backend":"vulkan"}'; Env = @{}; Args = @('--safe-mode'); Expect = 'graphics: Dx12' },
     # The graphics start-up test's child crashes, or hangs past its limit: the app still opens, on
     # the software renderer, and no crash report is written for the child.
-    @{ Name = 'start-up test crashes'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE_FAKE = 'crash' }; Args = @(); Expect = 'start-up test failed' },
-    @{ Name = 'start-up test hangs'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE_FAKE = 'hang'; SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS = '2000' }; Args = @(); Expect = 'start-up test failed' },
+    @{ Name = 'start-up test crashes'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE = 'always'; SOLIDCRAFT_GPU_PROBE_FAKE = 'crash' }; Args = @(); Expect = 'start-up test failed' },
+    @{ Name = 'start-up test hangs'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE = 'always'; SOLIDCRAFT_GPU_PROBE_FAKE = 'hang'; SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS = '2000' }; Args = @(); Expect = 'start-up test failed' },
     # Our own window runner (opt-in): the same app, settings and control channel without eframe.
     @{ Name = 'own window runner'; Graphics = $null; Env = @{ SOLIDCRAFT_WINDOW_RUNNER = 'own' }; Args = @(); Expect = 'runs on its own runner' }
 )

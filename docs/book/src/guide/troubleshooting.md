@@ -48,8 +48,10 @@ time is tried again at the next launch; a second one in a row is kept like a cra
 
 The result is kept (in `gpu-probe.json` beside your settings) until SolidCraft or a graphics
 driver is updated, or a launch fails, so later launches don't wait for the test. The test uses
-your chosen graphics API. `WGPU_BACKEND` skips it (that API is used as it is),
-`SOLIDCRAFT_GPU_PROBE=off` skips it and `SOLIDCRAFT_GPU_PROBE=always` runs it every launch.
+your chosen graphics API. It doesn't run when there is nothing to test or it can't test what the
+window gets: in safe mode, with the software renderer chosen, with OpenGL chosen on Linux, and
+when `WGPU_BACKEND` names the API (that API is used as it is). `SOLIDCRAFT_GPU_PROBE=off` skips
+it and `SOLIDCRAFT_GPU_PROBE=always` runs it every launch.
 
 ## A design won't open or hangs while opening
 

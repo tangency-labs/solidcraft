@@ -1901,6 +1901,16 @@ fn main() -> eframe::Result {
         (note, probe) => note.or(probe),
     };
     let probe_failed = probe.software;
+    // The full-graphics trial saved before the test is no attempt when the test picked software:
+    // the next launch must not count it as a failed one (`startup::SafeGraphics`).
+    if probe_failed
+        && tracked
+        && !safe
+        && let Some(path) = backend_path_for_safe.as_ref()
+        && let Err(reason) = startup::update_safe_graphics(path, startup::SafeGraphics::closed_normally)
+    {
+        log::warn!("graphics: safe graphics record not saved: {reason}");
+    }
     let probe_confirm = probe.confirm.clone();
     let wgpu_options = wgpu_options(cpu_renderer, backend_launch.backend.as_deref());
     // Crashes leave a report in the crash folder (solidcraft_engine::crash, docs/crash-reports.md).

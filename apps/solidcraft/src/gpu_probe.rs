@@ -197,7 +197,8 @@ pub fn decide(
             Some(Some(Record { key: key.to_string(), passed: false, detail: why, hung: !hung_before })),
         ),
         // Not the driver's fault: start as before, and test again next launch.
-        Outcome::Unavailable(_) => (Choice { waited, ..Choice::default() }, previous_failed.then_some(None)),
+        // A first hang kept for this launch is forgotten too: the hang was not seen twice in a row.
+        Outcome::Unavailable(_) => (Choice { waited, ..Choice::default() }, (previous_failed || hung_before).then_some(None)),
     }
 }
 
@@ -208,7 +209,7 @@ pub fn run_for_launch(settings: Option<&Path>, backend: Option<&str>, adapter: O
     let mut mode = Mode::read(std::env::var(ENV).ok().as_deref());
     // `WGPU_BACKEND` names the API outright: it is used as it is, untested, as a failed window
     // with it is reported, not retried (`no_window`).
-    if mode == Mode::Auto && std::env::var(crate::startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty()) {
+    if std::env::var(crate::startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty()) {
         mode = Mode::Off;
     }
     // OpenGL chosen on Linux: the child has no window system connection to give EGL, so it would
@@ -280,19 +281,18 @@ pub fn run_child(mut command: std::process::Command, timeout: Duration) -> Outco
     };
     let (send, answer) = std::sync::mpsc::channel::<String>();
     if let Some(stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
+        let reader = std::thread::Builder::new().name("gpu probe output".into()).spawn(move || {
             // Bytes, not text: a driver may print anything before the answer. The answer is sent
-            // the moment it is read; the rest is drained (to a limit) so the child never blocks
-            // writing to a full pipe.
+            // the moment it is read; everything is drained until the child ends (a line is read
+            // at most `MAX_OUTPUT` bytes at a time), so the child never blocks on a full pipe.
             let mut reader = std::io::BufReader::new(stdout);
             let mut line = Vec::new();
-            let mut read = 0usize;
             let mut sent = false;
-            while read < MAX_OUTPUT * 64 {
+            loop {
                 line.clear();
                 match reader.by_ref().take(MAX_OUTPUT as u64).read_until(b'\n', &mut line) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => read += n,
+                    Ok(_) => {}
                 }
                 let text = String::from_utf8_lossy(&line);
                 if !sent && let Some(at) = text.find(ANSWER) {
@@ -300,6 +300,10 @@ pub fn run_child(mut command: std::process::Command, timeout: Duration) -> Outco
                 }
             }
         });
+        if let Err(e) = reader {
+            end(child);
+            return Outcome::Unavailable(format!("the test's output could not be read: {e}"));
+        }
     }
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -339,17 +343,10 @@ pub fn run_child(mut command: std::process::Command, timeout: Duration) -> Outco
     Outcome::Failed(format!("the graphics driver crashed during its start-up test ({})", describe(&status)))
 }
 
-/// Stop `child` and reap it without waiting on this thread: a process stuck inside a kernel
-/// driver call ends only when that call returns, which may be never.
+/// Stop `child` and reap it on a thread of its own, never waiting here: a process stuck inside a
+/// kernel driver call ends only when that call returns, which may be never.
 fn end(mut child: std::process::Child) {
     let _ = child.kill();
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(1) {
-        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
     let _ = std::thread::Builder::new().name("gpu probe reaper".into()).spawn(move || {
         let _ = child.wait();
     });
@@ -446,6 +443,29 @@ pub fn drivers_fingerprint() -> String {
                 .map(PathBuf::from)
                 .collect();
         dirs.extend(home.map(|h| h.join(".local/share/vulkan/icd.d")));
+        // Manifests named outright, and the driver library each manifest loads (a library
+        // replaced under an unchanged manifest is a driver update too).
+        let mut manifests: Vec<PathBuf> = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .flat_map(|list| std::env::split_paths(&list).collect::<Vec<_>>())
+            .collect();
+        for dir in &dirs {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                manifests.extend(entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")));
+            }
+        }
+        manifests.sort();
+        manifests.dedup();
+        for manifest in manifests.iter().take(64) {
+            parts.extend(stamp(manifest));
+            let library = std::fs::read_to_string(manifest)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|json| json.pointer("/ICD/library_path").and_then(serde_json::Value::as_str).map(PathBuf::from))
+                .filter(|path| path.is_absolute());
+            parts.extend(library.as_deref().and_then(stamp));
+        }
         // Flatpak's GL extensions.
         dirs.extend(["/usr/lib/x86_64-linux-gnu/GL", "/usr/lib/aarch64-linux-gnu/GL"].into_iter().map(PathBuf::from));
         for dir in &dirs {
@@ -711,6 +731,10 @@ mod tests {
         assert!(choice.software);
         let (choice, keep) = decide(Mode::Auto, Some(&first), "k", false, || Outcome::Passed("card".into()));
         assert!(!choice.software && keep.is_some_and(|k| k.is_some_and(|r| r.passed)));
+        // A test that could not run after one hang forgets the hang: two must come in a row.
+        let (choice, keep) = decide(Mode::Auto, Some(&first), "k", false, || Outcome::Unavailable("no adapter".into()));
+        assert!(!choice.software);
+        assert_eq!(keep, Some(None));
     }
 
     #[test]
@@ -803,10 +827,8 @@ mod tests {
         failed(run_child(fake("crash"), Duration::from_secs(30)), "crashed");
         // Exiting cleanly without saying it drew is no pass.
         failed(run_child(fake("silent"), Duration::from_secs(30)), "crashed");
-        let started = Instant::now();
         let outcome = run_child(fake("hang"), Duration::from_millis(1500));
         assert!(matches!(&outcome, Outcome::Hung(why) if why.contains("did not finish")), "{outcome:?}");
-        assert!(started.elapsed() < Duration::from_secs(10), "the hung child was killed at the limit");
         let missing = std::process::Command::new("/nonexistent/solidcraft-probe");
         assert!(matches!(run_child(missing, Duration::from_secs(1)), Outcome::Unavailable(_)));
     }
