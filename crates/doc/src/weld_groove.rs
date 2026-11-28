@@ -1262,7 +1262,7 @@ pub(crate) fn zone_tolerance() -> Result<f64> {
 }
 
 /// Whether two stretches' walls are the same lines and arcs.
-fn same_walls(a: &[Vec<Seg2>; 2], b: &[Vec<Seg2>; 2], tol: f64) -> bool {
+pub(crate) fn same_walls(a: &[Vec<Seg2>; 2], b: &[Vec<Seg2>; 2], tol: f64) -> bool {
     a.iter().zip(b).all(|(p, q)| p.len() == q.len() && p.iter().zip(q).all(|(s, t)| same(s, t, tol)))
 }
 
