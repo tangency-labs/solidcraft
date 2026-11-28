@@ -2930,7 +2930,7 @@ fn a_section_past_a_corner_far_from_the_origin_is_refused() {
             start: *start,
             end: *end,
         },
-        other => panic!("not moved: {other:?}"),
+        other @ Curve::Nurbs { .. } => panic!("not moved: {other:?}"),
     };
     let lip: Vec<Curve> = r3_lip().iter().map(moved).collect();
     let path: Vec<Curve> = r3_perimeter().iter().map(moved).collect();
