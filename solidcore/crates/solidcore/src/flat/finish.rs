@@ -8,6 +8,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use crate::math::det;
 use serde::{Deserialize, Serialize};
 
 use super::region::{self, Join};
@@ -174,7 +175,7 @@ pub fn label(text: &str, at: [f64; 2], height: f64, angle: f64) -> Vec<Ring> {
     let Some([x0, y0, _, _]) = region::ring_bounds(&lines) else {
         return Vec::new();
     };
-    let (s, c) = angle.sin_cos();
+    let (s, c) = det::sin_cos(angle);
     lines
         .into_iter()
         .map(|l| {
@@ -203,7 +204,7 @@ fn depth(r: &[Shape], p: P2) -> f64 {
             let ll = (ex * ex + ey * ey).max(1e-24);
             let t = (((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / ll).clamp(0.0, 1.0);
             let (dx, dy) = (p[0] - a[0] - t * ex, p[1] - a[1] - t * ey);
-            best = best.min(dx.hypot(dy));
+            best = best.min(det::hypot(dx, dy));
         }
     }
     best
@@ -359,7 +360,7 @@ fn line_band(lines: &[Ring], m: f64) -> Region {
         .iter()
         .flat_map(|l| l.iter().zip(l.iter().skip(1)))
         .map(|(&a, &b)| {
-            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let len = det::hypot(b[0] - a[0], b[1] - a[1]);
             // `u` along the segment and `n` to its left, each `m` long
             let u = if len > 0.0 {
                 [(b[0] - a[0]) / len * m, (b[1] - a[1]) / len * m]
@@ -797,7 +798,7 @@ mod tests {
     /// The farthest a point of `out`'s rings, or the middle of one of their sides, lies inside
     /// the circle of radius `r` about `c` (mm); 0 or less when none is inside.
     fn inside_circle(out: &Shape, c: P2, r: f64) -> f64 {
-        let short = |p: P2| r - (p[0] - c[0]).hypot(p[1] - c[1]);
+        let short = |p: P2| r - det::hypot(p[0] - c[0], p[1] - c[1]);
         out.rings()
             .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)))
             .map(|(a, b)| short(*a).max(short([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0])))
@@ -815,7 +816,7 @@ mod tests {
     fn grid_slack(shape: &Shape) -> f64 {
         let b = region::ring_bounds(shape.rings()).unwrap();
         let h = (b[2] - b[0]).max(b[3] - b[1]) / 2.0;
-        SQRT_2 * 2f64.powi(h.log2().ceil() as i32 - 29)
+        SQRT_2 * det::powi(2f64, det::log2(h).ceil() as i32 - 29)
     }
 
     /// The most a relief of radius `r` in a square inside corner cuts past its circle (mm²): its
@@ -827,7 +828,7 @@ mod tests {
     /// two walls.
     fn square_corner_slack(r: f64) -> f64 {
         let outer = r + RELIEF_CHORD;
-        let phi = 2.0 * (r * FRAC_1_SQRT_2 / outer).acos();
+        let phi = 2.0 * det::acos(r * FRAC_1_SQRT_2 / outer);
         phi * (outer * outer - r * r)
     }
 
@@ -1069,7 +1070,7 @@ mod tests {
         assert_inside(&strip, &s, 1.0);
         let b = region::ring_bounds(&s).unwrap();
         // 20 x 0.85^10 = 3.94 mm is the first step under the 4 mm of room
-        assert!(close(b[3] - b[1], 20.0 * 0.85f64.powi(10), 1e-9));
+        assert!(close(b[3] - b[1], 20.0 * det::powi(0.85f64, 10), 1e-9));
     }
 
     #[test]
