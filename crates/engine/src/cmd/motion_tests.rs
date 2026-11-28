@@ -1343,7 +1343,7 @@ fn an_in_context_sketch_follows_only_the_parts_it_reads() {
     let first = projected(&s);
     run(&mut s, "joint.drive", json!({"joint": "Pivot", "value": "30 deg"}));
     assert!(s.model.last_recomputed > 0, "the slot sketch reads the base, which turned relative to it");
-    assert_ne!(projected(&s).links, first.links, "the base's edge is where the arm now sees it");
+    assert_eq!(projected(&s).links, first.links, "the base's edge stays where the arm saw it when the slot was drawn (#22837)");
     same_bodies(&s.model.state(), &rebuilt(&s));
     // The whole assembly moved as one (both occurrences by the same turn and shift): nothing the
     // sketch reads moved relative to it.

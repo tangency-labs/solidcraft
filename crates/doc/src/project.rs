@@ -52,7 +52,8 @@ pub(crate) fn source_sketches(source: &LinkSource) -> Result<std::collections::B
 }
 
 /// Keep foreign sketch references in the assembly context in which an independently placed
-/// part was drawn. Root and same-component references continue to use their live placements.
+/// part was drawn. References made in a root sketch, and same-component references, continue to
+/// use their live placements; a root source seen from a part is captured like any other.
 pub fn capture_link_sketch_placements(
     doc: &Document,
     author: u64,
