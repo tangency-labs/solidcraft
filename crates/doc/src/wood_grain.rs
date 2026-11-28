@@ -243,6 +243,30 @@ impl Grain {
 /// are straight lines; farther would cost the grain's precision).
 pub const MAX_PITH_MM: f64 = 100_000.0;
 
+/// Wood grain as a body's display mesh shows it.
+impl crate::Document {
+    /// A body's wood grain, from its own look (face overrides aside), set up for its display
+    /// mesh: `None` when its look has no grain.
+    pub fn model_body_wood(&self, body: &crate::ModelBody) -> Option<WoodShade> {
+        self.look_wood(body, &self.model_body_look(body)?)
+    }
+
+    /// The wood grain `look` gives `body` (on any of its faces: the grain runs through the
+    /// whole body, so a face's grain lines up with its neighbours').
+    pub fn look_wood(&self, body: &crate::ModelBody, look: &crate::appearance::Look) -> Option<WoodShade> {
+        let grain = look.grain.as_ref()?;
+        let mesh = body.mesh();
+        let shade = grain.shade(&body.name, &mesh.positions, &mesh.triangles)?;
+        // The look's own colour and roughness finish the wood: its colour tints the species
+        // (from its starter preset's colour), its roughness is the gloss.
+        let preset = crate::appearance_pack::find(&format!("starter.wood.{}", grain.species)).and_then(|p| match p.recipe {
+            crate::appearance_pack::Recipe::Opaque(r) => Some(r.color),
+            _ => None,
+        });
+        Some(Grain::finished(shade, preset, look.color, look.pbr.map(|p| p.roughness())))
+    }
+}
+
 /// `pith_offset_mm`: `[across the width, across the thickness]`, or one number (across the
 /// thickness).
 fn parse_pith(v: &Value) -> Result<[f64; 2], String> {
