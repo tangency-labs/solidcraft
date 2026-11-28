@@ -271,7 +271,12 @@ fn corner(region: &Region2, at: Vec3, t: Vec3, up: Vec3, next: Vec3, zone: f64) 
     // in the section's plane: the axis through the root, and the side the turn moves forward
     let a = plane.to_local(at + axis);
     let forward = Vec2::new(-a.y, a.x);
-    let far = 10.0 * reach(region, a)?.abs().max(reach(region, forward)?.abs()).max(reach(region, Vec2::new(-forward.x, -forward.y))?.abs()) + 10.0;
+    // the half-plane must hold the whole section: its reach both ways along the axis and across it
+    let mut most = 0.0_f64;
+    for u in [a, Vec2::new(-a.x, -a.y), forward, Vec2::new(-forward.x, -forward.y)] {
+        most = most.max(reach(region, u)?.abs());
+    }
+    let far = 10.0 * most + 10.0;
     let half = Region2 {
         outer: Loop2::polygon(&[
             Vec2::new(-far * a.x, -far * a.y),

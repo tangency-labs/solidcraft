@@ -1,11 +1,12 @@
 //! Floating welds: a fillet along a sketch line on the path's left and above the sketch, each flip
 //! and an angle between the legs other than 90°, flat, convex and concave faces and a groove
 //! between two sketched walls, all against their closed-form volumes; along an arc turning either
-//! way (Pappus), and an arc tighter than the weld refused; a sketched rectangle with the weld
-//! inside (corners united) and outside (corners wrapped round, closed at the start too); a 3D
-//! sketch's corner turning up (united) and down (wrapped), each with its notice; a U-turn split
-//! into two welds; a free curve, pieces that do not join and an up direction along the path
-//! refused; a concave face too deep refused with the depth that builds, which builds; the weld
+//! way (Pappus), a negative angle the arc about the reversed axis, and an arc tighter than the weld
+//! refused; a sketched rectangle with the weld inside (corners united) and outside (corners wrapped
+//! round, closed at the start too), and an outside corner of a section far taller than wide wrapped
+//! whole; a 3D sketch's corner turning up (united) and down (wrapped), each with its notice; a
+//! U-turn split into two welds; a free curve, pieces that do not join and an up direction along the
+//! path refused; a concave face too deep refused with the depth that builds, which builds; the weld
 //! moved and turned with its path (T216); and a spot built from a sketch point and normal, the same
 //! spot wherever it is placed.
 
@@ -152,6 +153,33 @@ fn along_an_arc_the_weld_is_its_section_turned_either_way() {
         let (body, _) = one(&path, &fillet(), &flat());
         close(volume(&body), AREA * distance * FRAC_PI_2, "arc");
     }
+}
+
+#[test]
+fn an_arc_with_a_negative_angle_is_the_arc_about_the_reversed_axis() {
+    // clockwise about +Z by -90 degrees from (50, 0, 0) to (0, -50, 0), as about -Z by +90: the
+    // leg lies outside the bend, between radii 50 and 56, the body where the arc runs (y <= 0)
+    let by_angle = [PathSeg::Arc { a: v(50.0, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, 1.0), angle: -FRAC_PI_2 }];
+    let by_axis = [PathSeg::Arc { a: v(50.0, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, -1.0), angle: FRAC_PI_2 }];
+    let ((a, _), (b, _)) = (one(&by_angle, &fillet(), &flat()), one(&by_axis, &fillet(), &flat()));
+    close(volume(&a), AREA * 52.0 * FRAC_PI_2, "negative angle");
+    let (p, q) = (a.exact_bounds().unwrap(), b.exact_bounds().unwrap());
+    for (got, want) in [(p.min.x, 0.0), (p.max.x, 56.0), (p.min.y, -56.0), (p.max.y, 0.0), (p.min.z, 0.0), (p.max.z, LEG)] {
+        assert!((got - want).abs() < 1e-6, "bounds {p:?}");
+    }
+    for (s, t) in [(p.min, q.min), (p.max, q.max)] {
+        assert!((s.x - t.x).abs() < 1e-6 && (s.y - t.y).abs() < 1e-6 && (s.z - t.z).abs() < 1e-6, "{p:?} against {q:?}");
+    }
+}
+
+#[test]
+fn an_outside_corner_wraps_a_section_taller_than_it_is_wide() {
+    // legs 1 along the sketch and 100 up, turning right: the whole 50 mm² section is turned a
+    // quarter round the corner's vertical axis, its centroid 1/3 from it
+    let tall = FloatSection::Fillet { legs: [1.0, 100.0], angle: FRAC_PI_2, flip_side: false, flip_up: false };
+    let (body, notes) = one(&lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0), v(100.0, -100.0, 0.0)]), &tall, &flat());
+    close(volume(&body), 50.0 * 200.0 + 50.0 / 3.0 * FRAC_PI_2, "outside corner");
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]
