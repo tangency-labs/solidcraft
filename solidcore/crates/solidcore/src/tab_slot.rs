@@ -22,6 +22,7 @@
 //! | [`vary`], [`stretch_seed`]    | none     |
 
 use crate::error::{Result, SolidError};
+use crate::math::det;
 use crate::math::Point2;
 use crate::prism::placement::LoopPlacement;
 use crate::prism::profile::{Loop2, Region2, Seg2};
@@ -485,7 +486,7 @@ pub fn slot_outline_along(
     thickness_clearance: f64,
     d: crate::math::Vec2,
 ) -> Result<Region2> {
-    if !(d.x.is_finite() && d.y.is_finite() && (d.x.hypot(d.y) - 1.0).abs() <= 1e-9) {
+    if !(d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
     }
     let r = slot_outline_split(start, width, faces, clearance, thickness_clearance)?;

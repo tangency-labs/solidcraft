@@ -304,7 +304,7 @@ fn seg_max_along(seg: &Seg2, d: Vec2, eps: f64) -> Option<f64> {
             let ends = d.dot(seg.start()).max(d.dot(seg.end()));
             // The circle's point furthest along `d` is at angle `atan2(d)`; the arc holds it
             // when that angle lies within its sweep.
-            let toward = d.y.atan2(d.x);
+            let toward = det::atan2(d.y, d.x);
             let into = ((toward - start) * sweep.signum()).rem_euclid(TAU);
             Some(if into <= sweep.abs() {
                 d.dot(center) + radius
@@ -1102,7 +1102,7 @@ fn distance_to_segment(p: Point2, s: Point2, e: Point2) -> f64 {
     } else {
         0.0
     };
-    (p.x - s.x - t * d.x).hypot(p.y - s.y - t * d.y)
+    det::hypot(p.x - s.x - t * d.x, p.y - s.y - t * d.y)
 }
 
 /// The chord of a span when the span lies within `tol` of it (its control points do, and by

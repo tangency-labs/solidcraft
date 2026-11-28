@@ -25,6 +25,7 @@
 //! | [`pair_at`]            | none     |
 
 use crate::error::{Result, SolidError};
+use crate::math::det;
 use crate::math::{Point3, Vec3};
 
 /// Two plane normals within this angle (radians) of each other are parallel; a normal within it
@@ -112,7 +113,7 @@ pub fn bearing(a: Vec3, b: Vec3) -> Result<Bearing> {
     // where `acos` of the dot loses half the digits.
     let sin = a.cross(b).length();
     let cos = a.dot(b);
-    let angle = sin.atan2(cos);
+    let angle = det::atan2(sin, cos);
     let slack = SQUARE_SLACK;
     if angle <= slack {
         Ok(Bearing::Same)
@@ -513,7 +514,7 @@ pub fn footprint_on(
         return Err(invalid("tol must be positive and finite"));
     }
     let (_, _, _, n) = crate::prism::profile::axes(frame);
-    let facing_down = -SQUARE_SLACK.cos();
+    let facing_down = -det::cos(SQUARE_SLACK);
     let read = crate::prism::sheet::planar_face_regions(k, t, frame, tol, |face, normal| {
         let Some(normal) = normal else {
             return Ok(false);
@@ -602,7 +603,8 @@ pub fn footprint_across(
             runs.push(pieces);
         }
     }
-    let near = |a: crate::math::Point2, b: crate::math::Point2| (a.x - b.x).hypot(a.y - b.y) <= tol;
+    let near =
+        |a: crate::math::Point2, b: crate::math::Point2| det::hypot(a.x - b.x, a.y - b.y) <= tol;
     let start = |r: &[Seg2]| r.first().map(|s| s.point_at(0.0));
     let end = |r: &[Seg2]| r.last().map(|s| s.point_at(1.0));
     // join the curves end to end into closed loops
@@ -724,7 +726,7 @@ pub fn passes_through(
         return Err(invalid("tol must be positive and finite"));
     }
     let (_, _, _, n) = crate::prism::profile::axes(frame);
-    let facing_down = -SQUARE_SLACK.cos();
+    let facing_down = -det::cos(SQUARE_SLACK);
     let far = std::cell::RefCell::new(Vec::new());
     crate::prism::sheet::planar_face_regions(k, s, frame, tol, |face, normal| {
         let Some(normal) = normal else {
@@ -1020,7 +1022,7 @@ fn face_regions_in(
     tol: f64,
 ) -> Result<Vec<crate::prism::profile::Region2>> {
     let n = p.normal;
-    let up = SQUARE_SLACK.cos();
+    let up = det::cos(SQUARE_SLACK);
     let s_on: Vec<_> = read_faces(k, s, frame, tol)?
         .into_iter()
         .filter(|f| {
@@ -1077,8 +1079,8 @@ pub fn strip_direction(p: Plane, a: Plane) -> Result<crate::math::Vec2> {
     let [yx, yy, yz] = frame.y_axis;
     let m = a.normal;
     let (mu, mw) = (m.dot(Vec3::new(xx, xy, xz)), m.dot(Vec3::new(yx, yy, yz)));
-    let len = mu.hypot(mw);
-    if !(len.is_finite() && len > SQUARE_SLACK.sin()) {
+    let len = det::hypot(mu, mw);
+    if !(len.is_finite() && len > det::sin(SQUARE_SLACK)) {
         return Err(invalid("the plate face's normal has no part in p's plane"));
     }
     Ok(crate::math::Vec2::new(-mw / len, mu / len))
@@ -1098,7 +1100,7 @@ pub fn strip_across(
     tol: f64,
 ) -> Result<(f64, f64)> {
     check_tol(tol)?;
-    if !(d.x.is_finite() && d.y.is_finite() && (d.x.hypot(d.y) - 1.0).abs() <= 1e-9) {
+    if !(d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
     }
     sigma
@@ -1125,7 +1127,7 @@ pub fn slot_thickness(
     }
     check_plane(p)?;
     let frame = frame_of(p)?;
-    let down = -SQUARE_SLACK.cos();
+    let down = -det::cos(SQUARE_SLACK);
     Ok(read_faces(k, s, &frame, tol)?
         .into_iter()
         .filter(|f| f.plane.is_some_and(|q| q.normal.dot(p.normal) <= down) && f.high < -tol)
@@ -1168,7 +1170,7 @@ pub fn slot_thickness_under(
     }
     check_plane(p)?;
     let frame = frame_of(p)?;
-    let down = -SQUARE_SLACK.cos();
+    let down = -det::cos(SQUARE_SLACK);
     let mut far: Vec<_> = read_faces(k, s, &frame, tol)?
         .into_iter()
         .filter(|f| f.plane.is_some_and(|q| q.normal.dot(p.normal) <= down) && f.high < -tol)
@@ -1276,7 +1278,7 @@ pub fn tab_prism(
     faces: (f64, f64),
 ) -> Result<crate::topology::Brep> {
     check_plane(p)?;
-    if !(d.x.is_finite() && d.y.is_finite() && (d.x.hypot(d.y) - 1.0).abs() <= 1e-9) {
+    if !(d.x.is_finite() && d.y.is_finite() && (det::hypot(d.x, d.y) - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
     }
     let (wa, wb) = faces;
@@ -1426,7 +1428,7 @@ pub fn boxes_gap(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), tol: f64) -> 
             .zip(&a.1)
             .zip(b.0.iter().zip(&b.1))
             .map(|((al, ah), (bl, bh))| (bl - ah).max(al - bh).max(0.0))
-            .fold(0.0_f64, f64::hypot);
+            .fold(0.0_f64, det::hypot);
     (gap > tol).then_some(gap)
 }
 
@@ -1458,7 +1460,7 @@ pub fn choose_contact(distances: &[f64], tol: f64) -> Option<usize> {
 /// segments are measured at their ends.
 fn seg_distance(seg: &crate::prism::profile::Seg2, q: crate::math::Point2) -> f64 {
     use crate::prism::profile::Seg2;
-    let d = |a: crate::math::Point2| (a.x - q.x).hypot(a.y - q.y);
+    let d = |a: crate::math::Point2| det::hypot(a.x - q.x, a.y - q.y);
     match *seg {
         Seg2::Line { a, b } => {
             let (ex, ey) = (b.x - a.x, b.y - a.y);
@@ -1468,7 +1470,7 @@ fn seg_distance(seg: &crate::prism::profile::Seg2, q: crate::math::Point2) -> f6
             } else {
                 0.0
             };
-            (a.x + s * ex - q.x).hypot(a.y + s * ey - q.y)
+            det::hypot(a.x + s * ex - q.x, a.y + s * ey - q.y)
         }
         Seg2::Arc {
             center,
@@ -1477,9 +1479,12 @@ fn seg_distance(seg: &crate::prism::profile::Seg2, q: crate::math::Point2) -> f6
             sweep,
         } => {
             let at = |t: f64| {
-                crate::math::Point2::new(center.x + radius * t.cos(), center.y + radius * t.sin())
+                crate::math::Point2::new(
+                    center.x + radius * det::cos(t),
+                    center.y + radius * det::sin(t),
+                )
             };
-            let ang = (q.y - center.y).atan2(q.x - center.x);
+            let ang = det::atan2(q.y - center.y, q.x - center.x);
             let rel = if sweep >= 0.0 {
                 (ang - start).rem_euclid(core::f64::consts::TAU)
             } else {
@@ -1542,7 +1547,7 @@ pub fn contact_distance(
         .iter()
         .map(|r| clipped_distance(&sigma, r, q))
         .fold(f64::INFINITY, f64::min);
-    Ok(within.is_finite().then(|| height.hypot(within)))
+    Ok(within.is_finite().then(|| det::hypot(height, within)))
 }
 
 /// Whether `q` lies in the closed region `r` (its boundary counts as in).
@@ -1613,7 +1618,7 @@ fn param_on(g: &crate::prism::profile::Seg2, c: crate::math::Point2) -> Option<f
             sweep,
             ..
         } => {
-            let ang = (c.y - center.y).atan2(c.x - center.x);
+            let ang = det::atan2(c.y - center.y, c.x - center.x);
             let rel = if sweep >= 0.0 {
                 (ang - start).rem_euclid(core::f64::consts::TAU)
             } else {

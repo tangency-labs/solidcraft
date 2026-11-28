@@ -3,6 +3,7 @@
 //! beside its assertion.
 
 use super::*;
+use crate::math::det;
 
 fn plane(px: f64, py: f64, pz: f64, nx: f64, ny: f64, nz: f64) -> Plane {
     Plane::through(Vec3::new(px, py, pz), Vec3::new(nx, ny, nz)).expect("plane")
@@ -54,7 +55,7 @@ fn bearings() {
     assert_eq!(bearing(Vec3::Z, Vec3::X).unwrap(), Bearing::Square);
     // A wall tilted 5° from upright: its side face's normal is (cos 5°, 0, sin 5°), 85° from +z.
     let tilt = 5.0_f64.to_radians();
-    let side = Vec3::new(tilt.cos(), 0.0, tilt.sin());
+    let side = Vec3::new(det::cos(tilt), 0.0, det::sin(tilt));
     match bearing(Vec3::Z, side).unwrap() {
         Bearing::Oblique(deg) => assert!((deg - 85.0).abs() < 1e-9, "{deg}"),
         b => panic!("{b:?}"),
@@ -66,14 +67,14 @@ fn bearing_slack_boundary() {
     // Just inside and just outside SQUARE_SLACK of square: 90° ± (slack ∓ 10⁻⁷ rad).
     let inside = SQUARE_SLACK - 1.0e-7;
     let outside = SQUARE_SLACK + 1.0e-7;
-    let v = |a: f64| Vec3::new(a.cos(), 0.0, a.sin());
+    let v = |a: f64| Vec3::new(det::cos(a), 0.0, det::sin(a));
     assert_eq!(bearing(Vec3::Z, v(inside)).unwrap(), Bearing::Square);
     assert!(matches!(
         bearing(Vec3::Z, v(outside)).unwrap(),
         Bearing::Oblique(_)
     ));
     // And of parallel.
-    let w = |a: f64| Vec3::new(a.sin(), 0.0, a.cos());
+    let w = |a: f64| Vec3::new(det::sin(a), 0.0, det::cos(a));
     assert_eq!(bearing(Vec3::Z, w(inside)).unwrap(), Bearing::Same);
     assert!(matches!(
         bearing(Vec3::Z, w(outside)).unwrap(),
@@ -586,12 +587,12 @@ fn the_pair_is_a_joint_a_skip_or_not_square() {
     let tilted = [
         Plane::through(
             Vec3::new(0.0, 30.0, 6.0),
-            Vec3::new(0.0, -tilt.cos(), tilt.sin()),
+            Vec3::new(0.0, -det::cos(tilt), det::sin(tilt)),
         )
         .unwrap(),
         Plane::through(
             Vec3::new(0.0, 36.0, 6.0),
-            Vec3::new(0.0, tilt.cos(), -tilt.sin()),
+            Vec3::new(0.0, det::cos(tilt), -det::sin(tilt)),
         )
         .unwrap(),
     ];
