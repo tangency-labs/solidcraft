@@ -2270,20 +2270,21 @@ fn a_stitch_too_deep_names_the_least_depth_of_its_spans() {
         [(0.02, 0.08), (0.10, 0.16), (0.18, 0.24)],
         [(0.76, 0.82), (0.84, 0.90), (0.92, 0.98)],
     ] {
+        // a depth of 1.3 is too deep for every span here: each call has to be refused, and
+        // with a depth
         let mut depth = |spans: &[(f64, f64)]| {
-            let refused = bead(spans, -1.3).err()?;
-            let fit = refused.fit();
-            assert!(
-                fit.is_some_and(|f| f.measure == FitMeasure::Sagitta),
-                "{spans:?} refused without a depth: {refused}"
-            );
-            fit.map(|f| f.size)
+            let Err(refused) = bead(spans, -1.3) else {
+                panic!("{spans:?} was built at a depth of 1.3");
+            };
+            match refused.fit() {
+                Some(fit) if fit.measure == FitMeasure::Sagitta => fit.size,
+                _ => panic!("{spans:?} refused without a depth: {refused}"),
+            }
         };
-        let alone: Vec<f64> = stitch.iter().filter_map(|&s| depth(&[s])).collect();
+        let alone: Vec<f64> = stitch.iter().map(|&s| depth(&[s])).collect();
         let least = alone.iter().copied().fold(f64::INFINITY, f64::min);
-        let together = depth(&stitch).expect("the stitch is refused with a depth");
+        let together = depth(&stitch);
         println!("spans alone {alone:?}, together {together}");
-        assert!(least.is_finite(), "no span alone is refused with a depth");
         assert!(
             together.to_bits() == least.to_bits(),
             "{together} against {alone:?}"
@@ -2654,24 +2655,25 @@ fn a_sagitta_too_large_for_several_joints_is_refused_with_the_smallest_fit() {
         let sizes = vec![size; edges.len()];
         weld_bead_body(&mut k, &mut part, edges, &sizes, h, &[], &[], SQUARE)
     };
-    let depth = |refused: Result<Brep, SolidError>| {
-        let refused = refused.err()?;
-        let fit = refused.fit();
-        assert!(
-            fit.is_some_and(|f| f.measure == FitMeasure::Sagitta),
-            "refused without a depth: {refused}"
-        );
-        fit.map(|f| f.size)
+    // a depth of 1.3 is too deep for every joint here: each call has to be refused, and with
+    // a depth
+    let depth = |edges: &[EdgeId], made: Result<Brep, SolidError>| {
+        let Err(refused) = made else {
+            panic!("{edges:?} was built at a depth of 1.3");
+        };
+        match refused.fit() {
+            Some(fit) if fit.measure == FitMeasure::Sagitta => fit.size,
+            _ => panic!("{edges:?} refused without a depth: {refused}"),
+        }
     };
     let alone: Vec<f64> = joints
         .iter()
-        .filter_map(|&e| depth(bead(&[e], -1.3)))
+        .map(|&e| depth(&[e], bead(&[e], -1.3)))
         .collect();
     let least = alone.iter().copied().fold(f64::INFINITY, f64::min);
-    assert!(least.is_finite(), "no joint alone is refused with a depth");
     let back = [joints[1], joints[0]];
     for edges in [&joints[..], &back[..]] {
-        let together = depth(bead(edges, -1.3)).expect("the joints are refused with a depth");
+        let together = depth(edges, bead(edges, -1.3));
         println!("joints alone {alone:?}, together {together}");
         assert!(
             (together - least).abs() <= 1e-9 * least,

@@ -3787,23 +3787,16 @@ mod tests {
         assert_eq!(blend.arc_unproved(&k, &station(-4.0)).unwrap(), Some(0));
     }
 
-    /// A side's proof is not empty. In a square corner between two planes the first side's
-    /// feet at a leg of 5 are proved between three of its stations. With the last station's
-    /// foot moved onto the other branch (across the edge, on the plane's continuation) they
-    /// are not: a piece stays unproved, a miss, not a pass. And a station of the net is
-    /// solved from the proved pieces: it has the feet a search finds, and with a side's
-    /// pieces moved off the foot that side's foot is a defect, never "no toe".
-    #[test]
-    fn a_foot_on_the_other_branch_is_not_proved() {
-        use super::{leader_of, normal_at, FootBlend, FootStation, Miss, MissKind, SideMiss};
+    /// A square inside corner between two planes along the z axis from 0 to 10, as a foot
+    /// blend, with the leader's interval.
+    fn square_corner(k: &crate::kernel::Kernel) -> (super::FootBlend, [f64; 2]) {
+        use super::{leader_of, normal_at, FootBlend};
         use crate::curve::curve::Curve;
         use crate::geom::extent1d::Extent1d;
         use crate::geom::vector3d::{Point3, Vec3};
-        use crate::kernel::{Kernel, KernelOptions};
         use crate::primitive::api_curves::create_line_segment;
         use crate::surface::plane::Plane;
         use crate::surface::surface::Surface;
-        let k = Kernel::new(&KernelOptions::default());
         let line =
             create_line_segment(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 10.0)).unwrap();
         let leader = leader_of(&Curve::from(line)).unwrap();
@@ -3820,7 +3813,7 @@ mod tests {
         let surfaces = planes.map(|(n, _)| Surface::from(Plane::from_normal(Point3::ZERO, n)));
         let mut sides = [1.0; 2];
         for ((surface, (_, into)), side) in surfaces.iter().zip(planes).zip(sides.iter_mut()) {
-            let n = normal_at(&k, surface, origin).unwrap().unwrap();
+            let n = normal_at(k, surface, origin).unwrap().unwrap();
             if n.cross(tangent).dot(into) < 0.0 {
                 *side = -1.0;
             }
@@ -3828,6 +3821,183 @@ mod tests {
         let [first, second] = surfaces;
         let blend =
             FootBlend::from_parts(leader, interval, [Some(first), Some(second)], sides).unwrap();
+        (blend, [lo, hi])
+    }
+
+    /// How many of the polls `run` makes of the kernel's cancel token are this operation's
+    /// own: `run` is stopped at each of its polls in turn, and those that stop it as
+    /// cancelled by `OP` are counted. Uncancelled, `run` has to pass.
+    fn own_polls<T>(run: impl Fn(&crate::kernel::Kernel) -> crate::Result<T>) -> u64 {
+        use super::OP;
+        use crate::kernel::{CancelToken, Kernel, KernelOptions};
+        use crate::SolidError;
+        let counting = CancelToken::after_polls(u64::MAX);
+        let mut k = Kernel::new(&KernelOptions::default());
+        k.set_cancel_token(counting.clone());
+        assert!(run(&k).is_ok(), "the proof does not pass uncancelled");
+        let total = counting.polls().unwrap();
+        let mut own = 0;
+        for limit in 1..=total {
+            let mut k = Kernel::new(&KernelOptions::default());
+            k.set_cancel_token(CancelToken::after_polls(limit));
+            if let Err(SolidError::Cancelled { operation }) = run(&k) {
+                if operation == OP {
+                    own += 1;
+                }
+            }
+        }
+        own
+    }
+
+    /// A cancelled proof stops at its next piece. The sagitta bound's work list polls what
+    /// it is given before each part: stopped at any of its polls it returns the cancellation
+    /// at once. The rise's and the feet's work lists poll the kernel's token before each
+    /// piece: each is stopped by polls of its own. With a poll taken out, the bound's is
+    /// never called, the rise has no poll of its own, and the feet's proof has no more
+    /// than the rise's.
+    #[test]
+    fn a_cancelled_proof_stops_at_its_next_piece() {
+        use super::OP;
+        use crate::kernel::{Kernel, KernelOptions};
+        use crate::SolidError;
+        use core::cell::Cell;
+        // the bound over a piece across a knot of the leader: two parts at least
+        let (plate, side, leader) = rod_on_a_plate();
+        let legs = [4.0; 2];
+        let both = sides(&plate, &side, legs);
+        let pieces = [piece(0.96, 1.05, legs, 0.0)];
+        let (polls, stop_at) = (Cell::new(0_u32), Cell::new(u32::MAX));
+        let poll = || {
+            polls.set(polls.get() + 1);
+            if polls.get() >= stop_at.get() {
+                Err(SolidError::cancelled(OP))
+            } else {
+                Ok(())
+            }
+        };
+        let free = least_bound(&pieces, &both, &leader, ArcBound::Concave, &poll).unwrap();
+        assert!(free.is_ok(), "{free:?}");
+        let total = polls.get();
+        assert!(total >= 2, "the bound's work list polled {total} times");
+        for stop in 1..=total {
+            polls.set(0);
+            stop_at.set(stop);
+            let stopped = least_bound(&pieces, &both, &leader, ArcBound::Concave, &poll);
+            assert!(
+                matches!(stopped, Err(SolidError::Cancelled { .. })),
+                "poll {stop}: {stopped:?}"
+            );
+            assert_eq!(polls.get(), stop, "the bound ran on after poll {stop}");
+        }
+        // the rise and the feet in a square corner, by the kernel's token
+        let k = Kernel::new(&KernelOptions::default());
+        let (blend, segment) = square_corner(&k);
+        let rise = own_polls(|k| blend.prove_rise(k, segment));
+        assert!(rise > 0, "the rise's work list does not poll");
+        let with_feet = own_polls(|k| blend.prove_segment(k, [5.0; 2], segment));
+        assert!(
+            with_feet > rise,
+            "the feet's work list does not poll: {with_feet} polls with the rise's {rise}"
+        );
+    }
+
+    /// The rise's normals are enclosed over the root's place on a support, proved, not over
+    /// the box between the root's two ends. On `S(u, v) = (u, v, v²)` the root `u = t`,
+    /// `v = 4t(1 − t)` has the same `v` at both ends of a piece about `t = 1/2` and a larger
+    /// one between them, `v = 1` in the middle, where the normal is `(0, −2, 1)`. The proved
+    /// box holds the root at every parameter sampled and the normal over it holds the
+    /// middle's; the normal over the box between the ends does not.
+    #[test]
+    fn a_root_that_curves_between_its_ends_is_enclosed_with_its_normal() {
+        use super::{icross, FootBlend, ProofSupport};
+        use crate::geom::vector3d::Point3;
+        use crate::kernel::{Kernel, KernelOptions};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::surface::Surface;
+        let k = Kernel::new(&KernelOptions::default());
+        // S over u in 0..1 and v in 0..2: a line in u, the parabola (v, v²) in v
+        let net: Vec<Vec<CPoint>> = [0.0, 1.0]
+            .iter()
+            .map(|&u| {
+                [(0.0, 0.0), (1.0, 0.0), (2.0, 4.0)]
+                    .iter()
+                    .map(|&(v, z)| CPoint::new(u, v, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let (across, up) = ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 2.0, 2.0, 2.0]);
+        let surface =
+            Surface::from(BSplineSurface::from_data(1, 2, 1, 2, 3, 5, &net, &across, &up).unwrap());
+        let support = ProofSupport::of(&k, &surface).unwrap().unwrap();
+        // the leader e(t) = S(t, 4t(1 − t)) = (t, 4t(1 − t), 16t²(1 − t)²), of degree 4
+        let third = 1.0 / 3.0;
+        let mut pw = Vec::new();
+        for (x, y, z) in [
+            (0.0, 0.0, 0.0),
+            (0.25, 1.0, 0.0),
+            (0.5, 4.0 * third, 8.0 * third),
+            (0.75, 1.0, 0.0),
+            (1.0, 0.0, 0.0),
+        ] {
+            pw.extend_from_slice(&[x, y, z, 1.0]);
+        }
+        let leader = NurbsCurve {
+            p: 4,
+            n: 5,
+            u: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            pw,
+        };
+        let root = |t: f64| {
+            let v = 4.0 * t * (1.0 - t);
+            Point3::new(t, v, v * v)
+        };
+        // the widest of four pieces about the middle that is proved (the proof halves too)
+        let proved = [0.25, 0.125, 0.0625, 0.03125].into_iter().find_map(|half| {
+            let piece = [0.5 - half, 0.5 + half];
+            FootBlend::root_box(&k, &support, &leader, piece.map(root), piece)
+                .unwrap()
+                .map(|held| (piece, held))
+        });
+        let ([lo, hi], held) = proved.expect("the root's place is proved over no piece");
+        let inside = |x: f64, iv: Ivl| iv.lo - 1e-12 <= x && x <= iv.hi + 1e-12;
+        for i in 0..=16_u32 {
+            let t = lo + (hi - lo) * f64::from(i) / 16.0;
+            let v = 4.0 * t * (1.0 - t);
+            assert!(
+                inside(t, held[0]) && inside(v, held[1]),
+                "the root at t = {t}, ({t}, {v}), is not in {held:?}"
+            );
+        }
+        let normal_over = |x: [Ivl; 2]| {
+            let p = support.partials(x, 1).unwrap().unwrap();
+            icross(p.at(1, 0), p.at(0, 1))
+        };
+        let n = normal_over(held);
+        assert!(
+            inside(0.0, n.x) && inside(-2.0, n.y) && inside(1.0, n.z),
+            "the middle's normal (0, -2, 1) is not in {n:?}"
+        );
+        // the box between the piece's ends: the same v at both, so not the middle's normal
+        let ends = normal_over([Ivl::new(lo, hi), Ivl::from(4.0 * lo * (1.0 - lo))]);
+        assert!(
+            !inside(-2.0, ends.y),
+            "the box between the ends holds the middle's normal: {ends:?}"
+        );
+    }
+
+    /// A side's proof is not empty. In a square corner between two planes the first side's
+    /// feet at a leg of 5 are proved between three of its stations. With the last station's
+    /// foot moved onto the other branch (across the edge, on the plane's continuation) they
+    /// are not: a piece stays unproved, a miss, not a pass. And a station of the net is
+    /// solved from the proved pieces: it has the feet a search finds, and with a side's
+    /// pieces moved off the foot that side's foot is a defect, never "no toe".
+    #[test]
+    fn a_foot_on_the_other_branch_is_not_proved() {
+        use super::{FootStation, Miss, MissKind, SideMiss};
+        use crate::kernel::{Kernel, KernelOptions};
+        let k = Kernel::new(&KernelOptions::default());
+        let (blend, [lo, hi]) = square_corner(&k);
         let legs = [5.0, 5.0];
         let mut stations: Vec<FootStation> = Vec::new();
         for share in [0.0, 0.25, 0.5] {
