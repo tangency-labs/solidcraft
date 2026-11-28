@@ -259,6 +259,16 @@ fn the_decoder_stops_at_its_allocation_limit() {
 }
 
 #[test]
+fn a_grey_with_alpha_picture_is_bounded_by_its_rgba_size() {
+    // Grey with alpha is 2 bytes a pixel as read but 4 once expanded: 2048 x 1025 is 4 MiB as read
+    // and 8,396,800 bytes as RGBA, past the limit; 2048 x 1024 is exactly 8 MiB as RGBA.
+    let at_limit = encode(2048, 1024, ColorType::GrayscaleAlpha, BitDepth::Eight, &vec![0; 2048 * 1024 * 2], None);
+    assert_eq!(decode(&at_limit, 2048, 1024).map(|rgba| rgba.len()), Some(DECODE_LIMIT));
+    let over = encode(2048, 1025, ColorType::GrayscaleAlpha, BitDepth::Eight, &vec![0; 2048 * 1025 * 2], None);
+    assert_eq!(decode(&over, 2048, 1025), None);
+}
+
+#[test]
 fn scaling_weights_each_pixel_by_the_area_it_covers() {
     // 3 x 3 to 2 x 2: each output pixel covers 1.5 x 1.5 source pixels, so the corner pixel counts
     // 1, the edge pixels 0.5 and the centre 0.25. The expected values come from the formula of
