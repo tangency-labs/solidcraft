@@ -4369,7 +4369,7 @@ fn fillet_variable_impl(
         };
         // a law wider than its band's room is no refusal of its own: the round overflows
         // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
-        // checks refuse what does not build (§3.3)
+        // checks refuse what does not build (§3.3 to §3.5)
         let law = FilletLaw::of_radii(degree, knots, radii, reversed)?;
         let expect = Expect::under(k, b, Proof::default(), contract)?;
         let (r0, r1) = (

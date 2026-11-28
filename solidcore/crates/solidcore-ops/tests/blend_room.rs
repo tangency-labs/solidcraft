@@ -127,14 +127,15 @@ fn record_top_front(b: &Body) -> (Order, usize) {
 /// (0, 0, 15): from that vertex, through the record's order, and from the end nearest a point.
 fn each_call(degree: usize, knots: &[f64], radii: &[f64]) -> [(&'static str, Body, Result<()>); 3] {
     let origin = [0.0, 0.0, 15.0];
+    let middle = [20.0, 0.0, 15.0];
     let by_vertex = wedge();
-    let e = edge_at(&by_vertex, [20.0, 0.0, 15.0]);
-    let start = vertex_at(&by_vertex, origin);
+    let (e, start) = (edge_at(&by_vertex, middle), vertex_at(&by_vertex, origin));
     let r = fillet_variable(&by_vertex, e, start, degree, knots, radii);
     let ordered = wedge();
     let (order, i) = record_top_front(&ordered);
     let o = fillet_variable_ordered(&ordered, &order, i, origin, degree, knots, radii);
     let from = wedge();
+    let e = edge_at(&from, middle);
     let f = fillet_variable_from(&from, e, origin, degree, knots, radii);
     [
         ("fillet_variable", by_vertex, r),
@@ -155,8 +156,10 @@ fn each_call(degree: usize, knots: &[f64], radii: &[f64]) -> [(&'static str, Bod
 /// the result is a valid solid facing out. Its topology: the wedge's 5 faces, 9 edges and 6
 /// vertices; the round's face added; the top front edge gone and its two vertices with it; the
 /// front rail, the end curve on x = 0, the top rail up to the far edge at x = 16 and the crease
-/// with the far face from there to the tip added, with their vertices (0, 0, 3), (0, 12, 15),
-/// (16, 12, 15) and (40, 0, 3): 6 faces, 12 edges, 8 vertices.
+/// with the far face from there down to the tip's vertical edge added, with their vertices
+/// (0, 0, 3), (0, 12, 15), (16, 12, 15) and (40, 0, 3): 6 faces, 12 edges, 8 vertices. A law
+/// from 9 down to 0 at the tip, inside the room all along (9 (1 - x / 40) < 20 (1 - x / 40)),
+/// builds alike by each call too.
 #[test]
 fn a_variable_round_wider_than_its_face_is_built_over_the_far_edge_by_each_call() {
     all_fixes();
@@ -186,13 +189,25 @@ fn a_variable_round_wider_than_its_face_is_built_over_the_far_edge_by_each_call(
         built.unwrap();
         assert_eq!(b.to_record().unwrap().0, want, "{call}");
     }
+    let before = wedge().to_record().unwrap().0;
+    let [first, rest @ ..] = each_call(1, &[0.0, 0.0, 1.0, 1.0], &[9.0, 0.0]);
+    let (_, b, built) = first;
+    built.unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let want = b.to_record().unwrap().0;
+    assert_ne!(want, before);
+    for (call, b, built) in rest {
+        built.unwrap();
+        assert_eq!(b.to_record().unwrap().0, want, "{call}");
+    }
 }
 
-/// A law the construction itself refuses: from 1 to 4 within the first 4 % of the wedge's top
-/// front edge (x up to 1.6), its radius climbs 3 over 1.6 of spine, so somewhere faster than the
-/// spine runs (|dr/ds| > 1), where each ball holds its neighbours and the balls have no envelope
-/// (docs/generic-blend.md §3.3). Each of the three calls refuses it as balls that fold, the
-/// body untouched.
+/// A law the construction itself refuses: a cubic from 1 to 4 within the first 4 % of the
+/// wedge's top front edge (x up to 1.6), which then stops climbing at once and stays 4 to the
+/// tip. Where it climbs, the room (15, the front's height, up to x = 10) holds its balls; past
+/// x = 32 it is wider than the top, as the round of 12 is past x = 16. The construction's fold
+/// checks (docs/generic-blend.md §3.3) refuse it as balls that
+/// fold, alike for each of the three calls, the body untouched.
 #[test]
 fn a_variable_round_whose_balls_fold_is_refused_by_each_call() {
     all_fixes();
