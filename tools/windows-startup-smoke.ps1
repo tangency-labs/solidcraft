@@ -1,20 +1,23 @@
 # Start the Windows app under different graphics settings and check each one gets its window up,
-# draws a frame and quits cleanly, with no crash report. The CI runner has no GPU: the default case
-# shows what eframe's and wgpu's own choice picks there, and the D3D12 cases run on WARP.
+# draws a frame and quits cleanly, with no crash report. The CI runner has no GPU: Automatic starts
+# D3D12 alone on Windows (no Vulkan or OpenGL driver is loaded), so the default cases run on WARP
+# like the D3D12 ones.
 #
 # Usage: tools/windows-startup-smoke.ps1 -Exe target\ci\solidcraft.exe
 param([Parameter(Mandatory = $true)][string]$Exe)
 $ErrorActionPreference = 'Stop'
 
 $cases = @(
-    @{ Name = 'default (wgpu picks)'; Graphics = $null; Env = @{}; Args = @(); Expect = 'SolidCraft graphics: ' },
+    @{ Name = 'default (Automatic: D3D12 alone)'; Graphics = $null; Env = @{}; Args = @(); Expect = 'graphics: Dx12' },
     # The default again, after a warm start.
-    @{ Name = 'default, warm'; Graphics = $null; Env = @{}; Args = @(); Expect = 'SolidCraft graphics: ' },
+    @{ Name = 'default, warm'; Graphics = $null; Env = @{}; Args = @(); Expect = 'graphics: Dx12' },
     @{ Name = 'saved 8x anti-aliasing'; Graphics = '{"msaa":8}'; Env = @{}; Args = @(); Expect = '(requested 8x)' },
     @{ Name = 'saved 2x, backend preference dx12'; Graphics = '{"msaa":2,"backend":"dx12"}'; Env = @{}; Args = @(); Expect = '(requested 2x)' },
     @{ Name = 'damaged graphics.json'; Graphics = '{"msaa":'; Env = @{}; Args = @(); Expect = 'SolidCraft graphics: ' },
     @{ Name = 'WGPU_BACKEND=dx12 with FXC'; Graphics = $null; Env = @{ WGPU_BACKEND = 'dx12'; WGPU_DX12_COMPILER = 'fxc' }; Args = @(); Expect = 'graphics: Dx12' },
-    @{ Name = 'safe mode'; Graphics = '{"msaa":8,"backend":"vulkan"}'; Env = @{}; Args = @('--safe-mode'); Expect = 'graphics: Dx12' }
+    @{ Name = 'safe mode'; Graphics = '{"msaa":8,"backend":"vulkan"}'; Env = @{}; Args = @('--safe-mode'); Expect = 'graphics: Dx12' },
+    # Our own window runner (opt-in): the same app, settings and control channel without eframe.
+    @{ Name = 'own window runner'; Graphics = $null; Env = @{ SOLIDCRAFT_WINDOW_RUNNER = 'own' }; Args = @(); Expect = 'runs on its own runner' }
 )
 
 $failed = @()
