@@ -2683,3 +2683,101 @@ fn a_ring_swept_round_a_closed_path_to_the_corner_centres_is_a_solid() {
     let (_, route) = closed_sweep("ring", &profile, &path, 3.0 * length);
     assert_eq!(route, SweepRoute::Segments);
 }
+
+/// The closed outline of a centred 45 x 26.6 rectangle with R3 corners in z = 90, from
+/// (-19.5, -13.3) along its front edge in +x (tangency-labs/solidcore#3294).
+fn r3_perimeter() -> Vec<Curve> {
+    let z = 90.0;
+    let arc = |x: f64, y: f64, reference: [f64; 3]| Curve::Arc {
+        center: [x, y, z],
+        axis: Z,
+        reference,
+        radius: 3.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    vec![
+        line([-19.5, -13.3, z], [19.5, -13.3, z]),
+        arc(19.5, -10.3, [0.0, -1.0, 0.0]),
+        line([22.5, -10.3, z], [22.5, 10.3, z]),
+        arc(19.5, 10.3, [1.0, 0.0, 0.0]),
+        line([19.5, 13.3, z], [-19.5, 13.3, z]),
+        arc(-19.5, 10.3, [0.0, 1.0, 0.0]),
+        line([-22.5, 10.3, z], [-22.5, -10.3, z]),
+        arc(-19.5, -10.3, [-1.0, 0.0, 0.0]),
+    ]
+}
+
+/// The section of tangency-labs/solidcore#3294 in the plane x = -19.5, its (y, z) corners: it
+/// starts on the path at y = -13.3 and reaches in to y = -9.7, 3.6 from the path.
+fn r3_lip() -> Vec<Curve> {
+    let yz = [
+        [-13.3, 90.0],
+        [-9.7, 90.0],
+        [-11.3, 88.4],
+        [-11.3, 87.2],
+        [-9.7, 87.2],
+        [-9.7, 86.4],
+        [-13.3, 82.8],
+    ];
+    polygon(&yz.map(|[y, z]| [-19.5, y, z]))
+}
+
+/// What a sweep gave, for a failing assertion.
+fn built(got: &Result<(Body, [Affine; 3], SweepRoute), Error>) -> String {
+    match got {
+        Ok((b, _, route)) => format!(
+            "built by {route:?}, volume {}, check valid {}",
+            b.volume(1e-8).unwrap(),
+            b.check(CheckLevel::All).unwrap().is_valid()
+        ),
+        Err(e) => format!("refused: {e:?}"),
+    }
+}
+
+/// A section reaching further in than a corner of its closed path is round
+/// (tangency-labs/solidcore#3294: 3.6 in, R3 corners; tangency-labs/solidcraft#23824: a
+/// rectangle 2.1 or 3 each side of a path with R2 corners). Round each corner the section's
+/// part past the corner's centre turns back through the walls beside it: no solid, so the
+/// sweep is refused.
+#[test]
+fn a_section_reaching_past_a_closed_paths_corner_centres_is_refused() {
+    rig_fixes();
+    let got = sweep_placed(&r3_lip(), &r3_perimeter(), SweepFrame::Follow, true);
+    assert!(got.is_err(), "the lip: {}", built(&got));
+    let path = rounded_rectangle(20.0, 10.0, 2.0);
+    for w in [2.1, 3.0] {
+        let got = sweep_placed(&across(-10.0, w, 1.0), &path, SweepFrame::Follow, true);
+        assert!(got.is_err(), "half width {w}: {}", built(&got));
+    }
+}
+
+/// An open path of a line, an R2 quarter turn and a line, a `2w` x 1 rectangle centred on it:
+/// with `w` = 2.1 its inner side passes the corner's centre and the sweep is refused; with
+/// `w` = 1.9 it is the solid of the profile's area times the path's length (Pappus),
+/// `2 w (10 + pi + 18)`.
+#[test]
+fn an_open_sweep_whose_section_reaches_past_a_corner_centre_is_refused() {
+    rig_fixes();
+    let path = [
+        line([0.0, -10.0, 0.0], [10.0, -10.0, 0.0]),
+        Curve::Arc {
+            center: [10.0, -8.0, 0.0],
+            axis: Z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 2.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        line([12.0, -8.0, 0.0], [12.0, 10.0, 0.0]),
+    ];
+    let got = sweep_placed(&across(-10.0, 2.1, 1.0), &path, SweepFrame::Follow, true);
+    assert!(got.is_err(), "half width 2.1: {}", built(&got));
+    let (b, _, route) = sweep_placed(&across(-10.0, 1.9, 1.0), &path, SweepFrame::Follow, true)
+        .expect("half width 1.9 builds");
+    assert_eq!(route, SweepRoute::Segments);
+    let want = 2.0 * 1.9 * (28.0 + PI);
+    let got = b.volume(1e-8).unwrap();
+    assert!(rel(got, want) < 1e-9, "volume {got} vs {want}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
