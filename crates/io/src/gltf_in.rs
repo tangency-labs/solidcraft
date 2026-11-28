@@ -23,6 +23,7 @@ use std::hash::{Hash, Hasher};
 
 use gltf::accessor::{DataType, Dimensions};
 use gltf::mesh::Mode;
+use serde::de;
 use solidcore_record::Vec3;
 use solidcraft_doc::appearance::Look;
 use solidcraft_doc::{Mat, MeshData, mat_mul};
@@ -36,6 +37,11 @@ const MAX_VERTICES: usize = 20_000_000;
 const MAX_TRIANGLES: usize = 20_000_000;
 /// Most node placements followed (a node tree that shares or loops is cut off here).
 const MAX_PLACEMENTS: usize = 100_000;
+/// JSON holds descriptions and references, not the binary vertex arrays. Allow
+/// up to one placement-sized collection, and 64 values per allowed placement
+/// across the document, including nested collections and their contents.
+const MAX_JSON_ITEMS: usize = MAX_PLACEMENTS;
+const MAX_JSON_VALUES: usize = 64 * MAX_PLACEMENTS;
 /// Deepest nesting kept as components; deeper nodes are baked into their parent's.
 const MAX_COMPONENT_DEPTH: usize = 32;
 /// Deepest nesting followed at all.
@@ -247,8 +253,81 @@ fn split_glb(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
 /// geometry reads without them.
 const LOOK_EXTENSIONS: [&str; 5] = ["KHR_texture_transform", "KHR_texture_basisu", "EXT_texture_webp", "MSFT_texture_dds", "KHR_materials_unlit"];
 
+/// Walk the JSON with no retained document. Count before the glTF decoder can
+/// allocate its much wider typed records. The JSON parser still checks syntax.
+struct JsonBudget<'a> {
+    remaining: &'a mut usize,
+    max_items: usize,
+}
+
+impl<'de> de::DeserializeSeed<'de> for JsonBudget<'_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> std::result::Result<(), D::Error> {
+        *self.remaining = self.remaining.checked_sub(1).ok_or_else(|| de::Error::custom("glTF JSON value budget exceeded"))?;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for JsonBudget<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a bounded JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        let mut count = 0;
+        while seq.next_element_seed(JsonBudget { remaining: &mut *self.remaining, max_items: self.max_items })?.is_some() {
+            count += 1;
+            if count > self.max_items {
+                return Err(de::Error::custom("glTF JSON collection limit exceeded"));
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        let mut count = 0;
+        while map.next_key::<de::IgnoredAny>()?.is_some() {
+            count += 1;
+            if count > self.max_items {
+                return Err(de::Error::custom("glTF JSON collection limit exceeded"));
+            }
+            map.next_value_seed(JsonBudget { remaining: &mut *self.remaining, max_items: self.max_items })?;
+        }
+        Ok(())
+    }
+}
+
+fn check_json_budget(json: &[u8], max_items: usize, mut max_values: usize) -> std::result::Result<(), serde_json::Error> {
+    let mut decoder = serde_json::Deserializer::from_slice(json);
+    de::DeserializeSeed::deserialize(JsonBudget { remaining: &mut max_values, max_items }, &mut decoder)?;
+    decoder.end()
+}
+
 /// The checked glTF document.
 fn parse_document(json: &[u8]) -> Result<gltf::Document> {
+    check_json_budget(json, MAX_JSON_ITEMS, MAX_JSON_VALUES).map_err(|e| IoError::Invalid(format!("not a glTF file: {e}")))?;
     let parsed = solidcraft_kernel::guard("glTF", || {
         let mut root: gltf::json::Root = match gltf::json::deserialize::from_slice(json) {
             Ok(r) => r,
