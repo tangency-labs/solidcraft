@@ -150,7 +150,8 @@ pub fn classify_code(code: i32) -> Exit {
 /// graphics (`None`: unknown, as for every crash on Linux). `software`: the run that crashed was
 /// on the software renderer already.
 pub fn next(history: &[u64], now: u64, graphics: Option<bool>, software: bool) -> Next {
-    let recent = history.iter().filter(|t| **t <= now && now - **t <= WINDOW_SECS).count();
+    // A time after now (the clock moved back) still counts as recent.
+    let recent = history.iter().filter(|t| now.saturating_sub(**t) <= WINDOW_SECS).count();
     // A repeat goes to the software renderer unless the crash is known to be elsewhere.
     let software = software || (recent >= 2 && graphics != Some(false));
     match recent {
@@ -267,9 +268,9 @@ fn after_crash(run: Run, before: Option<&Restart>, crashes: Option<&Path>) -> Op
     let now = now_secs();
     // The earlier crashes that still count; this one always does, whatever the clock did.
     let mut crashed: Vec<Run> = before.map(|r| r.crashed.clone()).unwrap_or_default();
-    crashed.retain(|r| r.to <= now && now - r.to <= WINDOW_SECS);
+    crashed.retain(|r| now.saturating_sub(r.to) <= WINDOW_SECS);
     crashed.push(run);
-    let history: Vec<u64> = crashed.iter().map(|r| r.to.min(now)).collect();
+    let history: Vec<u64> = crashed.iter().map(|r| r.to).collect();
     let dead = crashes.and_then(|dir| solidcraft_engine::crash::dead_session(dir, &run));
     let graphics = graphics_of(dead.as_ref());
     let (restore, software) = match next(&history, now, graphics, before.is_some_and(|r| r.software)) {
@@ -305,6 +306,9 @@ pub struct Stop {
     signal: std::sync::atomic::AtomicI32,
     /// The running child: its process id and the marker it writes once it is closing ([`leaving`]).
     child: std::sync::Mutex<Option<(u32, PathBuf)>>,
+    /// The child a stop was passed on to: one stop goes on once, however many ways it arrives.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    passed: std::sync::atomic::AtomicU32,
 }
 
 /// How long the app has to show that a stop signal reached it too (a shutdown, Ctrl+C in a
@@ -329,7 +333,7 @@ impl Stop {
         let spawned = std::thread::Builder::new().name("watchdog stop".into()).spawn(move || {
             std::thread::sleep(PASS_ON_AFTER);
             let Some((pid, marker)) = stop.child.lock().ok().and_then(|c| c.clone()) else { return };
-            if marker.is_file() {
+            if marker.is_file() || stop.passed.swap(pid, std::sync::atomic::Ordering::SeqCst) == pid {
                 return;
             }
             let sig = match stop.signal.load(std::sync::atomic::Ordering::SeqCst) {
@@ -820,6 +824,8 @@ mod tests {
         assert_eq!(next(&[now - 180, now - 120, now - 60, now], now, None, false), Next::Stop);
         // Crashes long ago don't count.
         assert_eq!(next(&[now - WINDOW_SECS - 1, now], now, None, false), Next::Restore { software: false });
+        // The clock moved back after the first crash: it still counts.
+        assert_eq!(next(&[now + 120, now], now, None, false), Next::Restore { software: true });
         // Software stays on once chosen.
         assert_eq!(next(&[now], now, None, true), Next::Restore { software: true });
     }

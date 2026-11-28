@@ -605,21 +605,21 @@ fn a_dead_session_says_what_its_copy_lacks() {
             r#"{"run":"solid.fillet","params":{"radius":1}}"#,
         ],
     );
-    // A window around every write below, however long the test is paused between them.
+    write("20261128-160158-4343-0", &[header, r#"{"base":"new"}"#, r#"{"phase":"device creation","ms":400}"#]);
+    write("20261128-160158-4444-0", &[header, r#"{"base":"new"}"#, r#"{"reported":"clean"}"#]);
+    fs::write(d.join("sessions/20261128-160158-4545-0.jsonl"), format!("{header}\n{{\"base\":\"new\"}}\n{{\"run\":\"solid.box\",\"par")).unwrap();
+    // The run's window, taken after every journal is written: it covers them all.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let run = crate::recovery::Run { pid: 4242, from: now - 60, to: now + 3600 };
+    let run = crate::recovery::Run { pid: 4242, from: now - 600, to: now };
     let dead = dead_session(&d, &run).unwrap();
     assert_eq!(dead, DeadSession { changes_since_copy: 1, complete: true, in_flight: Some("solid.fillet".into()), graphics: false, native: false });
     // Another run with the same process id, long before: not this one's.
     assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4242, from: 1, to: 2 }), None);
     assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4243, ..run }), None);
     // Died while the graphics came up; one that ended cleanly has nothing to say.
-    write("20261128-160158-4343-0", &[header, r#"{"base":"new"}"#, r#"{"phase":"device creation","ms":400}"#]);
     assert!(dead_session(&d, &crate::recovery::Run { pid: 4343, ..run }).unwrap().graphics);
-    write("20261128-160158-4444-0", &[header, r#"{"base":"new"}"#, r#"{"reported":"clean"}"#]);
     assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4444, ..run }), None);
     // A journal cut off in the middle of a line is not known to be complete.
-    fs::write(d.join("sessions/20261128-160158-4545-0.jsonl"), format!("{header}\n{{\"base\":\"new\"}}\n{{\"run\":\"solid.box\",\"par")).unwrap();
     assert!(!dead_session(&d, &crate::recovery::Run { pid: 4545, ..run }).unwrap().complete);
     let _ = fs::remove_dir_all(&d);
 }

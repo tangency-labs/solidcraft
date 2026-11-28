@@ -36,52 +36,59 @@ pub struct Autosaves {
     /// Writes the record off the window thread, the latest last.
     #[cfg(not(target_arch = "wasm32"))]
     record_writer: Option<RecordWriter>,
+    /// The record last written here (no writer thread) failed.
+    record_failed: bool,
 }
 
-/// The thread that writes the record of open designs ([`Autosaves::record`]).
+/// The thread that writes the record of open designs ([`Autosaves::record`]), and removes it when
+/// the app closes, so neither waits on the recovery folder on the window thread.
 #[cfg(not(target_arch = "wasm32"))]
 struct RecordWriter {
-    send: std::sync::mpsc::Sender<recovery::OpenDesigns>,
-    /// Its last write failed: the record is sent again after [`RECORD_RETRY`].
+    send: std::sync::mpsc::Sender<Option<recovery::OpenDesigns>>,
+    /// Its last write failed: the record is sent again after [`RECORD_RETRY`] (the writer wakes the
+    /// window for it).
     failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The app closed: nothing more is written.
-    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Ends (disconnects) when the thread does.
     done: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl RecordWriter {
-    fn start(dir: PathBuf) -> Option<RecordWriter> {
+    /// `None` sent: the app is closing; the record goes and the thread ends.
+    fn start(dir: PathBuf, ctx: Option<egui::Context>) -> Option<RecordWriter> {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let (send, receive) = std::sync::mpsc::channel::<recovery::OpenDesigns>();
+        let (send, receive) = std::sync::mpsc::channel::<Option<recovery::OpenDesigns>>();
         let (ended, done) = std::sync::mpsc::channel::<()>();
         let failed = std::sync::Arc::new(AtomicBool::new(false));
-        let closed = std::sync::Arc::new(AtomicBool::new(false));
-        let (failed_w, closed_w) = (failed.clone(), closed.clone());
+        let failed_w = failed.clone();
         let started = std::thread::Builder::new().name("recovery record".into()).spawn(move || {
             let _ended = ended;
-            while let Ok(mut open) = receive.recv() {
+            while let Ok(mut next) = receive.recv() {
                 // Only the latest of those waiting matters.
                 while let Ok(newer) = receive.try_recv() {
-                    open = newer;
+                    next = newer;
                 }
-                if closed_w.load(Ordering::SeqCst) {
-                    break;
-                }
+                let Some(open) = next else {
+                    recovery::forget_open_designs(&dir);
+                    return;
+                };
                 let written = recovery::record_open_designs(&dir, &open);
                 if let Err(e) = &written {
                     log::warn!("recovery: open designs not recorded: {e}");
+                    if let Some(ctx) = &ctx {
+                        ctx.request_repaint_after_for(RECORD_RETRY, egui::ViewportId::ROOT);
+                    }
                 }
                 failed_w.store(written.is_err(), Ordering::SeqCst);
             }
         });
-        started.ok().map(|_| RecordWriter { send, failed, closed, done })
+        started.ok().map(|_| RecordWriter { send, failed, done })
     }
 
-    /// The app is closing: no more writes, and a write under way gets [`RECORD_CLOSE_WAIT`] to end.
+    /// The app is closing: the record goes, after any write under way; closing waits for that at
+    /// most [`RECORD_CLOSE_WAIT`] (a stuck folder must not stall the close).
     fn close(self) {
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.send.send(None);
         drop(self.send);
         let _ = self.done.recv_timeout(RECORD_CLOSE_WAIT);
     }
@@ -95,7 +102,6 @@ const COPY_GAP: Duration = Duration::from_millis(200);
 /// A running app rewrites its record at least this often ([`recovery::prune_open_designs`]).
 const RECORD_REFRESH: Duration = Duration::from_secs(86_400);
 /// A record that failed to write is sent again after this long.
-#[cfg(not(target_arch = "wasm32"))]
 const RECORD_RETRY: Duration = Duration::from_secs(5);
 /// How long closing waits for a record write under way (a stuck folder must not stall the close).
 #[cfg(not(target_arch = "wasm32"))]
@@ -105,14 +111,16 @@ impl Autosaves {
     /// Record `open`, off the window thread, when it differs from the last record, that is a day
     /// old, or its write failed (again after [`RECORD_RETRY`]). Returns when to look again for a
     /// retry, if one waits.
-    fn record(&mut self, open: recovery::OpenDesigns) -> Option<Duration> {
+    fn record(&mut self, open: recovery::OpenDesigns, ctx: &egui::Context) -> Option<Duration> {
         #[cfg(not(target_arch = "wasm32"))]
-        let failed = self.record_writer.as_ref().is_some_and(|w| w.failed.load(std::sync::atomic::Ordering::SeqCst));
+        let failed = self.record_failed || self.record_writer.as_ref().is_some_and(|w| w.failed.load(std::sync::atomic::Ordering::SeqCst));
         #[cfg(target_arch = "wasm32")]
-        let failed = false;
+        let failed = {
+            let _ = ctx;
+            self.record_failed
+        };
         if let Some((last, at)) = &self.recorded {
             let since = at.elapsed();
-            #[cfg(not(target_arch = "wasm32"))]
             if failed && since < RECORD_RETRY {
                 return Some(RECORD_RETRY - since);
             }
@@ -127,16 +135,17 @@ impl Autosaves {
                 w.failed.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             if self.record_writer.is_none() {
-                self.record_writer = RecordWriter::start(self.dir.clone());
+                self.record_writer = RecordWriter::start(self.dir.clone(), Some(ctx.clone()));
             }
-            if self.record_writer.as_ref().is_some_and(|w| w.send.send(open.clone()).is_ok()) {
+            if self.record_writer.as_ref().is_some_and(|w| w.send.send(Some(open.clone())).is_ok()) {
+                self.record_failed = false;
                 return None;
             }
         }
-        if let Err(e) = recovery::record_open_designs(&self.dir, &open) {
-            log::warn!("recovery: open designs not recorded: {e}");
-        }
-        None
+        // No writer thread: written here, and tried again after a failure.
+        self.record_failed =
+            recovery::record_open_designs(&self.dir, &open).map_err(|e| log::warn!("recovery: open designs not recorded: {e}")).is_err();
+        self.record_failed.then_some(RECORD_RETRY)
     }
 }
 
@@ -237,7 +246,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
     }
     if a.keep_current {
         let files = app.docs.background().chain([&app.session]).filter_map(|s| s.path.clone()).collect();
-        if let Some(retry) = a.record(recovery::OpenDesigns { files, behind: behind_count, ..Default::default() }) {
+        if let Some(retry) = a.record(recovery::OpenDesigns { files, behind: behind_count, ..Default::default() }, ctx) {
             repaint = Some(repaint.map_or(retry, |r: Duration| r.min(retry)));
         }
         // A copy waiting out a failure is tried again when the wait ends, not at the next cadence.
@@ -276,6 +285,7 @@ pub fn start(app: &mut SolveApp, dir: &std::path::Path, interval: std::time::Dur
                 copy_started: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 record_writer: None,
+                record_failed: false,
             });
         }
         Err(e) => app.set_status(format!("autosave is off: {e}"), true),
@@ -315,11 +325,15 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         saver.close(&app.session);
     }
     if a.keep_current {
-        // The record writer ends first, so nothing it still had to write brings the record back.
+        // The writer removes the record after anything it still had to write, so nothing brings it
+        // back; without one there is nothing it wrote.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(writer) = a.record_writer.take() {
             writer.close();
+        } else {
+            recovery::forget_open_designs(&a.dir);
         }
+        #[cfg(target_arch = "wasm32")]
         recovery::forget_open_designs(&a.dir);
     }
     unkept
