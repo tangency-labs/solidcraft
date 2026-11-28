@@ -780,7 +780,6 @@ mod tests {
             assert_eq!(cached["rows"].as_array().unwrap().len(), 2);
             assert_eq!(cached["total_occurrences"], 5);
             let viewport = solidcraft_ui_registry::rect_of("dialog:table:bom:viewport").unwrap();
-            let content = solidcraft_ui_registry::count_of("dialog:table:bom:content_width").unwrap() as f32;
             let section = h.app.universal_panel_frame().unwrap().layout.sections.iter().find(|section| section.instance.0 == "bom").unwrap();
             assert!((section.outer.size.width - width as f32).abs() <= 1.0, "the test exercises the requested whole-panel width {width}");
             let panel = crate::panel_runtime::egui_rect(section.outer).expand(1.0);
