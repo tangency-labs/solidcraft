@@ -4642,7 +4642,7 @@ fn target_piece(
     }
     let span = Ivl::new(a, b);
     let h = Ivl::from(b) - Ivl::from(a);
-    let cd = curve_derivs_for_gap(cn, span, 2)?;
+    let cd = curve_derivs_over(cn, span, 2, None)?;
     let (Some(c1), Some(c2)) = (cd.get(1).copied(), cd.get(2).copied()) else {
         return Ok(None);
     };
@@ -4655,7 +4655,7 @@ fn target_piece(
         Prepared::Curve(dn, [s0, s1]) => {
             let w1 = slope(range, [*s0, *s1]);
             let s = clamp_ivl(along(span, range, [*s0, *s1]), *s0, *s1);
-            let dd = curve_derivs_for_gap(dn, s, 2)?;
+            let dd = curve_derivs_over(dn, s, 2, None)?;
             let (Some(d1), Some(d2)) = (dd.get(1).copied(), dd.get(2).copied()) else {
                 return Ok(None);
             };
