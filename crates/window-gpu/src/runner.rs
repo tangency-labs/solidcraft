@@ -735,10 +735,28 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.open_pending(event_loop);
+        // Windows sends no `RedrawRequested` to a hidden window, so a window waiting for its first
+        // frame is painted here (eframe paints at once on Windows too).
+        if cfg!(windows) {
+            let now = Instant::now();
+            let due: Vec<ViewportId> = self
+                .shared
+                .borrow()
+                .viewports
+                .iter()
+                .filter(|(_, v)| v.show_after_paint && v.window.is_some() && v.repaint_at.is_some_and(|at| at <= now))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in due {
+                self.paint(event_loop, id);
+            }
+        }
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         for viewport in self.shared.borrow().viewports.values() {
             match (viewport.repaint_at, &viewport.window) {
+                // Still hidden: the next turn of the loop paints it (above).
+                (Some(at), Some(_)) if at <= now && cfg!(windows) && viewport.show_after_paint => next = Some(now),
                 (Some(at), Some(window)) if at <= now => window.request_redraw(),
                 (Some(at), Some(_)) => next = Some(next.map_or(at, |n| n.min(at))),
                 _ => {}
