@@ -10368,6 +10368,11 @@ mod tests {
         Curve::from(BSplineCurve::from_nurb(nl, 3, false))
     }
 
+    /// The domain the crossing tests drop onto: the planes' parameters about the curves.
+    fn about_the_curves() -> Extent2d {
+        Extent2d::from_points(Point2::new(-10.0, -10.0), Point2::new(10.0, 10.0))
+    }
+
     /// A curve that touches a surface, exact to the tolerance, meets it where its error
     /// lifts it: the curve of radius 3 lifted 1e-6 over the plane meets it 2.4e-3 from the
     /// touch, 0.05 degrees off it, and does not pass through it by more than the 1e-5
@@ -10378,15 +10383,37 @@ mod tests {
         let k = Kernel::default();
         let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
         let uv = Point2::new(0.0, 0.0);
+        let domain = about_the_curves();
         let tol = 1e-5;
         let at = |e: f64| (1.0 + (6.0 * e).sqrt()) / 2.0;
         let touching = over_the_plane(1e-6, 1.0 / 3.0, true);
         assert!(touching.evaluate_point(&k, at(1e-6)).unwrap().z.abs() < 1e-15);
-        assert!(!passes_through(&k, &touching, at(1e-6), &plane, uv, tol).unwrap());
+        assert!(!passes_through(&k, &touching, at(1e-6), &plane, &domain, uv, tol).unwrap());
         let lifted = over_the_plane(1e-3, 1.0 / 3.0, true);
-        assert!(passes_through(&k, &lifted, at(1e-3), &plane, uv, tol).unwrap());
+        assert!(passes_through(&k, &lifted, at(1e-3), &plane, &domain, uv, tol).unwrap());
         let shallow = over_the_plane(det::tan(0.6_f64.to_radians()), 0.0, false);
-        assert!(passes_through(&k, &shallow, 0.5, &plane, uv, tol).unwrap());
+        assert!(passes_through(&k, &shallow, 0.5, &plane, &domain, uv, tol).unwrap());
+    }
+
+    /// solidcraft#22787: a curve that dips exactly the tolerance under a surface touches it.
+    /// The parabola `z = x^2 / 6 - 1e-5` meets the plane 7.7e-3 from its vertex; the jet's
+    /// model reads its dip there as `1e-5 (1 + g1^2 / 2)`, past the tolerance by 3.3e-11, and
+    /// called it a crossing. Measured at the model's deepest point, the vertex, the dip is
+    /// 1e-5, a touch; 1.1e-5 deep, it crosses.
+    #[test]
+    fn a_curve_dipping_by_the_tolerance_touches_a_surface() {
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
+        let uv = Point2::new(0.0, 0.0);
+        let domain = about_the_curves();
+        let tol = 1e-5;
+        let at = |e: f64| (1.0 + (6.0 * e).sqrt()) / 2.0;
+        let dipping = over_the_plane(-tol, -1.0 / 3.0, true);
+        assert!(dipping.evaluate_point(&k, at(tol)).unwrap().z.abs() < 1e-15);
+        assert!(!passes_through(&k, &dipping, at(tol), &plane, &domain, uv, tol).unwrap());
+        let deeper = over_the_plane(-1.1 * tol, -1.0 / 3.0, true);
+        assert!(passes_through(&k, &deeper, at(1.1 * tol), &plane, &domain, uv, tol).unwrap());
     }
 
     /// The crossing test uses only the second-order jet. An implicit offset keeps
@@ -10411,14 +10438,15 @@ mod tests {
             "surface::offset_surface::OffsetSurface::evaluate"
         );
 
+        let domain = about_the_curves();
         let tol = 1e-5;
         let at = |e: f64| (1.0 + (6.0 * e).sqrt()) / 2.0;
         let touching = over_the_plane(1e-6, 1.0 / 3.0, true);
-        assert!(!passes_through(&k, &touching, at(1e-6), &surface, uv, tol).unwrap());
+        assert!(!passes_through(&k, &touching, at(1e-6), &surface, &domain, uv, tol).unwrap());
         let lifted = over_the_plane(1e-3, 1.0 / 3.0, true);
-        assert!(passes_through(&k, &lifted, at(1e-3), &surface, uv, tol).unwrap());
+        assert!(passes_through(&k, &lifted, at(1e-3), &surface, &domain, uv, tol).unwrap());
         let shallow = over_the_plane(det::tan(0.6_f64.to_radians()), 0.0, false);
-        assert!(passes_through(&k, &shallow, 0.5, &surface, uv, tol).unwrap());
+        assert!(passes_through(&k, &shallow, 0.5, &surface, &domain, uv, tol).unwrap());
     }
 
     #[test]
@@ -10693,7 +10721,17 @@ mod tests {
         let k = Kernel::default();
         let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
         let point = Curve::from(BSplineCurve::create_degenerate_curve(3, Point3::ZERO).unwrap());
-        let e = passes_through(&k, &point, 0.5, &plane, Point2::new(0.0, 0.0), 1e-5).unwrap_err();
+        let domain = about_the_curves();
+        let e = passes_through(
+            &k,
+            &point,
+            0.5,
+            &plane,
+            &domain,
+            Point2::new(0.0, 0.0),
+            1e-5,
+        )
+        .unwrap_err();
         assert_eq!(e.offset_failure(), Some(&OffsetFailure::CrossingUndecided));
         assert_eq!(e.upstream_status(), Some(SM_ERR));
         assert!(e.cause().is_some(), "{e:?}");
