@@ -1054,6 +1054,9 @@
     "workshop.untrusted": "L’index du Workshop n’a pas passé la vérification de signature, rien n’a donc été ouvert.",
     "workshop.unverified_note": "Les éléments non vérifiés ne sont contrôlés que par une machine. Ne continuez que si vous faites confiance à l’auteur.",
     "workshop.version": "Version",
-    "workshop.warning": "Le Workshop signale un avertissement pour cette version : {reason}"
+    "workshop.warning": "Le Workshop signale un avertissement pour cette version : {reason}",
+    "help.surface.fillet": "Arrondit la jonction entre deux corps surfaciques avec une bille roulante : chaque surface est coupée là où l’autre la rencontre, les morceaux conservés sont cousus ensemble et la jonction reçoit un congé. Les points que vous choisissez indiquent le côté de chaque surface à conserver.",
+    "cmd.surface_chamfer": "Chanfrein de surface",
+    "help.surface.chamfer": "Chanfreine la jonction entre deux corps surfaciques : chaque surface est coupée là où l’autre la rencontre, les morceaux conservés sont cousus ensemble et la jonction est chanfreinée, selon une distance, deux distances ou une distance et un angle. Les points que vous choisissez indiquent le côté de chaque surface à conserver."
   }
 }
