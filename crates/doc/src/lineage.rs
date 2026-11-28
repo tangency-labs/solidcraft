@@ -242,6 +242,33 @@ impl Traced {
         self
     }
 
+    /// This tool, its named faces also answering to their place in its body (`face:<k>`), as a
+    /// linked tool's do ([`linked_tool_from`]): a design saved before the faces had roles refers
+    /// to them so (#12485). For a tool that is a body of its own; one joined to or cut from a body
+    /// was numbered by its faces' places in the result, which its own faces don't tell.
+    pub fn with_numbered_names(mut self) -> Traced {
+        if let Some(lineage) = self.lineage.as_mut() {
+            for operand in &mut lineage.operands {
+                if let Operand::Made(roles) = operand.as_ref() {
+                    let roles = roles
+                        .iter()
+                        .enumerate()
+                        .map(|(k, names)| {
+                            let mut names = names.clone();
+                            // A face without a role stays named from geometry: never a partial guess.
+                            if !names.is_empty() {
+                                names.push(format!("face:{k}"));
+                            }
+                            names
+                        })
+                        .collect();
+                    *operand = Arc::new(Operand::Made(roles));
+                }
+            }
+        }
+        self
+    }
+
     /// `copy`, this tool moved: instance `instance` of a pattern or mirror of feature `feature`,
     /// which built it.
     pub fn copied(&self, copy: Body, feature: u64, instance: usize) -> Traced {
@@ -549,17 +576,12 @@ pub(crate) fn cylinder_tool(body: Body) -> Traced {
 /// A pipe swept from its circle (and, when hollow, the hole inside it), whose first
 /// `outer_segments` profile segments are the circle: its end faces `start` and `end`, as a
 /// sweep's caps are, its outside wall `side`, as a cylinder's is, and a hollow pipe's inside wall
-/// `inner` (#14897). Before that a pipe's faces were named by their place in the body it built
-/// (`face:<k>`), and a design saved then refers to them so: a pipe made as a body of its own
-/// (`own_body`) still answers to those names, as each is the face it named (#12485). A pipe
-/// joined to or cut from a body was named by its faces' places in the result, which its own
-/// faces don't tell: such a name finds nothing, to be picked again.
-pub(crate) fn pipe_tool(body: Body, outer_segments: usize, own_body: bool) -> Traced {
+/// `inner` (#14897).
+pub(crate) fn pipe_tool(body: Body, outer_segments: usize) -> Traced {
     let roles = body.history().filter(|h| h.operands == 0).map(|h| {
         h.faces
             .iter()
-            .enumerate()
-            .map(|(k, f)| {
+            .map(|f| {
                 let mut roles: Vec<String> = Vec::new();
                 for origin in &f.origins {
                     let role = match *origin {
@@ -578,9 +600,6 @@ pub(crate) fn pipe_tool(body: Body, outer_segments: usize, own_body: bool) -> Tr
                     if !roles.iter().any(|r| r == role) {
                         roles.push(role.to_string());
                     }
-                }
-                if own_body && !roles.is_empty() {
-                    roles.push(format!("face:{k}"));
                 }
                 roles
             })

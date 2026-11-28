@@ -219,16 +219,16 @@ fn the_end_faces_of_a_pipe_take_a_sketch_that_follows_the_pipe() {
     }
 }
 
-/// #12485: builds before #14897 named a pipe's faces by their number in the body it built
-/// (`F2:face:<k>`). A design saved so, with a round on the edge between a pipe's end and its wall,
-/// opens with the round on that edge.
-#[test]
-fn a_round_on_a_pipe_saved_under_numbered_names_opens() {
+/// A round on the edge between a pipe's end and its wall, saved under the names builds before
+/// #14897 gave the pipe's faces (`F2:face:<k>`, the face's number in the body the pipe built) and
+/// opened again: the round is on the same end. `operation` is how the pipe is made; with no body
+/// to join, a join makes a body of its own.
+fn a_pipe_round_saved_under_numbered_names(operation: &str) {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": ["l1"], "diameter": 10, "operation": "new", "name": "Tube"}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": ["l1"], "diameter": 10, "operation": operation, "name": "Tube"}));
     // Each face's name now, and the name the earlier builds gave it: its number in the pipe's body.
     let names = solidcraft_doc::naming::face_names(&s.model.state().bodies[0]).to_vec();
     let pipe = names[0].split_once(':').unwrap().0.to_string();
@@ -236,7 +236,8 @@ fn a_round_on_a_pipe_saved_under_numbered_names_opens() {
     renames.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 5]], "radius": 1, "name": "Round"}));
     no_errors(&s);
-    let volume = s.model.state().bodies[0].volume().unwrap();
+    let measure = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap();
+    let made = measure(&s);
 
     let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let round = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").unwrap();
@@ -248,7 +249,25 @@ fn a_round_on_a_pipe_saved_under_numbered_names_opens() {
     let mut t = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
     t.refresh();
     no_errors(&t);
-    assert!((t.model.state().bodies[0].volume().unwrap() - volume).abs() < 1e-6, "the same edge is rounded");
+    let opened = measure(&t);
+    assert!((opened.volume - made.volume).abs() < 1e-6, "the same edge is rounded");
+    // The pipe's ends are alike, so the volume cannot tell them apart: the round takes material
+    // from the end at x = 40, which moves the centre of the pipe, and the other end moves it back.
+    assert!(made.centroid.x < 20.0 - 0.01, "the round is at x = 40: {:?}", made.centroid);
+    assert!((opened.centroid.x - made.centroid.x).abs() < 1e-6, "the same end is rounded: {:?} is not {:?}", opened.centroid, made.centroid);
+}
+
+/// #12485: a design saved under a pipe's numbered face names opens with the round on that edge.
+#[test]
+fn a_round_on_a_pipe_saved_under_numbered_names_opens() {
+    a_pipe_round_saved_under_numbered_names("new");
+}
+
+/// #12485: a join with no body to join makes the pipe a body of its own, whose faces were
+/// numbered in it as a new body's were.
+#[test]
+fn a_round_on_a_join_pipe_with_nothing_to_join_saved_under_numbered_names_opens() {
+    a_pipe_round_saved_under_numbered_names("join");
 }
 
 /// #20622: a rib's walls take a sketch, as a thin extrude's walls do: a 2 mm rib along a line
