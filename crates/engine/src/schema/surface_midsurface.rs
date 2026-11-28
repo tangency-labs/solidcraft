@@ -120,14 +120,16 @@ pub struct MidsurfacePair {
     pub faces: [usize; 2],
     /// A point inside each face: what `pairs` takes to build this pair.
     pub points: [[f64; 3]; 2],
-    /// The wall's thickness, mm. For a drafted wall, its mean over the sheet (what the sheet
-    /// carries); `thinnest` and `thickest` give its range.
+    /// The wall's thickness, mm. For a drafted wall, its mean over the area its two faces share
+    /// (what the sheet carries); `thinnest` and `thickest` give its range.
     pub thickness: f64,
-    /// The wall's thinnest over the sheet, mm: `thickness` for a flat or round wall. The
-    /// thickness limits take a pair when its thinnest and thickest both lie within them.
+    /// The wall's thinnest over the area its two faces share, mm: `thickness` for a flat or round
+    /// wall. On a curved edge of that area it is read within 1e-4 of the body's size times
+    /// 2 tan(draft / 2). The thickness limits take a pair when its thinnest and thickest both lie
+    /// within them.
     pub thinnest: f64,
-    /// The wall's thickest over the sheet, mm: `thickness` for a flat or round wall. `aspect` is
-    /// read against it.
+    /// The wall's thickest over the area its two faces share, mm: `thickness` for a flat or round
+    /// wall. Read as `thinnest` is. `aspect` is read against it.
     pub thickest: f64,
     /// The angle between the two faces, degrees: 0 for a flat or round wall; more than 0.5 and at
     /// most 10 for a drafted wall (two planes tilted apart, its sheet on the plane bisecting them).

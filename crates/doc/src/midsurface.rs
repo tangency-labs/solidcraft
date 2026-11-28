@@ -81,11 +81,16 @@ pub struct Pair {
     /// rebuild finds the same faces without pairing again.
     pub points: [[f64; 3]; 2],
     /// Distance between the faces (mm): the shell's thickness. For a drafted wall, its mean over
-    /// the sheet (the thickness at the sheet's centroid: it varies linearly across the sheet).
+    /// the area its two faces share (the thickness at that area's centroid: it varies linearly
+    /// across it). A joint that moves the sheet's edge onto a neighbouring wall's mid-plane reaches
+    /// into that wall's material, so the mean is not taken over it.
     pub thickness: f64,
-    /// The thinnest and the thickest the wall is over the sheet (mm): both `thickness` for a flat
-    /// or round wall; for a drafted wall, at the sheet's corners nearest and farthest from the line
-    /// the two planes meet in. The thickness limits take the wall when both lie within them.
+    /// The thinnest and the thickest the wall is over the area its two faces share (mm): both
+    /// `thickness` for a flat or round wall; for a drafted wall, at that area's corners nearest and
+    /// farthest from the line the two planes meet in. A curved edge of that area is read as chords
+    /// within 1e-4 of the body's size, so on one the two are read within that times
+    /// 2 tan(draft / 2) (under a micrometre for a 40 mm body at 9 degrees). The thickness limits
+    /// take the wall when both lie within them.
     pub thinnest: f64,
     /// See `thinnest`.
     pub thickest: f64,
@@ -1457,7 +1462,7 @@ pub fn sheets_with(body: &Body, pairs: &[Pair], build: &Build) -> Result<Vec<She
             }
             if p.draft > 0.0 {
                 notes.push(format!(
-                    "a drafted wall ({:.2} degrees between its faces): {:.3} to {:.3} mm thick across the sheet, which carries its mean, {:.3} mm",
+                    "a drafted wall ({:.2} degrees between its faces): {:.3} to {:.3} mm thick across the area its faces share, and the sheet carries its mean there, {:.3} mm",
                     p.draft, p.thinnest, p.thickest, p.thickness
                 ));
             }
