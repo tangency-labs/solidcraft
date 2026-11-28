@@ -50,6 +50,7 @@
 
 use std::f64::consts::{PI, TAU};
 
+use crate::math::det;
 use crate::math::Vec2;
 use crate::prism::profile::{cross2, Loop2};
 
@@ -110,7 +111,7 @@ fn site(lat: &Lattice, spec: &CellGridSpec, i: i64, j: i64) -> Vec2 {
     let angle = TAU * unit(h);
     // The square root spreads the sites evenly over the disc they may move in.
     let reach = unit(mix(h)).sqrt() * spec.irregularity * lat.p / 2.0;
-    c + Vec2::new(angle.cos(), angle.sin()) * reach
+    c + Vec2::new(det::cos(angle), det::sin(angle)) * reach
 }
 
 /// Cell `(i, j)` in the lattice frame, counter-clockwise, with its site; `None` when the web
@@ -197,7 +198,7 @@ fn without_slivers(poly: &[Vec2]) -> Vec<Vec2> {
                 *pts.get(ring_next(k, n))?,
             );
             let (u, v) = ((at - prev).normalized()?, (next - at).normalized()?);
-            (cross2(u, v).atan2(u.dot(v)).abs() > ROUND_TOL).then_some(at)
+            (det::atan2(cross2(u, v), u.dot(v)).abs() > ROUND_TOL).then_some(at)
         })
         .collect()
 }
@@ -233,8 +234,8 @@ fn rounded(poly: &[Vec2], r: f64) -> Option<(Convex, f64, Vec<Prim>, f64)> {
         perimeter += a.distance(b);
         prims.push(Prim::line(a + n0 * r, b + n0 * r));
         // The corner at `b`, from this side's normal round to the next side's.
-        let sweep = cross2(n0, n1).atan2(n0.dot(n1));
-        prims.push(Prim::arc(b, r, n0.y.atan2(n0.x), sweep));
+        let sweep = det::atan2(cross2(n0, n1), n0.dot(n1));
+        prims.push(Prim::arc(b, r, det::atan2(n0.y, n0.x), sweep));
     }
     let area = poly_area(&core.pts) + perimeter * r + PI * r * r;
     Some((core, r, prims, area))
@@ -272,7 +273,7 @@ fn between(p: &Prim, from: Vec2, to: Vec2) -> Option<Prim> {
             let turn = sweep.signum();
             // How far round the arc a point is, from just before its start to just past its end.
             let along = |x: Vec2| {
-                let t = (((x.y - c.y).atan2(x.x - c.x) - a0) * turn).rem_euclid(TAU);
+                let t = ((det::atan2(x.y - c.y, x.x - c.x) - a0) * turn).rem_euclid(TAU);
                 if t > (sweep.abs() + TAU) / 2.0 {
                     t - TAU
                 } else {
@@ -318,7 +319,7 @@ fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
         let corner = p.end();
         let joined = corner.distance(q.start()) <= ROUND_TOL;
         let (u, v) = (p.direction_at(corner), q.direction_at(q.start()));
-        let turn = cross2(u, v).atan2(u.dot(v));
+        let turn = det::atan2(cross2(u, v), u.dot(v));
         let (e, s) = (mp.end(), mq.start());
         let lines = matches!((p, q), (Prim::Line { .. }, Prim::Line { .. }));
         let joint = if e.distance(s) <= ROUND_TOL {
@@ -341,7 +342,7 @@ fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
             let from = e - corner;
             (
                 e,
-                Some(Prim::arc(corner, w, from.y.atan2(from.x), turn).with_start(e)),
+                Some(Prim::arc(corner, w, det::atan2(from.y, from.x), turn).with_start(e)),
                 s,
             )
         };

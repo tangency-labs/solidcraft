@@ -3121,7 +3121,7 @@ fn a_rounded_voronoi_cell_with_a_short_side_keeps_its_corner_radius() {
                     }
                     Seg2::Line { a, b } => {
                         let (dx, dy) = (b.x - a.x, b.y - a.y);
-                        assert!(dx.hypot(dy) > 1e-6, "{seg:?}");
+                        assert!(det::hypot(dx, dy) > 1e-6, "{seg:?}");
                     }
                     _ => panic!("{seg:?}"),
                 }
@@ -3163,7 +3163,7 @@ fn rim_of(cell: &GridCell, outline: &[Loop2]) -> f64 {
                 .iter()
                 .map(|f| {
                     let t = start + sweep * f;
-                    center + v(t.cos(), t.sin()) * radius
+                    center + v(det::cos(t), det::sin(t)) * radius
                 })
                 .collect(),
             _ => panic!("{seg:?}"),
@@ -3219,7 +3219,7 @@ fn cell_points(cell: &GridCell, n: usize) -> Vec<Vec2> {
                     sweep,
                 } => {
                     let t = start + sweep * f;
-                    center + v(t.cos(), t.sin()) * radius
+                    center + v(det::cos(t), det::sin(t)) * radius
                 }
                 _ => panic!("{seg:?}"),
             });
@@ -3322,7 +3322,7 @@ fn a_filled_voronoi_grid_leaves_no_rim_wider_than_one_web() {
             probes.push(v(d, d + (30.0 - 2.0 * d) * f));
             probes.push(v(40.0 - d, d + (30.0 - 2.0 * d) * f));
             let t = std::f64::consts::TAU * f;
-            probes.push(v(20.0, 15.0) + v(t.cos(), t.sin()) * (4.0 + d));
+            probes.push(v(20.0, 15.0) + v(det::cos(t), det::sin(t)) * (4.0 + d));
         }
         // Just inside the rim's inner edge: on a cell or in a web between two.
         for p in probes {
