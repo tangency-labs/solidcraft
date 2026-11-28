@@ -7,7 +7,7 @@
 #[must_use]
 pub fn points_along_segment(a: [f64; 2], b: [f64; 2], points: &[[f64; 2]], tol: f64) -> Vec<f64> {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let len = dx.hypot(dy);
+    let len = crate::math::det::hypot(dx, dy);
     let mut ts: Vec<f64> = Vec::new();
     if len.is_finite() && tol.is_finite() && len > tol {
         for v in points {
