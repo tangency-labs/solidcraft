@@ -224,6 +224,33 @@ fn a_stack_that_widens_along_the_path_takes_each_width_with_a_notice() {
     close(volume(&e.body), segment(6.0, 1.5) * 15.0 + segment(6.5, 1.5) * 15.0, 1e-9, "each piece its own width");
 }
 
+/// Plate 2 as `near` for y below 10 and `beyond` above, on a path that turns into its second piece at 15.
+fn on_two_changing(near: Body, beyond: Body) -> Result<Edge> {
+    let a = plate(0.0, 3.0, 0.0);
+    let b = solidcraft_kernel::union_all(&[&near, &beyond]).unwrap();
+    let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 5.5, 5.0) }];
+    let path = [SeamPiece::Line { to: [3.0, 15.0, 0.0] }, SeamPiece::Line { to: [3.0, 30.0, 0.0] }];
+    edge_weld_on(&plates, [3.0, 0.0, 0.0], &path, None, &WeldSettings::default(), Level::C)
+}
+
+#[test]
+fn a_gap_that_opens_along_the_path_is_checked_where_it_opens() {
+    // touching at the start, 2 apart from y 10: past the 1.5 cap
+    let near = box_solid(Vec3::new(3.0, 0.0, -15.0), Vec3::new(6.0, 10.0, 0.0)).unwrap();
+    let beyond = box_solid(Vec3::new(5.0, 10.0, -15.0), Vec3::new(6.0, 30.0, 0.0)).unwrap();
+    let got = on_two_changing(near, beyond);
+    assert!(matches!(got, Err(EdgeRefusal::GapTooWide { gap, .. }) if (gap - 2.0).abs() < 1e-9), "{:?}", got.map(|e| e.notices));
+}
+
+#[test]
+fn an_end_that_falls_along_the_path_is_checked_where_it_falls() {
+    // 0.8 below at the start (filled), 3.2 below from y 10: past the 1.5 cap
+    let near = box_solid(Vec3::new(3.0, 0.0, -15.8), Vec3::new(6.0, 10.0, -0.8)).unwrap();
+    let beyond = box_solid(Vec3::new(3.0, 10.0, -15.8), Vec3::new(6.0, 30.0, -3.2)).unwrap();
+    let got = on_two_changing(near, beyond);
+    assert!(matches!(got, Err(EdgeRefusal::EndsApart { step }) if (step - 3.2).abs() < 1e-9), "{:?}", got.map(|e| e.notices));
+}
+
 #[test]
 fn a_step_past_the_cap_is_refused() {
     assert!(matches!(on_two(-3.0, 0.0, None), Err(EdgeRefusal::NotAlongside { .. } | EdgeRefusal::EndsApart { .. })));

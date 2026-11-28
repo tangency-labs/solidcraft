@@ -25,6 +25,7 @@
 //!
 //! Bead rows on flat faces only.
 
+use solidcore_record::brep::Curve as RecordCurve;
 use solidcore_record::{Plane, Region2, Vec3};
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
@@ -59,6 +60,12 @@ pub enum SurfacingRefusal {
     /// Bead rows asked on a face that is not flat.
     #[error("bead rows on a face that is not flat are not built yet: use a smooth layer there")]
     RowsNeedFlat,
+    /// Bead rows asked on more than one face: each face takes its own rows.
+    #[error("bead rows are laid on one face at a time: pick one face, or use a smooth layer")]
+    RowsOnOneFace,
+    /// Bead rows with no direction given on a face with no straight edge to run along.
+    #[error("the face has no straight edge for the bead rows to run along: give their direction")]
+    RowsNeedStraightEdge,
     /// The kernel refused a profile's body, in its words.
     #[error(transparent)]
     Profile(#[from] profiles::ProfileRefused),
@@ -142,7 +149,8 @@ pub struct Surfacing {
 /// # Errors
 /// [`SurfacingRefusal::Invalid`] for no points, a thickness, count, width or overlap out of range;
 /// [`SurfacingRefusal::TooThick`] where the layers close up on themselves;
-/// [`SurfacingRefusal::RegionOff`]; [`SurfacingRefusal::RowsNeedFlat`]. The errors of the kernel
+/// [`SurfacingRefusal::RegionOff`]; [`SurfacingRefusal::RowsNeedFlat`],
+/// [`SurfacingRefusal::RowsOnOneFace`], [`SurfacingRefusal::RowsNeedStraightEdge`]. The errors of the kernel
 /// calls otherwise.
 pub fn surfacing(
     part: &Body,
@@ -163,6 +171,9 @@ pub fn surfacing(
         && !(positive(r.width) && (0.0..1.0).contains(&r.overlap))
     {
         return bad("a bead width that is not finite and positive, or an overlap not from 0 up to below 1");
+    }
+    if style.rows.is_some() && points.len() > 1 {
+        return Err(SurfacingRefusal::RowsOnOneFace);
     }
     let at: Vec<Vec3> = points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
     let sheet = solidcraft_kernel::copy_faces(part, &at)?;
@@ -197,7 +208,7 @@ pub fn surfacing(
         let top = k == style.layers;
         let reach = match (top, style.rows) {
             (true, Some(rows)) => cut(bead_rows(part, points[0], &reach, t * (k - 1) as f64, t, rows)?)?,
-            (true, None) if style.edges != LayerEdges::Square => match edged(part, &reach, t, style.edges) {
+            (true, None) if style.edges != LayerEdges::Square => match edged(part, &reach, t, total, style.edges) {
                 Ok(b) => b,
                 Err(why) => {
                     notices.push(SurfacingNotice::EdgesSquare { why });
@@ -236,14 +247,15 @@ fn largest_that_builds(sheet: &Body, d: f64) -> Option<f64> {
 }
 
 /// `layer`'s edges away from `part` chamfered by `t` or rounded at radius `t`; the kernel's words
-/// where it refuses.
-fn edged(part: &Body, layer: &Body, t: f64, edges: LayerEdges) -> std::result::Result<Body, String> {
+/// where it refuses. `layer` reaches `total` off the part (every layer up to the top).
+fn edged(part: &Body, layer: &Body, t: f64, total: f64, edges: LayerEdges) -> std::result::Result<Body, String> {
     let all: Vec<usize> = (0..part.face_count()).collect();
     let mut away = Vec::new();
     for e in layer.edges(t / 100.0).map_err(|e| e.to_string())? {
-        // an edge away from the part: its middle a whole layer off the part
+        // an edge away from the part: its middle as far off the part as the layer reaches (an edge
+        // standing on the part has its middle half as far)
         let off = part.closest_to_point(&all, &[], [e.mid.x, e.mid.y, e.mid.z]).map_err(|e| e.to_string())?;
-        if off.is_some_and(|c| c.distance > 0.99 * t) {
+        if off.is_some_and(|c| c.distance > 0.99 * total) {
             away.push(e.mid);
         }
     }
@@ -278,7 +290,10 @@ fn snapped(prism: Body, outer: &Body, t: f64, settings: &WeldSettings, level: Le
             at.push(Vec3::new(c.to[0], c.to[1], c.to[2]));
         }
     }
-    let grown = solidcraft_kernel::offset_faces(&prism, &at, within)?;
+    // a trial that cannot grow the region (a hole narrower than the band closes) does not snap it
+    let Ok(grown) = solidcraft_kernel::offset_faces(&prism, &at, within) else {
+        return Ok(Some(prism));
+    };
     if solidcraft_kernel::boolean(&rest, &grown, BoolOp::Cut)?.is_none() {
         notices.push(SurfacingNotice::RegionSnapped { within });
         return Ok(None);
@@ -356,12 +371,15 @@ fn picked_face(part: &Body, point: [f64; 3]) -> Result<usize> {
 fn longest_edge(part: &Body, face: usize) -> Result<[f64; 3]> {
     let rim = part.rim_edges(&[face])?;
     let edges = part.edges(1e-3)?;
-    let longest = rim.iter().filter_map(|&e| edges.get(e)).max_by(|x, y| x.length.total_cmp(&y.length));
-    let Some(e) = longest.filter(|e| e.points.len() >= 2) else {
-        return bad("a face with no edge to run bead rows along");
+    let record = part.record();
+    let straight = rim.iter().filter_map(|&e| match record.edges.get(e).map(|r| &r.curve) {
+        Some(RecordCurve::Line { start, end }) => edges.get(e).map(|info| (info.length, *start, *end)),
+        _ => None,
+    });
+    let Some((_, p, q)) = straight.max_by(|x, y| x.0.total_cmp(&y.0)) else {
+        return Err(SurfacingRefusal::RowsNeedStraightEdge);
     };
-    let (p, q) = (e.points[0], e.points[e.points.len() - 1]);
-    Ok(sub([q.x, q.y, q.z], [p.x, p.y, p.z]))
+    Ok(sub(q, p))
 }
 
 /// The move by `d`, as a column-major 4 x 4 matrix ([`solidcraft_kernel::transform_matrix`]).

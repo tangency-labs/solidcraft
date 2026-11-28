@@ -75,11 +75,11 @@ fn two_layers_are_two_bodies() {
     // rounded: only the outermost layer's edges, radius one layer
     let s = surfacing(&part, &[TOP], None, &style(2.0, 2, LayerEdges::Rounded), &WeldSettings::default(), Level::C).unwrap();
     close(volume(&s.layers[0]), 40.0 * 25.0 * 2.0, 1e-9, "inner layer");
-    // the whole 4 thick, its top edges rounded at r 2: strips lose (1 - pi / 4) r²; below the full
-    // height the kernel blends each corner with a sphere, keeping an eighth of a ball, pi r³ / 6, of
-    // the corner's r³
+    // the whole 4 thick, its top edges rounded at r 2, its upright edges square: strips lose
+    // (1 - pi / 4) r²; each corner, where two roundings meet at a square upright edge, keeps the
+    // 2 r³ / 3 of its r³ that both quarter cylinders hold (as `slab`'s)
     let (l, w, r) = (40.0, 25.0, 2.0);
-    let whole = l * w * 4.0 - 2.0 * (l - 2.0 * r + w - 2.0 * r) * (1.0 - PI / 4.0) * r * r - 4.0 * (r * r * r - PI * r * r * r / 6.0);
+    let whole = l * w * 4.0 - 2.0 * (l - 2.0 * r + w - 2.0 * r) * (1.0 - PI / 4.0) * r * r - 4.0 * (r * r * r / 3.0);
     close(volume(&s.layers[1]), whole - l * w * 2.0, 1e-9, "outer layer");
 }
 
@@ -135,6 +135,41 @@ fn two_faces_across_an_edge_take_one_layer() {
     check(&s.layers[0], "two faces");
     // the top, the side, and the square corner between them
     close(volume(&s.layers[0]), 40.0 * 25.0 * 3.0 + 25.0 * 10.0 * 3.0 + 3.0 * 3.0 * 25.0, 1e-9, "two faces");
+}
+
+#[test]
+fn the_top_of_two_layers_keeps_its_plan_corners_square() {
+    // the top layer (z 12 to 14) is edged along its top only: just above z 12, 0.2 in from the
+    // corner, its side stands at x 40 (a rounded plan corner of radius 2 would stand at 38.87)
+    let part = block();
+    let s = surfacing(&part, &[TOP], None, &style(2.0, 2, LayerEdges::Rounded), &WeldSettings::default(), Level::C).unwrap();
+    check(&s.layers[1], "top layer");
+    let hit = s.layers[1].face_hits_by_ray([50.0, 24.8, 12.02], [-1.0, 0.0, 0.0]).unwrap().iter().map(|h| h.distance).fold(f64::INFINITY, f64::min);
+    assert!(hit < 10.01, "the side stands at x {}", 50.0 - hit);
+}
+
+#[test]
+fn bead_rows_on_two_faces_are_refused() {
+    let part = block();
+    let rows = Rows { width: FIRST_ROW_WIDTH, overlap: FIRST_ROW_OVERLAP, along: None };
+    let got = surfacing(
+        &part,
+        &[TOP, [40.0, 12.5, 5.0]],
+        None,
+        &SurfacingStyle { thickness: 3.0, layers: 1, edges: LayerEdges::Square, rows: Some(rows) },
+        &WeldSettings::default(),
+        Level::C,
+    );
+    assert!(matches!(got, Err(SurfacingRefusal::RowsOnOneFace)), "{:?}", got.map(|s| s.notices));
+}
+
+#[test]
+fn bead_rows_on_a_round_face_need_their_direction() {
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+    let rows = Rows { width: FIRST_ROW_WIDTH, overlap: FIRST_ROW_OVERLAP, along: None };
+    let style = SurfacingStyle { thickness: 2.0, layers: 1, edges: LayerEdges::Square, rows: Some(rows) };
+    let got = surfacing(&shaft, &[[0.0, 0.0, 20.0]], None, &style, &WeldSettings::default(), Level::C);
+    assert!(matches!(got, Err(SurfacingRefusal::RowsNeedStraightEdge)), "{:?}", got.map(|s| s.notices));
 }
 
 #[test]

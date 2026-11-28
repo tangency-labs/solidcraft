@@ -63,6 +63,9 @@ pub enum StudRefusal {
     /// diameter that stays on it.
     #[error("the collar reaches past the face's edge: an outer diameter of at most {fits} fits")]
     CollarPastEdge { fits: f64 },
+    /// The stud's foot lies outside the face it stands on.
+    #[error("the stud's foot lies outside the face: pick the face it stands on")]
+    FootOffFace,
     /// The stud's axis does not meet the face square, and its foot was given by its side face.
     #[error("the stud is not square to the face: pick its foot edge instead")]
     NotSquare,
@@ -209,7 +212,8 @@ pub fn stud_weld(weld: &StudWeld) -> Result<Body> {
 /// # Errors
 /// [`StudRefusal::NotRound`] for an edge that is not a circle, [`StudRefusal::FaceNotFlat`],
 /// [`StudRefusal::OffFace`] for a foot standing off the face by the collar's height or more,
-/// [`StudRefusal::CollarPastEdge`] for a collar reaching past the face's edge; those of
+/// [`StudRefusal::CollarPastEdge`] for a collar reaching past the face's edge,
+/// [`StudRefusal::FootOffFace`] for a foot outside the face's outline; those of
 /// [`stud_weld`] otherwise.
 pub fn stud_site_from_edge(
     stud: &Body,
@@ -248,11 +252,22 @@ pub fn stud_site_from_side(
         return Err(StudRefusal::NotRound("side face"));
     };
     let axis = cross(frame.x_axis, frame.y_axis);
-    // where the axis meets the face's plane: the face's level along the axis from the frame
-    let Some(meet) = base.face_square_level(face, vec3(axis), vec3(frame.origin))? else {
-        return Err(StudRefusal::NotSquare);
+    // the foot: the side face's round end nearest the face, where the stud really ends
+    let mut foot: Option<(f64, [f64; 3])> = None;
+    for e in stud.rim_edges(&[side])? {
+        let Some(RecordCurve::Circle { frame: end, .. }) = stud.record().edges.get(e).map(|e| &e.curve) else {
+            continue;
+        };
+        let Some(meet) = base.face_square_level(face, vec3(axis), vec3(end.origin))? else {
+            return Err(StudRefusal::NotSquare);
+        };
+        if foot.is_none_or(|(level, _)| meet.level.abs() < level) {
+            foot = Some((meet.level.abs(), end.origin));
+        }
+    }
+    let Some((_, foot)) = foot else {
+        return Err(StudRefusal::NotRound("side face"));
     };
-    let foot = add(frame.origin, scale(axis, meet.level));
     on_face(base, face, foot, axis, 2.0 * radius, process, collar, settings, level)
 }
 
@@ -308,10 +323,10 @@ fn on_face(
     // the face lies `square.level` from the foot along n: below it (negative) the foot stands off
     let mut notices = Vec::new();
     let gap = -square.level;
+    if gap >= collar.height {
+        return Err(StudRefusal::OffFace { gap, by: gap - collar.height + tol });
+    }
     if gap > silent(Deviation::Gap) {
-        if gap >= collar.height {
-            return Err(StudRefusal::OffFace { gap, by: gap - collar.height + tol });
-        }
         notices.push(StudNotice::Gap { by: gap });
     }
     if square.level > silent(Deviation::Overlap) {
@@ -328,6 +343,11 @@ fn on_face(
     }
     // the collar stays on the face: its outer radius within the face's edge
     let foot = add(at, scale(n, square.level));
+    // the foot within the face's outline: straight down onto it, the face is met first
+    let above = add(foot, scale(n, 10.0 * tol));
+    if base.face_hits_by_ray(above, scale(n, -1.0))?.first().is_none_or(|h| h.face != face) {
+        return Err(StudRefusal::FootOffFace);
+    }
     let rim = base.rim_edges(&[face])?;
     if let Some(edge) = base.closest_to_point(&[], &rim, foot)?
         && collar.outer / 2.0 > edge.distance + silent(Deviation::Toe)

@@ -1,5 +1,5 @@
 //! The SolidCraft document: user and model parameters, and a parametric timeline of features
-//! (sketches, extrudes, revolves, fillets, primitives, combinesÔÇª). Evaluating the timeline with
+//! (sketches, extrudes, revolves, fillets, primitives, combines…). Evaluating the timeline with
 //! the kernel produces the model (bodies and solved sketches). Evaluation is incremental: a
 //! feature is recomputed only when it, a parameter it uses, or an earlier feature changed.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -357,7 +357,7 @@ impl LostProjection {
         let entities = match ids.len() {
             0 => None,
             1 => Some(format!("{one} {listed}")),
-            n if n > SHOWN => Some(format!("{several} {listed}, ÔÇª")),
+            n if n > SHOWN => Some(format!("{several} {listed}, …")),
             _ => Some(format!("{several} {listed}")),
         };
         let from = (!self.from.is_empty()).then(|| format!("made by {}", self.from.join(", ")));

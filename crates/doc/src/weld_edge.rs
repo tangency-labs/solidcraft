@@ -309,8 +309,9 @@ pub struct EdgePlate<'a> {
 /// Q190). The plates are read, never changed.
 ///
 /// The stack is read across the path at the start of every piece (each piece takes its own width)
-/// and at the path's end; each plate's end is read at both sides of its width, so an end that is
-/// tilted or stands proud is met where it is.
+/// and at the path's end; at each of those every gap between plates is checked and each plate's end
+/// is read at both sides of its width, so an end that is tilted, stands proud or falls along the
+/// path is met where it is. The cap stands on the lowest end met anywhere along the path.
 ///
 /// # Errors
 /// [`EdgeRefusal::OnePlate`], [`EdgeRefusal::EndNotFlat`], [`EdgeRefusal::EndNotSquare`] (an end
@@ -359,12 +360,12 @@ pub fn edge_weld_on(
     // read below that by the cap's height (a plate whose end dips lower is refused as a step), and
     // each end is read at both sides of its plate's width.
     let s0 = left(laid[0].tangents().0);
-    let levels = |spans: &[(f64, f64)]| -> Result<(f64, f64)> {
+    let levels = |at: [f64; 3], s: [f64; 3], spans: &[(f64, f64)]| -> Result<(f64, f64)> {
         let (mut top, mut low) = (f64::NEG_INFINITY, f64::INFINITY);
         for (i, (p, &(lo, hi))) in plates.iter().zip(spans).enumerate() {
             let inset = ((hi - lo) / 100.0).min(0.01);
             for o in [lo + inset, hi - inset] {
-                let from = add(add(start, scale(s0, o)), scale(n, far));
+                let from = add(add(at, scale(s, o)), scale(n, far));
                 let Some(hit) = p.body.face_hits_by_ray(from, scale(n, -1.0))?.into_iter().next() else {
                     return Err(EdgeRefusal::NotAlongside { plate: i });
                 };
@@ -376,7 +377,7 @@ pub fn edge_weld_on(
     };
     let across_of = |sp: &[(f64, f64)]| [sp.iter().fold(f64::INFINITY, |m, s| m.min(s.0)), sp.iter().fold(f64::NEG_INFINITY, |m, s| m.max(s.1))];
     let first_look = stack_at(plates, start, s0, n, far, tol, 10.0 * tol)?;
-    let (top, _) = levels(&first_look)?;
+    let (top0, _) = levels(start, s0, &first_look)?;
     let rough = across_of(&first_look);
     let reads = match face {
         Some(EdgeFace::Convex { height }) => height,
@@ -384,13 +385,38 @@ pub fn edge_weld_on(
         None => proposed_height(rough[1] - rough[0]),
     };
     // below the path's plane by this much, the stack is read at the highest end less the cap
-    let depth = (reads - top).max(10.0 * tol);
-    let spans = stack_at(plates, start, s0, n, far, tol, depth)?;
-    let (top, low) = levels(&spans)?;
-    let thinnest = spans.iter().fold(f64::INFINITY, |m, s| m.min(s.1 - s.0));
-    let mut sorted = spans.clone();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let first = across_of(&spans);
+    let depth = (reads - top0).max(10.0 * tol);
+
+    // the stack at the path's start, at each further piece's start and at the path's end: where
+    // each plate lies across (each piece takes its own width) and where its end lies along n
+    let mut stations = vec![(start, s0)];
+    for (i, piece) in laid.iter().enumerate() {
+        let (a, b) = piece.ends();
+        let (t0, t1) = piece.tangents();
+        if i > 0 {
+            stations.push((a, left(t0)));
+        }
+        stations.push((b, left(t1)));
+    }
+    let (mut top, mut low) = (f64::NEG_INFINITY, f64::INFINITY);
+    let (mut gap, mut overlap) = (f64::NEG_INFINITY, 0.0_f64);
+    let mut thinnest = f64::INFINITY;
+    let mut reads_across = Vec::with_capacity(stations.len());
+    for &(at, s) in &stations {
+        let spans = stack_at(plates, at, s, n, far, tol, depth)?;
+        let (t, l) = levels(at, s, &spans)?;
+        top = top.max(t);
+        low = low.min(l);
+        thinnest = spans.iter().fold(thinnest, |m, s| m.min(s.1 - s.0));
+        let mut sorted = spans.clone();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for pair in sorted.windows(2) {
+            gap = gap.max(pair[1].0 - pair[0].1);
+            overlap = overlap.max(pair[0].1 - pair[1].0);
+        }
+        reads_across.push(across_of(&spans));
+    }
+    let first = reads_across[0];
     let face = face.unwrap_or(EdgeFace::Convex { height: proposed_height(first[1] - first[0]) });
     let fills = match face {
         EdgeFace::Convex { height } => height,
@@ -401,16 +427,14 @@ pub fn edge_weld_on(
     let silent = |d: Deviation| band(d).map_or(tol, |b| b.silent.max(tol));
 
     let mut notices = Vec::new();
-    for pair in sorted.windows(2) {
-        let gap = pair[1].0 - pair[0].1;
-        if gap > silent(Deviation::Gap) {
-            if gap >= fills {
-                return Err(EdgeRefusal::GapTooWide { gap, fits: fills });
-            }
-            notices.push(EdgeNotice::Gap { by: gap });
-        } else if -gap > silent(Deviation::Overlap) {
-            notices.push(EdgeNotice::Overlap { by: -gap });
+    if gap > silent(Deviation::Gap) {
+        if gap >= fills {
+            return Err(EdgeRefusal::GapTooWide { gap, fits: fills });
         }
+        notices.push(EdgeNotice::Gap { by: gap });
+    }
+    if overlap > silent(Deviation::Overlap) {
+        notices.push(EdgeNotice::Overlap { by: overlap });
     }
     if tilt > band(Deviation::Tilt).map_or(0.0, |b| b.silent) {
         notices.push(EdgeNotice::Tilt { degrees: tilt });
@@ -426,26 +450,11 @@ pub fn edge_weld_on(
         return Err(EdgeRefusal::EndsApart { step });
     };
 
-    // the stack at each further piece's start and at the path's end: each piece takes its own width
-    let mut across = vec![first];
+    // the stations run start, end of piece 0, start of piece 1, its end, …: piece i starts at 2 i
+    let across: Vec<[f64; 2]> = (0..laid.len()).map(|i| reads_across[2 * i]).collect();
     let mut drift = 0.0_f64;
-    let mut previous = first;
-    for (i, piece) in laid.iter().enumerate() {
-        let (a, b) = piece.ends();
-        let (t0, t1) = piece.tangents();
-        let mut here = Vec::new();
-        if i > 0 {
-            here.push((a, t0));
-        }
-        here.push((b, t1));
-        for (k, (at, t)) in here.into_iter().enumerate() {
-            let read = across_of(&stack_at(plates, at, left(t), n, far, tol, depth)?);
-            drift = drift.max((read[0] - previous[0]).abs()).max((read[1] - previous[1]).abs());
-            previous = read;
-            if i > 0 && k == 0 {
-                across.push(read);
-            }
-        }
+    for pair in reads_across.windows(2) {
+        drift = drift.max((pair[1][0] - pair[0][0]).abs()).max((pair[1][1] - pair[0][1]).abs());
     }
     if drift > silent(Deviation::Drift) {
         notices.push(EdgeNotice::Drift { by: drift });

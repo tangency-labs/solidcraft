@@ -154,6 +154,34 @@ fn a_foot_off_the_face_is_bridged_by_the_collar_and_refused_past_it() {
 }
 
 #[test]
+fn a_raised_foot_reads_the_same_from_the_side_face_as_from_the_foot_edge() {
+    let s = |foot: f64| {
+        let (plate, stud) = scene(foot);
+        stud_site_from_side(&stud, side(&stud), &plate, top(&plate), StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C)
+    };
+    let bridged = s(0.6).unwrap();
+    assert!(matches!(bridged.notices[..], [StudNotice::Gap { by }] if (by - 0.6).abs() < 1e-9), "{:?}", bridged.notices);
+    let got = s(4.5);
+    assert!(matches!(got, Err(StudRefusal::OffFace { gap, .. }) if (gap - 4.5).abs() < 1e-9), "{got:?}");
+}
+
+#[test]
+fn a_foot_past_the_collar_is_refused_whatever_the_gap_band() {
+    let (plate, stud) = scene(4.5);
+    let mut settings = WeldSettings::default();
+    settings.tolerances.insert("gap".into(), 10.0);
+    let got = stud_site_from_edge(&stud, foot_edge(&stud, 4.5), &plate, top(&plate), StudProcess::DrawnArc, None, &settings, Level::C);
+    assert!(matches!(got, Err(StudRefusal::OffFace { .. })), "{got:?}");
+}
+
+#[test]
+fn a_foot_outside_the_face_is_refused() {
+    let (plate, _) = scene(0.0);
+    let got = stud_site_at_point(&plate, top(&plate), [30.0, 0.0, 0.0], 10.0, StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C);
+    assert!(matches!(got, Err(StudRefusal::FootOffFace)), "{got:?}");
+}
+
+#[test]
 fn a_collar_past_the_face_s_edge_is_refused_with_the_diameter_that_fits() {
     let (plate, _) = scene(0.0);
     let got = stud_site_at_point(&plate, top(&plate), [12.0, 0.0, 0.0], 10.0, StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C);
