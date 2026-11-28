@@ -86,6 +86,15 @@ fn not_built(gap: WeldGap, site: Site) -> SolidError {
 /// How many pieces [`toes_on_faces`] cuts the edge into: it checks the toes at their ends.
 const TOE_PIECES: u32 = 32;
 
+/// The tolerance a bead's size is checked against: the part's, or the kernel's zone
+/// tolerance when that is coarser, since the bead body is swept at the latter
+/// (`create_linear_sweep` makes a new body): below it a profile edge degenerates and the
+/// sweep fails or makes an empty body, whatever the part's own tolerance (an import's can be
+/// 5e-8).
+fn resolution(k: &Kernel, target: &Brep) -> f64 {
+    target.tolerance().max(k.context.this_zone_tol_3d())
+}
+
 /// Checks that each toe lies on its face of `target`, its trims included, not only on the
 /// face's plane: per side `(face, surface, u, d)` the toe `d` from the edge along `u`, at the
 /// ends of [`TOE_PIECES`] equal pieces of the edge from `start` over `run`. `target` is only
@@ -145,7 +154,7 @@ fn toes_on_faces(
         let fit = (lo - target.face(face)?.tolerance).max(0.0);
         // a leg below the body's resolution is refused before the toes are read
         // (`setback_below_resolution`), so a retry at it would not build: no leg fits
-        let fit = if is_radius_supported(fit, target.tolerance()) {
+        let fit = if is_radius_supported(fit, resolution(k, target)) {
             fit
         } else {
             0.0
@@ -538,7 +547,7 @@ fn frame(
     // on the edge within tolerance, a sliver, refused as the chamfer refuses it (#21138).
     // Checked before the sagitta's bound: the sliver's tiny chord would otherwise be
     // reported as a sagitta too large, hiding the leg that is wrong
-    setback_below_resolution(OP, edge_id, [d1, d2], target.tolerance())
+    setback_below_resolution(OP, edge_id, [d1, d2], resolution(k, target))
         .map_err(|e| e.or_at(at_edge))?;
     let bead = BeadDefinition::new(chamfer, sagitta).map_err(|e| e.or_at(at_edge))?;
     let feet = [u1 * d1, u2 * d2];

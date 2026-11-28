@@ -1634,3 +1634,54 @@ fn flat_faces_written_as_b_splines_get_the_bead_of_their_plane() {
         }
     }
 }
+
+/// A part finer than the kernel's zone tolerance (an import's 5e-8): the bead body is swept at
+/// the zone tolerance, so a leg below eight times that is refused as `SizeBelowResolution`
+/// naming the zone tolerance and the edge, where it used to fail in the sweep with no reason
+/// (4.25e-7 and 1e-6) or build an empty body (1e-5, flat). Eight and a half times it builds,
+/// flat and convex, at the closed form's volume. The corner is the same after each.
+#[test]
+fn a_leg_below_the_sweep_s_resolution_is_refused_on_a_finer_part() {
+    let mut k = kernel();
+    let zone = k.context.this_zone_tol_3d();
+    for (leg, builds) in [
+        (4.25e-7, false),
+        (1e-6, false),
+        (1e-5, false),
+        (8.5 * zone, true),
+    ] {
+        for h in [0.0, 1.0] {
+            let (mut b, at) = corner(&mut k, FRAC_PI_2);
+            solidcore::topology::brep::p2::set_tolerance(&k, &mut b, 5e-8, false, true).unwrap();
+            let edge = pick(&k, &b, at);
+            let before = smb(&k, &b);
+            let got = beads_apart(
+                &mut k,
+                &mut b,
+                &[edge],
+                &[ChamferSize::Distances([leg; 2])],
+                h * leg,
+                &[],
+            );
+            assert!(smb(&k, &b) == before, "{leg} {h}: the corner changed");
+            if builds {
+                let mut body = got.unwrap().remove(0);
+                let want = bead([leg; 2], FRAC_PI_2, h * leg).section_area() * LENGTH;
+                let v = volume(&k, &mut body);
+                assert!(
+                    ((v - want) / want).abs() <= 1e-6,
+                    "{leg} {h}: {v} against {want}"
+                );
+            } else {
+                let err = got.unwrap_err();
+                let Some(&BlendFailure::SizeBelowResolution { size, tolerance }) =
+                    err.blend_failure()
+                else {
+                    panic!("{leg} {h}: {err:?}");
+                };
+                assert_eq!((size, tolerance), (leg, zone), "{err:?}");
+                assert_eq!(named_edge(&err), Some(edge), "{err:?}");
+            }
+        }
+    }
+}
