@@ -253,6 +253,13 @@ pub struct RunOn {
     pub past: Vec3,
 }
 
+/// How far to move copies of a coping target to stand `gap` off its flat faces (unit outward
+/// `normals`) and the corners between them ([`km::gap_moves`]).
+#[must_use]
+pub fn gap_moves(normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]> {
+    km::gap_moves(normals, gap)
+}
+
 /// The end of `m` (now cut at `ends`) run on past a body whose box runs `lo` to `hi`, to be
 /// coped to it: the end nearer the box's middle, or the one `end` asks for, a section's reach
 /// past the box's far corners, never shortened. `inside` is a point of the section's material,

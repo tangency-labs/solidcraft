@@ -424,6 +424,39 @@ pub struct RunOn {
     pub past: Point3,
 }
 
+/// How far to move copies of a coping target so that together they stand `gap` off each of its
+/// flat faces (unit outward `normals`, repeats allowed) and off each corner between two of them:
+/// one move `gap` along each distinct normal, and for each pair of them less than 120° apart the
+/// move to where the two faces' offsets meet, `gap (a + b) / (1 + a·b)`, which fills the corner
+/// square. Cutting a member by the target and every moved copy leaves it `gap` clear of the
+/// target's flat faces without offsetting the target (a channel's root rounds that the offset
+/// cannot build).
+///
+/// shortcut: every pair is taken, not only faces sharing an edge, so a face lying between two
+/// others (a chamfer between two square faces) can stand off up to √2 × `gap`; pair by shared
+/// edges once callers have the adjacency.
+#[must_use]
+pub fn gap_moves(normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]> {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut distinct: Vec<[f64; 3]> = Vec::new();
+    for n in normals {
+        if n.iter().all(|x| x.is_finite()) && !distinct.iter().any(|d| dot(*d, *n) > 1.0 - 1e-9) {
+            distinct.push(*n);
+        }
+    }
+    let mut moves: Vec<[f64; 3]> = distinct.iter().map(|n| n.map(|x| x * gap)).collect();
+    for (i, a) in distinct.iter().enumerate() {
+        for b in distinct.iter().skip(i + 1) {
+            let c = dot(*a, *b);
+            if c > -0.5 {
+                let k = gap / (1.0 + c);
+                moves.push([(a[0] + b[0]) * k, (a[1] + b[1]) * k, (a[2] + b[2]) * k]);
+            }
+        }
+    }
+    moves
+}
+
 /// [`RunOn`] of `m` (axis `axis`) to a body whose box runs `lo` to `hi` (world): the end nearer
 /// the box's middle, or the one asked for, run on a section's reach (the section box's diagonal)
 /// past the farthest of the box's corners along the line, never shortened. `inside` is a point in

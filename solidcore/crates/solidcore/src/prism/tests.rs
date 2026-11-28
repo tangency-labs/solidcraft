@@ -5189,7 +5189,8 @@ mod member {
     use crate::geom::vector3d::{Point3, Vec3};
     use crate::math::Vec2;
     use crate::prism::member::{
-        axis, butt, extent, run_on, to_line, to_plane, to_point, End, Member, Refusal, Side,
+        axis, butt, extent, gap_moves, run_on, to_line, to_plane, to_point, End, Member, Refusal,
+        Side,
     };
 
     fn frame(o: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Frame {
@@ -5444,6 +5445,37 @@ mod member {
             .unwrap_err(),
             Refusal::Degenerate
         );
+    }
+
+    /// A box's six faces (repeats among them): a move of 2 along each of the six, and for each of
+    /// the twelve square corners 2 along both of its faces' normals; opposite faces pair up for
+    /// none. Two faces 60° apart (a 120° corner) meet at 2 along each: 2 (a + b) / 1.5.
+    #[test]
+    fn gap_moves_stand_off_each_flat_face_and_fill_the_corners_between_them() {
+        let axes = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let moves = gap_moves(&axes, 2.0);
+        assert_eq!(moves.len(), 6 + 12, "{moves:?}");
+        assert!(
+            moves.contains(&[2.0, 0.0, 0.0]) && moves.contains(&[0.0, -2.0, 2.0]),
+            "{moves:?}"
+        );
+        assert!(!moves.contains(&[0.0, 0.0, 0.0]), "{moves:?}");
+        let (s, c) = (0.75f64.sqrt(), 0.5); // 60°
+        let moves = gap_moves(&[[1.0, 0.0, 0.0], [c, s, 0.0]], 2.0);
+        let m = moves[2];
+        assert!(
+            near(m[0] * 1.0, 2.0) && near(m[0] * c + m[1] * s, 2.0),
+            "{moves:?}"
+        );
+        assert!(gap_moves(&[[f64::NAN, 0.0, 0.0]], 2.0).is_empty());
     }
 
     /// A 10 × 10 bar from 0 to 100 along x run on to a box x 200…210: its end, nearer the box,

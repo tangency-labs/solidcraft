@@ -176,6 +176,10 @@ impl Frames for Solidcore {
         Ok(RunOn { which: r.which, cut: r.cut, keep: r.keep, past: r.past })
     }
 
+    fn cope_gap_moves(&self, normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]> {
+        trim::gap_moves(normals, gap)
+    }
+
     fn gusset_support_plane(&self, first: Option<&Plane>, candidate: &Plane, size: f64, tolerance: f64) -> Result<Plane, GussetFailure<KernelError>> {
         gusset::support_plane(first, candidate, size, tolerance).map_err(gusset_failure)
     }

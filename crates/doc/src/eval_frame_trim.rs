@@ -419,14 +419,33 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
         };
         Ok((sheet, c.face.map(|_| 0)))
     };
+    let solid = c.face.is_none() && !c.body.is_surface();
+    // More solids cut from the member with the target (a solid's fallback below).
+    let mut also = Vec::new();
     let grown;
     let (body, face) = if gap > 0.0 {
-        // Where the target can't be offset (a channel's root rounds), it is moved back along the
-        // member by the gap instead: the same gap where it meets the member square, a little less
-        // across a face it meets at a slant.
-        grown = match offset() {
-            Ok(g) => g,
-            Err(_) => {
+        let offset = match offset() {
+            Ok(g) => Some(g),
+            // A solid that can't be grown (a channel's root rounds) is cut again by copies of
+            // itself moved out off its flat faces and the corners between them
+            // ([`solidcraft_kernel::cope_gap_moves`]): together the gap off every flat face,
+            // whichever way the member meets it.
+            Err(_) if solid => {
+                let normals: Vec<[f64; 3]> =
+                    (0..c.body.face_count()).filter_map(|f| c.body.face_plane_normal(f).ok().flatten().map(|n| n.value)).collect();
+                for [x, y, z] in solidcraft_kernel::cope_gap_moves(&normals, gap) {
+                    also.push(kernel::transform(&c.body, Vec3::new(x, y, z), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0)?);
+                }
+                (!also.is_empty()).then(|| (c.body.clone(), None))
+            }
+            Err(_) => None,
+        };
+        grown = match offset {
+            Some(g) => g,
+            // A face or a surface that can't be offset, or a solid with no flat face, is moved
+            // back along the member by the gap: the gap where it meets the member square, less at
+            // a slant.
+            None => {
                 let back = Vec3::new(-out.x * gap, -out.y * gap, -out.z * gap);
                 (kernel::transform(&c.body, back, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0)?, c.face)
             }
@@ -445,10 +464,13 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
             (member, pieces)
         }
         None => {
-            let tool = crate::lineage::numbered_tool(body.clone());
-            let left = kernel::boolean(&member.body, body, BoolOp::Cut)?
-                .ok_or_else(|| DocError::Invalid(format!("coping to {} leaves nothing of `{name}`", c.name)))?;
-            let left = Traced::step(left, &[&member, &tool]);
+            let mut left = member;
+            for tool in std::iter::once(body).chain(&also) {
+                let tool = crate::lineage::numbered_tool(tool.clone());
+                let cut = kernel::boolean(&left.body, &tool.body, BoolOp::Cut)?
+                    .ok_or_else(|| DocError::Invalid(format!("coping to {} leaves nothing of `{name}`", c.name)))?;
+                left = Traced::step(cut, &[&left, &tool]);
+            }
             let pieces = left.body.lumps()?;
             (left, pieces)
         }

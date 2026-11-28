@@ -131,6 +131,13 @@ pub fn member_run_on(member: &MemberData, ends: &[Option<Plane>; 2], end: End, l
     }
 }
 
+/// How far to move copies of a coping target to stand `gap` off its flat faces.
+pub fn cope_gap_moves(normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]> {
+    match which(OpKind::Frames) {
+        Which::Solidcore => Solidcore.cope_gap_moves(normals, gap),
+    }
+}
+
 /// The plane a gusset support's faces share.
 pub fn gusset_support_plane(first: Option<&Plane>, candidate: &Plane, size: f64, tolerance: f64) -> Result<Plane, GussetFailure<KernelError>> {
     match which(OpKind::Frames) {

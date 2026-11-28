@@ -205,6 +205,10 @@ pub trait Frames: Backend {
         inside: Vec2,
     ) -> Result<RunOn, MemberRefusal>;
 
+    /// How far to move copies of a target a member is coped to, so that together they stand
+    /// `gap` off its flat faces (unit outward `normals`) and fill the corners between them.
+    fn cope_gap_moves(&self, normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]>;
+
     /// The plane a gusset support's faces share: `candidate` when it is the first, else `first`
     /// when `candidate` lies on it (within `tolerance`, for a body of `size`).
     fn gusset_support_plane(&self, first: Option<&Plane>, candidate: &Plane, size: f64, tolerance: f64) -> Result<Plane, GussetFailure<Self::Error>>;
