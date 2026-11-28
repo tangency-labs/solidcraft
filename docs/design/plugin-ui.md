@@ -168,7 +168,6 @@ template a bind is relative to the item, and an event's `path` names the item's 
   // `tree` is a serde_json::Value: exactly the JSON above, ready for `set-controls`.
   ```
 
-- **TypeScript:** generated interfaces, one per control, for tools and agents that build trees.
 - **Rhai, only if #23175 lands:** the same generated builders exposed to scripts. It is optional;
   nothing here depends on it.
 
@@ -235,14 +234,13 @@ From the same table, the xtask also writes `docs/plugin-ui/generated/`:
 1. `solidcraft-ui.v<N>.schema.json`, a JSON Schema per version, for editors and authors. It
    describes shapes and values; the rules a schema can't express (unique ids, caps, declared
    entries) are the validator's.
-2. `solidcraft-ui.d.ts` and `solidcraft_ui.rs`: TypeScript types, and Rust builders with the
-   `panel!` macro (`Button::new("post").label("Post").tone("primary").on_press("post")`). A kit test
+2. `solidcraft_ui.rs`: Rust builders with the `panel!` macro (`Button::new("post").label("Post").tone("primary").on_press("post")`). A kit test
    compiles the Rust file.
 3. `controls.md`, the reference page: each control with its summary, props, defaults, events, the
    version it arrived in, and its JSON and `panel!` forms.
 
 The host's dispatch (control name to `draw`) comes from the list at compile time, so it can't
-drift. CI fails with "run `cargo xtask plugin-ui`" when a generated file is stale, as the TypeScript
+drift. CI fails with "run `cargo xtask plugin-ui`" when a generated file is stale, as the client-binding
 and catalogue checks do. The xtask also refuses a prop named like styling (`color`, `colour`, `size`,
 `font`, `margin`, `padding`, `width`, `height`, `style`, `class`); that is a lint, and the review is
 the real gate.
@@ -339,8 +337,8 @@ Stacked on this note, behind the plugin-panel path:
 - Four kit controls opt in: `label` (`ui_kit::text`), `button` (`ui_kit::button`), `checkbox`
   (`ui_kit::checkbox`) and `slider` (`ui_kit::slider` in `ui_kit::row`), plus the `column` and
   `line` containers.
-- `cargo xtask plugin-ui` generates the JSON Schema, the TypeScript types, the Rust builders with
-  the `panel!` macro, and the reference page for them, and a kit test fails when they are stale.
+- `cargo xtask plugin-ui` generates the JSON Schema, the Rust builders with the `panel!` macro,
+  and the reference page for them, and a kit test fails when they are stale.
 - A `controls` panel widget (manifest JSON, `ui_version` 2) holds a tree. `craft-plugin` checks its
   shape and entries at install; the kit checks it against the vocabulary and draws it; press and
   change events go by node id to the named entries, and the host resolves them from the declared
@@ -350,3 +348,8 @@ Stacked on this note, behind the plugin-panel path:
 Not in the prototype: `repeat`, the WIT form and `set-controls`, the shared headless validator
 crate, units on sliders, the v1 translation, and the dialog migration. They follow once the note is
 merged.
+
+## Later
+
+- **TypeScript types** for the tree, generated from the same table, for tools and agents that
+  build panels. Not yet.
