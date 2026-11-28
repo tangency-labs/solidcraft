@@ -1857,8 +1857,38 @@ fn split_face_piece(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
     }
     let b = st.bodies.get(bi)?;
     let mut on = pieces.iter().filter_map(|&(_, f)| on_face(b, f, p));
-    let (face, point) = on.next().filter(|_| on.next().is_none())?;
-    Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true })
+    match (on.next(), on.next()) {
+        (Some((face, point)), None) => return Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true }),
+        (Some(_), Some(_)) => return None,
+        (None, _) => {}
+    }
+    let face = level_piece_nearest(b, &pieces, p)?;
+    let point = solidcraft_kernel::point_closest(p, &b.body, solidcraft_kernel::Members::Faces(&[face])).ok()??.to;
+    Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: false })
+}
+
+/// The piece of a split flat face nearest `p`, when `p` lies on none of them but on the plane
+/// they all lie on: the cut that split the face now covers the point (the saved point was
+/// between two letters, and new words put a letter there). Every piece then stands for the same
+/// level, so which one is taken does not change where an extrude starts or ends. The kernel
+/// decides both: each piece is square to the first piece's normal at no distance from `p`, within
+/// the face's own tolerance ([`solidcraft_kernel::Body::face_square_level`]). `None` for a piece
+/// that is not flat, or off that plane.
+fn level_piece_nearest(b: &ModelBody, pieces: &[(usize, usize)], p: Vec3) -> Option<usize> {
+    let (_, first) = *pieces.first()?;
+    let normal = b.body.face_plane_normal(first).ok()??;
+    let mut nearest: Option<(usize, f64)> = None;
+    for &(_, face) in pieces {
+        let level = b.body.face_square_level(face, Vec3::from(normal.value), p).ok()??;
+        if level.level.abs() > level.tolerance {
+            return None;
+        }
+        let distance = solidcraft_kernel::point_closest(p, &b.body, solidcraft_kernel::Members::Faces(&[face])).ok()??.distance;
+        if nearest.is_none_or(|(_, d)| distance < d) {
+            nearest = Some((face, distance));
+        }
+    }
+    nearest.map(|(face, _)| face)
 }
 
 fn locate_face_on_body_with(st: &ModelState, body: Option<&str>, name: &str, p: Vec3, round: bool) -> Option<FaceHit> {

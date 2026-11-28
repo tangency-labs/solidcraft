@@ -1050,6 +1050,11 @@ fn two_sided_extrude_to_a_curved_face_with_a_second_distance_too_thin_is_refused
 /// A block with a text parameter `lbl` cut 1 mm into its top by a whole-sketch text, and a post
 /// extruded From the top at (35, 35), away from the text. `lbl` starts as `first`.
 fn labelled_block_with_post(first: &str) -> Session {
+    labelled_block_with_post_at(first, [35.0, 35.0])
+}
+
+/// As [`labelled_block_with_post`], the post's From point on the top at `at`.
+fn labelled_block_with_post_at(first: &str, at: [f64; 2]) -> Session {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "lbl", "unit": "text", "expression": first}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Block"}));
@@ -1060,7 +1065,7 @@ fn labelled_block_with_post(first: &str) -> Session {
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "post"}));
     run(&mut s, "sketch.circle.center", json!({"center": [35, 35], "radius": 2}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "post", "operation": "join", "from": [35, 35, 10], "distance": 3, "name": "post"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "post", "operation": "join", "from": [at[0], at[1], 10.0], "distance": 3, "name": "post"}));
     s
 }
 
@@ -1082,6 +1087,26 @@ fn extrude_from_a_face_a_letters_island_splits_starts_on_the_piece_under_its_poi
         let top = body(&mut s, "Block")["bbox"]["max"][2].as_f64().unwrap();
         assert!((top - 13.0).abs() < 1e-6, "{words}: the post ends at {top}");
     }
+}
+
+/// The post's From point lies on the top beside the text `2`. New words `20` split the top with
+/// the `0`'s island and cut the `0` right where that point lies, so it is on no piece of the top.
+/// Every piece lies on the plane through the point, so the post still starts at the top's level,
+/// as with that point clear of the text.
+#[test]
+fn extrude_from_a_split_face_whose_new_letter_covers_its_point_starts_at_the_same_level() {
+    let mut s = labelled_block_with_post_at("2", [12.0, 18.0]);
+    run(&mut s, "parameters.change", json!({"name": "lbl", "expression": "20"}));
+    for r in &s.model.results {
+        assert!(r.error.is_none(), "{}: {:?}", r.name, r.error);
+    }
+    let changed = body(&mut s, "Block")["volume_mm3"].as_f64().unwrap();
+    let mut clear = labelled_block_with_post("2");
+    run(&mut clear, "parameters.change", json!({"name": "lbl", "expression": "20"}));
+    let built = body(&mut clear, "Block")["volume_mm3"].as_f64().unwrap();
+    assert!((changed - built).abs() < 1e-3, "{changed} with the point under the 0, {built} with it clear of the text");
+    let top = body(&mut s, "Block")["bbox"]["max"][2].as_f64().unwrap();
+    assert!((top - 13.0).abs() < 1e-6, "the post ends at {top}");
 }
 
 /// A 20 × 10 mm rectangle on XY, from the origin, in a sketch named `Base`, and the parameter
