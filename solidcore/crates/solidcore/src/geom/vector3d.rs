@@ -735,8 +735,30 @@ impl Vec3 {
         if let Some(y_ref) = y_reference {
             let z_axis = x_axis.cross(y_ref);
             let len_sq = z_axis.length_squared();
-            if len_sq > EFF_ZERO_SQ {
-                let z_axis = z_axis.unitize_or_z();
+            let normal = if len_sq.is_finite()
+                || (z_axis.x.is_finite() && z_axis.y.is_finite() && z_axis.z.is_finite())
+            {
+                (len_sq > EFF_ZERO_SQ).then(|| z_axis.unitize_or_z())
+            } else if y_ref.x.is_finite() && y_ref.y.is_finite() && y_ref.z.is_finite() {
+                // The cross product itself overflowed, not just its squared
+                // length. Scale the reference only on this path, and compare
+                // the reconstructed length with the original absolute threshold.
+                let scale = y_ref.max_dimension();
+                if scale > 0.0 {
+                    x_axis
+                        .cross(y_ref / scale)
+                        .length_and_unit()
+                        .and_then(|(length, unit)| {
+                            let length = length * scale;
+                            (length * length > EFF_ZERO_SQ).then_some(unit)
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(z_axis) = normal {
                 let y_axis = z_axis.cross(x_axis).unitize_or_z();
                 return Ok([x_axis, y_axis, z_axis]);
             }
@@ -1270,6 +1292,37 @@ mod tests {
             [Some(Vec3::Z), None, None]
         );
     }
+    #[test]
+    fn ortho_vectors_with_overflowing_reference_cross_product() {
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        let v = Vec3::new(1e300, 1e300, 0.0);
+        let reference = Vec3::new(-f64::MAX, f64::MAX, 0.0);
+        assert!(v.unitize().unwrap().cross(reference).z.is_infinite());
+
+        let [x, y, z] = v.make_unit_ortho_vectors(Some(reference)).unwrap();
+        for (axis, expected) in [
+            (x, Vec3::new(half, half, 0.0)),
+            (y, Vec3::new(-half, half, 0.0)),
+            (z, Vec3::Z),
+        ] {
+            assert!(axis.x.is_finite() && axis.y.is_finite() && axis.z.is_finite());
+            assert!((axis - expected).length() < 1e-15);
+            assert!((axis.length() - 1.0).abs() < 1e-15);
+        }
+        assert!(x.dot(y).abs() < 1e-15);
+        assert!(y.dot(z).abs() < 1e-15);
+        assert!(z.dot(x).abs() < 1e-15);
+        assert!((x.cross(y) - z).length() < 1e-15);
+
+        // A tiny reference must not bypass the original absolute threshold.
+        let small = Vec3::new(1e-13, 0.0, 0.0);
+        assert!(small.length_squared() < EFF_ZERO_SQ);
+        assert_eq!(
+            Vec3::Y.make_unit_ortho_vectors(Some(small)).unwrap(),
+            Vec3::Y.make_unit_ortho_vectors(None).unwrap()
+        );
+    }
+
     use crate::math::EFF_ZERO_DEG;
 
     fn close(a: f64, b: f64) -> bool {
