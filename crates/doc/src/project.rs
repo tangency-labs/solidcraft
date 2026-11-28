@@ -103,7 +103,7 @@ fn link_body_placements(
     frame: &crate::Mat,
     source: &LinkSource,
     placement: Option<&LinkPlacement>,
-    placements: &mut Option<Vec<(u64, Vec<u64>, crate::Mat)>>,
+    placements: &mut PlacementWalk,
 ) -> Result<Vec<solidcraft_sketch::BodyPlacement>> {
     let bodies = source.bodies();
     if author == 0 || bodies.is_empty() {
@@ -134,8 +134,10 @@ fn link_body_placements(
             continue;
         }
         if component != 0 {
-            let placements = placements.get_or_insert_with(|| doc.placements());
-            if placements.iter().filter(|(c, ..)| *c == component).take(2).count() != 1 {
+            // A walk that stopped at its limit may have missed a second placement: not placed once.
+            let (placements, complete) =
+                placements.get_or_insert_with(|| crate::occurrence_tree::OccurrenceTree::new(doc).walk_from(0, |o| o.transform));
+            if !*complete || placements.iter().filter(|(c, ..)| *c == component).take(2).count() != 1 {
                 continue;
             }
         }
@@ -163,34 +165,61 @@ pub(crate) fn validate_link_body_placements(link: &Link) -> Result<()> {
 /// captured them, a copy whose pins were dropped, or a link whose body has since gone to another
 /// part. Read in `doc` (the design before a part moved) and the author `frame` the sketch is read
 /// in there. A link whose pins still cover its bodies, or that cannot be captured, is left out.
+/// The design's placements as [`missing_body_references`] counts them, walked at most once for
+/// all the sketches one command looks at (and whether the walk reached every placement).
+pub type PlacementWalk = Option<(Vec<(u64, Vec<u64>, crate::Mat)>, bool)>;
+
+/// Whether `link` of a sketch in part `author` reads a body of another part it keeps no frame
+/// for: the cheap test before anything is captured. Its own part's bodies are never pinned, and a
+/// face attachment's border follows the attachment (#10332).
+fn link_lacks_frame(doc: &Document, raw: &ModelState, author: u64, link: &Link) -> bool {
+    !link.frozen
+        && !link.auto_face
+        && link
+            .source
+            .bodies()
+            .iter()
+            .filter_map(|name| raw.body(name))
+            .map(|body| doc.model_body_component(body))
+            .any(|component| component != author && !link.body_placements.iter().any(|pin| pin.component == component))
+}
+
+/// Whether some link of sketch `id` lacks a frame ([`link_lacks_frame`]): nothing is cloned or
+/// walked for a sketch that has none.
+pub fn body_references_missing(doc: &Document, raw: &ModelState, id: u64) -> bool {
+    match doc.feature(id) {
+        Some(crate::Feature { component, kind: crate::FeatureKind::Sketch { sketch, .. }, .. }) if *component != 0 => {
+            sketch.links.iter().any(|link| link_lacks_frame(doc, raw, *component, link))
+        }
+        _ => false,
+    }
+}
+
 pub fn missing_body_references(
     doc: &Document,
     raw: &ModelState,
     id: u64,
     frame: &crate::Mat,
+    placements: &mut PlacementWalk,
 ) -> Vec<(String, Vec<solidcraft_sketch::BodyPlacement>)> {
     let Some(feature) = doc.feature(id).filter(|feature| feature.component != 0) else { return Vec::new() };
     let crate::FeatureKind::Sketch { sketch, .. } = &feature.kind else { return Vec::new() };
-    let mut placements = None;
     let mut out = Vec::new();
-    // A face attachment's own border follows the attachment (#10332), never a frame of its own.
-    for link in sketch.links.iter().filter(|link| !link.frozen && !link.auto_face) {
+    for link in sketch.links.iter().filter(|link| link_lacks_frame(doc, raw, feature.component, link)) {
         let bodies = link.source.bodies();
-        // Cheap first: every body the link reads is already pinned in the part it is in now, or is
-        // the author's own (never pinned).
-        let covered = bodies.iter().all(|name| {
-            raw.body(name)
-                .map(|body| doc.model_body_component(body))
-                .is_none_or(|component| component == feature.component || link.body_placements.iter().any(|pin| pin.component == component))
-        });
-        if covered {
-            continue;
-        }
-        let Ok(pins) = link_body_placements(doc, raw, feature.component, frame, &link.source, link.placement.as_ref(), &mut placements) else {
+        let Ok(pins) = link_body_placements(doc, raw, feature.component, frame, &link.source, link.placement.as_ref(), placements) else {
             continue;
         };
-        if pins.iter().any(|pin| !link.body_placements.iter().any(|saved| saved.component == pin.component)) {
-            out.push((link.id.clone(), pins));
+        // Saved frames stay as they are for every part the link still reads; only the parts it
+        // has no frame for are added, and a frame for a part it no longer reads is dropped.
+        let read: std::collections::BTreeSet<u64> =
+            bodies.iter().filter_map(|name| raw.body(name)).map(|body| doc.model_body_component(body)).collect();
+        let mut merged: Vec<solidcraft_sketch::BodyPlacement> =
+            link.body_placements.iter().filter(|saved| read.contains(&saved.component)).cloned().collect();
+        let kept = merged.len();
+        merged.extend(pins.into_iter().filter(|pin| !link.body_placements.iter().any(|saved| saved.component == pin.component)));
+        if merged.len() > kept {
+            out.push((link.id.clone(), merged));
         }
     }
     out

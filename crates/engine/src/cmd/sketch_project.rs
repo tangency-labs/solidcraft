@@ -642,25 +642,23 @@ pub(crate) fn capture_body_links_after_move(
     before_doc: &Document,
     before_moves: &std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
 ) {
-    let candidate = |doc: &Document| {
-        doc.features.iter().any(|f| {
-            f.component != 0
-                && matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if sketch.links.iter().any(|l| !l.frozen && !l.auto_face && !l.source.bodies().is_empty()))
-        })
-    };
-    if !candidate(&s.doc) {
-        return;
-    }
-    let exploded = s.exploded.clone();
-    let design_moves = |moves: &std::collections::BTreeMap<u64, solidcraft_doc::Mat>| -> std::collections::BTreeMap<u64, solidcraft_doc::Mat> {
-        moves.iter().filter(|(id, m)| exploded.get(id) != Some(*m)).map(|(id, m)| (*id, *m)).collect()
-    };
     let placed = |doc: &Document, moves: &std::collections::BTreeMap<u64, solidcraft_doc::Mat>| -> Vec<(u64, solidcraft_doc::Mat)> {
         doc.occurrences.iter().map(|o| (o.id, moves.get(&o.id).copied().unwrap_or(o.transform))).collect()
     };
-    let before_moves = design_moves(before_moves);
-    let after_moves = design_moves(&s.pending_moves);
-    if placed(before_doc, &before_moves) == placed(&s.doc, &after_moves) {
+    let before_moves = Session::uncaptured_of(before_moves, &s.exploded).into_owned();
+    if placed(before_doc, &before_moves) == placed(&s.doc, &s.uncaptured_moves()) {
+        return;
+    }
+    // Cheap first: only the part sketches with a link that lacks a frame, before anything is cloned.
+    let sketches: Vec<(u64, std::sync::Arc<solidcraft_doc::ModelState>)> = s
+        .doc
+        .features
+        .iter()
+        .filter(|f| f.component != 0 && matches!(f.kind, FeatureKind::Sketch { .. }))
+        .map(|f| (f.id, s.model.state_before(f.id)))
+        .filter(|(id, raw)| solidcraft_doc::project::body_references_missing(before_doc, raw, *id))
+        .collect();
+    if sketches.is_empty() {
         return;
     }
     let mut before = before_doc.clone();
@@ -669,10 +667,9 @@ pub(crate) fn capture_body_links_after_move(
             o.transform = *m;
         }
     }
-    let sketches: Vec<u64> =
-        s.doc.features.iter().filter(|f| f.component != 0 && matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();
+    let mut walk = None;
     let mut additions = Vec::new();
-    for id in sketches {
+    for (id, raw) in sketches {
         let Some(comp) = before.feature(id).map(|f| f.component) else { continue };
         // The frame evaluation reads the sketch's links in: its face's author placement, else its component's.
         let frame = match attachment(&before, id) {
@@ -682,8 +679,7 @@ pub(crate) fn capture_body_links_after_move(
             },
             None => before.component_transform(comp),
         };
-        let raw = s.model.state_before(id);
-        let pins = solidcraft_doc::project::missing_body_references(&before, &raw, id, &frame);
+        let pins = solidcraft_doc::project::missing_body_references(&before, &raw, id, &frame, &mut walk);
         if !pins.is_empty() {
             let sources: Vec<(String, LinkSource)> =
                 sketch_store::read(&before, id).map(|sk| sk.links.iter().map(|l| (l.id.clone(), l.source.clone())).collect()).unwrap_or_default();
@@ -693,7 +689,8 @@ pub(crate) fn capture_body_links_after_move(
     for (id, pins, sources) in additions {
         if let Some(FeatureKind::Sketch { sketch, .. }) = s.doc_mut().features.iter_mut().find(|f| f.id == id).map(|f| &mut f.kind) {
             for (link, pins) in pins {
-                // Only the same link reading the same source it read before the command.
+                // Only the same link reading the same source it read before the command; the
+                // saved frames it still uses are part of `pins` unchanged.
                 let same = |l: &solidcraft_sketch::Link| sources.iter().any(|(id, source)| *id == l.id && *source == l.source);
                 if let Some(link) = sketch.links.iter_mut().find(|l| l.id == link && same(l)) {
                     link.body_placements = pins;
