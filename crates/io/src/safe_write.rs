@@ -275,7 +275,8 @@ fn open_to_flush(path: &Path) -> std::io::Result<fs::File> {
     OpenOptions::new().read(true).write(cfg!(windows)).open(path)
 }
 
-/// Whether `path` is within an XDG document portal (`/run/user/<uid>/doc/*` or `$XDG_RUNTIME_DIR/doc/*`).
+/// Whether `path` is within an XDG document portal (`/run/user/<uid>/doc/*`, `$XDG_RUNTIME_DIR/doc/*`,
+/// or `/run/flatpak/doc/*` inside the Flatpak sandbox).
 /// The document portal FUSE filesystem exposes only the exact authorized document in its folder
 /// and refuses creating temporary files or backups beside it (#23097).
 fn is_document_portal(path: &Path) -> bool {
@@ -298,6 +299,10 @@ fn is_document_portal(path: &Path) -> bool {
             {
                 return true;
             }
+        }
+        // Inside the Flatpak sandbox the portal shows up here.
+        if path.starts_with("/run/flatpak/doc") {
+            return true;
         }
     }
     #[cfg(not(unix))]
@@ -332,20 +337,8 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>) -> s
     }
     let permissions = fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
     let tmp = temp_beside(path, "new");
-    #[cfg(test)]
-    let simulate_temp_missing = tests::TEMP_NOT_FOUND.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let simulate_temp_missing = false;
-    let temp_res = if simulate_temp_missing {
-        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
-    } else {
-        write_synced(&tmp, bytes, true, permissions.as_ref()).and_then(|_| keep_permissions(&permissions, &tmp))
-    };
-    if let Err(e) = temp_res {
+    if let Err(e) = write_synced(&tmp, bytes, true, permissions.as_ref()).and_then(|_| keep_permissions(&permissions, &tmp)) {
         let _ = fs::remove_file(&tmp);
-        if path.is_file() && e.kind() == std::io::ErrorKind::NotFound {
-            return write_in_place(path, bytes, true);
-        }
         return Err(e);
     }
     if stop == Some(Step::TempWritten) {
@@ -602,8 +595,6 @@ mod tests {
         pub(super) static CHMOD_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// This thread's saves simulate an XDG document portal path (#23097).
         pub(super) static SIMULATE_PORTAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        /// This thread's temp file creation fails with NotFound, as in an XDG document portal folder (#23097).
-        pub(super) static TEMP_NOT_FOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// This thread's no-replace renames ([`create_atomic`]) fail this many times in a row, with
         /// this error, before the drive is asked: as on a drive that takes neither the rename nor a
         /// hard link, or while another program holds the new file. Set with [`fail_no_replace`].
@@ -1391,6 +1382,7 @@ mod tests {
     #[cfg(unix)]
     fn document_portal_path_pattern_detected() {
         assert!(is_document_portal(Path::new("/run/user/1000/doc/mcJmI00tnfPW0n4s09JqYw/xyz.sc")));
+        assert!(is_document_portal(Path::new("/run/flatpak/doc/mcJmI00tnfPW0n4s09JqYw/xyz.sc")));
         assert!(!is_document_portal(Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=cad/doc/part.sc")));
         assert!(!is_document_portal(Path::new("/home/user/designs/xyz.sc")));
     }
@@ -1409,30 +1401,6 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(fs::read(&path).unwrap(), b"short new content");
         assert!(stale_temps(&path).is_empty());
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn temp_file_not_found_on_existing_file_falls_back_to_in_place() {
-        let directory = fresh_dir("temp-not-found");
-        fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("existing.sc");
-        fs::write(&path, b"previous saved model").unwrap();
-
-        TEMP_NOT_FOUND.with(|p| p.set(true));
-        let res = write_atomic(&path, b"updated model bytes", true);
-        TEMP_NOT_FOUND.with(|p| p.set(false));
-
-        assert!(res.is_ok(), "{res:?}");
-        assert_eq!(fs::read(&path).unwrap(), b"updated model bytes");
-
-        // When the file does not exist, NotFound is returned rather than falling back.
-        let nonexistent = directory.join("missing.sc");
-        TEMP_NOT_FOUND.with(|p| p.set(true));
-        let err = write_atomic(&nonexistent, b"bytes", true).unwrap_err();
-        TEMP_NOT_FOUND.with(|p| p.set(false));
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-
         fs::remove_dir_all(directory).unwrap();
     }
 
