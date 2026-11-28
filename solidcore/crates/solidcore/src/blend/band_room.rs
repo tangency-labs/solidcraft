@@ -38,11 +38,14 @@ use crate::blend::fillet_executive::FilletLaw;
 use crate::blend::round_room::{refused, RoundRefusal};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::geom::certified::{unit, unit_error, unit_error_of, Bounded, Verdict};
+use crate::geom::extent3d::Extent3d;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::surface::implicit::{lies_on, Implicit};
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p1 as brep;
+use crate::topology::brep::planar_section::create_plane_from_bbox;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, face, EdgeId, FaceId, VertexId};
@@ -526,6 +529,129 @@ impl EdgeBand {
             EndRoom::Square(room)
         }))
     }
+}
+
+/// Exact cutting plane of a one-span chamfer whose two setbacks vary in the same proportion.
+/// The two straight rails are then coplanar: their start chord is parallel to their end chord.
+/// The plane is directed towards the edge being removed and bounded to cover the body.
+///
+/// The subset is a straight, convex edge of a polyhedral solid with square, three-face ends.
+/// All vertices except the chosen edge's endpoints must be strictly on the kept side. On planar
+/// faces with only straight boundary edges this proves the plane cannot cut another corner or
+/// cross a face not incident on the selected edge or either end.
+///
+/// # Errors
+/// [`SolidError::Unsupported`] if the geometric preconditions do not hold; invalid input for
+/// non-finite picks or nonpositive distances; the errors of the inquiries and plane construction.
+pub fn planar_chamfer_cutter(
+    k: &Kernel,
+    b: &mut Brep,
+    edge: EdgeId,
+    start: Point3,
+    facing: Vec3,
+    flip: bool,
+    setbacks: [[f64; 2]; 2],
+) -> Result<Surface> {
+    let [[a, b0], [c, d]] = setbacks;
+    if !setbacks.iter().flatten().all(|v| v.is_finite() && *v > 0.0)
+        || ![start.x, start.y, start.z].iter().all(|x| x.is_finite())
+        || ![facing.x, facing.y, facing.z].iter().all(|x| x.is_finite())
+    {
+        return Err(SolidError::invalid_input(
+            OP,
+            "invalid chamfer point or setback",
+        ));
+    }
+    let (ad, bc) = (a * d, b0 * c);
+    if !((ad - bc).abs() <= gamma(3) * ad.max(bc) && ad.is_finite() && bc.is_finite()) {
+        return Err(unsupported(
+            "the two setbacks must vary in the same proportion",
+        ));
+    }
+    let band = EdgeBand::of(k, b, edge)?
+        .ok_or_else(|| unsupported("a variable chamfer needs a straight edge between planes"))?;
+    let use0 = edge::blend_edgeuse(k, b, edge)?
+        .ok_or_else(|| unsupported("a variable chamfer needs two supporting faces"))?;
+    let use1 = eu1::radial(b, use0)?
+        .ok_or_else(|| unsupported("a variable chamfer needs two supporting faces"))?;
+    let mid = b.edge(edge)?.interval.evaluate(0.5);
+    let (f, n) = super::chamfer_side::outward(k, b, use0, mid)?;
+    let (_, m) = super::chamfer_side::outward(k, b, use1, mid)?;
+    let [side0, side1] = &band.sides;
+    let [face0, _] = edge::faces(b, edge, None)?[..] else {
+        return Err(unsupported("a variable chamfer needs two supporting faces"));
+    };
+    let (t, u) = if f == face0 {
+        (side0.t, side1.t)
+    } else {
+        (side1.t, side0.t)
+    };
+    if !(n.dot(u) < 0.0 && m.dot(t) < 0.0) {
+        return Err(unsupported("a variable chamfer needs a convex edge"));
+    }
+    let (t, u) = if (n.dot(facing) >= m.dot(facing)) != flip {
+        (t, u)
+    } else {
+        (u, t)
+    };
+    for (i, v) in band.v.into_iter().enumerate() {
+        if crate::topology::vertex::edges(b, v, None)?.len() != 3
+            || crate::topology::vertex::faces(b, v)?.len() != 3
+            || !matches!(band.end(b, i)?, End::Room(EndRoom::Square(_)))
+        {
+            return Err(unsupported(
+                "a variable chamfer needs square, three-face ends",
+            ));
+        }
+    }
+    let (p, q) = if start.distance(band.p1) < start.distance(band.p0) {
+        (band.p1, band.p0)
+    } else {
+        (band.p0, band.p1)
+    };
+    let p0 = p + a * t;
+    let mut normal = (q + c * t - p0).cross(p + b0 * u - p0).unitize()?;
+    if normal.dot(p - p0) < 0.0 {
+        normal = -normal;
+    }
+    // Include each dot's rounding bound and the body's positional tolerance in the sign test.
+    let tol = b.tolerance();
+    let signed = |x: Point3| {
+        let ea = gamma(2) * (max_abs(x) + max_abs(p0) + a);
+        dot_b(x - p0, ea, normal, unit_error())
+    };
+    if !(signed(p).lo() > tol && signed(q).lo() > tol && signed(q + d * u).value.abs() <= tol) {
+        return Err(unsupported(
+            "the setback rails do not define a resolved cut plane",
+        ));
+    }
+    for &f in b.face_list() {
+        if !matches!(
+            b.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            return Err(unsupported("a variable chamfer needs a polyhedral body"));
+        }
+    }
+    for &e in b.edge_list() {
+        if !matches!(
+            b.edge(e)?.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            return Err(unsupported("a variable chamfer needs a polyhedral body"));
+        }
+    }
+    let mut bbox = Extent3d::new();
+    for v in brep::vertices(b, None)? {
+        let point = b.vertex(v)?.point;
+        let kept = signed(point).hi() < -tol.max(b.vertex(v)?.tolerance);
+        if !band.v.contains(&v) && !kept {
+            return Err(unsupported("the chamfer's plane reaches another vertex"));
+        }
+        bbox.add_point(point);
+    }
+    create_plane_from_bbox(k, &bbox, p0, normal, tol)?
+        .ok_or_else(|| unsupported("the chamfer's plane does not cross the body"))
 }
 
 /// The room a round's band has along the straight edge `e` between two planar faces: at its

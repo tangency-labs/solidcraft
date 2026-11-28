@@ -1117,6 +1117,13 @@ pub struct SetbackParam {
     pub distance: LengthExpr,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ChamferPoint {
+    Equal((f64, LengthExpr)),
+    TwoDistances((f64, LengthExpr, LengthExpr)),
+}
+
 /// Bevel edges of a body with a flat face: `distance` back from each edge along both faces, or
 /// along the first face with `distance2` along the second, or with the bevel at `angle` from the
 /// first. Giving both `distance2` and `angle` is the handler's to refuse.
@@ -1145,6 +1152,33 @@ pub struct ChamferParams {
     /// edges.
     #[serde(default)]
     pub tangent_chain: Option<bool>,
+    /// `constant` (default) or `variable` (one straight edge, no angle or tangent chain).
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    /// Variable chamfer: point near the end that takes `distance`.
+    #[serde(default)]
+    pub start: Option<Point3>,
+    /// Variable chamfer: setback at the other end.
+    #[serde(default)]
+    pub end_distance: Option<LengthExpr>,
+    /// Variable chamfer: second-face setback at the other end, required with `distance2`.
+    #[serde(default)]
+    pub end_distance2: Option<LengthExpr>,
+    /// Variable chamfer: up to 98 interior [position, distance] or [position, distance1, distance2] stations.
+    #[serde(default)]
+    pub mid: Option<Vec<ChamferPoint>>,
+    /// Variable chamfer: smooth instead of piecewise-linear interpolation.
+    #[serde(default)]
+    pub smooth: Option<bool>,
+    /// Variable chamfer: unchanged edge length at the start.
+    #[serde(default)]
+    pub start_offset: Option<LengthExpr>,
+    /// Variable chamfer: unchanged edge length at the end.
+    #[serde(default)]
+    pub end_offset: Option<LengthExpr>,
+    /// Variable chamfer: length of each ramp from an offset end into the profile.
+    #[serde(default)]
+    pub transition_length: Option<LengthExpr>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

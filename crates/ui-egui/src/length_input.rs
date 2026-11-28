@@ -351,11 +351,24 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
     }
 }
 
-/// Extra length expressions of variable fillets and surface extents. Geometric picks and
+/// Extra length expressions of variable fillets, chamfer profiles and surface extents. Geometric picks and
 /// direction vectors are already in model coordinates and must not be converted.
 pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut convert: impl FnMut(&str) -> String) {
     use serde_json::{Value, json};
-    for key in ["radius2", "start_offset", "to_offset", "to_offset2", "distance2", "thickness", "thickness2", "coil_height"] {
+    for key in [
+        "radius2",
+        "start_offset",
+        "to_offset",
+        "to_offset2",
+        "distance2",
+        "thickness",
+        "thickness2",
+        "coil_height",
+        "end_distance",
+        "end_distance2",
+        "end_offset",
+        "transition_length",
+    ] {
         if let Some(value) = extra.get_mut(key) {
             let text = value.as_str().map(str::to_string).or_else(|| value.as_number().map(ToString::to_string));
             if let Some(text) = text {
@@ -363,10 +376,12 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
             }
         }
     }
-    if let Some(Value::Array(radii)) = extra.get_mut("radii") {
-        for value in radii {
-            if let Some(text) = value.as_str() {
-                *value = json!(convert(text));
+    for key in ["radii", "mid2"] {
+        if let Some(Value::Array(values)) = extra.get_mut(key) {
+            for value in values {
+                if let Some(text) = value.as_str() {
+                    *value = json!(convert(text));
+                }
             }
         }
     }

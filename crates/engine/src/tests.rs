@@ -5926,6 +5926,29 @@ fn unequal_chamfers() {
     assert!(s.execute("solid.chamfer", &json!({"edges": [[0, 15, 20]], "distance": 1, "distance2": 2, "angle": "30 deg"})).is_err());
 }
 
+#[test]
+fn variable_chamfer_survives_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let mut chamfer = json!({
+        "edges": [[20, 0, 20]], "start": [0, 0, 20], "type": "variable",
+        "distance": 2, "distance2": 1, "end_distance": 6, "end_distance2": 3,
+        "mid": [[0.5, 4, 2]]
+    });
+    chamfer["tangent_chain"] = json!(true);
+    assert!(s.execute("solid.chamfer", &chamfer).is_err());
+    assert_eq!(s.doc.features.len(), 1);
+    chamfer["tangent_chain"] = json!(false);
+    run(&mut s, "solid.chamfer", chamfer);
+
+    // At normalized position t, the removed section is (2 + 4t)(1 + 2t)/2.
+    let expected = 24000.0 - 40.0 * (1.0 + 2.0 + 4.0 / 3.0);
+    assert!((volume(&mut s) - expected).abs() < 0.01);
+    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut reopened = Session::new(doc);
+    assert!((volume(&mut reopened) - expected).abs() < 0.01);
+}
+
 /// Unequal chamfers of a cylinder's circular rims: each cross-section is a right triangle
 /// revolved about the axis (Pappus: area × the path of its centroid).
 #[test]

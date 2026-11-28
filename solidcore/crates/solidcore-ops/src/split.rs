@@ -375,6 +375,60 @@ fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<O
     Ok(Ok((!r.face_list().is_empty()).then_some(r)))
 }
 
+/// Chamfer the edge nearest `at` within `reach` by slicing off its planar wedge.
+/// `setbacks` gives two distances per end, starting at the end nearest `start`;
+/// the first distance is on the face that faces `facing` most, swapped by `flip`.
+///
+/// Only one linear span of proportional, positive setbacks on a convex polyhedral edge
+/// with square ends is supported. The kernel checks that the plane cuts no other corner.
+///
+/// # Errors
+/// [`Error::Argument`] for an invalid input or missing edge; [`Error::Unsupported`] for
+/// geometry outside the supported subset; [`Error::NotSolid`] for a non-manifold operand
+/// or result; other errors of the plane cutter and slice.
+pub fn planar_variable_chamfer(
+    body: &Body,
+    at: [f64; 3],
+    reach: f64,
+    start: [f64; 3],
+    facing: [f64; 3],
+    flip: bool,
+    setbacks: [[f64; 2]; 2],
+) -> Result<Body> {
+    let points = crate::pick::checked(&[at], reach)?;
+    let result = run_on("planar_variable_chamfer", &[("brep", body)], |k| {
+        let mut b = brep_copy(k, &body.lock())?;
+        if !is_manifold_solid(&b)? {
+            return Ok(Err(Error::NotSolid));
+        }
+        let Ok(edges) = crate::pick::edges_of(k, &b, &points, reach)? else {
+            return Ok(Err(Error::Argument));
+        };
+        let Some(edge) = edges.first().and_then(|i| b.edge_list().get(*i)).copied() else {
+            return Ok(Err(Error::Argument));
+        };
+        let mut cutter = solidcore::blend::band_room::planar_chamfer_cutter(
+            k,
+            &mut b,
+            edge,
+            start.into(),
+            facing.into(),
+            flip,
+            setbacks,
+        )?;
+        // As in the back half of split_body, turn the surface over to keep what's behind it.
+        cutter.swap_uv(k)?;
+        let sheet = sheet_on(k, cutter, b.tolerance())?.0;
+        let part = match slice(k, body, sheet)? {
+            Ok(Some(part)) if is_manifold_solid(&part)? => part,
+            Ok(_) => return Ok(Err(Error::NotSolid)),
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(Ok(part))
+    })??;
+    Ok(Body::new(result))
+}
+
 /// Both parts, `side` making each side's sheet (`true`: turned over, for the back). A body
 /// that is no manifold solid is [`Error::NotSolid`]; a side left empty is `None`, and with
 /// `whole` so is a part that is no manifold solid: a slice with a sheet that only nicks a

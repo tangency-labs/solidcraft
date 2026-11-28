@@ -206,6 +206,104 @@ pub fn fillet_variable_points(body: &Body, edge_at: Vec3, start: Vec3, points: &
     fillet_variable_spline(body, edge_at, start, &RadiusSpline::of_points(points, smooth)?)
 }
 
+/// Shape and extent of a variable chamfer.
+#[derive(Clone, Debug, Default)]
+pub struct VariableChamferOptions {
+    /// Smooth interpolation through interior profile points.
+    pub smooth: bool,
+    /// Exchange the supporting faces assigned to the two distances.
+    pub flip: bool,
+    /// Unmodified length from the end nearest the start pick, in millimetres.
+    pub start_offset: f64,
+    /// Unmodified length from the opposite end, in millimetres.
+    pub end_offset: f64,
+    /// Length of each transition inside the selected interval.
+    pub transition_length: Option<f64>,
+}
+
+/// Chamfer with the same setback on both faces at each profile position.
+pub fn chamfer_variable_points(body: &Body, edge_at: Vec3, start: Vec3, points: &[(f64, f64)], smooth: bool) -> Result<Body> {
+    if points.len() > 100 {
+        return Err(KernelError::Invalid("a variable chamfer takes at most 100 points".into()));
+    }
+    let pairs: Vec<_> = points.iter().map(|&(t, d)| (t, d, d)).collect();
+    chamfer_variable_two_distances(body, edge_at, start, &pairs, &VariableChamferOptions { smooth, ..Default::default() })
+}
+
+/// Chamfer with two independent setback values per profile point. Positions run from the
+/// end nearest `start` and the first distance is on the face facing up most (reversed by `flip`).
+///
+/// The current exact subset is two endpoints, positive setbacks with a fixed ratio, and a
+/// full-length convex polyhedral edge with square ends. With two points, smooth interpolation
+/// is linear too. Other profiles and partial extents are refused, not approximated.
+pub fn chamfer_variable_two_distances(
+    body: &Body,
+    edge: Vec3,
+    start: Vec3,
+    points: &[(f64, f64, f64)],
+    options: &VariableChamferOptions,
+) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "chamfer_variable_two_distances");
+    body.require_brep("variable chamfer")?;
+    let valid_distance = |d: f64| d.is_finite() && (0.0..1e6).contains(&d);
+    if !(edge.is_finite() && start.is_finite())
+        || !(2..=100).contains(&points.len())
+        || points
+            .iter()
+            .any(|&(t, a, b)| !t.is_finite() || !(0.0..=1.0).contains(&t) || !valid_distance(a) || !valid_distance(b) || (a == 0.0) != (b == 0.0))
+        || ![options.start_offset, options.end_offset].into_iter().all(valid_distance)
+        || options.transition_length.is_some_and(|x| !(x.is_finite() && x > 0.0))
+    {
+        return Err(KernelError::Invalid("invalid variable chamfer pick, profile or extent".into()));
+    }
+    let mut profile = points.to_vec();
+    profile.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if profile.first().map(|p| p.0) != Some(0.0)
+        || profile.last().map(|p| p.0) != Some(1.0)
+        || profile.windows(2).any(|p| matches!(p, [a, b] if b.0 - a.0 < 1e-9))
+    {
+        return Err(KernelError::Invalid("give distinct chamfer profile positions, including 0 and 1".into()));
+    }
+    let unsupported_profile = |why: &str| KernelError::Invalid(format!("variable chamfer not supported: {why}"));
+    if options.start_offset > 0.0 || options.end_offset > 0.0 {
+        return Err(unsupported_profile("partial edge extents need setback transitions"));
+    }
+    let (Some(&(_, a, b)), Some(&(_, c, d))) = (profile.first(), profile.last()) else {
+        return Err(KernelError::Invalid("give both chamfer profile ends".into()));
+    };
+    if let Some(interior) = profile.get(1..profile.len() - 1).filter(|p| !p.is_empty()) {
+        let on_line = |t: f64, value: f64, from: f64, to: f64| (value - (from + t * (to - from))).abs() <= 1e-12 * from.max(to);
+        if options.smooth || interior.iter().any(|&(t, left, right)| !on_line(t, left, a, c) || !on_line(t, right, b, d)) {
+            return Err(unsupported_profile("only a single linear span is supported"));
+        }
+    }
+    if a == 0.0 || c == 0.0 {
+        return Err(unsupported_profile("zero-size ends need a setback transition"));
+    }
+    guard("variable chamfer", || {
+        let form = body.ops_body().ok_or_else(|| KernelError::Failed("variable chamfer: no kernel body".into()))?;
+        let point = |p: Vec3| [p.x, p.y, p.z];
+        let map_err = |e| match e {
+            solidcore_ops::Error::Unsupported(why) => unsupported_profile(why),
+            solidcore_ops::Error::Argument => KernelError::Invalid("variable chamfer: no edge at the pick or invalid geometry".into()),
+            solidcore_ops::Error::Internal(why) => KernelError::Internal(format!("variable chamfer: {why}")),
+            _ => KernelError::Failed(format!("variable chamfer: {e}")),
+        };
+        let result = solidcore_ops::split::planar_variable_chamfer(
+            &form.0,
+            point(edge),
+            body.size() * 0.05 + 1e-3,
+            point(start),
+            [1e-6, 1e-3, 1.0],
+            options.flip,
+            [[a, b], [c, d]],
+        )
+        .map_err(map_err)?;
+        let (record, _) = result.to_record().map_err(map_err)?;
+        Body::from_record(record)
+    })
+}
+
 /// Fillet one edge with the radius `spline` along it, its positions from the end nearest
 /// `start`. One end's radius may be zero. A law whose round would leave the faces beside the
 /// edge is SMLib's refusal ([`KernelError::TooLarge`]).
@@ -541,6 +639,46 @@ mod tests {
             })
             .collect();
         (sides, rec.vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect())
+    }
+
+    #[test]
+    fn variable_chamfer_keeps_the_requested_planar_setbacks() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let (at, start, end) = (Vec3::new(10.0, 10.0, 30.0), Vec3::new(10.0, 0.0, 30.0), Vec3::new(10.0, 20.0, 30.0));
+        let check = |flip, start, profile: &[_]| {
+            let options = VariableChamferOptions { flip, smooth: true, ..Default::default() };
+            let result = chamfer_variable_two_distances(&body, at, start, profile, &options).unwrap();
+            // Integrate the triangular sections: A(t) = (2 + 4t)(1 + 2t)/2.
+            assert!((measure(&result).unwrap().volume - (6000.0 - 260.0 / 3.0)).abs() < 1e-5);
+            assert_eq!(result.face_count(), 7);
+            let feet = if flip {
+                [[9.0, 0.0, 30.0], [10.0, 0.0, 28.0], [7.0, 20.0, 30.0], [10.0, 20.0, 24.0]]
+            } else {
+                [[8.0, 0.0, 30.0], [10.0, 0.0, 29.0], [4.0, 20.0, 30.0], [10.0, 20.0, 27.0]]
+            };
+            for foot in feet {
+                assert!(result.record().vertices.iter().any(|v| Vec3::from(v.point).dist(Vec3::from(foot)) < 1e-6), "missing rail endpoint {foot:?}");
+            }
+        };
+        check(false, start, &[(0.0, 2.0, 1.0), (1.0, 6.0, 3.0)]);
+        check(true, end, &[(0.0, 6.0, 3.0), (1.0, 2.0, 1.0)]);
+    }
+
+    #[test]
+    fn variable_chamfer_refuses_nonplanar_profiles_and_partial_extents() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let (at, start) = (Vec3::new(10.0, 10.0, 30.0), Vec3::new(10.0, 0.0, 30.0));
+        let refused = |profile: &[_], options: &_| {
+            assert!(matches!(
+                chamfer_variable_two_distances(&body, at, start, profile, options),
+                Err(KernelError::Invalid(reason)) if reason.starts_with("variable chamfer not supported:")
+            ));
+        };
+        refused(&[(0.0, 2.0, 1.0), (1.0, 6.0, 2.0)], &Default::default());
+        refused(&[(0.0, 2.0, 1.0), (0.5, 6.0, 3.0), (1.0, 2.0, 1.0)], &VariableChamferOptions { smooth: true, ..Default::default() });
+        refused(&[(0.0, 2.0, 1.0), (1.0, 6.0, 3.0)], &VariableChamferOptions { end_offset: 2.0, ..Default::default() });
+        refused(&[(0.0, 0.0, 0.0), (1.0, 6.0, 3.0)], &Default::default());
+        refused(&[(0.0, 2.0, 1.0), (1.0, 12.0, 6.0)], &Default::default());
     }
 
     fn rel(a: f64, b: f64) -> f64 {

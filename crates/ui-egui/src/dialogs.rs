@@ -33,6 +33,7 @@ mod auto;
 mod dense;
 pub(crate) use auto::Auto;
 pub(crate) use dense::angle_step;
+pub(crate) use dense::chamfer_point_ids;
 #[cfg(test)]
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
@@ -2528,7 +2529,7 @@ impl Dialog {
         // print faces: a click on one takes it out, not the other pieces of its surface in.
         let one = measure || matches!(self.kind, Kind::ChatContext | Kind::SaveMesh(_));
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
-        let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
+        let chain = blend_chain(&self.kind);
         let single =
             if !one && self.active_input().is_some_and(|i| i.multi) { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
         // Tangent chain: an edge brings the edges that continue it smoothly.
@@ -2620,7 +2621,7 @@ impl Dialog {
         let measure = matches!(self.kind, Kind::Measure { .. });
         let takes_components = self.takes_components();
         let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
-        let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
+        let chain = blend_chain(&self.kind);
         if is_fillet && !add {
             self.picked_edges.clear();
         }
@@ -2718,17 +2719,20 @@ impl Dialog {
     /// Rebuild a Fillet or Chamfer dialog's edge input from the edges that were picked when
     /// Tangent Chain is ticked or unticked.
     pub fn sync_fillet_chain(&mut self, s: &Session) {
-        let Kind::Fillet { chain, .. } = &self.kind else { return };
-        if *chain == self.chain_applied {
+        let Kind::Fillet { .. } = &self.kind else { return };
+        let chain = blend_chain(&self.kind);
+        if chain == self.chain_applied {
             return;
         }
-        self.chain_applied = *chain;
+        self.chain_applied = chain;
         // Ticked or unticked here, the box decides over an edited feature's saved choice.
-        self.extra.remove("tangent_chain");
+        if !matches!(self.kind, Kind::Fillet { chamfer: true, ctype: 3, .. }) {
+            self.extra.remove("tangent_chain");
+        }
         let Some(inp) = self.inputs.first_mut() else { return };
         let mut items = Vec::new();
         for pick in &self.picked_edges {
-            for x in fillet_edges(s, pick, *chain) {
+            for x in fillet_edges(s, pick, chain) {
                 if !items.iter().any(|y| selection::same_item(y, &x)) {
                     items.push(x);
                 }
@@ -2856,7 +2860,7 @@ impl Dialog {
         let shell_chain = i == 0 && self.shell_faces(s).is_some();
         // A Fillet or Chamfer row its Tangent Chain brought goes with the picks whose chain holds
         // it, as picking it again would; else ticking Tangent Chain again brings it back.
-        let fillet_chain = i == 0 && matches!(self.kind, Kind::Fillet { chain: true, .. }) && self.chain_applied;
+        let fillet_chain = i == 0 && blend_chain(&self.kind) && self.chain_applied;
         let state = s.world_state().ok();
         let mut gone = if shell_chain { Vec::new() } else { crate::viewport::grouped_selection(s, item) };
         gone.push(item.clone());
@@ -6925,6 +6929,34 @@ fn mid_points(extra: &serde_json::Map<String, Value>) -> Vec<(f64, String)> {
 }
 
 pub(crate) const CHAMFER_TYPES: [&str; 3] = ["Equal Distance", "Two Distances", "Distance and Angle"];
+const SOLID_CHAMFER_TYPES: [&str; 4] = [CHAMFER_TYPES[0], CHAMFER_TYPES[1], CHAMFER_TYPES[2], "ui.chamfer_variable_distance"];
+
+/// Variable chamfer works on one edge without changing the remembered constant-mode checkbox.
+fn blend_chain(kind: &Kind) -> bool {
+    matches!(kind, Kind::Fillet { chain: true, .. }) && !matches!(kind, Kind::Fillet { chamfer: true, ctype: 3, .. })
+}
+
+/// Exact endpoints of the straight edge a variable chamfer profiles, in the viewport's frame.
+pub(crate) fn chamfer_edge_ends(s: &Session, selection: &Sel) -> Option<(Vec3, Vec3)> {
+    use solidcraft_engine::kernel::{self, PathSeg};
+    let Sel::Edge { body, index, .. } = selection else { return None };
+    let st = crate::open_meshing::session_world(s);
+    let body = st.body(body)?;
+    let segments = kernel::edge_path(&body.body, *index).ok()?;
+    let [PathSeg::Line { a, b }] = segments.as_slice() else { return None };
+    (a.dist(*b) > 1e-9).then_some((*a, *b))
+}
+
+/// The placement of the picked body's definition, as used to store its chamfer reference.
+fn chamfer_edge_frame(s: &Session, body: &str) -> solidcraft_engine::doc::Mat {
+    if solidcraft_engine::frames::placed(s) {
+        let st = s.model.state();
+        if let Some((_, _, _, frame)) = s.placed_document().body_frames(&st).into_iter().find(|(name, ..)| name == body) {
+            return frame;
+        }
+    }
+    solidcraft_engine::doc::IDENTITY
+}
 
 /// A new Fillet or Chamfer dialog's values.
 fn fillet_kind(size: &str, chamfer: bool) -> Kind {
@@ -8070,12 +8102,53 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 match *ctype {
                     1 => p["distance2"] = json!(distance2),
                     2 => p["angle"] = json!(angle),
+                    3 => {
+                        let error = || tr("ui.chamfer_pick_one_edge").to_string();
+                        let [edge @ Sel::Edge { body, .. }] = sels(d, 0) else { return Err(error()) };
+                        let (first, last) = chamfer_edge_ends(s, edge).ok_or_else(error)?;
+                        let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
+                        let frame = solidcraft_engine::doc::mat_inverse(&chamfer_edge_frame(s, body)).ok_or_else(error)?;
+                        p["type"] = json!("variable");
+                        p["start"] = pt(solidcraft_engine::doc::apply_point(&frame, if swap { last } else { first }));
+                        p["end_distance"] = d.extra.get("end_distance").cloned().unwrap_or_else(|| json!(radius));
+                        let two = d.extra.get("two_distances").and_then(Value::as_bool).unwrap_or(false);
+                        let points = mid_points(&d.extra);
+                        if two {
+                            p["distance2"] = json!(distance2);
+                            p["end_distance2"] = d.extra.get("end_distance2").cloned().unwrap_or_else(|| json!(distance2));
+                            p["mid"] = json!(
+                                points
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, (position, value))| {
+                                        let other = d
+                                            .extra
+                                            .get("mid2")
+                                            .and_then(Value::as_array)
+                                            .and_then(|values| values.get(index))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or(distance2);
+                                        json!([position, value, other])
+                                    })
+                                    .collect::<Vec<_>>()
+                            );
+                            p["flip"] = json!(flip);
+                        } else {
+                            p["mid"] = json!(points);
+                        }
+                        for key in ["start_offset", "end_offset", "transition_length"] {
+                            if let Some(value) = d.extra.get(key) {
+                                p[key] = value.clone();
+                            }
+                        }
+                        p["smooth"] = json!(d.extra.get("smooth").and_then(Value::as_bool).unwrap_or(false));
+                    }
                     _ => {}
                 }
-                if *ctype > 0 && *flip {
+                if matches!(*ctype, 1 | 2) && *flip {
                     p["flip"] = json!(true);
                 }
-                if lone_edges {
+                if *ctype == 3 || lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
                 ("solid.chamfer", p)
@@ -9283,6 +9356,28 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
+                continue;
+            }
+            // Variable chamfer fields are assembled above; don't leak its editor state, or its
+            // profile parameters after switching back to a constant chamfer.
+            if cmd == "solid.chamfer"
+                && (k.starts_with("_chamfer_")
+                    || matches!(
+                        k.as_str(),
+                        "type"
+                            | "start"
+                            | "end_distance"
+                            | "end_distance2"
+                            | "mid"
+                            | "mid2"
+                            | "smooth"
+                            | "start_offset"
+                            | "end_offset"
+                            | "transition_length"
+                            | "two_distances"
+                            | "swap_ends"
+                    ))
+            {
                 continue;
             }
             // Keep the primitive section in the dialog while a sketch supplies the profile. The
@@ -10531,6 +10626,33 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                     *flip = *f;
                 }
+            }
+            if let FeatureKind::Chamfer { profile: Some(profile), .. } = &f.kind {
+                if let Kind::Fillet { ctype, .. } = &mut d.kind {
+                    *ctype = 3;
+                }
+                d.extra.insert("end_distance".into(), json!(profile.end_distance));
+                d.extra.insert("mid".into(), json!(profile.mid));
+                d.extra.insert("two_distances".into(), json!(profile.end_distance2.is_some()));
+                d.extra.insert("mid2".into(), json!(profile.mid2));
+                for (key, value) in [
+                    ("end_distance2", &profile.end_distance2),
+                    ("start_offset", &profile.start_offset),
+                    ("end_offset", &profile.end_offset),
+                    ("transition_length", &profile.transition_length),
+                ] {
+                    if let Some(value) = value {
+                        d.extra.insert(key.into(), json!(value));
+                    }
+                }
+                d.extra.insert("smooth".into(), json!(profile.smooth));
+                let swapped = edges.first().and_then(|point| edge_pick(0, point.0)).is_some_and(|selection| {
+                    let Sel::Edge { body, .. } = &selection else { return false };
+                    let Some((first, last)) = chamfer_edge_ends(s, &selection) else { return false };
+                    let start = solidcraft_engine::doc::apply_point(&chamfer_edge_frame(s, body), profile.start.0);
+                    last.dist(start) < first.dist(start)
+                });
+                d.extra.insert("swap_ends".into(), json!(swapped));
             }
             if let FeatureKind::Fillet { corner, .. } = &f.kind
                 && !corner.is_rolling()

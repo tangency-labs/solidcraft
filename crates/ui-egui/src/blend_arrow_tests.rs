@@ -54,6 +54,69 @@ fn grow_direction_follows_each_edges_convexity() {
     assert!(close(grow(&h, &edge(&h, STEP_TOP)), -open), "step top: {:?}", grow(&h, &edge(&h, STEP_TOP)));
 }
 
+#[test]
+fn variable_chamfer_dialog_round_trips_profile_without_leaking_into_constant_mode() {
+    use crate::dialogs::apply_commands;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let pick = edge(&h, Vec3::new(20.0, 0.0, 20.0));
+    let (_, last) = crate::dialogs::chamfer_edge_ends(&h.app.session, &pick).unwrap();
+    h.app.session.selection = vec![pick];
+    h.app.start("solid.chamfer");
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Fillet { ctype, radius, distance2, chain, .. } = &mut d.kind else { panic!("a chamfer dialog") };
+    *ctype = 3;
+    *radius = "2 mm".into();
+    *distance2 = "1 mm".into();
+    assert!(*chain, "the constant-mode default stays on");
+    d.extra.extend(serde_json::Map::from_iter([
+        ("swap_ends".into(), json!(true)),
+        ("two_distances".into(), json!(true)),
+        ("end_distance".into(), json!("6 mm")),
+        ("end_distance2".into(), json!("3 mm")),
+        ("mid".into(), json!([[0.5, "4 mm"]])),
+        ("mid2".into(), json!(["2 mm"])),
+        ("_chamfer_ids".into(), json!([2])),
+    ]));
+    let variable = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    assert_eq!(variable["start"], json!([last.x, last.y, last.z]));
+    assert_eq!(variable["mid"], json!([[0.5, "4 mm", "2 mm"]]));
+    assert_eq!(variable["tangent_chain"], false);
+    assert!(variable.get("transition_length").is_none());
+    for key in ["swap_ends", "two_distances", "mid2", "_chamfer_ids"] {
+        assert!(variable.get(key).is_none(), "{key}");
+    }
+
+    let mut equal = h.app.dialog.as_ref().unwrap().clone();
+    equal.extra.insert("two_distances".into(), json!(false));
+    equal.extra.insert("start_offset".into(), json!("7 mm"));
+    equal.extra.insert("end_offset".into(), json!("5 mm"));
+    equal.extra.insert("transition_length".into(), json!("2 mm"));
+    let equal = apply_commands(&h.app, &equal).unwrap().remove(0).1;
+    assert_eq!(equal["mid"], json!([[0.5, "4 mm"]]));
+    assert!(equal.get("distance2").is_none() && equal.get("end_distance2").is_none());
+    assert_eq!((&equal["start_offset"], &equal["end_offset"], &equal["transition_length"]), (&json!("7 mm"), &json!("5 mm"), &json!("2 mm")));
+
+    let mut constant = h.app.dialog.as_ref().unwrap().clone();
+    if let Kind::Fillet { ctype, .. } = &mut constant.kind {
+        *ctype = 0;
+    }
+    let constant = apply_commands(&h.app, &constant).unwrap().remove(0).1;
+    for key in ["type", "start", "end_distance", "end_distance2", "mid", "tangent_chain"] {
+        assert!(constant.get(key).is_none(), "{key}");
+    }
+    h.app.dialog = None;
+    h.app.run("solid.chamfer", variable.clone()).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(3);
+    let edited = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    let edited = &edited["params"];
+    for key in ["type", "start", "distance", "distance2", "end_distance", "end_distance2", "mid", "tangent_chain"] {
+        assert_eq!(edited[key], variable[key], "{key}");
+    }
+}
+
 /// A plain box's outside edge keeps its fillet's arrow into the body.
 #[test]
 fn box_fillet_arrow_still_points_into_the_body() {
