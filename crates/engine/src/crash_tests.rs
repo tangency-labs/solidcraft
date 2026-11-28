@@ -610,7 +610,7 @@ fn a_dead_session_says_what_its_copy_lacks() {
     fs::write(d.join("sessions/20261128-160158-4545-0.jsonl"), format!("{header}\n{{\"base\":\"new\"}}\n{{\"run\":\"solid.box\",\"par")).unwrap();
     // The run's window, taken after every journal is written: it covers them all.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let run = crate::recovery::Run { pid: 4242, from: now - 600, to: now };
+    let run = crate::recovery::Run { pid: 4242, from: now - 86_400, to: now };
     let dead = dead_session(&d, &run).unwrap();
     assert_eq!(dead, DeadSession { changes_since_copy: 1, complete: true, in_flight: Some("solid.fillet".into()), graphics: false, native: false });
     // Another run with the same process id, long before: not this one's.

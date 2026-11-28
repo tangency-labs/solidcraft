@@ -306,9 +306,12 @@ pub struct Stop {
     signal: std::sync::atomic::AtomicI32,
     /// The running child: its process id and the marker it writes once it is closing ([`leaving`]).
     child: std::sync::Mutex<Option<(u32, PathBuf)>>,
-    /// The child a stop was passed on to: one stop goes on once, however many ways it arrives.
+    /// Stop signals received so far, and the last one passed on: one stop goes on once, however
+    /// many ways it reaches the child; another stop goes on again (a stuck app's second stop).
     #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
-    passed: std::sync::atomic::AtomicU32,
+    stops: std::sync::atomic::AtomicU32,
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    passed: std::sync::Mutex<(u32, u32)>,
 }
 
 /// How long the app has to show that a stop signal reached it too (a shutdown, Ctrl+C in a
@@ -330,10 +333,11 @@ impl Stop {
     #[cfg(all(unix, not(target_os = "macos")))]
     fn pass_on(self: &std::sync::Arc<Self>) {
         let stop = self.clone();
+        let request = self.stops.load(std::sync::atomic::Ordering::SeqCst);
         let spawned = std::thread::Builder::new().name("watchdog stop".into()).spawn(move || {
             std::thread::sleep(PASS_ON_AFTER);
             let Some((pid, marker)) = stop.child.lock().ok().and_then(|c| c.clone()) else { return };
-            if marker.is_file() || stop.passed.swap(pid, std::sync::atomic::Ordering::SeqCst) == pid {
+            if marker.is_file() || !stop.first_pass(pid, request) {
                 return;
             }
             let sig = match stop.signal.load(std::sync::atomic::Ordering::SeqCst) {
@@ -354,6 +358,17 @@ impl Stop {
 
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     fn pass_on(self: &std::sync::Arc<Self>) {}
+
+    /// Whether stop number `request` is the first to go on to `pid` (and now has).
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    fn first_pass(&self, pid: u32, request: u32) -> bool {
+        let Ok(mut passed) = self.passed.lock() else { return false };
+        if *passed == (pid, request) {
+            return false;
+        }
+        *passed = (pid, request);
+        true
+    }
 }
 
 /// Windows and Linux: when this launch should be watched, become the watchdog: run the app as a
@@ -393,6 +408,7 @@ fn pass_on_stop_signals(stop: &std::sync::Arc<Stop>) {
     let spawned = std::thread::Builder::new().name("watchdog signals".into()).spawn(move || {
         for signal in signals.forever() {
             stop.signal.store(signal, std::sync::atomic::Ordering::SeqCst);
+            stop.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             stop.requested.store(true, std::sync::atomic::Ordering::SeqCst);
             stop.pass_on();
         }
@@ -788,6 +804,17 @@ mod tests {
         let (code, log, starts) = watch("stop", "crash", &stop);
         assert_eq!(starts, 1, "{log:?}");
         assert!(matches!(code, Some(c) if c != 0));
+    }
+
+    /// One stop that reaches the watchdog twice (from its signal and from the start it came
+    /// during) goes on once; a second stop goes on again.
+    #[test]
+    fn a_stop_goes_on_once_and_another_stop_again() {
+        let stop = stop();
+        assert!(stop.first_pass(10, 1));
+        assert!(!stop.first_pass(10, 1), "the same stop, the other way");
+        assert!(stop.first_pass(10, 2), "a second stop for a stuck app");
+        assert!(stop.first_pass(11, 2), "the same stop for a new start");
     }
 
     #[test]
