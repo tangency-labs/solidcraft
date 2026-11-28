@@ -2365,7 +2365,11 @@ fn whole_turn_seam(
     if on_seam(a) {
         return Ok(());
     }
-    let window = Extent2d::from_bounds(a, step.min().y, a + 360.0, step.max().y);
+    // Not upstream (#14423): the turn that ends at the edge's angle taken in [0, 360), so the
+    // sweep stays within the +-360 degrees a cone's analytic domain allows; the turn starting
+    // there runs past 360 wherever the edge lies past the angle 0.
+    let end = a.rem_euclid(360.0);
+    let window = Extent2d::from_bounds(end - 360.0, step.min().y, end, step.max().y);
     b.face_mut(kept)?
         .surface
         .as_mut()

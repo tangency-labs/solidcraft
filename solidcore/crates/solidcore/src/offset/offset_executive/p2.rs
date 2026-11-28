@@ -6793,13 +6793,31 @@ mod tests {
     }
 
     /// A frustum (r 20 at z = 0 to r 30 at z = 60, drafted about 9.46 degrees) built as
-    /// the union of two half cones, so its side is two faces, and its top face(s).
+    /// the union of two half cones, so its side is two faces, and its top face(s). The union's
+    /// own cleanup would merge the two halves of the side into one face; the plain removal of
+    /// topological edges and vertices keeps each cover within its surface's sweep, so the side
+    /// stays two faces while the halves of the top and bottom merge.
     fn two_half_frustum(k: &mut Kernel) -> (Brep, Vec<FaceId>) {
+        use crate::boolean::merge::MergeOptions;
         use crate::primitive::api_primitives::create_partial_cone;
         let origin = Vec3::new(0.0, 0.0, 0.0);
         let a = create_partial_cone(k, origin, 20.0, 30.0, 60.0, 0.0, 180.0).unwrap();
         let b = create_partial_cone(k, origin, 20.0, 30.0, 60.0, 180.0, 360.0).unwrap();
-        let mut part = crate::boolean::api_brep::boolean_union(k, a, b).unwrap();
+        let options = MergeOptions {
+            boolean_post_process: false,
+            ..MergeOptions::default()
+        };
+        let mut part = crate::boolean::api_brep::boolean_with_options(
+            k,
+            a,
+            b,
+            BooleanOperation::Union,
+            options,
+        )
+        .unwrap()
+        .result;
+        crate::topology::brep::p5::remove_topological_edges_and_vertices(k, &mut part, None, None)
+            .unwrap();
         part.set_key(original_key(EntityRef::Brep(BrepId::from_index(0))).key);
         let top = planar_faces_at_z(k, &part, 60.0);
         (part, top)

@@ -1565,13 +1565,20 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                 context: Some(context),
                 key_of: &key_of,
             };
-            p1::boolean_post_process_with_notifications(
+            // Not upstream (#14423): the boolean's cleanup covers two faces of one cone, torus
+            // or surface of revolution past their own sweeps (`Caches::cover_across_sweeps`),
+            // so the operands' pieces of one turn merge as faces on one plane do; where they
+            // close the turn the merged face keeps one seam, as a whole turn has it.
+            let was = k.caches.cover_across_sweeps.replace(true);
+            let cleaned = p1::boolean_post_process_with_notifications(
                 k,
                 primary,
                 &cleanup,
                 check_all_edges,
                 Some(&mut env),
-            )?;
+            );
+            k.caches.cover_across_sweeps.set(was);
+            cleaned?;
             p1::place_vertices_on_face_corners(k, primary, &cleanup.vertices, &mut env)
         })
         .and_then(|r| r);

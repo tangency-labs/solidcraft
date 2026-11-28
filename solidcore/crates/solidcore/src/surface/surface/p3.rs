@@ -1234,7 +1234,7 @@ impl Surface {
         // surfaces end to end that form a closed loop.)
         let uv_other = other_dom.evaluate(0.5, 0.5);
         let pt = other.evaluate_point(k, uv_other)?;
-        if ignored(cover_step_inversion_in(
+        let Some((middle, _)) = ignored(cover_step_inversion_in(
             self,
             k,
             &big_domain,
@@ -1243,10 +1243,14 @@ impl Surface {
             None,
             &mut context,
         ))?
-        .is_none()
-        {
+        else {
             return Ok(failure);
-        }
+        };
+        // Not upstream (#14423): searched across turns, each corner takes the turn nearest the
+        // middle's, so the other face stays in one piece. Nearest the own sweep's middle, a
+        // corner as far round one way as the other (the end of a third of a turn beside one)
+        // could take the turn on the far side and the cover then spans a whole turn.
+        let corner_guess = turn_window.map(|_| middle);
 
         // First drop corner points.
         for ii in 0..2_usize {
@@ -1260,7 +1264,7 @@ impl Surface {
                     &big_domain,
                     pt,
                     tol,
-                    None,
+                    corner_guess,
                     &mut context,
                 ))?
                 else {

@@ -3,7 +3,10 @@
 //! `PiecewiseMerge` intersects the pair again, and the new curve can stop short of the
 //! mated edge, splitting the rim with spurious vertices and tiny edges. A cone frustum
 //! built as two half faces (`create_partial_cone` 0..180 and 180..360, united) is
-//! shelled inward, open at its top. The mated pairs are related and the shell has its
+//! shelled inward, open at its top. The union's own cleanup would merge the two halves of
+//! the side into one face, so the union runs without it and the plain removal of topological
+//! edges and vertices, which keeps each cover within its surface's sweep, merges the halves
+//! of the top and bottom only. The mated pairs are related and the shell has its
 //! seven faces, twelve edges and eight vertices; upstream's path came out with extra edges
 //! and vertices on the rim.
 //!
@@ -26,10 +29,13 @@ use solidcore::math::det;
 mod offset_fixture;
 
 use offset_fixture::{planar_faces_at, shell, volume};
-use solidcore::boolean::api_brep::boolean_union;
+use solidcore::boolean::api_brep::boolean_with_options;
+use solidcore::boolean::merge::MergeOptions;
+use solidcore::geom::a_object::BooleanOperation;
 use solidcore::math::{Vec3, PI};
 use solidcore::primitive::api_primitives::create_partial_cone;
 use solidcore::query::api_queries::brep_is_manifold_solid;
+use solidcore::topology::brep::remove_topological_edges_and_vertices;
 use solidcore::{Brep, Kernel};
 
 /// Bottom radius, top radius, height and wall thickness of each case.
@@ -45,7 +51,14 @@ fn shelled((r0, r1, h, t): (f64, f64, f64, f64)) -> (Kernel, Brep) {
     let o = Vec3::new(0.0, 0.0, 0.0);
     let a = create_partial_cone(&mut k, o, r0, r1, h, 0.0, 180.0).unwrap();
     let b = create_partial_cone(&mut k, o, r0, r1, h, 180.0, 360.0).unwrap();
-    let part = boolean_union(&mut k, a, b).unwrap();
+    let options = MergeOptions {
+        boolean_post_process: false,
+        ..MergeOptions::default()
+    };
+    let mut part = boolean_with_options(&mut k, a, b, BooleanOperation::Union, options)
+        .unwrap()
+        .result;
+    remove_topological_edges_and_vertices(&mut k, &mut part, None, None).unwrap();
     let top = planar_faces_at(&k, &part, 2, h);
     assert!(!top.is_empty(), "the top");
     let s = shell(&mut k, part, -t, &top).unwrap();

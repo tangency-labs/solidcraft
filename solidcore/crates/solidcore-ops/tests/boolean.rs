@@ -2170,7 +2170,8 @@ fn sector(widen: f64, rho: f64, c: f64, turn: f64) -> Body {
 /// the union is the two slices touching along the apex edge, V = 2 · r²/2 · 2π/3 · h exactly.
 /// Before, the radial sector read the two walls (closer than 0.001°) as coincident and merged
 /// their corner edges 2.8e-5 apart: not a closed solid. Overlapping slices (`apart` < 0) join
-/// into one solid of V = r²/2 · (4π/3 + apart) · h.
+/// into one solid of V = r²/2 · (4π/3 + apart) · h. A joined solid's two arc walls, on one
+/// cylinder, are one face of 240° (5 faces); its arcs stay two edges each, met at a vertex.
 #[test]
 fn pie_slices_whose_walls_part_beyond_tolerance_join_along_the_apex() {
     all_fixes();
@@ -2191,7 +2192,7 @@ fn pie_slices_whose_walls_part_beyond_tolerance_join_along_the_apex() {
             assert!(near(v, 2.0 * slice), "{apart}: {v}");
         } else {
             assert_eq!(u.solid_count().unwrap(), 1, "{apart}");
-            assert_eq!(u.counts().unwrap(), [6, 12, 8], "{apart}");
+            assert_eq!(u.counts().unwrap(), [5, 11, 8], "{apart}");
             let want = 2.0 * slice + r * r / 2.0 * apart.min(0.0) * h;
             let err = (v - want).abs();
             assert!(
