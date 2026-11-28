@@ -150,7 +150,7 @@ fn a_land_cut_through_the_axis_is_its_two_lines() {
         v(-1.0, -42.0, 0.0),
     ];
     let on_face = |p: Vec3| -> Result<bool, ()> {
-        let r = p.y.hypot(p.z);
+        let r = solidcore::math::det::hypot(p.y, p.z);
         Ok((40.0..=42.0).contains(&r) && (p.x + 1.0).abs() < 1e-9)
     };
     let pieces = axial_section(
