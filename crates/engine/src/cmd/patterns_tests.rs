@@ -2497,7 +2497,7 @@ fn a_bare_name_of_a_mirrored_cap_resolves_only_the_way_it_was_saved() {
     );
     let mut off: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
     off["features"].as_array_mut().unwrap().last_mut().unwrap()["faces"] = json!([[75.0, 0.0, 20.0]]);
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&off.to_string()).unwrap());
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&off.to_string()).unwrap());
     let result = reopened.model.results.last().unwrap();
     let error = result.error.as_ref().map(|e| format!("{e:?}")).unwrap_or_default();
     assert!(result.error.is_some() && error.contains("reselect"), "a point on no piece still asks: {error}");
