@@ -263,7 +263,7 @@ fn dropped(
 /// # Errors
 ///
 /// Those of the evaluation and of the copy.
-pub(crate) fn binormal_reading(
+fn binormal_reading(
     k: &Kernel,
     target: &mut Brep,
     eu: crate::topology::EdgeuseId,
@@ -391,7 +391,7 @@ impl FootBlend {
                 side: dot.signum(),
             });
             uses.push(eu);
-            into_faces.push(into.binormal);
+            into_faces.push((into.face_normal, into.binormal));
         }
         // an inside corner all along: the second face rises on the first one's outer side,
         // `n1 . b2` the sine of its rise (both unit), read against the angle zero; an outside
@@ -415,7 +415,9 @@ impl FootBlend {
         let [a, b] = <[FootSide; 2]>::try_from(sides)
             .map_err(|_| SolidError::invalid_input(OP, "an edge between two faces"))?;
         // a straight edge between two planes: the wedge as the planar bead's frame takes it
-        // (`weld_bead::frame`: the same binormals, the same expression, so the same float)
+        // (`weld_bead::frame`: each face's direction its normal crossed with the line the
+        // bead runs along, on the binormal's side; the same readings, the same expressions,
+        // so the same float)
         let flat = |side: &FootSide| {
             matches!(
                 side.surface.geometry().kind(),
@@ -424,8 +426,20 @@ impl FootBlend {
         };
         let straight = matches!(curve.kind(), crate::curve::curve::p2::CurveKind::Line(_));
         let planes = straight && flat(&a) && flat(&b);
-        if let (true, &[u1, u2]) = (planes, into_faces.as_slice()) {
-            let (u1, u2) = (u1.unitize()?, u2.unitize()?);
+        if let (true, &[(n1, b1), (n2, b2)]) = (planes, into_faces.as_slice()) {
+            let at = |t: f64| -> Result<Point3> {
+                curve
+                    .evaluate(k, interval.evaluate(t), 0, false, false)?
+                    .first()
+                    .copied()
+                    .ok_or_else(|| defect("evaluating the joint edge's curve at an end of its own interval returned no point"))
+            };
+            let dir = (at(1.0)? - at(0.0)?).unitize()?;
+            let into = |n: Vec3, b: Vec3| {
+                let across = n.cross(dir);
+                (across * across.dot(b).signum()).unitize()
+            };
+            let (u1, u2) = (into(n1, b1)?, into(n2, b2)?);
             blend.planar = Some(det::atan2(u1.cross(u2).length(), u1.dot(u2)));
         }
         blend.sides = if first.is_some() && first == b.face {
