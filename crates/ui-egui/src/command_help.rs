@@ -242,7 +242,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.finish",
     "sketch.finish_auto_constrain",
     "sketch.fit_curves_to_section",
-    "sketch.grease_pencil",
+    "sketch.brush_3d",
     "sketch.include_3d",
     "sketch.infinite",
     "sketch.insert_airfoil",

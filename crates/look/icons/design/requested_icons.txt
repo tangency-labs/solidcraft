@@ -158,6 +158,7 @@ end_cap_inward	false
 end_cap_outward	false
 environment_map	false
 equation_curve	false
+eraser	false
 error	false
 explode	false
 export	false

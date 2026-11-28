@@ -262,7 +262,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Pick a plane or planar face; the sketch starts on it at once.
             Sketch,
             ScaleInk { strokes: Vec<Value>, factor: String },
-            EditInk(crate::grease_pencil::EditStroke),
+            EditInk(crate::brush_3d::EditStroke),
             Extrude {
                 distance: String,
                 direction: usize,
@@ -1216,12 +1216,12 @@ impl Dialog {
         let s = &app.session;
         let has_bodies = !crate::open_meshing::session_world(s).bodies.is_empty();
         let mut d = match id {
-            crate::grease_pencil::EDIT => {
-                let edit = crate::grease_pencil::EditStroke::selected(app)?;
+            crate::brush_3d::EDIT => {
+                let edit = crate::brush_3d::EditStroke::selected(app)?;
                 return Some(Dialog::new(Kind::EditInk(edit), vec![]));
             }
-            crate::grease_pencil::SCALE => {
-                let strokes = crate::grease_pencil::selected_strokes(app)?;
+            crate::brush_3d::SCALE => {
+                let strokes = crate::brush_3d::selected_strokes(app)?;
                 return Some(Dialog::new(Kind::ScaleInk { strokes, factor: "2".into() }, vec![]));
             }
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
@@ -7282,7 +7282,7 @@ fn ink_scale_factor(app: &SolveApp, factor: &str) -> Result<f64, &'static str> {
         .eval(factor, ValueKind::Unitless)
         .ok()
         .filter(|factor| (0.01..=100.0).contains(factor))
-        .ok_or_else(|| solidcraft_ui_text::tr("sketch.grease_pencil.scale_range"))
+        .ok_or_else(|| solidcraft_ui_text::tr("sketch.brush_3d.scale_range"))
 }
 
 /// The commands OK runs (an edit rebuilds its feature in place); the live preview runs the same.
@@ -8413,12 +8413,10 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             };
             ("solid.split_body", p)
         }
-        Kind::EditInk(edit) => {
-            (crate::grease_pencil::EDIT, edit.params().ok_or_else(|| solidcraft_ui_text::tr("sketch.grease_pencil.style_required"))?)
-        }
+        Kind::EditInk(edit) => (crate::brush_3d::EDIT, edit.params().ok_or_else(|| solidcraft_ui_text::tr("sketch.brush_3d.style_required"))?),
         Kind::ScaleInk { strokes, factor } => {
             let factor = ink_scale_factor(app, factor)?;
-            (crate::grease_pencil::SCALE, json!({"strokes": strokes, "factor": factor}))
+            (crate::brush_3d::SCALE, json!({"strokes": strokes, "factor": factor}))
         }
         Kind::Scale { .. } => {
             need(0, "bodies")?;
@@ -11495,7 +11493,7 @@ mod param_refusal_tests {
         let app = SolveApp::new(Session::default(), Default::default());
         assert_eq!(ink_scale_factor(&app, "0.01"), Ok(0.01));
         assert_eq!(ink_scale_factor(&app, "100"), Ok(100.0));
-        assert_eq!(ink_scale_factor(&app, "101"), Err(solidcraft_ui_text::tr("sketch.grease_pencil.scale_range")));
+        assert_eq!(ink_scale_factor(&app, "101"), Err(solidcraft_ui_text::tr("sketch.brush_3d.scale_range")));
     }
 
     #[test]

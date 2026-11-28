@@ -6035,7 +6035,7 @@ mod tests {
     fn ink_only_design_does_not_need_a_model_cache() -> Result<()> {
         let mut s = Session::default();
         s.execute("sketch.create", &json!({"plane": "XY"}))?;
-        s.execute("sketch.grease_pencil", &json!({"points": [[0,0,0],[10,0,0]], "diameter": 1}))?;
+        s.execute("sketch.brush_3d", &json!({"points": [[0,0,0],[10,0,0]], "diameter": 1}))?;
         s.execute("sketch.finish", &json!({}))?;
         let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, false)?;
         let reader = DesignContainerReader::new(Cursor::new(bytes.as_slice()))?;

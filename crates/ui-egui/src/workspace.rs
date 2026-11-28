@@ -583,7 +583,7 @@ pub const SECTIONS: &[Section] = &[
         promoted: 2,
         ids: &[
             "sketch.create",
-            "sketch.grease_pencil",
+            "sketch.brush_3d",
             "sketch.create3d",
             "sketch.edit",
             "sketch.line3d",
@@ -783,7 +783,7 @@ pub const SECTIONS: &[Section] = &[
             "sketch.arc.three_point",
             "sketch.construction_line",
             "sketch.infinite",
-            "sketch.grease_pencil",
+            "sketch.brush_3d",
         ],
     },
     Section {
@@ -1018,7 +1018,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("sketch.create", "New Sketch"),
     ("sketch.dimension", "Dimension"),
     ("sketch.finish", "Finish Sketch"),
-    ("sketch.grease_pencil", "Grease Pencil"),
+    ("sketch.brush_3d", "3D Brush"),
     ("sketch.inspect", "Sketch Report"),
     ("sketch.pattern.circular", "Circular"),
     ("sketch.pattern.rectangular", "Rectangular"),
@@ -2166,7 +2166,7 @@ mod tests {
     fn model_defaults_and_shared_commands_follow_the_map() {
         let specs = solidcraft_engine::command_specs();
         for (panel, expected) in [
-            ("SKETCH", vec!["sketch.create", "sketch.grease_pencil"]),
+            ("SKETCH", vec!["sketch.create", "sketch.brush_3d"]),
             ("CREATE", vec!["solid.extrude", "solid.revolve", "solid.hole"]),
             ("MODIFY", vec!["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull"]),
             ("ARRANGE", vec!["solid.move", "solid.mirror", "solid.pattern.rectangular"]),

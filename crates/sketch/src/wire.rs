@@ -71,10 +71,10 @@ pub struct Wire {
     /// line; more: a smooth spline). `pts` is made from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fit: Vec<Vec3>,
-    /// Grease Pencil diameter in millimetres. Absent on ordinary sketch curves.
+    /// Brush stroke diameter in millimetres. Absent on ordinary sketch curves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ink_diameter: Option<f64>,
-    /// Custom Grease Pencil sRGB color. The theme supplies the color when absent.
+    /// Custom brush stroke sRGB color. The theme supplies the color when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ink_color: Option<[u8; 3]>,
     /// Drawn in a 3D sketch as an exact circular arc: the analytic curve, whose `fit` points

@@ -24,7 +24,7 @@ use crate::{
     viewport::{self, Hit, InkPlacement, Proj, ViewTurn},
 };
 
-pub(crate) const COMMAND: &str = "sketch.grease_pencil";
+pub(crate) const COMMAND: &str = "sketch.brush_3d";
 pub(crate) const ERASE: &str = "sketch.erase_ink";
 pub(crate) const EDIT: &str = "sketch.edit_ink";
 pub(crate) const SCALE: &str = "sketch.scale_ink";
@@ -32,8 +32,28 @@ pub(crate) const SCALE: &str = "sketch.scale_ink";
 /// The occurrence paths of picked strokes, keyed by design session, sketch and wire.
 pub(crate) type InkPickPaths = BTreeMap<(u64, u64, String), Vec<u64>>;
 
-pub(crate) fn is_tool(kind: Kind) -> bool {
-    matches!(kind, Kind::Freehand | Kind::InkErase)
+pub(crate) fn active(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(|tool| tool.kind == Kind::Brush3d)
+}
+
+pub(crate) fn erasing(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(|tool| tool.kind == Kind::Brush3d && tool.brush.mode == Mode::Erase)
+}
+
+pub(crate) fn tracks_hover_during_drag(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(|tool| tool.kind == Kind::Brush3d && tool.brush.mode != Mode::Draw)
+}
+
+pub(crate) fn select_mode(app: &mut SolveApp, mode: Mode) -> bool {
+    let Some(tool) = app.tool.as_mut().filter(|tool| tool.kind == Kind::Brush3d) else { return false };
+    if tool.brush.mode != mode {
+        tool.brush.mode = mode;
+        tool.brush.stroke = None;
+        tool.brush.erase = None;
+        let command = if mode == Mode::Erase { ERASE } else { COMMAND };
+        app.set_tool_hint(crate::tools::hint(command));
+    }
+    true
 }
 
 pub(crate) fn editing(app: &SolveApp) -> bool {
@@ -45,10 +65,18 @@ pub(crate) fn editing(app: &SolveApp) -> bool {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Brush {
+    mode: Mode,
     erase: Option<Erase>,
-    pub(crate) picking_color: bool,
     stroke: Option<Freehand>,
     depth: Option<Depth>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Draw,
+    PickColor,
+    Erase,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -134,28 +162,49 @@ pub(crate) fn width_slider(ui: &mut Ui, width: &mut f64, range: RangeInclusive<f
     response.changed()
 }
 
-pub(crate) fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, picking: &mut bool) -> Option<[u8; 3]> {
+enum PaletteChoice {
+    Color([u8; 3]),
+    Mode(Mode),
+}
+
+pub(crate) fn palette(app: &mut SolveApp, ui: &mut Ui) {
+    let Some(tool) = app.tool.as_ref().filter(|tool| tool.kind == Kind::Brush3d) else { return };
+    let mode = tool.brush.mode;
+    match color_picker(ui, app.ink_color, mode, true) {
+        Some(PaletteChoice::Color(color)) => {
+            app.ink_color = Some(color);
+            select_mode(app, Mode::Draw);
+        }
+        Some(PaletteChoice::Mode(mode)) => {
+            select_mode(app, mode);
+        }
+        None => {}
+    }
+}
+
+fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, mode: Mode, show_eraser: bool) -> Option<PaletteChoice> {
     let mut choice = None;
     ui.label(solidcraft_ui_text::tr("Colour"));
     let t = solidcraft_theme::Tokens::get();
     let spacing = t.space_3;
-    let side = ((ui.available_width() - spacing * 7.0) / 8.0).clamp(16.0, t.control_height);
+    let columns = if show_eraser { 9.0 } else { 8.0 };
+    let side = ((ui.available_width() - spacing * (columns - 1.0)) / columns).clamp(16.0, t.control_height);
     let size = egui::Vec2::splat(side);
     let color = ink_color(shown);
     let mut rgb = [color.r(), color.g(), color.b()];
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = spacing;
-        for (name, swatch) in [
-            ("sketch.grease_pencil.white", [255, 255, 255]),
-            ("sketch.grease_pencil.black", [0, 0, 0]),
+        for (id, swatch) in [
+            ("sketch.brush_3d.white", [255, 255, 255]),
+            ("sketch.brush_3d.black", [0, 0, 0]),
             ("color.red", [235, 64, 65]),
-            ("sketch.grease_pencil.yellow", [245, 203, 45]),
+            ("sketch.brush_3d.yellow", [245, 203, 45]),
             ("color.green", [47, 175, 92]),
             ("color.blue", [59, 130, 246]),
         ] {
-            let name = solidcraft_ui_text::tr(name);
+            let name = solidcraft_ui_text::tr(id);
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-            let selected = rgb == swatch;
+            let selected = mode == Mode::Draw && rgb == swatch;
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, name));
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(name);
             ui.painter().rect(
@@ -166,32 +215,61 @@ pub(crate) fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, picking: &mut bo
                 egui::StrokeKind::Inside,
             );
             crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+            if show_eraser {
+                crate::scenario::publish_handle(&format!("brush_3d:swatch:{id}"), rect.center());
+            }
             if response.clicked() {
+                if show_eraser && response.clicked_by(PointerButton::Primary) {
+                    response.surrender_focus();
+                }
                 rgb = swatch;
-                choice = Some(swatch);
-                *picking = false;
+                choice = Some(PaletteChoice::Color(swatch));
             }
         }
 
         let (_, rect) = ui.allocate_space(size);
-        let tip = solidcraft_ui_text::tr("sketch.grease_pencil.eyedropper");
+        let tip = solidcraft_ui_text::tr("sketch.brush_3d.eyedropper");
         let eyedropper = crate::ui_kit::icon_button_at(ui, rect, "render_pick_up", tip);
         crate::panel_runtime::register_content_focus(ui.ctx(), &eyedropper);
         if eyedropper.clicked() {
-            *picking = !*picking;
+            if show_eraser && eyedropper.clicked_by(PointerButton::Primary) {
+                eyedropper.surrender_focus();
+            }
+            let next = if mode == Mode::PickColor { Mode::Draw } else { Mode::PickColor };
+            choice = Some(PaletteChoice::Mode(next));
         }
-        if *picking {
+        if mode == Mode::PickColor {
             ui.painter().rect_stroke(rect, t.control_radius, Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
         }
 
-        let tip = solidcraft_ui_text::tr("sketch.grease_pencil.custom_color");
+        let tip = solidcraft_ui_text::tr("sketch.brush_3d.custom_color");
         let custom = crate::ui_kit::color_wheel_field(ui, size, &mut rgb, tip);
         crate::panel_runtime::register_content_focus(ui.ctx(), &custom);
-        if custom.clicked() {
-            *picking = false;
+        if custom.clicked() && mode == Mode::PickColor {
+            choice = Some(PaletteChoice::Mode(Mode::Draw));
         }
         if custom.changed() {
-            choice = Some(rgb);
+            choice = Some(PaletteChoice::Color(rgb));
+        }
+
+        if show_eraser {
+            let (_, rect) = ui.allocate_space(size);
+            let label = solidcraft_ui_text::tr("cmd.sketch.erase_ink");
+            let response = crate::ui_kit::icon_button_at(ui, rect, "eraser", label);
+            let selected = mode == Mode::Erase;
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
+            crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+            crate::scenario::publish_handle("brush_3d:erase", rect.center());
+            if selected {
+                ui.painter().rect_stroke(rect, t.control_radius, Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
+            }
+            if response.clicked() {
+                // A pointer click leaves the brush's shortcuts available.
+                if response.clicked_by(PointerButton::Primary) {
+                    response.surrender_focus();
+                }
+                choice = Some(PaletteChoice::Mode(Mode::Erase));
+            }
         }
     });
     choice
@@ -252,11 +330,11 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
         }
         return;
     }
-    if app.tool.as_ref().is_some_and(|tool| tool.kind == Kind::InkErase) {
+    let Some(tool) = app.tool.as_ref().filter(|tool| tool.kind == Kind::Brush3d) else { return };
+    if tool.brush.mode == Mode::Erase {
         erase_input(app, ui, proj, inside, navigating);
         return;
     }
-    let Some(tool) = app.tool.as_ref().filter(|tool| tool.kind == Kind::Freehand) else { return };
     if navigating || !ui.input(|i| i.focused) {
         if let Some(tool) = app.tool.as_mut() {
             tool.brush.stroke = None;
@@ -265,15 +343,13 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
     }
     let diameter = app.ink_diameter;
     let color = app.ink_color;
-    if tool.brush.picking_color {
-        if let Some((color, diameter)) = sample_style(app, ui, proj, inside)
-            && let Some(tool) = app.tool.as_mut()
-        {
+    if tool.brush.mode == Mode::PickColor {
+        if let Some((color, diameter)) = sample_style(app, ui, proj, inside) {
             app.ink_color = Some(color);
             if let Some(diameter) = diameter {
                 app.ink_diameter = diameter;
             }
-            tool.brush.picking_color = false;
+            select_mode(app, Mode::Draw);
         }
         return;
     }
@@ -295,7 +371,7 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
     for event in events {
         let starts = matches!(event, Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. }
             if brush_can_start(app, proj, inside, pos));
-        let Some(tool) = app.tool.as_mut().filter(|tool| tool.kind == Kind::Freehand) else { break };
+        let Some(tool) = app.tool.as_mut().filter(|tool| tool.kind == Kind::Brush3d) else { break };
         match event {
             Event::PointerButton { pos, .. } if starts => {
                 let origin = tool.brush.depth.as_ref().map_or(proj.cam.target, Depth::point);
@@ -321,7 +397,7 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
 fn commit_stroke(app: &mut SolveApp, mut stroke: Freehand) {
     if let Some(depth) = app.tool.as_mut().and_then(|tool| tool.brush.depth.take()) {
         let Some(origin) = depth.resolve(app) else {
-            app.set_status(solidcraft_ui_text::tr("sketch.grease_pencil.depth_lost"), true);
+            app.set_status(solidcraft_ui_text::tr("sketch.brush_3d.depth_lost"), true);
             return;
         };
         stroke.plane.origin = origin;
@@ -338,7 +414,7 @@ fn commit_stroke(app: &mut SolveApp, mut stroke: Freehand) {
 }
 
 pub(crate) fn pending_erase(app: &SolveApp) -> Option<(u64, &BTreeSet<String>)> {
-    let tool = app.tool.as_ref().filter(|tool| tool.kind == Kind::InkErase)?;
+    let tool = app.tool.as_ref().filter(|tool| tool.kind == Kind::Brush3d && tool.brush.mode == Mode::Erase)?;
     Some((crate::sketch_view::active_sketch(app)?, &tool.brush.erase.as_ref()?.strokes))
 }
 
@@ -496,10 +572,10 @@ impl Brush {
 /// Only a hit updates the depth. Moving into empty space clears the highlight.
 pub(crate) fn depth_hover(app: &mut SolveApp, proj: &Proj, pos: Option<Pos2>, ctx: &egui::Context) -> Option<Hit> {
     let sample = pos.filter(|_| app.tool.as_ref().is_none_or(|tool| tool.brush.stroke.is_none()));
-    let erase = app.tool.as_ref().filter(|tool| tool.kind == Kind::InkErase).and_then(|_| crate::workspace::focused_sketch(app));
+    let erase = erasing(app).then(|| crate::workspace::focused_sketch(app)).flatten();
     let pos = sample?;
     let hit = depth_at(app, proj, pos, ctx, erase)?;
-    if let Some(tool) = app.tool.as_mut().filter(|tool| tool.kind == Kind::Freehand) {
+    if let Some(tool) = app.tool.as_mut().filter(|tool| tool.kind == Kind::Brush3d && tool.brush.mode != Mode::Erase) {
         tool.brush.depth = match &hit {
             Hit::Face { body, index, point } => Some(Depth::Face { point: *point, body: body.clone(), face: *index, ray: proj.ray(pos) }),
             Hit::SketchCurve { point, .. } => Some(Depth::Point(*point)),
@@ -930,8 +1006,14 @@ impl EditStroke {
         if width_slider(ui, &mut width, range) {
             self.diameter = Some(width);
         }
-        if let Some(color) = color_picker(ui, self.color.or(self.initial_color), &mut self.picking_color) {
-            self.color = Some(color);
+        let mode = if self.picking_color { Mode::PickColor } else { Mode::Draw };
+        match color_picker(ui, self.color.or(self.initial_color), mode, false) {
+            Some(PaletteChoice::Color(color)) => {
+                self.color = Some(color);
+                self.picking_color = false;
+            }
+            Some(PaletteChoice::Mode(mode)) => self.picking_color = mode == Mode::PickColor,
+            None => {}
         }
     }
 
@@ -1148,6 +1230,7 @@ mod tests {
         let mut h = Harness::new();
         let (sketch, id) = ink(&mut h);
         let proj = projection(&mut h, [5.0, 0.0, 0.0]);
+        h.app.start(COMMAND);
         h.app.start(ERASE);
         let from = proj.to_screen(Vec3::new(5.0, -12.0, 0.0)).unwrap();
         let to = proj.to_screen(Vec3::new(5.0, 12.0, 0.0)).unwrap();

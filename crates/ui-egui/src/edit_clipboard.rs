@@ -98,7 +98,7 @@ fn copying_design(app: &SolveApp) -> bool {
 
 /// Is there something Copy would copy?
 pub fn something_to_copy(app: &SolveApp) -> bool {
-    if crate::grease_pencil::can_copy_strokes(app) {
+    if crate::brush_3d::can_copy_strokes(app) {
         return true;
     }
     if app.session.active_sketch.is_some() {
@@ -309,10 +309,10 @@ pub fn copy_design(app: &mut SolveApp) -> bool {
 
 /// Copy the selection: sketch geometry in a sketch, otherwise timeline features.
 pub fn copy(app: &mut SolveApp) -> bool {
-    if let Some(strokes) = crate::grease_pencil::copy_strokes(app) {
+    if let Some(strokes) = crate::brush_3d::copy_strokes(app) {
         clear_clipboard(app);
         app.copied_ink = strokes;
-        let text = app.tr("sketch.grease_pencil.clipboard").into();
+        let text = app.tr("sketch.brush_3d.clipboard").into();
         leave_text(app, text);
         return true;
     }
@@ -537,7 +537,7 @@ pub enum SketchPaste {
 pub fn paste_sketch(app: &mut SolveApp, at: Option<Pos2>, how: SketchPaste) -> bool {
     let Some(active) = app.session.active_sketch else { return false };
     if !app.copied_ink.is_empty() {
-        return crate::grease_pencil::paste_strokes(app, at, how == SketchPaste::InPlace);
+        return crate::brush_3d::paste_strokes(app, at, how == SketchPaste::InPlace);
     }
     // Another design copied sketch geometry last: it pastes here at the same sketch
     // coordinates, its dimensions keeping their values rather than that design's parameters.
@@ -582,7 +582,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
         return paste_sketch(app, at, if new_copy { SketchPaste::InPlace } else { SketchPaste::Menu });
     }
     if !app.copied_ink.is_empty() && into.is_none() {
-        return crate::grease_pencil::paste_strokes(app, at, false);
+        return crate::brush_3d::paste_strokes(app, at, false);
     }
     let into = into.unwrap_or_else(|| {
         let active = app.session.active_component;

@@ -168,15 +168,15 @@ fn a_sketch_curve_in_the_viewport_offers_the_sketch_menu() {
 }
 
 #[test]
-fn grease_pencil_from_the_context_menu_discards_an_untouched_empty_sketch() {
+fn brush_3d_from_the_context_menu_discards_an_untouched_empty_sketch() {
     let mut h = crate::scenario::Harness::new();
     let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     assert!(h.app.session.doc.feature(sketch).is_some(), "the scripted sketch is retained");
 
-    act(&mut h.app, &Target::Sketch { id: sketch }, "Grease Pencil");
+    act(&mut h.app, &Target::Sketch { id: sketch }, "3D Brush");
     assert_eq!(h.app.session.active_sketch, Some(sketch));
-    assert!(h.app.tool.as_ref().is_some_and(|tool| tool.cmd == crate::grease_pencil::COMMAND));
+    assert!(h.app.tool.as_ref().is_some_and(|tool| tool.cmd == crate::brush_3d::COMMAND));
     h.app.finish_sketch();
     h.settle();
 
@@ -1237,7 +1237,7 @@ fn mixed_delete_confirms_before_removing_unselected_sketch_geometry() {
     let part = app.run("component.create", json!({"name": "Part"})).unwrap()["component"].as_u64().unwrap();
     let sketch = app.run("sketch.create", json!({"plane": "XY", "name": "Marked sketch"})).unwrap()["sketch"].as_u64().unwrap();
     app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]})).unwrap();
-    let stroke = app.run("sketch.grease_pencil", json!({"points": [[0, 0, 3], [4, 5, 3]]})).unwrap()["curves"][0].clone();
+    let stroke = app.run("sketch.brush_3d", json!({"points": [[0, 0, 3], [4, 5, 3]]})).unwrap()["curves"][0].clone();
     assert!(stroke.is_string());
     app.run("sketch.finish", json!({})).unwrap();
     app.run("component.activate", json!({"component": "root"})).unwrap();
@@ -1261,7 +1261,7 @@ fn mixed_delete_confirms_before_removing_unselected_sketch_geometry() {
 fn deleting_the_last_ink_stroke_removes_the_empty_sketch_without_confirmation() {
     let mut app = SolveApp::new(Session::default(), Services::default());
     let sketch = app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
-    let stroke = app.run("sketch.grease_pencil", json!({"points": [[0, 0, 3], [4, 5, 3]]})).unwrap()["curves"][0].clone();
+    let stroke = app.run("sketch.brush_3d", json!({"points": [[0, 0, 3], [4, 5, 3]]})).unwrap()["curves"][0].clone();
     assert!(stroke.is_string());
     app.run("sketch.finish", json!({})).unwrap();
 

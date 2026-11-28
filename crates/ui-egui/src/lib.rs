@@ -26,6 +26,7 @@ pub mod browser_prompts;
 pub mod browser_search;
 #[cfg(test)]
 mod browser_search_tests;
+mod brush_3d;
 pub mod canvas;
 mod card_resize;
 pub mod cli_link;
@@ -108,7 +109,6 @@ pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
 pub mod gizmo;
 pub mod gpu;
-mod grease_pencil;
 pub mod help;
 pub use solidcraft_ui_kit::history_bar;
 mod history_folds;
@@ -2111,7 +2111,7 @@ impl SolveApp {
         };
         if let Ok(v) = &r {
             sheet_views::command_opened(self, id, v);
-            grease_pencil::forget_picks(self);
+            brush_3d::forget_picks(self);
             // A sketch id can be reused after undo or deletion. Its predecessor's view
             // must never become the starting camera of the newly created sketch.
             if id == "sketch.create"
@@ -2734,8 +2734,15 @@ impl SolveApp {
         // A tool can be started outside the frame's scope (a direct `start`, a shortcut in
         // `logic`): build its hint in the user's language, not the thread default.
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        if id == brush_3d::ERASE {
+            brush_3d::select_mode(self, brush_3d::Mode::Erase);
+            return;
+        }
+        if id == brush_3d::COMMAND && brush_3d::select_mode(self, brush_3d::Mode::Draw) {
+            return;
+        }
         self.viewport.edit_dimensions = None;
-        let id = if id == "solid.scale" && grease_pencil::has_stroke_selection(self) { grease_pencil::SCALE } else { id };
+        let id = if id == "solid.scale" && brush_3d::has_stroke_selection(self) { brush_3d::SCALE } else { id };
         if solidcraft_engine::panels::commands::is_command(id) {
             if let Err(why) = self.run(id, json!({})) {
                 self.set_status(why, true);
@@ -3446,8 +3453,8 @@ impl SolveApp {
             return;
         }
         if let Some(mut t) = tools::Tool::for_command(id) {
-            if id == grease_pencil::COMMAND && self.session.active_sketch.is_none() {
-                let name = self.session.doc.unique_name("SketchGP");
+            if id == brush_3d::COMMAND && self.session.active_sketch.is_none() {
+                let name = self.session.doc.unique_name("Brush");
                 if let Err(error) = self.run("sketch.create3d", json!({"name": name})) {
                     self.set_status(error, true);
                     self.restore_command_tab();
@@ -3455,7 +3462,7 @@ impl SolveApp {
                 }
                 self.session.mark_sketch_entered_by_person();
             }
-            if grease_pencil::is_tool(t.kind) {
+            if t.kind == tools::Kind::Brush3d {
                 let Some(sketch) = self.session.active_sketch else { return };
                 self.ink_sketches.insert(self.session.uid, sketch);
             }
@@ -3523,7 +3530,7 @@ impl SolveApp {
                 let _ = self.session.execute("select.clear", &json!({}));
             }
             if self.session.has_selection()
-                && (matches!(t.kind, tools::Kind::Draw(_)) || grease_pencil::is_tool(t.kind) || crate::sketch_tools::is_drawing_tool(id))
+                && (matches!(t.kind, tools::Kind::Draw(_) | tools::Kind::Brush3d) || crate::sketch_tools::is_drawing_tool(id))
             {
                 let _ = self.session.execute("select.clear", &json!({}));
             }

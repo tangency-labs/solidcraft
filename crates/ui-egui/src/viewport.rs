@@ -169,9 +169,9 @@ impl ViewScenes {
 
 #[derive(Default)]
 pub struct ViewportState {
-    pub(crate) ink_move: Option<crate::grease_pencil::Move>,
-    pub(crate) ink_pick: std::sync::Mutex<crate::grease_pencil::InkPickCache>,
-    pub(crate) ink_selected_paths: crate::grease_pencil::InkPickPaths,
+    pub(crate) ink_move: Option<crate::brush_3d::Move>,
+    pub(crate) ink_pick: std::sync::Mutex<crate::brush_3d::InkPickCache>,
+    pub(crate) ink_selected_paths: crate::brush_3d::InkPickPaths,
     /// Touchscreen gesture ownership and contacts for the shared camera handler.
     pub(crate) touch: crate::navigation::TouchNavigation,
     /// The faces the modelling kernel refuses that the window points at (a failed operation's
@@ -1303,7 +1303,7 @@ fn ground_grid_key(app: &SolveApp, proj: &Proj) -> (u8, [u64; 3], u64, u64, u64)
 fn selected_ink<'a>(app: &'a SolveApp, world: &'a solidcraft_engine::doc::ModelState) -> impl Iterator<Item = (u64, &'a str)> {
     app.session.selection.iter().filter_map(move |sel| {
         let (Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id }) = sel else { return None };
-        crate::grease_pencil::ink_wire(world, *sketch, id).map(|_| (*sketch, id.as_str()))
+        crate::brush_3d::ink_wire(world, *sketch, id).map(|_| (*sketch, id.as_str()))
     })
 }
 
@@ -1340,7 +1340,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     let mut h = std::collections::hash_map::DefaultHasher::new();
     model_key.hash(&mut h);
     app.viewport.ink_move.as_ref().map(|m| &m.strokes).hash(&mut h);
-    crate::grease_pencil::pending_erase(app).hash(&mut h);
+    crate::brush_3d::pending_erase(app).hash(&mut h);
     let st = crate::open_meshing::shown_world(app);
     for stroke in selected_ink(app, &st) {
         stroke.hash(&mut h);
@@ -1349,7 +1349,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
         sketch.hash(&mut h);
     }
     hovered_ink(app).map(|(sketch, id, frame)| (sketch, id, frame.map(|col| col.map(f64::to_bits)))).hash(&mut h);
-    if let Some(edit) = crate::grease_pencil::stroke_edit(app) {
+    if let Some(edit) = crate::brush_3d::stroke_edit(app) {
         edit.hash_preview(&mut h);
     }
     app.viewport.wireframe.generation().hash(&mut h);
@@ -3964,7 +3964,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     let selected_ink: std::collections::BTreeSet<_> = selected_ink(app, &st).collect();
     let hovered_ink = hovered_ink(app);
     let ink_highlight = ink_highlight(&tk);
-    let ink_edit = crate::grease_pencil::stroke_edit(app);
+    let ink_edit = crate::brush_3d::stroke_edit(app);
     for (sid, ss, failed, frames) in shown {
         let at = |m: &solidcraft_engine::doc::Mat, p: Vec3| solidcraft_engine::doc::apply_point(m, p).to_f32();
         let active = crate::sketch_view::active_sketch(app) == Some(sid);
@@ -3972,7 +3972,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         let sketch_selected = ink_sketches.contains(&sid);
         let ink_frames = ink_frames(&frames, sketch_selected);
         let moved = app.viewport.ink_move.as_ref().and_then(|drag| drag.strokes.get(&sid));
-        let erased = crate::grease_pencil::pending_erase(app).filter(|(sketch, _)| sid == *sketch).map(|(_, ids)| ids);
+        let erased = crate::brush_3d::pending_erase(app).filter(|(sketch, _)| sid == *sketch).map(|(_, ids)| ids);
         let ink = |scene: &mut GpuScene, halo: bool| {
             for wire in &ss.sketch.wires {
                 let Some(diameter) = wire.ink_diameter else { continue };
@@ -3983,7 +3983,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 let (diameter, ink) = preview.unwrap_or((diameter, wire.ink_color));
                 let selected = preview.is_none() && (sketch_selected || selected_ink.contains(&(sid, wire.id.as_str())));
                 let extra = if halo { SKETCH_HALO_WIDTH } else { 0.0 };
-                let width = crate::grease_pencil::render_width(proj, diameter, extra) * ppp;
+                let width = crate::brush_3d::render_width(proj, diameter, extra) * ppp;
                 for frame in ink_frames {
                     let lit = selected || hovered_ink == Some((sid, wire.id.as_str(), frame));
                     // Recolour the stroke itself. A wider pass at the same depth shows its caps.
@@ -3995,7 +3995,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                     } else if halo {
                         tk.sketch_halo
                     } else {
-                        crate::grease_pencil::ink_color(ink)
+                        crate::brush_3d::ink_color(ink)
                     };
                     let color = scene.color(c4(color));
                     scene.ink_path(wire.pts.iter().map(|&point| at(frame, point)), color, width);
@@ -5847,9 +5847,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     if !crate::render_workspace::active(app) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
         let visible = |point| visible(point, slack);
         if all {
-            let ink = crate::grease_pencil::nearby_inks(app, &st, proj, pos, 4.0, visible);
+            let ink = crate::brush_3d::nearby_inks(app, &st, proj, pos, 4.0, visible);
             hits.splice(before_curves..before_curves, ink);
-        } else if let Some(ink) = crate::grease_pencil::nearby_ink(app, &st, proj, pos, 4.0, None, visible) {
+        } else if let Some(ink) = crate::brush_3d::nearby_ink(app, &st, proj, pos, 4.0, None, visible) {
             hits.insert(before_curves, ink);
         }
     }
@@ -6961,7 +6961,7 @@ fn hit_candidate(app: &SolveApp, h: &Hit) -> Option<(Hit, Sel)> {
     match h {
         Hit::SketchCurve { sketch, id, .. }
             if crate::sketch_view::active_sketch(app) != Some(*sketch)
-                || crate::grease_pencil::ink_wire(&crate::open_meshing::shown_world(app), *sketch, id).is_some() =>
+                || crate::brush_3d::ink_wire(&crate::open_meshing::shown_world(app), *sketch, id).is_some() =>
         {
             Some((h.clone(), Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() }))
         }
@@ -7408,7 +7408,7 @@ pub(crate) fn hover_drawn(hover: &Option<Hit>) -> String {
 /// The body the current hover actually selects, after the active dialog's filter.
 fn hovered_body(app: &SolveApp) -> Option<String> {
     let hit = app.viewport.hover.as_ref()?;
-    if app.tool.is_some() || crate::grease_pencil::edit_picking(app) {
+    if app.tool.is_some() || crate::brush_3d::edit_picking(app) {
         return match hit {
             Hit::Face { body, .. } => brush_face_hover(app).then(|| body.clone()),
             _ => None,
@@ -7422,7 +7422,7 @@ fn hovered_body(app: &SolveApp) -> Option<String> {
 }
 
 fn brush_face_hover(app: &SolveApp) -> bool {
-    app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Freehand) || crate::grease_pencil::edit_picking(app)
+    (crate::brush_3d::active(app) && !crate::brush_3d::erasing(app)) || crate::brush_3d::edit_picking(app)
 }
 
 fn highlighted_cow(app: &SolveApp) -> std::borrow::Cow<'_, [Sel]> {
@@ -8661,9 +8661,9 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             for &frame in ink_frames(&frames, true) {
                 let transform = solidcraft_engine::doc::mat_mul(&frame, &drag.transform);
                 for id in ids {
-                    let Some(wire) = crate::grease_pencil::ink_wire(&st, sketch, id) else { continue };
+                    let Some(wire) = crate::brush_3d::ink_wire(&st, sketch, id) else { continue };
                     let Some(diameter) = wire.ink_diameter else { continue };
-                    let width = crate::grease_pencil::render_width(&proj, diameter, 0.0) * ppp;
+                    let width = crate::brush_3d::render_width(&proj, diameter, 0.0) * ppp;
                     feedback.ink_path(wire.pts.iter().map(|&point| solidcraft_engine::doc::apply_point(&transform, point).to_f32()), color, width);
                 }
             }
@@ -9400,8 +9400,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // An appearance swatch uses this frame's hover as its drop target.
     let swatch_released =
         ui.input(|i| i.pointer.any_released()) && egui::DragAndDrop::has_payload_of_type::<solidcraft_engine::doc::appearance::Look>(ui.ctx());
-    let freehand = app.tool.as_ref().is_some_and(|t| crate::grease_pencil::is_tool(t.kind));
-    let ink_color_pick = crate::grease_pencil::edit_picking(app);
+    let freehand = crate::brush_3d::active(app);
+    let ink_color_pick = crate::brush_3d::edit_picking(app);
     let brush_pointer = freehand || ink_color_pick;
     let picking_pivot = crate::snap_wake::pivot_face(app).is_some();
     if picking_pivot {
@@ -9441,13 +9441,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else {
             point
         };
-        let hit = crate::grease_pencil::depth_hover(app, &proj, point, ui.ctx());
-        hit.filter(|_| {
-            !primary_down
-                || ink_color_pick
-                || app.tool.as_ref().is_some_and(|tool| tool.brush.picking_color || tool.kind == crate::tools::Kind::InkErase)
-        })
-        .map(|h| (h, None))
+        let hit = crate::brush_3d::depth_hover(app, &proj, point, ui.ctx());
+        hit.filter(|_| !primary_down || ink_color_pick || crate::brush_3d::tracks_hover_during_drag(app)).map(|h| (h, None))
     } else {
         if app.tool.is_some() {
             tool_hover(app, &hits).map(|h| (h, None))
@@ -9484,7 +9479,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     list_hover(app);
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
     // Sample the current pointer before publishing the frame's sketch and highlight layers.
-    let ink_drag = crate::grease_pencil::move_input(
+    let ink_drag = crate::brush_3d::move_input(
         app,
         ui,
         &proj,
@@ -9681,7 +9676,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
 
     // ---- interaction ----
     if brush_pointer {
-        crate::grease_pencil::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
+        crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
     // Pencil mode: a finger double-tap on a planar face sketches on it (`pencil`).
     if let Some(p) = app.viewport.fingers.double_tap.take()
@@ -9958,7 +9953,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
                             select(app, sel.clone(), add, allow_toggle);
                             if let Some((hit, _)) = picked {
-                                crate::grease_pencil::remember_pick(app, &hit);
+                                crate::brush_3d::remember_pick(app, &hit);
                             }
                             crate::select_other::note_click(app, p, if add || pen_select { None } else { sel });
                         }
@@ -11467,7 +11462,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool) {
     let items = serde_json::to_value(&out).unwrap_or_default();
     if app.run("select.set", json!({"items": items, "add": add})).is_ok() {
         for (sketch, id, path) in ink_paths {
-            crate::grease_pencil::remember_ink_placement(app, sketch, &id, path);
+            crate::brush_3d::remember_ink_placement(app, sketch, &id, path);
         }
     }
 }
@@ -12733,10 +12728,7 @@ mod tests {
         let ids: Vec<_> = [0.0, 20.0, 25.0]
             .into_iter()
             .map(|z| {
-                h.app.run("sketch.grease_pencil", json!({"points":[[-15,0,z],[15,0,z]],"diameter":1})).unwrap()["curves"][0]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
+                h.app.run("sketch.brush_3d", json!({"points":[[-15,0,z],[15,0,z]],"diameter":1})).unwrap()["curves"][0].as_str().unwrap().to_owned()
             })
             .collect();
         h.app.run("sketch.finish", json!({})).unwrap();
@@ -12762,7 +12754,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let own = h.app.run("component.create", json!({"name":"Ink Part"})).unwrap()["occurrence"].as_u64().unwrap();
         let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
-        let ink = h.app.run("sketch.grease_pencil", json!({"points":[[0,0,0],[10,0,0]],"diameter":1})).unwrap();
+        let ink = h.app.run("sketch.brush_3d", json!({"points":[[0,0,0],[10,0,0]],"diameter":1})).unwrap();
         let id = ink["curves"][0].as_str().unwrap().to_owned();
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app.run("component.activate", json!({"component":0})).unwrap();
@@ -12784,14 +12776,14 @@ mod tests {
         assert!(h.app.session.selection.is_empty(), "a marquee cannot take the hidden source");
         box_select(&mut h.app, &proj, BoxSel::from_drag(screen(97.0, 3.0), screen(113.0, -3.0)), false);
         assert_eq!(h.app.session.selection, [Sel::ExternalSketchCurve { sketch, id }]);
-        assert_eq!(crate::grease_pencil::copy_strokes(&h.app).unwrap()[0].points, [[100.0, 0.0, 0.0], [110.0, 0.0, 0.0]]);
+        assert_eq!(crate::brush_3d::copy_strokes(&h.app).unwrap()[0].points, [[100.0, 0.0, 0.0], [110.0, 0.0, 0.0]]);
     }
 
     #[test]
     fn hovering_and_dragging_ink_use_the_stroke_in_the_active_sketch() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-        h.app.run("sketch.grease_pencil", json!({"points":[[-20,0,0],[20,0,0]]})).unwrap();
+        h.app.run("sketch.brush_3d", json!({"points":[[-20,0,0],[20,0,0]]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.call("ui.camera", json!({"target":[0,0,0],"distance":120}));
         let at = json!({"world":[7,0,0]});

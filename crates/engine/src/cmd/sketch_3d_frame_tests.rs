@@ -1885,7 +1885,7 @@ fn move_copy_moves_drawn_points_and_curves() {
 fn ink_scale_keeps_the_center_of_the_active_occurrence() {
     let (mut s, _, _, _) = second_frame();
     let sketch = s.active_sketch.unwrap();
-    let out = run(&mut s, "sketch.grease_pencil", json!({"points":[[17,32,45],[17,36,45]],"diameter":2}));
+    let out = run(&mut s, "sketch.brush_3d", json!({"points":[[17,32,45],[17,36,45]],"diameter":2}));
     let wire = out["curves"][0].as_str().unwrap();
     run(&mut s, "sketch.scale_ink", json!({"strokes":[{"sketch":sketch,"wire":wire}],"factor":2}));
     let world = s.world_state().unwrap();

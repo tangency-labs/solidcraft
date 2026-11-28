@@ -1,4 +1,4 @@
-//! Draw and edit Grease Pencil strokes stored in model sketches.
+//! Draw and edit 3D Brush strokes stored in model sketches.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,17 +14,17 @@ use crate::cmd::{CommandSpec, component};
 use crate::params::bad;
 use crate::schema::inspect::SketchTarget;
 use crate::schema::sketch_3d::{
-    Curves3dResult, EditInkParams, EraseInkParams, GreasePencilParams, InkEditResult, InkStroke, Move3dResult, MoveInkParams, PasteInkParams,
+    Brush3dParams, Curves3dResult, EditInkParams, EraseInkParams, InkEditResult, InkStroke, Move3dResult, MoveInkParams, PasteInkParams,
     PasteInkResult, ScaleInkParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("sketch.grease_pencil", "Grease Pencil", crate::checked!("sketch.grease_pencil", grease_pencil))
+    CommandSpec::new("sketch.brush_3d", "3D Brush", crate::checked!("sketch.brush_3d", brush_3d))
         .icon("spline")
-        .key("G")
-        .contract(&TypedContract::<GreasePencilParams>::new())
+        .key("W")
+        .contract(&TypedContract::<Brush3dParams>::new())
         .output(output_schema_for::<Curves3dResult>)
         .params("points: [[x,y,z]…] world fit points in mm; diameter?: brush diameter in mm (default 1); color?: sRGB bytes [r,g,b]; sketch?: id or name (default: active). Adds one freehand stroke and enables 3D Sketch."),
     CommandSpec::new("sketch.paste_ink", "Paste Strokes", crate::checked!("sketch.paste_ink", paste_ink))
@@ -32,9 +32,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<PasteInkParams>::new())
         .output(output_schema_for::<PasteInkResult>)
         .params("strokes: [{points: world fit points in mm, diameter: width in mm, color?: sRGB bytes}]; sketch?: target (default: active sketch, or a new sketch). Pastes and selects the strokes in one undo step."),
-    CommandSpec::new("sketch.erase_ink", "Grease Eraser", crate::checked!("sketch.erase_ink", erase_ink))
-        .icon("delete")
-        .key("Shift+G")
+    CommandSpec::new("sketch.erase_ink", "Erase Stroke", crate::checked!("sketch.erase_ink", erase_ink))
+        .icon("eraser")
+        .key("Shift+W")
         .contract(&TypedContract::<EraseInkParams>::new())
         .output(output_schema_for::<InkEditResult>)
         .params("strokes: [{sketch: id or name, wire: stroke id}]. Erases the strokes in one undo step."),
@@ -43,7 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<EditInkParams>::new())
         .output(output_schema_for::<InkEditResult>)
         .params("strokes: [{sketch: id or name, wire: stroke id}], diameter?: width in mm, color?: sRGB bytes [r,g,b]. Give at least one style change."),
-    CommandSpec::new("sketch.move_ink", "Move Grease Pencil Stroke", crate::checked!("sketch.move_ink", move_ink))
+    CommandSpec::new("sketch.move_ink", "Move Brush Stroke", crate::checked!("sketch.move_ink", move_ink))
         .icon("sketch_move")
         .contract(&TypedContract::<MoveInkParams>::new())
         .output(output_schema_for::<Move3dResult>)
@@ -55,8 +55,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("strokes: [{sketch: id or name, wire: stroke id}], factor: 0.01 to 100. Uniformly scales strokes and their thickness around the selection center in one undo step."),
 ];
 
-fn grease_pencil(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.grease_pencil";
+fn brush_3d(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.brush_3d";
     let color = p
         .get("color")
         .filter(|value| !value.is_null())
@@ -124,7 +124,7 @@ fn paste_ink(s: &mut Session, p: &Value) -> Result<Value> {
         let plane = solidcraft_doc::PlaneRef::Origin { name: "XY".into() };
         let component = s.active_component;
         let feature = solidcraft_doc::FeatureKind::Sketch { plane, sketch };
-        let name = s.doc.unique_name("SketchGP");
+        let name = s.doc.unique_name("Brush");
         let id = s.doc_mut().add_feature(feature, Some(&name))?;
         if let Some(feature) = s.doc_mut().feature_mut(id) {
             feature.component = component;
@@ -174,7 +174,7 @@ fn stroke_groups(s: &Session, strokes: Vec<InkStroke>, cmd: &str) -> Result<BTre
         let sketch = sketch_store::target(s, &json!({"sketch": target}), cmd)?;
         let sk = sketch_store::read(&s.doc, sketch)?;
         if !sk.wire_index(&wire).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.ink_diameter.is_some()) {
-            return Err(bad(cmd, format!("`{wire}` is not a Grease Pencil stroke in that sketch")));
+            return Err(bad(cmd, format!("`{wire}` is not a brush stroke in that sketch")));
         }
         groups.entry(sketch).or_default().insert(wire);
     }

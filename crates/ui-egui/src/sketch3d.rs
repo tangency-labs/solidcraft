@@ -530,7 +530,7 @@ pub fn drag_end() {
 
 /// Draw the drawn 3D points (the selected one in the accent colour).
 pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    if app.session.active_sketch.is_none() || app.tool.as_ref().is_some_and(|t| crate::grease_pencil::is_tool(t.kind)) {
+    if app.session.active_sketch.is_none() || crate::brush_3d::active(app) {
         return;
     }
     // Drawn straight onto the view: its side's colours (#4146).

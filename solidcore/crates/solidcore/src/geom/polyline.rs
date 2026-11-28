@@ -107,7 +107,10 @@ mod tests {
     fn circle(r: f64, n: usize) -> Vec<Vec3> {
         (0..=n)
             .map(|i| std::f64::consts::TAU * (i % n) as f64 / n as f64)
-            .map(|a| v(r * a.cos(), r * a.sin(), 0.0))
+            .map(|a| {
+                let (sin, cos) = crate::math::det::sin_cos(a);
+                v(r * cos, r * sin, 0.0)
+            })
             .collect()
     }
 

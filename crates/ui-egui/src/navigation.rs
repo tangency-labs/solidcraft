@@ -1136,7 +1136,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         let joint_handle = |p| crate::joint_handles::owns_pointer(app, &proj, p);
         if !joint_handle(p)
             && !(inside && hover.is_some_and(joint_handle))
-            && (crate::grease_pencil::can_rotate_at(app, &proj, p)
+            && (crate::brush_3d::can_rotate_at(app, &proj, p)
                 || (crate::sketch_view::active_sketch(app).is_none() && crate::occurrence_drag::can_rotate_at(app, &proj, p)))
         {
             app.viewport.primary_nav = None;

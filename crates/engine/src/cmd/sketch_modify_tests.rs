@@ -5967,7 +5967,7 @@ fn move_copy_joins_ordinary_drawn_ends_without_joining_ink() {
     let mut s = new_sketch();
     run(&mut s, "sketch.options", json!({"sketch_3d":true}));
     let line = ids(&run(&mut s, "sketch.line3d", json!({"points":[[0,0,3],[10,0,3]]}))["curves"])[0].clone();
-    let ink = ids(&run(&mut s, "sketch.grease_pencil", json!({"points":[[10,0,3],[20,0,3]],"diameter":2}))["curves"])[0].clone();
+    let ink = ids(&run(&mut s, "sketch.brush_3d", json!({"points":[[10,0,3],[20,0,3]],"diameter":2}))["curves"])[0].clone();
     let ink_copy = ids(&run(&mut s, "sketch.move", json!({"entities":[ink],"translate":[-20,0],"copy":true}))["curves"])[0].clone();
     let sketch = s.active_sketch.unwrap();
     assert!(s.doc.sketch(sketch).unwrap().wire_constraints.is_empty());

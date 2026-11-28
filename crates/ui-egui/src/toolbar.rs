@@ -3233,7 +3233,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     && app.tool.is_none()
                     && app.dialog.is_none()
                     && let Some(sketch) = crate::workspace::focused_sketch(app)
-                    && (again || (app.preferences.escape_twice_finishes_sketch && crate::grease_pencil::editing(app)))
+                    && (again || (app.preferences.escape_twice_finishes_sketch && crate::brush_3d::editing(app)))
                 {
                     app.last_escape = None;
                     // A sketch left blank is taken away instead, in one undo step, so no empty
@@ -7199,7 +7199,7 @@ mod fill_width_tests {
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":1600,"height":900}));
         crate::toolbar_custom::remove(&mut h.app, "MODEL", "sketch.create");
-        crate::toolbar_custom::remove(&mut h.app, "MODEL", "sketch.grease_pencil");
+        crate::toolbar_custom::remove(&mut h.app, "MODEL", "sketch.brush_3d");
         assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "sketch.create").is_none());
         h.frames(3);
         assert!(crate::scenario::handle_at("button:sketch.create").is_none(), "New Sketch is no longer a full button");

@@ -195,56 +195,77 @@ fn a_sketch_modify_key_outside_a_sketch_opens_no_sketch() {
 }
 
 #[test]
-fn g_starts_grease_pencil_in_model_only_when_enabled() {
+fn brush_3d_shortcuts_start_draw_and_switch_modes_in_the_same_tool() {
     let mut h = Harness::new();
-    let grease = crate::grease_pencil::COMMAND;
-    assert_eq!(crate::keymap::command_for(&h.app, "G"), None);
-    assert_eq!(crate::keymap::display_for(&h.app, grease), None);
-    press(&mut h, "G");
-    assert!(h.app.dialog.is_none() && h.app.session.active_sketch.is_none() && tool(&h).is_none());
+    let brush = crate::brush_3d::COMMAND;
+    let erase = crate::brush_3d::ERASE;
+    assert_eq!(crate::keymap::display_for(&h.app, brush).as_deref(), Some("W"));
+    assert_eq!(crate::keymap::display_for(&h.app, erase).as_deref(), Some("Shift+W"));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert!(h.app.session.active_sketch.is_none() && tool(&h).is_none());
 
-    assert_eq!(h.call("ui.prefs", json!({"model_g_starts_grease_pencil":true}))["ok"], true);
-    assert_eq!(crate::keymap::command_for(&h.app, "G"), Some(grease));
-    assert_eq!(crate::keymap::display_for(&h.app, grease).as_deref(), Some("G"));
-    press(&mut h, "G");
-    assert_eq!(tool(&h), Some(grease));
-}
-
-#[test]
-fn g_resumes_grease_pencil_in_an_ink_sketch_and_runs_transform_in_an_ordinary_sketch() {
-    let mut h = Harness::new();
-    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-    h.settle();
+    press(&mut h, "W");
+    let sketch = h.app.session.active_sketch.unwrap();
+    assert_eq!(tool(&h), Some(brush));
+    assert!(!crate::brush_3d::erasing(&h.app));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert_eq!(tool(&h), Some(brush));
+    assert!(crate::brush_3d::erasing(&h.app));
+    press(&mut h, "W");
+    assert_eq!(h.app.session.active_sketch, Some(sketch));
+    assert_eq!(tool(&h), Some(brush));
+    assert!(!crate::brush_3d::erasing(&h.app));
     assert_eq!(crate::keymap::command_for(&h.app, "G"), Some("sketch.transform"));
-    h.app.run("sketch.grease_pencil", json!({"points":[[0,0,0],[4,5,0]]})).unwrap();
-    h.settle();
-    assert_eq!(crate::keymap::command_for(&h.app, "G"), Some(crate::grease_pencil::COMMAND));
-    press(&mut h, "G");
-    assert_eq!(tool(&h), Some(crate::grease_pencil::COMMAND));
 }
 
 #[test]
-fn a_saved_grease_pencil_key_works_in_model_without_the_g_preference() {
+fn brush_3d_shortcuts_can_be_rebound_and_survive_loading_preferences() {
     let mut h = Harness::new();
-    let grease = crate::grease_pencil::COMMAND;
-    // Explicitly saving even the registered chord is an opt-in to the command.
-    h.app.keymap.custom.insert(grease.to_owned(), vec!["G".into()]);
+    let brush = crate::brush_3d::COMMAND;
+    let erase = crate::brush_3d::ERASE;
+    crate::keymap::bind(&mut h.app, brush, "Shift+B", false).unwrap();
+    crate::keymap::bind(&mut h.app, erase, "Shift+D", false).unwrap();
     let saved = h.app.prefs();
     let mut h = Harness::new();
     h.app.load_prefs(&saved);
-    assert!(!h.app.preferences.model_g_starts_grease_pencil);
-    press(&mut h, "G");
-    assert_eq!(tool(&h), Some(grease));
+    press(&mut h, "W");
+    assert!(tool(&h).is_none());
+    h.step(&json!({"key": "B", "shift": true})).unwrap();
+    assert_eq!(tool(&h), Some(brush));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert!(!crate::brush_3d::erasing(&h.app));
+    h.step(&json!({"key": "D", "shift": true})).unwrap();
+    assert!(crate::brush_3d::erasing(&h.app));
 }
 
 #[test]
-fn grease_pencil_escape_respects_the_finish_sketch_preference() {
+fn brush_3d_shift_w_leaves_onshape_revolve_in_model() {
+    let mut h = Harness::new();
+    h.app.preferences.keyboard_profile = "onshape".into();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [20, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+
+    press(&mut h, "W");
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert!(crate::brush_3d::erasing(&h.app));
+    assert_eq!(tool(&h), Some(crate::brush_3d::COMMAND));
+    h.app.start("sketch.finish");
+    h.settle();
+    assert_eq!(crate::keymap::command_for(&h.app, "Shift+W"), Some("solid.revolve"));
+    h.step(&json!({"key": "W", "shift": true})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().and_then(|dialog| dialog.command()), Some("solid.revolve"));
+}
+
+#[test]
+fn brush_3d_escape_respects_the_finish_sketch_preference() {
     let mut h = Harness::new();
     let pasted = h.app.run("sketch.paste_ink", json!({"strokes":[{"points":[[0,0,0],[1,0,0]],"diameter":1,"color":[0,0,0]}]})).unwrap();
     let sketch = pasted["sketch"].as_u64().unwrap();
     h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
     h.settle();
-    assert!(crate::grease_pencil::editing(&h.app));
+    assert!(crate::brush_3d::editing(&h.app));
     h.app.preferences.escape_twice_finishes_sketch = false;
     press(&mut h, "Escape");
     press(&mut h, "Escape");

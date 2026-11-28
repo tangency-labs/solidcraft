@@ -401,12 +401,10 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     if !editing(app) {
         return image_tool_presentation(app);
     }
-    if let Some(tool) = app.tool.as_ref().filter(|t| crate::grease_pencil::is_tool(t.kind)) {
-        let (title, icon) =
-            if tool.kind == crate::tools::Kind::InkErase { ("cmd.sketch.erase_ink", "delete") } else { ("cmd.sketch.grease_pencil", "spline") };
+    if crate::brush_3d::active(app) {
         return Some(crate::panel_runtime::PanelPresentation {
-            title: app.tr(title).into(),
-            icon: icon.into(),
+            title: app.tr("cmd.sketch.brush_3d").into(),
+            icon: "spline".into(),
             status: None,
             attention: false,
             actions: Vec::new(),
@@ -443,26 +441,18 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         return;
     }
-    let width_range = crate::grease_pencil::width_range(app);
-    if let Some(tool) = app.tool.as_mut().filter(|t| t.kind == crate::tools::Kind::Freehand) {
+    if crate::brush_3d::active(app) {
+        let width_range = crate::brush_3d::width_range(app);
         let done = crate::ui_kit::scope(ui, |ui| {
             let top = ui.cursor().top();
-            crate::grease_pencil::width_slider(ui, &mut app.ink_diameter, width_range);
-            if let Some(color) = crate::grease_pencil::color_picker(ui, app.ink_color, &mut tool.brush.picking_color) {
-                app.ink_color = Some(color);
-            }
-            let done = crate::ui_kit::button(ui, solidcraft_ui_text::tr("sketch.grease_pencil.done"), crate::ui_kit::Button::Primary);
+            crate::brush_3d::width_slider(ui, &mut app.ink_diameter, width_range);
+            crate::brush_3d::palette(app, ui);
+            let done = crate::ui_kit::button(ui, solidcraft_ui_text::tr("sketch.brush_3d.done"), crate::ui_kit::Button::Primary);
             crate::panel_runtime::register_content_focus(ui.ctx(), &done);
             crate::panel_runtime::report_content_extent(ui, top, done.rect.bottom() - top, false);
             done.clicked()
         });
         if done {
-            crate::tools::finish(app);
-        }
-        return;
-    }
-    if app.tool.as_ref().is_some_and(|tool| tool.kind == crate::tools::Kind::InkErase) {
-        if crate::ui_kit::button(ui, solidcraft_ui_text::tr("sketch.grease_pencil.done"), crate::ui_kit::Button::Primary).clicked() {
             crate::tools::finish(app);
         }
         return;

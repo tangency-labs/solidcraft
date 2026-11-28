@@ -761,15 +761,12 @@ Two Sides has an independent distance for each side. Disconnected selected curve
 all offset. Breaking an association retains its current geometry and removes that association's
 driver. Older offsets retain their saved fixed distances.
 
-## Grease Pencil
+## 3D Brush
 
-Use **Grease Pencil** in the Model or Sketch toolbar to sketch ideas and annotations in 3D.
-To start it with **G** in Model, enable Preferences › Sketch › Opening and closing ›
-**G starts Grease Pencil in Model**. With SolidCraft's shortcuts, **G** resumes drawing in an
-active Grease Pencil sketch and starts **Transform** in an ordinary sketch. When no sketch is
-open, SolidCraft creates the next available sketch named `SketchGP1`, `SketchGP2`, and so on.
-To continue a sketch, right-click its Browser row or one of its strokes and choose **Grease Pencil**.
-The view stays where it is.
+Use **3D Brush** in the Model or Sketch toolbar, or press **W**, to sketch ideas and annotations
+in 3D. When no sketch is open, SolidCraft creates the next available sketch named `Brush1`,
+`Brush2`, and so on. To continue a sketch, right-click its Browser row or one of its strokes
+and choose **3D Brush**. The view stays where it is.
 
 Drag in the viewport to draw. The stroke follows the pointer on a plane facing the camera.
 Hover over a body or an earlier stroke to highlight it and set the plane through that point.
@@ -780,13 +777,16 @@ other geometry in orthographic and perspective views.
 
 Choose white, black, red, yellow, green, or blue. Open **Custom color** to use the color wheel
 or paste a hex color. Use **Sample color and width** to pick both from a stroke or pick a body's
-color. The brush keeps its color and width when you leave and start Grease Pencil again. The
+color. The brush keeps its color and width when you leave and start 3D Brush again. The
 width slider adjusts its range to the current zoom.
 
-Press **Esc** to leave drawing and keep the sketch open. Press **G** to draw again or
-**Shift+G** to switch to the eraser. Click or drag over a stroke to erase it. Removing the last
-stroke deletes the sketch if it contains nothing else. Press **Esc** to leave the eraser.
-Press **Esc** again to finish the sketch when **Double Esc finishes the sketch** is enabled.
+With **3D Brush** active, click the **Erase Stroke** icon next to the colors or press
+**Shift+W**. Click or drag over strokes to erase them. One gesture is one undo step. Press
+**W** or choose a color to return to drawing. Removing the last stroke deletes the sketch if
+it contains nothing else. Both shortcuts can be changed in **File › Keyboard Shortcuts**.
+
+Press **Esc** to leave 3D Brush and keep the sketch open. Press **Esc** again to finish the sketch
+when **Double Esc finishes the sketch** is enabled.
 
 Click a stroke to select it, **Shift**-click to add strokes, or drag a selection box.
 A selected sketch in the Browser selects all its strokes as a group. Selected strokes turn dark
@@ -799,6 +799,6 @@ change gives every selected stroke the same diameter. Use **Scale** to resize th
 uniformly about its center, including the stroke diameters. Use Copy and Paste on one or more
 selected strokes to place a copy near the cursor, with the same widths, colors, and spacing.
 Use **Paste in Place** to keep their original position. Paste into an open sketch or let
-SolidCraft create a new Grease Pencil sketch.
+SolidCraft create a new 3D Brush sketch.
 
 Strokes and their styling are saved with the design. Undo and Redo work for stroke changes.

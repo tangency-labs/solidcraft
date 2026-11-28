@@ -1,4 +1,4 @@
-//! Grease Pencil stores stroke diameter in millimetres. Ordinary sketch curves have
+//! 3D Brush stores stroke diameter in millimetres. Ordinary sketch curves have
 //! no diameter. Preserve diameters from the standalone patch and convert its earlier
 //! screen widths at eight points per millimetre. Older releases warn and retain
 //! unknown fields.

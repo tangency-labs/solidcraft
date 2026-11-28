@@ -44,6 +44,14 @@ column for each step.
 - **Elsewhere:** multi-track timeline.
 - **For translators:** not a 2D sketch. Keep "2D" as written.
 
+### 3D Brush
+
+A tool for drawing and erasing freehand strokes in the 3D view.
+
+- **In SolidCraft:** `sketch.brush_3d` starts the tool or adds a stroke by command.
+  `sketch.erase_ink` erases strokes by command.
+- **For translators:** a sketching tool for ideas and annotations.
+
 ### abbe number
 
 Number measuring optical dispersion as `(nd - 1) / (nF - nC)` at the Fraunhofer d, F and C wavelengths.
@@ -459,13 +467,6 @@ makes is a *group*.
 Radius of the surface neighbourhood used to estimate illumination from nearby photon hits.
 
 - **In SolidCraft:** Caustics `radius_mm`; smaller values preserve sharper details and require more photons to reduce noise.
-
-### Grease Pencil
-
-A tool for drawing freehand strokes in the 3D view.
-
-- **In SolidCraft:** `sketch.grease_pencil` starts the tool or adds a stroke by command.
-- **For translators:** a sketching tool for ideas and annotations.
 
 ### group
 

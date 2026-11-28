@@ -89,7 +89,7 @@ pub struct Spline3dParams {
 /// Add one freehand stroke as a 3D spline, enabling 3D Sketch on the target. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
-pub struct GreasePencilParams {
+pub struct Brush3dParams {
     /// The sampled world points [x, y, z] in mm, 2 to 500.
     #[serde(default, deserialize_with = "some")]
     #[schemars(with = "DrawnPoints")]
@@ -131,7 +131,7 @@ pub struct PasteInkResult {
     pub strokes: Vec<String>,
 }
 
-/// Move or rotate one or more finished Grease Pencil strokes in world coordinates.
+/// Move or rotate one or more finished 3D Brush strokes in world coordinates.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MoveInkParams {

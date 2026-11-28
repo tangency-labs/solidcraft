@@ -271,7 +271,7 @@ pub struct MenuState {
     /// The model line under the cursor when the sheet's menu opened: its view and the body that
     /// drew it, which Hide in This View leaves out of that view (#22107).
     pub drawing_line: Option<(u64, solidcraft_engine::drawing_view::Shown)>,
-    /// The sketch of the Grease Pencil stroke under the right-click.
+    /// The sketch of the 3D Brush stroke under the right-click.
     ink_sketch: Option<u64>,
     /// Where the viewport menu opened and the keys held at that click (Select Other adds with
     /// them).
@@ -1103,7 +1103,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     let sketch = app.menu.ink_sketch.or_else(|| sel_sketch(app));
-    if (app.session.active_sketch.is_some() || sketch.is_none()) && crate::grease_pencil::has_stroke_selection(app) {
+    if (app.session.active_sketch.is_some() || sketch.is_none()) && crate::brush_3d::has_stroke_selection(app) {
         let direct = sel.iter().all(|s| matches!(s, Sel::ExternalSketchCurve { .. }));
         if direct {
             v.push(act("ui.copy", "Copy", "copy").key("Ctrl+C"));
@@ -1420,11 +1420,11 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
 }
 
 fn ink_item(app: &SolveApp, sketch: u64) -> Item {
-    act("ui.enterGreasePencil", app.tr("cmd.sketch.grease_pencil"), "spline").with(json!({"sketch": sketch}))
+    act("ui.enterBrush3d", app.tr("cmd.sketch.brush_3d"), "spline").with(json!({"sketch": sketch}))
 }
 
 fn stroke_edit_items(app: &SolveApp) -> [Item; 2] {
-    [cmd(app, crate::grease_pencil::EDIT, "Edit Stroke"), cmd(app, crate::grease_pencil::SCALE, "Scale Strokes")]
+    [cmd(app, crate::brush_3d::EDIT, "Edit Stroke"), cmd(app, crate::brush_3d::SCALE, "Scale Strokes")]
 }
 
 fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
@@ -1456,7 +1456,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
     // entries (Extrude, Replace, Export, Look At, the Show/Hide toggles) act on this sketch.
     let rule = crate::timeline::menu_rule(app, id);
     let find = if rule.many { json!({ "feature": id, "features": targets }) } else { json!({ "feature": id }) };
-    let ink = (in_viewport || app.session.selection.contains(&Sel::Feature { id })) && crate::grease_pencil::has_stroke_selection(app);
+    let ink = (in_viewport || app.session.selection.contains(&Sel::Feature { id })) && crate::brush_3d::has_stroke_selection(app);
     let direct = ink && in_viewport && app.session.selection.iter().all(|sel| matches!(sel, Sel::ExternalSketchCurve { .. }));
     // Right-clicking a stroke can reopen its sketch even when other sketches are selected.
     let draw = if in_viewport && app.menu.ink_sketch == Some(id) { ink_item(app, id) } else { rule.one(ink_item(app, id)) };
@@ -2781,11 +2781,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.edit_sketch(id);
             }
         }
-        "ui.enterGreasePencil" => {
+        "ui.enterBrush3d" => {
             if let Some(id) = id_of(&p, "sketch") {
                 app.open_sketch(id, None, None, false);
                 if app.session.active_sketch == Some(id) {
-                    app.start(crate::grease_pencil::COMMAND);
+                    app.start(crate::brush_3d::COMMAND);
                 }
             }
         }
@@ -3454,7 +3454,7 @@ fn pick_body(sel: &Sel) -> Option<&str> {
 /// the selection alone (#5849).
 fn in_selection(app: &SolveApp, sel: &Sel) -> bool {
     context_target_selected(&app.session.selection, sel)
-        || crate::grease_pencil::selected_by_sketch(app, sel)
+        || crate::brush_3d::selected_by_sketch(app, sel)
         || pick_body(sel).is_some_and(|body| crate::selection::holds_body(&app.session, body))
 }
 
@@ -3507,7 +3507,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         Some(Sel::Axis { name }) => Some(name.clone()),
         _ => None,
     };
-    app.menu.ink_sketch = under.as_ref().and_then(|sel| crate::grease_pencil::stroke_sketch(app, sel));
+    app.menu.ink_sketch = under.as_ref().and_then(|sel| crate::brush_3d::stroke_sketch(app, sel));
     crate::select_other::close(app);
     if let Some(sel) = crate::viewport::sketch_constraint_at(app, at, app.viewport.hover.as_ref()) {
         select_under(app, at, before, sel);
@@ -3522,7 +3522,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         if takes {
             select_under(app, at, before, sel);
             if let Some(hit) = hit {
-                crate::grease_pencil::remember_pick(app, &hit);
+                crate::brush_3d::remember_pick(app, &hit);
             }
         }
     }
@@ -3549,7 +3549,7 @@ struct MenuSelection {
     at: Pos2,
     before: Vec<Sel>,
     made: Vec<Sel>,
-    ink_paths: crate::grease_pencil::InkPickPaths,
+    ink_paths: crate::brush_3d::InkPickPaths,
 }
 
 /// [`open`] in the Drawing workspace: `under` is what the sheet page found under the pointer, or
