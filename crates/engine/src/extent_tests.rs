@@ -1788,3 +1788,132 @@ fn a_pattern_of_a_cut_that_splits_its_to_face_ends_each_copy_on_it() {
     assert!((one - 69.638637155).abs() < 1e-6, "one cut removes {one}");
     assert!((all - 4.0 * one).abs() < 1e-6, "four copies remove {all}, one cut {one}");
 }
+
+// `extend_to_face`: a To pick on an edge between faces.
+
+/// A sketch "P" on the plane z = `z` with one rectangle.
+fn rectangle_at(s: &mut Session, z: f64, p0: [f64; 2], p1: [f64; 2]) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "P"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    run(s, "sketch.finish", json!({}));
+}
+
+fn volume(s: &mut Session, name: &str) -> f64 {
+    body(s, name)["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+}
+
+fn near(got: f64, want: f64, what: &str) {
+    assert!((got - want).abs() < 1e-6 * want.abs().max(1.0), "{what}: {got}, want {want}");
+}
+
+/// The integral of `f` over the rectangle `x` by `y` by Simpson's rule on `n` by `n` intervals (even).
+fn simpson(f: impl Fn(f64, f64) -> f64, x: [f64; 2], y: [f64; 2], n: usize) -> f64 {
+    let weight = |i: usize| {
+        if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        }
+    };
+    let (hx, hy) = ((x[1] - x[0]) / n as f64, (y[1] - y[0]) / n as f64);
+    let mut sum = 0.0;
+    for i in 0..=n {
+        for j in 0..=n {
+            sum += weight(i) * weight(j) * f(x[0] + hx * i as f64, y[0] + hy * j as f64);
+        }
+    }
+    sum * hx * hy / 9.0
+}
+
+/// A body turned about Z from `outline` ((r, z) corners, closed).
+fn turned(s: &mut Session, name: &str, outline: &[[f64; 2]]) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": format!("{name} outline")}));
+    let points: Vec<_> = outline.iter().chain(outline.first()).collect();
+    run(s, "sketch.line", json!({"points": points}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.revolve", json!({"sketch": format!("{name} outline"), "axis": "Z", "body_name": name}));
+}
+
+fn roof(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Roof"}));
+    run(s, "sketch.line", json!({"points": [[-10, 5], [0, 15], [10, 5], [10, 0], [-10, 0]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Roof", "distance": 40, "direction": "symmetric", "body_name": "Roof"}));
+}
+
+/// A turned part with a conical bore (the cone z = 2 - r from r 2 to 6) that meets a wall r = 6 running
+/// along the extrusion, under a post x 3 to 5, y -0.5 to 0.5 from z = 10: picked on the edge where the cone
+/// meets the wall (the pick snaps onto the wall), the cone is the one face of the two that can end the cut, so
+/// the post ends on it: the integral of 10 - (2 - r) over the profile (Simpson's rule). Without the option
+/// the plain To ends where it does, so only the extended pick is asserted.
+#[test]
+fn extend_to_face_on_the_edge_of_a_wall_along_the_extrusion_takes_the_face_that_ends_the_cut() {
+    let want = simpson(|x, y| 8.0 + (x * x + y * y).sqrt(), [3.0, 5.0], [-0.5, 0.5], 100);
+    for to in [[6.0, 0.0, -4.0], [-6.0, 0.0, -4.0]] {
+        let mut s = Session::default();
+        turned(&mut s, "Part", &[[0.0, -10.0], [10.0, -10.0], [10.0, 0.0], [2.0, 0.0], [6.0, -4.0], [6.0, -8.0], [0.0, -8.0]]);
+        let x = 4.0f64.copysign(to[0]);
+        rectangle_at(&mut s, 10.0, [x - 1.0, -0.5], [x + 1.0, 0.5]);
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "exact_regions": true, "to": to, "body_name": "Tool", "extend_to_face": true}));
+        near(volume(&mut s, "Tool"), want, &format!("{to:?}"));
+    }
+}
+
+/// A To pick on the edge between a rod's end face and its wall, which runs along the extrusion, ends on the
+/// end face with the option and without: a circle of radius 1 from z = 10 down to the end z = 8 is pi * 2.
+#[test]
+fn extend_to_face_on_a_rods_end_edge_ends_on_the_end_face() {
+    for extend in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": "Z", "radius": 5, "height": 8, "body_name": "Rod"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "P"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [5, 0, 8], "body_name": "Tool", "extend_to_face": extend}));
+        near(volume(&mut s, "Tool"), 2.0 * PI, &format!("edge pick, extend {extend}"));
+    }
+}
+
+/// A block 20 x 20 x 10 with a thin groove (|x| < 0.05, through y, floor z = 7) under a post 4 x 4 from z = 30:
+/// a pick on the groove's floor edge ends on the floor's plane, 16 * (30 - 7). A pick on the wall above it
+/// ends on the floor or is refused by the option's name, never ended at its own height.
+#[test]
+fn extend_to_face_on_a_thin_grooves_floor_edge_ends_on_the_floor() {
+    let post = |to: [f64; 3]| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"corner": [-0.05, -10, 7], "length": 0.1, "width": 20, "height": 3, "operation": "cut"}));
+        rectangle_at(&mut s, 30.0, [-2.0, -2.0], [2.0, 2.0]);
+        let r = s.execute("solid.extrude", &json!({"sketch": "P", "to": to, "body_name": "Post", "extend_to_face": true}));
+        (s, r)
+    };
+    let (mut s, r) = post([0.05, 0.0, 7.0]);
+    r.expect("the floor edge");
+    near(volume(&mut s, "Post"), 16.0 * 23.0, "the floor edge");
+    for to in [[0.05, 0.0, 7.02], [0.05, 0.0, 8.5]] {
+        let (mut s, r) = post(to);
+        match r {
+            Ok(_) => near(volume(&mut s, "Post"), 16.0 * 23.0, &format!("{to:?}")),
+            Err(e) => assert!(e.to_string().contains("extended"), "{to:?}: {e}"),
+        }
+    }
+}
+
+/// A roof ridge, where two slopes both can end the cut, has no one face to take: the pick keeps its own level
+/// (the post ends at the ridge, 16 * 15), not refused. A pick inside a slope ends on the slope: over x 4 to 6,
+/// y -2 to 2 the post ends on z = 15 - x, 4 * the integral of 15 + x over 4 to 6 = 4 * 40.
+#[test]
+fn extend_to_face_on_a_ridge_edge_is_not_taken_for_either_slope() {
+    let mut s = Session::default();
+    roof(&mut s);
+    rectangle_at(&mut s, 30.0, [-2.0, -2.0], [2.0, 2.0]);
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [0, 0, 15], "body_name": "Post", "extend_to_face": true}));
+    near(volume(&mut s, "Post"), 240.0, "the ridge");
+    let mut s2 = Session::default();
+    roof(&mut s2);
+    rectangle_at(&mut s2, 30.0, [4.0, -2.0], [6.0, 2.0]);
+    run(&mut s2, "solid.extrude", json!({"sketch": "P", "to": [5, 0, 10], "body_name": "Post", "extend_to_face": true}));
+    near(volume(&mut s2, "Post"), 160.0, "a slope pick");
+}
