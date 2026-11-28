@@ -1103,7 +1103,10 @@ pub struct SolveApp {
     /// the GPU path tracer stay off whatever the saved settings say, and the view says so in one
     /// line with a Try full graphics button ([`safe_graphics`]).
     pub safe_graphics: bool,
-    /// The safe graphics line was closed for this launch.
+    /// The desktop host's graphics start-up test failed (now or as kept), so this launch draws on
+    /// the software renderer; the view says so with Try again ([`safe_graphics`]).
+    pub graphics_probe_failed: bool,
+    /// The safe graphics line (or the start-up test's) was closed for this launch.
     pub safe_graphics_dismissed: bool,
     /// Try full graphics was clicked: the next start uses full graphics (the line offers a restart).
     pub safe_graphics_full_next: bool,
@@ -1423,6 +1426,7 @@ impl SolveApp {
             header: toolbar::HeaderLayout::DESKTOP,
             cpu_meshing: false,
             safe_graphics: false,
+            graphics_probe_failed: false,
             safe_graphics_dismissed: false,
             safe_graphics_full_next: false,
             safe_graphics_next: false,

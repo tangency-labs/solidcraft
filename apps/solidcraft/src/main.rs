@@ -32,6 +32,7 @@ mod desktop_theme;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod desktop_transparency;
 mod device_lost;
+mod gpu_probe;
 #[cfg(target_os = "windows")]
 mod native_crash;
 #[cfg(target_os = "macos")]
@@ -1572,6 +1573,12 @@ impl Drop for DriverClient {
 }
 
 fn main() -> eframe::Result {
+    // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
+    // before anything else: no window, no crash handler, nothing written.
+    if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
+        let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
+        gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
+    }
     #[cfg(target_os = "macos")]
     objc2_foundation::NSProcessInfo::processInfo().setProcessName(objc2_foundation::ns_string!("SolidCraft"));
     mark("main");
@@ -1788,6 +1795,60 @@ fn main() -> eframe::Result {
     if safe {
         cpu_renderer = true;
     }
+    // The graphics start-up test (`gpu_probe`): the device the window would get, made and drawn
+    // with in a child process first. A driver that crashes, hangs or draws nothing there starts
+    // this launch on the software renderer instead of taking the app down.
+    // A launch that failed or lost its device: the next one on the graphics driver tests it again.
+    if previous_failed {
+        gpu_probe::forget(settings.as_deref());
+    }
+    let probe = if cpu_renderer {
+        gpu_probe::Choice::default()
+    } else {
+        let build = format!("{} {}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT);
+        let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
+        let choice = gpu_probe::run_for_launch(settings.as_deref(), backend_launch.backend.as_deref(), adapter.as_deref(), &build, previous_failed);
+        mark("graphics start-up test");
+        if !choice.waited.is_zero() {
+            solidcraft_engine::note!("SolidCraft graphics: start-up test took {:.0} ms", choice.waited.as_secs_f64() * 1000.0);
+        }
+        choice
+    };
+    let mut backend_attempt = backend_attempt;
+    if probe.software {
+        let why = probe.why.as_deref().unwrap_or_default();
+        log::warn!("graphics: the start-up test failed ({why}); using the software renderer");
+        solidcraft_engine::note!("SolidCraft graphics: start-up test failed ({why}); using the software renderer");
+        cpu_renderer = true;
+        // A newly chosen API that failed the test goes back to the one before; it is not
+        // confirmed by a launch that ran on the software renderer.
+        if let Some((path, attempt)) = backend_attempt.take()
+            && let Err(reason) = startup::rollback_backend_start(&path, &attempt)
+        {
+            log::warn!("graphics: could not restore the previous graphics API: {reason}");
+        }
+    }
+    let probe_note = probe
+        .why
+        .as_ref()
+        .filter(|_| probe.software)
+        .map(|why| format!("Using software rendering because the graphics driver failed a start-up test ({why})."));
+    let fallback_note = match (fallback_note, probe_note) {
+        (Some(note), Some(probe)) => Some(format!("{note} {probe}")),
+        (note, probe) => note.or(probe),
+    };
+    let probe_failed = probe.software;
+    // The full-graphics trial saved before the test is no attempt when the test picked software:
+    // the next launch must not count it as a failed one (`startup::SafeGraphics`).
+    if probe_failed
+        && tracked
+        && !safe
+        && let Some(path) = backend_path_for_safe.as_ref()
+        && let Err(reason) = startup::update_safe_graphics(path, startup::SafeGraphics::closed_normally)
+    {
+        log::warn!("graphics: safe graphics record not saved: {reason}");
+    }
+    let probe_confirm = probe.confirm.clone();
     let wgpu_options = wgpu_options(cpu_renderer, backend_launch.backend.as_deref());
     // Crashes leave a report in the crash folder (solidcraft_engine::crash, docs/crash-reports.md).
     let crashed = solidcraft_engine::crash::default_dir()
@@ -1887,7 +1948,8 @@ fn main() -> eframe::Result {
     let instance_dir = settings.clone();
     let attempt_in_app = backend_attempt.clone();
     // A tracked full-graphics launch reports how it went (`startup::SafeGraphics`).
-    let graphics_path_in_app = backend_path_for_safe.clone().filter(|_| !safe && tracked);
+    // Not a launch the start-up test put on the software renderer: it says nothing of full graphics.
+    let graphics_path_in_app = backend_path_for_safe.clone().filter(|_| !safe && tracked && !probe_failed);
     // A panic on the window's thread ends the app without `on_exit`; this disconnects from the
     // 3D mouse driver then too.
     #[cfg(target_os = "macos")]
@@ -1964,6 +2026,7 @@ fn main() -> eframe::Result {
         app.integrated_titlebar = cfg!(target_os = "macos");
         app.cpu_meshing = safe_mode || safe;
         app.safe_graphics = safe;
+        app.graphics_probe_failed = probe_failed;
         app.graphics_fallback = fallback_note.clone();
         let stored_ui = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(k)));
         restore_preferences(&mut app, stored_ui.as_deref(), graphics().as_ref(), safe_mode);
@@ -1999,6 +2062,10 @@ fn main() -> eframe::Result {
             lost_at: None,
             reason: String::new(),
         });
+        // The window's adapter is the one the start-up test passed on, or the next launch tests again.
+        if let (Some(path), Some(rs)) = (&probe_confirm, cc.wgpu_render_state.as_ref()) {
+            gpu_probe::confirm(path, &rs.adapter.get_info());
+        }
         let gpu_setup = cc.wgpu_render_state.as_ref().map(|rs| {
             app.services.graphics_adapters = rs
                 .available_adapters
