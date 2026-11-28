@@ -6203,7 +6203,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-explorer"
-version = "0.51.1"
+version = "0.51.2"
 dependencies = [
  "png",
  "sha2 0.10.9",
