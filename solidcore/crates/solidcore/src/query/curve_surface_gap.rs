@@ -4311,10 +4311,10 @@ fn line_on_ruled_net(
     lo: f64,
     hi: f64,
 ) -> Result<bool> {
-    // (one polynomial span only: across an interior knot the curve's speed along the line may
-    // jump, which the one piece's second-order term does not see; such a curve is bisected,
-    // cut at its knots, as before)
-    if !kinks(cn, lo, hi).is_empty() || !straight_over(cn, lo, hi) {
+    // (one polynomial span only: no knot strictly inside the range, of any multiplicity, since
+    // across one the curve's derivatives may jump, which the one piece's second-order term does
+    // not see; such a curve is bisected as before)
+    if cn.u.iter().any(|&x| lo < x && x < hi) || !straight_over(cn, lo, hi) {
         return Ok(false);
     }
     Ok(NetSurface::of(k, surface, &[])?.is_some_and(|s| s.net.p == 1 || s.net.q == 1))
@@ -8570,10 +8570,11 @@ mod tests {
         assert_eq!(checked, (8, 16), "edge-face pairs on cylinders and planes");
     }
 
-    /// tangency-labs/solidcraft#23213: a straight degree-1 curve with a knot inside its range, its speed
-    /// along the line jumping there, is not taken as one piece by the ruled-net bound (the
-    /// piece's second-order term would not see the jump): it is bisected, cut at the knot, and
-    /// the same line as one span is taken.
+    /// tangency-labs/solidcraft#23213: a straight degree-1 curve with a knot inside its range,
+    /// its speed along the line jumping there, is not taken as one piece by the ruled-net bound (the
+    /// piece's second-order term would not see the jump), nor is a quadratic with a simple
+    /// interior knot, while the same line as one span is; and a curve 1 off the plane at its
+    /// interior knot is bounded by at least 1.
     #[test]
     fn a_line_with_an_interior_knot_is_not_one_ruled_piece() {
         let (k, b, caps) = cap_circles();
@@ -8597,6 +8598,32 @@ mod tests {
             vec![0.0, 0.0, 1.0, 1.0],
         );
         assert!(line_on_ruled_net(&k, &surface, &span, 0.0, 1.0).unwrap());
+        // a simple interior knot of a quadratic (no kink there) counts as well
+        let quadratic = NurbsCurve {
+            p: 2,
+            n: 4,
+            u: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            pw: vec![
+                0.0, 0.0, z, 1.0, 1.0, 0.0, z, 1.0, 4.0, 0.0, z, 1.0, 10.0, 0.0, z, 1.0,
+            ],
+        };
+        assert!(!line_on_ruled_net(&k, &surface, &quadratic, 0.0, 1.0).unwrap());
+        // and a degree-1 curve 1 off the cap's plane at its interior knot is bounded by at
+        // least that gap
+        let lifted = NurbCurve::new(
+            vec![
+                CPoint::new(-2.0, 0.0, z, NOW),
+                CPoint::new(0.0, 0.0, z + 1.0, NOW),
+                CPoint::new(2.0, 0.0, z, NOW),
+            ],
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let lifted = BSplineCurve::from_nurb(lifted, 3, false);
+        let within = [1e-5, f64::INFINITY];
+        let g = curve_face_gap_bound_within(&k, &b, *f, &lifted, [0.0, 1.0], 1e-8, within).unwrap();
+        assert!(g.is_none_or(|g| g >= 1.0), "{g:?}");
     }
 
     /// `cn` rebuilt as a B-spline with each control point moved by `dz` along z.
