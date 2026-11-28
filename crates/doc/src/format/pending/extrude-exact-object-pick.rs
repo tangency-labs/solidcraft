@@ -1,6 +1,5 @@
 //! An extrude's To or From Object pick that lies on its face stays where it was made when the face is
-//! found again by its name, and a To pick on an edge between faces takes the face that can end the cut
-//! Older builds moved such a pick clear of the face's edges, by a few pick tolerances (a
+//! found again by its name. Older builds moved such a pick clear of the face's edges, by a few pick tolerances (a
 //! share of the body's size), so a pick close to an edge ended that far from it. This step marks every
 //! saved extrude with a To or From Object `pick_clamped`, which keeps that reading, so designs saved
 //! before rebuild the bodies they had. Extrudes without a To or From pick build the same either way.
