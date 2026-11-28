@@ -2769,6 +2769,11 @@ impl core::fmt::Display for BlendFailure {
                 "{}: a concave weld bead is built only on planes and on the outside of cylinders, cones and spheres so far; on this face its arc is not proved to stay off the face",
                 self.class()
             ),
+            Self::WeldNotBuilt(WeldGap::ConvexNotProved) => write!(
+                f,
+                "{}: a convex weld bead on a joint that is not a straight edge between two planes is built only on planes and on the outside of cylinders, cones and spheres so far; on this face its arc is not proved to stay off the face",
+                self.class()
+            ),
             Self::WeldNotBuilt(WeldGap::CurvedJoint) => write!(
                 f,
                 "{}: the exact weld bead is built only along a straight edge between two planes; the bead body builds on any joint",
@@ -3199,6 +3204,10 @@ mod tests {
             ),
             (
                 BlendFailure::WeldNotBuilt(WeldGap::ConcaveNotProved),
+                ErrorKind::Unsupported,
+            ),
+            (
+                BlendFailure::WeldNotBuilt(WeldGap::ConvexNotProved),
                 ErrorKind::Unsupported,
             ),
             (

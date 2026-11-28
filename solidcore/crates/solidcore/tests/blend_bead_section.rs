@@ -1397,6 +1397,55 @@ fn a_bead_round_a_rod_on_a_plate_is_sound() {
     }
 }
 
+/// On a joint that is not straight between two planes a convex bead's sagitta is bounded by
+/// the overhang bound, below which the arc does not lean back over a face past its toe. Round
+/// the rod on its plate with legs 4 both toes stand at 45 degrees and the bound is `(c / 2)
+/// tan(22.5 degrees)`, 1.1716 (the planar bead's convex bound at these toes is 6.8284). A
+/// sagitta of 3 is refused with the sagitta that fits, the lower end enclosed over the joint:
+/// never above the closed form and within two ten-thousandths of it. At it the bead builds,
+/// and the part's file is unchanged.
+#[test]
+fn a_convex_bead_round_a_rod_stops_at_its_overhang_bound() {
+    use solidcore::error::{ErrorKind, FitMeasure};
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = kernel();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
+    let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
+    let mut part = boolean_union(&mut k, plate, rod).unwrap();
+    let joint = pick(&k, &part, [65.0, 50.0, 10.0]);
+    let before = smb(&k, &part);
+    let size = ChamferSize::Distances([4.0; 2]);
+    let err = weld_bead_body(&mut k, &mut part, &[joint], &[size], 3.0, &[], &[], SQUARE)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
+    let fit = err.fit().unwrap();
+    assert_eq!(fit.measure, FitMeasure::Sagitta, "{err}");
+    let want = 4.0 * 2f64.sqrt() / 2.0 * det::tan(PI / 8.0);
+    assert!(
+        fit.size <= want && fit.size >= want * (1.0 - 2e-4),
+        "{} against {want}",
+        fit.size
+    );
+    println!(
+        "the rod's convex fit at legs 4: {} (closed form {want})",
+        fit.size
+    );
+    let mut body = weld_bead_body(
+        &mut k,
+        &mut part,
+        &[joint],
+        &[size],
+        fit.size,
+        &[],
+        &[],
+        SQUARE,
+    )
+    .unwrap();
+    assert_sound(&mut k, &mut body, "the bead at its overhang bound");
+    assert!(smb(&k, &part) == before, "the part changed");
+}
+
 /// A leg past the end of a curved face has no toe on it, and is refused with the leg that
 /// fits: round the rod on its plate (the rod 40 high, the plate reaching 35 beyond it) a leg
 /// of 45 along either face is refused as `NoToeAtLeg`, naming that face and its leg: the
@@ -2373,6 +2422,56 @@ fn a_concave_bead_is_refused_where_its_bound_is_not_proved() {
         .err()
         .unwrap();
     assert_not_built(&err, WeldGap::ConcaveNotProved);
+    assert_eq!(named_edge(&err), Some(joint), "{err:?}");
+    assert!(smb(&k, &cup) == before, "the cup changed");
+}
+
+/// A convex arc, on a joint that is not straight between two planes, is built only where the
+/// overhang bound at its toes is proved to keep it off the faces, as a concave arc is: on a
+/// plane and on the outside of a cylinder, a cone or a sphere. On any other face the face's
+/// section can rise on the bead's side beyond the toe and come back across the toe's normal
+/// into the arc: in the trough, whose end stands 0.099 inside the arc of the sagitta that
+/// used to fit legs of 8 (3.857), a convex bead is refused as not built yet, naming the edge
+/// and the same face whichever face the first leg runs along and however low the arc; in a
+/// blind hole (the inside of a cylinder) likewise. Neither part changes.
+#[test]
+fn a_convex_bead_is_refused_where_its_bound_is_not_proved() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (mut b, at) = trough(&mut k);
+    let joint = pick(&k, &b, at);
+    let before = smb(&k, &b);
+    let mut named = Vec::new();
+    for legs in [[8.0, 8.0], [1.5, 8.0]] {
+        let size = ChamferSize::Distances(legs);
+        for face in edge::faces(&b, joint, None).unwrap() {
+            for h in [3.857, 1e-3] {
+                let along = [Some(face)];
+                let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], h, &along, &[], SQUARE)
+                    .err()
+                    .unwrap();
+                assert_not_built(&err, WeldGap::ConvexNotProved);
+                assert_eq!(named_edge(&err), Some(joint), "{err:?}");
+                named.push(err.site().and_then(|s| s.face));
+            }
+        }
+    }
+    assert!(
+        named[0].is_some() && named.iter().all(|f| *f == named[0]),
+        "{named:?}"
+    );
+    assert!(smb(&k, &b) == before, "the trough changed");
+    // a blind hole of radius 15, its flat bottom 10 above the cup's base
+    let cup = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 40.0).unwrap();
+    let hole = create_cylinder(&mut k, Point3::new(0.0, 0.0, 10.0), 15.0, 40.0).unwrap();
+    let mut cup = boolean_difference(&mut k, cup, hole).unwrap();
+    let joint = pick(&k, &cup, [0.0, 15.0, 10.0]);
+    let before = smb(&k, &cup);
+    let size = ChamferSize::Distances([3.0; 2]);
+    let err = weld_bead_body(&mut k, &mut cup, &[joint], &[size], 0.5, &[], &[], SQUARE)
+        .err()
+        .unwrap();
+    assert_not_built(&err, WeldGap::ConvexNotProved);
     assert_eq!(named_edge(&err), Some(joint), "{err:?}");
     assert!(smb(&k, &cup) == before, "the cup changed");
 }

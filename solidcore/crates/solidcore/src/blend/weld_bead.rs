@@ -908,8 +908,10 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// support 2's), `sagitta` is the arc's height over the chord (`> 0` convex, `< 0` concave,
 /// `0` flat), and edge i's first leg runs along face `along[i]` when given (one of that edge's
 /// two faces; `along` is one per edge, or empty for none). A convex bead overhanging its toe
-/// is built: nothing is trimmed. `spans` are where the
-/// bead runs along each edge, fractions of the edge's length from the start of its curve's
+/// is built straight between two planes, as the planar bead is (nothing is trimmed, and
+/// nothing beyond the toe is looked at); on any other joint a convex sagitta stays below the
+/// overhang bound, so the arc does not lean back over a face past its toe. `spans` are where
+/// the bead runs along each edge, fractions of the edge's length from the start of its curve's
 /// interval ([`BeadSpan`]; none: the whole edge; on a closed joint a span that ends at 1 and
 /// one that starts at 0 meet at the seam and are one piece, with no ends there), and `ends`
 /// the shape at each span's start and end: square on any joint; tapered or rounded only
@@ -933,8 +935,10 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// naming the vertex for two of `edges` that meet at one, for a shaped end the foot blend
 /// does not build, and for a concave bead on a face where the arc's bound is not proved
 /// ([`WeldGap::ConcaveNotProved`]: any face but a plane and the outside of a cylinder, a cone
-/// or a sphere); the foot blend's refusals, typed and with the size that builds (a toe off
-/// its face: checked on every edge, with the legs' sizes and what a shaped end refuses,
+/// or a sphere) and a convex bead on such a face of a joint that is not straight between two
+/// planes ([`WeldGap::ConvexNotProved`]); the foot blend's refusals, typed and with the size
+/// that builds (a toe off its face: checked on every edge, with the legs' sizes and what a
+/// shaped end refuses,
 /// before anything that depends on the sagitta; no toe at the leg, found while a bead is
 /// built, with a leg at which that side's feet are proved or with no size; an arc that would
 /// cut into a face: the smallest sagitta that fits over all of
@@ -1007,10 +1011,13 @@ pub fn bead_body(
         let params = span_parameters(k, &blend, &spans)?;
         blend.toes_on_faces(k, target, legs, &params)?;
         if !shaped {
-            // a concave arc only on supports where its bound is proved: refused here, before
-            // any joint's sagitta is read against its size
+            // an arc only on supports where its bound is proved: refused here, before any
+            // joint's sagitta is read against its size (a convex arc straight between two
+            // planes is the planar bead's, and is not gated)
             if sagitta < 0.0 {
                 blend.concave_gate(k, legs, &params)?;
+            } else if sagitta > 0.0 {
+                blend.convex_gate(k, legs, &params)?;
             }
             joints.push((legs, blend, params));
             continue;

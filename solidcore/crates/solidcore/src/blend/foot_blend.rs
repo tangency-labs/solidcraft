@@ -60,7 +60,7 @@ use crate::math::EFF_ZERO_RAD;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
-use crate::surface::procedural_blend::bead::sagitta_bound;
+use crate::surface::procedural_blend::bead::{overhang_bound, sagitta_bound};
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::sweep::section_blend::Motion;
@@ -1004,28 +1004,45 @@ impl FootBlend {
         Ok(least)
     }
 
-    /// The open bound on `|sagitta|` at the station `s`: `(c / 2) tan(min(beta_i) / 2)`
-    /// concave, `(c / 2) tan((pi - max(beta_i)) / 2)` convex
-    /// ([`crate::surface::procedural_blend::bead::sagitta_bound`]), `c` the chord and `beta_i`
-    /// the angle at foot `i` between the chord and the face's direction back towards the root
-    /// in the station's plane. The angle at a foot only says that the arc leaves the foot off
-    /// the face: a concave arc is bounded so only on supports where that is proved enough
-    /// ([`FootBlend::concave_unproved`]).
+    /// The open bound on `|sagitta|` at the station `s`, `c` the chord and `beta_i` the angle
+    /// at foot `i` between the chord and the face's direction back towards the root in the
+    /// station's plane ([`FootBlend::arc_bound`] says which):
+    ///
+    /// - concave, `(c / 2) tan(min(beta_i) / 2)`
+    ///   ([`crate::surface::procedural_blend::bead::sagitta_bound`]);
+    /// - convex, the overhang bound `(c / 2) tan((pi / 2 - max(beta_i)) / 2)`
+    ///   ([`crate::surface::procedural_blend::bead::overhang_bound`]; 0 where a toe is square
+    ///   or obtuse): below it the arc leaves each toe on the root's side of the face's normal
+    ///   there, so it does not lean back over the face past the toe;
+    /// - convex on a straight edge between two planes, the planar bead's own, `(c / 2)
+    ///   tan((pi - max(beta_i)) / 2)`, which lets the arc lean past its toe (the bead there
+    ///   is the planar bead's, unchanged).
+    ///
+    /// The angle at a foot only says how the arc leaves the foot: an arc is bounded so only
+    /// on supports where that is proved enough ([`FootBlend::arc_unproved`]); the planar
+    /// bead's convex arc is not gated.
     ///
     /// # Errors
     ///
-    /// [`crate::error::blend::WeldGap::ConcaveNotProved`] naming the edge, the face and the
-    /// foot for a concave arc on a support where the bound is not proved; those of the
+    /// [`crate::error::blend::WeldGap::ConcaveNotProved`] or
+    /// [`crate::error::blend::WeldGap::ConvexNotProved`], naming the edge, the face and the
+    /// foot, for an arc on a support where the bound is not proved; those of the
     /// evaluations; a defect where a face's normal is not defined at its foot.
     fn station_bound(&self, k: &Kernel, s: &FootStation, sagitta: f64) -> Result<f64> {
+        use crate::error::blend::WeldGap;
         let [a, b] = s.feet;
-        let unproved = if sagitta < 0.0 {
-            self.concave_unproved(k, s)?
+        let arc = self.arc_bound(sagitta);
+        let gap = match arc {
+            ArcBound::Concave => Some(WeldGap::ConcaveNotProved),
+            ArcBound::Overhang if sagitta > 0.0 => Some(WeldGap::ConvexNotProved),
+            ArcBound::Lean | ArcBound::Overhang => None,
+        };
+        let unproved = if gap.is_some() {
+            self.arc_unproved(k, s)?
         } else {
             None
         };
-        if let Some(i) = unproved {
-            let gap = crate::error::blend::WeldGap::ConcaveNotProved;
+        if let (Some(i), Some(gap)) = (unproved, gap) {
             return Err(Failure::new(OP, BlendFailure::WeldNotBuilt(gap))
                 .or_at(Site {
                     edge: self.edge.map(TargetEdge::of_target),
@@ -1056,16 +1073,38 @@ impl FootBlend {
             let c = other - foot;
             *toe = det::atan2(c.cross(d).length(), c.dot(d));
         }
-        Ok(sagitta_bound(b.distance(a), toes, sagitta))
+        let chord = b.distance(a);
+        Ok(match arc {
+            ArcBound::Concave => sagitta_bound(chord, toes, -1.0),
+            ArcBound::Lean => sagitta_bound(chord, toes, 1.0),
+            ArcBound::Overhang => overhang_bound(chord, toes),
+        })
     }
 
-    /// The first support, if any, on which a concave arc at the station `s` is not proved
-    /// clear of the support by the bound at its feet ([`FootBlend::station_bound`]). The bound
-    /// is enough where, in the station's plane, the support's section from the root to the
-    /// foot lies on the material's side of its own tangent at the foot and the other foot on
-    /// the bead's side of that tangent: below the bound the arc leaves the foot into the
-    /// bead's side, it ends there, and a circle meets a line twice at most, so it stays
-    /// there, off the section. A plane's section is that tangent, and the bead's side of a
+    /// Which bound a sagitta of this sign takes on this joint ([`ArcBound`]): a concave arc's;
+    /// a convex arc's overhang bound; on a straight edge between two planes the planar bead's
+    /// convex bound, which lets the arc lean past its toe.
+    fn arc_bound(&self, sagitta: f64) -> ArcBound {
+        if sagitta < 0.0 {
+            ArcBound::Concave
+        } else if self.planar.is_some() {
+            ArcBound::Lean
+        } else {
+            ArcBound::Overhang
+        }
+    }
+
+    /// The first support, if any, on which an arc at the station `s` (concave, or convex
+    /// below the overhang bound) is not proved clear of the support by the bound at its feet
+    /// ([`FootBlend::station_bound`]). The bound is enough where, in the station's plane, the
+    /// support's section lies on the material's side of its own tangent at the foot and the
+    /// other foot on the bead's side of that tangent: below the bound the arc leaves the foot
+    /// into the bead's side, it ends there, and a circle meets a line twice at most, so it
+    /// stays there, off the section. That is the whole section, so the arc meets the support
+    /// at its foot alone: between the root and the toe (a support that bulges towards the
+    /// bead there stays under its tangent at the toe), and beyond the toe, where a convex arc
+    /// could otherwise be met by a support that comes back over the toe's normal. A plane's
+    /// section is that tangent, and the bead's side of a
     /// plane is the side the other face leaves the root on (the corner is an inside one):
     /// the other foot is checked to lie on it, strictly, as a curved other support can come
     /// back through the plane's level within its leg. On the outside of a
@@ -1075,7 +1114,12 @@ impl FootBlend {
     /// the inside of a cylinder, a cone or a sphere, a torus, a free-form face. There a
     /// section that curves towards the bead more tightly near the foot than the arc does
     /// comes back into the arc between the foot and the root, though the arc leaves the foot
-    /// off the face.
+    /// off the face; and beyond the foot it rises on the bead's side, where it can come back
+    /// across the toe's normal into a convex arc (a bore's section in an oblique station
+    /// plane, a trough).
+    ///
+    /// This is the support's own surface. A face that adjoins the support beyond its edge is
+    /// not looked at here.
     ///
     /// The bead's side of a support is the side of its tangent plane at the root on which the
     /// other foot lies; it is on the outside where neither of the surface's normal
@@ -1089,7 +1133,7 @@ impl FootBlend {
     /// # Errors
     ///
     /// Those of the evaluations.
-    fn concave_unproved(&self, k: &Kernel, s: &FootStation) -> Result<Option<usize>> {
+    fn arc_unproved(&self, k: &Kernel, s: &FootStation) -> Result<Option<usize>> {
         use crate::surface::surface::p2::SurfaceKind;
         for (i, side) in self.sides.iter().enumerate() {
             let (Some(&uv), Some(&root_uv), Some(&foot), Some(&other)) = (
@@ -1442,7 +1486,7 @@ impl FootBlend {
     }
 
     /// Refuses a concave arc on a support where its bound is not proved
-    /// ([`FootBlend::concave_unproved`]), at [`FootBlend::check_stations`] of `within`
+    /// ([`FootBlend::arc_unproved`]), at [`FootBlend::check_stations`] of `within`
     /// (stations not made are skipped: their own refusal comes with the build).
     ///
     /// # Errors
@@ -1451,6 +1495,23 @@ impl FootBlend {
     pub fn concave_gate(&self, k: &Kernel, legs: [f64; 2], within: &[[f64; 2]]) -> Result<()> {
         let ts = self.check_stations(within)?;
         self.sagitta_fit(k, &ts, legs, -1.0)?;
+        Ok(())
+    }
+
+    /// Refuses a convex arc on a support where its bound is not proved
+    /// ([`FootBlend::arc_unproved`]), at [`FootBlend::check_stations`] of `within` (stations
+    /// not made are skipped: their own refusal comes with the build). Nothing is refused on
+    /// a straight edge between two planes, where the bead is the planar bead's.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::blend::WeldGap::ConvexNotProved`]; those of the evaluations.
+    pub fn convex_gate(&self, k: &Kernel, legs: [f64; 2], within: &[[f64; 2]]) -> Result<()> {
+        if self.planar.is_some() {
+            return Ok(());
+        }
+        let ts = self.check_stations(within)?;
+        self.sagitta_fit(k, &ts, legs, 1.0)?;
         Ok(())
     }
 
@@ -1468,11 +1529,13 @@ impl FootBlend {
     /// least bound is near ([`least_bound`]), the leader, each foot and its support's normal
     /// are Taylor models in the leader's parameter ([`foot_on_cell`]; the fillet's feet take
     /// the same models, [`crate::blend::fillet_section::feet_tm`]), and each foot's bound, `(c
-    /// / 2) tan(beta / 2)` concave or `(c / 2) tan((pi - beta) / 2)` convex, is composed from
-    /// them ([`toe_bound_over`]). The normals are those of the supports' forms, the surfaces
-    /// the feet are proved on. For a concave arc the other foot is enclosed off each support's
-    /// tangent plane at the foot over every part too, so what
-    /// [`FootBlend::concave_unproved`] reads at the check stations holds between them.
+    /// / 2) tan(beta / 2)` concave or the overhang bound `(c / 2) tan((pi / 2 - beta) / 2)`
+    /// convex (on a straight edge between two planes the planar bead's, `(c / 2) tan((pi -
+    /// beta) / 2)`; [`FootBlend::arc_bound`]), is composed from them ([`toe_bound_over`]).
+    /// The normals are those of the supports' forms, the surfaces the feet are proved on.
+    /// For an arc that is gated (every one but the planar bead's convex arc) the other foot
+    /// is enclosed off each support's tangent plane at the foot over every part too, so what
+    /// [`FootBlend::arc_unproved`] reads at the check stations holds between them.
     ///
     /// With the lower end, the middle of the part of the leader it was found on. `Err` with
     /// the reason where no bound is proved: a station is not made, a support has no form, a
@@ -1480,8 +1543,8 @@ impl FootBlend {
     ///
     /// # Errors
     ///
-    /// Those of [`FootBlend::station_bound`] (a concave arc on a support where the bound at
-    /// its feet is not proved enough) and of the enclosures.
+    /// Those of [`FootBlend::station_bound`] (an arc on a support where the bound at its
+    /// feet is not proved enough) and of the enclosures.
     pub fn bound_over(
         &self,
         k: &Kernel,
@@ -1509,7 +1572,7 @@ impl FootBlend {
                     "a check station of the joint is not made at these legs",
                 ));
             };
-            // the refusal of a concave arc on a support where the bound is not proved
+            // the refusal of an arc on a support where the bound is not proved
             self.station_bound(k, &s, sagitta)?;
             let Some(before) = near.replace(s) else {
                 continue;
@@ -1577,7 +1640,7 @@ impl FootBlend {
                 leg: leg2,
             },
         ];
-        least_bound(&pieces, &sides, &leader, sagitta)
+        least_bound(&pieces, &sides, &leader, self.arc_bound(sagitta))
     }
 
     /// Checks that each toe lies on its face of `target` at the legs `legs`: at
@@ -3214,8 +3277,8 @@ fn net_in_plane(net: &BSplineSurface, plane: &crate::surface::plane::Plane, eps:
 #[cfg(test)]
 mod tests {
     use super::{
-        foot_on_cell, least_bound, on_rim, part_bound, toe_bound_over, wrapped, BoundPiece,
-        BoundSide, Ft, PiecePath,
+        foot_on_cell, least_bound, on_rim, part_bound, toe_bound_over, wrapped, ArcBound,
+        BoundPiece, BoundSide, Ft, PiecePath,
     };
     use crate::blend::fillet_section::certificate::NurbsCurve;
     use crate::blend::fillet_section::interval::Ivl;
@@ -3404,7 +3467,8 @@ mod tests {
     }
 
     /// The bound on a concave sagitta round the rod with equal legs `leg`, the same at
-    /// every parameter: both toes at 45 degrees, `(c / 2) tan(22.5 degrees)`.
+    /// every parameter: both toes at 45 degrees, `(c / 2) tan(22.5 degrees)`. A convex arc's
+    /// overhang bound there is the same: `(c / 2) tan((90 - 45) / 2 degrees)`.
     fn rod_bound(leg: f64) -> f64 {
         leg * core::f64::consts::FRAC_1_SQRT_2 * det::tan(core::f64::consts::FRAC_PI_8)
     }
@@ -3412,16 +3476,17 @@ mod tests {
     /// A part that runs across a knot of the leader is not enclosed (the leader's model is
     /// one polynomial piece's), and a piece across one is cut there and enclosed part by
     /// part: round the rod (knots a quarter turn apart) the lower end over such a piece is
-    /// the closed form's to a ten-thousandth and never above it. So with the knot a float
-    /// inside either end of the piece, where the part cut off is a float wide and its
-    /// middle is one of its ends.
+    /// the closed form's to a ten-thousandth and never above it, for a concave arc's bound
+    /// and for a convex arc's overhang bound (the same closed form at these toes). So with
+    /// the knot a float inside either end of the piece, where the part cut off is a float
+    /// wide and its middle is one of its ends.
     #[test]
     fn a_piece_across_a_knot_of_the_leader_is_enclosed_part_by_part() {
         let (plate, side, leader) = rod_on_a_plate();
         let legs = [4.0; 2];
         let both = sides(&plate, &side, legs);
         let across = piece(0.96, 1.05, legs, 0.0);
-        let whole = part_bound(&across, &both, &leader, 0.96, 1.05, -1.0).unwrap();
+        let whole = part_bound(&across, &both, &leader, 0.96, 1.05, ArcBound::Concave).unwrap();
         assert!(whole.is_none(), "enclosed across the knot: {whole:?}");
         let truth = rod_bound(4.0);
         for (from, to) in [
@@ -3432,13 +3497,15 @@ mod tests {
             (2.96, beside(3.0).1),
         ] {
             let pieces = [piece(from, to, legs, 0.0)];
-            let (lower, _) = least_bound(&pieces, &both, &leader, -1.0)
-                .unwrap()
-                .unwrap_or_else(|why| panic!("{from}..{to}: {why}"));
-            assert!(
-                lower <= truth * (1.0 + 1e-12) && lower >= truth * (1.0 - 1e-4),
-                "{from}..{to}: {lower} against {truth}"
-            );
+            for arc in [ArcBound::Concave, ArcBound::Overhang] {
+                let (lower, _) = least_bound(&pieces, &both, &leader, arc)
+                    .unwrap()
+                    .unwrap_or_else(|why| panic!("{arc:?} {from}..{to}: {why}"));
+                assert!(
+                    lower <= truth * (1.0 + 1e-12) && lower >= truth * (1.0 - 1e-4),
+                    "{arc:?} {from}..{to}: {lower} against {truth}"
+                );
+            }
         }
     }
 
@@ -3484,9 +3551,10 @@ mod tests {
         }
     }
 
-    /// A concave arc's bound at a foot is enclosed only where the other foot stays off the
-    /// support's tangent plane at the foot: with the other foot crossing it over the part
-    /// there is none, and with it clear of the plane there is one.
+    /// A concave arc's bound at a foot, and a convex arc's overhang bound, is enclosed only
+    /// where the other foot stays off the support's tangent plane at the foot: with the other
+    /// foot crossing it over the part there is none, and with it clear of the plane there is
+    /// one.
     #[test]
     fn a_concave_arc_s_other_foot_is_enclosed_off_the_tangent_plane() {
         let fixed = |x: f64| Ft::constant(Ivl::from(x));
@@ -3500,16 +3568,18 @@ mod tests {
         // the other foot's height over the tangent plane: from -0.5 to 0.5, and 0.4 to 0.6
         let crossing = Ft::from_poly(&[Ivl::from(0.0), Ivl::from(0.5)], Ivl::from(0.0));
         let clear = Ft::from_poly(&[Ivl::from(0.5), Ivl::from(0.1)], Ivl::from(0.0));
-        let bound = |height: Ft| {
+        let bound = |height: Ft, arc: ArcBound| {
             let other = point(-0.5, 0.0, height);
-            toe_bound_over(&foot, &other, &normal, &root, &tangent, -1.0)
+            toe_bound_over(&foot, &other, &normal, &root, &tangent, arc)
         };
-        assert!(
-            bound(crossing).is_none(),
-            "a bound with the other foot across"
-        );
-        let (lower, upper) = bound(clear).expect("a bound with the other foot clear");
-        assert!(lower > 0.0 && lower <= upper, "{lower} {upper}");
+        for arc in [ArcBound::Concave, ArcBound::Overhang] {
+            assert!(
+                bound(crossing, arc).is_none(),
+                "{arc:?}: a bound with the other foot across"
+            );
+            let (lower, upper) = bound(clear, arc).expect("a bound with the other foot clear");
+            assert!(lower > 0.0 && lower <= upper, "{arc:?}: {lower} {upper}");
+        }
     }
 
     /// On a plane a concave arc's other foot has to lie on the side the other face leaves
@@ -3559,8 +3629,8 @@ mod tests {
             uv: [origin; 2],
             root_uv: [origin; 2],
         };
-        assert_eq!(blend.concave_unproved(&k, &station(4.0)).unwrap(), None);
-        assert_eq!(blend.concave_unproved(&k, &station(-4.0)).unwrap(), Some(0));
+        assert_eq!(blend.arc_unproved(&k, &station(4.0)).unwrap(), None);
+        assert_eq!(blend.arc_unproved(&k, &station(-4.0)).unwrap(), Some(0));
     }
 
     /// A side's proof is not empty. In a square corner between two planes the first side's
@@ -4098,30 +4168,47 @@ fn foot_on_cell(
     Ok(Some(vec![(s, ft_cross(&su, &sv))]))
 }
 
-/// A lower end, over a part, of the bound on `|sagitta|` at the foot `foot`, and an upper
-/// end of it at the part's middle (`other` the other foot, `normal` its support's normal at
-/// the foot, `root` and `tangent` the leader's point and derivative, all models over the
-/// part): `(c / 2) tan(beta / 2)` concave and `(c / 2) tan((pi - beta) / 2)` convex, with
-/// `cos(beta)` the chord's cosine to the face's direction towards the root in the
-/// station's plane, and `tan²(beta / 2) = (1 - cos) / (1 + cos)`. `None` where that
-/// direction's side or the result is not enclosed.
+/// The bound on the sagitta an enclosure is asked for ([`toe_bound_over`]), `c` the chord
+/// and `beta` the angle at a foot between the chord and the face's direction towards the root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArcBound {
+    /// A concave arc's: `(c / 2) tan(beta / 2)`.
+    Concave,
+    /// The planar bead's convex bound, `(c / 2) tan((pi - beta) / 2)`: the arc may lean back
+    /// over the face past its toe. On a straight edge between two planes only.
+    Lean,
+    /// A convex arc's overhang bound, `(c / 2) tan((pi / 2 - beta) / 2)`: the arc leaves the
+    /// toe on the root's side of the face's normal there. Not above 0 where the toe is square
+    /// or obtuse.
+    Overhang,
+}
+
+/// A lower end, over a part, of the bound `arc` on `|sagitta|` at the foot `foot`
+/// ([`ArcBound`]), and an upper end of it at the part's middle (`other` the other foot,
+/// `normal` its support's normal at the foot, `root` and `tangent` the leader's point and
+/// derivative, all models over the part), with `cos(beta)` the chord's cosine to the face's
+/// direction towards the root in the station's plane, `tan²(beta / 2) = (1 - cos) / (1 +
+/// cos)` and `tan((pi / 2 - beta) / 2) = (1 - tan(beta / 2)) / (1 + tan(beta / 2))`. `None`
+/// where that direction's side or the result is not enclosed. An overhang bound's lower end
+/// is not above 0 where the toe is square or obtuse somewhere on the part.
 ///
-/// A concave arc is bounded so only where the other foot lies off the support's tangent
-/// plane at the foot, on the bead's side of it ([`FootBlend::concave_unproved`], which reads
-/// that at the check stations, on a plane too): here the chord's product with `normal` is
-/// enclosed away from 0 over the part, or the part is not enclosed. The parts of a span
-/// cover it and each holds its ends, so the other foot crosses no tangent plane between two
-/// check stations and lies on the side it lies on at them, the bead's.
+/// A concave arc, and a convex one at its overhang bound, is bounded so only where the other
+/// foot lies off the support's tangent plane at the foot, on the bead's side of it
+/// ([`FootBlend::arc_unproved`], which reads that at the check stations, on a plane too):
+/// here the chord's product with `normal` is enclosed away from 0 over the part, or the part
+/// is not enclosed. The parts of a span cover it and each holds its ends, so the other foot
+/// crosses no tangent plane between two check stations and lies on the side it lies on at
+/// them, the bead's.
 fn toe_bound_over(
     foot: &Ft3,
     other: &Ft3,
     normal: &Ft3,
     root: &Ft3,
     tangent: &Ft3,
-    sagitta: f64,
+    arc: ArcBound,
 ) -> Option<(f64, f64)> {
     let chord = ft_sub(other, foot);
-    if sagitta < 0.0 {
+    if arc != ArcBound::Lean {
         let off = ft_dot(&chord, normal).range();
         let clear = off.lo > 0.0 || off.hi < 0.0;
         if !clear {
@@ -4142,12 +4229,15 @@ fn toe_bound_over(
     let lengths = (cc * ft_dot(&along, &along)).sqrt_tm();
     let cos = ft_dot(&chord, &along).scale(towards) / lengths;
     let one = Ft::constant(Ivl::from(1.0));
-    let ratio = if sagitta < 0.0 {
-        (one - cos) / (one + cos)
-    } else {
-        (one + cos) / (one - cos)
+    let half = cc.sqrt_tm().scale(Ivl::from(0.5));
+    let bound = match arc {
+        ArcBound::Concave => half * ((one - cos) / (one + cos)).sqrt_tm(),
+        ArcBound::Lean => half * ((one + cos) / (one - cos)).sqrt_tm(),
+        ArcBound::Overhang => {
+            let tan_half = ((one - cos) / (one + cos)).sqrt_tm();
+            half * ((one - tan_half) / (one + tan_half))
+        }
     };
-    let bound = cc.sqrt_tm().scale(Ivl::from(0.5)) * ratio.sqrt_tm();
     let (lower, upper) = (bound.range().lo, bound.at(0.0).hi);
     (lower.is_finite() && upper.is_finite()).then_some((lower, upper))
 }
@@ -4167,7 +4257,7 @@ fn part_bound(
     leader: &crate::blend::fillet_section::certificate::NurbsCurve,
     from: f64,
     to: f64,
-    sagitta: f64,
+    arc: ArcBound,
 ) -> Result<Option<(f64, f64)>> {
     use crate::blend::fillet_section::feet_tm::curve_derivs_tm;
     use crate::blend::fillet_section::interval::round_up;
@@ -4242,8 +4332,8 @@ fn part_bound(
     for (foot1, normal1) in feet1 {
         for (foot2, normal2) in feet2 {
             let (Some((lower1, upper1)), Some((lower2, upper2))) = (
-                toe_bound_over(foot1, foot2, normal1, e, e1, sagitta),
-                toe_bound_over(foot2, foot1, normal2, e, e1, sagitta),
+                toe_bound_over(foot1, foot2, normal1, e, e1, arc),
+                toe_bound_over(foot2, foot1, normal2, e, e1, arc),
             ) else {
                 return Ok(None);
             };
@@ -4276,7 +4366,7 @@ fn least_bound(
     pieces: &[BoundPiece],
     sides: &[BoundSide<'_>; 2],
     leader: &crate::blend::fillet_section::certificate::NurbsCurve,
-    sagitta: f64,
+    arc: ArcBound,
 ) -> Result<std::result::Result<(f64, f64), &'static str>> {
     // (piece, from, to, halvings, the lower end of the part it was cut from)
     let mut work: Vec<(&BoundPiece, f64, f64, usize, Option<f64>)> = Vec::new();
@@ -4298,7 +4388,7 @@ fn least_bound(
         while let Some((piece, from, to, depth, parent)) = work.pop() {
             parts += 1;
             let mid = 0.5 * (from + to);
-            if let Some((lower, above)) = part_bound(piece, sides, leader, from, to, sagitta)? {
+            if let Some((lower, above)) = part_bound(piece, sides, leader, from, to, arc)? {
                 upper = upper.min(above);
                 // (no lower than the part it was cut from, whose lower end holds here too)
                 let lower = parent.map_or(lower, |kept| lower.max(kept));

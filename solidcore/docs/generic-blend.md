@@ -112,19 +112,33 @@ which the chord leaves the faces, a concave arc stays off the faces below (c/2) 
 a convex one below (c/2) tan((π − max βi) / 2) (`BeadDefinition::bound`); a convex arc past
 (c/2) tan((π/2 − max βi) / 2) leans back over its toe (`BeadDefinition::overhang_bound`). Between
 planes along a straight edge it is a circular cylinder, an exact class (§4). The bound at a toe
-only says that the arc leaves the toe off the face. For a concave arc that is enough where the
-face's section (in the plane square to the edge) lies on the material's side of its own tangent at
-the toe, with the other toe on the bead's side of it: the arc leaves the toe into the bead's side
-of that tangent, ends there, and a circle meets a line twice at most. That holds on a plane (the
-section is the tangent) and on the outside of a cylinder, a cone or a sphere (the section bounds a
-convex region). On any other face (the inside of a cylinder, a cone or a sphere, a torus, a
-free-form face) a section that curves towards the bead more tightly near the toe than the arc does
-comes back into the arc between the toe and the edge, so a concave bead there is refused as not
-built yet (`FootBlend::concave_unproved`, `WeldGap::ConcaveNotProved`). The other toe's side is
-read at the check stations (on a plane it is the side the other face leaves the edge on) and
-enclosed away from the tangent plane between them, so it does not change along a span; a joint
-where it does not hold, such as a curved face that comes back through a plane's level within its
-leg, is refused the same way. A convex arc is checked at its toes only.
+only says how the arc leaves the toe. That is enough where the face's section (in the plane square
+to the edge) lies on the material's side of its own tangent at the toe, with the other toe on the
+bead's side of it: the arc leaves the toe into the bead's side of that tangent, ends there, and a
+circle meets a line twice at most, so it meets the whole section at the toe alone, between the
+edge and the toe and beyond the toe. That holds on a plane (the section is the tangent) and on the
+outside of a cylinder, a cone or a sphere (the section bounds a convex region; where it bulges
+towards the bead between the edge and the toe it still lies under its tangent at the toe). On any
+other face (the inside of a cylinder, a cone or a sphere, a torus, a free-form face) a section that
+curves towards the bead more tightly near the toe than the arc does comes back into a concave arc
+between the toe and the edge, and beyond the toe it rises on the bead's side and can come back
+across the toe's normal into a convex one (a bore's section in an oblique plane, a trough), so an
+arced bead there is refused as not built yet (`FootBlend::arc_unproved`,
+`WeldGap::ConcaveNotProved`, `WeldGap::ConvexNotProved`). The other toe's side is read at the
+check stations (on a plane it is the side the other face leaves the edge on) and enclosed away
+from the tangent plane between them, so it does not change along a span; a joint where it does not
+hold, such as a curved face that comes back through a plane's level within its leg, is refused the
+same way.
+
+A convex bead does not lean past its toes, except straight between two planes. On every other
+joint a convex sagitta is bounded by the overhang bound, (c/2) tan((π/2 − max βi) / 2), enclosed
+over each span as the concave bound is (`FootBlend::bound_over`): below it the arc leaves each toe
+on the edge's side of the face's normal there. The bound is 0 where a toe is square or obtuse; no
+convex sagitta is proved there and the bead is refused as not certified. Two limits are known.
+Straight between two planes the bead is the planar bead's, whose convex bound, (c/2) tan((π − max
+βi) / 2), lets the arc lean back over the face past its toe, and nothing beyond the toe is checked
+there. And on any joint a face that adjoins a support beyond the support's edge and turns back
+over the bead (an undercut lip, a dovetail, a hem) is not checked.
 
 **The circle (n = 1)** is the default round. It is stored as an exact rational circle: the rational
 quadratic arc with middle weight cos(θ/2), θ the angle between the contact normals [6, 7]. It is
@@ -376,13 +390,14 @@ that predates it can take a bead for a chamfer (as one that predates `ChamferRec
 | a leg below the smallest size the body builds (eight times its tolerance), on any joint of the call: checked first, as the planar bead's frame checks it | `SizeBelowResolution`, naming the edge and the leg | `InvalidInput` | none |
 | a toe on its face's surface but off the face (classified on the face, at least 32 stations; a foot past a periodic support's seam moved into its domain first) | `NoRoomReason::LegPastFace` | `FilletTooLarge` | the largest leg on that side whose toes stay on the face, halved down (until the bracket is 1e-7 (1 + its upper end) wide), less the face's tolerance (a toe that far past the face's edge still classifies on it), as the exact bead's; 0 where it is below the smallest leg the body builds |
 | no point of the face at the leg on its side (the face turns away or ends within the leg) | `NoRoomReason::NoToeAtLeg` | `FilletTooLarge` | a leg on that side at which that side's feet are proved over every segment of the weld (`FootBlend::leg_fit`: the proof the build runs, on the same segments, so a retry at it is not refused for that side's feet or their proof; the other side is not looked at, its refusal comes once this size is asked). First the largest leg that finds its toes, halved down the same way; that leg where the side is proved at it, else halved down from it on proved (at most 16 times, to a thousandth of the leg). Whether a side is proved need not grow with the leg, so the leg named is a proved one, not always the largest. None where no leg finds its toes, where none tried is proved, or where the leg found is below the smallest the body builds: that no leg builds is not proved (the feet are missed at sampled stations), so 0 is not named |
-| the arc would cut into a face somewhere along a span | `NoRoomReason::BeadCutsFace` | `FilletTooLarge` | the largest sagitta below the bound, (c/2) tan(min βᵢ/2) concave and (c/2) tan((π − max βᵢ)/2) convex. On a straight edge between two planes the bound is the same all along and the size is the planar bead's own, the float below its closed form (`BeadDefinition::bound`; evaluated in floats, not enclosed, so within rounding of the bound, as the planar bead's). On any other joint it is the float below a lower end proved for the bound's least over every parameter of a span (`FootBlend::bound_over`: Taylor models over the pieces the feet are proved on; within 10⁻⁴ of the least where the bound is known at some parameter of the span, further below where a foot runs along a knot line of its support or a limit of the search runs out), each span enclosed alone. The size named is the least over the weld's spans and over every joint of the call, naming the joint whose fit it is. The build reads each span's size the same way, so a retry at it is not refused for its sagitta; the legs and toes of every joint are checked before it. It is named only once the feet are proved over the weld's spans: where they are not, or no lower end above 0 is proved, the refusal is the proof's (`NotCertified`, or a station's own) |
+| the arc would cut into a face somewhere along a span | `NoRoomReason::BeadCutsFace` | `FilletTooLarge` | the largest sagitta below the bound: (c/2) tan(min βᵢ/2) concave; convex the overhang bound, (c/2) tan((π/2 − max βᵢ)/2), and straight between two planes the planar bead's, (c/2) tan((π − max βᵢ)/2). On a straight edge between two planes the bound is the same all along and the size is the planar bead's own, the float below its closed form (`BeadDefinition::bound`; evaluated in floats, not enclosed, so within rounding of the bound, as the planar bead's). On any other joint it is the float below a lower end proved for the bound's least over every parameter of a span (`FootBlend::bound_over`: Taylor models over the pieces the feet are proved on; within 10⁻⁴ of the least where the bound is known at some parameter of the span, further below where a foot runs along a knot line of its support or a limit of the search runs out), each span enclosed alone. The size named is the least over the weld's spans and over every joint of the call, naming the joint whose fit it is. The build reads each span's size the same way, so a retry at it is not refused for its sagitta; the legs and toes of every joint are checked before it. It is named only once the feet are proved over the weld's spans: where they are not, or no lower end above 0 is proved, the refusal is the proof's (`NotCertified`, or a station's own) |
 | Newton does not converge from either start (a station of the proof), or a station of the net does not find its foot in the box of the piece it is proved over | `StationDidNotConverge` | a defect | none |
 | a side's feet not proved over a piece after the halvings | `NotCertified` (`NoToeAtLeg` where that side's equations are near singular at an end of the piece: the toes on the leg's circle meet there) | `NotWithinTolerance` | none (where `NoToeAtLeg`: as its row) |
 | the corner's rise not proved of one sign over a piece of the joint after its halvings | `NotCertified` | `NotWithinTolerance` | none |
 | the net does not hold the tolerance after its refinements | `SkinPastStationCap` | `NotWithinTolerance` | none |
 | beads meeting at a vertex | `WeldNotBuilt(BeadsMeetAtVertex)`, naming the vertex | `Unsupported` | none |
 | a concave bead on a face where the bound at the toe is not proved enough: any face but a plane and the outside of a cylinder, a cone or a sphere, or one of those with the other toe not on the bead's side of its tangent plane (§2); checked on every joint before any sagitta is read against its size | `WeldNotBuilt(ConcaveNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
+| a convex bead on such a face of a joint that is not straight between two planes (§2); checked at the same place | `WeldNotBuilt(ConvexNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
 | a tapered or rounded end on a joint that is not straight between two planes | `WeldNotBuilt(EndShapeOnCurvedJoint)`, naming the edge | `Unsupported` | none |
 | a tapered or rounded end of a flat bead (sagitta 0), between planes too | `WeldNotBuilt(EndShapeOfFlatBead)`, naming the edge | `Unsupported` | none |
 
