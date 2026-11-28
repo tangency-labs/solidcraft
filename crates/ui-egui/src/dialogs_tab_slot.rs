@@ -183,6 +183,30 @@ fn stored_picks(stored: &[Value], plates: impl IntoIterator<Item = (String, Opti
     plates.into_iter().map(|(name, source)| take(&name).or_else(|| source.as_deref().and_then(&mut take)).unwrap_or_else(|| json!(name))).collect()
 }
 
+/// The world names to select for stored picks of source bodies: a body of that very name, else
+/// the first world body (each used once) whose source it is, else the stored name. The inverse
+/// of the matching in [`stored_picks`], so each prefilled plate keeps its stored pick.
+fn world_names(stored: &[&str], bodies: &[(String, Option<String>)]) -> Vec<String> {
+    let mut used = vec![false; bodies.len()];
+    stored
+        .iter()
+        .map(|&body| {
+            let i = bodies
+                .iter()
+                .enumerate()
+                .position(|(i, (name, _))| !used[i] && name == body)
+                .or_else(|| bodies.iter().enumerate().position(|(i, (_, src))| !used[i] && src.as_deref() == Some(body)));
+            i.map_or_else(
+                || body.to_string(),
+                |i| {
+                    used[i] = true;
+                    bodies[i].0.clone()
+                },
+            )
+        })
+        .collect()
+}
+
 /// Edit Feature: the dialog of a stored Tab and Slot, its plates picked and its rows as typed.
 /// The stored picks and `next_plate_key` ride in `extra`, so OK sends the keys back.
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
@@ -220,10 +244,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         tip_chamfer: text(tip_chamfer),
         seed: text(seed),
     };
+    // The picks hold source names, the selection world names: prefill each plate with the
+    // world body it shows as (the first placed instance of it when it sits in one).
+    let world = crate::open_meshing::session_world(&app.session);
+    let bodies: Vec<(String, Option<String>)> = world.bodies.iter().map(|b| (b.name.clone(), b.source_name.clone())).collect();
     let mut extra = Map::new();
     for (i, (list, picks)) in [("tab_plates", tab_plates), ("slot_plates", slot_plates)].into_iter().enumerate() {
         if let Some(input) = inputs.get_mut(i) {
-            input.items = picks.iter().map(|p| Sel::Body { name: p.body.0.clone() }).collect();
+            let stored: Vec<&str> = picks.iter().map(|p| p.body.0.as_str()).collect();
+            input.items = world_names(&stored, &bodies).into_iter().map(|name| Sel::Body { name }).collect();
         }
         extra.insert(list.into(), serde_json::to_value(picks).unwrap_or_default());
     }
@@ -290,6 +319,24 @@ mod pick_tests {
             ],
         );
         assert_eq!(sent, json!([stored[0], stored[1], "Frame:2/Plate", "New"]));
+    }
+
+    /// Edit Feature prefills a stored pick of a placed plate with the world name of its first
+    /// instance, a plain body with its own name, a missing body with the stored name; and the
+    /// prefilled names send each stored pick back.
+    #[test]
+    fn tab_slot_edit_prefills_world_names() {
+        use super::world_names;
+        let bodies = [
+            ("Side".to_string(), None),
+            ("Frame:1/Plate".to_string(), Some("Plate".to_string())),
+            ("Frame:2/Plate".to_string(), Some("Plate".to_string())),
+        ];
+        let names = world_names(&["Plate", "Side", "Gone", "Plate"], &bodies);
+        assert_eq!(names, ["Frame:1/Plate", "Side", "Gone", "Frame:2/Plate"]);
+        let stored = [json!({"body": "Plate", "key": 3}), json!({"body": "Side", "key": 5})];
+        let plates = names.iter().map(|n| (n.clone(), bodies.iter().find(|b| &b.0 == n).and_then(|b| b.1.clone())));
+        assert_eq!(stored_picks(&stored, plates), json!([stored[0], stored[1], "Gone", "Frame:2/Plate"]));
     }
 }
 
