@@ -33,6 +33,11 @@
 //!   vertex, a link of the topology it walks (a rail without primary edge use, a shell
 //!   without region), or an object the removal holds as a defect, each keeping
 //!   `SM_ERR_NULL_POINTER`.
+//! - **Domains before trims.** `DoRemoval` grows each tangent face's UV domain to take in
+//!   the sharp edge before it makes the edge's UV trims there, from the edge's drops onto the
+//!   face's surface found with the other stages. The fork makes the trims first, and a trim
+//!   is made within its face's domain: on a face whose domain stops at the rail the trim
+//!   stays at the rail, and the edge's tolerance is widened to twice the gap between them.
 //! - No recursion.
 
 use super::{
@@ -62,6 +67,7 @@ use crate::surface::side::BoxSide;
 use crate::surface::surface::exact_pieces::certified_lift;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{self as brep_p2, NotifyArg};
 use crate::topology::brep::p3::{self as brep_p3, with_kernel_callbacks, DeleteFaceOptions};
@@ -120,6 +126,8 @@ pub struct RingFilletRemoval {
     /// `m_pNewEdgeCurve`: the sharp edge, starting and ending at the new vertex, running
     /// as rail 0.
     new_edge_curve: Option<Curve>,
+    /// Not upstream: each tangent face's UV domain with the sharp edge in it.
+    tan_domains: [Option<Extent2d>; 2],
     /// `m_bNotExact`.
     not_exact: bool,
     /// Not upstream: the rails the removal takes ([`RingRails`]).
@@ -598,6 +606,7 @@ impl RingFilletRemoval {
             side_uv_owners: [[None; 2]; 2],
             new_vertex: Point3::UNDEF,
             new_edge_curve: None,
+            tan_domains: [None; 2],
             not_exact: false,
             kind: RingRails::Tangent(TANGENCY_TOL_DEG),
             axis: None,
@@ -1199,6 +1208,27 @@ impl RingFilletRemoval {
                 Some(tol),
             )?;
         }
+        let ivl = sharp.natural_interval();
+        for ii in 0..2 {
+            let face = self.tan_face(ii)?;
+            // (a copy without its face, as the intersection's)
+            let surf = face_surface(b, face)?.clone();
+            let natural = surf.natural_uv_domain_with_nurb(k)?;
+            let mut domain = crate::topology::face::p2::uv_domain(b, face)?;
+            for kk in 0..=16u32 {
+                let p = sharp.evaluate_point(k, ivl.evaluate(f64::from(kk) / 16.0))?;
+                let drop =
+                    surf.drop_point::<NoObject>(k, p, &natural, &DropPointOptions::default())?;
+                if !drop.success {
+                    return Err(stopped(RemovalStop::SharpEdgeDropStopped));
+                }
+                domain.add_point(drop.result_uv);
+            }
+            *self
+                .tan_domains
+                .get_mut(ii)
+                .ok_or_else(|| null("side index"))? = Some(domain);
+        }
         self.new_edge_curve = Some(sharp);
         Ok(())
     }
@@ -1557,6 +1587,11 @@ impl RingFilletRemoval {
 
         // UV trims of the sharp edge on both tangent faces, and their domains to take
         // them in.
+        for ii in 0..2 {
+            if let Some(domain) = self.tan_domains.get(ii).copied().flatten() {
+                crate::topology::face::p2::set_uv_domain(b, self.tan_face(ii)?, &domain)?;
+            }
+        }
         let uses = b.edge(survive_edge)?.edgeuses.clone();
         for &eu in &uses {
             get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
@@ -2042,9 +2077,11 @@ mod tests {
             .unwrap();
         let [r, z] = classified.apex.unwrap();
         assert!((r - 6.0).abs() < 1e-9 && (z - 4.0).abs() < 1e-9, "{r} {z}");
-        let faces = b.face_list().len();
+        let (faces, widest) = (b.face_list().len(), widest_edge_tolerance(&b));
         crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, flat, None).unwrap();
         assert_eq!(b.face_list().len(), faces - 1);
+        let after = widest_edge_tolerance(&b);
+        assert!(after <= widest, "{after} {widest}");
     }
 
     /// A dovetail post (the cone `r = 4 + z / 2` under z 4) whose top edge is cut back to a
@@ -2076,9 +2113,20 @@ mod tests {
             .unwrap();
         let [r, z] = classified.apex.unwrap();
         assert!((r - 6.0).abs() < 1e-9 && (z - 4.0).abs() < 1e-9, "{r} {z}");
-        let faces = b.face_list().len();
+        let (faces, widest) = (b.face_list().len(), widest_edge_tolerance(&b));
         crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, bevel, None).unwrap();
         assert_eq!(b.face_list().len(), faces - 1);
+        let after = widest_edge_tolerance(&b);
+        assert!(after <= widest, "{after} {widest}");
+    }
+
+    /// A removal leaves no edge wider than the widest before it: the sharp edge lies on both
+    /// its faces.
+    fn widest_edge_tolerance(b: &Brep) -> f64 {
+        b.edge_list()
+            .iter()
+            .map(|&e| edge::tolerance(b, e).unwrap())
+            .fold(0.0, max2)
     }
 
     fn z_axis() -> Axis {

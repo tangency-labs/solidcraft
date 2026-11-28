@@ -1666,6 +1666,7 @@ mod tests {
         assert!((v - plain).abs() < 1e-6 * plain, "{v} vs {plain}");
         assert_eq!(back.face_count(), holed.face_count());
         assert_eq!(back.unmeshed_faces(), 0);
+        assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&chamfered), "{}", widest_edge_tolerance(&back));
     }
 
     fn cylinder_faces(body: &crate::Body) -> Vec<usize> {
@@ -1731,6 +1732,11 @@ mod tests {
             .collect()
     }
 
+    /// A removal leaves no edge wider than the widest before it.
+    fn widest_edge_tolerance(body: &crate::Body) -> f64 {
+        crate::brep_record(body).unwrap().edges.iter().map(|e| e.tolerance).fold(0.0, f64::max)
+    }
+
     const NO_ROUND: &str = "to remove a tangent chain of rounds, select all the round faces";
 
     /// A drafted post's wall (9 long) under its top chamfer (1.4) is no chamfer, though the
@@ -1794,6 +1800,28 @@ mod tests {
         assert!((v - sharp).abs() < 1e-6 * sharp, "{v} vs {sharp}");
         assert_eq!(back.face_count(), ridge.face_count() - 1);
         assert_eq!(back.unmeshed_faces(), 0);
+        assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&ridge), "{}", widest_edge_tolerance(&back));
+    }
+
+    /// A dovetail post (r 4 at its foot, leaning out to r 6 at z 4) whose top edge is cut back
+    /// to a cylinder (r 5.5): the bevel is removed and the sharp frustum returns, its new edge
+    /// on both faces though each stopped at the bevel.
+    #[test]
+    fn deleting_a_dovetail_chamfer_that_is_a_cylinder_gives_the_sharp_edge() {
+        let flared = turned(&[(0.0, 0.0), (4.0, 0.0), (8.0, 8.0), (0.0, 8.0)]);
+        let lid = turned(&[(0.0, 4.0), (9.0, 4.0), (9.0, 9.0), (0.0, 9.0)]);
+        let tube = turned(&[(5.5, 2.0), (7.0, 2.0), (7.0, 5.0), (5.5, 5.0)]);
+        let post = boolean(&flared, &lid, BoolOp::Cut).unwrap().unwrap();
+        let dovetail = boolean(&post, &tube, BoolOp::Cut).unwrap().unwrap();
+        let bevel = cylinder_faces(&dovetail);
+        assert_eq!(bevel.len(), 1, "{bevel:?}");
+        let back = delete_faces(&dovetail, &bevel).unwrap();
+        let sharp = 304.0 * std::f64::consts::PI / 3.0;
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - sharp).abs() < 1e-6 * sharp, "{v} vs {sharp}");
+        assert_eq!(back.face_count(), dovetail.face_count() - 1);
+        assert_eq!(back.unmeshed_faces(), 0);
+        assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&dovetail), "{}", widest_edge_tolerance(&back));
     }
 
     /// A flat face beside curved faces is no round: the planar healer's refusal stands, and

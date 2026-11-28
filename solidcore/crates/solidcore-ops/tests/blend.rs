@@ -9335,10 +9335,15 @@ fn delete_fillet_chain_takes_a_hole_chamfer_off() {
     .unwrap();
     let (cone, order) = record_faces_where(&holed, |s| matches!(s, S::Cone { .. }));
     assert_eq!(cone.len(), 1, "{cone:?}");
+    let widest =
+        |r: &solidcore_record::brep::Brep| r.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    let before = widest(&holed.to_record().unwrap().0);
     let removed = blend::delete_fillet_chain(&holed, &order, &cone)
         .unwrap()
         .expect("a removable ring chamfer");
     assert_eq!(removed.record.faces.len(), plain_faces);
+    let after = widest(&removed.record);
+    assert!(after <= before, "{after} {before}");
     let (back, _) = Body::from_record(&removed.record, true).unwrap();
     let v = back.volume(1e-9).unwrap();
     let want = 6000.0 - 45.0 * PI;

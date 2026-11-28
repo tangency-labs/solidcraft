@@ -260,6 +260,9 @@ pub enum RemovalStop {
     /// The drop of rail 0's middle onto the sharp curve stopped
     /// ([`ErrorKind::NotConverged`]).
     SharpDropStopped,
+    /// The drop of the sharp edge onto a tangent face's surface stopped
+    /// ([`ErrorKind::NotConverged`]).
+    SharpEdgeDropStopped,
     /// The drop of the new corner onto a side edge failed ([`ErrorKind::Failed`]; the
     /// drop's error is kept as the cause).
     SideEdgeDropFailed,
@@ -314,6 +317,7 @@ impl RemovalStop {
             Self::SeamParameterNotFinite => ErrorKind::Degenerate,
             Self::SharpCurveNotDecided => ErrorKind::NotConverged,
             Self::SharpDropStopped => ErrorKind::NotConverged,
+            Self::SharpEdgeDropStopped => ErrorKind::NotConverged,
             Self::SideEdgeDropFailed => ErrorKind::Failed,
             Self::SideEdgeDropStopped => ErrorKind::NotConverged,
             Self::SideExtensionNotFound => ErrorKind::NotFound,
@@ -397,6 +401,9 @@ impl RemovalStop {
                 "a drop onto a candidate sharp curve stopped, so no candidate is decided"
             }
             Self::SharpDropStopped => "the drop of a rail onto the sharp curve stopped",
+            Self::SharpEdgeDropStopped => {
+                "the drop of the sharp edge onto a tangent face's surface stopped"
+            }
             Self::SideEdgeDropFailed => "the drop of the new corner onto a side edge failed",
             Self::SideEdgeDropStopped => "the drop of the new corner onto a side edge stopped",
             Self::SideExtensionNotFound => {
