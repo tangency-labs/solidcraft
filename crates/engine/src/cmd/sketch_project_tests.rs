@@ -198,6 +198,23 @@ fn a_copied_part_reading_a_copied_body_drops_the_originals_frames_and_takes_its_
 }
 
 #[test]
+fn a_frame_for_a_part_the_body_has_left_is_replaced_on_the_next_move() {
+    let mut s = plate_on_projected_corner(false);
+    let sketch = s.doc.features.iter().find(|f| f.component != 0 && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    // As a link keeps it when its body has gone to another part since: a frame for a part it no
+    // longer reads, none for the one it does (Ref, in the root).
+    let stale = solidcraft_sketch::BodyPlacement { component: 999, placement: solidcraft_doc::IDENTITY };
+    if let Some(solidcraft_doc::Feature { kind: solidcraft_doc::FeatureKind::Sketch { sketch, .. }, .. }) = s.doc_mut().feature_mut(sketch) {
+        sketch.links[0].body_placements = vec![stale];
+    }
+    s.refresh();
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part", "translate":[10,0,0]}));
+    assert_plate(&mut s, 10.0, "moved with a stale frame");
+    let components: Vec<u64> = s.doc.sketch(sketch).unwrap().links[0].body_placements.iter().map(|p| p.component).collect();
+    assert_eq!(components, vec![0]);
+}
+
+#[test]
 fn a_link_to_one_copy_of_a_part_placed_twice_stores_no_frame_and_follows_that_copy() {
     let mut s = Session::default();
     let a = run(&mut s, "component.create", json!({"name":"A", "grounded":false}));
