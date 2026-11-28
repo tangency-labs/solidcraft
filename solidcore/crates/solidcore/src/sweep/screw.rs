@@ -71,10 +71,12 @@ use crate::curve::line::Line;
 use crate::error::sweep::{ProfileCurveStep, SweepFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cone::Cone;
@@ -139,6 +141,8 @@ struct Screw {
     pitch: f64,
     /// The angle the motion ends at, `2 pi turns`: where the end cap sits.
     total: f64,
+    /// The turns the motion makes.
+    turns: f64,
     angles: Vec<f64>,
     offsets: Vec<f64>,
 }
@@ -481,7 +485,7 @@ fn cylinder_piece(
     b: Point3,
     radius: f64,
     st: &Stations,
-) -> Result<()> {
+) -> Result<FaceId> {
     let (a0, a1) = (st.start, st.end);
     let w = a - m.o;
     let radial = w - m.k * w.dot(m.k);
@@ -537,15 +541,15 @@ fn cylinder_piece(
             fenv,
         )
     })?;
-    if made.faces.len() != 1 {
+    let [face] = made.faces.as_slice() else {
         return Err(SolidError::sweep(
             OP,
             SweepFailure::CylinderPieceNotOneFace {
                 faces: made.faces.len(),
             },
         ));
-    }
-    Ok(())
+    };
+    Ok(*face)
 }
 
 /// The wall one profile curve sweeps over the consecutive pieces `pieces` (one, unless
@@ -658,6 +662,7 @@ fn screw_of(origin: Point3, axis: Vec3, pitch: f64, turns: f64, tolerance: f64) 
         e: Vec3::ZERO,
         pitch,
         total: TAU * turns,
+        turns,
         angles: Vec::new(),
         offsets: Vec::new(),
     })
@@ -835,7 +840,7 @@ pub fn screw_sweep_with_body(
 ) -> Result<Brep> {
     let mut m = screw_of(origin, axis, pitch, turns, tolerance)?;
     let Some(law) = law else {
-        return sweep(k, profile, &mut m, tolerance, walls);
+        return sweep(k, profile, &mut m, tolerance, walls).map(|swept| swept.brep);
     };
     if law.is_empty() || law.len() > MAX_LAW {
         return Err(bad("radial law size out of range"));
@@ -857,18 +862,370 @@ pub fn screw_sweep_with_body(
         m.angles.push(TAU * turn);
         m.offsets.push(offset);
     }
-    sweep(k, profile, &mut m, tolerance, walls)
+    sweep(k, profile, &mut m, tolerance, walls).map(|swept| swept.brep)
+}
+
+/// The first `i`-th item of a section's list; a position outside it is an error.
+fn at<T>(items: &[T], i: usize) -> Result<&T> {
+    items
+        .get(i)
+        .ok_or_else(|| bad("an index is outside the section"))
+}
+
+/// The plane's nearest point to the axis along `e`, when every control point of `walls` lies
+/// in the half-plane through the axis along `e` (`None` otherwise).
+fn plane_nearest(walls: &[Nurbs], m: &Screw, e: Vec3, reach: f64) -> Option<f64> {
+    let mut nearest = reach;
+    for w in walls {
+        for &p in &w.points {
+            let mut v = p - m.o;
+            v -= m.k * v.dot(m.k);
+            let along = v.dot(e);
+            if !((v - e * along).length() <= 1e-9 * (1.0 + reach) && along >= -1e-9 * (1.0 + reach))
+            {
+                return None;
+            }
+            nearest = min2(nearest, along);
+        }
+    }
+    Some(nearest)
+}
+
+/// The widest span width whose rational lift keeps within `tolerance` for a screw of `rise`
+/// (the pitch over a turn): an eighth of a turn at most, narrowed until the lift error fits.
+fn span_width(rise: f64, tolerance: f64) -> Result<f64> {
+    let mut h = min2(TAU / 8.0, det::cbrt(tolerance / (0.008 * rise)));
+    let mut shrink = 0;
+    while rise * lift_error(0.5 * h) > tolerance {
+        h *= 0.99;
+        shrink += 1;
+        if shrink > MAX_SHRINK {
+            return Err(bad("no span width meets the tolerance"));
+        }
+    }
+    Ok(h)
+}
+
+/// The B-spline wall one profile curve sweeps over the consecutive pieces `group`, as a face
+/// of `brep`, its definition the screw motion over the curve.
+fn wall_face(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    m: &Screw,
+    wall: &Nurbs,
+    curve: &BSplineCurve,
+    group: &[Stations],
+    motion: &ScrewMotion,
+) -> Result<FaceId> {
+    let net = screw_wall(m, wall, group)?;
+    let domain: Extent2d = net.natural_uv_domain();
+    let (stations, _) = joined_knots(group);
+    let halves: Vec<f64> = group
+        .iter()
+        .flat_map(|st| std::iter::repeat_n(st.half, st.spans()))
+        .collect();
+    let mut surface = Surface::from(net);
+    surface.set_sweep_definition(ProceduralSweep::create(
+        curve,
+        motion.clone(),
+        &stations,
+        &halves,
+    )?);
+    with_face_env(k, brep, |k, brep, fenv| {
+        p8::create_face_from_surface(k, brep, Some(surface), &domain, fenv)
+    })
+}
+
+/// The stretch `[from, to]` of a profile curve's B-spline form `form`, as a curve of its own.
+/// The whole curve is the form itself; any other stretch must come out of the trim at its
+/// own ends, or it is an error.
+fn arc_curve(k: &Kernel, form: &Curve, from: f64, to: f64) -> Result<Curve> {
+    let natural = form.natural_interval();
+    let slack = 4.0 * f64::EPSILON * (1.0 + natural.max().abs() + natural.min().abs());
+    let mut sub = form
+        .copy(k)
+        .map_err(|cause| profile_step_failed(ProfileCurveStep::Copy, cause))?;
+    if (from - natural.min()).abs() <= slack && (to - natural.max()).abs() <= slack {
+        return Ok(sub);
+    }
+    let mut interval = Extent1d::from_min_max(from, to);
+    sub.trim(k, &mut interval, TrimMode::Silent)?;
+    if (interval.min() - from).abs() > slack || (interval.max() - to).abs() > slack {
+        return Err(bad("trimming a profile stretch moved its ends"));
+    }
+    Ok(sub)
+}
+
+/// The profile stretch `base` moved `shift` along the axis `axis`: the section of turn `n` is the
+/// first turn's section moved `n` pitches, since a whole turn of the motion is the identity.
+fn moved_copy(k: &Kernel, base: &Curve, shift: f64, axis: Vec3) -> Result<Curve> {
+    let mut moved = base
+        .copy(k)
+        .map_err(|cause| profile_step_failed(ProfileCurveStep::Copy, cause))?;
+    let placement = Axis2Placement::new(Point3::ZERO + axis * shift, Vec3::X, Vec3::Y);
+    moved
+        .transform(k, &placement, None)
+        .map_err(|cause| profile_step_failed(ProfileCurveStep::Place, cause))?;
+    Ok(moved)
+}
+
+/// The faces of a sweep whose turns meet (see `overlap`). Each slab lies within one turn: the
+/// breaks of one turn are the same in every turn (a whole turn is the identity), so the slabs of
+/// turn `n` are the slabs of the first turn with the profile moved `n` pitches along the axis.
+/// Slabs a whole number of turns apart therefore share their helix edges as the same curve over
+/// the same interval, which the stitch keeps as exact trims. Each exposed arc is one face (a
+/// cylinder piece for an axial arc). The caps are the arcs that bound the union at each end.
+/// Returns each wall face with the index of the profile curve its arc comes from.
+#[allow(clippy::too_many_arguments)]
+fn sweep_meeting_turns(
+    k: &mut Kernel,
+    m: &Screw,
+    curves: &[BSplineCurve],
+    radius: &[f64],
+    section: &overlap::Section,
+    reach: f64,
+    tol_b: f64,
+    tolerance: f64,
+    motion: &ScrewMotion,
+    brep: &mut Brep,
+) -> Result<Vec<(FaceId, usize)>> {
+    let total = m.total;
+    let eps = 4.0 * f64::EPSILON * total;
+    // The turns the sweep makes whole, and the part of the last turn it makes (`frac`, in [0, TAU)).
+    let whole = m.turns.floor() as usize;
+    let last = whole as f64 * TAU;
+    let frac = total - last;
+    // The breaks within one turn: the cap half-plane of the last part turn, and the half turns
+    // of the cylinders.
+    let mut breaks = vec![0.0, TAU];
+    if frac > eps && frac < TAU - eps {
+        breaks.push(frac);
+    }
+    if radius.iter().any(|&r| r > 0.0) {
+        breaks.push(0.5 * TAU);
+    }
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup_by(|later, kept| (*later - *kept).abs() <= eps);
+    let h = span_width(m.pitch.abs() / TAU, tolerance)?;
+    let mut intervals: Vec<(f64, f64, Stations)> = Vec::new();
+    let mut spans_per_turn = 0.0;
+    for pair in breaks.windows(2) {
+        let [b0, b1] = *pair else {
+            continue;
+        };
+        if (b1 - b0) * reach <= tol_b {
+            return Err(bad(
+                "the turns meet and the last turn ends within the tolerance of a whole turn: give a whole number of turns or a clearly different one",
+            ));
+        }
+        let count = ((b1 - b0) / h).ceil();
+        spans_per_turn += count;
+        intervals.push((b0, b1, Stations::new(b0, b1, count as usize)));
+    }
+    // The spans of every turn: the whole turns, then the intervals up to `frac` of the last.
+    let partial: f64 = intervals
+        .iter()
+        .filter(|(_, b1, _)| *b1 <= frac + eps)
+        .map(|(_, _, st)| st.spans() as f64)
+        .sum();
+    let spans = whole as f64 * spans_per_turn + if frac > eps { partial } else { 0.0 };
+    if !(spans <= MAX_STATIONS) {
+        return Err(bad(
+            "too many turns for the tolerance: more spans than a screw sweep takes",
+        ));
+    }
+    let arcs = section.arcs();
+    let mut subs: Vec<Curve> = Vec::with_capacity(arcs.len());
+    for arc in arcs {
+        let form = Curve::from(at(curves, arc.curve)?.clone());
+        subs.push(arc_curve(k, &form, arc.from, arc.to)?);
+    }
+    let mut walls = Vec::new();
+    let mut checked: Vec<(usize, usize)> = Vec::new();
+    for n in 0..=whole {
+        let shift = n as f64 * m.pitch;
+        for (b0, b1, st) in &intervals {
+            // the last turn stops at its own part
+            if n == whole && (*b1 > frac + eps || frac <= eps) {
+                continue;
+            }
+            let mid = n as f64 * TAU + 0.5 * (b0 + b1);
+            let earlier = (mid / TAU).floor() as usize;
+            let later = ((total - mid) / TAU).floor() as usize;
+            if !checked.contains(&(earlier, later)) {
+                section.closes(earlier, later)?;
+                checked.push((earlier, later));
+            }
+            for (a, arc) in arcs.iter().enumerate() {
+                if !section.exposed(a, earlier, later)? {
+                    continue;
+                }
+                k.check_cancelled(OP)?;
+                let r = *at(radius, arc.curve)?;
+                let piece = moved_copy(k, at(&subs, a)?, shift, m.k)?;
+                let face = if r > 0.0 {
+                    let ends = piece.ends(k)?;
+                    cylinder_piece(k, brep, m, ends.start, ends.end, r, st)?
+                } else {
+                    let bs = bspline_of(&piece)?;
+                    let nurbs = nurbs_of(&piece)?;
+                    wall_face(k, brep, m, &nurbs, &bs, std::slice::from_ref(st), motion)?
+                };
+                walls.push((face, arc.curve));
+            }
+        }
+    }
+    // The caps: the start cap is the first turn's section, and the end cap is the section of the
+    // last part turn, moved as its own turn is: `m.placement(frac)` after the `whole` pitches.
+    for (start, sheet, angle) in [(true, 0, 0.0), (false, whole, frac)] {
+        let placement = m.placement(angle);
+        let mut cap = Vec::new();
+        for (a, n) in section.cap(start, whole)? {
+            let shift = (sheet as i64 + n) as f64 * m.pitch;
+            let mut copy = moved_copy(k, at(&subs, a)?, shift, m.k)?;
+            copy.transform(k, &placement, None)
+                .map_err(|cause| profile_step_failed(ProfileCurveStep::Place, cause))?;
+            cap.push(copy);
+        }
+        with_face_env(k, brep, |k, brep, fenv| {
+            let tol = brep.tolerance();
+            let region = brep.infinite_region();
+            p8::create_planar_faces_with_3d_curves(k, brep, region, &cap, tol, fenv)
+        })?;
+    }
+    Ok(walls)
+}
+
+/// The faces of a sweep whose turns do not meet: each profile curve's wall in pieces (one per
+/// piece of [`sweep`]'s breaks, joined across the half turns when `walls_layout` says so), and
+/// the caps, the whole profile at each end.
+#[allow(clippy::too_many_arguments)]
+fn sweep_pieces(
+    k: &mut Kernel,
+    profile: &[Curve],
+    m: &Screw,
+    walls: &[Nurbs],
+    curves: &[BSplineCurve],
+    radius: &[f64],
+    motion: &ScrewMotion,
+    walls_layout: Walls,
+    tolerance: f64,
+    brep: &mut Brep,
+) -> Result<Vec<(FaceId, usize)>> {
+    // Walls of lines parallel to the axis are exact cylinders, which cannot turn on
+    // themselves: then every wall comes in pieces of half a turn (the last one up to an
+    // eighth longer), each its own face, so the walls on both sides of an edge share
+    // its vertices.
+    let cylinders = radius.iter().any(|&r| r > 0.0);
+    // The offset changes slope only at its own angles: they bound pieces too, and a
+    // half turn within a sixteenth of a turn of one is left out.
+    let total = m.total;
+    let mut breaks = vec![0.0];
+    for &a in &m.angles {
+        if a > 0.0 && a < total {
+            breaks.push(a);
+        }
+    }
+    let mut half = 0.5 * TAU;
+    while cylinders && half < total - TAU / 16.0 {
+        let near = m.angles.iter().any(|&a| (a - half).abs() < TAU / 16.0);
+        if !near {
+            breaks.push(half);
+        }
+        half += 0.5 * TAU;
+    }
+    breaks.push(total);
+    breaks.sort_by(f64::total_cmp);
+    let rise = m.pitch.abs() / TAU;
+    let h = span_width(rise, tolerance)?;
+    let mut pieces = Vec::new();
+    let mut spans = 0.0;
+    for pair in breaks.windows(2) {
+        let [b0, b1] = *pair else {
+            continue;
+        };
+        // Where the offset changes, its spans are narrower still.
+        let rate = (m.offset(b1) - m.offset(b0)).abs() / (b1 - b0);
+        let mut piece = h;
+        while rise * lift_error(0.5 * piece) + rate * piece * offset_error(0.5 * piece) > tolerance
+            && piece > 1e-4
+        {
+            piece *= 0.99;
+        }
+        let n = ((b1 - b0) / piece).ceil();
+        spans += n;
+        if !(spans <= MAX_STATIONS) {
+            return Err(bad(
+                "too many turns for the tolerance: more spans than a screw sweep takes",
+            ));
+        }
+        pieces.push(Stations::new(b0, b1, n as usize));
+    }
+    // Joined walls run on across the pieces' breaks that are only half turns (the
+    // cylinders' seams); a law's angle, where the wall's tangent may turn, still ends a
+    // face. A cylinder wall keeps its half-turn faces either way.
+    let joined = walls_layout == Walls::Joined;
+    let mut faces = Vec::new();
+    for group in pieces.chunk_by(|a, _| joined && !m.angles.contains(&a.end)) {
+        let (Some(first), Some(last)) = (group.first(), group.last()) else {
+            continue;
+        };
+        let (t0, t1) = (first.start, last.end);
+        for (c, (((wall, curve), nurbs), &r)) in walls
+            .iter()
+            .zip(profile)
+            .zip(curves)
+            .zip(radius)
+            .enumerate()
+        {
+            // A long thread is thousands of faces: a cancelled call stops between them.
+            k.check_cancelled(OP)?;
+            if r > 0.0 && m.offset(t0) == m.offset(t1) {
+                let ends = curve.ends(k)?;
+                for st in group {
+                    k.check_cancelled(OP)?;
+                    let offset_at = r + m.offset(st.start);
+                    let face =
+                        cylinder_piece(k, brep, m, ends.start, ends.end, offset_at, st)?;
+                    faces.push((face, c));
+                }
+                continue;
+            }
+            let face = wall_face(k, brep, m, wall, nurbs, group, motion)?;
+            faces.push((face, c));
+        }
+    }
+    // The caps: the profile where the motion starts and where it ends, placed exactly.
+    for a in [0.0, total] {
+        let placement = m.placement(a);
+        let mut cap = Vec::new();
+        for src in profile {
+            let mut copy = src
+                .copy(k)
+                .map_err(|cause| profile_step_failed(ProfileCurveStep::Copy, cause))?;
+            copy.transform(k, &placement, None)
+                .map_err(|cause| profile_step_failed(ProfileCurveStep::Place, cause))?;
+            cap.push(copy);
+        }
+        with_face_env(k, brep, |k, brep, fenv| {
+            let tol = brep.tolerance();
+            let region = brep.infinite_region();
+            p8::create_planar_faces_with_3d_curves(k, brep, region, &cap, tol, fenv)
+        })?;
+    }
+    Ok(faces)
 }
 
 /// `screw_sweep` of the fork: both entry points, the motion `m` set but for its radial
-/// direction.
+/// direction. Where the turns of the section meet ([`overlap`]), the union is built by
+/// [`sweep_meeting_turns`]; otherwise each wall is built as it always was.
 fn sweep(
     k: &mut Kernel,
     profile: &[Curve],
     m: &mut Screw,
     tolerance: f64,
     walls_layout: Walls,
-) -> Result<Brep> {
+) -> Result<ScrewSweep> {
     if profile.is_empty() {
         return Err(bad("empty profile"));
     }
@@ -897,90 +1254,25 @@ fn sweep(
     // An offset moves the profile within its half-plane: every control point must lie
     // in the one the farthest of them spans with the axis, and stay off the axis moved.
     if !m.offsets.is_empty() {
-        let mut nearest = reach;
         m.e = farthest * (1.0 / reach);
-        for w in &walls {
-            for &p in &w.points {
-                let mut v = p - m.o;
-                v -= m.k * v.dot(m.k);
-                let along = v.dot(m.e);
-                if !((v - m.e * along).length() <= 1e-9 * (1.0 + reach)
-                    && along >= -1e-9 * (1.0 + reach))
-                {
-                    return Err(bad("the profile is not within one half-plane of the axis"));
-                }
-                nearest = min2(nearest, along);
-            }
-        }
+        let nearest = plane_nearest(&walls, m, m.e, reach)
+            .ok_or_else(|| bad("the profile is not within one half-plane of the axis"))?;
         for &d in &m.offsets {
             if !(nearest + d > 1e-6) {
                 return Err(bad("an offset moves the profile onto the axis"));
             }
         }
     }
-    // Walls of lines parallel to the axis are exact cylinders, which cannot turn on
-    // themselves: then every wall comes in pieces of half a turn (the last one up to an
-    // eighth longer), each its own face, so the walls on both sides of an edge share
-    // its vertices.
     let mut radius = Vec::new();
-    let mut cylinders = false;
     for curve in profile {
-        let r = axial_radius(k, m, curve, tolerance)?;
-        cylinders = cylinders || r > 0.0;
-        radius.push(r);
+        radius.push(axial_radius(k, m, curve, tolerance)?);
     }
-    // The offset changes slope only at its own angles: they bound pieces too, and a
-    // half turn within a sixteenth of a turn of one is left out.
-    let total = m.total;
-    let mut breaks = vec![0.0];
-    for &a in &m.angles {
-        if a > 0.0 && a < total {
-            breaks.push(a);
-        }
-    }
-    let mut half = 0.5 * TAU;
-    while cylinders && half < total - TAU / 16.0 {
-        let near = m.angles.iter().any(|&a| (a - half).abs() < TAU / 16.0);
-        if !near {
-            breaks.push(half);
-        }
-        half += 0.5 * TAU;
-    }
-    breaks.push(total);
-    breaks.sort_by(f64::total_cmp);
-    let rise = m.pitch.abs() / TAU;
-    let mut h = min2(TAU / 8.0, det::cbrt(tolerance / (0.008 * rise)));
-    let mut shrink = 0;
-    while rise * lift_error(0.5 * h) > tolerance {
-        h *= 0.99;
-        shrink += 1;
-        if shrink > MAX_SHRINK {
-            return Err(bad("no span width meets the tolerance"));
-        }
-    }
-    let mut pieces = Vec::new();
-    let mut spans = 0.0;
-    for pair in breaks.windows(2) {
-        let [b0, b1] = *pair else {
-            continue;
-        };
-        // Where the offset changes, its spans are narrower still.
-        let rate = (m.offset(b1) - m.offset(b0)).abs() / (b1 - b0);
-        let mut piece = h;
-        while rise * lift_error(0.5 * piece) + rate * piece * offset_error(0.5 * piece) > tolerance
-            && piece > 1e-4
-        {
-            piece *= 0.99;
-        }
-        let n = ((b1 - b0) / piece).ceil();
-        spans += n;
-        if !(spans <= MAX_STATIONS) {
-            return Err(bad(
-                "too many turns for the tolerance: more spans than a screw sweep takes",
-            ));
-        }
-        pieces.push(Stations::new(b0, b1, n as usize));
-    }
+    let mut brep = crate::topology::brep::p3::new_brep(
+        k,
+        crate::geom::tol::USE_DEFAULT,
+        crate::geom::tol::USE_DEFAULT,
+    )?;
+    let tol_b = brep.tolerance();
     // The walls' definition: the motion, and each profile curve as the NURBS its wall
     // runs on across.
     let law = if m.offsets.is_empty() {
@@ -990,72 +1282,86 @@ fn sweep(
     };
     let motion = ScrewMotion::new(m.o, m.k, m.pitch, law)?;
     let curves = profile.iter().map(bspline_of).collect::<Result<Vec<_>>>()?;
-    let mut brep = crate::topology::brep::p3::new_brep(
-        k,
-        crate::geom::tol::USE_DEFAULT,
-        crate::geom::tol::USE_DEFAULT,
-    )?;
-    // Joined walls run on across the pieces' breaks that are only half turns (the
-    // cylinders' seams); a law's angle, where the wall's tangent may turn, still ends a
-    // face. A cylinder wall keeps its half-turn faces either way.
-    let joined = walls_layout == Walls::Joined;
-    for group in pieces.chunk_by(|a, _| joined && !m.angles.contains(&a.end)) {
-        let (Some(first), Some(last)) = (group.first(), group.last()) else {
-            continue;
-        };
-        let (t0, t1) = (first.start, last.end);
-        for (((wall, curve), nurbs), &r) in walls.iter().zip(profile).zip(&curves).zip(&radius) {
-            // A long thread is thousands of faces: a cancelled call stops between them.
-            k.check_cancelled(OP)?;
-            if r > 0.0 && m.offset(t0) == m.offset(t1) {
-                let ends = curve.ends(k)?;
-                for st in group {
-                    k.check_cancelled(OP)?;
-                    let at = r + m.offset(st.start);
-                    cylinder_piece(k, &mut brep, m, ends.start, ends.end, at, st)?;
-                }
-                continue;
+    // The section's turns meet only with no radial law, in one half-plane of the axis.
+    let meeting = if m.offsets.is_empty() {
+        let e = farthest * (1.0 / reach);
+        if plane_nearest(&walls, m, e, reach).is_some() {
+            overlap::arrange(k, profile, m.o, m.k, e, m.pitch, m.turns, tol_b)?
+        } else {
+            None
+        }
+    } else {
+        overlap::arrange(k, profile, m.o, m.k, m.e, m.pitch, m.turns, tol_b)?
+    };
+    let faces = match meeting {
+        None => sweep_pieces(
+            k,
+            profile,
+            m,
+            &walls,
+            &curves,
+            &radius,
+            &motion,
+            walls_layout,
+            tolerance,
+            &mut brep,
+        )?,
+        Some(section) => {
+            if !m.offsets.is_empty() {
+                return Err(bad(
+                    "the turns meet and the section follows a radial law: such a sweep is not built",
+                ));
             }
-            let net = screw_wall(m, wall, group)?;
-            let domain: Extent2d = net.natural_uv_domain();
-            let (stations, _) = joined_knots(group);
-            let halves: Vec<f64> = group
-                .iter()
-                .flat_map(|st| std::iter::repeat_n(st.half, st.spans()))
-                .collect();
-            let mut surface = Surface::from(net);
-            surface.set_sweep_definition(ProceduralSweep::create(
-                nurbs,
-                motion.clone(),
-                &stations,
-                &halves,
-            )?);
-            with_face_env(k, &mut brep, |k, brep, fenv| {
-                p8::create_face_from_surface(k, brep, Some(surface), &domain, fenv)
-            })?;
+            sweep_meeting_turns(
+                k,
+                m,
+                &curves,
+                &radius,
+                &section,
+                reach,
+                tol_b,
+                tolerance,
+                &motion,
+                &mut brep,
+            )?
         }
-    }
-    // The caps: the profile where the motion starts and where it ends, placed exactly.
-    for a in [0.0, total] {
-        let placement = m.placement(a);
-        let mut cap = Vec::new();
-        for src in profile {
-            let mut copy = src
-                .copy(k)
-                .map_err(|cause| profile_step_failed(ProfileCurveStep::Copy, cause))?;
-            copy.transform(k, &placement, None)
-                .map_err(|cause| profile_step_failed(ProfileCurveStep::Place, cause))?;
-            cap.push(copy);
-        }
-        with_face_env(k, &mut brep, |k, brep, fenv| {
-            let tol = brep.tolerance();
-            let region = brep.infinite_region();
-            p8::create_planar_faces_with_3d_curves(k, brep, region, &cap, tol, fenv)
-        })?;
-    }
+    };
     stitch(k, &mut brep)?;
     brep.refresh_cached_topology();
-    Ok(brep)
+    Ok(ScrewSweep { brep, walls: faces })
+}
+
+/// A screw sweep's solid and the wall faces it was built from, each with the index in the
+/// profile of the curve its wall comes from: a trimmed wall keeps the index of the wall it
+/// comes from. Caps are not listed.
+pub struct ScrewSweep {
+    /// The closed solid.
+    pub brep: Brep,
+    /// Each wall face and its profile curve's index.
+    pub walls: Vec<(FaceId, usize)>,
+}
+
+/// [`screw_sweep`] with the wall faces listed by profile curve (no radial law: the layout is
+/// [`Walls::Pieces`]).
+///
+/// # Errors
+///
+/// Those of [`screw_sweep`].
+pub fn screw_sweep_walls(
+    k: &mut Kernel,
+    profile: &[Curve],
+    origin: Point3,
+    axis: Vec3,
+    pitch: f64,
+    turns: f64,
+    tolerance: f64,
+) -> Result<ScrewSweep> {
+    let mut m = screw_of(origin, axis, pitch, turns, tolerance)?;
+    let swept = sweep(k, profile, &mut m, tolerance, Walls::Pieces)?;
+    Ok(ScrewSweep {
+        brep: solid(swept.brep)?,
+        walls: swept.walls,
+    })
 }
 
 /// The fork's `finish` for a solid: the body must have faces and be a closed manifold

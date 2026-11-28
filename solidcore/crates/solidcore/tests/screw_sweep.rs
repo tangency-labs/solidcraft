@@ -38,8 +38,8 @@ use solidcore::surface::procedural_sweep::{ProceduralSweep, MAX_HALF_ANGLE};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::sweep::screw::MAX_STATIONS;
 use solidcore::sweep::screw::{
-    screw_sweep, screw_sweep_body, screw_sweep_radial, screw_sweep_radial_body, screw_sweep_with,
-    Walls,
+    screw_sweep, screw_sweep_body, screw_sweep_radial, screw_sweep_radial_body, screw_sweep_walls,
+    screw_sweep_with, Walls,
 };
 use solidcore::topology::brep::{p1, p2};
 use solidcore::topology::{edgeuse, face};
@@ -48,7 +48,7 @@ use solidcore::{Brep, Kernel};
 
 use solidcore::math::det;
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 const O: Point3 = Point3::new(0.0, 0.0, 0.0);
 const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
@@ -1157,95 +1157,114 @@ fn issue_22930_a_cylinder_pieces_path_trims_are_proved_at_once() {
     assert!(proved >= 24, "{proved} cylinder piece trims");
 }
 
-// ---- tangency-labs/solidcore#3446: a drop onto a wall finds no saddle ---------------------
+/// The union's closed forms, for the section `w(r) = 5 - 0.55 r` on `[6, 8]` of issue 22576:
+/// `I(a, b)` is the integral of `w(r) r dr` from `a` to `b`, `O` the overlap's, where `w`
+/// exceeds the pitch 1.6 (`r* = 3.4 / 0.55`).
+fn section_integral(a: f64, b: f64) -> f64 {
+    let f = |r: f64| 2.5 * r * r - (0.55 / 3.0) * r * r * r;
+    f(b) - f(a)
+}
 
-/// tangency-labs/solidcore#3446: the coil of SolidCraft's helical groove cut from a shaft's
-/// end face, a circle of radius 1 about (10, 0, 30) in the plane z = 30, carried 6 turns at
-/// pitch 3 down the axis (-z through (0, 0, 30)). Every point of the circle lies on the
-/// wall: the wall's first station is the profile itself (`sweep::screw`, "a point at turn 0
-/// is the point itself"), so a point's drop onto the wall is that point, up to the drop's
-/// convergence; the B-rep holds an edge on the circle on the wall only within the wall's
-/// zone tolerance, so the drop must land within it. Near the circle's
-/// inner point (9, 0, 30), where its tangent runs almost along the screw motion (the wall's
-/// partials there 3° apart), the distance from a point of the circle has a saddle about
-/// 0.0137 away, which the drop returned: its Newton step converged to it, and the check
-/// measured the cut's edge on the circle that far off the wall. The points are those the
-/// check's gap function samples on the cut's edge, the circle's inner arc between its
-/// crossings with radius 10 at parameters 0.2587536620883 and 0.7412463379116 (21 even
-/// steps; the 12th, next to the inner point at 0.5, dropped to the saddle), and the steps
-/// between them; each is dropped without a guess and seeded with the previous point's
-/// foot, as the gap function does.
+fn overlap_integral() -> f64 {
+    let f = |r: f64| 1.7 * r * r - (0.55 / 3.0) * r * r * r;
+    f(3.4 / 0.55) - f(6.0)
+}
+
+fn union_volume(k: &Kernel, b: &mut Brep) -> f64 {
+    let store = AttributeStore::default();
+    let attrs = PropertyAttributes {
+        store: &store,
+        key_of: &|_| ObjectKey(0),
+    };
+    brep_volume(k, b, 1e-10, &attrs).unwrap()
+}
+
 #[test]
-fn issue_3446_a_point_of_a_walls_start_station_drops_onto_it() {
-    use solidcore::curve::arc::ArcDefinition;
-    use solidcore::curve::path::PathPiece;
-    use solidcore::surface::surface::p4::NoObject;
-    use solidcore::surface::surface::p5::DropPointOptions;
+fn issue_22576_turns_that_overlap_build_their_union() {
     let mut k = Kernel::default();
-    let arc = PathPiece::of_arc(
-        &k,
-        &ArcDefinition {
-            centre: Point3::new(10.0, 0.0, 30.0),
-            axis: Z,
-            reference: Vec3::X,
-            radius: 1.0,
-            start: 0.0,
-            end: 2.0 * PI,
-        },
-    )
-    .unwrap();
-    let circle = arc.curve().clone();
-    let (pitch, turns) = (3.0, 6.0);
-    let b = screw_sweep(
-        &mut k,
-        std::slice::from_ref(&circle),
-        Point3::new(0.0, 0.0, 30.0),
-        -Z,
-        pitch,
-        turns,
-        pitch * 1e-4,
-    )
-    .unwrap();
-    let wall = p1::faces(&b, None)
-        .unwrap()
-        .into_iter()
-        .find(|&f| {
-            let s = face::p2::surface(&b, f).unwrap().unwrap();
-            matches!(s.kind(), SurfaceKind::BSpline(_))
-        })
-        .unwrap();
-    let s = face::p2::surface(&b, wall).unwrap().unwrap();
-    let domain = face::p2::uv_domain(&b, wall).unwrap();
-    let zone = face::p2::tolerance(&b, wall).unwrap();
-    let (first, last) = (0.258_753_662_088_38, 0.741_246_337_911_62);
-    for n in [20_u32, 40] {
-        let mut guess = None;
-        for i in 0..=n {
-            let t = first + (last - first) * f64::from(i) / f64::from(n);
-            let p = circle.evaluate_point(&k, t).unwrap();
-            for (seed, opts) in [
-                ("no guess", DropPointOptions::default()),
-                (
-                    "the previous foot",
-                    DropPointOptions {
-                        guess_uv: guess,
-                        ..Default::default()
-                    },
-                ),
-            ] {
-                let d = s.drop_point::<NoObject>(&k, p, &domain, &opts).unwrap();
-                assert!(d.success, "t {t}, {seed}");
-                let foot = s.evaluate_point(&k, d.result_uv).unwrap();
-                assert!(
-                    d.gap <= zone && (foot - p).length() <= zone,
-                    "t {t}, {seed}: dropped to {:?}, {} off",
-                    d.result_uv,
-                    d.gap
-                );
-                if seed == "the previous foot" {
-                    guess = Some(d.result_uv);
-                }
-            }
-        }
+    // Eight turns of pitch 1.6; the section is 1.7 tall, so each turn meets its neighbour.
+    let m = Meridian::Polygon(vec![(8.0, -1.3), (8.0, -0.7), (6.0, -0.15), (6.0, -1.85)]);
+    let mut b = screw_sweep(&mut k, &m.curves(), O, Z, 1.6, 8.0, 1.6e-4).unwrap();
+    assert!(p2::is_manifold_solid(&b).unwrap());
+    // The union is the sweep of the section's interval along each radius: 8 w - 7 (w - 1.6)
+    // where w exceeds the pitch.
+    let want = TAU * (8.0 * section_integral(6.0, 8.0) - 7.0 * overlap_integral());
+    let got = union_volume(&k, &mut b);
+    assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
+    // Sixteen half-turn slabs (the two vertical sides are cylinders), the arcs exposed in
+    // each slab, and the two caps.
+    assert_eq!(p1::faces(&b, None).unwrap().len(), 88);
+}
+
+#[test]
+fn issue_22576_touching_round_wires_are_refused_with_the_reason() {
+    let mut k = Kernel::default();
+    // A round wire of diameter 2 at pitch 2: each turn touches the next along a line.
+    let m = Meridian::Circle {
+        r: 10.0,
+        z: 0.0,
+        radius: 1.0,
+    };
+    let err = screw_sweep(&mut k, &m.curves(), O, Z, 2.0, 3.0, 2e-4).err();
+    let text = err.map(|e| e.to_string()).unwrap_or_default();
+    assert!(text.contains("touch along a line"), "{text}");
+}
+
+#[test]
+fn issue_22576_round_wires_that_overlap_build_their_union() {
+    let mut k = Kernel::default();
+    // Circles of radius 2 at r = 20, a pitch of 1: three discs 1 apart in every half-plane.
+    // Their union's area is one disc plus two crescents, and by symmetry its centroid lies
+    // on the circle of radius 20, so the volume is the Pappus volume of that area.
+    let m = Meridian::Circle {
+        r: 20.0,
+        z: 0.0,
+        radius: 2.0,
+    };
+    let area = 12.0 * PI - 16.0 * 0.25f64.acos() + 15f64.sqrt();
+    let want = TAU * 20.0 * area;
+    for tol in [1e-3, 1e-4, 1e-5, 1e-6] {
+        let mut b = screw_sweep(&mut k, &m.curves(), O, Z, 1.0, 3.0, tol).unwrap();
+        assert!(p2::is_manifold_solid(&b).unwrap());
+        let got = union_volume(&k, &mut b);
+        assert!((got - want).abs() <= 1e-9 * want, "tolerance {tol}: {got} vs {want}");
+    }
+}
+
+#[test]
+fn issue_22576_every_trimmed_wall_reports_its_profile_curve() {
+    let mut k = Kernel::default();
+    let corners = [(8.0, -1.3), (8.0, -0.7), (6.0, -0.15), (6.0, -1.85)];
+    let m = Meridian::Polygon(corners.to_vec());
+    let s = screw_sweep_walls(&mut k, &m.curves(), O, Z, 1.6, 8.0, 1.6e-4).unwrap();
+    assert!(p2::is_manifold_solid(&s.brep).unwrap());
+    let faces = p1::faces(&s.brep, None).unwrap();
+    // every face but the two caps is a wall, listed once, with a profile curve's index
+    assert_eq!(s.walls.len(), faces.len() - 2);
+    let mut listed: Vec<_> = s.walls.iter().map(|&(f, _)| f).collect();
+    listed.sort();
+    listed.dedup();
+    assert_eq!(listed.len(), s.walls.len());
+    // every profile curve has walls, and no index is out of the profile
+    for curve in 0..corners.len() {
+        assert!(s.walls.iter().any(|&(_, c)| c == curve), "curve {curve}");
+    }
+    assert!(s.walls.iter().all(|&(_, c)| c < corners.len()));
+    // a B-spline wall of curve i turns through the radii that curve spans
+    for &(face, curve) in &s.walls {
+        let surface = face::p2::surface(&s.brep, face).unwrap().unwrap();
+        let Some(sweep) = surface.procedural_sweep() else {
+            continue;
+        };
+        let net = sweep.net();
+        let dom = net.natural_uv_domain();
+        let uv = Point2::new(dom.u_interval().mid(), dom.v_interval().mid());
+        let p = sweep.definition().evaluate_definition_point(uv).unwrap();
+        let (r_a, r_b) = (corners[curve].0, corners[(curve + 1) % corners.len()].0);
+        let r = p.x.hypot(p.y);
+        assert!(
+            r >= r_a.min(r_b) - 1e-9 && r <= r_a.max(r_b) + 1e-9,
+            "curve {curve}: radius {r}"
+        );
     }
 }

@@ -715,6 +715,34 @@ fn screw_sweep_turns_are_bounded_by_its_spans() {
     );
 }
 
+#[test]
+fn screw_sweep_of_turns_that_overlap_cuts_their_union() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    // The issue's trapezoid, its axis along x: eight turns of pitch 1.6 about the origin
+    // (-1, 0, 0), cut from a tube of radii 7 and 12 along the first ten units of the axis.
+    let section = polygon(&[[-1.3, 0.0, 8.0], [-0.7, 0.0, 8.0], [-0.15, 0.0, 6.0], [-1.85, 0.0, 6.0]]);
+    let coil = screw_sweep(&section, [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.6, 8.0, None, 1.6e-4)
+        .unwrap();
+    let tube = revolve(
+        &polygon(&[[0.0, 0.0, 7.0], [10.0, 0.0, 7.0], [10.0, 0.0, 12.0], [0.0, 0.0, 12.0]]),
+        [0.0; 3],
+        [1.0, 0.0, 0.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    let cut = boolean(tube, coil, BooleanOp::Subtract).unwrap().unwrap();
+    // The coil's volume per unit of axis in r in [7, 8] is (2 pi / 1.6) times the integral of
+    // its width times r: no two of its turns overlap there.
+    let r_integral = |a: f64, b: f64| {
+        let f = |r: f64| 2.5 * r * r - (0.55 / 3.0) * r * r * r;
+        f(b) - f(a)
+    };
+    let want = PI * 95.0 * 10.0 - (TAU / 1.6) * 10.0 * r_integral(7.0, 8.0);
+    let got = cut.volume(1e-10).unwrap();
+    assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
+}
+
 macro_rules! cases {
     ($($m:ident),* $(,)?) => {$(
         #[test]
