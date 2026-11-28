@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use crate::SolveApp;
 use crate::ui_kit::{
-    Mark, Row, Text,
+    self, Mark, Row, Text,
     browser::{Event, Node, NodeMenu, RowOut, Rows},
 };
 
@@ -20,6 +20,7 @@ use super::{active_sheet, edit_object, open_sheet_menu, select_sheet};
 pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>) {
     let t = Tokens::get();
     rows.ui().add_space(t.space_4);
+    picker(app, rows.ui());
     if let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() {
         let key = format!("drawing:browser:{}", encode(drawing.id));
         if branch(app, rows, &key, Row { icon: "ws_drawing", label: &drawing.name, name: true, ..Row::default() }, true) {
@@ -31,8 +32,6 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>) {
     } else {
         crate::ui_kit::text(rows.ui(), app.tr_label("No drawing objects"), Text::Note("drawing_objects"));
     }
-
-    show_attention(app, rows.ui());
 
     let label = app.tr_label("Source design").to_string();
     if branch(app, rows, "drawing:browser:source", Row { icon: "ws_design", label: &label, name: true, ..Row::default() }, false) {
@@ -48,6 +47,49 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>) {
         }
     }
     rows.ui().add_space(t.space_4);
+}
+
+/// The design's drawings as a drop-down above the tree, once it has one: the open drawing's
+/// name (New drawing… while the setup page shows), listing every drawing to open in its place,
+/// and New drawing… to make another from the setup page.
+fn picker(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if app.session.doc.drawings.is_empty() {
+        return;
+    }
+    let t = Tokens::get();
+    let drawings: Vec<(u64, String)> = app.session.doc.drawings.iter().map(|d| (d.id, d.name.clone())).collect();
+    let open = app.session.open_drawing;
+    let new = app.tr_label("ui.drawing_picker.new").to_string();
+    let current = drawings.iter().find(|(id, _)| Some(*id) == open).map_or(new.as_str(), |(_, name)| name.as_str()).to_string();
+    let mut picked = None;
+    let mut make = false;
+    let combo = ui
+        .horizontal(|ui| {
+            ui.add_space(t.space_8);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            crate::ui_kit::dropdown_menu(ui, "drawing_picker", &current, |ui| {
+                for (id, name) in &drawings {
+                    let key = encode(*id);
+                    let choice = crate::ui_kit::list_picker(ui, &key, name, open == Some(*id));
+                    crate::scenario::publish_target(&format!("drawing:picker:{key}"), choice.rect);
+                    if choice.clicked() {
+                        picked = Some(*id);
+                    }
+                }
+                ui.separator();
+                let choice = crate::ui_kit::list_picker(ui, "new", &new, false);
+                crate::scenario::publish_target("drawing:picker:new", choice.rect);
+                make |= choice.clicked();
+            })
+        })
+        .inner;
+    crate::scenario::publish_target("drawing:picker", combo.rect);
+    ui.add_space(t.space_4);
+    if let Some(id) = picked {
+        super::open_drawing(app, id);
+    } else if make {
+        super::new_drawing(app);
+    }
 }
 
 /// Whether `object` of `drawing` is part of the selection: its row is drawn selected, as a
@@ -284,7 +326,7 @@ pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: 
     solidcraft_ui_text::format("ui.drawing_browser_view", &[("number", &number.to_string())])
 }
 
-fn show_attention(app: &mut SolveApp, ui: &mut egui::Ui) {
+pub(super) fn show_attention(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.session.drawing("drawing.inspect").is_err() {
         super::invalidate_status(app);
         return;
@@ -292,16 +334,15 @@ fn show_attention(app: &mut SolveApp, ui: &mut egui::Ui) {
     super::refresh_status_if_needed(app);
     ui.push_id("drawing_attention_status", |ui| {
         if let Some(error) = &app.drawing_workspace.status_error {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.heading(solidcraft_ui_text::tr("ui.issue15776_attention.title"));
-                ui.label(solidcraft_ui_text::format("ui.issue15776_attention.status_error", &[("error", error)]));
-            });
+            ui_kit::section_heading(ui, solidcraft_ui_text::tr("ui.drawing_attention.title"));
+            ui_kit::text(
+                ui,
+                &solidcraft_ui_text::format("ui.drawing_attention.status_error", &[("error", error)]),
+                Text::Note("drawing_attention_status_error"),
+            );
         } else if let Some(snapshot) = app.drawing_workspace.status_controller.snapshot().cloned() {
-            if snapshot.dimensions_needing_attention() == 0 && !snapshot.held && snapshot.waiting_views == 0 && snapshot.warnings.is_empty() {
-                return;
-            }
             // Use the same sheet and browser labels the drawing already displays.
-            // Keep unknown IDs visible rather than inventing a location.
+            // Leave unknown locations unnamed rather than inventing a location.
             let mut dimension_names = std::collections::BTreeMap::new();
             let mut view_names = std::collections::BTreeMap::new();
             let mut sheet_names = std::collections::BTreeMap::new();
@@ -316,27 +357,56 @@ fn show_attention(app: &mut SolveApp, ui: &mut egui::Ui) {
                         );
                     }
                     for (index, id) in objects.views.iter().enumerate() {
-                        view_names.insert(
-                            solidcraft_engine::doc::ids::encode(*id),
-                            drawing
-                                .views
-                                .iter()
-                                .find(|view| view.id == *id)
-                                .map(|view| view_name(app, drawing, view, index + 1))
-                                .unwrap_or_else(|| solidcraft_engine::doc::ids::encode(*id)),
-                        );
+                        if let Some(view) = drawing.views.iter().find(|view| view.id == *id) {
+                            view_names.insert(solidcraft_engine::doc::ids::encode(*id), view_name(app, drawing, view, index + 1));
+                        }
                     }
                 }
             }
             crate::drawing_attention_card::show(ui, &snapshot, &dimension_names, &view_names, &sheet_names);
+            // Match world keys through the document's own naming API; never decode or alter a pick.
+            let mut body_names = std::collections::BTreeMap::new();
+            if !snapshot.dimensions.is_empty() {
+                let doc = &app.session.doc;
+                let model = app.session.model.state();
+                for (component, path, _) in doc.placements() {
+                    for body in model.bodies.iter().filter(|body| doc.model_body_component(body) == component) {
+                        let key = doc.world_body_name(&model, &body.name, component, &path);
+                        if key == body.name && key.contains("@occ[") {
+                            // A real source name may contain the reserved marker.
+                            body_names.insert(key, body.name.clone());
+                        } else if key.contains("@occ[") {
+                            let names = path
+                                .iter()
+                                .filter_map(|id| doc.occurrences.iter().find(|o| o.id == *id))
+                                .map(|o| o.name.as_str())
+                                .collect::<Vec<_>>();
+                            body_names.insert(key, format!("{} ({})", body.name, names.join("/")));
+                        }
+                    }
+                }
+            }
             let selection = app.session.selection.clone();
             let mut repair_state = std::mem::take(&mut app.drawing_workspace.repair_ui);
-            let repaired = crate::drawing_repair_ui::show(ui, &selection, &mut repair_state, &snapshot, |command, args| {
-                app.run(command, args).map_err(|error| error.to_string())
-            });
+            let repaired =
+                crate::drawing_repair_ui::show(ui, &selection, &mut repair_state, &snapshot, &dimension_names, &body_names, |command, args| {
+                    app.run(command, args).map_err(|error| error.to_string())
+                });
             app.drawing_workspace.repair_ui = repair_state;
             if repaired {
                 super::invalidate_status(app);
+            }
+            ui.separator();
+            super::panels::pending(ui, solidcraft_ui_text::tr_label("Check Drawing"));
+            super::panels::pending(ui, solidcraft_ui_text::tr_label("Update"));
+            if !repaired
+                && snapshot.dimensions_needing_attention() == 0
+                && !snapshot.held
+                && snapshot.waiting_views == 0
+                && snapshot.warnings.is_empty()
+                && ui_kit::button(ui, solidcraft_ui_text::tr("ui.drawing_export.title"), ui_kit::Button::Normal).clicked()
+            {
+                app.start("drawing.export");
             }
         }
     });

@@ -14,7 +14,7 @@ use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::json;
 use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::services::{centroid_and_mean_radius, point_displacement, point_distance};
+use solidcraft_kernel::points::{centroid_and_mean_radius, point_displacement, point_distance};
 use solidcraft_viewport::Camera;
 
 use crate::SolveApp;
@@ -344,7 +344,9 @@ pub(crate) fn twist_radians(input: &egui::InputState) -> f64 {
 /// centre that Orbit around names: the view's centre, the world origin, or the model point under
 /// the cursor, chosen when the twist begins. A counter-clockwise twist turns the model
 /// counter-clockwise as seen from above, so the model follows the fingers. Pitch and roll stay
-/// as they are.
+/// as they are. With "Roll about the line of sight" on (`trackpad_twist_rolls`, #22691) the view
+/// rolls instead, about the line of sight through that centre: the picture turns the way the
+/// fingers do, whichever way the view looks, and heading and pitch stay.
 pub(crate) fn twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option<Pos2>) {
     if !radians.is_finite() {
         return;
@@ -362,7 +364,13 @@ pub(crate) fn twist_turn(app: &mut SolveApp, rect: Rect, radians: f64, hover: Op
         }),
     };
     let keep = pivot.map(|p| (p, app.cam.frame_coords(p)));
-    app.cam.yaw = (app.cam.yaw + radians) % std::f64::consts::TAU;
+    if app.preferences.trackpad_twist_rolls {
+        // `roll_by` turns the picture clockwise for a positive angle; the twist counts
+        // counter-clockwise.
+        app.cam.roll_by(-radians);
+    } else {
+        app.cam.yaw = (app.cam.yaw + radians) % std::f64::consts::TAU;
+    }
     if let Some((p, coords)) = keep {
         app.cam.place(p, coords);
     }
@@ -547,7 +555,7 @@ pub(crate) fn modifier_motion(
 ) -> Option<(NavMode, egui::Vec2)> {
     let owns = inside
         && ui.input(|i| i.focused && !i.pointer.any_down() && !i.pointer.any_released() && !i.pointer.any_pressed())
-        && !egui::Popup::is_any_open(ui.ctx())
+        && !(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx()))
         && !crate::dim_view::editing()
         && app.viewport.context_menu.is_none()
         && app.viewport.axis_drag.is_none()
@@ -596,7 +604,7 @@ pub(crate) struct KeyHold {
 /// A menu, the command box or a focused widget has the keyboard, so the view keys are not ours.
 fn view_keys_blocked(app: &SolveApp, ctx: &egui::Context, canvas: Option<egui::Id>) -> bool {
     (app.prefs_window.shell.open && app.prefs_window.shell.section == crate::prefs::PAGE_LAYOUT)
-        || egui::Popup::is_any_open(ctx)
+        || (egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx))
         || app.viewport.context_menu.is_some()
         || app.ui.palette_open
         || ctx.memory(|m| m.focused().is_some_and(|focused| Some(focused) != canvas))
@@ -1060,10 +1068,24 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     }
     let zoom_drag = app.viewport.zoom_shortcut_drag;
 
+    if primary_pressed {
+        app.viewport.form_shift_press = inside
+            && mods.shift
+            && !mods.alt
+            && !mods.ctrl
+            && !mods.command
+            && hover.is_some_and(|p| crate::forms_prototype::owns_pointer(app, &projection(app, rect), p));
+    } else if !primary_down && !primary_released {
+        app.viewport.form_shift_press = false;
+    }
+
     // A left press with the preset's keys (Alias: Shift+Alt) navigates until the button is let
     // go (kept through the release frame, so the end of the drag doesn't select either).
-    if primary_pressed && inside && !zoom_drag {
+    if primary_pressed && inside && !zoom_drag && !app.viewport.form_shift_press {
         let empty_space = |app: &SolveApp| {
+            if hover.is_some_and(|p| crate::forms_prototype::owns_pointer(app, &projection(app, rect), p)) {
+                return false;
+            }
             app.viewport.context_menu.is_none()
                 && hover.is_some_and(|p| {
                     // The free canvas owns navigation, including gray letterbox. Its
@@ -1090,7 +1112,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         // A left press during a middle drag is the preset's chord (NX: zoom), not a pick (#22063).
         let chord = middle.then(|| crate::prefs::nav_chord(app, crate::prefs::NavButton::Left)).flatten();
         app.viewport.primary_nav = chord.or(preset).or(ctrl_orbit.then_some(NavMode::Orbit));
-    } else if zoom_drag || (!primary_down && !primary_released) {
+    } else if primary_pressed || zoom_drag || (!primary_down && !primary_released) {
         app.viewport.primary_nav = None;
     }
     if had_touch || touch.active {
@@ -1107,13 +1129,6 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     } else if space_pan {
         ui.ctx().set_cursor_icon(if primary_down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
     }
-    let primary_nav = if zoom_drag {
-        zoom_held.then_some(NavMode::Zoom)
-    } else if space_pan {
-        Some(NavMode::Pan)
-    } else {
-        app.viewport.nav.or(app.viewport.primary_nav)
-    };
     // The right button also clicks (the context menu), so it navigates only once the press can no
     // longer be a click: a Magic Mouse moves the pointer a fraction of a point as it is clicked (#5517).
     // On that frame the drag catches up with the whole way from the press, so none of it is lost.
@@ -1129,7 +1144,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         .map(|pointer| (*pointer, crate::prefs::NavButton::of_pointer(*pointer)))
         .find(|(pointer, nav)| {
             ui.input(|i| i.pointer.button_down(*pointer) && !i.pointer.could_any_button_be_click())
-                && (crate::prefs::nav_mode(app, *nav, mods).is_some() || app.viewport.button_nav.is_some_and(|(held, _)| held == *nav))
+                && (crate::prefs::nav_mode(app, *nav, mods).is_some() || app.viewport.button_nav.is_some_and(|held| held.button == *nav))
         })
         .map(|(_, nav)| nav);
     let side_drag = right_drag || extra_drag.is_some();
@@ -1138,6 +1153,15 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         _ => delta,
     };
     app.viewport.right_drag = side_drag;
+    let primary_nav = if zoom_drag {
+        zoom_held.then_some(NavMode::Zoom)
+    } else if space_pan {
+        Some(NavMode::Pan)
+    } else if app.viewport.form_shift_press {
+        None
+    } else {
+        app.viewport.nav.or(app.viewport.primary_nav)
+    };
     let button = if middle {
         Some(crate::prefs::NavButton::Middle)
     } else if right_drag {
@@ -1162,17 +1186,31 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     } else {
         None
     };
-    let captured = button.is_some_and(|button| app.viewport.orbit_from.is_some() || app.viewport.button_nav.is_some_and(|(held, _)| held == button));
+    let captured =
+        button.is_some_and(|button| app.viewport.orbit_from.is_some() || app.viewport.button_nav.is_some_and(|held| held.button == button));
     let dragging = captured || (press_in_view && (resp.dragged() || (inside && (button.is_some() || (space_pan && primary_down)))));
     // A middle or right drag keeps the mode it started with until its button is released, as a
     // left one does (`primary_nav`): letting go of Shift partway through a Shift+middle orbit
-    // doesn't turn the rest into a pan (#9557). Off in Preferences, the keys held decide on every
-    // frame, as before.
+    // doesn't turn the rest into a pan (#9557). If the press began while the window was unfocused,
+    // wait until focus arrives to lock the mode so modifiers held before clicking into the window
+    // still take effect (#20352). Off in Preferences, the keys held decide on every frame, as before.
+    let focused = ui.input(|i| i.focused);
     let button_mode = match button {
         Some(b) if dragging && app.viewport.axis_drag.is_none() => {
-            let kept = app.viewport.button_nav.filter(|(held, _)| *held == b && app.preferences.nav_drag_keeps_mode);
-            let mode = kept.map_or_else(|| crate::prefs::nav_mode(app, b, mods), |(_, mode)| mode);
-            app.viewport.button_nav = Some((b, mode));
+            let previous = app.viewport.button_nav.filter(|held| held.button == b);
+            let kept = previous.filter(|held| held.focused && app.preferences.nav_drag_keeps_mode);
+            let mode = kept.map_or_else(|| crate::prefs::nav_mode(app, b, mods), |held| held.mode);
+            // Only a drag that began unfocused re-resolves its mode; a focused drag (with the
+            // preference off too) keeps its orbit state exactly as before.
+            if previous.is_some_and(|held| !held.focused && held.mode != mode) {
+                app.viewport.orbit_pivot = None;
+                app.viewport.orbit_pivot_at = None;
+                app.viewport.orbit_mark = None;
+                app.viewport.orbit_from = None;
+                app.viewport.orbit_free = None;
+            }
+            app.viewport.button_nav =
+                Some(crate::viewport::ButtonNav { button: b, mode, focused: previous.is_some_and(|held| held.focused) || focused });
             chord.or(mode)
         }
         Some(_) => None,
@@ -1262,11 +1300,24 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 None => app.viewport.nav.is_some(),
             };
         decide_orbit_flip(app, button, mods);
-        let free = mouse_free_orbit(app);
-        orbit_drag_styled(app, rect, f64::from(delta.x), f64::from(delta.y), press, snap, true, free);
-        wrap_cursor(app, ui, rect);
+        decide_orbit_roll(app, button, mods);
+        if app.viewport.orbit_roll == Some(true) {
+            // A dial: the cursor isn't wrapped, which would jump it across the centre.
+            let now = ui.input(|i| i.pointer.latest_pos());
+            roll_drag(app, rect, press, now, delta);
+        } else {
+            let free = mouse_free_orbit(app);
+            orbit_drag_styled(app, rect, f64::from(delta.x), f64::from(delta.y), press, snap, true, free);
+            wrap_cursor(app, ui, rect);
+        }
     } else {
-        app.viewport.orbit_flip = None;
+        // A drag that pans for a while (Space held) and orbits again is still one drag: with
+        // "A drag keeps the navigation it started with" on, it keeps the free-orbit and roll
+        // choices it began with. They are let go when the drag ends (below).
+        if !(app.preferences.nav_drag_keeps_mode && dragging) {
+            app.viewport.orbit_flip = None;
+            app.viewport.orbit_roll = None;
+        }
         if app.viewport.axis_drag.is_none() {
             app.viewport.orbit_free = None;
         }
@@ -1300,6 +1351,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         app.viewport.orbit_mark = None;
         app.viewport.orbit_from = None;
         app.viewport.orbit_flip = None;
+        app.viewport.orbit_roll = None;
         app.viewport.cursor_wrap = None;
     }
     if app.viewport.spin {
@@ -2204,8 +2256,15 @@ fn decide_orbit_flip(app: &mut SolveApp, button: Option<crate::prefs::NavButton>
     if app.preferences.nav_drag_keeps_mode && app.viewport.orbit_flip.is_some() {
         return;
     }
-    let key = crate::prefs::FreeOrbitKey::of(app);
-    let spare = key.held(mods) && {
+    let spare = spare_orbit_key(app, crate::prefs::FreeOrbitKey::of(app), button, mods);
+    app.viewport.orbit_flip = Some(spare);
+}
+
+/// Whether `key` is held in `mods` and spare for this orbit drag: the drag would still orbit with it
+/// let go, so the binding itself doesn't need it (Alt for an Alt+left orbit). `button` is none for the
+/// left button.
+fn spare_orbit_key(app: &SolveApp, key: crate::prefs::FreeOrbitKey, button: Option<crate::prefs::NavButton>, mods: egui::Modifiers) -> bool {
+    key.held(mods) && {
         let rest = key.released(mods);
         match button {
             Some(b) => crate::prefs::nav_mode(app, b, mods) == Some(NavMode::Orbit) && crate::prefs::nav_mode(app, b, rest) == Some(NavMode::Orbit),
@@ -2213,8 +2272,46 @@ fn decide_orbit_flip(app: &mut SolveApp, button: Option<crate::prefs::NavButton>
                 app.viewport.nav == Some(NavMode::Orbit) || crate::prefs::nav_mode(app, crate::prefs::NavButton::Left, rest) == Some(NavMode::Orbit)
             }
         }
-    };
-    app.viewport.orbit_flip = Some(spare);
+    }
+}
+
+/// Decides, as a mouse orbit drag starts, whether the `roll_key` held then makes it a roll
+/// ([`roll_drag`], #22691); the drag keeps that until it ends (every frame instead, with
+/// `nav_drag_keeps_mode` off). Like the free-orbit key, a key the binding needs for the orbit does
+/// nothing, and so does a Roll key that is also the free-orbit key.
+fn decide_orbit_roll(app: &mut SolveApp, button: Option<crate::prefs::NavButton>, mods: egui::Modifiers) {
+    if app.preferences.nav_drag_keeps_mode && app.viewport.orbit_roll.is_some() {
+        return;
+    }
+    let key = crate::prefs::FreeOrbitKey::roll_of(app);
+    let roll = key != crate::prefs::FreeOrbitKey::of(app) && spare_orbit_key(app, key, button, mods);
+    app.viewport.orbit_roll = Some(roll);
+}
+
+/// Pointer travel (points) from the roll's centre inside which a roll drag turns nothing: so close,
+/// a step of a few points would swing the view through a large angle.
+const ROLL_DEAD_ZONE: f64 = 12.0;
+
+/// One step of a mouse orbit drag begun with the Roll key held (#22691): the view turns about the
+/// line of sight through the orbit point, as far as the pointer went around that point on screen,
+/// so whatever is under the pointer goes round with it, like a dial. Nothing tumbles.
+fn roll_drag(app: &mut SolveApp, rect: Rect, press: Option<Pos2>, now: Option<Pos2>, delta: egui::Vec2) {
+    let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
+    (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
+    app.viewport.orbit_mark = orbit_mark(app, pivot);
+    app.viewport.orbit_from = None;
+    app.viewport.orbit_free = None;
+    let Some(now) = now else { return };
+    let about = pivot.unwrap_or(app.cam.target);
+    let centre = projection(app, rect).to_screen(about).filter(|c| c.is_finite()).unwrap_or(rect.center());
+    let from = now - delta;
+    let point = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
+    let turn = solidcraft_viewport::dial_turn(point(centre), point(from), point(now), ROLL_DEAD_ZONE);
+    if turn != 0.0 {
+        let coords = app.cam.frame_coords(about);
+        app.cam.roll_by(turn);
+        app.cam.place(about, coords);
+    }
 }
 
 fn orbit_camera(app: &mut SolveApp, dx: f64, dy: f64) {
@@ -2391,12 +2488,14 @@ mod tests {
                 ..Default::default()
             };
             let mut events = Vec::new();
-            let _ = ctx.run_ui(raw, |ui| {
+            ctx.run_ui(raw, |ui| {
                 if claimed {
                     super::claim_wheel(ui.ctx());
                 }
                 events = ui.input(|i| i.events.clone());
-            });
+            })
+            .textures_delta
+            .clear();
             if claimed {
                 assert!(
                     events
@@ -3013,7 +3112,9 @@ mod tests {
                     let roll = f64::from(quarter) * std::f64::consts::FRAC_PI_2;
                     let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
                     app.preferences.free_orbit = true;
-                    app.cam = Camera { target: Vec3::new(2.0, 3.0, 4.0), yaw: 0.08, pitch: 0.1, roll: roll + 0.08, distance: 47.0, fov, up };
+                    // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+                    app.cam =
+                        Camera { target: Vec3::new(2.0, 3.0, 4.0), yaw: 0.08, pitch: 0.1, roll: roll + 0.08, distance: 47.0, fov, up, frame: None };
                     let expected = Camera { yaw: 0.0, pitch: 0.0, roll, ..app.cam };
                     orbit_drag(&mut app, rect, 0.0, 0.0, None, true, false);
                     let (right, vertical, back) = app.cam.basis();
@@ -3496,6 +3597,135 @@ mod tests {
         }
     }
 
+    /// A quarter circle dragged with `button` and `mods` held, from right of the origin's place on
+    /// screen to below it, 120 points out, for the Roll key tests. Returns the view before and after
+    /// and the origin's screen point at both.
+    fn quarter_circle_round_the_origin(
+        h: &mut crate::scenario::Harness,
+        button: egui::PointerButton,
+        mods: egui::Modifiers,
+    ) -> ((solidcraft_viewport::Camera, egui::Pos2), (solidcraft_viewport::Camera, egui::Pos2)) {
+        use super::{OrbitAround, Pos2, Vec3};
+        use egui::{Event, vec2};
+        h.app.home.open = false;
+        h.app.preferences.orbit_around = OrbitAround::Origin;
+        h.frames(2);
+        let mut cam = solidcraft_viewport::Camera { target: Vec3::ZERO, distance: 200.0, ..Default::default() };
+        cam.set_view(solidcraft_viewport::StandardView::Iso);
+        h.app.cam = cam;
+        let rect = h.app.viewport.rect.unwrap_or(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0)));
+        let origin = |app: &crate::SolveApp| super::projection(app, rect).to_screen(Vec3::ZERO).unwrap_or(rect.center());
+        let before = (h.app.cam, origin(&h.app));
+        let centre = before.1;
+        let on_arc = |i: usize| {
+            let a = std::f32::consts::FRAC_PI_2 * i as f32 / 16.0;
+            centre + vec2(a.cos(), a.sin()) * 120.0
+        };
+        let press = |pressed, pos, modifiers| Event::PointerButton { pos, button, pressed, modifiers };
+        h.frame_with(vec![Event::ModifiersChanged(mods), Event::PointerMoved(on_arc(0))]);
+        h.frame_with(vec![press(true, on_arc(0), mods)]);
+        for i in 1..=16 {
+            h.frame_with(vec![Event::PointerMoved(on_arc(i))]);
+        }
+        h.frame_with(vec![press(false, on_arc(16), mods)]);
+        h.frame_with(vec![Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        h.frames(2);
+        (before, (h.app.cam, origin(&h.app)))
+    }
+
+    #[test]
+    fn the_roll_key_rolls_one_drag_like_a_dial_about_the_orbit_point() {
+        use egui::{Modifiers, PointerButton::Secondary};
+        assert_eq!(crate::prefs::Prefs::default().roll_key, "none");
+        for (key, mods) in [("alt", Modifiers::ALT), ("ctrl", Modifiers::CTRL)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.nav = "fusion".into();
+            h.app.preferences.roll_key = key.into();
+            let ((start, at), (end, now)) = quarter_circle_round_the_origin(&mut h, Secondary, mods);
+            assert!(same_view(&start, &end), "{key}: rolling turns nothing towards or away from the eye");
+            let turned = (end.roll - start.roll).rem_euclid(std::f64::consts::TAU);
+            assert!((turned - std::f64::consts::FRAC_PI_2).abs() < 1e-3, "{key}: a quarter turn clockwise follows the pointer: {turned}");
+            assert!(at.distance(now) < 0.5, "{key}: the orbit point stays where it was on screen: {at:?} -> {now:?}");
+            assert_eq!(h.app.viewport.orbit_roll, None, "nothing is left set after the drag");
+        }
+        // The same drag without the key, or with no Roll key chosen, orbits as before.
+        for (key, mods) in [("alt", Modifiers::NONE), ("none", Modifiers::ALT)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.nav = "fusion".into();
+            h.app.preferences.roll_key = key.into();
+            let ((start, _), (end, _)) = quarter_circle_round_the_origin(&mut h, Secondary, mods);
+            assert!(!same_view(&start, &end), "{key} with {mods:?}: the drag orbits");
+        }
+    }
+
+    /// A roll drag that pans for a while with Space held is still one drag: once Space is let go
+    /// it rolls again, with the Roll key long released (CodeRabbit on #22847).
+    #[test]
+    fn a_roll_drag_keeps_rolling_after_a_space_pan_in_the_middle() {
+        use super::{NavMode, Pos2};
+        use egui::{Event, Key, Modifiers, PointerButton, vec2};
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.roll_key = "alt".into();
+        h.app.home.open = false;
+        h.frames(2);
+        h.app.viewport.nav = Some(NavMode::Orbit);
+        let at = h.app.viewport.rect.map_or(Pos2::new(600.0, 400.0), |r| r.center()) + vec2(150.0, 0.0);
+        let button = |pressed, pos, modifiers| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        let space = |pressed| Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        h.frame_with(vec![Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(at)]);
+        h.frame_with(vec![button(true, at, Modifiers::ALT)]);
+        h.frame_with(vec![Event::PointerMoved(at + vec2(0.0, 20.0))]);
+        assert_eq!(h.app.viewport.orbit_roll, Some(true), "the drag began as a roll");
+        h.frame_with(vec![Event::ModifiersChanged(Modifiers::NONE), space(true)]);
+        h.frame_with(vec![Event::PointerMoved(at + vec2(0.0, 40.0))]);
+        h.frame_with(vec![space(false)]);
+        h.frame_with(vec![Event::PointerMoved(at + vec2(0.0, 60.0))]);
+        assert_eq!(h.app.viewport.orbit_roll, Some(true), "after the pan the same drag rolls again");
+        h.frame_with(vec![button(false, at + vec2(0.0, 60.0), Modifiers::NONE)]);
+        h.frames(2);
+        assert_eq!(h.app.viewport.orbit_roll, None, "the end of the drag lets the choice go");
+    }
+
+    #[test]
+    fn the_roll_key_does_nothing_where_the_binding_needs_it_or_the_free_orbit_key_has_it() {
+        use crate::prefs::NavButton;
+        use egui::Modifiers;
+        let roll = |nav: &str, key: &str, free_key: &str, button: Option<NavButton>, mods: Modifiers| {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.nav = nav.into();
+            h.app.preferences.roll_key = key.into();
+            h.app.preferences.free_orbit_key = free_key.into();
+            super::decide_orbit_roll(&mut h.app, button, mods);
+            h.app.viewport.orbit_roll
+        };
+        assert_eq!(roll("fusion", "alt", "none", Some(NavButton::Right), Modifiers::ALT), Some(true));
+        assert_eq!(roll("fusion", "ctrl", "alt", Some(NavButton::Right), Modifiers::CTRL), Some(true));
+        assert_eq!(roll("fusion", "alt", "none", Some(NavButton::Right), Modifiers::NONE), Some(false));
+        // Alt+left is the Maya orbit itself, and Ctrl+middle pans in Solidworks.
+        assert_eq!(roll("maya", "alt", "none", None, Modifiers::ALT), Some(false));
+        assert_eq!(roll("solidworks", "ctrl", "none", Some(NavButton::Middle), Modifiers::CTRL), Some(false));
+        // One key can't do both jobs; the free-orbit key keeps it.
+        assert_eq!(roll("fusion", "alt", "alt", Some(NavButton::Right), Modifiers::ALT), Some(false));
+    }
+
+    #[test]
+    fn a_bad_roll_key_is_refused_and_the_free_orbit_keys_own_is_kept_but_does_nothing() {
+        let mut h = crate::scenario::Harness::new();
+        for bad in ["shift", "meta", ""] {
+            let reply = h.call("ui.prefs", serde_json::json!({"roll_key": bad}));
+            assert_eq!(reply["ok"], false, "{bad}: {reply}");
+        }
+        assert_eq!(h.app.preferences.roll_key, "none");
+        // Settings applied one at a time (a profile) never trip over the other key's current
+        // value: the same key is kept, and the free-orbit key wins at the drag
+        // (`the_roll_key_does_nothing_where_the_binding_needs_it_or_the_free_orbit_key_has_it`).
+        for (key, value) in [("roll_key", "alt"), ("free_orbit_key", "alt"), ("roll_key", "ctrl"), ("roll_key", "none")] {
+            let reply = h.call("ui.prefs", serde_json::json!({key: value}));
+            assert_eq!(reply["ok"], true, "{key} {value}: {reply}");
+        }
+        assert_eq!((h.app.preferences.free_orbit_key.as_str(), h.app.preferences.roll_key.as_str()), ("alt", "none"));
+    }
+
     #[test]
     fn side_buttons_do_nothing_until_a_drag_is_chosen_and_the_presets_are_unchanged() {
         use crate::prefs::{NAV_PRESETS, NavButton, nav_mode};
@@ -3623,6 +3853,41 @@ mod tests {
         assert!(h.app.preferences.nav_button_map.is_empty());
         for choice in ["orbit", "pan", "zoom", "none", "shift+ctrl+orbit", "alt+zoom"] {
             assert_eq!(crate::prefs::NavChoice::parse(choice).map(|c| c.text()).as_deref(), Some(choice));
+        }
+    }
+
+    #[test]
+    fn right_drag_orbit_preset_pans_with_modified_right_or_middle_drag() {
+        for (button, ctrl, cmd, pans) in
+            [("right", false, false, false), ("right", true, false, true), ("right", false, true, true), ("middle", false, false, true)]
+        {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("solidworks"));
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("right-drag-orbit"));
+            h.app.preferences.orbit_cursor_wrap = false;
+            let before = h.app.cam;
+            let at = h.app.viewport.rect.expect("viewport").center();
+            let button_key = if button == "right" { egui::PointerButton::Secondary } else { egui::PointerButton::Middle };
+            let modifiers = egui::Modifiers { ctrl, command: ctrl || cmd, mac_cmd: cmd, ..Default::default() };
+            // Use native modifier state: the control channel's drag helper only carries Ctrl.
+            h.app.synthetic.push(egui::Event::PointerMoved(at));
+            h.app.synthetic.push(egui::Event::PointerButton { pos: at, button: button_key, pressed: true, modifiers });
+            let end = at + egui::vec2(50.0, 40.0);
+            for step in 1..=20 {
+                h.app.synthetic.push(egui::Event::PointerMoved(at + (end - at) * (step as f32 / 20.0)));
+            }
+            h.app.synthetic.push(egui::Event::PointerButton { pos: end, button: button_key, pressed: false, modifiers });
+            h.frames(30);
+            if pans {
+                assert_eq!(h.app.cam.back(), before.back(), "{button}, Ctrl={ctrl}, Cmd={cmd}: pan preserves orientation");
+                assert_ne!(h.app.cam.target, before.target, "{button}, Ctrl={ctrl}, Cmd={cmd}: pan moves the target");
+            } else {
+                assert_ne!(h.app.cam.back(), before.back(), "a plain right drag orbits after switching from SolidWorks");
+            }
+            assert_eq!(h.app.cam.distance, before.distance);
+            assert!(h.app.viewport.context_menu.is_none(), "a navigation drag does not open the context menu");
+            assert!(h.app.session.undo.is_empty() && h.app.session.selection.is_empty());
         }
     }
 
@@ -4232,6 +4497,74 @@ mod tests {
             }];
             assert_eq!(super::pinch_factor(&input, egui::InputOptions::default(), 600.0, None), 1.0, "{phase:?} is a gesture boundary, not movement");
         }
+    }
+
+    #[test]
+    fn space_pan_wins_over_shift_drag_on_a_form() {
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", serde_json::json!({"primitive":"box","segments":[1,1,1],"levels":0})).unwrap();
+        app.preferences.forms_exact_face_picking = true;
+        let ctx = crate::fonts::test_context();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let modifiers = egui::Modifiers::SHIFT;
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            focused: true,
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(rect.center()),
+                egui::Event::PointerButton { pos: rect.center(), button: egui::PointerButton::Primary, pressed: true, modifiers },
+                egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            assert!(ui.input(|i| i.key_down(egui::Key::Space) && i.pointer.primary_down() && i.modifiers.shift));
+            let rect = ui.max_rect();
+            app.viewport.rect = Some(rect);
+            assert!(crate::forms_prototype::owns_pointer(&app, &super::projection(&app, rect), rect.center()));
+            let response = ui.interact(rect, ui.scope_id().with("forms_space_pan"), egui::Sense::click_and_drag());
+            let input = super::handle(&mut app, ui, rect, &response, super::NavCaps::MODEL);
+            assert_eq!(input.primary_nav, Some(super::NavMode::Pan));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn openscad_orbit_keeps_ownership_when_shift_moves_over_a_form() {
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", serde_json::json!({"primitive":"box","segments":[1,1,1],"levels":0})).unwrap();
+        app.preferences.nav = crate::prefs::OPENSCAD_NAV.into();
+        app.cam.distance *= 3.0;
+        let ctx = crate::fonts::test_context();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let empty = egui::pos2(85.0, 70.0);
+        let mut frame = |events, expect_form, expected_nav| {
+            let raw = egui::RawInput { screen_rect: Some(rect), focused: true, events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let rect = ui.max_rect();
+                app.viewport.rect = Some(rect);
+                let response = ui.interact(rect, ui.scope_id().with("forms_orbit"), egui::Sense::click_and_drag());
+                if let Some(expect_form) = expect_form {
+                    let point = ui.input(|i| i.pointer.hover_pos()).unwrap();
+                    assert_eq!(crate::forms_prototype::owns_pointer(&app, &super::projection(&app, rect), point), expect_form);
+                }
+                let input = super::handle(&mut app, ui, rect, &response, super::NavCaps::MODEL);
+                assert_eq!(input.primary_nav, expected_nav);
+            });
+            out.textures_delta.clear();
+        };
+        frame(vec![egui::Event::PointerMoved(empty)], None, None);
+        frame(
+            vec![egui::Event::PointerButton { pos: empty, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }],
+            Some(false),
+            Some(super::NavMode::Orbit),
+        );
+        frame(
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT), egui::Event::PointerMoved(rect.center())],
+            Some(true),
+            Some(super::NavMode::Orbit),
+        );
     }
 
     /// The pinch factor reads native Ctrl+wheel pinches in every wheel unit, scaled the way egui
@@ -5154,7 +5487,7 @@ mod tests {
         let legacy_centre = points.iter().fold(egui::Vec2::ZERO, |sum, point| sum + point.to_vec2()) / points.len() as f32;
         let legacy_mean = points.iter().map(|point| point.distance(legacy_centre.to_pos2())).sum::<f32>() / points.len() as f32;
         let kernel_points: Vec<_> = points.iter().map(|point| super::screen_point(*point)).collect();
-        let kernel_mean = solidcraft_kernel::services::centroid_and_mean_radius(&kernel_points).unwrap().mean_distance;
+        let kernel_mean = solidcraft_kernel::points::centroid_and_mean_radius(&kernel_points).unwrap().mean_distance;
         assert!(
             (f64::from(legacy_mean) - kernel_mean).abs() <= f64::from(f32::EPSILON) * kernel_mean.max(1.0),
             "legacy f32 {legacy_mean} vs f64 query {kernel_mean}"
@@ -5610,7 +5943,7 @@ mod view_key_tests {
         let ctx = crate::fonts::test_context();
         let mut output = ctx.run_ui(egui::RawInput { events: vec![arrow(true, false)], focused: true, ..Default::default() }, |ui| {
             assert!(ui.memory(|memory| memory.focused().is_none()));
-            assert!(!egui::Popup::is_any_open(ui.ctx()));
+            assert!(!(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx())));
             app.prefs_window.shell.open = true;
             app.prefs_window.shell.section = crate::prefs::PAGE_LAYOUT;
             let before = app.cam;
@@ -5840,6 +6173,179 @@ mod view_key_tests {
                     assert!(close(&moved, &seen_moved), "{what}: a 4 by 3 move after the press went to {moved:?}, not {seen_moved:?}");
                 }
             }
+        }
+    }
+
+    /// Look At a sketch under a design's frame, from straight down the design's top: seen from the
+    /// sketch's own normal (X × Z, along -Y here), its +X points to the screen's right.
+    #[test]
+    fn a_sketch_look_at_under_a_frame_keeps_its_x_to_the_right() {
+        use solidcore_record::Vec3;
+        use solidcraft_viewport::{Camera, ViewFrame};
+        let f = ViewFrame::new(Vec3::Z, -Vec3::Y).unwrap();
+        let cam = Camera { frame: Some(f), ..Default::default() }.looking_from(-Vec3::Y);
+        let framed = crate::dialogs::square_sketch_axes(cam, Vec3::X, Vec3::Z);
+        let (right, _, back) = framed.basis();
+        assert!(back.dist(-Vec3::Y) < 1e-4, "the sketch's normal is the view: back {back:?}");
+        assert!(right.dot(Vec3::X) > 0.999, "the sketch's +X points to the screen's right: right {right:?}");
+    }
+
+    /// Holding Ctrl (or Shift) before middle-dragging into an unfocused SolidCraft window in
+    /// SolidWorks navigation must pan (or zoom) immediately rather than orbiting (#20352), both
+    /// when modifiers arrive while hovering unfocused and when focus + modifiers arrive one frame
+    /// after the press. Once focused, `nav_drag_keeps_mode` still locks the mode (#9557).
+    #[test]
+    fn solidworks_unfocused_window_modifier_middle_drag_pans_and_zooms() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+        let run_frame = |h: &mut crate::scenario::Harness, time: &mut f64, events: Vec<Event>, focused: bool| {
+            *time = time.max(h.ctx.input(|i| i.time)) + 1.0 / 60.0;
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
+                time: Some(*time),
+                focused,
+                events,
+                ..Default::default()
+            };
+            crate::window_chrome::release_stale_input(&h.ctx, &mut raw);
+            h.app.raw_input_hook(&mut raw);
+            let app = &mut h.app;
+            let mut out = h.ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            });
+            out.textures_delta.clear();
+        };
+        let setup = || {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("solidworks"));
+            h.app.preferences.nav_drag_keeps_mode = true;
+            h.call("ui.view", serde_json::json!({"view": "front"}));
+            h.frames(2);
+            let time = h.ctx.input(|i| i.time);
+            let at = h.app.viewport.rect.unwrap().center();
+            (h, time, at)
+        };
+        let ctrl = Modifiers { ctrl: true, command: !cfg!(target_os = "macos"), ..Default::default() };
+
+        // Case 1: Ctrl reported while hovering unfocused, then middle-press gains focus without a
+        // duplicate ModifiersChanged event.
+        {
+            let (mut h, mut time, at) = setup();
+            let start = h.app.cam;
+            run_frame(&mut h, &mut time, vec![Event::WindowFocused(false)], false);
+            run_frame(&mut h, &mut time, vec![Event::ModifiersChanged(ctrl), Event::PointerMoved(at)], false);
+            run_frame(
+                &mut h,
+                &mut time,
+                vec![Event::WindowFocused(true), Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: ctrl }],
+                true,
+            );
+            for i in 1..=6 {
+                run_frame(&mut h, &mut time, vec![Event::PointerMoved(at + vec2(10.0 * i as f32, 6.0 * i as f32))], true);
+            }
+            let mid = h.app.cam;
+            assert!((mid.yaw - start.yaw).abs() < 1e-9 && (mid.pitch - start.pitch).abs() < 1e-9, "case 1 must pan, not orbit: {mid:?}");
+            assert!(mid.target.dist(start.target) > 1e-3, "case 1 must move the camera target");
+            // Releasing Ctrl partway through still keeps panning once focused (#9557).
+            run_frame(&mut h, &mut time, vec![Event::ModifiersChanged(Modifiers::NONE)], true);
+            for i in 7..=12 {
+                run_frame(&mut h, &mut time, vec![Event::PointerMoved(at + vec2(10.0 * i as f32, 6.0 * i as f32))], true);
+            }
+            let end = h.app.cam;
+            assert!((end.yaw - start.yaw).abs() < 1e-9 && (end.pitch - start.pitch).abs() < 1e-9, "case 1 keeps pan after Ctrl release: {end:?}");
+            assert!(end.target.dist(mid.target) > 1e-3, "case 1 continues panning");
+            run_frame(
+                &mut h,
+                &mut time,
+                vec![Event::PointerButton { pos: at + vec2(120.0, 72.0), button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE }],
+                true,
+            );
+        }
+
+        // Case 2: Middle-press arrives while unfocused (stale NONE modifiers), then focus + Ctrl
+        // arrive on the following frame as the drag moves.
+        {
+            let (mut h, mut time, at) = setup();
+            let start = h.app.cam;
+            run_frame(&mut h, &mut time, vec![Event::WindowFocused(false)], false);
+            run_frame(
+                &mut h,
+                &mut time,
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE },
+                ],
+                false,
+            );
+            run_frame(
+                &mut h,
+                &mut time,
+                vec![Event::WindowFocused(true), Event::ModifiersChanged(ctrl), Event::PointerMoved(at + vec2(12.0, 8.0))],
+                true,
+            );
+            for i in 2..=6 {
+                run_frame(&mut h, &mut time, vec![Event::PointerMoved(at + vec2(12.0 * i as f32, 8.0 * i as f32))], true);
+            }
+            let end = h.app.cam;
+            assert!((end.yaw - start.yaw).abs() < 1e-9 && (end.pitch - start.pitch).abs() < 1e-9, "case 2 must pan, not orbit: {end:?}");
+            assert!(end.target.dist(start.target) > 1e-3, "case 2 must pan the camera");
+            run_frame(
+                &mut h,
+                &mut time,
+                vec![Event::PointerButton { pos: at + vec2(72.0, 48.0), button: PointerButton::Middle, pressed: false, modifiers: ctrl }],
+                true,
+            );
+        }
+
+        // Case 3: Shift+middle zoom into an unfocused window (press-before-focus).
+        {
+            let (mut h, mut time, at) = setup();
+            let start = h.app.cam;
+            run_frame(&mut h, &mut time, vec![Event::WindowFocused(false)], false);
+            run_frame(
+                &mut h,
+                &mut time,
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE },
+                ],
+                false,
+            );
+            run_frame(
+                &mut h,
+                &mut time,
+                vec![Event::WindowFocused(true), Event::ModifiersChanged(Modifiers::SHIFT), Event::PointerMoved(at + vec2(0.0, 40.0))],
+                true,
+            );
+            let end = h.app.cam;
+            assert!((end.yaw - start.yaw).abs() < 1e-9 && (end.pitch - start.pitch).abs() < 1e-9, "case 3 must zoom, not orbit: {end:?}");
+            assert!((end.distance - start.distance).abs() > 1e-3, "case 3 must change camera distance");
+        }
+
+        // Case 4: Regression guard — a plain middle orbit begun while focused stays orbit even if
+        // Ctrl is pressed partway through (#9557).
+        {
+            let (mut h, mut time, at) = setup();
+            let start = h.app.cam;
+            run_frame(&mut h, &mut time, vec![Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(at)], true);
+            run_frame(
+                &mut h,
+                &mut time,
+                vec![Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE }],
+                true,
+            );
+            for i in 1..=4 {
+                run_frame(&mut h, &mut time, vec![Event::PointerMoved(at + vec2(10.0 * i as f32, 0.0))], true);
+            }
+            let mid = h.app.cam;
+            assert!((mid.yaw - start.yaw).abs() > 1e-3, "focused plain middle drag orbits");
+            run_frame(&mut h, &mut time, vec![Event::ModifiersChanged(ctrl)], true);
+            for i in 5..=8 {
+                run_frame(&mut h, &mut time, vec![Event::PointerMoved(at + vec2(10.0 * i as f32, 0.0))], true);
+            }
+            let end = h.app.cam;
+            assert!((end.yaw - mid.yaw).abs() > 1e-3, "focused orbit keeps orbiting after Ctrl is pressed");
         }
     }
 }

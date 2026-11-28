@@ -182,12 +182,33 @@ mod w23a_engine_integration_tests {
             .clone();
         assert_eq!(command(&mut session, "drawing.dimension.inspect", json!({"dimension": dimension}))["status"], "ok");
 
+        // Exercise the real status contract with more than one dimension.
+        let other = command(
+            &mut session,
+            "drawing.dimension.add",
+            json!({
+                "view": view,
+                "kind": {"radial": {"edge": [65, 50, 20]}},
+                "text": {"at": [40.0, 30.0]}
+            }),
+        )["dimension"]
+            .clone();
+        let expected_ids = BTreeSet::from([dimension.as_str().expect("first dimension ID"), other.as_str().expect("second dimension ID")]);
+        assert_eq!(expected_ids.len(), 2);
+        let before = from_status(&command(&mut session, "drawing.status", json!({})));
+        assert_eq!(before.dimensions.len(), expected_ids.len());
+        assert_eq!(before.dimensions.iter().map(|item| item.id.as_str()).collect::<BTreeSet<_>>(), expected_ids);
+        assert!(before.dimensions.iter().all(|item| item.status == "ok"));
+
         let drawing = command(&mut session, "drawing.close", json!({}))["closed"].clone();
         assert!(drawing.is_string(), "drawing.close must return encoded drawing ID");
         command(&mut session, "timeline.delete", json!({"feature": "Bore1"}));
         command(&mut session, "drawing.open", json!({"drawing": drawing}));
         let engine_status = command(&mut session, "drawing.status", json!({}));
         let attention = from_status(&engine_status);
+        assert_eq!(attention.dimensions.len(), expected_ids.len());
+        assert_eq!(attention.dimensions.iter().map(|item| item.id.as_str()).collect::<BTreeSet<_>>(), expected_ids);
+        assert!(attention.views.iter().any(|item| Some(item.id.as_str()) == view.as_str()));
         let id = dimension.as_str().expect("dimension ID");
         let lost = attention
             .dimensions
