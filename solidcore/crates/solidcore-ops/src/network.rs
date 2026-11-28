@@ -3,12 +3,19 @@
 //! are the record's ([`Curve`]), each over its natural range; ops checks the counts, converts,
 //! hands the kernel the model's zone tolerance and names its refusals.
 
+use solidcore::curve::from_parameters::from_parameters;
+use solidcore::error::SolidError;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
+use solidcore::kernel::Kernel;
+use solidcore::math::Vec3;
+use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::gordon::{gordon as kernel_gordon, NetworkRefusal, MAX_CURVES, MIN_CURVES};
-use solidcore_record::brep::{Brep as Record, Curve};
+use solidcore::nurbs::network::{self as net, sources};
+use solidcore::surface::from_parameters::from_parameters as surface_from_parameters;
+use solidcore_record::brep::{Brep as Record, Curve, Surface};
 
 use crate::session::run;
-use crate::surface::{record, sheet, splines};
+use crate::surface::{record, sheet, splines, Out};
 use crate::{Error, Result};
 
 /// The refusal as ops names it.
@@ -70,6 +77,470 @@ pub fn gordon(us: &[Curve], vs: &[Curve]) -> Result<(Record, f64)> {
     });
     let sheet = record(made)?;
     Ok((sheet, bound.ok_or(Error::Exception)?))
+}
+
+/// A refusal inside a kernel call, or its value.
+macro_rules! refused {
+    ($e:expr) => {
+        match $e {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        }
+    };
+}
+/// Most curves in one direction of a boundary surface's network.
+pub const MAX_BOUNDARY_CURVES: usize = net::MAX_NETWORK_CURVES;
+
+/// How smoothly a boundary surface meets the face beside one of its curves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Continuity {
+    /// Position only.
+    #[default]
+    G0,
+    /// Tangent: the same tangent plane along the curve.
+    G1,
+    /// Curvature: the same tangent plane and normal curvature along the curve.
+    G2,
+}
+
+/// The face beside an edge of a boundary curve: its surface over its domain, and whether its
+/// loop runs the edge the way the chain does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Beside {
+    /// The face's surface.
+    pub surface: Surface,
+    /// The face's domain, `[[u0, u1], [v0, v1]]`.
+    pub domain: [[f64; 2]; 2],
+    /// Whether the face's loop runs the edge the way the chain does.
+    pub along: bool,
+}
+
+/// One edge of a boundary curve: its curve over its interval in the chain's direction (from
+/// where the chain enters it to where it leaves), and the face beside it (for G1 and G2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgePiece {
+    /// The edge's curve.
+    pub curve: Curve,
+    /// Its interval, in the chain's direction.
+    pub interval: [f64; 2],
+    /// The face beside it, for a curve with a condition.
+    pub beside: Option<Beside>,
+}
+
+/// One curve of a boundary surface's network ([`boundary_surface`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BoundaryCurve {
+    /// Sketch curves meeting end to end, each over its interval.
+    Sketch(Vec<(Curve, [f64; 2])>),
+    /// The points of a 3D sketch curve, followed smoothly.
+    Points(Vec<[f64; 3]>),
+    /// A chain of a body's edges, with its continuity with the faces beside them.
+    Edges {
+        /// The edges in the chain's order.
+        pieces: Vec<EdgePiece>,
+        /// The continuity with the faces beside them.
+        continuity: Continuity,
+    },
+    /// A side collapsed to a point (a three-sided patch).
+    Point([f64; 3]),
+}
+
+/// A curve of a boundary surface's network as the caller gave it: in `v` (else `u`), at
+/// `index`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurveRef {
+    /// Whether it is one of the cross curves (`v`).
+    pub v: bool,
+    /// Its index in its list.
+    pub index: usize,
+}
+
+/// Why a curve of a boundary surface cannot be measured or evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceProblem {
+    /// No pieces, or too many.
+    Count,
+    /// Pieces that do not meet end to end.
+    Apart,
+    /// No length.
+    NoLength,
+    /// It cannot be evaluated.
+    NotEvaluated,
+    /// A point that is not a finite number.
+    NotFinite,
+}
+
+/// What a fit that could not be made close enough was fitting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FitTarget {
+    /// The curve itself.
+    Curve(CurveRef),
+    /// The surface's cross-boundary tangent along the curve.
+    CrossTangent(CurveRef),
+}
+
+/// Why a boundary surface is refused, naming its curves as the caller gave them (the kernel's
+/// `solidcore::nurbs::network::NetworkRefusal`, and a curve that cannot be made).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(missing_docs)] // each field is the kernel's, documented there
+pub enum BoundaryRefusal {
+    Source {
+        curve: CurveRef,
+        problem: SourceProblem,
+    },
+    TooManyPieces {
+        curve: CurveRef,
+    },
+    NotEvaluated {
+        curve: CurveRef,
+    },
+    PointMoves {
+        curve: CurveRef,
+    },
+    PointConditioned {
+        curve: CurveRef,
+    },
+    NoLength {
+        curve: CurveRef,
+    },
+    Miss {
+        a: CurveRef,
+        b: CurveRef,
+        gap: f64,
+        at: [f64; 3],
+        tol: f64,
+    },
+    CrossTwice {
+        a: CurveRef,
+        b: CurveRef,
+    },
+    NotFitted {
+        what: FitTarget,
+        off: f64,
+        joint: Option<([f64; 3], f64)>,
+    },
+    CrossedOutOfOrder {
+        curve: CurveRef,
+    },
+    TooManyCurves,
+    Closed {
+        curve: CurveRef,
+    },
+    ConditionsBothWays,
+    TooFewCurves,
+    OneCurve,
+    PointMisplaced,
+    OutOfOrder {
+        curve: CurveRef,
+    },
+    MeetAtEnd {
+        a: CurveRef,
+        b: CurveRef,
+    },
+    PointInside {
+        curve: CurveRef,
+    },
+    ConditionInside {
+        curve: CurveRef,
+    },
+    MustStartOn {
+        v: CurveRef,
+        u: CurveRef,
+    },
+    NoDirection {
+        v: CurveRef,
+        u: CurveRef,
+    },
+    LeavesFace {
+        v: CurveRef,
+        u: CurveRef,
+        continuity: Continuity,
+        degrees: f64,
+    },
+    TurnsBack {
+        v: CurveRef,
+        u: CurveRef,
+    },
+    CurvatureOff {
+        v: CurveRef,
+        u: CurveRef,
+        got: f64,
+        want: f64,
+    },
+    TangentTurnsBack {
+        curve: CurveRef,
+    },
+    FaceNotEvaluated {
+        curve: CurveRef,
+        at: [f64; 3],
+    },
+    FaceNoNormal {
+        curve: CurveRef,
+    },
+    AlongNormal {
+        curve: CurveRef,
+    },
+    NoOutward {
+        curve: CurveRef,
+    },
+    CrossEndAndPartway,
+    CrossOutOfOrder,
+    SamePlace,
+    OnEachOther {
+        a: CurveRef,
+        b: CurveRef,
+    },
+}
+
+fn curve_ref(c: net::CurveId) -> CurveRef {
+    CurveRef {
+        v: c.family == net::Family::V,
+        index: c.index,
+    }
+}
+
+fn continuity_of(c: net::Continuity) -> Continuity {
+    match c {
+        net::Continuity::G0 => Continuity::G0,
+        net::Continuity::G1 => Continuity::G1,
+        net::Continuity::G2 => Continuity::G2,
+    }
+}
+
+/// The kernel's refusal as ops names it (field for field).
+fn boundary_refusal(r: net::NetworkRefusal) -> BoundaryRefusal {
+    use net::NetworkRefusal as K;
+    use BoundaryRefusal as B;
+    let c = curve_ref;
+    match r {
+        K::TooManyPieces { curve } => B::TooManyPieces { curve: c(curve) },
+        K::NotEvaluated { curve } => B::NotEvaluated { curve: c(curve) },
+        K::PointMoves { curve } => B::PointMoves { curve: c(curve) },
+        K::PointConditioned { curve } => B::PointConditioned { curve: c(curve) },
+        K::NoLength { curve } => B::NoLength { curve: c(curve) },
+        K::Miss { a, b, gap, at, tol } => B::Miss {
+            a: c(a),
+            b: c(b),
+            gap,
+            at,
+            tol,
+        },
+        K::CrossTwice { a, b } => B::CrossTwice { a: c(a), b: c(b) },
+        K::NotFitted { what, off, joint } => B::NotFitted {
+            what: match what {
+                net::Fitted::Curve(x) => FitTarget::Curve(c(x)),
+                net::Fitted::CrossTangent(x) => FitTarget::CrossTangent(c(x)),
+            },
+            off,
+            joint,
+        },
+        K::CrossedOutOfOrder { curve } => B::CrossedOutOfOrder { curve: c(curve) },
+        K::TooManyCurves => B::TooManyCurves,
+        K::Closed { curve } => B::Closed { curve: c(curve) },
+        K::ConditionsBothWays => B::ConditionsBothWays,
+        K::TooFewCurves => B::TooFewCurves,
+        K::OneCurve => B::OneCurve,
+        K::PointMisplaced => B::PointMisplaced,
+        K::OutOfOrder { curve } => B::OutOfOrder { curve: c(curve) },
+        K::MeetAtEnd { a, b } => B::MeetAtEnd { a: c(a), b: c(b) },
+        K::PointInside { curve } => B::PointInside { curve: c(curve) },
+        K::ConditionInside { curve } => B::ConditionInside { curve: c(curve) },
+        K::MustStartOn { v, u } => B::MustStartOn { v: c(v), u: c(u) },
+        K::NoDirection { v, u } => B::NoDirection { v: c(v), u: c(u) },
+        K::LeavesFace {
+            v,
+            u,
+            continuity,
+            degrees,
+        } => B::LeavesFace {
+            v: c(v),
+            u: c(u),
+            continuity: continuity_of(continuity),
+            degrees,
+        },
+        K::TurnsBack { v, u } => B::TurnsBack { v: c(v), u: c(u) },
+        K::CurvatureOff { v, u, got, want } => B::CurvatureOff {
+            v: c(v),
+            u: c(u),
+            got,
+            want,
+        },
+        K::TangentTurnsBack { curve } => B::TangentTurnsBack { curve: c(curve) },
+        K::FaceNotEvaluated { curve, at } => B::FaceNotEvaluated {
+            curve: c(curve),
+            at,
+        },
+        K::FaceNoNormal { curve } => B::FaceNoNormal { curve: c(curve) },
+        K::AlongNormal { curve } => B::AlongNormal { curve: c(curve) },
+        K::NoOutward { curve } => B::NoOutward { curve: c(curve) },
+        K::CrossEndAndPartway => B::CrossEndAndPartway,
+        K::CrossOutOfOrder => B::CrossOutOfOrder,
+        K::SamePlace => B::SamePlace,
+        K::OnEachOther { a, b } => B::OnEachOther { a: c(a), b: c(b) },
+    }
+}
+
+fn source_problem(p: sources::SourceRefusal) -> SourceProblem {
+    match p {
+        sources::SourceRefusal::Count => SourceProblem::Count,
+        sources::SourceRefusal::Apart => SourceProblem::Apart,
+        sources::SourceRefusal::NoLength => SourceProblem::NoLength,
+        sources::SourceRefusal::NotEvaluated => SourceProblem::NotEvaluated,
+        sources::SourceRefusal::NotFinite => SourceProblem::NotFinite,
+    }
+}
+
+/// A record curve over a record interval as the kernel's piece, run the way `interval` runs.
+fn piece(k: &Kernel, curve: &Curve, interval: [f64; 2]) -> solidcore::Result<Out<sources::Piece>> {
+    let Ok(record) = solidcore_convert::curve(curve) else {
+        return Ok(Err(Error::Argument));
+    };
+    let [a, z] = interval;
+    let made = match from_parameters(k, &record, [a.min(z), a.max(z)]) {
+        Ok(made) => made,
+        Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+        Err(e) => return Err(e),
+    };
+    let (lo, hi) = (made.interval.min(), made.interval.max());
+    Ok(Ok(sources::Piece {
+        curve: made.curve,
+        interval: if z < a { [hi, lo] } else { [lo, hi] },
+    }))
+}
+
+/// A refusal of the curve `at`'s source, or its value.
+macro_rules! sourced {
+    ($e:expr, $at:expr) => {
+        match $e {
+            Ok(x) => x,
+            Err(problem) => {
+                return Ok(Err(Error::Boundary(BoundaryRefusal::Source {
+                    curve: $at,
+                    problem: source_problem(problem),
+                })))
+            }
+        }
+    };
+}
+
+/// The kernel's curve of a network for `c`.
+fn net_curve<'k>(
+    k: &'k Kernel,
+    c: &BoundaryCurve,
+    at: CurveRef,
+) -> solidcore::Result<Out<net::NetworkCurve<'k>>> {
+    let mut condition = None;
+    let curve: Box<dyn net::NetCurve + 'k> = match c {
+        BoundaryCurve::Sketch(list) => {
+            let mut pieces = Vec::new();
+            for (curve, interval) in list {
+                pieces.push(refused!(piece(k, curve, *interval)?));
+            }
+            Box::new(sourced!(
+                sources::CurveChain::new(k, pieces, sources::Measure::Exact, true)?,
+                at
+            ))
+        }
+        BoundaryCurve::Points(pts) => {
+            let pts: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+            Box::new(sourced!(sources::Polyline::new(&pts)?, at))
+        }
+        BoundaryCurve::Edges { pieces, continuity } => {
+            let mut chain = Vec::new();
+            let mut sides = Vec::new();
+            for e in pieces {
+                let p = refused!(piece(k, &e.curve, e.interval)?);
+                if *continuity != Continuity::G0 {
+                    let Some(b) = &e.beside else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    let Ok(record) = solidcore_convert::surface(&b.surface) else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    let (surface, _) = match surface_from_parameters(k, &record, b.domain) {
+                        Ok(made) => made,
+                        Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+                        Err(e) => return Err(e),
+                    };
+                    let edge = refused!(piece(k, &e.curve, e.interval)?);
+                    sides.push(sources::EdgeSide {
+                        edge,
+                        surface,
+                        along: b.along,
+                    });
+                }
+                chain.push(p);
+            }
+            if *continuity != Continuity::G0 {
+                let faces = sourced!(sources::EdgeFaces::new(k, sides)?, at);
+                let order = match continuity {
+                    Continuity::G2 => net::Continuity::G2,
+                    _ => net::Continuity::G1,
+                };
+                condition = Some((order, Box::new(faces) as Box<dyn net::CrossFace + 'k>));
+            }
+            Box::new(sourced!(
+                sources::CurveChain::new(k, chain, sources::Measure::Sampled, false)?,
+                at
+            ))
+        }
+        BoundaryCurve::Point(p) => Box::new(net::PointCurve(Vec3::new(p[0], p[1], p[2]))),
+    };
+    Ok(Ok(net::NetworkCurve { curve, condition }))
+}
+
+/// The record's spline of a non-rational kernel surface.
+fn record_spline(s: &BSplineSurface) -> Out<Surface> {
+    let Some(n) = s.gw_nurb() else {
+        return Err(Error::Exception);
+    };
+    let points = n
+        .rows()
+        .map(|row| row.iter().map(|c| [c.x, c.y, c.z]).collect())
+        .collect();
+    Ok(Surface::Spline {
+        u_knots: n.u_knots().to_vec(),
+        v_knots: n.v_knots().to_vec(),
+        points,
+    })
+}
+
+/// The surface Boundary Surface builds through the curves `u` and the cross curves `v` (possibly
+/// none): the kernel's curve-network surface (`solidcore::nurbs::network`), curves crossing
+/// within `cross` and fitted within `fit` (mm). Ops converts the curves and faces and names the
+/// kernel's refusals ([`BoundaryRefusal`]).
+///
+/// # Errors
+/// [`Error::Boundary`] for a network the kernel refuses; [`Error::Argument`] for a curve, an
+/// interval or a face the kernel refuses, or a G1 or G2 edge with no face beside it; the
+/// kernel's status.
+pub fn boundary_surface(
+    u: &[BoundaryCurve],
+    v: &[BoundaryCurve],
+    cross: f64,
+    fit: f64,
+) -> Result<Surface> {
+    run("network::boundary_surface", |k| {
+        let k: &Kernel = k;
+        let mut nets = [Vec::new(), Vec::new()];
+        for (family, list) in [u, v].iter().enumerate() {
+            for (index, c) in list.iter().enumerate() {
+                let at = CurveRef {
+                    v: family == 1,
+                    index,
+                };
+                let made = refused!(net_curve(k, c, at)?);
+                if let Some(slot) = nets.get_mut(family) {
+                    slot.push(made);
+                }
+            }
+        }
+        let [nu, nv] = nets;
+        match net::network_surface(nu, nv, net::Tolerances { cross, fit })? {
+            Ok(s) => Ok(record_spline(&s)),
+            Err(r) => Ok(Err(Error::Boundary(boundary_refusal(r)))),
+        }
+    })?
 }
 
 #[cfg(test)]

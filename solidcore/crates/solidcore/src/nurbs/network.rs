@@ -1,0 +1,2831 @@
+//! Surfaces through curve networks (Boundary Surface): one non-rational B-spline surface through
+//! curves in one direction (a loft that skins them), or through curves in two directions that
+//! cross each other (a Gordon surface; with two curves each way, the bilinearly blended Coons
+//! patch). A boundary curve may carry a continuity condition with a neighbouring face
+//! ([`CrossFace`]): G1, the surface leaves that face tangent to it, or G2, with its normal
+//! curvature as well.
+//!
+//! Upstream: none (not upstream; solidcore-native). Moved from SolidCraft's
+//! `crates/kernel/src/network.rs` with its results (#23840): the method below is that
+//! construction's, on the kernel's spline space ([`super::spline_space`]).
+//!
+//! | Rust                 | Upstream |
+//! |----------------------|----------|
+//! | [`network_surface`]  | none     |
+//! | [`NetCurve`], [`PointCurve`], [`CrossFace`], [`FaceFrame`] | none |
+//! | [`NetworkRefusal`]   | none     |
+//!
+//! Method:
+//! - Each curve is measured by (normalised) arc length. Where curves of the two directions cross
+//!   (`closest`: refused when they miss by more than the crossing tolerance, or cross twice),
+//!   the crossing positions give the network's parameters: `ū_j` (where v-curve `j` crosses the
+//!   u-curves) and `v̄_i` the other way, averages of the relative positions over the curves.
+//!   With curves in one direction only, `v̄_i` is the mean distance between neighbours (chord
+//!   length, NURBS Book §9.2.1 applied across).
+//! - Each curve is reparameterised onto the network parameter by a monotone cubic through its
+//!   crossings, so that every u-curve passes crossing `j` at `ū_j`; the small gap at a crossing
+//!   (within tolerance) is closed by moving each curve onto the crossing's mid-point, the move
+//!   spread linearly between crossings.
+//! - All curves of one direction, and the cross-boundary derivative functions, are fitted in one
+//!   common cubic spline space whose breaks include every crossing parameter (refined until each
+//!   is within tolerance): so they are compatible from the start and pass exactly through the
+//!   crossing points.
+//! - The surface is Gordon's `S = P_u + P_v − P_uv` (W. J. Gordon, "Spline-blended surface
+//!   interpolation through curve networks", 1969; the NURBS Book, ch. 10, interpolation of a
+//!   bidirectional curve network): `P_u` interpolates the u-curves across v (skinning: the same
+//!   interpolation applied to every column of control points), `P_v` the v-curves across u, and
+//!   `P_uv` the crossing points both ways, by the same two interpolation operators. `S` then
+//!   reproduces every curve. Two curves each way and linear operators give the bilinearly blended
+//!   Coons patch (S. A. Coons, 1967); curves in one direction only give `S = P_u`.
+//! - A continuity condition enters the across-v operator as Hermite end conditions (NURBS Book
+//!   §9.2.2): the surface's first (G1) and second (G2) v-derivatives along the boundary curve.
+//!   The first lies in the face's tangent plane, pointing away from the face (or into it at the
+//!   far end); the second has the normal component `II(T, T)` that matches the face's normal
+//!   curvature in that direction (the face's second fundamental form). A curve that crosses
+//!   such a boundary is part of the surface, so it must already leave the face tangent to it
+//!   (G1) and with its curvature (G2), within tolerance; otherwise the network is refused,
+//!   naming the curve.
+//! - The three surfaces are brought into one space ([`embed`]: Bézier degree elevation and knot
+//!   insertion) and summed.
+//! - A side may collapse to a point ([`PointCurve`]: the apex of a three-sided patch, where the
+//!   two sides beside it meet). The curves through it cross it at the point itself, so the side
+//!   stays one point; the surface is singular there, as a three-sided tensor patch must be.
+//!
+//! Continuity conditions may sit on curves of one direction only (on two boundaries that meet
+//! at a corner the cross derivatives would also have to agree on the twist there: not supported
+//! yet), and only on the first and last curves of that direction. Closed curves are not
+//! supported yet.
+//!
+//! Deviations: none (no upstream counterpart). Refusals are [`NetworkRefusal`]s naming each
+//! curve by its family and its index in the caller's list ([`CurveId`]), where the SolidCraft
+//! copy formatted a message with its label. Input is hostile: sizes are capped, every
+//! evaluation is checked, and nothing here panics. No recursion.
+
+use crate::error::{Result, SolidError};
+use crate::math::Vec3;
+use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::math::CPoint;
+use crate::nurbs::spline_space::{embed, gt, hold, Cond, Interpolant, Linear, Monotone, Space};
+use crate::nurbs::srf_basic::Surface;
+use crate::query::api_queries::point_distance;
+
+pub mod sources;
+
+const OP: &str = "nurbs::network";
+
+/// Most curves in one direction of a network.
+pub const MAX_NETWORK_CURVES: usize = 32;
+/// Most spans of the common fitting space in one direction.
+const MAX_SPANS: usize = 512;
+/// Fewest spans the fitting starts with in one direction.
+const MIN_SPANS: usize = 8;
+/// Samples of a curve's arc-length table (its joints are added to them).
+const TABLE: usize = 256;
+/// Most joints of one curve ([`NetCurve::joints`]).
+const MAX_JOINTS: usize = 1024;
+/// How far a curve that crosses a G1 or G2 boundary may lean out of the face's tangent plane
+/// there (radians, about 1°).
+const TANGENT_TOL: f64 = 0.0175;
+/// How much a curve that crosses a G2 boundary may differ from the face's normal curvature in
+/// its direction there, relative to that curvature (or to one over the network's size, when
+/// larger).
+const CURVATURE_TOL: f64 = 0.02;
+
+fn bad(reason: &'static str) -> SolidError {
+    SolidError::invalid_input(OP, reason)
+}
+
+/// A curve of a network: its points along a parameter running over `[0, 1]` (any regular
+/// parameterisation; the network measures its arc length).
+pub trait NetCurve {
+    /// The point at `t`, or `None` where the curve cannot be evaluated.
+    fn point(&mut self, t: f64) -> Option<Vec3>;
+
+    /// A side collapsed to a point (a three-sided patch: the apex where two sides meet). Any
+    /// other curve of no length is refused.
+    fn is_point(&self) -> bool {
+        false
+    }
+
+    /// Where two of the curve's pieces meet with the largest change of direction, and that
+    /// change (radians, from 0 for pieces that meet tangent to π for one that turns back): named
+    /// when the curve cannot be fitted. `None` for a curve of one piece.
+    fn sharpest_joint(&self) -> Option<(Vec3, f64)> {
+        None
+    }
+
+    /// The parameters in `(0, 1)` where two of the curve's pieces meet. The curve may change
+    /// speed there, and its derivatives may jump: the network measures it, and fits it, piece by
+    /// piece. None for a curve of one piece.
+    fn joints(&self) -> Vec<f64> {
+        Vec::new()
+    }
+}
+
+/// A side of a network collapsed to one point: the apex of a three-sided patch, where the two
+/// sides beside it meet.
+pub struct PointCurve(pub Vec3);
+
+impl NetCurve for PointCurve {
+    fn point(&mut self, _: f64) -> Option<Vec3> {
+        Some(self.0)
+    }
+
+    fn is_point(&self) -> bool {
+        true
+    }
+}
+
+/// A face along a boundary curve, seen from a point of the curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceFrame {
+    /// The face's unit normal there.
+    pub normal: Vec3,
+    /// A unit vector in the face's tangent plane, square to the curve, pointing away from the
+    /// face (out across its edge).
+    pub outward: Vec3,
+    /// The face's second fundamental form against `normal` (`II(w, w)`: the normal component of
+    /// the second derivative of a curve on the face with first derivative `w`), in the
+    /// orthonormal basis of the tangent asked about `t` (made unit in the tangent plane, running
+    /// the way it was given) and `outward` `b`: `[II(t, t), II(t, b), II(b, b)]`.
+    pub form: [f64; 3],
+}
+
+/// The face a boundary curve runs along: its frame at a point of the curve (`tangent`: the
+/// curve's direction there, either way).
+pub trait CrossFace {
+    /// The frame at `at`, or `None` where the face cannot be evaluated there.
+    fn frame(&mut self, at: Vec3, tangent: Vec3) -> Option<FaceFrame>;
+}
+
+/// How smoothly a surface meets a neighbouring face across a boundary curve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Continuity {
+    /// Position only.
+    #[default]
+    G0,
+    /// Tangent: the same tangent plane along the curve.
+    G1,
+    /// Curvature: the same tangent plane and normal curvature along the curve.
+    G2,
+}
+
+impl Continuity {
+    /// The number of cross-boundary derivatives it fixes.
+    pub fn order(self) -> usize {
+        match self {
+            Continuity::G0 => 0,
+            Continuity::G1 => 1,
+            Continuity::G2 => 2,
+        }
+    }
+}
+
+/// One curve of a network: the curve, and its continuity with a face.
+pub struct NetworkCurve<'a> {
+    /// The curve.
+    pub curve: Box<dyn NetCurve + 'a>,
+    /// Its continuity with the face beside it, and that face.
+    pub condition: Option<(Continuity, Box<dyn CrossFace + 'a>)>,
+}
+
+/// The two directions of a network, as the caller gave them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// The curves given first (`u`).
+    U,
+    /// The curves given second (`v`).
+    V,
+}
+
+/// A curve of a network as the caller gave it: its family and its index in that list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurveId {
+    /// Which list.
+    pub family: Family,
+    /// Its index there.
+    pub index: usize,
+}
+
+/// The tolerances of a network (mm): how close curves must come to cross, and how far the fitted
+/// curves may stray from the given ones.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tolerances {
+    /// How close two curves must come to cross.
+    pub cross: f64,
+    /// How far a fitted curve may stray from the given one.
+    pub fit: f64,
+}
+
+/// What a fit that could not be made close enough was fitting ([`NetworkRefusal::NotFitted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fitted {
+    /// The curve itself.
+    Curve(CurveId),
+    /// The surface's cross-boundary tangent along the curve.
+    CrossTangent(CurveId),
+}
+
+/// Why a network has no surface here, naming its curves as the caller gave them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NetworkRefusal {
+    /// The curve has more than [`MAX_JOINTS`] pieces.
+    TooManyPieces {
+        /// The curve.
+        curve: CurveId,
+    },
+    /// The curve cannot be evaluated somewhere along it.
+    NotEvaluated {
+        /// The curve.
+        curve: CurveId,
+    },
+    /// A point (a side collapsed to a point) that moves.
+    PointMoves {
+        /// The point.
+        curve: CurveId,
+    },
+    /// A point with a continuity condition.
+    PointConditioned {
+        /// The point.
+        curve: CurveId,
+    },
+    /// A curve of no length.
+    NoLength {
+        /// The curve.
+        curve: CurveId,
+    },
+    /// Two curves that pass `gap` apart near `at`, more than the crossing tolerance `tol`.
+    Miss {
+        /// The u-curve.
+        a: CurveId,
+        /// The v-curve.
+        b: CurveId,
+        /// How far apart they pass (mm).
+        gap: f64,
+        /// Where they come closest.
+        at: [f64; 3],
+        /// The crossing tolerance (mm).
+        tol: f64,
+    },
+    /// Two curves that cross more than once.
+    CrossTwice {
+        /// The u-curve.
+        a: CurveId,
+        /// The v-curve.
+        b: CurveId,
+    },
+    /// A fit that cannot be made within its tolerance.
+    NotFitted {
+        /// What was being fitted.
+        what: Fitted,
+        /// How far off the best fit is (mm).
+        off: f64,
+        /// The curve's sharpest joint where it turns, and by how much (radians).
+        joint: Option<([f64; 3], f64)>,
+    },
+    /// A curve crossed out of order.
+    CrossedOutOfOrder {
+        /// The curve.
+        curve: CurveId,
+    },
+    /// More than [`MAX_NETWORK_CURVES`] curves in one direction.
+    TooManyCurves,
+    /// A closed curve.
+    Closed {
+        /// The curve.
+        curve: CurveId,
+    },
+    /// Continuity conditions on curves of both directions.
+    ConditionsBothWays,
+    /// Fewer than two curves in one direction and no crossing curves.
+    TooFewCurves,
+    /// One curve in one direction, crossed, with no condition.
+    OneCurve,
+    /// A point that stands for more than one side, or with no curve running from it.
+    PointMisplaced,
+    /// A curve crossing the others out of order, or two of them at one point.
+    OutOfOrder {
+        /// The curve.
+        curve: CurveId,
+    },
+    /// Two curves of a loft that meet at an end the other curves do not reach.
+    MeetAtEnd {
+        /// The first.
+        a: CurveId,
+        /// The second.
+        b: CurveId,
+    },
+    /// A point inside the network.
+    PointInside {
+        /// The point.
+        curve: CurveId,
+    },
+    /// A condition on a curve inside the network.
+    ConditionInside {
+        /// The curve.
+        curve: CurveId,
+    },
+    /// A crossing curve that crosses the lone conditioned curve partway along.
+    MustStartOn {
+        /// The crossing curve.
+        v: CurveId,
+        /// The conditioned curve.
+        u: CurveId,
+    },
+    /// A crossing curve with no direction where it meets the conditioned curve.
+    NoDirection {
+        /// The crossing curve.
+        v: CurveId,
+        /// The conditioned curve.
+        u: CurveId,
+    },
+    /// A crossing curve that meets the conditioned curve at an angle to its face.
+    LeavesFace {
+        /// The crossing curve.
+        v: CurveId,
+        /// The conditioned curve.
+        u: CurveId,
+        /// The conditioned curve's continuity.
+        continuity: Continuity,
+        /// The angle to the face (degrees).
+        degrees: f64,
+    },
+    /// A crossing curve that turns back over the face of the conditioned curve.
+    TurnsBack {
+        /// The crossing curve.
+        v: CurveId,
+        /// The conditioned curve.
+        u: CurveId,
+    },
+    /// A crossing curve whose normal curvature at the G2 curve is not the face's.
+    CurvatureOff {
+        /// The crossing curve.
+        v: CurveId,
+        /// The conditioned curve.
+        u: CurveId,
+        /// The crossing curve's normal curvature (per mm).
+        got: f64,
+        /// The face's (per mm).
+        want: f64,
+    },
+    /// The surface's tangent across the conditioned curve would turn back over its face.
+    TangentTurnsBack {
+        /// The conditioned curve.
+        curve: CurveId,
+    },
+    /// The face along the conditioned curve cannot be evaluated at `at`.
+    FaceNotEvaluated {
+        /// The conditioned curve.
+        curve: CurveId,
+        /// Where.
+        at: [f64; 3],
+    },
+    /// The face along the conditioned curve has no normal.
+    FaceNoNormal {
+        /// The conditioned curve.
+        curve: CurveId,
+    },
+    /// The conditioned curve runs along its face's normal.
+    AlongNormal {
+        /// The conditioned curve.
+        curve: CurveId,
+    },
+    /// The face along the conditioned curve has no outward direction.
+    NoOutward {
+        /// The conditioned curve.
+        curve: CurveId,
+    },
+    /// A curve crosses the others at the end of some and partway along others.
+    CrossEndAndPartway,
+    /// The curves cross out of order.
+    CrossOutOfOrder,
+    /// Two curves cross the others at the same place.
+    SamePlace,
+    /// Two curves of a loft that lie on each other.
+    OnEachOther {
+        /// The first.
+        a: CurveId,
+        /// The second.
+        b: CurveId,
+    },
+}
+
+/// What stops a construction step: a refusal, or a failure of the kernel.
+#[derive(Debug)]
+enum Stop {
+    Refused(NetworkRefusal),
+    Failed(SolidError),
+}
+
+impl From<SolidError> for Stop {
+    fn from(e: SolidError) -> Self {
+        Stop::Failed(e)
+    }
+}
+
+impl From<NetworkRefusal> for Stop {
+    fn from(r: NetworkRefusal) -> Self {
+        Stop::Refused(r)
+    }
+}
+
+type Step<T> = std::result::Result<T, Stop>;
+
+fn refuse<T>(r: NetworkRefusal) -> Step<T> {
+    Err(Stop::Refused(r))
+}
+
+fn internal(reason: &'static str) -> Stop {
+    Stop::Failed(bad(reason))
+}
+
+/// `|a - b|`.
+fn dist(a: Vec3, b: Vec3) -> f64 {
+    (a - b).length()
+}
+
+/// Whether every component of `v` is finite.
+fn finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// `v` made unit, or `None` for a zero or non-finite vector.
+fn unit(v: Vec3) -> Option<Vec3> {
+    let len = v.length();
+    (len > 0.0 && len.is_finite()).then(|| v / len)
+}
+
+/// The distance from `p` to the segment from `a` to `b`.
+fn dist_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    let t = if len2 > 0.0 {
+        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    dist(a + ab * t, p)
+}
+
+fn array(p: Vec3) -> [f64; 3] {
+    [p.x, p.y, p.z]
+}
+
+/// A curve measured by arc length: `point(s)` with `s` in `[0, 1]` (reversed when `flipped`).
+///
+/// The arc length is measured along a table of samples: evenly spaced in the curve's parameter,
+/// with the curve's joints added. Between the samples the curve's parameter follows a cubic
+/// spline through them, one per piece between joints ([`Piece`]), so the curve is as smooth along
+/// `s` as it is along its own parameter.
+struct Track<'a> {
+    id: CurveId,
+    curve: Box<dyn NetCurve + 'a>,
+    /// Normalised arc length at each table sample, and the sample.
+    s: Vec<f64>,
+    pts: Vec<Vec3>,
+    /// The map from `s` to the curve's parameter, piece by piece (none for a point).
+    pieces: Vec<Piece>,
+    /// Normalised arc length at each of the curve's joints (in its own direction).
+    joints: Vec<f64>,
+    length: f64,
+    flipped: bool,
+    /// A side collapsed to a point ([`PointCurve`]).
+    point: bool,
+    /// The finite-difference step of [`Track::ders`]: a quarter of the smallest cell between
+    /// the evenly spaced samples.
+    step: f64,
+    /// The curve's sharpest joint ([`NetCurve::sharpest_joint`]).
+    joint: Option<(Vec3, f64)>,
+    condition: Option<(Continuity, Box<dyn CrossFace + 'a>)>,
+}
+
+/// One piece of a curve, between two of its joints or ends: a cubic spline from normalised arc
+/// length to the curve's parameter through the table samples on the piece, with its slopes at the
+/// ends (interpolation with end derivatives and knots by averaging, the NURBS Book §9.2.1–9.2.2).
+struct Piece {
+    /// The piece's ends: arc length and parameter.
+    s: [f64; 2],
+    t: [f64; 2],
+    space: Space,
+    ctrl: Vec<f64>,
+}
+
+impl Piece {
+    /// The piece through `nodes` (arc length, parameter), both increasing, with the slopes
+    /// `dt/ds` at its ends (none where the curve stands still); a sample that doesn't move along
+    /// the curve adds nothing and is left out. None for a piece of no length.
+    fn new(nodes: &[(f64, f64)], slopes: [Option<f64>; 2]) -> Result<Option<Piece>> {
+        let mut kept: Vec<(f64, f64)> = Vec::new();
+        for &n in nodes {
+            if kept.last().is_none_or(|l| n.0 > l.0) {
+                kept.push(n);
+            }
+        }
+        let (Some(&first), Some(&last)) = (kept.first(), kept.last()) else {
+            return Ok(None);
+        };
+        if kept.len() < 2 {
+            return Ok(None);
+        }
+        let mut conds: Vec<Cond> = kept.iter().map(|n| Cond { t: n.0, der: 0 }).collect();
+        let mut data: Vec<f64> = kept.iter().map(|n| n.1).collect();
+        for (at, slope) in [first.0, last.0].into_iter().zip(slopes) {
+            if let Some(m) = slope {
+                conds.push(Cond { t: at, der: 1 });
+                data.push(m);
+            }
+        }
+        let interp = Interpolant::lowest(conds, first.0, last.0)?;
+        let ctrl = interp.fit(&data)?;
+        Ok(Some(Piece {
+            s: [first.0, last.0],
+            t: [first.1, last.1],
+            space: interp.space().clone(),
+            ctrl,
+        }))
+    }
+
+    /// The curve's parameter at arc length `s` (on the piece).
+    fn param(&self, s: f64) -> Result<f64> {
+        let t = self
+            .space
+            .eval(&self.ctrl, hold(s, self.s[0], self.s[1]), 0)?;
+        Ok(hold(t, self.t[0], self.t[1]))
+    }
+}
+
+impl<'a> Track<'a> {
+    fn new(id: CurveId, c: NetworkCurve<'a>) -> Step<Track<'a>> {
+        let NetworkCurve {
+            mut curve,
+            condition,
+        } = c;
+        let mut joints = curve.joints();
+        if joints.len() > MAX_JOINTS {
+            return refuse(NetworkRefusal::TooManyPieces { curve: id });
+        }
+        joints.retain(|j| j.is_finite() && *j > 0.0 && *j < 1.0);
+        joints.sort_by(f64::total_cmp);
+        joints.dedup();
+        // The evenly spaced samples, less any within 1e-9 of a joint, and the joints.
+        let mut t: Vec<(f64, bool)> = (0..=TABLE)
+            .map(|k| k as f64 / TABLE as f64)
+            .filter(|tk| !joints.iter().any(|j| (j - tk).abs() < 1e-9))
+            .map(|tk| (tk, false))
+            .chain(joints.iter().map(|j| (*j, true)))
+            .collect();
+        t.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (t, is_joint): (Vec<f64>, Vec<bool>) = t.into_iter().unzip();
+        let point = curve.is_point();
+        let mut at = |tk: f64| -> Step<Vec3> {
+            curve
+                .point(tk)
+                .filter(|p| finite(*p))
+                .ok_or(Stop::Refused(NetworkRefusal::NotEvaluated { curve: id }))
+        };
+        let mut pts = Vec::new();
+        for &tk in &t {
+            pts.push(at(tk)?);
+        }
+        let mut s = vec![0.0];
+        let mut acc = 0.0;
+        for w in pts.windows(2) {
+            if let [a, b] = w {
+                acc += dist(*a, *b);
+            }
+            s.push(acc);
+        }
+        if point {
+            // Its parameter runs evenly: every value is the same point.
+            if acc > 1e-9 || !acc.is_finite() {
+                return refuse(NetworkRefusal::PointMoves { curve: id });
+            }
+            if condition
+                .as_ref()
+                .is_some_and(|(g, _)| *g != Continuity::G0)
+            {
+                return refuse(NetworkRefusal::PointConditioned { curve: id });
+            }
+            let step = step(&t);
+            return Ok(Track {
+                id,
+                curve,
+                s: t,
+                pts,
+                pieces: Vec::new(),
+                joints: Vec::new(),
+                length: 0.0,
+                flipped: false,
+                point,
+                step,
+                joint: None,
+                condition: None,
+            });
+        }
+        if !(acc > 1e-9 && acc.is_finite()) {
+            return refuse(NetworkRefusal::NoLength { curve: id });
+        }
+        for x in &mut s {
+            *x /= acc;
+        }
+        // The pieces between joints, each through its samples (a joint ends one and starts the
+        // next), with dt/ds at its ends: the normalised length over the curve's speed there, from
+        // a one-sided difference of second order inside the piece, a 64th of its end cell long.
+        let mut slope = |t0: f64, h: f64| -> Step<Option<f64>> {
+            let (a, b, c) = (at(t0)?, at(t0 + h)?, at(t0 + 2.0 * h)?);
+            let speed = ((b - a) * 4.0 - (c - a)).length() / (2.0 * h.abs());
+            Ok((speed.is_finite() && speed > 1e-9 * acc).then(|| acc / speed))
+        };
+        let tt = |i: usize| t.get(i).copied().ok_or_else(|| internal("a table index"));
+        let ss = |i: usize| s.get(i).copied().ok_or_else(|| internal("a table index"));
+        let mut pieces = Vec::new();
+        let mut from = 0;
+        for k in 1..t.len() {
+            if is_joint.get(k).copied().unwrap_or(false) || k + 1 == t.len() {
+                let nodes: Vec<(f64, f64)> = (from..=k)
+                    .map(|i| Ok((ss(i)?, tt(i)?)))
+                    .collect::<Step<_>>()?;
+                let (t0, t1, tk, tk1) = (tt(from)?, tt(from + 1)?, tt(k)?, tt(k - 1)?);
+                let slopes = [slope(t0, (t1 - t0) / 64.0)?, slope(tk, -(tk - tk1) / 64.0)?];
+                if let Some(piece) = Piece::new(&nodes, slopes)? {
+                    pieces.push(piece);
+                }
+                from = k;
+            }
+        }
+        let joints = s
+            .iter()
+            .zip(&is_joint)
+            .filter(|(_, j)| **j)
+            .map(|(x, _)| *x)
+            .collect();
+        let even: Vec<f64> = s
+            .iter()
+            .zip(&is_joint)
+            .filter(|(_, j)| !**j)
+            .map(|(x, _)| *x)
+            .collect();
+        let condition = condition.filter(|(g, _)| *g != Continuity::G0);
+        let step = step(&even);
+        let joint = curve.sharpest_joint();
+        Ok(Track {
+            id,
+            curve,
+            s,
+            pts,
+            pieces,
+            joints,
+            length: acc,
+            flipped: false,
+            point,
+            step,
+            joint,
+            condition,
+        })
+    }
+
+    fn continuity(&self) -> Continuity {
+        self.condition.as_ref().map_or(Continuity::G0, |(g, _)| *g)
+    }
+
+    /// The point at normalised arc length `s` (clamped to `[0, 1]`).
+    fn point(&mut self, s: f64) -> Step<Vec3> {
+        let s = if self.flipped { 1.0 - s } else { s }.clamp(0.0, 1.0);
+        let k = self
+            .pieces
+            .partition_point(|p| p.s[1] < s)
+            .min(self.pieces.len().saturating_sub(1));
+        let t = match self.pieces.get(k) {
+            Some(piece) => piece.param(s)?,
+            // A point: every parameter is the point.
+            None => s,
+        };
+        let id = self.id;
+        self.curve
+            .point(t)
+            .filter(|p| finite(*p))
+            .ok_or(Stop::Refused(NetworkRefusal::NotEvaluated { curve: id }))
+    }
+
+    /// Normalised arc length at the curve's joints, in its current direction.
+    fn joint_params(&self) -> Vec<f64> {
+        self.joints
+            .iter()
+            .map(|s| if self.flipped { 1.0 - s } else { *s })
+            .collect()
+    }
+
+    /// Normalised arc length at table sample `i` of [`Track::polyline`].
+    fn sample_s(&self, i: usize) -> f64 {
+        let n = self.s.len();
+        if self.flipped {
+            1.0 - self.s.get(n.saturating_sub(1 + i)).copied().unwrap_or(0.0)
+        } else {
+            self.s.get(i).copied().unwrap_or(1.0)
+        }
+    }
+
+    /// The table's points in the curve's current direction.
+    fn polyline(&self) -> Vec<Vec3> {
+        if self.flipped {
+            self.pts.iter().rev().copied().collect()
+        } else {
+            self.pts.clone()
+        }
+    }
+
+    /// The first two derivatives by `s` at `s` (one-sided at the ends), by finite differences
+    /// within one table cell.
+    fn ders(&mut self, s: f64) -> Step<(Vec3, Vec3)> {
+        let h = self.step;
+        if s - 2.0 * h < 0.0 {
+            let (f0, f1, f2, f3) = (
+                self.point(s)?,
+                self.point(s + h)?,
+                self.point(s + 2.0 * h)?,
+                self.point(s + 3.0 * h)?,
+            );
+            Ok((
+                (f0 * -3.0 + f1 * 4.0 - f2) / (2.0 * h),
+                (f0 * 2.0 - f1 * 5.0 + f2 * 4.0 - f3) / (h * h),
+            ))
+        } else if s + 2.0 * h > 1.0 {
+            let (f0, f1, f2, f3) = (
+                self.point(s)?,
+                self.point(s - h)?,
+                self.point(s - 2.0 * h)?,
+                self.point(s - 3.0 * h)?,
+            );
+            Ok((
+                (f0 * 3.0 - f1 * 4.0 + f2) / (2.0 * h),
+                (f0 * 2.0 - f1 * 5.0 + f2 * 4.0 - f3) / (h * h),
+            ))
+        } else {
+            let (a, b, c) = (self.point(s - h)?, self.point(s)?, self.point(s + h)?);
+            Ok(((c - a) / (2.0 * h), (a - b * 2.0 + c) / (h * h)))
+        }
+    }
+}
+
+/// The finite-difference step along a table of parameters: a quarter of its smallest cell, at
+/// most 1e-3.
+fn step(s: &[f64]) -> f64 {
+    let cell = s
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] => Some(b - a),
+            _ => None,
+        })
+        .filter(|d| *d > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    (cell / 4.0).min(1e-3)
+}
+
+/// Where two curves cross: the arc-length positions on each and the mid-point between them.
+#[derive(Clone, Copy, Debug)]
+struct Crossing {
+    s: f64,
+    r: f64,
+    at: Vec3,
+}
+
+/// The one place where `a` and `b` come within `tol` of each other. Refused when they don't, or
+/// do at two places.
+fn closest(a: &mut Track, b: &mut Track, tol: f64) -> Step<Crossing> {
+    let (pa, pb) = (a.polyline(), b.polyline());
+    let longest = |p: &[Vec3]| {
+        p.windows(2)
+            .filter_map(|w| match w {
+                [x, y] => Some(dist(*x, *y)),
+                _ => None,
+            })
+            .fold(0.0, f64::max)
+    };
+    let near = tol + longest(&pa) + longest(&pb);
+    // Distance from each sample of `a` to the polyline of `b`, and the nearest segment.
+    let mut d: Vec<(f64, usize)> = Vec::new();
+    for p in &pa {
+        let mut best = (f64::INFINITY, 0usize);
+        for (k, w) in pb.windows(2).enumerate() {
+            if let [x, y] = w {
+                let to = dist_to_segment(*p, *x, *y);
+                if to < best.0 {
+                    best = (to, k);
+                }
+            }
+        }
+        d.push(best);
+    }
+    let dk = |k: usize| d.get(k).map_or(f64::INFINITY, |x| x.0);
+    // Runs of samples near `b`: one candidate crossing each, refined from its nearest sample.
+    let n = d.len();
+    let mut starts = Vec::new();
+    let mut k = 0;
+    while k < n {
+        if dk(k) > near {
+            k += 1;
+            continue;
+        }
+        let mut m = k;
+        while k < n && dk(k) <= near {
+            if dk(k) < dk(m) {
+                m = k;
+            }
+            k += 1;
+        }
+        starts.push(m);
+    }
+    if starts.is_empty() {
+        starts.push((0..n).min_by(|x, y| dk(*x).total_cmp(&dk(*y))).unwrap_or(0));
+    }
+    let mut found: Vec<Crossing> = Vec::new();
+    let mut miss: Option<(f64, Vec3)> = None;
+    for m in starts {
+        // From the sample of `a` and the middle of the nearest segment of `b`.
+        let seg = d.get(m).map_or(0, |x| x.1);
+        let (sa, rb) = (a.sample_s(m), (b.sample_s(seg) + b.sample_s(seg + 1)) / 2.0);
+        let c = refine(a, b, sa, rb)?;
+        let gap = dist(a.point(c.s)?, b.point(c.r)?);
+        if gap <= tol {
+            if !found
+                .iter()
+                .any(|f| (f.s - c.s).abs() < 1e-6 && (f.r - c.r).abs() < 1e-6)
+            {
+                found.push(c);
+            }
+        } else if miss.is_none_or(|(g, _)| gap < g) {
+            miss = Some((gap, c.at));
+        }
+    }
+    match found.as_slice() {
+        [c] => Ok(*c),
+        [] => {
+            let (gap, at) = miss.unwrap_or((f64::INFINITY, Vec3::ZERO));
+            refuse(NetworkRefusal::Miss {
+                a: a.id,
+                b: b.id,
+                gap,
+                at: array(at),
+                tol,
+            })
+        }
+        _ => refuse(NetworkRefusal::CrossTwice { a: a.id, b: b.id }),
+    }
+}
+
+/// The closest points of `a` and `b` near `(s, r)`: Gauss–Newton on `|a(s) − b(r)|²`, the
+/// parameters kept in `[0, 1]`.
+fn refine(a: &mut Track, b: &mut Track, mut s: f64, mut r: f64) -> Step<Crossing> {
+    let h = 1e-7;
+    let slope = |t: &mut Track, x: f64| -> Step<Vec3> {
+        let (x0, x1) = ((x - h).max(0.0), (x + h).min(1.0));
+        Ok((t.point(x1)? - t.point(x0)?) / (x1 - x0))
+    };
+    for _ in 0..40 {
+        let (pa, pb) = (a.point(s)?, b.point(r)?);
+        let (da, db) = (slope(a, s)?, slope(b, r)?);
+        let e = pa - pb;
+        // Normal equations of the 3×2 system [da, −db]·(Δs, Δr) = −e.
+        let (m11, m12, m22) = (da.dot(da), -da.dot(db), db.dot(db));
+        let (g1, g2) = (-da.dot(e), db.dot(e));
+        let det = m11 * m22 - m12 * m12;
+        let (ds, dr) = if det.abs() > 1e-14 * (m11 * m22).max(1e-300) {
+            ((g1 * m22 - m12 * g2) / det, (m11 * g2 - m12 * g1) / det)
+        } else {
+            // Parallel there: a plain step along the gradient.
+            (g1 / m11.max(1e-300), g2 / m22.max(1e-300))
+        };
+        let (ns, nr) = ((s + ds).clamp(0.0, 1.0), (r + dr).clamp(0.0, 1.0));
+        let done = (ns - s).abs() < 1e-13 && (nr - r).abs() < 1e-13;
+        (s, r) = (ns, nr);
+        if done {
+            break;
+        }
+    }
+    let (pa, pb) = (a.point(s)?, b.point(r)?);
+    Ok(Crossing {
+        s,
+        r,
+        at: (pa + pb) * 0.5,
+    })
+}
+
+/// What an interpolation condition across the network is matched with: curve `i`'s value, the
+/// `order`-th cross derivative at the first (`end` 0) or last (`end` 1) curve, or zero (the
+/// slope that holds a single curve's value constant).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Datum {
+    Curve(usize),
+    Der { end: usize, order: usize },
+    Zero,
+}
+
+/// An interpolation operator across a direction: values at `params`, cross derivatives of the
+/// orders in `ders` at the first and last, on `[0, 1]`.
+struct Across {
+    interp: Interpolant,
+    data: Vec<Datum>,
+}
+
+impl Across {
+    fn new(params: &[f64], ders: [usize; 2]) -> Step<Across> {
+        let mut conds = Vec::new();
+        let mut data = Vec::new();
+        for (i, &t) in params.iter().enumerate() {
+            conds.push(Cond { t, der: 0 });
+            data.push(Datum::Curve(i));
+        }
+        for (end, &count) in ders.iter().enumerate() {
+            let t = if end == 0 {
+                params.first()
+            } else {
+                params.last()
+            };
+            let Some(&t) = t else {
+                return Err(internal("an operator across no curves"));
+            };
+            for order in 1..=count {
+                conds.push(Cond { t, der: order });
+                data.push(Datum::Der { end, order });
+            }
+        }
+        let interp = Interpolant::lowest(conds, 0.0, 1.0)?;
+        // A lone value gets a zero slope to hold it constant.
+        data.resize(interp.conds().len(), Datum::Zero);
+        Ok(Across { interp, data })
+    }
+
+    /// Interpolation of values given by `datum` (one per condition).
+    fn fit<T: Linear>(&self, mut datum: impl FnMut(Datum) -> Step<T>) -> Step<Vec<T>> {
+        let values: Vec<T> = self
+            .data
+            .iter()
+            .map(|d| {
+                if *d == Datum::Zero {
+                    Ok(T::zero())
+                } else {
+                    datum(*d)
+                }
+            })
+            .collect::<Step<_>>()?;
+        Ok(self.interp.fit(&values)?)
+    }
+
+    fn space(&self) -> &Space {
+        self.interp.space()
+    }
+
+    /// The interpolant's interior knots (the fitting space must contain them).
+    fn knots(&self) -> Vec<f64> {
+        let [a, b] = self.space().domain();
+        self.space()
+            .knots()
+            .iter()
+            .copied()
+            .filter(|k| *k > a && *k < b)
+            .collect()
+    }
+}
+
+/// A function along one direction that is fitted: its values (and, at the ends, derivatives) and
+/// how close the fit must come.
+struct Target<'f> {
+    what: Fitted,
+    value: Box<dyn FnMut(f64) -> Step<Vec3> + 'f>,
+    /// Derivatives (orders 1, 2, …) at the first and last parameter.
+    ders: [Vec<Vec3>; 2],
+    tol: f64,
+    /// The sharpest joint of the curve it follows, named when it cannot be fitted.
+    joint: Option<(Vec3, f64)>,
+}
+
+/// The worst fit so far: how far past its tolerance, what, how far off, and the joint to name.
+type Worst = (f64, Fitted, f64, Option<(Vec3, f64)>);
+
+/// The common cubic space of a direction and each target's control points in it: breaks at
+/// `base` (increasing, from 0 to 1) each split into equal parts, refined until every target is
+/// within its tolerance at the quarter points of every span. A G2 end gets one more knot in its
+/// end span, room for its second derivative.
+fn fit_direction(
+    base: &[f64],
+    ders: [usize; 2],
+    targets: &mut [Target],
+) -> Step<(Space, Vec<Vec<Vec3>>)> {
+    let intervals = base.len().saturating_sub(1).max(1);
+    // `intervals` is at least 1: a ceiling division, by a divisor that is never 0
+    let mut m = (MIN_SPANS + intervals - 1)
+        .checked_div(intervals)
+        .unwrap_or(1);
+    loop {
+        let mut breaks = Vec::new();
+        for w in base.windows(2) {
+            if let [a, b] = w {
+                for k in 0..m {
+                    breaks.push(if k == 0 {
+                        *a
+                    } else {
+                        a + (b - a) * k as f64 / m as f64
+                    });
+                }
+            }
+        }
+        if let Some(&last) = base.last() {
+            breaks.push(last);
+        }
+        let spans = breaks.len().saturating_sub(1);
+        let mut space = Space::with_breaks(3, &breaks)?;
+        let br = |k: usize| breaks.get(k).copied().unwrap_or(0.0);
+        let mid = |k: usize| (br(k) + br(k + 1)) / 2.0;
+        let mut extra = Vec::new();
+        if ders[0] >= 2 {
+            extra.push(mid(0));
+        }
+        if ders[1] >= 2 {
+            extra.push(mid(spans.saturating_sub(1)));
+        }
+        space = space.refined(&extra)?;
+        // Values at the breaks, the end derivatives, and a value mid-span at an end without one.
+        let mut conds: Vec<Cond> = breaks.iter().map(|&t| Cond { t, der: 0 }).collect();
+        let mut kinds: Vec<(usize, usize)> = breaks.iter().map(|_| (0, 0)).collect();
+        for (end, &count) in ders.iter().enumerate() {
+            let t = if end == 0 { 0.0 } else { 1.0 };
+            for order in 1..=count {
+                conds.push(Cond { t, der: order });
+                kinds.push((end, order));
+            }
+            if count == 0 {
+                conds.push(Cond {
+                    t: mid(if end == 0 { 0 } else { spans.saturating_sub(1) }),
+                    der: 0,
+                });
+                kinds.push((0, 0));
+            }
+        }
+        let interp = Interpolant::new(space.clone(), conds.clone())?;
+        let mut ctrls = Vec::new();
+        let mut worst: Option<Worst> = None;
+        for tg in targets.iter_mut() {
+            let data: Vec<Vec3> = conds
+                .iter()
+                .zip(&kinds)
+                .map(|(c, (end, order))| match order {
+                    0 => (tg.value)(c.t),
+                    o => tg
+                        .ders
+                        .get(*end)
+                        .and_then(|d| d.get(o - 1))
+                        .copied()
+                        .ok_or_else(|| internal("a derivative is missing")),
+                })
+                .collect::<Step<_>>()?;
+            let ctrl = interp.fit(&data)?;
+            for k in 0..spans {
+                for q in [0.25, 0.75] {
+                    let t = br(k) + (br(k + 1) - br(k)) * q;
+                    let off = dist(space.eval(&ctrl, t, 0)?, (tg.value)(t)?);
+                    if off > tg.tol && worst.as_ref().is_none_or(|(w, ..)| off / tg.tol > *w) {
+                        worst = Some((off / tg.tol, tg.what, off, tg.joint));
+                    }
+                }
+            }
+            ctrls.push(ctrl);
+        }
+        match worst {
+            None => return Ok((space, ctrls)),
+            Some((_, what, off, joint)) if spans * 2 > MAX_SPANS => {
+                // A joint is named only when it turns: pieces that meet tangent are no corner.
+                return refuse(NetworkRefusal::NotFitted {
+                    what,
+                    off,
+                    joint: joint
+                        .filter(|(_, angle)| *angle > TANGENT_TOL)
+                        .map(|(p, a)| (array(p), a)),
+                });
+            }
+            Some(_) => m *= 2,
+        }
+    }
+}
+
+/// Linear interpolation at `x` of `values` given at the increasing parameters `xs` (held
+/// constant beyond the first and last; a lone value everywhere).
+fn lerp_between<T: Linear>(xs: &[f64], values: &[T], x: f64) -> T {
+    let at = |i: usize| values.get(i).copied().unwrap_or_else(T::zero);
+    match (xs.len(), values.len()) {
+        (0, _) | (_, 0) => T::zero(),
+        (1, _) | (_, 1) => at(0),
+        (n, _) => {
+            let k = xs.partition_point(|t| *t <= x).saturating_sub(1).min(n - 2);
+            let (x0, x1) = (
+                xs.get(k).copied().unwrap_or(0.0),
+                xs.get(k + 1).copied().unwrap_or(0.0),
+            );
+            let w = if x1 > x0 {
+                ((x - x0) / (x1 - x0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let next = values.get(k + 1).copied().unwrap_or_else(|| at(k));
+            at(k).times(1.0 - w).plus(next.times(w))
+        }
+    }
+}
+
+/// How a curve runs over the network parameter: its arc-length position at network parameter
+/// `x`, and the shift that puts it through the crossing points exactly.
+struct Placement {
+    map: Monotone,
+    /// The network parameters of the crossings and each crossing's shift.
+    at: Vec<f64>,
+    shift: Vec<Vec3>,
+}
+
+impl Placement {
+    fn point(&self, track: &mut Track, x: f64) -> Step<Vec3> {
+        Ok(track.point(self.map.eval(x)[0])? + lerp_between(&self.at, &self.shift, x))
+    }
+
+    /// The network parameter at which the curve is at arc length `s`: the map's inverse, by
+    /// bisection (the map increases).
+    fn param_of(&self, s: f64) -> f64 {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..64 {
+            let mid = (lo + hi) / 2.0;
+            if self.map.eval(mid)[0] < s {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo + hi) / 2.0
+    }
+
+    /// The first two derivatives by the network parameter at `x`.
+    fn ders(&self, track: &mut Track, x: f64) -> Step<(Vec3, Vec3)> {
+        let [s, ds, dds] = self.map.eval(x);
+        let (p1, p2) = track.ders(s)?;
+        // The shift is linear between crossings: its slope on the span at x.
+        let slope = match self.at.len() {
+            0 | 1 => Vec3::ZERO,
+            n => {
+                let k = self
+                    .at
+                    .partition_point(|t| *t <= x)
+                    .saturating_sub(1)
+                    .min(n - 2);
+                match (
+                    self.at.get(k),
+                    self.at.get(k + 1),
+                    self.shift.get(k),
+                    self.shift.get(k + 1),
+                ) {
+                    (Some(&x0), Some(&x1), Some(&s0), Some(&s1)) if x1 > x0 => {
+                        (s1 - s0) / (x1 - x0)
+                    }
+                    _ => Vec3::ZERO,
+                }
+            }
+        };
+        Ok((p1 * ds + slope, p2 * (ds * ds) + p1 * dds))
+    }
+}
+
+/// A placement through `nodes` (network parameter, arc-length position), with the shifts that
+/// take the curve onto `targets` at the crossings `(x, s)` it was measured at.
+fn placement(
+    track: &mut Track,
+    nodes: &[(f64, f64)],
+    crossings: &[(f64, f64, Vec3)],
+) -> Step<Placement> {
+    let map = Monotone::new(
+        nodes.iter().map(|n| n.0).collect(),
+        nodes.iter().map(|n| n.1).collect(),
+    )
+    .map_err(|_| Stop::Refused(NetworkRefusal::CrossedOutOfOrder { curve: track.id }))?;
+    let mut at = Vec::new();
+    let mut shift = Vec::new();
+    for &(x, s, q) in crossings {
+        at.push(x);
+        shift.push(q - track.point(s)?);
+    }
+    Ok(Placement { map, at, shift })
+}
+
+/// The frame of the face along conditioned curve `e`, with the tangent and outward directions
+/// made orthonormal in its tangent plane.
+struct Frame {
+    n: Vec3,
+    t: Vec3,
+    b: Vec3,
+    form: [f64; 3],
+}
+
+impl Frame {
+    /// `II(w, w)` for `w = a·b + c·t`.
+    fn second(&self, a: f64, c: f64) -> f64 {
+        let [tt, tb, bb] = self.form;
+        c * c * tt + 2.0 * a * c * tb + a * a * bb
+    }
+}
+
+/// `ts[i]`, mutably.
+fn track<'t, 'a>(ts: &'t mut [Track<'a>], i: usize) -> Step<&'t mut Track<'a>> {
+    ts.get_mut(i).ok_or_else(|| internal("a curve index"))
+}
+
+/// `x[i][j]`.
+fn cross_at(x: &[Vec<Crossing>], i: usize, j: usize) -> Step<Crossing> {
+    x.get(i)
+        .and_then(|row| row.get(j))
+        .copied()
+        .ok_or_else(|| internal("a crossing index"))
+}
+
+/// `xs[i]`.
+fn param(xs: &[f64], i: usize) -> Step<f64> {
+    xs.get(i)
+        .copied()
+        .ok_or_else(|| internal("a parameter index"))
+}
+
+/// The componentwise least and greatest of two points.
+fn lo_hi(lo: Vec3, hi: Vec3, p: Vec3) -> (Vec3, Vec3) {
+    (
+        Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z)),
+        Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)),
+    )
+}
+
+/// A surface through a curve network (see the module documentation): curves `u` in one
+/// direction, `v` (possibly none) in the other. A refusal names the curves by their family and
+/// their index in `u` or `v`.
+///
+/// # Errors
+///
+/// `InvalidInput` for tolerances that are not finite and positive; those of the spline space and
+/// of the surface's construction.
+pub fn network_surface(
+    u: Vec<NetworkCurve>,
+    v: Vec<NetworkCurve>,
+    tol: Tolerances,
+) -> Result<std::result::Result<BSplineSurface, NetworkRefusal>> {
+    match build(u, v, tol) {
+        Ok(s) => Ok(Ok(s)),
+        Err(Stop::Refused(r)) => Ok(Err(r)),
+        Err(Stop::Failed(e)) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // one construction, kept in the shape it was moved in
+fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BSplineSurface> {
+    if !(tol.cross > 0.0 && tol.cross.is_finite() && tol.fit > 0.0 && tol.fit.is_finite()) {
+        return Err(Stop::Failed(bad("the tolerances must be positive")));
+    }
+    if u.len() > MAX_NETWORK_CURVES || v.len() > MAX_NETWORK_CURVES {
+        return refuse(NetworkRefusal::TooManyCurves);
+    }
+    let id = |family: Family, index: usize| CurveId { family, index };
+    let mut us: Vec<Track> = u
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| Track::new(id(Family::U, i), c))
+        .collect::<Step<_>>()?;
+    let mut vs: Vec<Track> = v
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| Track::new(id(Family::V, i), c))
+        .collect::<Step<_>>()?;
+    for t in us.iter().chain(&vs).filter(|t| !t.point) {
+        if t.pts
+            .first()
+            .zip(t.pts.last())
+            .is_some_and(|(a, b)| dist(*a, *b) <= tol.cross)
+        {
+            return refuse(NetworkRefusal::Closed { curve: t.id });
+        }
+    }
+    let conditioned = |ts: &[Track]| ts.iter().any(|t| t.condition.is_some());
+    if conditioned(&us) && conditioned(&vs) {
+        return refuse(NetworkRefusal::ConditionsBothWays);
+    }
+    // Conditions go on the u-curves, and there are two u-curves where possible.
+    if conditioned(&vs) || (us.len() < 2 && vs.len() >= 2 && !conditioned(&us)) {
+        std::mem::swap(&mut us, &mut vs);
+    }
+    let size = us
+        .iter()
+        .chain(&vs)
+        .flat_map(|t| t.pts.iter())
+        .fold(None, |acc: Option<(Vec3, Vec3)>, p| {
+            Some(acc.map_or((*p, *p), |(lo, hi)| lo_hi(lo, hi, *p)))
+        });
+    let size = size.map_or(0.0, |(lo, hi)| dist(lo, hi));
+    match (us.len(), vs.len()) {
+        (0, _) | (1, 0) => return refuse(NetworkRefusal::TooFewCurves),
+        (1, _) if !conditioned(&us) => return refuse(NetworkRefusal::OneCurve),
+        _ => {}
+    }
+    let (nu, nv) = (us.len(), vs.len());
+    // A side collapsed to a point: one at most, with another curve beside it in its own direction,
+    // and the curves the other way (if any) running from it to the far side.
+    let points = |ts: &[Track]| ts.iter().filter(|t| t.point).count();
+    match (points(&us), points(&vs)) {
+        (0, 0) => {}
+        (1, 0) if nu >= 2 && nv != 1 => {}
+        (0, 1) if nv >= 2 && nu >= 2 => {}
+        _ => return refuse(NetworkRefusal::PointMisplaced),
+    }
+
+    // Crossings: x[i][j] where u-curve i meets v-curve j (s along u-curve i, r along v-curve j).
+    // Where one of them is a point, the crossing is that point itself, so that every curve
+    // through it is moved onto it and the side stays collapsed.
+    let mut x: Vec<Vec<Crossing>> = Vec::new();
+    for a in &mut us {
+        let mut row = Vec::new();
+        for b in &mut vs {
+            let mut c = closest(a, b, tol.cross)?;
+            if a.point {
+                c.at = a.point(0.0)?;
+            } else if b.point {
+                c.at = b.point(0.0)?;
+            }
+            row.push(c);
+        }
+        x.push(row);
+    }
+    // The first curve of a direction that is not a point (orders are read along it).
+    let first_curve = |ts: &[Track]| ts.iter().position(|t| !t.point).unwrap_or(0);
+
+    // Order and orient: the u-curves in their order along the first v-curve, each v-curve running
+    // from the first u-curve to the last; likewise the v-curves along the first u-curve.
+    if nv >= 1 && nu >= 2 {
+        let mut order: Vec<usize> = (0..nu).collect();
+        let j0 = first_curve(&vs);
+        let r_at = |i: usize| cross_at(&x, i, j0).map_or(0.0, |c| c.r);
+        order.sort_by(|a, b| r_at(*a).total_cmp(&r_at(*b)));
+        us = reorder(us, &order);
+        x = reorder(x, &order);
+        for (j, vj) in vs.iter_mut().enumerate() {
+            // A point runs no way: nothing to orient.
+            if vj.point {
+                continue;
+            }
+            let rs: Vec<f64> = (0..nu)
+                .map(|i| cross_at(&x, i, j).map(|c| c.r))
+                .collect::<Step<_>>()?;
+            match direction(&rs) {
+                Some(true) => {}
+                Some(false) => {
+                    vj.flipped = !vj.flipped;
+                    for row in &mut x {
+                        if let Some(c) = row.get_mut(j) {
+                            c.r = 1.0 - c.r;
+                        }
+                    }
+                }
+                None => return refuse(NetworkRefusal::OutOfOrder { curve: vj.id }),
+            }
+        }
+    } else if nv >= 1 {
+        // One conditioned u-curve: each v-curve starts on it.
+        if let Some(row) = x.first_mut() {
+            for (vj, c) in vs.iter_mut().zip(row.iter_mut()) {
+                if c.r > 0.5 {
+                    vj.flipped = !vj.flipped;
+                    c.r = 1.0 - c.r;
+                }
+            }
+        }
+    }
+    if nv >= 2 {
+        let mut order: Vec<usize> = (0..nv).collect();
+        let i0 = first_curve(&us);
+        let s_at = |j: usize| cross_at(&x, i0, j).map_or(0.0, |c| c.s);
+        order.sort_by(|a, b| s_at(*a).total_cmp(&s_at(*b)));
+        vs = reorder(vs, &order);
+        for row in &mut x {
+            *row = reorder(std::mem::take(row), &order);
+        }
+        for (ui, row) in us.iter_mut().zip(x.iter_mut()) {
+            if ui.point {
+                continue;
+            }
+            let ss: Vec<f64> = row.iter().map(|c| c.s).collect();
+            match direction(&ss) {
+                Some(true) => {}
+                Some(false) => {
+                    ui.flipped = !ui.flipped;
+                    for c in row.iter_mut() {
+                        c.s = 1.0 - c.s;
+                    }
+                }
+                None => return refuse(NetworkRefusal::OutOfOrder { curve: ui.id }),
+            }
+        }
+    } else {
+        // No order along the u-curves: each runs the way the one before it does.
+        for i in 1..nu {
+            let (prev_point, this_point) = (track(&mut us, i - 1)?.point, track(&mut us, i)?.point);
+            if this_point || prev_point {
+                continue;
+            }
+            let prev = track(&mut us, i - 1)?;
+            let (ps, pe) = (prev.point(0.0)?, prev.point(1.0)?);
+            let this = track(&mut us, i)?;
+            let (s, e) = (this.point(0.0)?, this.point(1.0)?);
+            if dist(s, ps) + dist(e, pe) > dist(s, pe) + dist(e, ps) {
+                this.flipped = !this.flipped;
+                if let Some(row) = x.get_mut(i) {
+                    for c in row.iter_mut() {
+                        c.s = 1.0 - c.s;
+                    }
+                }
+            }
+        }
+    }
+    if nv == 0 {
+        // A loft passes through the curves in turn, so along each end it runs through their ends
+        // in turn. Two neighbours that meet at an end (cross there, within the crossing
+        // tolerance) hold it still for one step; unless every curve ends at that point it then
+        // has to move on, and a smooth path through a point it stands still at overshoots back
+        // past it: the surface folds out past its curves. Curves that meet end to end are the
+        // sides of a patch, not sections across it.
+        for e in [0.0, 1.0] {
+            let ends: Vec<Vec3> = us.iter_mut().map(|t| t.point(e)).collect::<Step<_>>()?;
+            let Some(&first) = ends.first() else {
+                continue;
+            };
+            let meet =
+                |a: Vec3, b: Vec3| -> Step<bool> { Ok(point_distance(a, b)?.value <= tol.cross) };
+            let mut all_meet = true;
+            for p in &ends {
+                all_meet &= meet(*p, first)?;
+            }
+            if all_meet {
+                continue;
+            }
+            for (i, w) in ends.windows(2).enumerate() {
+                if let [a, b] = w {
+                    if meet(*a, *b)? {
+                        let (a, b) = (track(&mut us, i)?.id, track(&mut us, i + 1)?.id);
+                        return refuse(NetworkRefusal::MeetAtEnd { a, b });
+                    }
+                }
+            }
+        }
+    }
+
+    // A point is a side: the first or last curve of its direction.
+    for ts in [&us, &vs] {
+        for (i, t) in ts.iter().enumerate() {
+            if t.point && i != 0 && i + 1 != ts.len() {
+                return refuse(NetworkRefusal::PointInside { curve: t.id });
+            }
+        }
+    }
+    // Conditions only on the first and last u-curve.
+    for (i, t) in us.iter().enumerate() {
+        if t.condition.is_some() && i != 0 && i + 1 != nu {
+            return refuse(NetworkRefusal::ConditionInside { curve: t.id });
+        }
+    }
+    let end_order = [
+        us.first().map_or(0, |t| t.continuity().order()),
+        if nu >= 2 {
+            us.last().map_or(0, |t| t.continuity().order())
+        } else {
+            0
+        },
+    ];
+
+    // Network parameters (a point has no positions along it to average).
+    let rows: Vec<Vec<f64>> = x
+        .iter()
+        .zip(&us)
+        .filter(|(_, t)| !t.point)
+        .map(|(row, _)| row.iter().map(|c| c.s).collect())
+        .collect();
+    let ubar = network_params(&rows, nv)?;
+    let vbar: Vec<f64> = if nv == 0 {
+        chord_params(&mut us)?
+    } else if nu >= 2 {
+        let cols: Vec<Vec<f64>> = (0..nv)
+            .filter(|j| vs.get(*j).is_some_and(|t| !t.point))
+            .map(|j| {
+                (0..nu)
+                    .map(|i| cross_at(&x, i, j).map(|c| c.r))
+                    .collect::<Step<_>>()
+            })
+            .collect::<Step<_>>()?;
+        network_params(&cols, nu)?
+    } else {
+        // One conditioned curve, crossed at the start of every v-curve.
+        for (j, vj) in vs.iter().enumerate() {
+            if cross_at(&x, 0, j)?.r * vj.length > tol.cross {
+                let u0 = track(&mut us, 0)?.id;
+                return refuse(NetworkRefusal::MustStartOn { v: vj.id, u: u0 });
+            }
+        }
+        vec![0.0]
+    };
+
+    // A point is placed evenly: its crossings sit at the network parameters themselves.
+    for (i, row) in x.iter_mut().enumerate() {
+        for (j, c) in row.iter_mut().enumerate() {
+            if us.get(i).is_some_and(|t| t.point) {
+                c.s = ubar.get(j).copied().unwrap_or(c.s);
+            }
+            if vs.get(j).is_some_and(|t| t.point) {
+                c.r = vbar.get(i).copied().unwrap_or(c.r);
+            }
+        }
+    }
+
+    // Placements: each curve through its crossings at the network parameters.
+    let mut up = Vec::new();
+    for (i, t) in us.iter_mut().enumerate() {
+        let cross: Vec<(f64, f64, Vec3)> = (0..nv)
+            .map(|j| {
+                let c = cross_at(&x, i, j)?;
+                Ok((param(&ubar, j)?, c.s, c.at))
+            })
+            .collect::<Step<_>>()?;
+        let nodes = place_nodes(&cross, nv);
+        up.push(placement(t, &nodes, &cross)?);
+    }
+    let mut vp = Vec::new();
+    for (j, t) in vs.iter_mut().enumerate() {
+        let cross: Vec<(f64, f64, Vec3)> = (0..nu)
+            .map(|i| {
+                let c = cross_at(&x, i, j)?;
+                Ok((param(&vbar, i)?, c.r, c.at))
+            })
+            .collect::<Step<_>>()?;
+        let nodes = place_nodes(&cross, nu);
+        vp.push(placement(t, &nodes, &cross)?);
+    }
+
+    // The operators across: Π_v over the u-curves (with the end conditions), Π_u over the v-curves.
+    let across_v = Across::new(&vbar, end_order)?;
+    let across_u = if nv >= 1 {
+        Some(Across::new(&ubar, [0, 0])?)
+    } else {
+        None
+    };
+
+    // Cross-boundary conditions: for each conditioned end, the frame along it, the natural
+    // derivatives, and the corrections that make them agree with the v-curves at the crossings.
+    let mut ends: Vec<Option<EndCondition>> = vec![None, None];
+    for (end, &order) in end_order.iter().enumerate() {
+        if order == 0 {
+            continue;
+        }
+        let i = if end == 0 { 0 } else { nu - 1 };
+        let mut cond = EndCondition {
+            end,
+            curve: i,
+            order,
+            neighbour: None,
+            at: Vec::new(),
+            corr: [None, None, None, None],
+        };
+        if nu >= 2 {
+            let k = if end == 0 { 1 } else { nu - 2 };
+            cond.neighbour = Some((k, (param(&vbar, k)? - param(&vbar, i)?).abs()));
+        }
+        let ul = track(&mut us, i)?.id;
+        let continuity = track(&mut us, i)?.continuity();
+        // The v-curves where they meet this boundary: their derivatives, checked against the face.
+        let mut values: Vec<[f64; 4]> = Vec::new();
+        for j in 0..nv {
+            let xj = param(&ubar, j)?;
+            let frame = end_frame(&mut us, &up, i, xj)?;
+            let vt = track(&mut vs, j)?;
+            let vl = vt.id;
+            let place = vp.get(j).ok_or_else(|| internal("a placement index"))?;
+            let (d1, d2) = place.ders(vt, param(&vbar, i)?)?;
+            let len = d1.length();
+            if !gt(len, 0.0) {
+                return refuse(NetworkRefusal::NoDirection { v: vl, u: ul });
+            }
+            if d1.dot(frame.n).abs() > TANGENT_TOL.sin() * len {
+                let degrees = (d1.dot(frame.n).abs() / len)
+                    .clamp(0.0, 1.0)
+                    .asin()
+                    .to_degrees();
+                return refuse(NetworkRefusal::LeavesFace {
+                    v: vl,
+                    u: ul,
+                    continuity,
+                    degrees,
+                });
+            }
+            let a = d1.dot(frame.b);
+            let outward = if end == 0 { a } else { -a };
+            if outward <= TANGENT_TOL.sin() * len {
+                return refuse(NetworkRefusal::TurnsBack { v: vl, u: ul });
+            }
+            let c = d1.dot(frame.t);
+            let (mut kb, mut kt) = (0.0, 0.0);
+            if order >= 2 {
+                let tproj = frame.b * a + frame.t * c;
+                let want = frame.second(a, c) / tproj.length_squared();
+                let got = d2.dot(frame.n) / d1.length_squared();
+                let scale = want.abs().max(1.0 / size.max(1e-9));
+                if (got - want).abs() > CURVATURE_TOL * scale {
+                    return refuse(NetworkRefusal::CurvatureOff {
+                        v: vl,
+                        u: ul,
+                        got,
+                        want,
+                    });
+                }
+                kb = d2.dot(frame.b);
+                kt = d2.dot(frame.t);
+            }
+            values.push([a, c, kb, kt]);
+        }
+        cond.at = values;
+        if let Some(slot) = ends.get_mut(end) {
+            *slot = Some(cond);
+        }
+    }
+    // Corrections: Π_u through (crossing value − natural value), so each function hits the
+    // v-curves' own derivatives at the crossings.
+    if let Some(au) = &across_u {
+        for slot in &mut ends {
+            let Some(mut cond) = slot.take() else {
+                continue;
+            };
+            let mut diffs: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for (&xj, at) in ubar.iter().zip(&cond.at) {
+                let frame = end_frame(&mut us, &up, cond.curve, xj)?;
+                let natural = cond.natural(&mut us, &up, &frame, xj)?;
+                for ((d, a), n) in diffs.iter_mut().zip(at).zip(natural) {
+                    d.push(a - n);
+                }
+            }
+            for (k, d) in diffs.iter().enumerate() {
+                let ctrl = au.fit(|datum| match datum {
+                    Datum::Curve(j) => d.get(j).copied().ok_or_else(|| internal("a crossing")),
+                    _ => Ok(0.0),
+                })?;
+                if let Some(c) = cond.corr.get_mut(k) {
+                    *c = Some(ctrl);
+                }
+            }
+            *slot = Some(cond);
+        }
+    }
+
+    // Fit the u-direction: the u-curves, then each condition's first and second derivatives.
+    let mut base_u: Vec<f64> = vec![0.0, 1.0];
+    base_u.extend(ubar.iter().copied());
+    if let Some(au) = &across_u {
+        base_u.extend(au.knots());
+    }
+    base_u.extend(joint_breaks(&us, &up));
+    let base_u = sorted_breaks(base_u);
+    let (u_space, u_ctrl) = {
+        let us_cell = std::cell::RefCell::new(&mut us);
+        let up_ref = &up;
+        let mut targets: Vec<Target> = Vec::new();
+        for i in 0..nu {
+            let (cid, joint) = {
+                let tracks = us_cell.borrow();
+                let t = tracks.get(i).ok_or_else(|| internal("a curve index"))?;
+                (t.id, t.joint)
+            };
+            let cell = &us_cell;
+            targets.push(Target {
+                what: Fitted::Curve(cid),
+                value: Box::new(move |t| {
+                    let mut tracks = cell.borrow_mut();
+                    let place = up_ref.get(i).ok_or_else(|| internal("a placement index"))?;
+                    place.point(track(&mut tracks, i)?, t)
+                }),
+                ders: [Vec::new(), Vec::new()],
+                tol: tol.fit,
+                joint,
+            });
+        }
+        for cond in ends.iter().flatten() {
+            let cid = us_cell
+                .borrow()
+                .get(cond.curve)
+                .map(|t| t.id)
+                .ok_or_else(|| internal("a curve index"))?;
+            let scale = cond.scale(&mut us_cell.borrow_mut(), up_ref, across_u.as_ref())?;
+            for order in 1..=cond.order {
+                let cell = &us_cell;
+                let au = across_u.as_ref();
+                let tolerance = scale.get(order - 1).copied().unwrap_or(1e-9) * 1e-4;
+                targets.push(Target {
+                    what: Fitted::CrossTangent(cid),
+                    value: Box::new(move |t| {
+                        let mut tracks = cell.borrow_mut();
+                        let (d1, d2) = cond.derivatives(&mut tracks, up_ref, au, t)?;
+                        Ok(if order == 1 { d1 } else { d2 })
+                    }),
+                    ders: [Vec::new(), Vec::new()],
+                    tol: tolerance,
+                    joint: None,
+                });
+            }
+        }
+        fit_direction(&base_u, [0, 0], &mut targets)?
+    };
+    // Which fitted function is which: the u-curves, then per conditioned end its derivatives.
+    let mut der_index: [[Option<usize>; 2]; 2] = [[None; 2]; 2];
+    let mut next = nu;
+    for cond in ends.iter().flatten() {
+        for order in 1..=cond.order {
+            if let Some(slot) = der_index
+                .get_mut(cond.end)
+                .and_then(|e| e.get_mut(order - 1))
+            {
+                *slot = Some(next);
+            }
+            next += 1;
+        }
+    }
+    let u_fn = |d: Datum, a: usize| -> Step<Vec3> {
+        let k = match d {
+            Datum::Curve(i) => Some(i),
+            Datum::Der { end, order } => der_index
+                .get(end)
+                .and_then(|e| e.get(order.wrapping_sub(1)))
+                .copied()
+                .flatten(),
+            Datum::Zero => None,
+        };
+        Ok(k.and_then(|k| u_ctrl.get(k))
+            .and_then(|c| c.get(a))
+            .copied()
+            .unwrap_or(Vec3::ZERO))
+    };
+    // P_u: across v, column by column of the u-direction control points.
+    let nu_ctrl = u_space.count();
+    let mut pu: Vec<Vec<Vec3>> = Vec::new();
+    for a in 0..nu_ctrl {
+        pu.push(across_v.fit(|d| u_fn(d, a))?);
+    }
+    let v_op_space = across_v.space().clone();
+    let Some(across_u) = across_u else {
+        // Curves in one direction only: the skinned surface.
+        return surface(&u_space, &v_op_space, &pu);
+    };
+
+    // The derivative data at each crossing of a conditioned boundary, exactly as the fitted
+    // functions take them there.
+    let mut cross_ders: Vec<[[Vec3; 2]; 2]> = vec![[[Vec3::ZERO; 2]; 2]; nv];
+    for cond in ends.iter().flatten() {
+        for (j, cd) in cross_ders.iter_mut().enumerate() {
+            let (d1, d2) = cond.derivatives(&mut us, &up, Some(&across_u), param(&ubar, j)?)?;
+            if let Some(slot) = cd.get_mut(cond.end) {
+                *slot = [d1, d2];
+            }
+        }
+    }
+
+    // Fit the v-direction: the v-curves, with the conditioned ends' derivatives.
+    let mut base_v: Vec<f64> = vec![0.0, 1.0];
+    base_v.extend(vbar.iter().copied());
+    base_v.extend(across_v.knots());
+    base_v.extend(joint_breaks(&vs, &vp));
+    let base_v = sorted_breaks(base_v);
+    let (v_space, v_ctrl) = {
+        let vs_cell = std::cell::RefCell::new(&mut vs);
+        let vp_ref = &vp;
+        let mut targets: Vec<Target> = Vec::new();
+        for (j, cd) in cross_ders.iter().enumerate() {
+            let (cid, joint) = {
+                let tracks = vs_cell.borrow();
+                let t = tracks.get(j).ok_or_else(|| internal("a curve index"))?;
+                (t.id, t.joint)
+            };
+            let cell = &vs_cell;
+            let take = |e: usize| -> Vec<Vec3> {
+                let n = end_order.get(e).copied().unwrap_or(0);
+                cd.get(e)
+                    .map(|d| d.iter().take(n).copied().collect())
+                    .unwrap_or_default()
+            };
+            let ders = [take(0), take(1)];
+            targets.push(Target {
+                what: Fitted::Curve(cid),
+                value: Box::new(move |t| {
+                    let mut tracks = cell.borrow_mut();
+                    let place = vp_ref.get(j).ok_or_else(|| internal("a placement index"))?;
+                    place.point(track(&mut tracks, j)?, t)
+                }),
+                ders,
+                tol: tol.fit,
+                joint,
+            });
+        }
+        fit_direction(&base_v, end_order, &mut targets)?
+    };
+    let nv_ctrl = v_space.count();
+    // P_v: across u, row by row of the v-direction control points.
+    let mut pv_rows: Vec<Vec<Vec3>> = Vec::new();
+    for b in 0..nv_ctrl {
+        pv_rows.push(across_u.fit(|d| {
+            match d {
+                Datum::Curve(j) => v_ctrl
+                    .get(j)
+                    .and_then(|c| c.get(b))
+                    .copied()
+                    .ok_or_else(|| internal("a v-curve")),
+                _ => Ok(Vec3::ZERO),
+            }
+        })?);
+    }
+    // P_uv: the crossing points (and cross derivatives) across v, then across u.
+    let mut cols: Vec<Vec<Vec3>> = Vec::new();
+    for (j, cd) in cross_ders.iter().enumerate() {
+        cols.push(across_v.fit(|d| {
+            match d {
+                Datum::Curve(i) => cross_at(&x, i, j).map(|c| c.at),
+                Datum::Der { end, order } => Ok(cd
+                    .get(end)
+                    .and_then(|e| e.get(order.wrapping_sub(1)))
+                    .copied()
+                    .unwrap_or(Vec3::ZERO)),
+                Datum::Zero => Ok(Vec3::ZERO),
+            }
+        })?);
+    }
+    let nvop = v_op_space.count();
+    let mut puv_rows: Vec<Vec<Vec3>> = Vec::new();
+    for b in 0..nvop {
+        puv_rows.push(across_u.fit(|d| {
+            match d {
+                Datum::Curve(j) => cols
+                    .get(j)
+                    .and_then(|c| c.get(b))
+                    .copied()
+                    .ok_or_else(|| internal("a crossing")),
+                _ => Ok(Vec3::ZERO),
+            }
+        })?);
+    }
+    // Into the common space KU × KV and summed.
+    let u_op_space = across_u.space().clone();
+    let pu_full: Vec<Vec<Vec3>> = pu
+        .iter()
+        .map(|col| embed(&v_op_space, col, &v_space))
+        .collect::<Result<_>>()?;
+    let pv_cols = transpose(
+        &pv_rows
+            .iter()
+            .map(|row| embed(&u_op_space, row, &u_space))
+            .collect::<Result<Vec<_>>>()?,
+    );
+    let puv_rows_u: Vec<Vec<Vec3>> = puv_rows
+        .iter()
+        .map(|row| embed(&u_op_space, row, &u_space))
+        .collect::<Result<_>>()?;
+    let puv_cols: Vec<Vec<Vec3>> = transpose(&puv_rows_u)
+        .iter()
+        .map(|col| embed(&v_op_space, col, &v_space))
+        .collect::<Result<_>>()?;
+    let mut net = Vec::new();
+    for a in 0..nu_ctrl {
+        let col: Vec<Vec3> = (0..nv_ctrl)
+            .map(|b| {
+                let get = |m: &Vec<Vec<Vec3>>| {
+                    m.get(a)
+                        .and_then(|c| c.get(b))
+                        .copied()
+                        .unwrap_or(Vec3::ZERO)
+                };
+                get(&pu_full) + get(&pv_cols) - get(&puv_cols)
+            })
+            .collect();
+        net.push(col);
+    }
+    surface(&u_space, &v_space, &net)
+}
+
+/// A conditioned end of the u-direction: which curve, the derivative orders, its neighbouring
+/// curve (and the parameter gap to it) for the natural tangent, the scalar values the v-curves
+/// give at each crossing (`[a, c, kb, kt]`: the tangent's outward and along-curve components, the
+/// second derivative's), and the corrections to the natural values (control values across u).
+struct EndCondition {
+    end: usize,
+    curve: usize,
+    order: usize,
+    neighbour: Option<(usize, f64)>,
+    at: Vec<[f64; 4]>,
+    corr: [Option<Vec<f64>>; 4],
+}
+
+impl EndCondition {
+    /// The natural `[a, c, kb, kt]` at `x`: the tangent as long as the step to the neighbouring
+    /// curve, outward from the face (into it at the far end), sheared along the curve as that
+    /// step is; no tangential second derivative.
+    fn natural(&self, us: &mut [Track], up: &[Placement], frame: &Frame, x: f64) -> Step<[f64; 4]> {
+        let Some((k, gap)) = self.neighbour else {
+            return Ok([0.0; 4]);
+        };
+        let place = |i: usize| up.get(i).ok_or_else(|| internal("a placement index"));
+        let p = place(self.curve)?.point(track(us, self.curve)?, x)?;
+        let q = place(k)?.point(track(us, k)?, x)?;
+        let step = if self.end == 0 { q - p } else { p - q };
+        let gap = gap.max(1e-12);
+        let a = step.length() / gap * if self.end == 0 { 1.0 } else { -1.0 };
+        Ok([a, step.dot(frame.t) / gap, 0.0, 0.0])
+    }
+
+    /// The first and second v-derivatives of the surface along this boundary at `x`.
+    fn derivatives(
+        &self,
+        us: &mut [Track],
+        up: &[Placement],
+        across_u: Option<&Across>,
+        x: f64,
+    ) -> Step<(Vec3, Vec3)> {
+        self.derivatives_framed(us, up, across_u, x)
+            .map(|(d1, d2, _)| (d1, d2))
+    }
+
+    /// [`EndCondition::derivatives`] with the face's frame there (projecting onto the face is
+    /// the costly part: it is done once).
+    fn derivatives_framed(
+        &self,
+        us: &mut [Track],
+        up: &[Placement],
+        across_u: Option<&Across>,
+        x: f64,
+    ) -> Step<(Vec3, Vec3, Frame)> {
+        let frame = end_frame(us, up, self.curve, x)?;
+        let mut v = self.natural(us, up, &frame, x)?;
+        if let Some(au) = across_u {
+            for (vk, c) in v.iter_mut().zip(&self.corr) {
+                if let Some(c) = c {
+                    *vk += au.space().eval(c, x, 0)?;
+                }
+            }
+        }
+        let [a, c, kb, kt] = v;
+        let d1 = frame.b * a + frame.t * c;
+        let d2 = frame.n * frame.second(a, c) + frame.b * kb + frame.t * kt;
+        Ok((d1, d2, frame))
+    }
+
+    /// Typical sizes of the first and second derivatives along the boundary (for fitting
+    /// tolerances), checking that the tangent never turns back along it.
+    fn scale(
+        &self,
+        us: &mut [Track],
+        up: &[Placement],
+        across_u: Option<&Across>,
+    ) -> Step<[f64; 2]> {
+        let mut big = [0.0f64; 2];
+        for k in 0..=32 {
+            let x = f64::from(k) / 32.0;
+            let (d1, d2, frame) = self.derivatives_framed(us, up, across_u, x)?;
+            let out = d1.dot(frame.b) * if self.end == 0 { 1.0 } else { -1.0 };
+            if !gt(out, 0.0) {
+                let curve = track(us, self.curve)?.id;
+                return refuse(NetworkRefusal::TangentTurnsBack { curve });
+            }
+            big = [big[0].max(d1.length()), big[1].max(d2.length())];
+        }
+        Ok([big[0].max(1e-9), big[1].max(big[0] * 1e-3).max(1e-9)])
+    }
+}
+
+/// The face's frame along conditioned u-curve `i` at network parameter `x`.
+fn end_frame(us: &mut [Track], up: &[Placement], i: usize, x: f64) -> Step<Frame> {
+    let place = up.get(i).ok_or_else(|| internal("a placement index"))?;
+    let t = track(us, i)?;
+    let p = place.point(t, x)?;
+    let (d1, _) = place.ders(t, x)?;
+    let curve = t.id;
+    let face = t
+        .condition
+        .as_mut()
+        .map(|(_, f)| f)
+        .ok_or_else(|| internal("a conditioned curve without its face"))?;
+    let f = face.frame(p, d1).ok_or_else(|| {
+        Stop::Refused(NetworkRefusal::FaceNotEvaluated {
+            curve,
+            at: array(p),
+        })
+    })?;
+    let n = unit(f.normal).ok_or(Stop::Refused(NetworkRefusal::FaceNoNormal { curve }))?;
+    let t = unit(d1 - n * d1.dot(n)).ok_or(Stop::Refused(NetworkRefusal::AlongNormal { curve }))?;
+    let mut b = f.outward - n * f.outward.dot(n);
+    b = unit(b - t * b.dot(t)).ok_or(Stop::Refused(NetworkRefusal::NoOutward { curve }))?;
+    Ok(Frame {
+        n,
+        t,
+        b,
+        form: f.form,
+    })
+}
+
+/// `true` when `xs` increase strictly, `false` when they decrease strictly, `None` otherwise.
+fn direction(xs: &[f64]) -> Option<bool> {
+    let gap = 1e-9;
+    let pairs = || {
+        xs.windows(2).filter_map(|w| match w {
+            [a, b] => Some((*a, *b)),
+            _ => None,
+        })
+    };
+    if pairs().all(|(a, b)| b - a > gap) {
+        Some(true)
+    } else if pairs().all(|(a, b)| a - b > gap) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn reorder<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    order
+        .iter()
+        .filter_map(|&k| slots.get_mut(k).and_then(Option::take))
+        .collect()
+}
+
+fn transpose(m: &[Vec<Vec3>]) -> Vec<Vec<Vec3>> {
+    let cols = m.first().map_or(0, Vec::len);
+    (0..cols)
+        .map(|c| {
+            m.iter()
+                .map(|row| row.get(c).copied().unwrap_or(Vec3::ZERO))
+                .collect()
+        })
+        .collect()
+}
+
+/// The network parameters of the curves' joints. A curve's derivatives may jump at a joint (a
+/// natural cubic's third derivative does at each of its fit points), and a cubic spline follows
+/// such a jump only where it has a knot: without one there it converges slowly, and a curve that
+/// bends tightly at a joint can't be fitted within the tolerance at all.
+fn joint_breaks(tracks: &[Track], places: &[Placement]) -> Vec<f64> {
+    tracks
+        .iter()
+        .zip(places)
+        .flat_map(|(t, p)| t.joint_params().into_iter().map(|s| p.param_of(s)))
+        .collect()
+}
+
+fn sorted_breaks(mut b: Vec<f64>) -> Vec<f64> {
+    b.retain(|x| x.is_finite() && (0.0..=1.0).contains(x));
+    b.sort_by(f64::total_cmp);
+    b.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    b
+}
+
+/// The network parameters of the crossings along one direction: `rows[i][j]` is where curve `j`
+/// of the other direction crosses curve `i` (arc length). With two crossings or more each curve
+/// runs from its first to its last crossing; the parameters are the relative positions,
+/// averaged over the curves. With one, it is its mean position along the whole curves.
+fn network_params(rows: &[Vec<f64>], count: usize) -> Step<Vec<f64>> {
+    let n = rows.len().max(1) as f64;
+    match count {
+        0 => Ok(Vec::new()),
+        1 => {
+            let firsts: Vec<f64> = rows.iter().filter_map(|r| r.first().copied()).collect();
+            let at_end = |x: f64| x <= 1e-9 || x >= 1.0 - 1e-9;
+            if firsts.iter().any(|x| at_end(*x)) && !firsts.iter().all(|x| at_end(*x)) {
+                return refuse(NetworkRefusal::CrossEndAndPartway);
+            }
+            Ok(vec![firsts.iter().sum::<f64>() / n])
+        }
+        _ => {
+            let mut out = vec![0.0; count];
+            for r in rows {
+                let (Some(&a), Some(&b)) = (r.first(), r.last()) else {
+                    return Err(internal("a curve without crossings"));
+                };
+                if !gt(b - a, 1e-12) {
+                    return refuse(NetworkRefusal::CrossOutOfOrder);
+                }
+                for (o, x) in out.iter_mut().zip(r) {
+                    *o += (x - a) / (b - a) / n;
+                }
+            }
+            if let Some(first) = out.first_mut() {
+                *first = 0.0;
+            }
+            if let Some(last) = out.last_mut() {
+                *last = 1.0;
+            }
+            if out.windows(2).any(|w| !matches!(w, [a, b] if b - a > 1e-9)) {
+                return refuse(NetworkRefusal::SamePlace);
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Lofting parameters of curves in one direction only: cumulative mean distances between
+/// neighbouring curves, from 0 to 1.
+fn chord_params(us: &mut [Track]) -> Step<Vec<f64>> {
+    let mut out = vec![0.0];
+    let mut acc = 0.0;
+    for i in 1..us.len() {
+        let mut d = 0.0;
+        for k in 0..=32 {
+            let s = f64::from(k) / 32.0;
+            let p = track(us, i - 1)?.point(s)?;
+            let q = track(us, i)?.point(s)?;
+            d += dist(p, q) / 33.0;
+        }
+        if !gt(d, 1e-9) {
+            let (a, b) = (track(us, i - 1)?.id, track(us, i)?.id);
+            return refuse(NetworkRefusal::OnEachOther { a, b });
+        }
+        acc += d;
+        out.push(acc);
+    }
+    Ok(out.into_iter().map(|x| x / acc).collect())
+}
+
+/// The nodes `(network parameter, arc length)` a curve is placed through: its crossings, and
+/// with fewer than two the curve's ends at 0 and 1 (a crossing at an end standing for that end).
+fn place_nodes(cross: &[(f64, f64, Vec3)], count: usize) -> Vec<(f64, f64)> {
+    if count >= 2 {
+        return cross.iter().map(|c| (c.0, c.1)).collect();
+    }
+    let mut nodes = vec![(0.0, 0.0)];
+    if let Some(&(x, s, _)) = cross.first() {
+        if x > 1e-9 && x < 1.0 - 1e-9 && s > 1e-9 && s < 1.0 - 1e-9 {
+            nodes.push((x, s));
+        }
+    }
+    nodes.push((1.0, 1.0));
+    nodes
+}
+
+/// The tensor surface of a net of control points (`net[a][b]`: a along u).
+fn surface(su: &Space, sv: &Space, net: &[Vec<Vec3>]) -> Step<BSplineSurface> {
+    let (nu, nv) = (su.count(), sv.count());
+    if net.len() != nu || net.iter().any(|c| c.len() != nv) {
+        return Err(internal("a control net of the wrong size"));
+    }
+    let rows: Vec<Vec<CPoint>> = net
+        .iter()
+        .map(|col| col.iter().copied().map(CPoint::from_point).collect())
+        .collect();
+    let s = Surface::new(
+        rows,
+        su.degree(),
+        sv.degree(),
+        su.knots().to_vec(),
+        sv.knots().to_vec(),
+    )?;
+    Ok(BSplineSurface::from_gw_nurb(&s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nurbs::knots::Side;
+
+    /// A curve given by a function of its parameter.
+    struct F<G: FnMut(f64) -> Vec3>(G);
+    impl<G: FnMut(f64) -> Vec3> NetCurve for F<G> {
+        fn point(&mut self, t: f64) -> Option<Vec3> {
+            Some((self.0)(t))
+        }
+    }
+
+    fn curve<'a>(f: impl FnMut(f64) -> Vec3 + 'a) -> NetworkCurve<'a> {
+        NetworkCurve {
+            curve: Box::new(F(f)),
+            condition: None,
+        }
+    }
+
+    fn lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+        a + (b - a) * t
+    }
+
+    fn line<'a>(a: Vec3, b: Vec3) -> NetworkCurve<'a> {
+        curve(move |t| lerp(a, b, t))
+    }
+
+    fn v(x: f64, y: f64, z: f64) -> Vec3 {
+        Vec3::new(x, y, z)
+    }
+
+    fn u_id(index: usize) -> CurveId {
+        CurveId {
+            family: Family::U,
+            index,
+        }
+    }
+
+    fn v_id(index: usize) -> CurveId {
+        CurveId {
+            family: Family::V,
+            index,
+        }
+    }
+
+    const TOL: Tolerances = Tolerances {
+        cross: 1e-3,
+        fit: 1e-5,
+    };
+
+    fn built(u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>) -> Surface {
+        let s = network_surface(u, vs, TOL).unwrap().unwrap();
+        s.nurb.as_ref().unwrap().clone()
+    }
+
+    fn refused(u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>) -> NetworkRefusal {
+        network_surface(u, vs, TOL).unwrap().unwrap_err()
+    }
+
+    fn eval(s: &Surface, u: f64, w: f64) -> Vec3 {
+        s.eval(u, w, Side::Left, Side::Left).unwrap()
+    }
+
+    fn domain(s: &Surface) -> ([f64; 2], [f64; 2]) {
+        let r = s.parameter_bounds();
+        ([r.ul, r.ur], [r.vb, r.vt])
+    }
+
+    fn grid(s: &Surface, n: usize) -> Vec<Vec3> {
+        let (du, dv) = domain(s);
+        let mut out = Vec::new();
+        for i in 0..=n {
+            for j in 0..=n {
+                let (a, b) = (
+                    du[0] + (du[1] - du[0]) * i as f64 / n as f64,
+                    dv[0] + (dv[1] - dv[0]) * j as f64 / n as f64,
+                );
+                out.push(eval(s, a, b));
+            }
+        }
+        out
+    }
+
+    /// Distance from `p` to the polyline of `f` sampled finely.
+    fn dist_to(p: Vec3, f: &dyn Fn(f64) -> Vec3) -> f64 {
+        (0..2000)
+            .map(|k| dist_to_segment(p, f(f64::from(k) / 2000.0), f(f64::from(k + 1) / 2000.0)))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The bilinearly blended Coons patch of four straight lines reproduces the hyperbolic
+    /// paraboloid z = x·y they bound, exactly; four coplanar curves (two arcs, two lines) give a
+    /// patch in their plane.
+    #[test]
+    fn coons_patch_reproduces_a_hyperbolic_paraboloid_and_a_plane() {
+        let p = |x: f64, y: f64| v(x, y, x * y);
+        let s = built(
+            vec![
+                line(p(0.0, 0.0), p(4.0, 0.0)),
+                line(p(0.0, 3.0), p(4.0, 3.0)),
+            ],
+            vec![
+                line(p(0.0, 0.0), p(0.0, 3.0)),
+                line(p(4.0, 3.0), p(4.0, 0.0)),
+            ],
+        );
+        for q in grid(&s, 20) {
+            assert!(
+                (q.z - q.x * q.y).abs() < 1e-9,
+                "{q:?} off z = xy by {}",
+                q.z - q.x * q.y
+            );
+        }
+        assert!(
+            dist(eval(&s, 0.5, 0.5), p(2.0, 1.5)) < 1e-9,
+            "the middle of the patch"
+        );
+        // A plane z = 0.3x + 0.2y + 1 bounded by two arcs bulging out and two lines.
+        let on = |x: f64, y: f64| v(x, y, 0.3 * x + 0.2 * y + 1.0);
+        let arc = |y: f64, sign: f64| {
+            move |t: f64| on(10.0 * t, y + sign * 2.0 * (std::f64::consts::PI * t).sin())
+        };
+        let s = built(
+            vec![curve(arc(0.0, -1.0)), curve(arc(8.0, 1.0))],
+            vec![
+                line(on(0.0, 0.0), on(0.0, 8.0)),
+                line(on(10.0, 0.0), on(10.0, 8.0)),
+            ],
+        );
+        for q in grid(&s, 20) {
+            assert!(
+                (q.z - (0.3 * q.x + 0.2 * q.y + 1.0)).abs() < 1e-9,
+                "{q:?} off the plane"
+            );
+        }
+    }
+
+    /// Area of a surface over its whole domain: `|S_u × S_v|` by central differences on an n × n grid
+    /// of cell centres.
+    fn area(s: &Surface, n: usize) -> f64 {
+        let (du, dv) = domain(s);
+        let (hu, hv) = ((du[1] - du[0]) / n as f64, (dv[1] - dv[0]) / n as f64);
+        let mut a = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let (x, y) = (du[0] + hu * (i as f64 + 0.5), dv[0] + hv * (j as f64 + 0.5));
+                let su = (eval(s, x + hu * 0.25, y) - eval(s, x - hu * 0.25, y)) / (hu * 0.5);
+                let sv = (eval(s, x, y + hv * 0.25) - eval(s, x, y - hv * 0.25)) / (hv * 0.5);
+                a += su.cross(sv).length() * hu * hv;
+            }
+        }
+        a
+    }
+
+    fn apex<'a>(p: Vec3) -> NetworkCurve<'a> {
+        NetworkCurve {
+            curve: Box::new(PointCurve(p)),
+            condition: None,
+        }
+    }
+
+    /// Three sides: one of them a point. A triangle of lines and a quarter disc (two radii and the
+    /// arc, the apex at the centre) are filled flat, the whole patch on their plane, every point of
+    /// the collapsed side at the apex, with the area of the triangle and of the quarter disc.
+    #[test]
+    fn three_sides_collapse_one_to_a_point() {
+        let (a, b, c) = (v(0.0, 0.0, 2.0), v(10.0, 0.0, 2.0), v(4.0, 8.0, 2.0));
+        let s = built(vec![line(a, b), apex(c)], vec![line(a, c), line(c, b)]);
+        for q in grid(&s, 20) {
+            assert!((q.z - 2.0).abs() < 1e-9, "{q:?} off the plane");
+        }
+        let (du, dv) = domain(&s);
+        let collapsed = [
+            eval(&s, du[0], dv[0]),
+            eval(&s, du[1], dv[0]),
+            eval(&s, du[0], dv[1]),
+            eval(&s, du[1], dv[1]),
+        ];
+        assert!(
+            collapsed.iter().filter(|p| dist(**p, c) < 1e-12).count() == 2,
+            "two corners at the apex: {collapsed:?}"
+        );
+        let tri = area(&s, 200);
+        assert!((tri - 40.0).abs() < 1e-3, "triangle area {tri}");
+        // The quarter disc of radius 10 about the origin.
+        let r = 10.0;
+        let arc = move |t: f64| {
+            v(
+                r * (std::f64::consts::FRAC_PI_2 * t).cos(),
+                r * (std::f64::consts::FRAC_PI_2 * t).sin(),
+                0.0,
+            )
+        };
+        let s = built(
+            vec![curve(arc), apex(Vec3::ZERO)],
+            vec![
+                line(Vec3::ZERO, v(r, 0.0, 0.0)),
+                line(v(0.0, r, 0.0), Vec3::ZERO),
+            ],
+        );
+        for q in grid(&s, 20) {
+            assert!(
+                q.z.abs() < 1e-9 && q.length() <= r + 1e-4,
+                "{q:?} off the quarter disc"
+            );
+        }
+        let quarter = area(&s, 200);
+        let want = std::f64::consts::PI * r * r / 4.0;
+        assert!(
+            (quarter - want).abs() < 2e-3 * want,
+            "quarter disc area {quarter} vs {want}"
+        );
+        // A point given as a v-curve is the same patch.
+        let s2 = built(
+            vec![
+                line(Vec3::ZERO, v(r, 0.0, 0.0)),
+                line(v(0.0, r, 0.0), Vec3::ZERO),
+            ],
+            vec![curve(arc), apex(Vec3::ZERO)],
+        );
+        assert!((area(&s2, 200) - quarter).abs() < 1e-6);
+    }
+
+    /// Points where a patch has no side for them, a point that moves, and a point with a
+    /// continuity condition are refused, never a panic.
+    #[test]
+    fn misplaced_points_are_refused() {
+        struct Moving;
+        impl NetCurve for Moving {
+            fn point(&mut self, t: f64) -> Option<Vec3> {
+                Some(Vec3::new(t, 0.0, 0.0))
+            }
+            fn is_point(&self) -> bool {
+                true
+            }
+        }
+        let (a, b, c) = (Vec3::ZERO, v(10.0, 0.0, 0.0), v(4.0, 8.0, 0.0));
+        assert_eq!(
+            refused(vec![apex(a), apex(c)], vec![]),
+            NetworkRefusal::PointMisplaced
+        );
+        assert_eq!(
+            refused(vec![line(a, b), apex(c)], vec![apex(a), line(c, b)]),
+            NetworkRefusal::PointMisplaced
+        );
+        assert!(!matches!(
+            network_surface(vec![apex(c)], vec![line(a, c), line(c, b)], TOL),
+            Ok(Ok(_))
+        ));
+        assert_eq!(
+            refused(vec![line(a, b), apex(c)], vec![line(a, c)]),
+            NetworkRefusal::PointMisplaced
+        );
+        // A point between two curves of its direction.
+        let mid = refused(
+            vec![
+                line(a, b),
+                apex(v(5.0, 4.0, 0.0)),
+                line(v(0.0, 8.0, 0.0), v(10.0, 8.0, 0.0)),
+            ],
+            vec![],
+        );
+        assert_eq!(mid, NetworkRefusal::PointInside { curve: u_id(1) });
+        let moving = NetworkCurve {
+            curve: Box::new(Moving),
+            condition: None,
+        };
+        assert_eq!(
+            refused(vec![line(a, b), moving], vec![]),
+            NetworkRefusal::PointMoves { curve: u_id(1) }
+        );
+        let with_g1 = NetworkCurve {
+            curve: Box::new(PointCurve(c)),
+            condition: Some((Continuity::G1, Box::new(Plane))),
+        };
+        assert_eq!(
+            refused(vec![line(a, b), with_g1], vec![]),
+            NetworkRefusal::PointConditioned { curve: u_id(1) }
+        );
+    }
+
+    /// Two curves loft straight between them; three or more pass smoothly through all; curves
+    /// given running opposite ways are turned to agree.
+    #[test]
+    fn curves_one_way_are_lofted() {
+        let ruled = built(
+            vec![
+                line(Vec3::ZERO, v(10.0, 0.0, 0.0)),
+                line(v(10.0, 5.0, 2.0), v(0.0, 5.0, 2.0)),
+            ],
+            vec![],
+        );
+        assert_eq!(ruled.degrees().1, 1, "ruled between two curves");
+        for q in grid(&ruled, 10) {
+            assert!(
+                (q.z - 0.4 * q.y).abs() < 1e-9,
+                "{q:?}: a flat strip, not twisted"
+            );
+        }
+        let arc = |z: f64, r: f64| {
+            move |t: f64| {
+                v(
+                    r * (std::f64::consts::PI * t).cos(),
+                    r * (std::f64::consts::PI * t).sin(),
+                    z,
+                )
+            }
+        };
+        let fs: Vec<(f64, f64)> = vec![(0.0, 5.0), (4.0, 6.0), (8.0, 5.5), (12.0, 7.0)];
+        let s = built(fs.iter().map(|&(z, r)| curve(arc(z, r))).collect(), vec![]);
+        // Every section lies on the surface: its iso-curve at the section's parameter is close.
+        let pts = grid(&s, 60);
+        for &(z, r) in &fs {
+            let f = arc(z, r);
+            for k in 0..=10 {
+                let p = f(f64::from(k) / 10.0);
+                let d = pts
+                    .iter()
+                    .map(|q| dist(*q, p))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    d < 0.3,
+                    "section at z = {z} is {d} from the surface's samples"
+                );
+            }
+        }
+    }
+
+    /// Three curves of one direction that meet end to end (an arc, and two lines up from its ends
+    /// to a common top) are the sides of a patch: a loft through them in turn folded out far past
+    /// them (#17220), so it is refused, naming the two that meet. Two of them that share a corner
+    /// loft to a surface inside the curves' bounding box.
+    #[test]
+    fn curves_one_way_that_meet_end_to_end_are_refused_not_folded() {
+        let (a, b, c) = (v(30.0, 0.0, 0.0), v(0.0, 30.0, 0.0), v(30.0, 15.0, 50.0));
+        let arc = |t: f64| {
+            v(
+                30.0 * (std::f64::consts::FRAC_PI_2 * t).cos(),
+                30.0 * (std::f64::consts::FRAC_PI_2 * t).sin(),
+                0.0,
+            )
+        };
+        assert_eq!(
+            refused(vec![curve(arc), line(a, c), line(b, c)], vec![]),
+            NetworkRefusal::MeetAtEnd {
+                a: u_id(0),
+                b: u_id(1)
+            }
+        );
+        let s = built(vec![curve(arc), line(a, c)], vec![]);
+        // The box of the arc and the line: x and y 0 to 30, z 0 to 50.
+        let inside = |q: Vec3| {
+            let m = TOL.cross;
+            (-m..=30.0 + m).contains(&q.x)
+                && (-m..=30.0 + m).contains(&q.y)
+                && (-m..=50.0 + m).contains(&q.z)
+        };
+        let pts = grid(&s, 40);
+        for q in &pts {
+            assert!(inside(*q), "{q:?} outside the curves' bounding box");
+        }
+        // It spans to the side across: the top and the arc's far end are on it.
+        for p in [b, c] {
+            assert!(
+                pts.iter().any(|q| dist(*q, p) < TOL.cross),
+                "{p:?} not on the surface"
+            );
+        }
+    }
+
+    /// A 3 × 3 network: the Gordon surface passes through all six curves (within the fit
+    /// tolerance), the interior ones included.
+    #[test]
+    fn gordon_surface_passes_through_every_curve() {
+        let z = |x: f64, y: f64| 0.05 * x * x - 0.03 * y * y + 0.02 * x * y;
+        let ux: Vec<f64> = vec![0.0, 4.0, 10.0];
+        let vy: Vec<f64> = vec![0.0, 3.0, 8.0];
+        let ucurve = |y: f64| move |t: f64| v(10.0 * t, y, z(10.0 * t, y));
+        let vcurve = |x: f64| move |t: f64| v(x, 8.0 * t, z(x, 8.0 * t));
+        let s = built(
+            vy.iter().map(|&y| curve(ucurve(y))).collect(),
+            ux.iter().rev().map(|&x| curve(vcurve(x))).collect(),
+        );
+        // The surface's iso-curves at the crossing parameters are the given curves.
+        let (du, dv) = domain(&s);
+        for &y in &vy {
+            let f = ucurve(y);
+            // Find the v of this curve by its start point.
+            let start = f(0.0);
+            let off = |w: f64| dist(eval(&s, du[0], w), start);
+            let mut w = (0..=1000)
+                .map(|k| dv[0] + (dv[1] - dv[0]) * f64::from(k) / 1000.0)
+                .min_by(|a, b| off(*a).total_cmp(&off(*b)))
+                .unwrap();
+            let (mut lo, mut hi) = ((w - 0.002).max(dv[0]), (w + 0.002).min(dv[1]));
+            for _ in 0..100 {
+                let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+                if off(a) < off(b) {
+                    hi = b;
+                } else {
+                    lo = a;
+                }
+            }
+            w = (lo + hi) / 2.0;
+            for k in 0..=20 {
+                let q = eval(&s, du[0] + (du[1] - du[0]) * f64::from(k) / 20.0, w);
+                assert!(
+                    dist_to(q, &f) < 1e-4,
+                    "y = {y}: {q:?} is {} off",
+                    dist_to(q, &f)
+                );
+            }
+        }
+        for q in grid(&s, 10) {
+            assert!(
+                (q.z - z(q.x, q.y)).abs() < 0.05,
+                "{q:?} strays from the network's surface"
+            );
+        }
+    }
+
+    /// A plane face along the x axis (normal +z, the face on the −y side): a frame for G1 and G2.
+    struct Plane;
+    impl CrossFace for Plane {
+        fn frame(&mut self, _: Vec3, _: Vec3) -> Option<FaceFrame> {
+            Some(FaceFrame {
+                normal: v(0.0, 0.0, 1.0),
+                outward: v(0.0, 1.0, 0.0),
+                form: [0.0; 3],
+            })
+        }
+    }
+
+    /// A cylinder of radius R about the x axis, the face below its edge at (y = R, z = 0): it
+    /// leaves the edge straight up (+z), bending toward the axis.
+    struct Cylinder(f64);
+    impl CrossFace for Cylinder {
+        fn frame(&mut self, at: Vec3, _tangent: Vec3) -> Option<FaceFrame> {
+            let n = unit(v(0.0, at.y, at.z))?;
+            // Outward normal n; curvature −1/R in the direction around the axis, none along it.
+            Some(FaceFrame {
+                normal: n,
+                outward: v(0.0, 0.0, 1.0),
+                form: [0.0, 0.0, -1.0 / self.0],
+            })
+        }
+    }
+
+    fn deriv_v(s: &Surface, u: f64, h: f64) -> (Vec3, Vec3) {
+        let f: Vec<Vec3> = (0..4).map(|k| eval(s, u, f64::from(k) * h)).collect();
+        (
+            (f[0] * -3.0 + f[1] * 4.0 - f[2]) / (2.0 * h),
+            (f[0] * 2.0 - f[1] * 5.0 + f[2] * 4.0 - f[3]) / (h * h),
+        )
+    }
+
+    /// G1: the surface leaves a plane edge tangent to the plane. G2 against a cylinder: the
+    /// surface's normal curvature across the edge is the cylinder's, 1/R; with G1 only it is
+    /// not.
+    #[test]
+    fn g1_and_g2_conditions_meet_the_face() {
+        let edge = |c: Box<dyn CrossFace>, g| NetworkCurve {
+            curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+            condition: Some((g, c)),
+        };
+        let s = built(
+            vec![
+                edge(Box::new(Plane), Continuity::G1),
+                line(v(0.0, 10.0, 5.0), v(10.0, 10.0, 5.0)),
+            ],
+            vec![],
+        );
+        for k in 0..=10 {
+            let u = f64::from(k) / 10.0;
+            let (d1, _) = deriv_v(&s, u, 1e-5);
+            let angle = (d1.z / d1.length()).asin().to_degrees().abs();
+            assert!(
+                angle < 1e-3 && d1.y > 0.0,
+                "u = {u}: leaves the plane at {angle}°"
+            );
+        }
+        let r = 10.0;
+        let cyl = |g| {
+            let edge = NetworkCurve {
+                curve: Box::new(F(move |t: f64| v(10.0 * t, r, 0.0))),
+                condition: Some((g, Box::new(Cylinder(r)) as Box<dyn CrossFace>)),
+            };
+            built(
+                vec![edge, line(v(0.0, 3.0, 12.0), v(10.0, 3.0, 12.0))],
+                vec![],
+            )
+        };
+        let curvature = |s: &Surface, u: f64| {
+            let (d1, d2) = deriv_v(s, u, 1e-4);
+            // Curvature of the v-curve: |d1 × d2| / |d1|³.
+            d1.cross(d2).length() / d1.length().powi(3)
+        };
+        let g2 = cyl(Continuity::G2);
+        for k in 0..=4 {
+            let kappa = curvature(&g2, f64::from(k) / 4.0);
+            assert!(
+                (kappa - 1.0 / r).abs() < 1e-3 / r,
+                "G2: curvature {kappa} vs {}",
+                1.0 / r
+            );
+        }
+        let g1 = cyl(Continuity::G1);
+        let kappa = curvature(&g1, 0.5);
+        assert!(
+            (kappa - 1.0 / r).abs() > 0.1 / r,
+            "G1 alone does not match the curvature: {kappa}"
+        );
+    }
+
+    /// A Coons patch with a G1 edge: the side curves leave the plane tangent to it (arcs), so the
+    /// patch does too; a side curve that leaves it at an angle is refused, named.
+    #[test]
+    fn crossing_curves_must_agree_with_a_g1_face() {
+        let edge = || NetworkCurve {
+            curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+            condition: Some((Continuity::G1, Box::new(Plane) as Box<dyn CrossFace>)),
+        };
+        // Arcs in x = const from (y, z) = (0, 0), tangent to +y, to (10, 5): centre (0, 12.5).
+        let side = |x: f64| {
+            move |t: f64| {
+                let a = -std::f64::consts::FRAC_PI_2 + t * 0.927_295_218_001_612_2;
+                v(x, 12.5 * a.cos(), 12.5 + 12.5 * a.sin())
+            }
+        };
+        let far = line(v(0.0, 10.0, 5.0), v(10.0, 10.0, 5.0));
+        let s = built(vec![edge(), far], vec![curve(side(0.0)), curve(side(10.0))]);
+        for k in 0..=10 {
+            let (d1, _) = deriv_v(&s, f64::from(k) / 10.0, 1e-5);
+            let angle = (d1.z / d1.length()).asin().to_degrees().abs();
+            assert!(angle < 0.01, "leaves the plane at {angle}°");
+        }
+        let far = line(v(0.0, 10.0, 5.0), v(10.0, 10.0, 5.0));
+        let steep = line(v(0.0, 0.0, 0.0), v(0.0, 10.0, 5.0));
+        let err = refused(vec![edge(), far], vec![steep, curve(side(10.0))]);
+        assert!(
+            matches!(err, NetworkRefusal::LeavesFace { v, u, .. } if v == v_id(0) && u == u_id(0)),
+            "{err:?}"
+        );
+    }
+
+    /// Networks that can't be built are refused, naming the curves; none panics.
+    #[test]
+    fn bad_networks_are_refused() {
+        let l = |a: [f64; 3], b: [f64; 3]| line(Vec3::from(a), Vec3::from(b));
+        let miss = refused(
+            vec![
+                l([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+                l([0.0, 5.0, 0.0], [10.0, 5.0, 0.0]),
+            ],
+            vec![
+                l([0.0, 0.0, 0.0], [0.0, 5.0, 0.0]),
+                l([10.0, 0.0, 1.0], [10.0, 5.0, 1.0]),
+            ],
+        );
+        assert!(
+            matches!(miss, NetworkRefusal::Miss { a, b, .. }
+                if (a == u_id(0) || a == u_id(1)) && b == v_id(1)),
+            "{miss:?}"
+        );
+        assert!(!matches!(
+            network_surface(vec![l([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])], vec![], TOL),
+            Ok(Ok(_))
+        ));
+        assert!(!matches!(network_surface(vec![], vec![], TOL), Ok(Ok(_))));
+        let circle = curve(|t: f64| {
+            let p = v((6.3 * t).cos(), (6.3 * t).sin(), 0.0);
+            if t >= 1.0 {
+                v(1.0, 0.0, 0.0)
+            } else {
+                p
+            }
+        });
+        assert_eq!(
+            refused(vec![circle, l([0.0, 0.0, 1.0], [1.0, 0.0, 1.0])], vec![]),
+            NetworkRefusal::Closed { curve: u_id(0) }
+        );
+        assert_eq!(
+            refused(
+                vec![l([0.0; 3], [0.0; 3]), l([0.0, 0.0, 1.0], [1.0, 0.0, 1.0])],
+                vec![]
+            ),
+            NetworkRefusal::NoLength { curve: u_id(0) }
+        );
+        let nan = network_surface(
+            vec![
+                l([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                l([0.0, 0.0, 1.0], [1.0, 0.0, 1.0]),
+            ],
+            vec![],
+            TOL,
+        );
+        assert!(!matches!(nan, Ok(Ok(_))));
+        // A parabola crossing a line twice.
+        let wave = curve(|t: f64| v(10.0 * t, 4.0 * (2.0 * t - 1.0).powi(2) - 1.0, 0.0));
+        let twice = refused(
+            vec![
+                l([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+                l([0.0, 5.0, 0.0], [10.0, 5.0, 0.0]),
+            ],
+            vec![l([0.0, 0.0, 0.0], [0.0, 5.0, 0.0]), wave],
+        );
+        assert!(
+            matches!(twice, NetworkRefusal::CrossTwice { .. }),
+            "{twice:?}"
+        );
+        // Conditions on both directions.
+        let cond = |a: [f64; 3], b: [f64; 3]| {
+            let (a, b) = (Vec3::from(a), Vec3::from(b));
+            NetworkCurve {
+                curve: Box::new(F(move |t: f64| lerp(a, b, t))),
+                condition: Some((Continuity::G1, Box::new(Plane) as Box<dyn CrossFace>)),
+            }
+        };
+        let both = refused(
+            vec![
+                cond([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+                l([0.0, 5.0, 0.0], [10.0, 5.0, 0.0]),
+            ],
+            vec![
+                cond([0.0, 0.0, 0.0], [0.0, 5.0, 0.0]),
+                l([10.0, 0.0, 0.0], [10.0, 5.0, 0.0]),
+            ],
+        );
+        assert_eq!(both, NetworkRefusal::ConditionsBothWays);
+        let bad_tol = network_surface(
+            vec![
+                l([0.0; 3], [1.0, 0.0, 0.0]),
+                l([0.0, 1.0, 0.0], [1.0, 1.0, 0.0]),
+            ],
+            vec![],
+            Tolerances {
+                cross: f64::NAN,
+                fit: 1.0,
+            },
+        );
+        assert!(bad_tol.is_err());
+    }
+}
