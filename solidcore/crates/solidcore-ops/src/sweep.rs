@@ -1065,11 +1065,13 @@ fn past_corner(
     section: &[PathPiece],
     segments: &[path::Segment],
 ) -> solidcore::Result<Option<Error>> {
-    Ok(section_past_corner(k, section, segments)?.map(|p| Error::SectionPastCorner {
-        piece: p.segment,
-        reach: p.reach,
-        radius: p.radius,
-    }))
+    Ok(
+        section_past_corner(k, section, segments)?.map(|p| Error::SectionPastCorner {
+            piece: p.segment,
+            reach: p.reach,
+            radius: p.radius,
+        }),
+    )
 }
 
 /// [`past_corner`] along `path` when it is lines and arcs end to end, open
