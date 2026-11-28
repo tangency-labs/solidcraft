@@ -294,7 +294,12 @@ mod tests {
             max_angle: 3.0 * PI / 4.0,
         };
         // Inside corners at the origin, the walls leaving along +x and at 150° and 135°.
-        let wall = |deg: f64| [10.0 * deg.to_radians().cos(), 10.0 * deg.to_radians().sin()];
+        let wall = |deg: f64| {
+            [
+                10.0 * crate::math::det::cos(deg.to_radians()),
+                10.0 * crate::math::det::sin(deg.to_radians()),
+            ]
+        };
         assert_eq!(
             corner([10.0, 0.0], [0.0, 0.0], wall(150.0), &o).unwrap(),
             None
@@ -323,10 +328,16 @@ mod tests {
         // Long edges turning by less than the straightness threshold (radians, not the cross
         // product of the edges, which is a million times larger here) are in line.
         let tiny = 2e-10f64;
-        let long = [1000.0 * tiny.cos(), 1000.0 * tiny.sin()];
+        let long = [
+            1000.0 * crate::math::det::cos(tiny),
+            1000.0 * crate::math::det::sin(tiny),
+        ];
         assert_eq!(corner([-1000.0, 0.0], [0.0, 0.0], long, &o).unwrap(), None);
         // Short edges turning by more than it are corners.
-        let small = [1e-3 * (1e-6f64).cos(), 1e-3 * (1e-6f64).sin()];
+        let small = [
+            1e-3 * crate::math::det::cos(1e-6f64),
+            1e-3 * crate::math::det::sin(1e-6f64),
+        ];
         assert_eq!(corner([-1e-3, 0.0], [0.0, 0.0], small, &o).unwrap(), None);
         // An inside corner of uneven edges is relieved whatever their lengths: a square corner,
         // its centre on the bisector.
