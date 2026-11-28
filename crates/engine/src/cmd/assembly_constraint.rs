@@ -191,8 +191,16 @@ pub(crate) fn combine_placement(s: &Session, p: &Value, tools: usize, cmd: &str)
             return Err(at("a constraint must be an object".into()));
         }
         let c = str_(item, "type").and_then(Constraint::parse).ok_or_else(|| at(CONSTRAINT_MESSAGE.into()))?;
-        let target = origin_param(s, item.get("target"), cmd).map_err(|e| at(e.to_string()))?;
-        let tool = origin_param(s, item.get("tool"), cmd).map_err(|e| at(e.to_string()))?;
+        // A saved reference (`{occurrence, inside?, snap}`, as the feature saves it: a Redefine
+        // sends its placement back) is taken as it is; a pick is read as `joint.create` reads it.
+        let saved = ["target", "tool"].iter().all(|k| item.get(*k).is_some_and(|r| r.get("snap").is_some()));
+        let reference = |key: &str| -> Result<JointOrigin> {
+            match item.get(key) {
+                Some(r) if saved => saved_origin(s, r).map_err(|e| at(format!("`{key}`: {e}"))),
+                r => origin_param(s, r, cmd).map_err(|e| at(e.to_string())),
+            }
+        };
+        let (target, tool) = (reference("target")?, reference("tool")?);
         let rule = kept(c, &target, &tool, cmd).map_err(|e| at(e.to_string()))?;
         if c == Constraint::Distance && item.get("offset").is_none_or(Value::is_null) {
             return Err(at("distance needs `offset`".into()));
@@ -221,10 +229,25 @@ pub(crate) fn combine_placement(s: &Session, p: &Value, tools: usize, cmd: &str)
         };
         let (a, b) = if rule.swap { (&tool, &target) } else { (&target, &tool) };
         check_round(s, c, b, cmd).map_err(|e| at(e.to_string()))?;
-        let flip = facing(s, &rule, a, b, flip, cmd).map_err(|e| at(e.to_string()))?;
+        // A saved rule keeps the facing it was saved with.
+        let flip = if saved { flip } else { facing(s, &rule, a, b, flip, cmd).map_err(|e| at(e.to_string()))? };
         out.push(solidcraft_doc::CombineConstraint { rule: c, target: Box::new(target), tool: Box::new(tool), offset, angle, flip });
     }
     Ok(out)
+}
+
+/// A reference as a Combine's placement saves it: on an occurrence the design has (0, the root),
+/// its snap finite and its `inside` path no longer than the design is deep.
+fn saved_origin(s: &Session, v: &Value) -> std::result::Result<JointOrigin, String> {
+    let o: JointOrigin = serde_json::from_value(v.clone()).map_err(|e| format!("not a saved reference ({e})"))?;
+    let known = |occ: u64| occ == 0 || s.doc.occurrences.iter().any(|x| x.id == occ);
+    if !o.occurrences().all(known) {
+        return Err("its occurrence is not in the design".into());
+    }
+    if !o.snap.is_finite() || o.inside.len() > s.doc.occurrences.len() {
+        return Err("a saved reference needs a finite snap".into());
+    }
+    Ok(o)
 }
 
 /// The rule's default name: `Mate1`, `Point on axis2`…, the first number no joint's name has.

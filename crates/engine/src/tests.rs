@@ -7062,7 +7062,9 @@ fn combine_placement_puts_the_tool_against_the_target() {
     use solidcraft_kernel::PointClass;
     let mut s = plate_and_far_pin();
     let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": pin_into_pilot()});
-    run(&mut s, "solid.combine", p);
+    let reply = run(&mut s, "solid.combine", p);
+    // Concentric and flush leave the pin free only to turn about its axis.
+    assert_eq!(reply["dof"], 1, "{reply}");
     let vol = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
     let class = |s: &Session, at: Vec3| s.model.state().body("Plate").unwrap().body.classify_point(at).unwrap();
     let want = 60000.0 - PI * 25.0 * 10.0;
@@ -7107,6 +7109,28 @@ fn combine_placement_refusals() {
     assert!(e.contains("placement 1") && e.contains("insert needs"), "{e}");
     let e = refused(&mut s, json!({"target": "Plate", "tools": ["Pin"], "placement": []}));
     assert!(e.contains("placement"), "{e}");
+    // A saved reference on an occurrence the design doesn't have.
+    let ghost = json!({"occurrence": 99, "snap": {"type": "face_center", "pick": [80, 50, 10]}});
+    let e = refused(&mut s, json!({"target": "Plate", "tools": ["Pin"], "placement": [{"type": "mate", "target": ghost, "tool": ghost}]}));
+    assert!(e.contains("not in the design"), "{e}");
+}
+
+/// A placement sent back as the feature saved it (a Redefine) is taken as it is, its facing
+/// included, and the plate comes out the same (#23542).
+#[test]
+fn combine_placement_round_trips_as_saved() {
+    let mut s = plate_and_far_pin();
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": pin_into_pilot()});
+    run(&mut s, "solid.combine", p);
+    let vol = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    let before = vol(&s);
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    run(&mut s, "edit.undo", json!({}));
+    let again = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": saved["placement"]});
+    run(&mut s, "solid.combine", again);
+    assert!(rel(vol(&s), before) < 1e-9, "{} vs {before}", vol(&s));
+    let now = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(now["placement"], saved["placement"]);
 }
 
 /// A 40 × 40 × 20 block, a 10 mm square pin from z 5 to 35 standing in it (its pocket is 15

@@ -158,7 +158,8 @@ pub struct Built {
     /// to the view like the model's construction points (#17154).
     pub points: Vec<Vec3>,
     /// The reply of a previewed assembly constraint (`dof`, `conflicts`): the Constrain dialog says
-    /// how free the part is with the constraint it shows.
+    /// how free the part is with the constraint it shows. For a Combine with a placement, how free
+    /// it leaves the tool (`{"dof": n}` or `{"error"}`), for the Combine dialog's line.
     pub placed: Option<serde_json::Value>,
     /// Source-rim pairs offered by the evaluated flange command.
     pub flange_corners: Vec<[solidcraft_engine::doc::SheetEdgeName; 2]>,
@@ -1110,6 +1111,7 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
             b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
             b.centrelines = crate::dialogs_frame::centrelines(&p);
+            b.placed = combine_freedom(cmds, &p);
             if let Some((command, params)) = cmds.first() {
                 let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
                 if command == "sheet.flange"
@@ -1399,6 +1401,21 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
         }
     }
     changed.map(|op| (out, op))
+}
+
+/// How free a previewed Combine's placement leaves its tool (#23542): `{"dof": n}`, or `{"error"}`
+/// when its rules can't be met. The Combine is the one the commands make, or the feature they
+/// redefine. `None` without a placement.
+fn combine_freedom(cmds: &[(String, Value)], p: &solidcraft_engine::Preview) -> Option<Value> {
+    let id = cmds.iter().zip(&p.replies).find_map(|((command, params), reply)| match command.as_str() {
+        "solid.combine" => reply.get("feature").and_then(Value::as_u64),
+        "timeline.redefine" => params.get("feature").and_then(Value::as_u64),
+        _ => None,
+    })?;
+    Some(match p.model.combine_placement(&p.doc, id)? {
+        Ok(placed) => serde_json::json!({"dof": placed.dof}),
+        Err(e) => serde_json::json!({"error": e.to_string()}),
+    })
 }
 
 /// A combine being previewed: its operation, its target and its tools.

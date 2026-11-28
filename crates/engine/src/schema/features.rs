@@ -890,6 +890,9 @@ pub struct CombineResult {
     /// With `new_component`: the id of the component the result went into.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<u64>,
+    /// With `placement`: how many degrees of freedom the rules leave the tool (0: fully placed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dof: Option<usize>,
 }
 
 /// Add a construction plane parallel to `base`: `offset` away along its normal, or through a

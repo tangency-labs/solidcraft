@@ -1762,7 +1762,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
             crate::op_auto::op_row(ui, "pr_op", operation);
         }
-        Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius } => {
+        Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {
             form_row(ui, "Operation", |ui| {
                 let mut op = operation.saturating_sub(1);
                 combo(ui, "cb_op", &OP_LABELS[1..], &mut op);
@@ -1787,6 +1787,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 }
             }
             crate::dialogs::set_combine_offset_faces(&mut d.inputs, &mut d.active, *operation == 2 && *picked_faces);
+            // The one tool placed against the target by assembly constraints (#23542).
+            let tools = d.inputs.get(1).map_or(0, |i| i.items.body_names().len());
+            enter |= crate::dialogs_combine::rows(app, ui, placement, &mut d.inputs, &mut d.active, tools);
             ui_kit::section(ui, "combine_options", "Options", true, |ui| {
                 let mut new_component = d.extra.get("new_component").and_then(Value::as_bool).unwrap_or(false);
                 let before = new_component;

@@ -580,7 +580,7 @@ macro_rules! read_with {
     )*};
 }
 
-read_with!(JointKey, OccurrenceKey, JointTypeParam, ConstraintTypeParam, JointValue, JointValues, JointLimits, JointOriginArg);
+read_with!(JointKey, OccurrenceKey, JointTypeParam, ConstraintTypeParam, JointValue, JointValues, JointLimits, JointOriginArg, CombineRefArg);
 
 /// The call's keys as an object. (`TypedContract::check` has refused anything else already.)
 fn keys<'de, D: Deserializer<'de>>(d: D) -> Result<Map<String, Value>, D::Error> {
@@ -774,6 +774,38 @@ impl JsonSchema for ConstraintTypeParam {
     }
 }
 
+/// A reference of a Combine's placement: a joint origin as joint.create takes a side, or the
+/// reference as the feature saves it (`{occurrence, inside?, snap}`), which a Redefine sends back.
+/// Kept as given, for the handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CombineRefArg(pub Value);
+
+impl CombineRefArg {
+    fn read(v: &Value) -> Result<Self, String> {
+        match v.get("snap") {
+            Some(snap) if v.is_object() && snap.is_object() => Ok(CombineRefArg(v.clone())),
+            Some(_) => Err("a saved reference's `snap` must be an object".into()),
+            None => JointOriginArg::read(v).map(|o| CombineRefArg(o.0)),
+        }
+    }
+}
+
+impl JsonSchema for CombineRefArg {
+    fn schema_name() -> Cow<'static, str> {
+        "CombineRefArg".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let pick = generator.subschema_for::<JointOriginArg>();
+        json_schema!({
+            "description": "A reference: a joint origin as joint.create takes a side, or one as the Combine feature saves it ({occurrence, inside?, snap}).",
+            "anyOf": [
+                pick,
+                {"type": "object", "properties": {"occurrence": {"type": "integer", "minimum": 0}, "inside": {"type": "array", "items": {"type": "integer", "minimum": 0}}, "snap": {"type": "object"}}, "required": ["occurrence", "snap"]}
+            ]
+        })
+    }
+}
+
 /// One constraint of a Combine's `placement` (#23542): a rule between a reference on the target
 /// and one on the tool, as `assembly.constraint.create` takes its `a` and `b`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -784,9 +816,9 @@ pub struct CombineConstraintParam {
     #[serde(rename = "type")]
     pub kind: ConstraintTypeParam,
     /// The reference on the target, which stays: a joint origin as joint.create takes a side.
-    pub target: JointOriginArg,
+    pub target: CombineRefArg,
     /// The reference on the tool, which moves.
-    pub tool: JointOriginArg,
+    pub tool: CombineRefArg,
     /// The gap from the target's reference to the tool's, in mm or an expression (needed for
     /// distance; a tangent's is on top of the radius). Default: 0.
     #[serde(default)]

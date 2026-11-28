@@ -6499,6 +6499,24 @@ impl Model {
         self.results.iter().find(|r| r.id == id)
     }
 
+    /// Where Combine `id`'s placement puts its tool, and how free the tool is left (#23542): solved
+    /// again on the bodies as they are just before the Combine. `None` when `id` is not a Combine
+    /// with a placement, or its target is not in the model.
+    pub fn combine_placement(&self, doc: &Document, id: u64) -> Option<Result<crate::joints::combine::ToolPlacement>> {
+        let f = doc.features.iter().find(|f| f.id == id)?;
+        let FeatureKind::Combine { target, tools, placement, .. } = &f.kind else { return None };
+        if placement.is_empty() {
+            return None;
+        }
+        let st = self.state_before(id);
+        let target_body = st.body(target)?;
+        // A tool of a further placement is not in the model: the size only scales the solver's
+        // start values, so the target's does as well.
+        let size = tools.first().and_then(|t| st.body(t)).unwrap_or(target_body).body.size();
+        let vals = evaluation_values(doc).0;
+        Some(combine_tool_placement(doc, &vals, &st, &body_world(doc, target_body), size, placement))
+    }
+
     /// Show a sketch's new solution before the model is evaluated again (the frames of an
     /// interactive drag): `sketch`, already solved with `report`, on the plane it was last
     /// evaluated on. The sketch's own result and the final state show it, and the sketch and
