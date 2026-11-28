@@ -8,6 +8,7 @@ use crate::eval::plan::basis::{local_basis_array, Side};
 use crate::eval::plan::uv::{Domain, Starts};
 use crate::eval::plan::{uv, EvalSurface};
 use crate::eval::vec::VecExt;
+use crate::math::det;
 use crate::{Result, SolidError, Vec3};
 
 const OP: &str = "geom::form_fill::rechart::chart";
@@ -359,7 +360,7 @@ pub fn singular_corner(tensor: &Tensor) -> Result<Option<usize>> {
             |h| *h,
         )?;
         let (a, b) = (a.normalized()? * su, b.normalized()? * sv);
-        (a.cross(b).len() < 0.5_f64.to_radians().sin()).then_some(corner)
+        (a.cross(b).len() < det::sin(0.5_f64.to_radians())).then_some(corner)
     }))
 }
 

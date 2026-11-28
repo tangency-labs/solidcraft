@@ -1,6 +1,7 @@
 //! Numerical constraints for one damped boundary Match iteration.
 use crate::eval::{plan::SurfaceJet, vec::VecExt};
 use crate::geom::regularized_fit;
+use crate::math::det;
 use crate::{Result, SolidError, Vec3};
 
 fn bad(reason: &'static str) -> SolidError {
@@ -105,12 +106,7 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
         .normal
         .normalized()
         .ok_or_else(|| bad("Match support has no normal"))?;
-    out[1] = normal
-        .dot(target_normal)
-        .abs()
-        .clamp(0.0, 1.0)
-        .acos()
-        .to_degrees();
+    out[1] = det::acos(normal.dot(target_normal).abs().clamp(0.0, 1.0)).to_degrees();
     if order < 2 {
         return Ok(out);
     }
@@ -150,8 +146,8 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
             .curvature(u, v)
             .ok_or_else(|| bad("support curvature is unavailable"))?
             * target_sign;
-        error += (source - target).powi(2) * weight;
-        reference += target.powi(2) * weight;
+        error += det::powi(source - target, 2) * weight;
+        reference += det::powi(target, 2) * weight;
     }
     out[2] = error.sqrt() / reference.sqrt().max(1.0 / diagonal.max(1e-6));
     if out.iter().any(|v| !v.is_finite()) {

@@ -324,7 +324,7 @@ mod tests {
                             factorial
                         } else {
                             -factorial
-                        } / (1. + u).powi(order as i32 + 1);
+                        } / crate::math::det::powi(1. + u, order as i32 + 1);
                     assert!(
                         (actual.x - expected).abs() < 1e-11,
                         "u={u},v={v},order={order}: {} != {expected}",

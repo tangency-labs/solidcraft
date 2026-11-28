@@ -3,6 +3,7 @@
 use super::{bad, length};
 use crate::eval::vec::VecExt;
 use crate::geom::form_cage::{CageGeometry, MAX_FACES, MAX_POINTS};
+use crate::math::det;
 use crate::{Result, Vec3};
 use std::f64::consts::{PI, TAU};
 
@@ -81,7 +82,7 @@ pub fn tube(
         for j in 0..sides {
             let angle = TAU * j as f64 / sides as f64;
             cage.points
-                .push(center + (u * angle.cos() + v * angle.sin()) * radius);
+                .push(center + (u * det::cos(angle) + v * det::sin(angle)) * radius);
         }
     }
     for i in 0..side_layers {
@@ -168,8 +169,9 @@ fn add_cap(
                     .ok_or_else(|| bad("pipe cap lost a perimeter vertex"))?
             } else {
                 let id = cage.points.len();
-                cage.points
-                    .push(center + (u * angle.cos() + v * angle.sin()) * (radius * distance));
+                cage.points.push(
+                    center + (u * det::cos(angle) + v * det::sin(angle)) * (radius * distance),
+                );
                 id
             };
             grid.push(id);
@@ -262,9 +264,7 @@ fn frames(points: &[Vec3], closed: bool) -> Result<Vec<Frame>> {
     if closed {
         let arrived = transport(up, previous, start)?;
         let first_up = out.first().ok_or_else(|| bad("empty pipe frame"))?.0;
-        let correction = start
-            .dot(arrived.cross(first_up))
-            .atan2(arrived.dot(first_up));
+        let correction = det::atan2(start.dot(arrived.cross(first_up)), arrived.dot(first_up));
         let (first, last) = points
             .first()
             .zip(points.last())
@@ -281,7 +281,7 @@ fn frames(points: &[Vec3], closed: bool) -> Result<Vec<Frame>> {
             walked += distance;
             let angle = correction * walked / total;
             let (u, v, tangent) = *frame;
-            let up = u * angle.cos() + v * angle.sin();
+            let up = u * det::cos(angle) + v * det::sin(angle);
             *frame = (up, tangent.cross(up), tangent);
         }
     }

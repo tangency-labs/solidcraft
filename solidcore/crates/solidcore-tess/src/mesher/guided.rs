@@ -1,4 +1,5 @@
 //! Display paths embedded in certified rectangular native surface charts.
+use solidcore::math::det;
 use super::*;
 use crate::Mesh;
 use solidcore::eval::{CurveEval, plan::uv as eval_uv};
@@ -452,7 +453,7 @@ fn qualify(
         let [a, b, c] = normals;
         let angle = [(a, b), (b, c), (c, a)]
             .into_iter()
-            .map(|(a, b)| a.dot(b).clamp(-1.0, 1.0).acos())
+            .map(|(a, b)| det::acos(a.dot(b).clamp(-1.0, 1.0)))
             .fold(0.0, f64::max);
         if worst > tolerance || turn.is_some_and(|turn| turn.exceeds(angle, worst)) {
             return Err(fail("constrained cells require further display refinement"));

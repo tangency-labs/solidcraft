@@ -1,6 +1,7 @@
 //! Geometry queries for picking a Form in a projected viewport.
 
 use super::vec::VecExt;
+use crate::math::det;
 use crate::Vec3;
 
 /// Distance between two projected positions, in display points.
@@ -24,7 +25,7 @@ pub fn pixel_segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
 
 /// Angle of a displacement on an oriented manipulator ring.
 pub fn ring_angle(delta: Vec3, x: Vec3, y: Vec3) -> f64 {
-    delta.dot(y).atan2(delta.dot(x))
+    det::atan2(delta.dot(y), delta.dot(x))
 }
 
 /// A ray in the frame of a watertight triangle test: its dominant axis becomes z; x and

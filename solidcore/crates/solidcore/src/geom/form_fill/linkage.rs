@@ -35,6 +35,7 @@
 use crate::eval::plan::partials::{Partials, MAX_PARTIAL_ORDER};
 use crate::eval::vec::VecExt;
 use crate::eval::SurfaceEval;
+use crate::math::det;
 use crate::Vec3;
 
 /// The highest continuity order handled: G4, the highest order of the surfaces' exact partials.
@@ -63,8 +64,8 @@ impl Jet {
             (0..=m)
                 .map(|j| {
                     coefficients.get(j).copied().unwrap_or(0.0)
-                        * a[0].powi((m - j) as i32)
-                        * a[1].powi(j as i32)
+                        * det::powi(a[0], (m - j) as i32)
+                        * det::powi(a[1], j as i32)
                 })
                 .sum(),
         )
@@ -435,7 +436,7 @@ mod tests {
                     "H3 at {uv:?} along {a:?}"
                 );
                 assert!(
-                    (jet.form(4, a).unwrap() + 3.0 * len2 * len2 / r.powi(3)).abs() < 1e-11,
+                    (jet.form(4, a).unwrap() + 3.0 * len2 * len2 / det::powi(r, 3)).abs() < 1e-11,
                     "H4 at {uv:?} along {a:?}"
                 );
             }
@@ -459,7 +460,7 @@ mod tests {
         let jet = surface_jet(&s, uv, n, sv.normalized().unwrap(), 4).unwrap();
         let around = [1.0, 0.0];
         assert!((jet.form(2, around).unwrap().abs() - 1.0 / r).abs() < 1e-12);
-        assert!((jet.form(4, around).unwrap().abs() - 3.0 / r.powi(3)).abs() < 1e-11);
+        assert!((jet.form(4, around).unwrap().abs() - 3.0 / det::powi(r, 3)).abs() < 1e-11);
         for m in 2..=4 {
             assert!(
                 jet.form(m, [0.0, 1.0]).unwrap().abs() < 1e-12,

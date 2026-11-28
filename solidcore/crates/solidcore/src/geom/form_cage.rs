@@ -2,6 +2,7 @@
 //! All sampling counts are bounded before constructing coordinates or faces.
 
 use crate::geom::affine_fit;
+use crate::math::det;
 use crate::{Result, SolidError, Vec3};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
@@ -223,8 +224,8 @@ fn cylinder(radius: f64, height: f64, sides: usize, layers: usize) -> CageGeomet
             } else {
                 -PI / 2.0 + PI / 4.0 * u
             };
-            p.x = distance * angle.cos();
-            p.y = distance * angle.sin();
+            p.x = distance * det::cos(angle);
+            p.y = distance * det::sin(angle);
         }
     }
     c
@@ -237,7 +238,13 @@ fn sphere(radius: f64, longitude: usize, latitude: usize) -> CageGeometry {
         let a = PI * j as f64 / (rings + 1) as f64;
         for i in 0..n {
             let b = TAU * i as f64 / n as f64;
-            points.push(Vec3::new(a.sin() * b.cos(), a.sin() * b.sin(), a.cos()) * radius);
+            points.push(
+                Vec3::new(
+                    det::sin(a) * det::cos(b),
+                    det::sin(a) * det::sin(b),
+                    det::cos(a),
+                ) * radius,
+            );
         }
     }
     let south = points.len();
@@ -280,8 +287,12 @@ fn torus(major: f64, minor: f64, u: usize, v: usize) -> Result<CageGeometry> {
         let a = TAU * i as f64 / n as f64;
         for j in 0..m {
             let b = TAU * j as f64 / m as f64;
-            let r = major + minor * b.cos();
-            points.push(Vec3::new(r * a.cos(), r * a.sin(), minor * b.sin()));
+            let r = major + minor * det::cos(b);
+            points.push(Vec3::new(
+                r * det::cos(a),
+                r * det::sin(a),
+                minor * det::sin(b),
+            ));
         }
     }
     let at =
@@ -311,8 +322,8 @@ fn tube(outer: f64, inner: f64, height: f64, sides: usize, layers: usize) -> Res
             for i in 0..n {
                 let a = TAU * i as f64 / n as f64;
                 points.push(Vec3::new(
-                    radius * a.cos(),
-                    radius * a.sin(),
+                    radius * det::cos(a),
+                    radius * det::sin(a),
                     height * (j as f64 / layers as f64 - 0.5),
                 ));
             }

@@ -384,7 +384,7 @@ mod tests {
         let tensor = run(&regular).unwrap();
         assert_eq!(regular, original);
         assert_eq!(tensor.controls[2], [0.5, 0.0, 0.0, 1.0]);
-        let folded = sides(-2.0_f64.powi(-40));
+        let folded = sides(-crate::math::det::powi(2.0_f64, -40));
         let original = folded.clone();
         assert!(run(&folded).is_err());
         let view = borrowed(&folded);

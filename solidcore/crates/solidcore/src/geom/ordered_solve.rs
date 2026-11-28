@@ -5,6 +5,7 @@
 //! Deviations: malformed public dimensions are refused before allocation or
 //! reduction; allocation failure uses the standard kernel failure path.
 use crate::error::nurbs::{LinearSolveFailure, NurbsFailure};
+use crate::math::det;
 use crate::{Result, SolidError};
 
 /// Maximum scalar unknowns: three coordinates for 6000 free control points.
@@ -454,7 +455,7 @@ fn cholesky(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
     for c in 0..n {
         let mut d = at(&a, c, c);
         for k in 0..c {
-            d -= at(&a, c, k).powi(2);
+            d -= det::powi(at(&a, c, k), 2);
         }
         if d.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || !d.is_finite() {
             return refuse(LinearSolveFailure::PatchSingular);

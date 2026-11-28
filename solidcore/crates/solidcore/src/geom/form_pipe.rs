@@ -1,6 +1,7 @@
 //! Arc-length sampling and branch clearances of sampled Form pipe paths.
 
 use crate::eval::vec::VecExt;
+use crate::math::det;
 use crate::{Result, SolidError, Vec3};
 
 pub mod junction;
@@ -231,7 +232,7 @@ pub fn clearance(chords: &[([Vec3; 2], f64)]) -> Result<f64> {
     for (i, a) in directions.iter().enumerate() {
         for b in directions.iter().skip(i + 1) {
             let dot = a.dot(*b).clamp(-1.0, 1.0);
-            if dot > 10.0_f64.to_radians().cos() {
+            if dot > det::cos(10.0_f64.to_radians()) {
                 return Err(bad(
                     "pipe branches meet at an angle too small for a junction",
                 ));

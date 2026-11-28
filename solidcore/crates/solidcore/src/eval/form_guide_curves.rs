@@ -272,8 +272,8 @@ mod tests {
             (*controls[1].last().unwrap(), range[1]),
         ] {
             let [x, y, z, w] = control;
-            assert!((x / w - 3.0 * parameter.cos()).abs() < 1e-12);
-            assert!((y / w - 3.0 * parameter.sin()).abs() < 1e-12);
+            assert!((x / w - 3.0 * crate::math::det::cos(parameter)).abs() < 1e-12);
+            assert!((y / w - 3.0 * crate::math::det::sin(parameter)).abs() < 1e-12);
             assert_eq!(z, 0.0);
         }
         assert!(source_curve(&source, range, &mut 32).is_err());

@@ -758,7 +758,7 @@ use super::*;
             };
             let (u, v) = if swap { (0.8, 0.4) } else { (0.4, 0.8) };
             let jet = s.jet(u, v).unwrap();
-            let around = Vec3::new(-0.8_f64.sin(), 0.8_f64.cos(), 0.);
+            let around = Vec3::new(-det::sin(0.8_f64), det::cos(0.8_f64), 0.);
             assert!((jet.curvature(around, around).unwrap().abs() - 1.0 / 3.0).abs() < 1e-12);
             assert!(jet.curvature(around, Vec3::Z).unwrap().abs() < 1e-12);
             let (p, du, dv) = s.derivs(u, v).unwrap();
@@ -780,7 +780,7 @@ use super::*;
 
     #[test]
     fn a_translated_regular_boundary_keeps_its_normal() {
-        let base = 2.0_f64.powi(47);
+        let base = det::powi(2.0_f64, 47);
         let surface = EvalSurface::nurbs(
             [1, 1],
             [vec![0.0, 0.0, 1e-6, 1e-6], vec![0.0, 0.0, 1e-6, 1e-6]],

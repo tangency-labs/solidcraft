@@ -957,7 +957,7 @@ mod tests {
         ];
         for i in 0..=24 {
             let u = f64::from(i) / 24.0;
-            assert!(((u - a).powi(2) - e * e) / normalization > 0.0);
+            assert!((crate::math::det::powi(u - a, 2) - e * e) / normalization > 0.0);
         }
         assert!(
             -e * e / normalization < 0.0,
@@ -1009,7 +1009,7 @@ mod tests {
     /// (0,0) along V lifted in Y, then turned about Z and moved by `shift`.
     /// Neither turned nor moved, its directed corner normal is exactly 2*lift.
     fn tangent_corner(lift: f64, turn: f64, shift: [f64; 2]) -> Vec<[f64; 4]> {
-        let (sin, cos) = turn.sin_cos();
+        let (sin, cos) = crate::math::det::sin_cos(turn);
         (0..3)
             .flat_map(|j| {
                 (0..2).map(move |i| {
@@ -1035,7 +1035,7 @@ mod tests {
         // intersect again at t=2e/(1+2e), strictly inside both source curves.
         // The corner normal is -2e and the (1,1) normal is 2, so this chart
         // must fold even though the entire defect fits in the vertex's ball.
-        let e = 2.0_f64.powi(-40);
+        let e = crate::math::det::powi(2.0_f64, -40);
         let crossing = 2.0 * e / (1.0 + 2.0 * e);
         assert!(crossing > 0.0 && crossing < super::super::CORNER_JOIN_MM);
         let controls = tangent_corner(-e, 0.0, [0.0, 0.0]);
@@ -1054,7 +1054,7 @@ mod tests {
         // The same corner with a normal of -2^-19 folds the chart out to about
         // 2e-6 mm from the corner, two thousand times the corner join length.
         // Its distance from the vertex does not affect the proof requirement.
-        let controls = tangent_corner(-(2.0_f64.powi(-20)), 0.0, [0.0, 0.0]);
+        let controls = tangent_corner(-(crate::math::det::powi(2.0_f64, -20)), 0.0, [0.0, 0.0]);
         assert!(!matches!(polynomial([1, 2], &controls), Ok(true)));
     }
 
@@ -1229,7 +1229,7 @@ mod tests {
         // coordinate of the mapped normal changes sign, and the corner normal
         // 49e(-1,1,1) opposes the centre normal. Halving cannot reach e within
         // the depth limit; only a direction fitted to the corner separates it.
-        let e = 2.0_f64.powi(-40);
+        let e = crate::math::det::powi(2.0_f64, -40);
         let m = [[2.0, 3.0, 6.0], [3.0, -6.0, 2.0], [6.0, 2.0, -3.0]];
         let controls: Vec<_> = (0..3)
             .flat_map(|j| {

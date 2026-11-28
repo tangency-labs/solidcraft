@@ -1,6 +1,7 @@
 //! Weighted point transforms and displacement in constrained axes.
 
 use super::vec::VecExt;
+use crate::math::det;
 use crate::math::{Transform, Vec3};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -176,7 +177,7 @@ fn falloff(distance: f64, kind: usize) -> f64 {
     let t = distance.clamp(0.0, 1.0);
     match kind {
         1 => 1.0 - t,
-        2 => (1.0 - t).powi(2),
+        2 => det::powi(1.0 - t, 2),
         _ => 1.0 - t * t * (3.0 - 2.0 * t),
     }
 }

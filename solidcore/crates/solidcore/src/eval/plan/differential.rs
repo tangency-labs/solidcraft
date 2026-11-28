@@ -1,4 +1,5 @@
 //! Analytic second derivatives of the shared rational and revolved evaluators.
+use crate::math::det;
 use super::*;
 
 /// A curve's value and its derivatives at one parameter.
@@ -154,7 +155,7 @@ impl EvalSurface {
                 let [u, v] = self.wrap([u, v]);
                 let (s, a) = if *swap { (v, u) } else { (u, v) };
                 let c = profile.jet(s)?;
-                let (sin, cos) = a.sin_cos();
+                let (sin, cos) = det::sin_cos(a);
                 let rotate =
                     |p: Vec3| p * cos + axis.cross(p) * sin + *axis * (axis.dot(p) * (1.0 - cos));
                 let radius = rotate(c.point - *origin);
