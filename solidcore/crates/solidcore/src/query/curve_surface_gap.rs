@@ -4434,7 +4434,7 @@ fn ruled_line_gap_bound(
     let Some(net) = NetSurface::of(k, surface, &feet)? else {
         return Ok(None);
     };
-    let piece = match surface_piece(cn, range, &net, feet, lo, hi) {
+    let piece = match surface_piece(cn, range, &net, feet, lo, hi, true) {
         Ok(Some(p)) => p,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
