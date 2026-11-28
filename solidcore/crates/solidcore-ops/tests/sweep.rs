@@ -2853,7 +2853,12 @@ fn a_section_carried_round_one_corner_is_refused_at_a_tighter_one() {
 fn a_pipe_and_a_stepped_section_are_refused_with_their_furthest_reach() {
     rig_fixes();
     let path = rounded_rectangle(20.0, 10.0, 2.0);
-    let disc = [circle([0.0, -10.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.5)];
+    let disc = [circle(
+        [0.0, -10.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        2.5,
+    )];
     let got = sweep_placed(&disc, &path, SweepFrame::Follow, true);
     past_corner(&got, 1, 2.5, 2.0);
     let stepped = polygon(&[
