@@ -560,7 +560,8 @@ impl Session {
         Self::uncaptured_of(&self.pending_moves, &self.exploded)
     }
 
-    /// [`Session::uncaptured_moves`] of `pending` with the exploded view `exploded` (a snapshot's).
+    /// [`Session::uncaptured_moves`] of the moves `pending` (the session's, or a snapshot's from
+    /// before a command) without the exploded view's display moves `exploded`.
     pub(crate) fn uncaptured_of<'a>(
         pending: &'a std::collections::BTreeMap<u64, Mat>,
         exploded: &std::collections::BTreeMap<u64, Mat>,

@@ -160,11 +160,6 @@ pub(crate) fn validate_link_body_placements(link: &Link) -> Result<()> {
     Ok(())
 }
 
-/// The body frames the links of sketch `id` would capture now ([`capture_link_body_placements`]),
-/// by link id, for each link that has none for a body it reads: a design saved before links
-/// captured them, a copy whose pins were dropped, or a link whose body has since gone to another
-/// part. Read in `doc` (the design before a part moved) and the author `frame` the sketch is read
-/// in there. A link whose pins still cover its bodies, or that cannot be captured, is left out.
 /// The design's placements as [`missing_body_references`] counts them, walked at most once for
 /// all the sketches one command looks at (and whether the walk reached every placement).
 pub type PlacementWalk = Option<(Vec<(u64, Vec<u64>, crate::Mat)>, bool)>;
@@ -173,15 +168,20 @@ pub type PlacementWalk = Option<(Vec<(u64, Vec<u64>, crate::Mat)>, bool)>;
 /// for: the cheap test before anything is captured. Its own part's bodies are never pinned, and a
 /// face attachment's border follows the attachment (#10332).
 fn link_lacks_frame(doc: &Document, raw: &ModelState, author: u64, link: &Link) -> bool {
+    // A link to one copy of a part placed more than once follows that copy and never keeps a
+    // frame: one that names the copy's path, or one whose part has more than one placement of its
+    // own. (A part placed twice only through its parents is found by the walk instead.)
+    let copy = |component: u64| doc.occurrences.iter().filter(|o| o.component == component).take(2).count() > 1;
     !link.frozen
         && !link.auto_face
+        && link.placement.as_ref().is_none_or(|placement| placement.source.is_empty())
         && link
             .source
             .bodies()
             .iter()
             .filter_map(|name| raw.body(name))
             .map(|body| doc.model_body_component(body))
-            .any(|component| component != author && !link.body_placements.iter().any(|pin| pin.component == component))
+            .any(|component| component != author && !copy(component) && !link.body_placements.iter().any(|pin| pin.component == component))
 }
 
 /// Whether some link of sketch `id` lacks a frame ([`link_lacks_frame`]): nothing is cloned or
@@ -195,6 +195,11 @@ pub fn body_references_missing(doc: &Document, raw: &ModelState, id: u64) -> boo
     }
 }
 
+/// The body frames the links of sketch `id` would capture now ([`capture_link_body_placements`]),
+/// by link id, for each link that has none for a body it reads: a design saved before links
+/// captured them, a copy whose pins were dropped, or a link whose body has since gone to another
+/// part. Read in `doc` (the design before a part moved) and the author `frame` the sketch is read
+/// in there. A link whose pins still cover its bodies, or that cannot be captured, is left out.
 pub fn missing_body_references(
     doc: &Document,
     raw: &ModelState,
@@ -210,8 +215,10 @@ pub fn missing_body_references(
         let Ok(pins) = link_body_placements(doc, raw, feature.component, frame, &link.source, link.placement.as_ref(), placements) else {
             continue;
         };
-        // Saved frames stay as they are for every part the link still reads; only the parts it
-        // has no frame for are added, and a frame for a part it no longer reads is dropped.
+        // Saved frames stay as they are for every part the link still reads, and the parts it has
+        // no frame for are added. A frame for a part it no longer reads is dropped only here, when
+        // a frame is added: on its own it is never read (a body is read live in any part it has no
+        // frame for), so it does no harm.
         let read: std::collections::BTreeSet<u64> =
             bodies.iter().filter_map(|name| raw.body(name)).map(|body| doc.model_body_component(body)).collect();
         let mut merged: Vec<solidcraft_sketch::BodyPlacement> =

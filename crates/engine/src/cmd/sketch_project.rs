@@ -642,6 +642,16 @@ pub(crate) fn capture_body_links_after_move(
     before_doc: &Document,
     before_moves: &std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
 ) {
+    // Nothing at all to capture in a design whose part sketches project no body: no other work.
+    let projects_a_body = |doc: &Document| {
+        doc.features.iter().any(|f| {
+            f.component != 0
+                && matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if sketch.links.iter().any(|l| !l.frozen && !l.auto_face && !l.source.bodies().is_empty()))
+        })
+    };
+    if !projects_a_body(before_doc) {
+        return;
+    }
     let placed = |doc: &Document, moves: &std::collections::BTreeMap<u64, solidcraft_doc::Mat>| -> Vec<(u64, solidcraft_doc::Mat)> {
         doc.occurrences.iter().map(|o| (o.id, moves.get(&o.id).copied().unwrap_or(o.transform))).collect()
     };
@@ -655,7 +665,11 @@ pub(crate) fn capture_body_links_after_move(
         .features
         .iter()
         .filter(|f| f.component != 0 && matches!(f.kind, FeatureKind::Sketch { .. }))
-        .map(|f| (f.id, s.model.state_before(f.id)))
+        .map(|f| {
+            #[cfg(test)]
+            capture_scan_count::record();
+            (f.id, s.model.state_before(f.id))
+        })
         .filter(|(id, raw)| solidcraft_doc::project::body_references_missing(before_doc, raw, *id))
         .collect();
     if sketches.is_empty() {
@@ -751,6 +765,26 @@ pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> 
         }
     }
     warnings
+}
+
+/// Part sketches the capture after a move looked into on this thread
+/// ([`capture_body_links_after_move`]).
+#[cfg(test)]
+pub(super) mod capture_scan_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
 }
 
 /// Refreshes of a sketch's links run on this thread by [`refresh`].

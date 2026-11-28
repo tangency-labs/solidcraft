@@ -242,6 +242,28 @@ fn a_frame_for_a_part_the_body_has_left_is_replaced_on_the_next_move() {
 }
 
 #[test]
+fn moving_parts_whose_sketches_project_no_body_looks_into_no_sketch() {
+    let mut s = Session::default();
+    for name in ["A", "B"] {
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        run(&mut s, "component.create", json!({"name":name, "grounded":false}));
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[10,10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance":5}));
+    }
+    super::capture_scan_count::take();
+    run(&mut s, "occurrence.drag", json!({"occurrence":"A", "at":[0,0,0], "point":[4,0,0], "continuous":true}));
+    run(&mut s, "occurrence.move", json!({"occurrence":"B", "translate":[0,3,0]}));
+    assert_eq!(super::capture_scan_count::take(), 0, "no part sketch projects a body: none is looked into");
+    // The same moves where a part sketch projects the root's box do look.
+    let mut s = plate_on_projected_corner(false);
+    super::capture_scan_count::take();
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part", "translate":[1,0,0]}));
+    assert!(super::capture_scan_count::take() > 0, "a part sketch that projects a body is looked into");
+}
+
+#[test]
 fn a_link_reading_two_parts_keeps_its_saved_frame_and_adds_only_the_missing_one() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"base":[0,0,-20], "radius":5, "height":40, "body_name":"Upright"}));
