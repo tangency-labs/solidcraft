@@ -10,6 +10,10 @@
 //! - a field it doesn't know, which typed reading would drop, is noticed by comparing the file
 //!   with what was read.
 //!
+//! A top-level record list past its ceiling (features, parameters, components, occurrences, timeline
+//! folders) is not salvaged in a newer file: it is refused with the update hint ([`unreadable`]),
+//! before anything of it is built.
+//!
 //! All of these are named in [`NewerFile::not_understood`] and go back into the file when it is
 //! saved ([`restore`]), as they came. What keeps them is the shared `solidcraft_format::newer`; what
 //! is a design's (its features kept as placeholders, its parameters left out, the sections a design
@@ -76,12 +80,7 @@ pub(crate) fn read(
         Ok(doc) => (doc, raw),
         Err(_) => {
             let mut foreign = BTreeMap::new();
-            let mut doc = salvage(&mut raw, version, applied_names, &mut file, &mut foreign, drawing_text).map_err(|why| {
-                DocError::Invalid(format!(
-                    "this design was saved by a newer SolidCraft (format {}, this version reads up to {}) and this version can't read it: {why}. Update SolidCraft to open it",
-                    newer.format, newer.reads_up_to
-                ))
-            })?;
+            let mut doc = salvage(&mut raw, version, applied_names, &mut file, &mut foreign, drawing_text).map_err(|why| unreadable(&newer, &why))?;
             fill_foreign(&mut doc, foreign);
             (doc, raw)
         }
@@ -101,6 +100,14 @@ pub(crate) fn read(
     }
     doc.newer_file = Some(Arc::new(file));
     Ok(doc)
+}
+
+/// Why a design a newer build saved can't be read at all, with the hint to update.
+pub(crate) fn unreadable(newer: &Newer, why: &str) -> DocError {
+    DocError::Invalid(format!(
+        "this design was saved by a newer SolidCraft (format {}, this version reads up to {}) and this version can't read it: {why}. Update SolidCraft to open it",
+        newer.format, newer.reads_up_to
+    ))
 }
 
 /// Read the design around what can't be read, which moves to `file`. `raw` ends as what was read.

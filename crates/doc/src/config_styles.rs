@@ -90,23 +90,13 @@ pub fn validate_face_target_json(target: &Value) -> Result<()> {
 /// Budget malformed style nodes before decoding their typed representation.
 pub fn validate_styles_json(value: &Value) -> Result<()> {
     if let Some(columns) = value.get("configs").and_then(|v| v.get("columns")) {
-        validate_columns_value(columns)?;
+        // The list rules (at most `MAX_COLUMNS`) are the design validator's: one function.
+        crate::format::validate_columns_list(&columns.to_string())?;
     }
     if let Some(faces) = value.get("appearances").and_then(|value| value.get("faces")).and_then(Value::as_array) {
         for face in faces {
             validate_face_appearance_value(face)?;
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_columns_value(columns: &Value) -> Result<()> {
-    let Some(columns) = columns.as_array() else { return Ok(()) };
-    if columns.len() > super::MAX_COLUMNS {
-        return Err(DocError::Invalid("too many configuration columns".into()));
-    }
-    for column in columns {
-        validate_column_value(column)?;
     }
     Ok(())
 }

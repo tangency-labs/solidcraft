@@ -739,6 +739,9 @@ pub(crate) struct Header<'de> {
     pub applied: Option<Vec<String>>,
     pub drawings: Option<&'de RawValue>,
     pub has_unit_word_params: bool,
+    /// A top-level record list of a design is past its ceiling (`document too large`). Said by the
+    /// caller, as a newer file's wording differs.
+    pub too_large: bool,
 }
 
 enum FormatField {
@@ -755,7 +758,10 @@ enum PendingField {
 
 /// Validate JSON syntax and extract a family's version header (and optional top-level `drawings`
 /// raw slice) in one zero-DOM streaming pass, matching [`Family::take_version`]'s exact errors.
-pub(crate) fn peek_header<'de>(family: &Family<'_>, s: &'de str, capture_drawings: bool) -> Result<Header<'de>> {
+/// With `ceilings` (a design), it also counts the top-level record lists (`features`, `params`,
+/// `components`, `occurrences`, `timeline_groups`) against their ceilings, the one place those
+/// live, and reports an oversized one in [`Header::too_large`] before anything is built.
+pub(crate) fn peek_header<'de>(family: &Family<'_>, s: &'de str, capture_drawings: bool, ceilings: bool) -> Result<Header<'de>> {
     struct RawHeader<'de> {
         is_object: bool,
         format: FormatField,
@@ -864,10 +870,12 @@ pub(crate) fn peek_header<'de>(family: &Family<'_>, s: &'de str, capture_drawing
             d.deserialize_any(V)
         }
     }
-    struct RootVisitor {
+    struct RootVisitor<'a> {
         capture_drawings: bool,
+        ceilings: bool,
+        over: &'a std::cell::Cell<bool>,
     }
-    impl<'de> Visitor<'de> for RootVisitor {
+    impl<'de> Visitor<'de> for RootVisitor<'_> {
         type Value = RawHeader<'de>;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("any valid JSON value")
@@ -955,6 +963,14 @@ pub(crate) fn peek_header<'de>(family: &Family<'_>, s: &'de str, capture_drawing
                     "format" => format = map.next_value_seed(FormatSeed)?,
                     "format_pending" => pending = map.next_value_seed(PendingSeed)?,
                     "drawings" if self.capture_drawings => drawings = Some(map.next_value::<&'de RawValue>()?),
+                    "features" | "params" | "components" | "occurrences" | "timeline_groups" if self.ceilings => {
+                        let max = match key.0.as_ref() {
+                            "params" => crate::document::MAX_PARAMS,
+                            "occurrences" => crate::assembly::MAX_OCCURRENCES,
+                            _ => crate::document::MAX_FEATURES,
+                        };
+                        map.next_value_seed(CountedSkip { max, over: self.over })?;
+                    }
                     "unit_word_params" => {
                         has_unit_word_params = true;
                         map.next_value_seed(DepthCheckedSkip(1))?;
@@ -965,6 +981,62 @@ pub(crate) fn peek_header<'de>(family: &Family<'_>, s: &'de str, capture_drawing
                 }
             }
             Ok(RawHeader { is_object: true, format, pending, drawings, has_unit_word_params })
+        }
+    }
+
+    /// A top-level record list of a design, skipped but counted: past `max` entries the file is too
+    /// large, said before anything is built from it or upgraded. The one place these ceilings live.
+    struct CountedSkip<'a> {
+        max: usize,
+        over: &'a std::cell::Cell<bool>,
+    }
+    impl<'de> DeserializeSeed<'de> for CountedSkip<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<(), D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for CountedSkip<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value within recursion limit")
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            let mut count = 0usize;
+            while seq.next_element_seed(DepthCheckedSkip(2))?.is_some() {
+                count += 1;
+                if count > self.max {
+                    // Said by the caller once the header is known: skip the rest, uncounted.
+                    self.over.set(true);
+                    while seq.next_element_seed(DepthCheckedSkip(2))?.is_some() {}
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+            DepthCheckedSkip(1).visit_map(map)
         }
     }
 
@@ -1020,10 +1092,9 @@ pub(crate) fn peek_header<'de>(family: &Family<'_>, s: &'de str, capture_drawing
 
     let (app, noun) = (family.app, family.noun);
     let mut de = serde_json::Deserializer::from_str(s);
-    let raw = de
-        .deserialize_any(RootVisitor { capture_drawings })
-        .and_then(|raw| de.end().map(|()| raw))
-        .map_err(|e| DocError::Invalid(format!("not a {app} {noun}: {e}")))?;
+    let over = std::cell::Cell::new(false);
+    let parsed = de.deserialize_any(RootVisitor { capture_drawings, ceilings, over: &over }).and_then(|raw| de.end().map(|()| raw));
+    let raw = parsed.map_err(|e| DocError::Invalid(format!("not a {app} {noun}: {e}")))?;
     let not_ours = |what: String| DocError::Invalid(format!("not a {app} {noun} ({what})"));
     if !raw.is_object {
         return Err(not_ours("expected a JSON object".into()));
@@ -1041,11 +1112,11 @@ pub(crate) fn peek_header<'de>(family: &Family<'_>, s: &'de str, capture_drawing
     if version == 0 {
         return Err(not_ours("format 0".into()));
     }
-    Ok(Header { version, applied, drawings: raw.drawings, has_unit_word_params: raw.has_unit_word_params })
+    Ok(Header { version, applied, drawings: raw.drawings, has_unit_word_params: raw.has_unit_word_params, too_large: over.get() })
 }
 
 /// Zero-allocation streaming visitor that enforces the same depth (`<= 64`) and float range
-/// (`<= MAX_REAL`) rules as `format::check_numbers`, storing the exact `DocError` into `error`.
+/// (`<= MAX_REAL`) rules for every design and drawing number, storing the exact `DocError` into `error`.
 pub(crate) struct NumberDepthSeed<'a> {
     pub noun: &'static str,
     pub depth: usize,

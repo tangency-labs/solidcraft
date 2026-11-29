@@ -1,8 +1,13 @@
-//! Zero-DOM streaming raw pre-validation for current-version design JSON.
+//! The design validator: zero-DOM streaming validation of a design's JSON text.
 //!
-//! Runs the same numeric, depth, anchor, sketch, offset, emboss, wire and body-transfer checks as
-//! [`super::check_raw`] + [`super::validate_body_transfers`] directly over the JSON text without
-//! building a whole-document `serde_json::Value` tree.
+//! Every rule a design file must meet before it is deserialised (numbers and depth, face anchors,
+//! configuration rules and styles, sketch sizes, versioned and offset geometry, emboss targets,
+//! 3D curves, body transfers, profile selections) lives here, once, and runs
+//! directly over the JSON text without building a whole-document `serde_json::Value` tree. Files
+//! of the current format are validated as they are read; older ones are upgraded as a `Value`,
+//! written back out as text, and validated by this same code ([`super::read`]). The ceilings on
+//! the top-level record lists are the one exception: they are checked on the raw text before
+//! anything is built or upgraded, by [`crate::json_budget::peek_header`].
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,14 +22,15 @@ use crate::json_budget::{
 };
 use crate::{DocError, Result};
 
-/// Keys that [`crate::face_anchor::validate_face_anchors_json`] skips when walking for face anchors.
+/// Keys the face-anchor walk does not enter (bulk geometry and payloads that hold no anchors).
 fn skips_anchors(key: &str) -> bool {
     matches!(key, "sketch" | "meshes" | "step" | "configs" | "appearances" | "materials")
 }
 
-/// Validate a current-version (`version >= 10`, no upgrades needed) design JSON string in a single
-/// streaming pass without building a whole-document `serde_json::Value`.
-pub(super) fn validate_raw_streaming(s: &str) -> Result<()> {
+/// Validate a design's JSON text (the file itself for the current format, an upgraded older one
+/// written back out) in a single streaming pass without building a whole-document
+/// `serde_json::Value`. The only design validator: add a design rule here and nowhere else.
+pub(crate) fn validate_raw_streaming(s: &str) -> Result<()> {
     struct Root<'a> {
         error: &'a mut Option<DocError>,
     }
@@ -401,12 +407,12 @@ impl<'de> Visitor<'de> for ConfigsSeed<'_> {
             }
         }
         if let Some(raw) = raw_rules
-            && let Err(err) = validate_rules_str(raw.get())
+            && let Err(err) = validate_rules_list(raw.get())
         {
             return Err(fail(self.error, err));
         }
         if let Some(raw) = raw_columns
-            && let Err(err) = validate_columns_str(raw.get())
+            && let Err(err) = validate_columns_list(raw.get())
         {
             return Err(fail(self.error, err));
         }
@@ -579,7 +585,6 @@ impl<'de> Visitor<'de> for FeaturesSeed<'_> {
         if *self.anchor_visited > 2_000_000 {
             return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
         }
-        let mut count = 0usize;
         while seq
             .next_element_seed(FeatureItemSeed {
                 error: self.error,
@@ -587,12 +592,7 @@ impl<'de> Visitor<'de> for FeaturesSeed<'_> {
                 anchor_visited: self.anchor_visited,
             })?
             .is_some()
-        {
-            count += 1;
-            if count > crate::document::MAX_FEATURES {
-                return Err(fail(self.error, DocError::Invalid("document too large".into())));
-            }
-        }
+        {}
         Ok(())
     }
 }
@@ -792,7 +792,7 @@ fn validate_profile_slice(s: &str) -> Result<()> {
     {
         return Ok(());
     }
-    validate_profile_selection_str(s)
+    validate_profile_selection(s)
 }
 
 fn validate_sections_slice(s: &str) -> Result<()> {
@@ -985,7 +985,7 @@ struct SketchSummary<'de> {
 
 impl SketchSummary<'_> {
     fn finish(self, plane: Option<&RawValue>, total_offset_roles: &mut usize) -> Result<()> {
-        // 1. validate_versioned_geometry
+        // 1. Versioned geometry (periodic splines, link placements)
         if let Some(err) = self.versioned_err {
             return Err(err);
         }
@@ -995,28 +995,28 @@ impl SketchSummary<'_> {
                 return Err(invalid());
             }
         }
-        // 2. validate_freeform_offsets
+        // 2. Free-form offset metadata
         if let Some(raw) = self.freeform_offsets {
             let records = from_str_bounded(raw.get(), MAX_SMALL_VALUE_BYTES)
                 .map_err(|_| DocError::Invalid("damaged design: invalid free-form offset metadata".into()))?;
             validate_freeform_offsets_from_summary(&records, &self.curves_periodic)?;
         }
-        // 3. validate_freeform_chain_offsets
+        // 3. Trimmed chain offset metadata
         if let Some(raw) = self.freeform_chain_offsets {
             validate_freeform_chain_offsets_str(raw.get())?;
         }
-        // 4. validate_sketch_sizes
+        // 4. Captured plane placement and sketch sizes
         if let Some(raw) = plane {
             validate_plane_placement_str(raw.get())?;
         }
         if let Some(err) = self.size_err {
             return Err(err);
         }
-        // 5. format_offsets
+        // 5. Analytic offset topology
         if let Some(raw) = self.offsets {
-            validate_sketch_offsets_str(raw.get(), total_offset_roles)?;
+            validate_sketch_offsets(raw.get(), total_offset_roles)?;
         }
-        // 6. validate_wires
+        // 6. 3D curves (wires)
         if let Some(err) = self.wires_err {
             return Err(err);
         }
@@ -2409,7 +2409,7 @@ impl<'de> Visitor<'de> for CoordSeed<'_> {
 
 /// Stream-validate `configs.rules` element by element so valid rule lists up to
 /// [`crate::config::MAX_RULES`] never exceed a single-value budget while bounding each rule.
-fn validate_rules_str(s: &str) -> Result<()> {
+pub(crate) fn validate_rules_list(s: &str) -> Result<()> {
     struct RulesVisitor<'a> {
         error: &'a mut Option<DocError>,
     }
@@ -2469,7 +2469,7 @@ fn validate_rules_str(s: &str) -> Result<()> {
 }
 
 /// Stream-validate `configs.columns` element by element.
-fn validate_columns_str(s: &str) -> Result<()> {
+pub(crate) fn validate_columns_list(s: &str) -> Result<()> {
     struct ColumnsVisitor<'a> {
         error: &'a mut Option<DocError>,
     }
@@ -2610,8 +2610,9 @@ impl<'de> DeserializeSeed<'de> for OptStrSeed {
 
 /// Stream-validate a `profiles` selection (`whole_boundaries`, `offset_boundaries`,
 /// `text_regions`, `linked_faces`, `sided_curves`, or `curves` with `sides`) directly without
-/// allocating a `serde_json::Value` tree, matching [`crate::format_offsets::validate_profile_selection`].
-fn validate_profile_selection_str(s: &str) -> Result<()> {
+/// allocating a `serde_json::Value` tree. Also the check behind the `*_selection_from_value`
+/// entry points of [`crate::format_offsets`], so a profile reference is judged by one function.
+pub(crate) fn validate_profile_selection(s: &str) -> Result<()> {
     struct OuterVisitor<'a>(&'a mut Option<DocError>);
     impl<'de> Visitor<'de> for OuterVisitor<'_> {
         type Value = ();
@@ -3171,11 +3172,10 @@ fn validate_freeform_chain_offsets_str(s: &str) -> Result<()> {
     de.deserialize_seq(ChainVisitor).and_then(|()| de.end()).map_err(|_| invalid())
 }
 
-/// Stream-validate `sketch.offsets` directly without building a whole-subtree `serde_json::Value`,
-/// matching [`crate::format_offsets::validate_sketch_offsets`] exactly (up to 128 topology groups,
-/// 512 roles per group, 20,000 roles per sketch, 1,000,000 roles per design, plus any offsets
-/// without topology).
-fn validate_sketch_offsets_str(s: &str, total_roles: &mut usize) -> Result<()> {
+/// Stream-validate `sketch.offsets` directly without building a whole-subtree `serde_json::Value`
+/// (up to 128 topology groups, 512 roles per group, 20,000 roles per sketch, 1,000,000 roles per
+/// design, plus any offsets without topology).
+fn validate_sketch_offsets(s: &str, total_roles: &mut usize) -> Result<()> {
     struct RoleInfo {
         output: String,
         start: String,
