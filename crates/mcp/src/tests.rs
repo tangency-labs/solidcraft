@@ -562,8 +562,10 @@ fn handshake_and_tools_list() {
         "agent_cursor",
         "assistant_list",
         "assistant_read",
+        "assistant_reset",
         "assistant_send",
         "assistant_stop",
+        "assistant_wait",
     ] {
         assert!(names.contains(&want), "{want} missing from {names:?}");
     }
@@ -5346,6 +5348,8 @@ impl crate::backend::Backend for AppTools {
             "assistant.read" => Ok(json!({"items": []})),
             "assistant.send" => Ok(json!({"status": "started"})),
             "assistant.stop" => Ok(json!({"stopped": false})),
+            "assistant.reset" => Ok(json!({"reset": true, "agent": null})),
+            "assistant.wait" => Ok(json!({"timed_out": false, "closed": false, "items": []})),
             other => Err(format!("unknown method `{other}`")),
         }
     }
@@ -5520,6 +5524,8 @@ fn assistant_tools_need_the_desktop_app() {
         ("assistant_read", json!({})),
         ("assistant_send", json!({"prompt": "Add a 5 mm hole"})),
         ("assistant_stop", json!({})),
+        ("assistant_reset", json!({})),
+        ("assistant_wait", json!({})),
     ] {
         let r = raw_tool(&mut s, name, args);
         assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");
@@ -5536,10 +5542,11 @@ fn assistant_tools_bridge_to_the_assistant_methods() {
     assert!(!is_err, "{r}");
     assert_eq!((app_methods(&b), &b.calls[0].1), (["assistant.list"].to_vec(), &json!({})));
 
-    let (b, r, is_err) = app_tool("assistant_read", json!({"document": "Bracket", "since": 4, "limit": 20}));
+    let (b, r, is_err) =
+        app_tool("assistant_read", json!({"document": "Bracket", "since": 4, "limit": 20, "summary_only": true, "include_model_summary": true}));
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.read"]);
-    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "since": 4, "limit": 20}));
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "since": 4, "limit": 20, "summary_only": true, "include_model_summary": true}));
     let (b, _r, is_err) = app_tool("assistant_read", json!({}));
     assert!(!is_err);
     assert_eq!(b.calls[0].1, json!({}));
@@ -5565,6 +5572,32 @@ fn assistant_tools_bridge_to_the_assistant_methods() {
     assert!(!is_err, "{r}");
     assert_eq!(app_methods(&b), ["assistant.stop"]);
     assert_eq!(b.calls[0].1, json!({"document": "Bracket"}));
+
+    let (b, r, is_err) = app_tool("assistant_reset", json!({"document": "Bracket", "agent": "agent-a"}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.reset"]);
+    assert_eq!(b.calls[0].1, json!({"document": "Bracket", "agent": "agent-a"}));
+    let (b, r, is_err) = app_tool("assistant_reset", json!({"agent": "   "}));
+    assert!(is_err && b.calls.is_empty(), "blank agent is not sent: {r}");
+
+    let (b, r, is_err) = app_tool(
+        "assistant_wait",
+        json!({"document": "Bracket", "since": 2, "timeout_ms": 5_000, "limit": 50, "summary_only": true, "include_model_summary": true}),
+    );
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.wait"]);
+    assert_eq!(
+        b.calls[0].1,
+        json!({"document": "Bracket", "since": 2, "timeout_ms": 5_000, "limit": 50, "summary_only": true, "include_model_summary": true})
+    );
+    let (b, r, is_err) = app_tool("assistant_wait", json!({"documents": ["Bracket", 2], "timeout_ms": 1_000, "include_model_summary": true}));
+    assert!(!is_err, "{r}");
+    assert_eq!(app_methods(&b), ["assistant.wait"]);
+    assert_eq!(b.calls[0].1, json!({"documents": ["Bracket", 2], "timeout_ms": 1_000, "include_model_summary": true}));
+    for bad in [json!({"document": "A", "documents": ["A"]}), json!({"documents": ["A"], "since": 0}), json!({"timeout_ms": 120_001})] {
+        let (b, r, is_err) = app_tool("assistant_wait", bad.clone());
+        assert!(is_err && b.calls.is_empty(), "invalid assistant_wait must not be sent: {bad} -> {r}");
+    }
 }
 
 /// #23624: the schemas say what each tool does to the design and what it takes, and there is no
@@ -5573,7 +5606,14 @@ fn assistant_tools_bridge_to_the_assistant_methods() {
 fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
     let tools = crate::tools::tool_definitions();
     let find = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} is a tool"));
-    for (name, read_only) in [("assistant_list", true), ("assistant_read", true), ("assistant_send", false), ("assistant_stop", false)] {
+    for (name, read_only) in [
+        ("assistant_list", true),
+        ("assistant_read", true),
+        ("assistant_send", false),
+        ("assistant_stop", false),
+        ("assistant_reset", false),
+        ("assistant_wait", true),
+    ] {
         let t = find(name);
         let a = &t["annotations"];
         assert_eq!(
@@ -5586,12 +5626,13 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
     }
     assert_eq!(find("assistant_send")["inputSchema"]["required"], json!(["prompt"]));
     assert_eq!(find("assistant_list")["inputSchema"]["properties"], json!({}));
-    for name in ["assistant_read", "assistant_send", "assistant_stop"] {
+    for name in ["assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"] {
         assert!(find(name)["inputSchema"]["properties"]["document"]["anyOf"].is_array(), "{name}");
     }
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(
-        names.iter().all(|n| !n.starts_with("assistant_") || ["assistant_list", "assistant_read", "assistant_send", "assistant_stop"].contains(n)),
+        names.iter().all(|n| !n.starts_with("assistant_")
+            || ["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"].contains(n)),
         "{names:?}"
     );
     let mut s = server();
@@ -5602,6 +5643,11 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
         ("assistant_send", json!({})),
         ("assistant_send", json!({"prompt": "x", "approve": true})),
         ("assistant_stop", json!({"all": true})),
+        ("assistant_reset", json!({"bogus": 1})),
+        ("assistant_reset", json!({"agent": 123})),
+        ("assistant_wait", json!({"bogus": 1})),
+        ("assistant_wait", json!({"timeout_ms": "forever"})),
+        ("assistant_wait", json!({"documents": "not-an-array"})),
     ] {
         assert_eq!(raw_tool(&mut s, name, args.clone())["error"]["code"], -32602, "{name} {args}");
     }
@@ -5611,7 +5657,7 @@ fn assistant_tools_have_narrow_schemas_and_no_approval_tool() {
 /// says it is a tool.
 #[test]
 fn assistant_tools_are_not_batch_steps() {
-    for name in ["assistant_list", "assistant_read", "assistant_send", "assistant_stop"] {
+    for name in ["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"] {
         let mut s = server();
         let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": name}]}));
         assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");
@@ -5622,9 +5668,10 @@ fn assistant_tools_are_not_batch_steps() {
     }
 }
 
-/// #23624: a reply to `assistant.send` lost on the way never makes the server send the prompt
-/// again (the Assistant would run it twice); a lost `assistant.stop` is sent once more, as any
-/// other call is.
+/// #23624 / #24085: a reply to `assistant.send`, `assistant.stop` or `assistant.reset` lost on
+/// the way never makes the server send the call again (the Assistant would run a prompt twice, a
+/// stale stop could cancel a later turn, or a stale reset could wipe a later session); a
+/// read-only call like `assistant.list` is still retried once.
 #[test]
 fn a_lost_assistant_send_is_not_sent_twice() {
     use std::io::{BufRead, BufReader};
@@ -5647,12 +5694,15 @@ fn a_lost_assistant_send_is_not_sent_twice() {
                         stream.set_nonblocking(false).unwrap();
                         stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
                         let mut line = String::new();
-                        if BufReader::new(stream).read_line(&mut line).is_ok_and(|n| n > 0)
+                        let mut reader = BufReader::new(stream);
+                        if reader.read_line(&mut line).is_ok_and(|n| n > 0)
                             && let Ok(req) = serde_json::from_str::<Value>(&line)
                         {
                             seen.lock().unwrap().push(req["method"].as_str().unwrap_or_default().to_string());
                         }
-                        // The stream is dropped without a reply: the answer is lost.
+                        // Closed without a reply only once the request is counted: the client
+                        // sees the lost answer after `seen` has it, so its count is never behind.
+                        drop(reader);
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
@@ -5664,7 +5714,11 @@ fn a_lost_assistant_send_is_not_sent_twice() {
     assert!(remote.call("assistant.send", json!({"prompt": "Fillet the top edges"})).is_err());
     assert_eq!(count("assistant.send"), 1, "{:?}", seen.lock().unwrap());
     assert!(remote.call("assistant.stop", json!({})).is_err());
-    assert_eq!(count("assistant.stop"), 2, "{:?}", seen.lock().unwrap());
+    assert_eq!(count("assistant.stop"), 1, "{:?}", seen.lock().unwrap());
+    assert!(remote.call("assistant.reset", json!({})).is_err());
+    assert_eq!(count("assistant.reset"), 1, "{:?}", seen.lock().unwrap());
+    assert!(remote.call("assistant.list", json!({})).is_err());
+    assert_eq!(count("assistant.list"), 2, "{:?}", seen.lock().unwrap());
     done.store(true, Ordering::SeqCst);
     app.join().unwrap();
 }

@@ -10,6 +10,7 @@ use solidcraft_control::Effect;
 const READ_METHODS: &[&str] = &[
     "assistant.list",
     "assistant.read",
+    "assistant.wait",
     "control.pending",
     "control.subscribe",
     "document.export",
@@ -179,11 +180,11 @@ mod tests {
     /// the app, so a timed-out one is never said to be harmless.
     #[test]
     fn assistant_bridge_reads_are_told_from_its_changes() {
-        for m in ["assistant.list", "assistant.read"] {
+        for m in ["assistant.list", "assistant.read", "assistant.wait"] {
             assert!(reads_only(m, &json!({})), "{m}");
             assert_eq!(effect(m, &json!({"document": "a"})), Effect::ReadsOnly, "{m}");
         }
-        for m in ["assistant.send", "assistant.stop"] {
+        for m in ["assistant.send", "assistant.stop", "assistant.reset"] {
             assert!(!reads_only(m, &json!({})), "{m}");
             assert_eq!(effect(m, &json!({"prompt": "x"})), Effect::Changes, "{m}");
         }

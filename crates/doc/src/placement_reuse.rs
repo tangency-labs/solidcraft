@@ -126,6 +126,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 through_all,
                 second_follows_first: _,
                 through_all_to_corner: _,
+                through_all_by_direction: _,
                 taper: _,
                 taper2: _,
                 to,
@@ -392,6 +393,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 from_ref,
                 extend_to_face: _,
                 through_all_to_corner: _,
+                through_all_by_direction: _,
             } = extent;
             no_attachments(f)
                 && to.is_none()
@@ -738,6 +740,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
 /// Assembly records do not feed any of the feature kinds accepted by `local_geometry`.
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
+        load_warnings: _,
         newer_file: _,
         render,
         format,

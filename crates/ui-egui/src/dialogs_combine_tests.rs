@@ -90,8 +90,11 @@ fn picked_references_place_the_tool() {
     placing(&mut app, &["Pin"]);
     let labels: Vec<&str> = app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
     assert!(labels.contains(&TOOL_REFERENCE) && labels.contains(&TARGET_REFERENCE), "{labels:?}");
+    // The first pick goes to the tool's reference, as the hint asks.
+    let d = app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.get(d.active).map(|i| i.label), Some(TOOL_REFERENCE), "{labels:?}");
     let text = shown(&mut app);
-    assert!(text.iter().any(|t| t == tr("ui.combine_placement_hint")), "{text:?}");
+    assert!(text.iter().any(|t| t == tr!("ui.combine_placement_hint")), "{text:?}");
     // A rule already added (the pin's top flush with the plate's top), and one picked.
     form(&mut app).rules.push(json!({"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [200, 200, 30]}}));
     pick(&mut app, TOOL_REFERENCE, Vec3::new(205.0, 200.0, 15.0));
@@ -150,15 +153,15 @@ fn placement_needs_one_tool_and_a_rule() {
     app.session.execute("solid.box", &json!({"corner": [300, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Other"})).unwrap();
     placing(&mut app, &["Pin", "Other"]);
     let text = shown(&mut app);
-    assert!(text.iter().any(|t| t == tr("ui.combine_placement_one_tool")), "{text:?}");
+    assert!(text.iter().any(|t| t == tr!("ui.combine_placement_one_tool")), "{text:?}");
     let labels: Vec<&str> = app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
     assert!(!labels.contains(&TOOL_REFERENCE), "no reference inputs with two tools: {labels:?}");
     let e = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap_err();
-    assert_eq!(e, tr("ui.combine_placement_one_tool"));
+    assert_eq!(e, tr!("ui.combine_placement_one_tool"));
     let mut app = plate_and_pin();
     placing(&mut app, &["Pin"]);
     let e = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap_err();
-    assert_eq!(e, tr("ui.combine_placement_empty"));
+    assert_eq!(e, tr!("ui.combine_placement_empty"));
 }
 
 /// The preview says how free the rules leave the tool, and the section says it in the Constrain
@@ -171,8 +174,8 @@ fn the_section_says_how_free_the_tool_is() {
     let concentric = json!({"type": "concentric", "target": {"circle": [32, 20, 5]}, "tool": {"circle": [205, 200, 15]}});
     let flush = json!({"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [200, 200, 30]}});
     for (rules, dof, want) in [
-        (vec![concentric.clone()], 2, solidcraft_ui_text::format("constrain.dof", &[("part", "Pin"), ("count", "2")])),
-        (vec![concentric, flush], 1, solidcraft_ui_text::format("constrain.dof_one", &[("part", "Pin")])),
+        (vec![concentric.clone()], 2, tr!("constrain.dof", part = "Pin", count = "2")),
+        (vec![concentric, flush], 1, tr!("constrain.dof_one", part = "Pin")),
     ] {
         form(&mut app).rules = rules;
         let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
