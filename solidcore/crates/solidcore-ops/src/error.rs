@@ -633,6 +633,7 @@ impl Error {
 }
 
 /// What shows a Boolean's intersection loop is left open across the cut ([`Error::LoopLeftOpen`]).
+/// Both read the same message; which a cut reaches first can differ by platform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OpenLoop {
@@ -1262,15 +1263,9 @@ impl std::fmt::Display for Error {
                 "solidcore-ops was called from inside a call or the failure callback"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
-            Error::LoopLeftOpen(OpenLoop::SectorsDisagree { .. }) => f.write_str(
-                "the intersection loop is left open across the cut: a face took its class at one \
-                 common edge, and a point of it stepped off another common edge lies on the other \
-                 side of the other operand's boundary",
-            ),
-            Error::LoopLeftOpen(OpenLoop::EdgeOverreaches { .. }) => f.write_str(
-                "the intersection loop is left open across the cut: an intersection curve \
-                 classified along an edge lies so far from it that closing the loop there would \
-                 give the edge a tolerance past the check's limit of 1000 times the result's",
+            // one message for both: which a cut reaches first can differ by platform
+            Error::LoopLeftOpen(_) => f.write_str(
+                solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
             ),
             Error::NotOneFoot { found } => write!(
                 f,

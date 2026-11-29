@@ -350,8 +350,8 @@ pub enum BooleanFailure {
     /// tolerance pointer test 59 refuses (`docs/validity-and-tolerances.md` §5.1). The curve does
     /// not run along the edge; growing the edge would close the intersection loop there across a
     /// gap and classify faces across it, so the merge is refused instead. The values stay in
-    /// the fields; the message carries none, so it reads the same on every platform. Class
-    /// `failed`.
+    /// the fields; the message carries none, and is the one [`Self::LOOP_LEFT_OPEN`] of both
+    /// refusals of an open loop, so it reads the same on every platform. Class `failed`.
     EdgeMergeOverreaches {
         /// The tolerance covering the gap would need.
         needed: f64,
@@ -364,8 +364,9 @@ pub enum BooleanFailure {
     /// gives the other class
     /// (`docs/booleans.md` §8, "an intersection loop stays open across a cut"): the flood
     /// crossed a gap in the cut, so its class is wrong for part of the set. The face and edge
-    /// stay in the fields; the message names neither, so it reads the same however the B-rep's
-    /// arenas are numbered. Class `failed`.
+    /// stay in the fields; the message names neither, and is the one [`Self::LOOP_LEFT_OPEN`] of
+    /// both refusals of an open loop, so it reads the same however the B-rep's arenas are
+    /// numbered and whichever refusal a platform reaches first. Class `failed`.
     LoopLeftOpenAcrossCut {
         /// The face, of the operand the B-rep the operation edits stands for when `in_other`
         /// is false, else of the other operand.
@@ -389,6 +390,16 @@ pub enum BooleanFailure {
 }
 
 impl BooleanFailure {
+    /// Not upstream (#23570): the one message of both refusals of a loop left open across the
+    /// cut ([`Self::EdgeMergeOverreaches`], [`Self::LoopLeftOpenAcrossCut`]). Which of the two
+    /// a cut reaches first can hang on a discrete decision of the merge that platforms' maths
+    /// libraries take differently (whether one interval is classified along an edge), while
+    /// both refuse the same wrong result; so the message is one, and the variants and their
+    /// fields tell them apart.
+    pub const LOOP_LEFT_OPEN: &'static str = "the intersection loop is left open across the \
+        cut: the curves where the two bodies meet do not close within a tolerance the result \
+        can carry, so the faces on either side of the gap cannot take one class";
+
     /// The entity the failure names, if any.
     #[must_use]
     pub fn entity(&self) -> Option<EntityRef> {
@@ -588,11 +599,9 @@ impl core::fmt::Display for BooleanFailure {
                 f,
                 "the edges split off exceed the bound of {limit} edges on an edge list"
             ),
-            Self::EdgeMergeOverreaches { .. } => f.write_str(
-                "the intersection loop is left open across the cut: an intersection curve \
-                 classified along an edge lies so far from it that closing the loop there would \
-                 give the edge a tolerance past the check's limit of 1000 times the result's",
-            ),
+            Self::EdgeMergeOverreaches { .. } | Self::LoopLeftOpenAcrossCut { .. } => {
+                f.write_str(Self::LOOP_LEFT_OPEN)
+            }
             Self::EdgeNotSplit => f.write_str(
                 "the edge was not split at the parameter the intersector picked: the split \
                  finds it at an end of the edge",
@@ -620,12 +629,6 @@ impl core::fmt::Display for BooleanFailure {
             Self::IntersectionCurveNotCopyable => f.write_str(
                 "a registered intersection curve is not a B-spline curve or a conic, so it \
                  cannot be copied",
-            ),
-            Self::LoopLeftOpenAcrossCut { .. } => f.write_str(
-                "the intersection loop is left open across the cut: a face took its class at one \
-                 common edge, and a point of it stepped off another common edge lies on the other \
-                 side of the other operand's boundary, so the faces flooded across the gap cannot \
-                 take one class",
             ),
             Self::LoopVertexUnrelated => f.write_str(
                 "the vertex the intersection loop ends at has no related vertex in the other \
