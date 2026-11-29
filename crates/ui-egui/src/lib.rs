@@ -70,6 +70,7 @@ pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
 pub mod dialogs_gusset;
 mod dialogs_hole;
+pub mod dialogs_hole_series;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_library;

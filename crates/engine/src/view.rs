@@ -1577,7 +1577,7 @@ pub(crate) struct ConsumedSketches {
 
 /// The sketches the features of a design use (see [`sketch_consumed`]), once per use.
 fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64> + '_ {
-    use solidcraft_doc::{FeatureKind, SketchPoints};
+    use solidcraft_doc::{FeatureKind, HoleSeriesSource, SketchPoints};
     sketch_work::add(doc.features.len() as u64);
     doc.features.iter().filter_map(|f| match &f.kind {
         FeatureKind::Extrude { sketch, .. }
@@ -1588,6 +1588,7 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         | FeatureKind::SheetTab { sketch, .. }
         | FeatureKind::SheetBead { sketch, .. }
         | FeatureKind::Hole { points: Some(SketchPoints { sketch, single: false, .. }), .. }
+        | FeatureKind::HoleSeries { source: HoleSeriesSource::SketchPoints { points: SketchPoints { sketch, .. } }, .. }
         | FeatureKind::SheetPerforate { sketch: Some(sketch), .. } => Some(sketch.0),
         _ => None,
     })

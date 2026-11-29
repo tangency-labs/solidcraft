@@ -1894,6 +1894,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if matches!(nf.kind, FeatureKind::TabSlot { .. }) {
         super::tab_slot::check(s, &s.model.state_before(id), &nf.kind)?;
     }
+    // A Hole Series refuses, before evaluation, what its command refuses.
+    if matches!(nf.kind, FeatureKind::HoleSeries { .. }) {
+        super::hole_series::check(s, &s.model.state_before(id), &nf.kind)?;
+    }
     // A plate the edit adds gets its key here, as the command gives one: from `next_plate_key`,
     // which never goes back, so no key is handed out twice in the life of the feature.
     if let (FeatureKind::TabSlot { next_plate_key: old, .. }, FeatureKind::TabSlot { tab_plates, slot_plates, next_plate_key, .. }) =
@@ -3321,6 +3325,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::dogbone::COMMANDS)
         .chain(super::cell_grid::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
+        .chain(super::hole_series::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
         .chain(super::construct::COMMANDS)
         .chain(super::surface::COMMANDS)

@@ -494,6 +494,22 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint) and not a fixed browser *folder*.
 
+### hole series
+
+A run of coaxial holes through several bodies that are stacked or spaced along one axis, drilled
+in one step. Each body is a stage with its own diameter, depth, hole shape (simple, counterbore or
+countersink) and thread, and each stage measures its depth from where the axis enters its own
+body, so an air gap between bodies changes nothing.
+
+The axes come from sketch points, or from existing round holes that the series continues into the
+other bodies.
+
+- **In SolidCraft:** the `solid.hole_series` command ("Hole Series") and its `hole_series`
+  feature type; its `sketch`, `points`, `faces`, `flip` and `stages` parameters and design-file keys.
+- **Don't use:** multi-body hole, through-hole chain, hole pattern (a pattern repeats one hole).
+- **Elsewhere:** coaxial holes, hole through several parts, stacked holes.
+- **For translators:** a stage is one body's share of the series, not a step in time.
+
 ### item number
 
 The number that names a row of a bill of materials, the one a parts list and a balloon show.

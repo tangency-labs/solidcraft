@@ -199,6 +199,22 @@ hole_hardware
     Depth = hole.depth (Length)
     Hardware length = hole.hardware_length (Length)
   expressions: hole.diameter, hole.depth, hole.hardware_length, 0, 0, 1
+hole_series_sketch
+  inputs:
+    Diameter = hole_series.diameter (Length)
+    Depth = hole_series.depth (Length)
+    Counterbore diameter = hole_series.cb_diameter (Length)
+    Counterbore depth = hole_series.cb_depth (Length)
+    Thread depth = hole_series.thread_depth (Length)
+    Diameter = hole_series.diameter2 (Length)
+    Countersink diameter = hole_series.cs_diameter (Length)
+    Countersink angle = hole_series.cs_angle (Angle)
+  expressions: hole_series.diameter, hole_series.depth, hole_series.cb_diameter, hole_series.cb_depth, hole_series.thread_depth, hole_series.diameter2, hole_series.cs_diameter, hole_series.cs_angle
+hole_series_faces
+  inputs:
+    Diameter = hole_series.diameter (Length)
+    Depth = hole_series.depth (Length)
+  expressions: hole_series.diameter, hole_series.depth
 thread
   inputs:
     Length = thread.length (Length)

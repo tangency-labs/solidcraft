@@ -133,6 +133,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
         "solid.cell_grid" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
         "solid.tab_slot" => &[("tab_plates", Body), ("slot_plates", Body), ("participants", Body)],
+        // A hole series' picked round holes are picks on their bodies; its stages name the bodies they drill
+        // (a body picked as an instance is the component's own body for it).
+        "solid.hole_series" => &[("faces", Picks), ("stages", Body), ("participants", Body)],
         "sketch.create" | "sketch.redefine" => &[("plane", HerePlane)],
         // Its planes are sketched as `sketch.create`'s, and measured against the body first.
         "mesh.section_stack" => &[("plane", HerePlane)],

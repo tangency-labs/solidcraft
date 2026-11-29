@@ -595,8 +595,14 @@ pub const SECTIONS: &[Section] = &[
             "sketch.point3d",
         ],
     },
-    // Cell Grid cuts a sketch's area into a part, as Hole and Emboss do: it follows Hole in the menu.
-    Section { tab: "MODEL", panel: "CREATE", promoted: 3, ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid"] },
+    // Hole Series drills the same axes through several bodies, so it follows Hole; Cell Grid cuts a
+    // sketch's area into a part, as Hole and Emboss do: it follows them in the menu.
+    Section {
+        tab: "MODEL",
+        panel: "CREATE",
+        promoted: 3,
+        ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.hole_series", "solid.cell_grid"],
+    },
     Section {
         tab: "MODEL",
         panel: "MODIFY",
@@ -2624,9 +2630,10 @@ mod tests {
         assert!(ids("MANAGE", "RULES").contains(&"plastic.manage_rules"));
         let create = ids("MODEL", "CREATE");
         assert!(create.contains(&"plastic.boss") && create.contains(&"solid.rib") && create.contains(&"plastic.lip"));
-        // Cell Grid cuts a sketch's area into a part, as Hole does: it comes right after Hole.
+        // Hole Series follows Hole, and Cell Grid, which cuts a sketch's area into a part as Hole does, follows it.
         let hole = create.iter().position(|id| *id == "solid.hole");
-        assert_eq!(hole.and_then(|i| create.get(i + 1)).copied(), Some("solid.cell_grid"), "{create:?}");
+        assert_eq!(hole.and_then(|i| create.get(i + 1)).copied(), Some("solid.hole_series"), "{create:?}");
+        assert_eq!(hole.and_then(|i| create.get(i + 2)).copied(), Some("solid.cell_grid"), "{create:?}");
         assert!(ids("MODEL", "MODIFY").contains(&"solid.shell"));
         assert_eq!(panels("MANAGE"), ["PARAMETERS", "CONFIGURATIONS", "MATERIALS", "RULES", "DESIGN"]);
         // The former sketch/solid INSPECT panels now share a global INSPECT tab.

@@ -367,7 +367,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
             PointDef::Average { .. } => "c_midpoint",
         },
         FeatureKind::Hole { hardware: Some(_), .. } => "press_in_hardware",
-        FeatureKind::Hole { .. } => "hole",
+        FeatureKind::Hole { .. } | FeatureKind::HoleSeries { .. } => "hole",
         FeatureKind::Loft { .. } => "loft",
         FeatureKind::Sweep { .. } => "sweep",
         FeatureKind::Shell { .. } => "shell",

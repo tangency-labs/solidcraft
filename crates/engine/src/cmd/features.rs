@@ -5213,7 +5213,7 @@ const MAX_SPLIT_TOOL_FACES: usize = 1024;
 const MAX_SPLIT_TOOL_BODIES: usize = 256;
 
 /// The fits [`clearance_diameter`] knows (close, normal, loose, and their older names).
-const CLEARANCE_FITS: [&str; 6] = ["close", "fine", "normal", "medium", "loose", "coarse"];
+pub(super) const CLEARANCE_FITS: [&str; 6] = ["close", "fine", "normal", "medium", "loose", "coarse"];
 
 /// A value typed by the user, cut short for a message.
 pub(super) fn brief(text: &str) -> String {
@@ -5294,7 +5294,7 @@ pub fn head_countersink(standard: &str, size: &str) -> Option<f64> {
 }
 
 /// The recess a screw's head sits in (`head` with `clearance`).
-enum HeadRecess {
+pub(super) enum HeadRecess {
     /// A cap screw's (ISO 4762 socket head, ISO 7380-1 button head): diameter and depth.
     Counterbore(Expr, Expr),
     /// A countersunk screw's (ISO 10642): the 90° countersink's diameter at the face.
@@ -5307,7 +5307,7 @@ enum HeadRecess {
 /// 90° countersink `head_gap` wider than its dk each side, so the head sits that far below the
 /// face. A gap that names parameters is kept as an expression, so the recess follows them.
 /// `None` without `head`.
-fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> {
+pub(super) fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> {
     let head = match p.get("head") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(h)) => h.trim(),
@@ -5340,7 +5340,7 @@ fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> 
 }
 
 /// The pitches to try for a plain `M<d>` that has no ISO coarse pitch, `None` for anything else.
-fn fine_only_hint(t: &str) -> Option<String> {
+pub(super) fn fine_only_hint(t: &str) -> Option<String> {
     let diameter = t.trim().strip_prefix(['M', 'm']).and_then(|d| d.trim().parse::<f64>().ok());
     diameter.and_then(solidcraft_doc::thread_forms::no_coarse_pitch)
 }
@@ -5730,7 +5730,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
 
 /// A thread's runout parameter: a length, `standard` (ISO 3508's 2.5 P) or `short` (1.25 P);
 /// none or 0: no runout.
-fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<solidcraft_doc::ThreadRunout>> {
+pub(super) fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<solidcraft_doc::ThreadRunout>> {
     Ok(match p.get(key) {
         None | Some(Value::Null) => None,
         Some(Value::String(t)) if t == "standard" => Some(solidcraft_doc::ThreadRunout::Standard),
@@ -5831,7 +5831,7 @@ fn body_with_face_at(
 }
 
 /// The points of a sketch a hole drills at when only the sketch is given.
-fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
+pub(super) fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Vec::new() };
     let mut ends: Vec<usize> = Vec::new();

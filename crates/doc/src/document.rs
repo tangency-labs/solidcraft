@@ -2316,6 +2316,16 @@ pub enum FeatureKind {
         #[walk(length = "Tip Chamfer")]
         tip_chamfer: Option<Expr>,
     },
+    /// A series of coaxial holes through several bodies (#23888): the same axes drilled once into each
+    /// stage's body, each stage with its own size, depth, hole shape and thread. The axes come from
+    /// sketch points or from existing round holes (`source`); every stage measures its depths from
+    /// where the axis enters its own body, so air gaps between spaced bodies change nothing. The
+    /// stage bodies are the feature's only targets: nothing else is cut.
+    HoleSeries {
+        source: HoleSeriesSource,
+        /// The stages, in the order they are drilled (1 to 64), each on a body of its own.
+        stages: Vec<HoleSeriesStage>,
+    },
     /// A spline on a shaft, in a bore, or both (#17693): tooth spaces cut into the picked round faces, or, with
     /// no face picked, a new splined shaft and hub at the origin. The teeth come from the kernel's tooth outlines
     /// (`solidcraft_kernel::shaft_spline`), so every number here is one of their inputs and stays a parameter.
@@ -4042,6 +4052,70 @@ pub struct SketchPoints {
     pub legacy_face_roles: bool,
 }
 
+/// Where a Hole Series' axes come from (#23888).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HoleSeriesSource {
+    /// One axis at each sketch point, perpendicular to the sketch; the axes follow the points
+    /// when the sketch changes. Only the stage bodies decide which way they run.
+    SketchPoints { points: SketchPoints },
+    /// The axes of existing round holes, each picked at a point on its wall: the series follows
+    /// the holes when they move, and runs from them towards the stage bodies.
+    CylinderFaces {
+        faces: Vec<HoleSeriesFace>,
+        /// Drill the other way: against the side the series would run by itself.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
+    },
+}
+
+/// A round hole's wall picked for a Hole Series, and the body it is a face of.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct HoleSeriesFace {
+    /// A point on the wall; it follows the wall by its persistent face name.
+    pub face: FacePick,
+    /// The body holding the wall; none: the body with a round face at the point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<BodyName>,
+}
+
+/// One stage of a Hole Series: the hole drilled into one body (#23888). Its fields are those of
+/// a hole's of the same name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct HoleSeriesStage {
+    /// The body this stage drills; each body is a stage once.
+    pub body: BodyName,
+    #[walk(length = "Diameter")]
+    pub diameter: Expr,
+    /// Depth to the shoulder, from where the axis enters this body; `None` = through this body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Depth")]
+    pub depth: Option<Expr>,
+    #[serde(default)]
+    pub hole: HoleKind,
+    /// A cosmetic thread in the holes (e.g. "M6x1").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    /// Follow the evaluated thread's tap drill instead of the saved initial diameter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_thread_diameter: bool,
+    /// Threaded depth from the cylindrical wall's entry; `None` = its full useful length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Thread depth")]
+    pub thread_depth: Option<Expr>,
+    #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
+    pub hand: crate::thread_forms::ThreadHand,
+    /// The tapped thread's tolerance class as written, such as `6H` or `2B`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_class: Option<String>,
+    /// The tapped thread cut into the wall instead of only listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub modeled: bool,
+    /// A modelled tapped thread's inner end, towards the bottom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ease_out: Option<ThreadRunout>,
+}
+
 /// A component: a node of the design tree that owns sketches, features and bodies. The root
 /// (id 0) is the design itself and is not stored.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -4721,6 +4795,7 @@ impl FeatureKind {
             FeatureKind::Coil { .. } => "CoilFeature",
             FeatureKind::CellGrid { .. } => "CellGridFeature",
             FeatureKind::TabSlot { .. } => "TabSlotFeature",
+            FeatureKind::HoleSeries { .. } => "HoleSeriesFeature",
             FeatureKind::ShaftSpline { .. } => "ShaftSplineFeature",
             FeatureKind::Rib { web: false, .. } => "RibFeature",
             FeatureKind::Rib { .. } => "WebFeature",
@@ -4809,6 +4884,7 @@ impl FeatureKind {
             FeatureKind::Coil { .. } => "coil",
             FeatureKind::CellGrid { .. } => "cell_grid",
             FeatureKind::TabSlot { .. } => "tab_slot",
+            FeatureKind::HoleSeries { .. } => "hole_series",
             FeatureKind::ShaftSpline { .. } => "shaft_spline",
             FeatureKind::SheetBase { .. } => "sheet_base",
             FeatureKind::SheetContour { .. } => "sheet_contour",
@@ -4935,6 +5011,7 @@ impl FeatureKind {
             "CoilFeature" => "coil",
             "CellGridFeature" => "cell_grid",
             "TabSlotFeature" => "tab_slot",
+            "HoleSeriesFeature" => "hole_series",
             "ShaftSplineFeature" => "shaft_spline",
             "RibFeature" | "WebFeature" => "rib",
             "ReplaceFaceFeature" => "replace_face",
@@ -5043,6 +5120,7 @@ impl FeatureKind {
             FeatureKind::Coil { .. } => "Coil",
             FeatureKind::CellGrid { .. } => "CellGrid",
             FeatureKind::TabSlot { .. } => "TabSlot",
+            FeatureKind::HoleSeries { .. } => "HoleSeries",
             FeatureKind::ShaftSpline { .. } => "Shaft Spline",
             FeatureKind::Rib { web: false, .. } => "Rib",
             FeatureKind::Rib { .. } => "Web",
