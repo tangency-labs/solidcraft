@@ -550,30 +550,32 @@ fn details(app: &SolveApp, ui: &mut egui::Ui, report: &ValidationReply) {
         seam_rows(app, ui, seams);
     }
 }
-/// One row per kind of seam: how many, and the largest normal angle and curvature jump across
-/// them, with a warning line under a kind whose seams pass the thresholds (#23996).
+/// One line per kind of seam, in the report's own line style: how many, and the largest normal
+/// angle and curvature jump across them, with a warning line under a kind whose seams pass the
+/// thresholds (#23996).
 fn seam_rows(app: &SolveApp, ui: &mut egui::Ui, seams: &SeamContinuity) {
     use crate::ui_kit::StatusTone;
     if let Some(message) = &seams.message {
-        crate::ui_kit::value_row(ui, app.tr("forms.diagnostics.seams"), app.tr("forms.diagnostics.not_run"));
+        let not_run = app.tr("forms.diagnostics.not_run");
+        ui.label(solidcraft_ui_text::format("forms.diagnostics.check_line", &[("check", app.tr("forms.diagnostics.seams")), ("status", not_run)]));
         crate::ui_kit::status_line(ui, message, StatusTone::Dim);
         return;
     }
     for row in &seams.kinds {
-        let label = app.tr(match row.kind {
+        let kind = app.tr(match row.kind {
             SeamKind::Regular => "forms.diagnostics.seams_regular",
             SeamKind::BesideStarPoint => "forms.diagnostics.seams_beside_star",
             SeamKind::EndingAtStarPoint => "forms.diagnostics.seams_ending_at_star",
             SeamKind::Crease => "forms.diagnostics.seams_crease",
         });
         let (count, angle) = (row.seams.to_string(), number(row.max_normal_angle_deg));
-        let value = if row.kind == SeamKind::Crease {
-            solidcraft_ui_text::format("forms.diagnostics.seam_crease_value", &[("count", &count), ("angle", &angle)])
+        let line = if row.kind == SeamKind::Crease {
+            solidcraft_ui_text::format("forms.diagnostics.seam_crease_line", &[("kind", kind), ("count", &count), ("angle", &angle)])
         } else {
             let jump = number(row.max_curvature_jump_per_mm);
-            solidcraft_ui_text::format("forms.diagnostics.seam_value", &[("count", &count), ("angle", &angle), ("jump", &jump)])
+            solidcraft_ui_text::format("forms.diagnostics.seam_line", &[("kind", kind), ("count", &count), ("angle", &angle), ("jump", &jump)])
         };
-        crate::ui_kit::value_row(ui, label, &value);
+        ui.add(egui::Label::new(line).wrap());
         if row.over_threshold > 0 {
             let text = solidcraft_ui_text::format(
                 "forms.diagnostics.seams_flagged",
