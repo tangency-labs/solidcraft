@@ -97,6 +97,18 @@ pub fn expr_problem(v: Option<&Value>) -> &'static str {
     }
 }
 
+/// Refuse an angle given as a number too large to carry (1e9 or more in size). [`expr`] reads
+/// such a number as no value at all, so a caller that then defaults would turn a 1e9 degree
+/// revolve into a full turn, silently. Other values `expr` cannot read are left to the caller.
+pub(crate) fn angle_number_in_range(p: &Value, key: &str, cmd: &str) -> crate::Result<()> {
+    match p.get(key) {
+        Some(Value::Number(n)) if expr(p, key).is_none() => {
+            Err(bad(cmd, format!("`{key}` is out of range: {n} (an angle is more than 0 and at most 360 degrees in size)")))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn req_expr(cmd: &str, p: &Value, k: &str) -> Result<Expr> {
     expr(p, k).ok_or_else(|| bad(cmd, format!("`{k}` {}", expr_problem(p.get(k)))))
 }
