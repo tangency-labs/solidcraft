@@ -475,7 +475,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
     // Match ergonomics bind references, including vectors and point-cloud data.
     macro_rules! compare_authoring_fields {
         ($($field:ident),* $(,)?) => {{
-            let solidcraft_engine::doc::Document { render: _, drawings: _, view_frame: _, read_notes: _, $($field),* } = source.as_ref();
+            let solidcraft_engine::doc::Document { render: _, drawings: _, view_frame: _, load_warnings: _, read_notes: _, $($field),* } = source.as_ref();
             true $(&& $field == &app.session.doc.$field)*
         }};
     }

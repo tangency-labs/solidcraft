@@ -1123,6 +1123,37 @@ fn a_long_wound_rational_edge_with_coarse_accuracy_is_split_for_its_pcurve_fit()
     assert_eq!(pcurves, s.brep.edges.len(), "every split edge keeps its pcurve");
 }
 
+/// A ball screw's crest: a cylinder strip of radius 8 between two rational-quadratic helices of
+/// lead 5 mm, 1 mm apart, over 150 turns (750 mm), in a file of 1e-5 mm uncertainty. Its form
+/// runs 600 quarters along the axis angle, within the record's 4096 control points along a
+/// direction, and each helix's pcurve about 37 000 pieces before it is split into edges whose
+/// pcurves fit in a spline. It was refused at 64 turns ("past the 64 a form takes"), and then
+/// for its pieces.
+#[test]
+fn a_cylinder_face_that_winds_150_turns_is_read() {
+    let mut w = W::default();
+    let (radius, rise, pieces) = (8.0, 5.0 / 4.0, 600);
+    let (low_curve, [low_start, low_end]) = rising_quarters(&mut w, radius, 0.0, 0.0, rise, pieces);
+    let (high_curve, [high_start, high_end]) = rising_quarters(&mut w, radius, 0.0, 1.0, rise, pieces);
+    let (ls, le, hs, he) = (w.vertex(low_start), w.vertex(low_end), w.vertex(high_start), w.vertex(high_end));
+    let low = w.add(format!("EDGE_CURVE('',#{ls},#{le},#{low_curve},.T.)"));
+    let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+    let start = w.line_edge((ls, low_start), (hs, high_start), true, 1.0);
+    let end = w.line_edge((le, low_end), (he, high_end), true, 1.0);
+    let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(radius)));
+    let uses = [(low, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+    let bound = w.bound(&uses, true, true);
+    let face = w.face(&[bound], cylinder, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('wound strip',(#{shell}))"));
+    // one_solid asserts that import has no refusals and validates the complete record.
+    let s = one_solid(&w.file_with_uncertainty(&[model], 1e-5));
+    assert!(s.sheet);
+    assert_eq!(s.brep.faces.len(), 1);
+    assert!(!s.notes.iter().any(|n| n.contains("pcurves failed")), "{:?}", s.notes);
+}
+
 /// A thread's crest in a bore: one cylinder face (radius 5) from a circle at z = 0 up to a rim at
 /// z = 8, less the thread's groove, 1 high, which starts at a wall along the axis from z = 2 to 3
 /// and winds a turn and a half up (4 a turn) to run out through the rim. The face's second loop
@@ -3711,6 +3742,153 @@ fn pcurves_a_few_microns_past_the_height_a_cone_form_ends_at_are_put_on_the_form
     assert!(gap <= tol && (gap - 0.8 * tol).abs() < 1e-9, "{gap}");
 }
 
+/// The turn, in degrees, of a spline pcurve's control polygon at each interior knot of the
+/// curve's degree's multiplicity: there the curve is a chain of Bézier pieces, the knot's control
+/// point is the joint, and the polygon's turn at it is the curve's.
+fn joint_turns(c: &Curve2) -> Vec<f64> {
+    let Curve2::Spline { knots, points } = c else { panic!("{c:?}") };
+    let degree = knots.len() - points.len() - 1;
+    let mut turns = Vec::new();
+    let mut i = degree + 1;
+    while i < points.len() {
+        let m = knots[i..].iter().take_while(|&&k| k == knots[i]).count();
+        if m == degree {
+            let (a, p, b) = (points[i - 2], points[i - 1], points[i]);
+            let (s, t) = ([p[0] - a[0], p[1] - a[1]], [b[0] - p[0], b[1] - p[1]]);
+            turns.push(det::atan2(s[0] * t[1] - s[1] * t[0], s[0] * t[0] + s[1] * t[1]).to_degrees().abs());
+        }
+        i += m;
+    }
+    turns
+}
+
+/// A cylinder of radius 10 and a cone of half angle 60 degrees, each with the height its form's
+/// height moves the surface by per unit along its line (1 and cos 60 degrees).
+fn labels_along_their_height() -> [(BSurface, f64); 2] {
+    let frame = || Frame { origin: [1.0, 2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let half_angle = std::f64::consts::FRAC_PI_3;
+    [
+        (BSurface::Cylinder { frame: frame(), radius: 10.0 }, 1.0),
+        (BSurface::Cone { frame: frame(), radius_at_origin: 5.0, half_angle }, det::cos(half_angle)),
+    ]
+}
+
+#[test]
+fn a_smooth_pcurve_whose_crest_runs_past_the_height_a_form_ends_at_keeps_its_joints_smooth() {
+    // Three cubic pieces joined smoothly (each joint's knot of multiplicity 3, its control point the
+    // middle of its two neighbours) rise to a crest just past the top of the form: the fifth and
+    // sixth control points lie 0.3 and 0.8 of the height's reach above it, both joints below. The
+    // pcurve's ends are inside. Moving the two crest points down onto the top, and not the joints
+    // beside them, turned the curve at both joints. Each is moved with its joint and the joint's
+    // other neighbour, by its own move: the joints stay smooth and every point is on the form.
+    let tol = 1e-3;
+    for (label, per_height) in labels_along_their_height() {
+        let domain = [[0.2, 1.0], [1.0, 4.0]];
+        let (f, _) = crate::kernel::form::surface_within(&label, domain, tol).unwrap();
+        let top = 4.0;
+        let ranges = solidcore_ops::label::surface_natural(&f);
+        assert!(matches!(ranges.get(1), Some(Natural::Range(_, b)) if *b == top), "{ranges:?}");
+        let reach = tol * per_height;
+        let (u0, u1) = (crate::kernel::form::param(0.3), crate::kernel::form::param(0.9));
+        let u = |i: u32| u0 + (u1 - u0) * f64::from(i) / 9.0;
+        let (crest_a, crest_b) = (top + 0.3 * reach, top + 0.8 * reach);
+        let v = [top - 0.010, top - 0.006, top - 0.002, 0.0, crest_a, crest_b, 0.0, top - 0.003, top - 0.007, top - 0.010];
+        let mut points: Vec<[f64; 2]> = (0..10).map(|i| [u(i), v[i as usize]]).collect();
+        points[3] = [0.5 * (points[2][0] + points[4][0]), 0.5 * (points[2][1] + points[4][1])];
+        points[6] = [0.5 * (points[5][0] + points[7][0]), 0.5 * (points[5][1] + points[7][1])];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+        let crest = Curve2::Spline { knots, points };
+        assert!(joint_turns(&crest).iter().all(|t| *t < 1e-9), "{:?}", joint_turns(&crest));
+        let mut pcs = vec![vec![crest.clone()]];
+        let moved = onto_form(&f, &label, domain, tol, &mut pcs);
+        let turns = joint_turns(&pcs[0][0]);
+        assert!(turns.iter().all(|t| *t < 1e-9), "{label:?}: the joints turn by {turns:?} degrees");
+        assert_eq!(moved, 6, "{label:?}: the two crest points, each with its joint's other two");
+        let (Curve2::Spline { points: before, .. }, Curve2::Spline { points: after, .. }) = (&crest, &pcs[0][0]) else { panic!() };
+        let by = [0.0, 0.0, -0.3 * reach, -0.3 * reach, -0.3 * reach, -0.8 * reach, -0.8 * reach, -0.8 * reach, 0.0, 0.0];
+        for ((p, q), by) in before.iter().zip(after).zip(by) {
+            assert_eq!(q[0], p[0], "{label:?}");
+            assert!((q[1] - (p[1] + by)).abs() < 1e-12 && q[1] <= top, "{label:?}: {p:?} to {q:?}");
+        }
+        assert_eq!([after[4][1], after[5][1]], [top, top], "{label:?}: the crest is put on the top");
+    }
+}
+
+#[test]
+fn a_joints_points_that_one_move_cannot_put_on_the_height_range_are_moved_alone() {
+    // A cylinder face over heights 1 to 2 at a tolerance of 0.5 (a reach of 0.5 along the height).
+    // Each pcurve has a joint group past one end whose points span more of the height than the
+    // range does: moved together by the farthest point's move, the point at its other side would
+    // leave the range at the opposite end. The point past the end is moved alone instead, and
+    // every control point, so the whole pcurve, stays on the range (the joint may turn).
+    let (tol, lo, hi) = (0.5, 1.0, 2.0);
+    let label = BSurface::Cylinder { frame: Frame { origin: [1.0, 2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 };
+    let domain = [[0.2, 1.0], [lo, hi]];
+    let (f, _) = crate::kernel::form::surface_within(&label, domain, tol).unwrap();
+    let ranges = solidcore_ops::label::surface_natural(&f);
+    assert!(matches!(ranges.get(1), Some(Natural::Range(a, b)) if *a == lo && *b == hi), "{ranges:?}");
+    let u = crate::kernel::form::param(0.5);
+    let pcurve = |knots: &[f64], v: &[f64]| Curve2::Spline { knots: knots.to_vec(), points: v.iter().map(|v| [u, *v]).collect() };
+    let cubic = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+    let quadratic = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0];
+    for (what, knots, v, at, end) in [
+        // the joint (2, 3, 4), point 4 past the top: together, point 2 would go to 0.75
+        ("a cubic past the top", &cubic[..], vec![1.0, 1.0, 1.125, 1.75, 2.375, 1.8, 1.5], 4, hi),
+        // its mirror past the bottom: together, point 2 would go to 2.25
+        ("a cubic past the bottom", &cubic[..], vec![2.0, 2.0, 1.875, 1.25, 0.625, 1.2, 1.5], 4, lo),
+        // two quadratic joints merged into the group 1 to 5, point 4 past the bottom: together,
+        // point 1 would go to 2.2
+        ("two quadratic pieces past the bottom", &quadratic[..], vec![1.5, 1.9, 1.6, 1.1, 0.7, 1.0, 1.4], 4, lo),
+    ] {
+        let mut pcs = vec![vec![pcurve(knots, &v)]];
+        let moved = onto_form(&f, &label, domain, tol, &mut pcs);
+        let Curve2::Spline { points, .. } = &pcs[0][0] else { panic!() };
+        assert!(points.iter().all(|p| lo <= p[1] && p[1] <= hi), "{what}: {points:?} leaves [{lo}, {hi}]");
+        assert_eq!(moved, 1, "{what}: only the point past the end");
+        let mut want = v.clone();
+        want[at] = end;
+        assert_eq!(points.iter().map(|p| p[1]).collect::<Vec<_>>(), want, "{what}");
+    }
+}
+
+#[test]
+fn a_pcurves_points_beside_a_joint_move_together() {
+    let groups = |knots: &[f64], count: usize| crate::assembly::joint_groups(knots, count);
+    // Three cubic pieces: each joint with the points either side of it.
+    let cubic = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+    assert_eq!(groups(&cubic, 10), [vec![0], vec![1], vec![2, 3, 4], vec![5, 6, 7], vec![8], vec![9]]);
+    // A cubic with single inner knots is smooth whatever its points: each alone.
+    assert_eq!(groups(&[0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0], 6), (0..6).map(|i| vec![i]).collect::<Vec<_>>());
+    // Two quadratic pieces share the joint's neighbours with the next: one group past the ends.
+    assert_eq!(groups(&[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0], 7), [vec![0], vec![1, 2, 3, 4, 5], vec![6]]);
+    // A line, and knots that do not fit the count: each alone.
+    assert_eq!(groups(&[0.0, 0.0, 1.0, 1.0], 2), [vec![0], vec![1]]);
+    assert_eq!(groups(&[0.0, 1.0], 4), (0..4).map(|i| vec![i]).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_pcurves_end_and_a_piece_past_the_height_a_form_ends_at_are_put_on_it() {
+    // One cubic piece whose end lies 0.4 of the height's reach past the top of the form (an edge's
+    // end fitted a few microns past its vertex): the end is put on the top. One whose last span
+    // lies past it, its end 0.4 and the point before 0.2 of the reach: a single piece has no joint
+    // to turn at, so each is put on the top on its own.
+    let tol = 1e-3;
+    for (label, per_height) in labels_along_their_height() {
+        let domain = [[0.2, 1.0], [1.0, 4.0]];
+        let (f, _) = crate::kernel::form::surface_within(&label, domain, tol).unwrap();
+        let top = 4.0;
+        let reach = tol * per_height;
+        let u = crate::kernel::form::param(0.5);
+        let cubic = |v: [f64; 4]| Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points: v.map(|v| [u, v]).to_vec() };
+        let end_past = cubic([3.0, 3.4, 3.8, top + 0.4 * reach]);
+        let span_past = cubic([3.0, 3.6, top + 0.2 * reach, top + 0.4 * reach]);
+        let mut pcs = vec![vec![end_past], vec![span_past]];
+        assert_eq!(onto_form(&f, &label, domain, tol, &mut pcs), 3, "{label:?}: the two ends and the point before one");
+        assert_eq!(pcs[0][0], cubic([3.0, 3.4, 3.8, top]), "{label:?}");
+        assert_eq!(pcs[1][0], cubic([3.0, 3.6, top, top]), "{label:?}");
+    }
+}
+
 /// A kernel making the missing pcurves as SMLib makes some: each a straight line in (u, v)
 /// between the true parameters of its edge's ends on the face's NURBS form, with no regard for
 /// the form's range (a cylinder face; the angle unwrapped to the turn the face's domain is on).
@@ -5809,4 +5987,19 @@ fn a_vertex_gap_the_stated_tolerance_covers_stays_covered_when_read_finer() {
     for (gap, uncertainty) in [(2.6e-4, 1e-3), (1.3e-4, 5e-4)] {
         assert!(!check(gap, uncertainty).is_valid(), "{gap} {uncertainty}");
     }
+}
+
+/// #21738: a closed shell written consistently but facing inward (the outer shell of a solid
+/// given through an ORIENTED_CLOSED_SHELL with orientation `.F.`) is an inside-out solid. It was
+/// read as it came; now its side is certified and it is turned outward.
+#[test]
+fn an_inside_out_outer_shell_is_read_facing_out() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [10.0, 20.0, 30.0], BoxStyle::default(), &mut |_, _| Vec::new());
+    let shell = closed_shell(&mut w, &faces);
+    let oriented = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"));
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cube',#{oriented})"));
+    let s = one_solid(&w.file(&[solid]));
+    faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
+    assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
 }

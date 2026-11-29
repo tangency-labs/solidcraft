@@ -276,6 +276,35 @@ fn zero_length_keeps_the_line_constrained() {
 }
 
 #[test]
+fn equal_circles_tangent_to_parallel_lines_keep_their_freedom() {
+    for length in [4.0, 40.0, 400.0, 4000.0] {
+        let mut sk = Sketch::new();
+        let start = sk.add_point(v(0.0, 0.0), None).unwrap();
+        let a = sk.add_line(v(0.0, 0.0), v(length, 0.0), Some(start), None, None).unwrap();
+        let b = sk.add_line(v(0.0, 10.0), v(length, 10.5), None, None, None).unwrap();
+        let c = sk.add_circle(v(length * 0.25, 5.0), 4.8, None, None).unwrap();
+        let d = sk.add_circle(v(length * 0.75, 5.3), 4.5, None, None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: start }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Parallel { a, b }, None).unwrap();
+        for circle in [c, d] {
+            for line in [a, b] {
+                sk.add_constraint(ConstraintKind::Tangent { a: circle, b: line }, None).unwrap();
+            }
+        }
+        let before = solve(&mut sk);
+        assert!(before.ok(), "{length} mm: {before:?}");
+        assert_eq!(before.dof, 7, "{length} mm before Equal");
+
+        let equal = sk.add_constraint(ConstraintKind::Equal { a: c, b: d }, None).unwrap();
+        let after = solve(&mut sk);
+        assert!(after.ok(), "{length} mm: {after:?}");
+        assert_eq!(after.dof, before.dof, "{length} mm after Equal");
+        assert_eq!(after.redundant, vec![equal], "{length} mm");
+        assert_eq!(determined_by(&sk, 6), vec![1, 2, 3, 4, 5], "{length} mm");
+    }
+}
+
+#[test]
 fn under_constrained_reports_dof() {
     let mut sk = Sketch::new();
     let l = sk.add_line(v(0.0, 0.0), v(10.0, 1.0), None, None, None).unwrap();

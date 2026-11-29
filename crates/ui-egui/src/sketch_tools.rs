@@ -1504,6 +1504,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         classic: false,
         arc_modes: false,
         rotatable: crate::sketch_dims::last_rectangle_rotatable(),
+        spline_degree: 3,
         preselected: false,
         finished: false,
         brush: Default::default(),
@@ -1804,11 +1805,12 @@ pub(crate) fn two_tangent_default_radius(app: &SolveApp, tool: &Tool) -> f64 {
 }
 
 /// The fewest distinct points a spline closed into a loop takes: 3 for a fit spline, and degree +
-/// 1 for a control spline (the engine's rule for a closed control spline).
-fn closed_loop_min_points(cmd: &str) -> Option<usize> {
-    match cmd {
+/// 1 for a control spline (the engine's rule for a closed control spline), which closes only at
+/// degree 3 to 9: Control Point Spline at degree 1 or 2 does not close (#12323).
+fn closed_loop_min_points(tool: &Tool) -> Option<usize> {
+    match tool.cmd {
         "sketch.spline.fit_point" => Some(3),
-        "sketch.spline.control_point" => Some(4),
+        "sketch.spline.control_point" if tool.spline_degree >= 3 => Some(usize::from(tool.spline_degree) + 1),
         "sketch.spline.control_point_5" => Some(6),
         _ => None,
     }
@@ -1816,7 +1818,7 @@ fn closed_loop_min_points(cmd: &str) -> Option<usize> {
 
 /// A click with an extra tool.
 pub fn periodic_start_snap(app: &SolveApp, tool: &Tool, proj: &Proj, pos: Pos2) -> Option<Vec2> {
-    let least = closed_loop_min_points(tool.cmd)?;
+    let least = closed_loop_min_points(tool)?;
     if tool.pts.len() < least || crate::drag_snap::suppressed() {
         return None;
     }
@@ -2019,7 +2021,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 // right-click finish and all previously saved splines stay natural.
                 // A stored click whose snap the Undo button took away goes as the place clicked.
                 let points: Vec<_> = tool.pts.iter().map(|p| arg(&crate::tools::standing(app, p))).collect();
-                let params = json!({"points": points, "periodic": true});
+                let mut params = json!({"points": points, "periodic": true});
+                if cmd == "sketch.spline.control_point" && tool.spline_degree != 3 {
+                    params["degree"] = json!(tool.spline_degree);
+                }
                 if app.run(cmd, params).is_ok() {
                     tool.pts.clear();
                     crate::sketch_dims::reset(tool);
@@ -2214,6 +2219,10 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
         ("sketch.slot.arc_center", [c, a, b, w]) => {
             let r = c.0.dist(a.0);
             json!({"center": xy(c.0), "start": xy(a.0), "end": xy(b.0), "width": slot_width(2.0 * (w.0.dist(c.0) - r).abs())})
+        }
+        // A degree other than the cubic comes from the palette's Degree row (#12323).
+        ("sketch.spline.control_point", pts) if pts.len() >= 2 && t.spline_degree != 3 => {
+            json!({"points": pts.iter().map(arg).collect::<Vec<_>>(), "degree": t.spline_degree})
         }
         ("sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5", pts) if pts.len() >= 2 => {
             json!({"points": pts.iter().map(arg).collect::<Vec<_>>()})
