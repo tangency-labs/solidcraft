@@ -495,6 +495,29 @@ mod tests {
         }
     }
 
+    /// The Assistant bridge (#23624) is for an external harness only: the chat's own agent can
+    /// never list, read, send to or stop an Assistant, its own or another tab's, so it cannot
+    /// prompt itself or another conversation. None is in `METHODS`, and none of the approval
+    /// spellings exists either.
+    #[test]
+    fn the_assistant_bridge_is_never_the_agents() {
+        for m in ["assistant.list", "assistant.read", "assistant.send", "assistant.stop"] {
+            assert!(!METHODS.contains(&m), "{m}");
+            for params in [json!({}), json!({"document": "x"}), json!({"prompt": "hello", "document": "x"})] {
+                assert!(matches!(request(m, &params, 0), Verdict::Refuse(e) if e.contains(m)), "{m} {params}");
+            }
+        }
+        for m in ["assistant.approve", "assistant.permission", "assistant.answer"] {
+            assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
+        }
+        // Nor as a step of an engine call: a batch or `engine.execute` runs commands only.
+        for m in ["assistant.send", "assistant.stop"] {
+            assert!(!matches!(exec(m, json!({"prompt": "x"})), Verdict::Run { .. }), "{m} as a command");
+            let batch = json!({"commands": [{"command": "solid.box"}, {"command": m, "params": {"prompt": "x"}}]});
+            assert!(!matches!(request("engine.batch", &batch, 0), Verdict::Run { .. }), "{m} in a batch");
+        }
+    }
+
     /// The spellings of `id` a client may send: other cases, surrounding whitespace (ASCII and
     /// Unicode), and both together. The engine runs each as `id`.
     fn spellings(id: &str) -> Vec<String> {

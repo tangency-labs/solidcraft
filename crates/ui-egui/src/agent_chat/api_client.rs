@@ -67,7 +67,17 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const TEST_TIMEOUT_S: u64 = 60;
 
 /// Tools the Assistant gate refuses, so the model must not be offered them.
-const HIDDEN_TOOLS: &[&str] = &["agent_cursor", "crash_reports", "documents", "preferences", "quit_app"];
+const HIDDEN_TOOLS: &[&str] = &[
+    "agent_cursor",
+    "assistant_list",
+    "assistant_read",
+    "assistant_send",
+    "assistant_stop",
+    "crash_reports",
+    "documents",
+    "preferences",
+    "quit_app",
+];
 
 /// Chat counter for OpenCode Go session IDs, next to the wall clock below.
 static GO_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
