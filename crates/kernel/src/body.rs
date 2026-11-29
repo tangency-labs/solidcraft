@@ -728,7 +728,10 @@ pub struct SeamExtremes {
 /// One seam's extremes from solidcore's report, judged at `tolerances` as solidcore judges the
 /// stations (each largest value at most its tolerance), for the angle and the curvature only;
 /// `None` when no station measured them.
-pub(crate) fn seam_extreme(seam: &solidcore_ops::continuity::SeamReport, tolerances: &solidcore_ops::continuity::ContinuityTolerances) -> Option<SeamExtreme> {
+pub(crate) fn seam_extreme(
+    seam: &solidcore_ops::continuity::SeamReport,
+    tolerances: &solidcore_ops::continuity::ContinuityTolerances,
+) -> Option<SeamExtreme> {
     let worst = |order: usize| seam.worst.get(order).and_then(|&i| seam.stations.get(i));
     let (angle, jump) = (worst(1)?, worst(2)?);
     Some(SeamExtreme {
