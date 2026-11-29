@@ -1,7 +1,10 @@
-//! Surfaces through curve networks: the Gordon surface of u-curves crossed by v-curves
-//! ([`gordon`]), as the kernel builds and certifies it (`solidcore::nurbs::gordon`). The curves
-//! are the record's ([`Curve`]), each over its natural range; ops checks the counts, converts,
-//! hands the kernel the model's zone tolerance and names its refusals.
+//! Surfaces through curve networks, each one face: the Gordon surface of u-curves crossed by
+//! v-curves ([`gordon`]), as the kernel builds and certifies it (`solidcore::nurbs::gordon`),
+//! and the boundary surface through curves in one or two directions ([`boundary_surface`]), the
+//! kernel's curve-network surface (`solidcore::nurbs::network`). The curves are the record's
+//! ([`Curve`]); a boundary curve may also be a curve through 3D points, a chain of a body's edges
+//! with the faces beside them, or a point. Ops checks the counts, converts, hands the kernel its
+//! tolerances and passes on its refusals.
 
 pub use solidcore::nurbs::network::sources::SourceRefusal;
 pub use solidcore::nurbs::network::{Continuity, CurveId, Family, Fitted, NetworkSurfaceRefusal};
@@ -89,6 +92,7 @@ macro_rules! refused {
         }
     };
 }
+
 /// Most curves in one direction of a boundary surface's network.
 pub const MAX_BOUNDARY_CURVES: usize = net::MAX_NETWORK_CURVES;
 
