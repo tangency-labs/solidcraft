@@ -268,6 +268,47 @@ fn saved_gpu_job_routes_before_dispatch_and_reaches_preflight_and_start_without_
 
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
+fn cpu_preflight_warns_about_fully_metallic_surfaces_without_added_lighting() {
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Plate","body_name":"Plate"})).unwrap();
+    s.execute(
+        "render.settings.set",
+        &json!({"name":"CPU","set":{"width":16,"height":16,"job":{"method":"cpu_raytrace","options":{"primary_samples":4}}}}),
+    )
+    .unwrap();
+    let named = json!({"setup":"CPU"});
+    assert!(s.execute("render.preflight", &named).unwrap().get("warnings").is_none());
+    s.execute("appearance.assign", &json!({"bodies":["Plate"],"color":"#b4b8bc","pbr":{"metallic":1,"roughness":0.3,"dielectric_ior":1.5}})).unwrap();
+    let checked = s.execute("render.preflight", &named).unwrap();
+    assert_eq!(
+        checked["warnings"],
+        json!(["Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections."])
+    );
+    for options in
+        [json!({"environment":{"color":[0.1,0.2,0.3],"intensity":1}}), json!({"lights":[{"direction":[0,0,1],"color":[1,1,1],"intensity":2}]})]
+    {
+        let runtime = json!({"integrator":"raytrace","settings":{"width":16,"height":16},"raytrace":options});
+        assert!(s.execute("render.preflight", &runtime).unwrap().get("warnings").is_none(), "{runtime}");
+    }
+    let faces = [[0.0, 34.0, 0.75], [50.0, 34.0, 0.75], [25.0, 0.0, 0.75], [25.0, 68.0, 0.75], [25.0, 34.0, 0.0], [25.0, 34.0, 1.5]];
+    let paint = |s: &mut Session, picks: &[[f64; 3]], metallic| {
+        s.execute(
+            "appearance.assign",
+            &json!({"body":"Plate","faces":picks,"color":"#b4b8bc","pbr":{"metallic":metallic,"roughness":0.3,"dielectric_ior":1.5}}),
+        )
+        .unwrap();
+    };
+    paint(&mut s, &faces[..5], 0);
+    assert_eq!(s.execute("render.preflight", &named).unwrap()["warnings"], checked["warnings"]);
+    paint(&mut s, &faces[5..], 0);
+    assert!(s.execute("render.preflight", &named).unwrap().get("warnings").is_none());
+    paint(&mut s, &faces[5..], 1);
+    assert_eq!(s.execute("render.preflight", &named).unwrap()["warnings"], checked["warnings"]);
+}
+
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
 fn saved_cpu_job_reopens_and_supplies_exact_options_and_one_exposure_to_check_and_start() {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":20,"width":15,"height":10})).unwrap();

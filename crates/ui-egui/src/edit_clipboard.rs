@@ -312,7 +312,7 @@ pub fn copy(app: &mut SolveApp) -> bool {
     if let Some(strokes) = crate::brush_3d::copy_strokes(app) {
         clear_clipboard(app);
         app.copied_ink = strokes;
-        let text = app.tr("sketch.brush_3d.clipboard").into();
+        let text = tr!(app, "sketch.brush_3d.clipboard").into();
         leave_text(app, text);
         return true;
     }
