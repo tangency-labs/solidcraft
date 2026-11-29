@@ -44,6 +44,9 @@ const MAX_EMBEDDED_TOTAL_BYTES: usize = 256 << 20;
 const EMBED_SCHEME: &str = "kicad-embed://";
 const MAX_OUTLINE_SEGMENTS: usize = 500_000;
 const MAX_OUTLINE_POINTS: usize = 500_000;
+// Bound the containment pass independently of tessellation density. Panels with mouse-bite holes put thousands of
+// small circles on Edge.Cuts, so the cap is generous; a bounding-box test keeps the pairwise pass cheap.
+const MAX_OUTLINE_LOOPS: usize = 20_000;
 const MAX_MODEL_VERTICES: usize = 5_000_000;
 const MAX_MODEL_TRIANGLES: usize = 5_000_000;
 const MAX_NUMBER: f64 = 1.0e9;
@@ -623,10 +626,17 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
             _ => {}
         }
     }
-    if segments.len() > MAX_OUTLINE_SEGMENTS {
-        return Err(IoError::Invalid(format!("KiCad board has more than {MAX_OUTLINE_SEGMENTS} Edge.Cuts segments")));
+    let mut outline_points = 0usize;
+    for segment in &segments {
+        outline_points = outline_points.saturating_add(segment.polyline(CURVE_TOLERANCE.min(1e-3)).len());
+        if outline_points > MAX_OUTLINE_SEGMENTS {
+            return Err(IoError::Invalid(format!("KiCad board exceeds {MAX_OUTLINE_SEGMENTS} Edge.Cuts polyline points")));
+        }
     }
     board.outline_profiles = join_outline_segments(segments, &mut board.warnings);
+    if board.outline_profiles.len() > MAX_OUTLINE_LOOPS {
+        return Err(IoError::Invalid(format!("KiCad board exceeds {MAX_OUTLINE_LOOPS} Edge.Cuts loops")));
+    }
     board.outlines = board.outline_profiles.iter().map(|l| l.polyline(CURVE_TOLERANCE).iter().map(|p| [p.x, p.y]).collect()).collect();
     // Drilled holes are cut from the substrate.
     board.drills = board_drills(&board);
@@ -1551,7 +1561,33 @@ fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<L
                     profile[i] = Seg2::Line { a, b: profile[next].start() };
                 }
             }
-            contours.push(Loop2 { segs: profile });
+            // Arc endpoints stay on their original circles. Bridge even sub-tolerance
+            // arc-to-arc gaps explicitly, including the final joint.
+            let mut joined = Vec::with_capacity(profile.len() * 2);
+            for (i, segment) in profile.iter().enumerate() {
+                joined.push(*segment);
+                let end = segment.end();
+                let start = profile[(i + 1) % profile.len()].start();
+                // A full circle is intrinsically closed; its trigonometric seam
+                // differs only by roundoff and must remain a single cylinder.
+                let circle = matches!(profile.as_slice(), [Seg2::Arc { sweep, .. }] if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-9);
+                // Pieces that meet up to rounding (arc ends come from trigonometry) need no bridge.
+                if end.dist(start) > 1e-9 && !circle {
+                    joined.push(Seg2::Line { a: end, b: start });
+                }
+            }
+            let supported = profile.len() >= 3
+                || (profile.len() == 2 && profile.iter().any(|s| matches!(s, Seg2::Arc { .. })))
+                || matches!(profile.as_slice(), [Seg2::Arc { sweep, .. }] if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-9);
+            let outline = Loop2 { segs: joined };
+            // A millionth of the joining-distance square rejects zero-area debris
+            // without discarding ordinary small features.
+            let area = outline.signed_area().abs();
+            if supported && area.is_finite() && area > OUTLINE_JOIN_DISTANCE.powi(2) * 1e-6 {
+                contours.push(outline);
+            } else {
+                warnings.push("skipped a degenerate Edge.Cuts contour".into());
+            }
         } else if !contour.is_empty() {
             warnings.push("skipped an open Edge.Cuts contour".into());
         }
@@ -2400,7 +2436,18 @@ fn regions_from_loops(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>) -> Vec<R
 /// cut as a notch (it is then kept as a hole).
 fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, notes: &mut Vec<String>) -> Vec<Region2> {
     let areas: Vec<f64> = loops.iter().map(|l| l.signed_area().abs()).collect();
-    let samples: Vec<Vec2> = loops.iter().map(loop_sample).collect();
+    let polylines: Vec<_> = loops.iter().map(|l| l.polyline(1e-3)).collect();
+    let samples: Vec<Vec2> = polylines.iter().map(loop_sample_cached).collect();
+    // Each loop's box: a sample outside it can't be inside the loop, so most pairs skip the polygon test.
+    let boxes: Vec<(Vec2, Vec2)> = polylines
+        .iter()
+        .map(|poly| {
+            poly.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |(lo, hi), p| {
+                (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)))
+            })
+        })
+        .collect();
+    let in_box = |j: usize, p: Vec2| boxes.get(j).is_some_and(|(lo, hi)| p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y);
     let mut parents: Vec<Option<usize>> = vec![None; loops.len()];
     for i in 0..loops.len() {
         let mut best: Option<usize> = None;
@@ -2408,7 +2455,7 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
             if i == j || areas[j] <= areas[i] + 1e-9 {
                 continue;
             }
-            if loops[j].contains(samples[i]) && best.is_none_or(|b| areas[j] < areas[b]) {
+            if in_box(j, samples[i]) && polylines[j].contains(samples[i]) && best.is_none_or(|b| areas[j] < areas[b]) {
                 best = Some(j);
             }
         }
@@ -2584,17 +2631,22 @@ fn slot_loop(center: Vec2, width: f64, height: f64, angle: f64) -> Loop2 {
     Loop2::polygon(&pts)
 }
 
-fn loop_sample(loop_: &Loop2) -> Vec2 {
-    let c = loop_.centroid();
-    if loop_.contains(c) {
+fn loop_sample_cached(poly: &solidcraft_geom::Ring<Vec2>) -> Vec2 {
+    let (mut area, mut moment) = (0.0, Vec2::ZERO);
+    for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)).take(poly.len()) {
+        let cross = a.cross(*b);
+        area += cross;
+        moment += (*a + *b) * cross;
+    }
+    let c = if area.abs() < 1e-15 { poly.first().copied().unwrap_or_default() } else { moment / (3.0 * area) };
+    if poly.contains(c) {
         return c;
     }
-    let poly = loop_.polyline(1e-3);
     for i in 0..poly.len() {
         let (Some(a), Some(b)) = (poly.get(i), poly.get((i + 1) % poly.len())) else { continue };
         let m = (*a + *b) * 0.5;
         let p = m + (c - m) * 1e-3;
-        if loop_.contains(p) {
+        if poly.contains(p) {
             return p;
         }
     }

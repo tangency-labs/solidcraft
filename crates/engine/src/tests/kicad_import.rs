@@ -514,3 +514,39 @@ fn an_edge_cut_rounded_corner_has_a_cylindrical_wall() {
     assert!((cylinders[0].1.vec().z.abs() - 1.0).abs() < 1e-6);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn back_and_rotated_footprint_edge_arcs_keep_exact_wall_positions() {
+    let path = board_file("footprint-edge-arcs", 1.6);
+    // KiCad stores back-side children already mirrored. Rotation by 90 degrees
+    // sends local (3, 0) to board (0, -3), before the Y-up conversion.
+    std::fs::write(
+        &path,
+        r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+      (footprint "back" (layer "B.Cu") (at 10 10)
+        (fp_circle (center -3 0) (end -1 0) (layer "Edge.Cuts")))
+      (footprint "back-arcs" (layer "B.Cu") (at 20 10)
+        (fp_arc (start -5 0) (mid -3 -2) (end -1 0) (layer "Edge.Cuts"))
+        (fp_arc (start -1 0) (mid -3 2) (end -5 0) (layer "Edge.Cuts")))
+      (footprint "rotated" (layer "F.Cu") (at 30 10 90)
+        (fp_arc (start 1 0) (mid 3 -2) (end 5 0) (layer "Edge.Cuts"))
+        (fp_arc (start 5 0) (mid 3 2) (end 1 0) (layer "Edge.Cuts")))))"#,
+    )
+    .unwrap();
+    let mut s = Session::default();
+    let result = run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "copper": "none", "silkscreen": false}));
+    assert_eq!(result["board_solid"], json!(true), "{result}");
+    let world = s.world_state().unwrap();
+    let body = &world.bodies.iter().find(|b| b.name == "board").unwrap().body;
+    let cylinders: Vec<_> = (0..body.face_count())
+        .filter_map(|i| match solidcraft_kernel::face_surface(body, i) {
+            Some(solidcraft_kernel::FaceSurface::Cylinder { origin, radius, .. }) => Some((origin, radius)),
+            _ => None,
+        })
+        .collect();
+    for (x, y) in [(7.0, -10.0), (17.0, -10.0), (30.0, -7.0)] {
+        assert!(cylinders.iter().any(|(p, r)| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6 && (r - 2.0).abs() < 1e-6), "{cylinders:?}");
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
