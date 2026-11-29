@@ -34,6 +34,7 @@ mod export;
 pub mod gate;
 mod markdown;
 mod markdown_view;
+pub(crate) mod overview;
 mod panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod paste;
@@ -43,6 +44,7 @@ mod process;
 mod select_all;
 pub mod settings;
 pub mod summary;
+pub(crate) mod tab_status;
 mod times;
 
 use std::collections::{HashMap, HashSet};
@@ -65,6 +67,7 @@ pub(crate) use panel::prepare_shared;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use panel::request_export;
 pub(crate) use panel::request_new_chat;
+pub use panel::reveal;
 pub(crate) use panel::shared_content;
 pub use panel::show;
 pub use panel::tip as panel_tip;
@@ -584,6 +587,9 @@ pub struct AgentChat {
     ended: Option<String>,
     /// New chat while a message ran: its late end is not reported.
     discard_end: bool,
+    /// A turn ended normally and nobody has looked since: the tab's Done mark ([`tab_status`]). Cleared
+    /// by showing the tab, opening the panel on it, a new turn, New chat and disconnecting.
+    pub(crate) unread_done: bool,
     /// The mode to put back when the fresh session is ready.
     restore_mode: Option<String>,
     /// New chat is waiting for the user's yes (a message is running or queued).
@@ -792,6 +798,7 @@ impl AgentChat {
 
     pub(crate) fn disconnect_document(&mut self, session: &mut solidcraft_engine::Session, wait: bool) {
         finish_turn(self, session);
+        self.unread_done = false;
         self.clear_config();
         self.stop_backend(wait);
         if self.state.is_some() {
@@ -1236,6 +1243,11 @@ impl AgentChat {
                 if std::mem::take(&mut self.discard_end) {
                     return Some(Outcome::TurnEnd);
                 }
+                // A normal end, not Stop, a sign-in request or an error. `poll` clears this at once
+                // for the shown tab while its panel is open; any other tab keeps it until seen.
+                if !self.stopped && !matches!(reason.as_str(), "cancelled" | "error" | "auth") {
+                    self.unread_done = true;
+                }
                 // A turn the agent could not finish (the provider's usage limit, or any other
                 // error) keeps its task: the user can continue it when the agent can work again.
                 if reason == "error" {
@@ -1361,8 +1373,9 @@ pub(crate) fn assistant_mark(app: &SolveApp) -> AssistantMark {
     if mark == AssistantMark::Ready && chat.without_design() { AssistantMark::NoDesign } else { mark }
 }
 
-pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
-    let state = match mark {
+/// The mark in words: the button's tooltip names it, the overview lists it for the shown tab.
+pub(crate) fn assistant_state_text(mark: AssistantMark) -> String {
+    match mark {
         AssistantMark::Quiet => tr("ui.agent_chat_state_off").to_string(),
         AssistantMark::Ready => tr("ui.agent_chat_state_ready").to_string(),
         AssistantMark::Busy => tr("ui.agent_chat_state_busy").to_string(),
@@ -1370,7 +1383,11 @@ pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
         AssistantMark::Stopped => tr("ui.agent_chat_state_exited").to_string(),
         AssistantMark::Waiting(count) => trf("ui.assistant_waiting", &[("count", &count.to_string())]),
         AssistantMark::NoDesign => tr("ui.agent_chat_state_no_design").to_string(),
-    };
+    }
+}
+
+pub(crate) fn assistant_tip(app: &SolveApp, mark: AssistantMark) -> String {
+    let state = assistant_state_text(mark);
     let name = match crate::keymap::display_for(app, "ui.assistant") {
         Some(key) => format!("{} ({key})", tr("ui.assistant")),
         None => tr("ui.assistant").to_string(),
@@ -2337,6 +2354,7 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.unfinished = None;
     chat.steering = false;
     chat.stopped = false;
+    chat.unread_done = false;
     chat.ended = None;
     chat.seen = None;
     chat.seen_design = None;
@@ -2481,6 +2499,7 @@ fn start_turn_with_on(
     chat.unfinished = None;
     chat.state = Some(State::Busy);
     chat.stopped = false;
+    chat.unread_done = false;
     chat.steering = false;
     chat.ended = None;
     if let Some(b) = chat.backend.as_mut() {
@@ -3480,6 +3499,10 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
                 start_turn(app, text, image, at, files);
             }
         }
+    }
+    // Looking at the panel is seeing a turn's end, however long ago it came (or just now).
+    if app.agent_chat.open {
+        app.agent_chat.unread_done = false;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

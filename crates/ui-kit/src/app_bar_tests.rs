@@ -131,6 +131,32 @@ fn app_bar_layout_background_is_quiet_but_assistant_and_focus_keep_full_ink() {
     );
 }
 
+/// The count on the Assistant button is a pill of the busy colour, and a finished turn nobody has
+/// seen is a smaller dot of the finished colour; the button keeps its square slot for both.
+#[test]
+fn the_assistant_button_marks_working_counts_and_unread_finishes() {
+    let t = Tokens::get();
+    let ctx = crate::test_support::context();
+    let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(ITEM_HEIGHT, ITEM_HEIGHT));
+    let render = |state| {
+        crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+            let response = ui.interact(rect, egui::Id::unique("assistant_marks"), Sense::hover());
+            paint_control(ui, rect, Control::Assistant { state, open: false }, &response, 1.0);
+        })
+    };
+    let count = render(crate::AssistantEntryState::BusyCount(2));
+    assert!(
+        count.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.agent_busy)),
+        "a pill on the busy colour carries the count"
+    );
+    let unread = render(crate::AssistantEntryState::UnreadDone);
+    assert!(unread.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 3.0 && c.fill == t.agent_ok)));
+    assert!(!unread.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == 4.0 && c.fill == t.agent_ok)));
+    let size = |state| control_size(&ctx, Control::Assistant { state, open: false });
+    assert_eq!(size(crate::AssistantEntryState::BusyCount(12)), size(crate::AssistantEntryState::Quiet));
+    assert_eq!(size(crate::AssistantEntryState::UnreadDone), size(crate::AssistantEntryState::Quiet));
+}
+
 #[test]
 fn app_bar_focus_ring_uses_the_background_geometry_and_theme_accent() {
     let ctx = crate::test_support::context();
@@ -1184,6 +1210,8 @@ struct TabsRig {
     name: &'static str,
     /// The first design has unsaved changes.
     dirty: bool,
+    /// The first design's Assistant status dot.
+    agent: Option<TabAgentStatus>,
     detached: bool,
     clear: bool,
     layout: Option<(usize, usize)>,
@@ -1224,6 +1252,7 @@ impl TabsRig {
             single_view: false,
             name: "One",
             dirty: false,
+            agent: None,
             detached: false,
             clear: false,
             layout: None,
@@ -1254,8 +1283,17 @@ impl TabsRig {
             focused: true,
             ..Default::default()
         };
-        let tab =
-            |name: &'static str| DocTab { name, list_name: name, dirty: false, place: "Not saved yet", security: None, views: &[], collapsed: false };
+        let tab = |name: &'static str| DocTab {
+            name,
+            list_name: name,
+            dirty: false,
+            place: "Not saved yet",
+            security: None,
+            views: &[],
+            collapsed: false,
+            agent: None,
+            agent_tip: "",
+        };
         let mut views = VIEWS;
         for (view, compass) in views.iter_mut().zip(self.compass) {
             view.compass = compass;
@@ -1272,7 +1310,7 @@ impl TabsRig {
         } else {
             &[]
         };
-        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, ..tab(self.name) };
+        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, agent: self.agent, ..tab(self.name) };
         let mut layout = self.layout.map(|(visible, window_count)| layout_test_data(visible, window_count));
         if self.layout_details
             && let Some(data) = &mut layout
@@ -1818,6 +1856,91 @@ fn shown_text(output: &egui::FullOutput, text: &str) -> Option<String> {
     let mut found = None;
     output.shapes.iter().for_each(|clipped| find(&clipped.shape, text, &mut found));
     found
+}
+
+/// The left edge of the text a frame drew that starts with `prefix`.
+fn text_left(output: &egui::FullOutput, prefix: &str) -> Option<f32> {
+    fn find(shape: &egui::Shape, prefix: &str, found: &mut Option<f32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, prefix, found)),
+            egui::Shape::Text(shape) if shape.galley.job.text.starts_with(prefix) => *found = Some(shape.pos.x),
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, prefix, &mut found));
+    found
+}
+
+/// The centre of the filled circle of this `radius` and `fill` a frame drew.
+fn circle_at(output: &egui::FullOutput, radius: f32, fill: egui::Color32) -> Option<Pos2> {
+    fn find(shape: &egui::Shape, radius: f32, fill: egui::Color32, found: &mut Option<Pos2>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, radius, fill, found)),
+            egui::Shape::Circle(circle) if circle.radius == radius && circle.fill == fill => *found = Some(circle.center),
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, radius, fill, &mut found));
+    found
+}
+
+#[test]
+fn the_agent_slot_is_only_taken_with_a_status() {
+    let tab = DocTab { name: "A", ..Default::default() };
+    assert_eq!(lead_width(&tab), 0.0);
+    assert_eq!(lead_width(&DocTab { dirty: true, ..tab }), 14.0);
+    assert_eq!(lead_width(&DocTab { agent: Some(TabAgentStatus::Working), ..tab }), AGENT_SLOT);
+    assert_eq!(lead_width(&DocTab { dirty: true, agent: Some(TabAgentStatus::Done), ..tab }), 14.0 + AGENT_SLOT);
+}
+
+/// The Assistant's dot comes before the name in each tab layout, with or without the unsaved dot:
+/// the name, the tab's hit rect and everything after it move by exactly the dot's slot, and the
+/// dot sits between the tab's edge and the name.
+#[test]
+fn an_agent_dot_takes_its_slot_before_the_name_in_every_tab_layout() {
+    let t = Tokens::get();
+    for (views, layout) in [(None, "plain"), (Some(true), "pill"), (Some(false), "switcher")] {
+        for dirty in [false, true] {
+            let case = format!("{layout}, dirty {dirty}");
+            let mut rig = TabsRig::with(views);
+            rig.name = "Bracket";
+            rig.dirty = dirty;
+            rig.frame(Vec::new());
+            let (_, bare) = rig.frame_output(Vec::new());
+            let handles = ["t:tab:0", "t:view:0", "t:switcher", "t:close:0"];
+            let before: Vec<_> = handles.map(solidcraft_ui_registry::rect_of).to_vec();
+            let name_before = text_left(&bare, "Bracket").unwrap_or_else(|| panic!("{case}: the name is drawn"));
+            assert!(circle_at(&bare, AGENT_DOT_RADIUS, t.agent_ok).is_none(), "{case}: no dot without a status");
+            rig.agent = Some(TabAgentStatus::Done);
+            rig.frame(Vec::new());
+            let (_, lit) = rig.frame_output(Vec::new());
+            let name_after = text_left(&lit, "Bracket").unwrap_or_else(|| panic!("{case}: the name is drawn"));
+            assert!((name_after - name_before - AGENT_SLOT).abs() < 0.01, "{case}: the name moves by the dot's slot: {name_before} -> {name_after}");
+            let hit = solidcraft_ui_registry::rect_of("t:tab:0").unwrap_or_else(|| panic!("{case}: the tab is drawn"));
+            let hit_before = before[0].unwrap_or_else(|| panic!("{case}: the tab was drawn"));
+            assert!((hit.left() - hit_before.left()).abs() < 0.01, "{case}: the tab starts where it did");
+            assert!(
+                (hit.width() - hit_before.width() - AGENT_SLOT).abs() < 0.01,
+                "{case}: the hit rect grows by the slot: {hit_before:?} -> {hit:?}"
+            );
+            for (name, was) in handles.iter().zip(&before).skip(1) {
+                if let (Some(was), Some(now)) = (was, solidcraft_ui_registry::rect_of(name)) {
+                    assert!((now.left() - was.left() - AGENT_SLOT).abs() < 0.01, "{case}: {name} moves by the slot: {was:?} -> {now:?}");
+                }
+            }
+            let dot = circle_at(&lit, AGENT_DOT_RADIUS, t.agent_ok).unwrap_or_else(|| panic!("{case}: the dot is drawn"));
+            let first = if layout == "plain" { 10.0 } else { 13.0 };
+            assert!((dot.x - hit.left() - first - AGENT_DOT_RADIUS).abs() < 0.01, "{case}: the dot starts the tab: {dot:?} in {hit:?}");
+            assert!((dot.y - hit.center().y).abs() < 0.5, "{case}: the dot is centred on the tab: {dot:?} in {hit:?}");
+            assert!(dot.x + AGENT_DOT_RADIUS < name_after, "{case}: the dot is before the name");
+            if dirty && layout != "plain" {
+                let unsaved = circle_at(&lit, 3.5, t.warning).unwrap_or_else(|| panic!("{case}: the unsaved dot is drawn"));
+                assert!(unsaved.x - 3.5 >= dot.x + AGENT_DOT_RADIUS && unsaved.x + 3.5 <= name_after, "{case}: both dots fit before the name");
+            }
+        }
+    }
 }
 
 /// A design's name that fits its tab shows whole; one cut to the tab's room ends in "…" rather
