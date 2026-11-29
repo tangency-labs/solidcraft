@@ -1033,6 +1033,29 @@ fn dragging_an_occurrence_row_onto_the_top_of_a_sibling_reorders_them() {
     assert!(h.app.session.doc.occurrences.iter().all(|o| o.parent == 0), "none moved into another");
 }
 
+#[test]
+fn dragging_selected_occurrence_rows_onto_the_top_of_a_sibling_reorders_them_together() {
+    let mut h = Harness::new();
+    let mut placed = Vec::new();
+    for name in ["A", "B", "C", "D"] {
+        placed.push(h.app.run("component.create", json!({"name":name})).unwrap()["occurrence"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+    }
+    let [a, b, c, d] = [placed[0], placed[1], placed[2], placed[3]];
+    h.app.run("select.set", json!({"items": [Sel::Occurrence { path: vec![b] }, Sel::Occurrence { path: vec![d] }]})).unwrap();
+    h.frames(3);
+
+    let row = |id: u64| crate::scenario::handle_at(&format!("row:occurrence:{id}")).unwrap();
+    let (from, to) = (row(d), row(a));
+    assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
+    h.frames(3);
+
+    let expected = [b, d, a, c].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).to_vec();
+    assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&expected), "both selected rows move before A");
+    assert!(row(b).y < row(d).y && row(d).y < row(a).y && row(a).y < row(c).y, "the selected rows keep their relative order");
+    assert!(h.app.session.doc.occurrences.iter().all(|o| o.parent == 0), "none moved into another");
+}
+
 /// #10218: the design's Sketches folder offers Move Sketches to the Part They're On for its
 /// sketches; the one drawn on the part's face goes to the part, the one on XY stays, and the
 /// status bar says so.

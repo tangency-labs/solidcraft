@@ -2390,11 +2390,19 @@ fn occurrence_rows_inner(
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
             (Zone::Before, Some((parent, dragged))) => {
-                let mut order: Vec<u64> =
-                    app.session.doc.occurrences.iter().filter(|o| o.parent == parent && o.id != dragged).map(|o| o.id).collect();
+                let mut order: Vec<u64> = app.session.doc.occurrences.iter().filter(|o| o.parent == parent).map(|o| o.id).collect();
                 app.session.doc.sort_placements(parent, &mut order);
+                let mut moving = Vec::with_capacity(dragged.len());
+                order.retain(|id| {
+                    if dragged.contains(id) {
+                        moving.push(*id);
+                        false
+                    } else {
+                        true
+                    }
+                });
                 let at = order.iter().position(|o| *o == placement.occurrence).unwrap_or(order.len());
-                order.insert(at, dragged);
+                order.splice(at..at, moving);
                 acts.drop_from(source, DropAction::OccurrenceOrder { parent, order });
             }
             (Zone::Into, _) => acts.drop_from(source, DropAction::Reparent { paths: d.paths.clone(), parent: component, parent_path: path.to_vec() }),
@@ -4011,13 +4019,17 @@ fn occurrence_can_land(app: &SolveApp, d: &PlacementDrag, parent: u64) -> bool {
     moving
 }
 
-/// For a single placement dropped before a sibling, the shared parent and the placement to reorder.
-fn occurrence_sibling(app: &SolveApp, d: &PlacementDrag, target: u64) -> Option<(u64, u64)> {
-    let [path] = d.paths.as_slice() else { return None };
-    let dragged = path.last().copied().filter(|o| *o != target)?;
+/// For placements dropped before a sibling, their shared parent and occurrence ids to reorder.
+fn occurrence_sibling(app: &SolveApp, d: &PlacementDrag, target: u64) -> Option<(u64, Vec<u64>)> {
     let occurrences = &app.session.doc.occurrences;
-    let parent = occurrences.iter().find(|o| o.id == dragged)?.parent;
-    occurrences.iter().any(|o| o.id == target && o.parent == parent).then_some((parent, dragged))
+    let parent = occurrences.iter().find(|o| o.id == target)?.parent;
+    let mut dragged = Vec::with_capacity(d.paths.len());
+    for path in &d.paths {
+        let id = path.last().copied().filter(|id| *id != target && !dragged.contains(id))?;
+        occurrences.iter().find(|o| o.id == id && o.parent == parent)?;
+        dragged.push(id);
+    }
+    (!dragged.is_empty()).then_some((parent, dragged))
 }
 
 /// A drop, applied after the tree is drawn.
