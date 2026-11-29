@@ -1087,7 +1087,7 @@ fn pass(
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     if !p.section.chamfer() {
-        return pass_kept(k, b, p, stopped, &[], &mut None);
+        return pass_kept(k, b, p, stopped, &[], &mut None, &mut Vec::new());
     }
     // (#13710) a chamfer chain whose setbacks are proved to cross is built as today's
     // chamfer of offsets, and logged for the caller's warning: the pass again on the body put
@@ -1095,17 +1095,19 @@ fn pass(
     // pass's.
     let mut kept: Vec<EdgeId> = Vec::new();
     loop {
-        let (done, crossed) = b.with_rollback(
+        let (done, crossed, routing) = b.with_rollback(
             |b| {
                 let mut crossed = None;
-                let done = pass_kept(k, b, p.clone(), stopped, &kept, &mut crossed)?;
-                Ok((done, crossed))
+                let mut routing = Vec::new();
+                let done = pass_kept(k, b, p.clone(), stopped, &kept, &mut crossed, &mut routing)?;
+                Ok((done, crossed, routing))
             },
-            |r| !matches!(r, Ok((Err(_), Some(_)))),
+            |r| !matches!(r, Ok((Err(_), Some(_), _))),
         )?;
         let Some(at) = crossed.filter(|_| done.is_err()) else {
             if let (true, Some(log)) = (done.is_ok(), k.setbacks_cross_log.as_mut()) {
                 log.extend(kept.iter().map(|&e| (e, SetbacksKept::Cross)));
+                log.extend(routing);
             }
             return Ok(done);
         };
@@ -1154,6 +1156,7 @@ fn pass_kept(
     stopped: &mut Stopped,
     kept: &[EdgeId],
     crossed: &mut Option<CrossedAt>,
+    routing_kept: &mut Vec<(EdgeId, SetbacksKept)>,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     let before = face_set(b);
     let mut fit_edge = None;
@@ -1173,6 +1176,8 @@ fn pass_kept(
             ChamferCorner::Facet => solidcore::blend::blend_corner::BlendChamferCorner::Facet,
         });
         let prepared = prepare(k, &mut s, p.edges, p.section, p.laws, kept);
+        // the chains the routing kept up front, for the warning when the pass builds
+        routing_kept.extend_from_slice(s.setbacks_kept());
         let prepared_ok = prepared.is_ok();
         // a set-back vertex is no Ball: its corner is the one the setback is set on
         if !p.section.chamfer() {

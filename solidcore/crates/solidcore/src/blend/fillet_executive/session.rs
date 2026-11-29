@@ -426,6 +426,12 @@ struct SessionObjects<'target> {
     /// face beside a blended edge closing to a point
     /// ([`crate::blend::fillet_corner::p3::face_closes_to_a_point`]).
     narrowing_vertex: Option<crate::math::Point3>,
+    /// Not upstream (#13710): the chamfer chains of two distances the routing kept as today's
+    /// offsets up front, each by one of its edges, with why.
+    setbacks_kept: Vec<(
+        EdgeId,
+        crate::surface::procedural_blend::chamfer::SetbacksKept,
+    )>,
     /// The fork's `m_vSetBackVertices` (`AddSetBackVertex`; WR-697, 79d4763): the
     /// vertices the caller sets back, where no Ball is built.
     set_back_vertices: Vec<VertexId>,
@@ -1911,6 +1917,7 @@ impl<'target> FilletSession<'target> {
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
                 narrowing_vertex: None,
+                setbacks_kept: Vec::new(),
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),

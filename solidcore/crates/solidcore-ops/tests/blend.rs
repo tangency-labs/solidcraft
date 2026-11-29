@@ -27,6 +27,7 @@ use solidcore::kernel::Kernel;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 use solidcore::surface::ball_patch::{BallPatch, ON_SPHERE_REL_TOL};
+use solidcore::surface::procedural_blend::chamfer::SetbacksKept;
 use solidcore::surface::procedural_blend::{BlendRef, ProceduralBlend};
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::api_files::write_brep_to_file;
@@ -3774,6 +3775,61 @@ fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
     assert!(between(-bx.min().y, 0), "{} {ends:?}", bx.min().y);
     assert!(between(bx.max().x, 1), "{} {ends:?}", bx.max().x);
     assert!(between(bx.min().x, 2), "{} {ends:?}", bx.min().x);
+}
+
+/// The kernel case `14283-chamfer-tangent-bore-edges` (#13710): a chamfer of 1 by 1 on the two
+/// curves where a bore of radius 25 meets a revolved cut, which end where the two faces are
+/// tangent (the corner's `check_nx1_degeneracy`: the side faces' normals parallel at the
+/// vertex, where a chamfer runs out). Setbacks held at every station do not run out there
+/// (their feet stay 2 apart at the vertex), so the chain stays today's chamfer of offsets,
+/// with the warning that says so, and builds its analytic volume: the body's 741105.5166023
+/// less the two offsets' wedges, 272.7938832, to the case's 0.03.
+#[test]
+fn a_chamfer_chain_ending_where_its_faces_are_tangent_keeps_its_offsets_and_says_so() {
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "14283-chamfer-tangent-bore-edges.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b12"].clone()).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let curves = [
+        nearest_edge(
+            &b,
+            [-8.920266366476916, 23.353199686113832, 42.23357370337894],
+        ),
+        nearest_edge(
+            &b,
+            [-8.920266239232022, -23.353199910526428, 42.23357404687319],
+        ),
+    ];
+    assert_ne!(curves[0], curves[1]);
+    let made = blend(
+        &b,
+        Blend::Chamfer,
+        &curves,
+        &[1.0, 1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(made
+        .setbacks_kept
+        .iter()
+        .any(|&(_, why)| why == SetbacksKept::DegenerateEnd));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let v = volume(&b);
+    assert!(
+        (v - (741_105.516_602_3 - 272.793_883_2)).abs() < 0.03,
+        "{v}"
+    );
 }
 
 #[test]

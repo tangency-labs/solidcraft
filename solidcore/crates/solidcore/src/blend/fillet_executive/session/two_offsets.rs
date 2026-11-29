@@ -175,6 +175,47 @@ fn support_class(k: &Kernel, b: &crate::Brep, u: EdgeuseId) -> Result<SupportCla
     })
 }
 
+/// Whether edge `id` (its blendable edge use and that one's radial, `uses`) ends, at a vertex
+/// no other edge of `edges` reaches, at a degenerate corner (#13710): the corner code's
+/// `check_nx1_degeneracy` there, for the edge use of `uses` that starts at the vertex. A
+/// closed edge has no end.
+///
+/// # Errors
+///
+/// Those of the topology queries and of `check_nx1_degeneracy`.
+fn ends_at_degenerate_corner(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    uses: [EdgeuseId; 2],
+    edges: &[EdgeId],
+) -> Result<bool> {
+    if edge::is_closed(b, id)? {
+        return Ok(false);
+    }
+    for vertex in edge::vertices(b, id, None)?.into_iter().flatten() {
+        let mut shared = false;
+        for &other in edges {
+            if other != id && edge::vertices(b, other, None)?.contains(&Some(vertex)) {
+                shared = true;
+            }
+        }
+        if shared {
+            continue;
+        }
+        for u in uses {
+            let starts = match eu1::vertexuse(b, u)? {
+                Some(vu) => b.vertexuse(vu)?.vertex == Some(vertex),
+                None => false,
+            };
+            if starts && crate::blend::fillet_corner::p1::check_nx1_degeneracy(k, b, vertex, u)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether an edge between supports of classes `a` and `b` is in setbacks' exact class:
 /// each support's section by the plane square to the edge a straight line through the edge
 /// point, at one wedge all along, where one pair of offsets of a ball meets the supports at
@@ -609,6 +650,18 @@ impl FilletSession<'_> {
         self.prepare_chamfers_kept(k, edges, sizes, along, &[])
     }
 
+    /// The chamfer chains of two distances [`Self::prepare_chamfers_kept`] kept as today's
+    /// offsets up front (#13710), each by one of its edges, with why: for the caller's warning.
+    #[must_use]
+    pub fn setbacks_kept(
+        &self,
+    ) -> &[(
+        EdgeId,
+        crate::surface::procedural_blend::chamfer::SetbacksKept,
+    )] {
+        &self.objects.setbacks_kept
+    }
+
     /// [`Self::prepare_chamfers_along`], each chain of two distances routed (#13710): a chamfer
     /// of setbacks held at every station ([`ChamferDefinition::of_setbacks`]), the one
     /// definition, unless
@@ -617,9 +670,11 @@ impl FilletSession<'_> {
     ///   today's offsets are the setbacks exactly and stay;
     /// - a support of it is one the setback path does not build on yet (a blend by its
     ///   definition, a surface without NURBS data), where today's chamfer stays;
-    /// - or one of its edges is in `kept`: a chain whose setbacks were proved to cross
+    /// - one of its edges is in `kept`: a chain whose setbacks were proved to cross
     ///   (`NoRoom(SetbacksCross)`), which the caller builds as today's offsets instead,
-    ///   saying so.
+    ///   saying so;
+    /// - or it ends at a degenerate corner (`check_nx1_degeneracy`), where a chamfer runs
+    ///   out and setbacks do not: kept, noted in [`Self::setbacks_kept`].
     ///
     /// A chain is the edges of one tangent chain and one size, as today's chamfer measures
     /// them. A distance and an angle, a chord and a knife edge stay today's. A routed edge's
@@ -653,12 +708,14 @@ impl FilletSession<'_> {
         let mut between_planes = Vec::new();
         let mut knife = Vec::new();
         let mut classes = Vec::new();
+        let mut uses = Vec::new();
         let knife_tol = k.tolerances.ang_tol_deg * (crate::math::PI / 180.0);
         for &id in edges {
             let u0 = self.blendable_edgeuse(k, id)?;
             let target: &mut crate::Brep = &mut *self.objects.target;
             let u1 =
                 eu1::radial(target, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+            uses.push([u0, u1]);
             // a knife edge has no wedge: none to measure, and none its chain could take
             let is_knife = is_knife_edge(k, target, id, knife_tol)?;
             knife.push(is_knife);
@@ -719,6 +776,36 @@ impl FilletSession<'_> {
                 all_exact &= exact_class(a, b, parallel_tol);
             }
             routed.push(route && !all_exact);
+        }
+        // (#13710) a chain ending at a degenerate corner (`check_nx1_degeneracy`: its side
+        // faces' normals parallel at the vertex, where the chamfer runs out and its rails
+        // meet) stays today's offsets: setbacks held at every station do not run out there
+        // (their feet stay 2 d apart at the vertex). Kept with why, for the caller's warning.
+        let mut degenerate_chains = Vec::new();
+        let mut kept_here = Vec::new();
+        for index in 0..edges.len() {
+            if !routed.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let (Some(&id), Some(&pair)) = (edges.get(index), uses.get(index)) else {
+                return Err(defect(OP_ALONG, ONE_PER_EDGE));
+            };
+            if ends_at_degenerate_corner(k, target, id, pair, edges)? {
+                degenerate_chains
+                    .push((chains.get(index).copied(), value(OP_ALONG, sizes, index)?));
+                kept_here.push((
+                    id,
+                    crate::surface::procedural_blend::chamfer::SetbacksKept::DegenerateEnd,
+                ));
+            }
+        }
+        for index in 0..edges.len() {
+            let size = value(OP_ALONG, sizes, index)?;
+            if degenerate_chains.contains(&(chains.get(index).copied(), size)) {
+                if let Some(r) = routed.get_mut(index) {
+                    *r = false;
+                }
+            }
         }
         // each edge's wedge: its chain's, past where unequal sizes fold (`unfolded_wedge`)
         let mut measured = Vec::new();
@@ -927,6 +1014,7 @@ impl FilletSession<'_> {
             &chamfers,
         )?;
         self.objects.knife_chamfers.extend(knives);
+        self.objects.setbacks_kept.extend(kept_here);
         Ok(offsets)
     }
 }
@@ -2757,12 +2845,15 @@ mod tests {
         /// edges (y = 0 and y = 1 at z = 5) chamfered by setbacks `top` along the top face and
         /// 0.3 down each side, every corner bevelled: each chamfer's band on the top is the
         /// strip `top` wide beside its edge, so the two bands overlap by `2 top - 1` where that
-        /// is positive. The session's result and its error info's no-room reason.
+        /// is positive. The session's result, its error info's no-room reason and the fit it
+        /// names.
+        #[allow(clippy::type_complexity)] // a test's tuple
         fn plate_top_chamfered(
             top: f64,
         ) -> (
             Result<()>,
             Option<crate::blend::fillet_executive::NoRoomReason>,
+            Option<crate::blend::fillet_executive::FitSize<EdgeId>>,
             Kernel,
             Brep,
         ) {
@@ -2797,20 +2888,30 @@ mod tests {
             }
             let done = s.do_filleting(&mut k, None);
             let why = s.error_info().no_room_reason();
+            let fit = s.fit_size();
             drop(s);
-            (done, why, k, b)
+            (done, why, fit, k, b)
         }
 
         /// The plate's chamfers of setbacks 0.6 along the top: the bands overlap on it by
         /// 2 (0.6) - 1 = 0.2, refused as today's chamfers whose bands overlap are (no room:
-        /// `BandsOverlap`), not built.
+        /// `BandsOverlap`), not built, naming the fit the planar bands give it: a chamfer of
+        /// setbacks has no ball, so a scale, under the gap over the widths, 1 / 1.2 (by the
+        /// thousand tolerances the bands keep apart, a hundredth at most).
         #[test]
         fn setback_bands_overlapping_on_a_shared_face_are_refused() {
-            let (done, why, _, _) = plate_top_chamfered(0.6);
+            let (done, why, fit, _, _) = plate_top_chamfered(0.6);
             assert!(done.is_err(), "the bands overlap by 0.2");
             assert_eq!(
                 why,
                 Some(crate::blend::fillet_executive::NoRoomReason::BandsOverlap)
+            );
+            let fit = fit.expect("the planar bands name the fit");
+            assert_eq!(fit.kind, crate::blend::fillet_executive::FitKind::Scale);
+            assert!(
+                fit.size < 1.0 / 1.2 && fit.size > 1.0 / 1.2 - 0.01,
+                "{}",
+                fit.size
             );
         }
 
@@ -2820,7 +2921,7 @@ mod tests {
         /// 10 · 1 · 5 - 2 · (0.45 · 0.3 / 2) · 10 = 48.65.
         #[test]
         fn setback_bands_apart_on_a_shared_face_are_built() {
-            let (done, why, k, mut b) = plate_top_chamfered(0.45);
+            let (done, why, _, k, mut b) = plate_top_chamfered(0.45);
             done.unwrap();
             assert_eq!(why, None);
             assert!(closed(&b));

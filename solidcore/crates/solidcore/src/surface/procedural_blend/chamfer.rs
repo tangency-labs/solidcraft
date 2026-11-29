@@ -67,6 +67,9 @@ pub enum ChamferSize {
 pub enum SetbacksKept {
     /// The setbacks were proved to cross (`NoRoom(SetbacksCross)`).
     Cross,
+    /// The chain ends at a degenerate corner (its side faces tangent at the vertex), where
+    /// a chamfer runs out and setbacks held at every station do not.
+    DegenerateEnd,
 }
 
 /// What a chamfer's sizes are held as along its edge.
