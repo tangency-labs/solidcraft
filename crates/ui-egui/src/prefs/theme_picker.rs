@@ -52,7 +52,6 @@ pub(super) struct Entry {
     palette: Tokens,
     class: Classification,
     imported: bool,
-    options: bool,
 }
 
 impl State {
@@ -89,9 +88,7 @@ pub(super) fn entries(app: &SolveApp) -> Vec<Entry> {
             let palette = palette(&app.preferences, &id);
             let class = theme_traits(&palette);
             let imported = app.preferences.custom_themes.iter().any(|f| f.id == id);
-            let options = crate::theme_files::find(&id, &app.preferences.custom_themes)
-                .is_some_and(|f| !crate::theme_options::offered(f, crate::theme_options::PROVIDERS).is_empty());
-            Entry { id, name, palette, class, imported, options }
+            Entry { id, name, palette, class, imported }
         })
         .collect()
 }
@@ -328,7 +325,8 @@ fn row_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
                 night,
                 dark: e.class.dark,
                 high: e.class.high,
-                options: e.options.then(|| tr!(app, "prefs.theme_options_badge")),
+                // Nearly every theme has options now (the accent): the gear that marked them is gone.
+                options: None,
                 sample: ui_kit::ThemeSample::from_tokens(&e.palette),
             },
             width,
@@ -337,9 +335,6 @@ fn row_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
         if clipped.is_positive() {
             crate::scenario::publish_target(&format!("prefs:theme_tile:{}", e.id), clipped);
             crate::scenario::publish_target(&format!("prefs:theme:{}", e.id), clipped);
-            if e.options {
-                crate::scenario::publish_rect(&format!("prefs:theme_options_badge:{}", e.id), clipped);
-            }
             if selected && !system {
                 crate::scenario::publish_target("prefs:theme", clipped);
             }

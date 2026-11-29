@@ -97,8 +97,25 @@ pub struct ThemeOptionsText<'a> {
 }
 
 /// Presentation data is resolved by the caller; controls never distinguish standard/custom ids.
+/// What the accent row draws: each swatch's colour and, when the theme offers Custom, its limits.
+pub struct AccentView {
+    pub swatches: Vec<Color32>,
+    pub custom: Option<AccentCustomView>,
+}
+
+pub struct AccentCustomView {
+    pub hue: (f32, f32),
+    pub vividness: (f32, f32),
+    pub band: (f32, f32),
+    pub surface: Color32,
+    pub floor: f64,
+    pub default: (f32, f32),
+    pub tip: String,
+}
+
 pub struct ThemeOptionRow<'a> {
     pub definition: &'a crate::theme_files::OptionDef,
+    pub accent: Option<AccentView>,
     pub label: String,
     pub help: String,
     pub choices: Vec<String>,
@@ -146,6 +163,10 @@ pub fn theme_option_metrics(
             }
             theme_option_slider_minimum(&t) + t.space_8 + readout + if option.blur { blur_meter_width(&t) + t.space_8 } else { 0.0 }
         }
+        OptionKind::Accent(_) => option
+            .accent
+            .as_ref()
+            .map_or(0.0, |view| (view.swatches.len() + usize::from(view.custom.is_some())) as f32 * (t.control_height + t.space_6 + t.space_4)),
         OptionKind::Choice { values, .. } => {
             if values.len() > 5 {
                 let labels: Vec<_> = option.choices.iter().map(String::as_str).collect();
@@ -372,6 +393,11 @@ pub fn theme_option_control(
                                     blur_cost_meter(ui, *n, text.blur_cost);
                                 }
                             }
+                            (OptionKind::Accent(_), value) => {
+                                if let Some(view) = &option.accent {
+                                    accent_control(ui, view, value, &option.label);
+                                }
+                            }
                             (OptionKind::Choice { values, .. }, OptionValue::Choice(selected)) => {
                                 let labels: Vec<_> = option.choices.iter().map(String::as_str).collect();
                                 let mut index = values.iter().position(|v| &v.id == selected).unwrap_or(0);
@@ -401,6 +427,108 @@ pub fn theme_option_control(
     }
     if active && value != before {
         values.insert(def.id.clone(), value);
+    }
+}
+
+/// Colour buttons for the accent: the curated swatches, then Custom with a pencil, whose popover is a hue and a vibrancy strip.
+fn accent_control(ui: &mut Ui, view: &AccentView, value: &mut crate::theme_files::OptionValue, label: &str) {
+    use crate::theme_files::OptionValue;
+    let t = Tokens::get();
+    let size = vec2(t.control_height + t.space_2, t.control_height);
+    ui.spacing_mut().item_spacing.x = t.space_2;
+    // The chosen button is ringed inside its own bounds, so a container's clip never cuts the ring.
+    let button = |ui: &mut Ui, color: Color32, chosen: bool| {
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        if chosen {
+            ui.painter().rect_stroke(rect, t.radius_lg, Stroke::new(t.space_2, t.form_primary), egui::StrokeKind::Inside);
+        }
+        let inner = rect.shrink(t.space_3);
+        ui.painter().rect(inner, t.control_radius, color, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
+        (inner, response)
+    };
+    let chosen = if let OptionValue::Num(n) = value { Some(*n as usize) } else { None };
+    for (i, color) in view.swatches.iter().enumerate() {
+        let (_, response) = button(ui, *color, chosen == Some(i));
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), chosen == Some(i), label));
+        solidcraft_ui_registry::publish_target(&format!("prefs:accent:{i}"), response.rect);
+        if response.clicked() {
+            *value = OptionValue::Num(i as f32);
+        }
+    }
+    let Some(custom) = &view.custom else { return };
+    let (hue, vividness) = if let OptionValue::Accent { hue, vividness } = value { (*hue, *vividness) } else { custom.default };
+    let solve = |h: f32, v: f32| solidcraft_theme::solve_accent(h, v, custom.band, custom.surface, custom.floor);
+    let color = solve(hue, vividness);
+    let (inner, response) = button(ui, color, chosen.is_none());
+    let ink = if solidcraft_theme::contrast_ratio(t.on_accent, color) >= solidcraft_theme::contrast_ratio(t.tab_on_fill_dark, color) {
+        t.on_accent
+    } else {
+        t.tab_on_fill_dark
+    };
+    super::icons::paint_ink(
+        ui.painter(),
+        Rect::from_center_size(inner.center(), vec2(t.space_16 + t.space_2, t.space_16 + t.space_2)),
+        "prefs_sketch",
+        ink.gamma_multiply(0.6),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &custom.tip));
+    solidcraft_ui_registry::publish_target("prefs:accent:custom", response.rect);
+    let mut edited = (hue, vividness);
+    let span_start = custom.hue.0;
+    let width = (custom.hue.1 - custom.hue.0).rem_euclid(360.0);
+    let width = if width == 0.0 && custom.hue.1 != custom.hue.0 { 360.0 } else { width };
+    let along = (hue - span_start).rem_euclid(360.0).min(width);
+    let (low, high) = (custom.vividness.0, custom.vividness.1.max(custom.vividness.0 + 1.0));
+    crate::Container::new(ui.ctx(), crate::Surface::Popup)
+        .menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(t.form_card_width)
+        .frame(
+            crate::Container::popup_frame(ui.style())
+                .fill(t.control_fill)
+                .stroke(t.control_border_stroke(t.border))
+                .corner_radius(t.radius_xl)
+                .inner_margin(t.space_12),
+        )
+        .show(|ui| {
+            super::scope(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = t.space_10;
+                let names = [solidcraft_ui_text::tr_by_id("color.hue"), solidcraft_ui_text::tr_by_id("prefs.accent_vibrancy")];
+                let label_width = names.iter().map(|n| super::ContentWidth::label(ui, n)).fold(0.0, f32::max) + t.space_4;
+                let mut hue_at = along / width.max(1.0);
+                let mut vivid_at = (edited.1 - low) / (high - low);
+                // The hue strip shows the colours each hue gives on this theme; the vibrancy strip, the ones each vibrancy gives.
+                let hues: Vec<Color32> = (0..=32).map(|i| solve(span_start + width * i as f32 / 32.0, edited.1.max(30.0))).collect();
+                let vivids: Vec<Color32> = (0..=32).map(|i| solve(edited.0, low + (high - low) * i as f32 / 32.0)).collect();
+                let at = |colors: &[Color32], x: f32| colors.get((x * 32.0).round() as usize).copied().unwrap_or(Color32::TRANSPARENT);
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(label_width, t.space_14), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        super::text(ui, names[0], super::Text::Inline);
+                    });
+                    changed |=
+                        super::gradient_strip(ui, dimension(ui.available_width()), &mut hue_at, |x| at(&hues, x), names[0], "prefs:accent:hue");
+                });
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(label_width, t.space_14), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        super::text(ui, names[1], super::Text::Inline);
+                    });
+                    changed |= super::gradient_strip(
+                        ui,
+                        dimension(ui.available_width()),
+                        &mut vivid_at,
+                        |x| at(&vivids, x),
+                        names[1],
+                        "prefs:accent:vividness",
+                    );
+                });
+                if changed {
+                    edited = ((span_start + width * hue_at).rem_euclid(360.0), low + (high - low) * vivid_at);
+                }
+            });
+        });
+    if edited != (hue, vividness) || (chosen.is_some() && response.clicked()) {
+        *value = OptionValue::Accent { hue: edited.0, vividness: edited.1 };
     }
 }
 

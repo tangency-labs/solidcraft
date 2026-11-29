@@ -2,6 +2,13 @@
   "order": 250,
   "provenance": "Original mapping of the IBM Color Graphics Adapter palette",
   "base": "dark",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "none"
+    }
+  ],
   "colors": {
     "accent": "#55ffff",
     "accent_soft": "#ff55ff",

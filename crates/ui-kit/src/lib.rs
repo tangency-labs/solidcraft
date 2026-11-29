@@ -22,6 +22,7 @@ pub mod plugin_ui;
 pub mod prefs_window;
 pub mod ribbon;
 pub mod start_page;
+pub mod theme_accent;
 pub mod theme_files;
 pub mod theme_options;
 pub mod tint;

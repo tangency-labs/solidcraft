@@ -1,0 +1,12 @@
+{
+  "en": {
+    "prefs.accent_custom": "Custom accent colour",
+    "prefs.theme_option_accent": "Accent",
+    "prefs.theme_option_accent_help": "Selection, highlights and controls; workspace and status colours keep their meaning."
+  },
+  "de": {
+    "prefs.accent_custom": "Eigene Akzentfarbe",
+    "prefs.theme_option_accent": "Akzent",
+    "prefs.theme_option_accent_help": "Auswahl, Hervorhebungen und Steuerelemente; Arbeitsbereichs- und Statusfarben behalten ihre Bedeutung."
+  }
+}

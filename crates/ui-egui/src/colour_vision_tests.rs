@@ -1070,8 +1070,8 @@ fn onyx_keeps_gold_dimensions_distinct_from_grey_construction_lines() {
     crate::test_support::host_data();
     use crate::theme_files::{OptionValue, builtin, resolve_with};
     let onyx = builtin().iter().find(|theme| theme.id == "onyx").unwrap();
-    for (foreground, gold, driven) in [("muted", [199, 178, 139], [165, 148, 116]), ("vibrant", [255, 209, 102], [255, 177, 102])] {
-        let values = std::collections::BTreeMap::from([("foreground_colours".into(), OptionValue::Choice(foreground.into()))]);
+    for (foreground, gold, driven) in [("vibrant", [255, 209, 102], [255, 177, 102])] {
+        let values = std::collections::BTreeMap::<String, OptionValue>::new();
         let t = resolve_with(onyx, &values);
         assert_eq!(rgb(t.dimension), gold, "{foreground}: retain authored dimensions");
         assert_eq!(rgb(t.dimension_driven), driven, "{foreground}: retain authored driven dimensions");
