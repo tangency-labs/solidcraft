@@ -3,7 +3,7 @@
 //! flange 24. A square butt 2 apart and a 60° V with a land 1 and a gap 2, filled flush, from the
 //! outside of the bend and from the inside: the weld's volume against its closed form (the
 //! section's area along each flange, Pappus round the bend), the picks in both orders, the parts
-//! only read; a sheet with a flange 1 or 10 shorter.
+//! only read; a sheet with a flange 1.5 tolerances, 1 or 10 shorter.
 
 use std::f64::consts::FRAC_PI_2;
 
@@ -161,8 +161,10 @@ fn a_v_groove_from_the_inside_of_the_bend_fills_outwards() {
 
 #[test]
 fn a_sheet_with_a_shorter_flange_is_named() {
-    // 1 short (CodeRabbit on #24094: the readings inside the flange still agree) and 10 short
-    for short in [1.0, 10.0] {
+    // 1.5 tolerances short (CodeRabbit on #24123: every reading inside the flange agrees, the
+    // walls' ends are checked at the edge's end), 1 short (CodeRabbit on #24094) and 10 short
+    let tol = crate::weld_groove::zone_tolerance().unwrap() * crate::weld_groove::ALLOWANCE;
+    for short in [1.5 * tol, 1.0, 10.0] {
         let (left, right) = v_sheets(-1.0, L2 - short);
         let (lf, lo, rf, ro) = (groove(&left), outer(&left), groove(&right), outer(&right));
         let l = BentPick { part: &left, faces: &lf, outer: &lo };

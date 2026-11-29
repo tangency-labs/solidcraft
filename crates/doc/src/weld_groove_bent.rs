@@ -77,7 +77,8 @@ pub enum BentRefusal {
     /// A part's groove gives no section across the first part's toe edge `edge`: no groove face
     /// of it is square to the cut there or turned about the bend (a J face on a flange, an edge
     /// held as the intersection of two surfaces), its faces do not meet one after another from
-    /// its toe, or the part does not run alongside the other there.
+    /// its toe, or the part does not run alongside the other there, or stops short of the edge's
+    /// end.
     #[error("the {part:?} part's groove gives no section across toe edge {edge} of the Left part")]
     NoSection { part: JointPart, edge: usize },
     /// The section across the first part's toe edge `edge` is not the one across its first toe
@@ -142,8 +143,8 @@ struct Station {
 }
 
 /// Where along a toe edge `length` long the section is read (fractions of it): twice the
-/// tolerance in from each end, so both walls are proved to reach its ends within the zone
-/// (CodeRabbit on #24094), and in the middle.
+/// tolerance in from each end and in the middle. That the walls reach the edge's very ends is
+/// [`reaches_ends`]'s.
 fn stations(length: f64, tol: f64) -> [f64; 3] {
     let end = (2.0 * tol / length).min(0.5);
     [end, 0.5, 1.0 - end]
@@ -163,12 +164,13 @@ fn stations(length: f64, tol: f64) -> [f64; 3] {
 /// (it runs along the line, or across the arc's axis), a cylinder, cone or torus only where the
 /// cut holds its axis, so the faces read across an arc are proved turned about it. Each wall is
 /// walked from its toe (the first part's at the origin, the second's where its groove meets its
-/// outer faces nearest the origin), each next line or arc starting where the one before ends. A
+/// outer faces first across the joint), each next line or arc starting where the one before ends. A
 /// root above the toe on an arc (a weld from the inside of the bend) is read mirrored, its face on
 /// top. Every reading must give the same section; it is filled ([`fill_channel`]) and swept along
 /// the toe ([`sweep`]). The depth is measured along `y` where the second part's toe is level with
 /// the first's, else from the chord between the toes. Every groove face must give a wall
-/// somewhere.
+/// somewhere, and every wall must reach both ends of each toe edge (its ends, placed in the
+/// cuts at the edge's ends, lie on their faces).
 ///
 /// # Errors
 /// [`GrooveRefusal::Invalid`] for no groove or outer face, or one past the part's faces;
@@ -231,6 +233,7 @@ pub fn bent_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Res
         if read.iter().chain([&mid]).any(|s| !same_walls(&s.walls, &reference.walls, tol)) {
             return Err(BentRefusal::SectionChanges { edge: t.edge });
         }
+        reaches_ends(picks, t, &mid, across, tol)?;
         sections.push(mid);
     }
     // every groove face gives a wall somewhere
@@ -367,34 +370,21 @@ fn line_or_arc(part: &Body, edge: usize) -> Result<PathSeg> {
 /// The section across toe edge `t`, a fraction `f` of the way along it: both walls from their
 /// toes in the plane square to it (see [`bent_groove_weld`]).
 fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], tol: f64) -> Result<Station> {
-    let Some((p, _)) = t.seg.along(f) else {
-        return Err(GrooveRefusal::Invalid("a toe edge that does not evaluate").into());
-    };
-    let p = arr(p);
-    let out = match t.seg {
-        PathSeg::Line { .. } => outer_normal(picks[0], t.outer)?,
-        PathSeg::Arc { center, .. } => {
-            let c = arr(center);
-            [p[0] - c[0], p[1] - c[1], p[2] - c[2]]
-        }
-        _ => return Err(BentRefusal::ToeNotLineOrArc { edge: t.edge }),
-    };
-    let [_, y] = affine::frame_axes(across, out)?;
+    let (p, y) = cut_frame(picks[0], t, f, across)?;
     let plane = Plane { origin: v3(p), x: v3(across), y: v3(y) };
     let at = |q: [f64; 3]| Vec2::new(affine::distance_along(p, across, q), affine::distance_along(p, y, q));
     let [left, right] = picks;
     let no = |part| BentRefusal::NoSection { part, edge: t.edge };
     let left_pieces = pieces(left, left.faces, &plane, &at)?;
     let left_wall = walk(&left_pieces, Vec2::new(0.0, 0.0), tol).ok_or(no(JointPart::Left))?;
-    // the second part's toe: where its groove meets its outer faces, nearest the first's
+    // the second part's toe: where its groove meets its outer faces, the first across the joint
     let right_pieces = pieces(right, right.faces, &plane, &at)?;
     let outer: Vec<Vec2> = pieces(right, right.outer, &plane, &at)?.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))).collect();
-    let size = |p: &Vec2| p.x.abs() + p.y.abs();
     let right_toe = right_pieces
         .iter()
         .flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s)))
         .filter(|p| outer.iter().any(|q| near(*p, *q, tol)))
-        .min_by(|p, q| size(p).total_cmp(&size(q)))
+        .min_by(|p, q| p.x.total_cmp(&q.x))
         .ok_or(no(JointPart::Right))?;
     let right_wall = walk(&right_pieces, right_toe, tol).ok_or(no(JointPart::Right))?;
     let faces = [left_wall.iter().map(|&(f, _)| f).collect(), right_wall.iter().map(|&(f, _)| f).collect()];
@@ -407,6 +397,58 @@ fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], tol: f6
         }
     }
     Ok(Station { walls, faces, flip })
+}
+
+/// The cut across toe edge `t` a fraction `f` of the way along it: its origin on the toe and its
+/// `y`, out of the weld's face (the outer face's outward normal on a line, out from the axis on an
+/// arc), square to `across`.
+fn cut_frame(pick: &BentPick<'_>, t: &Toe, f: f64, across: [f64; 3]) -> Result<([f64; 3], [f64; 3])> {
+    let Some((p, d)) = t.seg.along(f) else {
+        return Err(GrooveRefusal::Invalid("a toe edge that does not evaluate").into());
+    };
+    let p = arr(p);
+    let out = match t.seg {
+        PathSeg::Line { .. } => outer_normal(pick, t.outer)?,
+        PathSeg::Arc { center, .. } => outward(arr(center), p, arr(d), across)?,
+        _ => return Err(BentRefusal::ToeNotLineOrArc { edge: t.edge }),
+    };
+    let [_, y] = affine::frame_axes(across, out)?;
+    Ok((p, y))
+}
+
+/// The direction out from an arc's `center` at its point `p`, where it runs along `tangent`, the
+/// arc turning about `axis`: square to both, on `p`'s side.
+fn outward(center: [f64; 3], p: [f64; 3], tangent: [f64; 3], axis: [f64; 3]) -> Result<[f64; 3]> {
+    let [r, _] = affine::frame_axes(tangent, axis)?;
+    Ok(if affine::distance_along(center, r, p) >= 0.0 { r } else { r.map(|c| -c) })
+}
+
+/// Both walls of `section` (read inside toe edge `t`) reach the edge's very ends: every end of
+/// every line or arc of a wall, placed in the cut at each end of the edge, lies on its face within
+/// `tol` (the kernel's closest point). Readings inside the edge cannot see a part that stops short
+/// of its end by less than their distance from it (CodeRabbit on #24123).
+///
+/// # Errors
+/// [`BentRefusal::NoSection`] naming the part whose face stops short; the kernel's errors.
+fn reaches_ends(picks: [&BentPick<'_>; 2], t: &Toe, section: &Station, across: [f64; 3], tol: f64) -> Result<()> {
+    for f in [0.0, 1.0] {
+        let (p, y) = cut_frame(picks[0], t, f, across)?;
+        for ((pick, part), (walls, faces)) in picks.into_iter().zip([JointPart::Left, JointPart::Right]).zip(section.walls.iter().zip(&section.faces))
+        {
+            for (s, &face) in walls.iter().zip(faces) {
+                let (a, b) = ends(s);
+                for q in [a, b] {
+                    // read mirrored from the inside of the bend: back to the cut's own y
+                    let qy = if section.flip { -q.y } else { q.y };
+                    let at = affine::parallelogram_point(p, across, y, q.x, qy);
+                    if !pick.part.closest_to_point(&[face], &[], at)?.is_some_and(|c| c.distance <= tol) {
+                        return Err(BentRefusal::NoSection { part, edge: t.edge });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The lines and arcs `faces` of `pick` give in `plane` ([`revolved_face_section`]; `at` places a
@@ -468,9 +510,8 @@ fn start_plane(pick: &BentPick<'_>, first: Option<&(PathSeg, usize, bool)>, acro
     let out = match seg {
         PathSeg::Line { .. } => outer_normal(pick, outer)?,
         PathSeg::Arc { center, .. } => {
-            let (p, c) = (arr(p), arr(center));
-            let sign = if flip { -1.0 } else { 1.0 };
-            [sign * (p[0] - c[0]), sign * (p[1] - c[1]), sign * (p[2] - c[2])]
+            let out = outward(arr(center), arr(p), arr(d), across)?;
+            if flip { out.map(|c| -c) } else { out }
         }
         _ => return Err(GrooveRefusal::Invalid("a toe edge that is no line or arc").into()),
     };
