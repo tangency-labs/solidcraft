@@ -1064,6 +1064,178 @@ fn bench_issue_22808_offset_face_rounded_spline() {
     eprintln!("issue #22808 rounded periodic spline: fillet={fillet_ms:.1} ms, offset_face={offset_ms:.1} ms, vol={v_offset:.3}");
 }
 
+/// The area the disc of radius `r` round (12, 0) shares with the 20 mm square round the origin:
+/// the integral over x of the disc's chord there, cut to the square's 20 mm (Simpson's rule on
+/// 200 000 steps; the kink where the chord reaches 20 mm leaves an error far below 1e-6 mm2).
+fn disc_on_square(r: f64) -> f64 {
+    let (a, b) = ((12.0 - r).max(-10.0), (12.0 + r).min(10.0));
+    if b <= a {
+        return 0.0;
+    }
+    let chord = |x: f64| (2.0 * (r * r - (x - 12.0) * (x - 12.0)).max(0.0).sqrt()).min(20.0);
+    let n = 200_000;
+    let h = (b - a) / n as f64;
+    let sum: f64 = (0..=n)
+        .map(|k| {
+            chord(a + k as f64 * h)
+                * if k == 0 || k == n {
+                    1.0
+                } else if k % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                }
+        })
+        .sum();
+    sum * h / 3.0
+}
+
+/// A 20 mm cube (z 0…20) joined with a 30 mm tall cylinder of diameter `d` round (12, 0), whose
+/// top cap and the bottom face are then both face-extruded 5 mm (the bottom outward, to z −5).
+fn cube_and_crossing_cylinder(s: &mut Session) {
+    run(s, "parameters.add", json!({"name": "d", "expression": "8 mm"}));
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"distance": 20}));
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.circle.center", json!({"center": [12, 0], "radius": "d/2"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"distance": 30, "operation": "join"}));
+    run(s, "solid.extrude", json!({"face": [12, 0, 30], "distance": 5, "operation": "join"}));
+    run(s, "solid.extrude", json!({"face": [0, 0, 0], "distance": 5, "operation": "join", "name": "Bottom pad"}));
+}
+
+/// What [`cube_and_crossing_cylinder`] builds at diameter `d`: the cube (8000) and the cylinder
+/// (30 A) less what they share over the cube's 20 mm (20 O), the 5 mm pad on the cylinder's cap
+/// (5 A) and the 5 mm pad on the bottom face, the square and the disc less what they share
+/// (5 (400 + A − O)); 10000 + 40 A − 25 O in all. A disc clear of the square leaves the bottom
+/// face the square alone, the cylinder's own bottom being another face: 10000 + 35 A.
+fn cube_and_crossing_cylinder_volume(d: f64) -> f64 {
+    let r = d / 2.0;
+    let disc = PI * r * r;
+    let shared = disc_on_square(r);
+    if shared == 0.0 { 10_000.0 + 35.0 * disc } else { 10_000.0 + 40.0 * disc - 25.0 * shared }
+}
+
+#[test]
+fn a_face_extrude_keeps_the_whole_face_when_a_parameter_changes_its_edges() {
+    let mut s = Session::default();
+    cube_and_crossing_cylinder(&mut s);
+    let pad = s.doc.features.iter().find(|f| f.name == "Bottom pad").unwrap();
+    let FeatureKind::Extrude { sketch, profiles, .. } = &pad.kind else { panic!("extrude") };
+    let sketch = sketch.0;
+    // Saved as the face it was made from, not the curve ids its outline has now.
+    let link = s.doc.sketch(sketch).unwrap().links.iter().find(|link| link.auto_face).unwrap().id.clone();
+    assert_eq!(profiles, &solidcraft_doc::ProfileSel::LinkedFaces { links: vec![link] });
+    // 24 and more: the circle crosses three sides of the square, so the bottom face has more
+    // edges and its projection new curve ids. 2: the disc is clear of the square.
+    for d in [24.0, 30.0, 34.0, 40.0, 2.0, 12.0, 8.0] {
+        run(&mut s, "parameters.change", json!({"name": "d", "expression": format!("{d} mm")}));
+        s.refresh();
+        let pad = s.model.results.iter().find(|result| result.name == "Bottom pad").unwrap();
+        assert!(pad.error.is_none() && pad.warning.is_none(), "d = {d}: {:?}", pad);
+        let state = s.model.state();
+        let got: f64 = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+        let want = cube_and_crossing_cylinder_volume(d);
+        assert!((got - want).abs() < want * 1e-6, "d = {d}: {got} vs {want}");
+        // The pad is under the whole face: under the square, and under the disc where it crosses.
+        assert!(state.bodies.iter().any(|b| b.body.classify_point(Vec3::new(-9.0, -9.0, -4.0)).unwrap() == solidcraft_kernel::PointClass::Inside));
+    }
+}
+
+#[test]
+fn an_older_face_extrude_saved_by_its_outline_curves_opens_as_the_whole_face() {
+    let mut s = Session::default();
+    cube_and_crossing_cylinder(&mut s);
+    let index = s.doc.features.iter().position(|f| f.name == "Bottom pad").unwrap();
+    let FeatureKind::Extrude { sketch, .. } = &s.doc.features[index].kind else { panic!("extrude") };
+    let sk = s.doc.sketch(sketch.0).unwrap();
+    // How builds before saved it: the outline's curve ids.
+    let curves: Vec<String> = sk.curves.iter().map(|curve| curve.id.clone()).collect();
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file["features"][index]["profiles"] = json!({"type": "curves", "loops": [curves]});
+    let pending: Vec<String> = solidcraft_doc::format::pending_names().into_iter().filter(|name| name != "face-extrude-whole-face").collect();
+    file["format_pending"] = json!(pending);
+    let mut reopened = Session::new(Document::from_json(&file.to_string()).unwrap());
+    let FeatureKind::Extrude { profiles, .. } = &reopened.doc.features[index].kind else { panic!("extrude") };
+    assert!(matches!(profiles, solidcraft_doc::ProfileSel::LinkedFaces { .. }), "{profiles:?}");
+    run(&mut reopened, "parameters.change", json!({"name": "d", "expression": "30 mm"}));
+    reopened.refresh();
+    assert!(reopened.model.results.iter().all(|result| result.name != "Bottom pad" || result.error.is_none() && result.warning.is_none()));
+    let got: f64 = reopened.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    let want = cube_and_crossing_cylinder_volume(30.0);
+    assert!((got - want).abs() < want * 1e-6, "{got} vs {want}");
+}
+
+#[test]
+fn a_face_attachment_follows_its_face_into_the_piece_a_join_splits_off() {
+    // A 100 x 100 x 10 slab (x and y −50…50) and a cylinder of diameter d round (70, 0), z −10…20,
+    // joined; both of the cylinder's caps then face-extruded 5 mm outward.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "60 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -50], "p1": [50, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"}));
+    run(&mut s, "sketch.create", json!({"plane": "Mid"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [70, 0], "radius": "d/2"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "operation": "join"}));
+    let top = run(&mut s, "solid.extrude", json!({"face": [70, 0, 20], "distance": 5, "operation": "join", "name": "Top pad"}))["feature"]
+        .as_u64()
+        .unwrap();
+    let bottom = run(&mut s, "solid.extrude", json!({"face": [70, 0, -10], "distance": 5, "operation": "join", "name": "Bottom pad"}))["feature"]
+        .as_u64()
+        .unwrap();
+    let sketch_of = |s: &Session, id: u64| match s.doc.feature(id).unwrap().kind {
+        FeatureKind::Extrude { sketch, .. } => sketch.0,
+        _ => panic!("extrude"),
+    };
+    let sketches = [sketch_of(&s, top), sketch_of(&s, bottom)];
+    let total = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+    // d = 60: the disc (A = 900 pi) overlaps the slab's x ≤ 50 in a segment 20 from its centre,
+    // O = 900 acos(2/3) − 20 sqrt(500). Slab 100000, cylinder 30 A less the 10 O inside the
+    // slab, two pads 5 A each: 100000 + 40 A − 10 O.
+    let a = 900.0 * PI;
+    let o = 900.0 * (2.0f64 / 3.0).acos() - 20.0 * 500.0f64.sqrt();
+    s.refresh();
+    let want = 100_000.0 + 40.0 * a - 10.0 * o;
+    assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));
+    // d = 40: the cylinder touches the slab along the line x = 50 alone, so the join splits it off
+    // into a body of its own with both caps. The pads stay on its caps: 100000 + 40 (400 pi).
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "40 mm"}));
+    s.refresh();
+    for id in sketches {
+        let result = s.model.results.iter().find(|r| r.id == id).unwrap();
+        assert!(result.error.is_none(), "{:?}", result);
+    }
+    // Each pad joins the piece its cap is on, as one made on it afresh would: no stray piece.
+    for id in [top, bottom] {
+        let result = s.model.results.iter().find(|r| r.id == id).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{:?}", result);
+    }
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    // The slab keeps its name; the piece is named after it, as a cut's pieces are.
+    let piece = state.bodies.iter().find(|b| b.name.starts_with("Body1 (")).unwrap_or_else(|| panic!("{names:?}"));
+    // The cylinder and its pads: 40 (400 pi).
+    let v = solidcraft_kernel::measure(&piece.body).unwrap().volume;
+    assert!((v - 16_000.0 * PI).abs() < 16_000.0 * PI * 1e-6, "{v}");
+    let planes: Vec<f64> = sketches.iter().map(|id| state.sketch(*id).unwrap().plane.origin.z).collect();
+    assert!((planes[0] - 20.0).abs() < 1e-9 && (planes[1] + 10.0).abs() < 1e-9, "{planes:?}");
+    let want = 100_000.0 + 40.0 * 400.0 * PI;
+    assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));
+    // Back to 60: the piece is part of the slab's body again, and so are the caps.
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "60 mm"}));
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let want = 100_000.0 + 40.0 * a - 10.0 * o;
+    assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));
+}
+
 #[test]
 fn a_face_extrude_whose_face_outline_cant_be_read_again_fails_instead_of_keeping_the_old_one() {
     let mut s = Session::default();

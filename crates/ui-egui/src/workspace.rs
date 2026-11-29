@@ -507,7 +507,9 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// itself after every edit, so a Solve button (and the search hit for it) only confuses; drawn 3D
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
-pub const AGENT_ONLY: &[&str] = &["sketch.solve", "sketch.move3d", "view.toolbar_reset_all"];
+/// Offset Curve has no dialog yet to pick its face, source and distance, so a ribbon button could
+/// only fail; it goes on the ribbon with its dialog. [`destination`] gives none of these a place.
+pub const AGENT_ONLY: &[&str] = &["sketch.solve", "sketch.move3d", "surface.offset_curve", "view.toolbar_reset_all"];
 
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -580,9 +582,10 @@ pub const SECTIONS: &[Section] = &[
     Section {
         tab: "MODEL",
         panel: "SKETCH",
-        promoted: 1,
+        promoted: 2,
         ids: &[
             "sketch.create",
+            "sketch.brush_3d",
             "sketch.create3d",
             "sketch.edit",
             "sketch.line3d",
@@ -788,6 +791,7 @@ pub const SECTIONS: &[Section] = &[
             "sketch.arc.three_point",
             "sketch.construction_line",
             "sketch.infinite",
+            "sketch.brush_3d",
         ],
     },
     Section {
@@ -1023,6 +1027,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("sketch.create", "New Sketch"),
     ("sketch.dimension", "Dimension"),
     ("sketch.finish", "Finish Sketch"),
+    ("sketch.brush_3d", "3D Brush"),
     ("sketch.inspect", "Sketch Report"),
     ("sketch.pattern.circular", "Circular"),
     ("sketch.pattern.rectangular", "Rectangular"),
@@ -1082,7 +1087,7 @@ pub fn panels(tab: &str) -> Vec<&'static str> {
 }
 
 pub fn destination(c: &CommandSpec) -> Option<(&'static str, &'static str)> {
-    if c.id.starts_with("render.") || c.tab.starts_with("RENDER") || c.id == "view.shots_strip" {
+    if c.id.starts_with("render.") || c.tab.starts_with("RENDER") || c.id == "view.shots_strip" || AGENT_ONLY.contains(&c.id) {
         return None;
     }
     legacy_render_destination(c).filter(|(tab, _)| !tab.starts_with("RENDER"))
@@ -2149,7 +2154,8 @@ mod tests {
     fn every_placed_command_is_reachable_and_every_layout_id_exists() {
         let specs = solidcraft_engine::command_specs();
         let lists: Vec<_> = SECTIONS.iter().map(|s| (s, layout(s.tab, s.panel, &specs).unwrap())).collect();
-        for c in specs.iter().filter(|c| !c.tab.is_empty() && !c.tab.starts_with("RENDER")) {
+        // Agent-only commands keep their placement but no ribbon place (`agent_only_commands_are_on_no_ribbon_panel`).
+        for c in specs.iter().filter(|c| !c.tab.is_empty() && !c.tab.starts_with("RENDER") && !AGENT_ONLY.contains(&c.id)) {
             assert!(lists.iter().any(|(_, (cmds, _))| cmds.iter().any(|x| x.id == c.id)), "lost toolbar command {} ({}/{})", c.id, c.tab, c.panel);
         }
         for (s, (cmds, n)) in lists {
@@ -2171,7 +2177,7 @@ mod tests {
     fn model_defaults_and_shared_commands_follow_the_map() {
         let specs = solidcraft_engine::command_specs();
         for (panel, expected) in [
-            ("SKETCH", vec!["sketch.create"]),
+            ("SKETCH", vec!["sketch.create", "sketch.brush_3d"]),
             ("CREATE", vec!["solid.extrude", "solid.revolve", "solid.hole"]),
             ("MODIFY", vec!["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull"]),
             ("ARRANGE", vec!["solid.move", "solid.mirror", "solid.pattern.rectangular"]),
@@ -2813,6 +2819,23 @@ mod tests {
         assert!(AGENT_ONLY.contains(&"sketch.move3d"), "sketch.move3d must stay available to agents");
         for section in SECTIONS.iter().filter(|s| s.panel == "SKETCH") {
             assert!(!section.ids.contains(&"sketch.move3d"), "{}/{} must not offer sketch.move3d on the ribbon", section.tab, section.panel);
+        }
+    }
+
+    /// No ribbon panel offers an agent-only command, even one whose spec names a ribbon place:
+    /// Offset Curve is placed under SURFACE/CREATE but has no dialog yet, so a button could only
+    /// fail. Agents, scripts and MCP still run it.
+    #[test]
+    fn agent_only_commands_are_on_no_ribbon_panel() {
+        let specs = solidcraft_engine::command_specs();
+        assert!(AGENT_ONLY.contains(&"surface.offset_curve"));
+        for id in AGENT_ONLY {
+            let spec = solidcraft_engine::find_command(id).unwrap_or_else(|| panic!("{id} must stay a command for agents"));
+            assert_eq!(destination(spec), None, "{id}");
+            for section in SECTIONS {
+                let (commands, _) = layout(section.tab, section.panel, &specs).unwrap();
+                assert!(!commands.iter().any(|c| c.id == *id), "{}/{} must not offer {id}", section.tab, section.panel);
+            }
         }
     }
 

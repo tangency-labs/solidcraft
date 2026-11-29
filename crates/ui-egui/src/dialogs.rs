@@ -261,6 +261,8 @@ crate::dialog_descriptor::dialog_descriptors! {
         ; custom {
             /// Pick a plane or planar face; the sketch starts on it at once.
             Sketch,
+            ScaleInk { strokes: Vec<Value>, factor: String },
+            EditInk(crate::brush_3d::EditStroke),
             Extrude {
                 distance: String,
                 direction: usize,
@@ -1220,6 +1222,14 @@ impl Dialog {
         let s = &app.session;
         let has_bodies = !crate::open_meshing::session_world(s).bodies.is_empty();
         let mut d = match id {
+            crate::brush_3d::EDIT => {
+                let edit = crate::brush_3d::EditStroke::selected(app)?;
+                return Some(Dialog::new(Kind::EditInk(edit), vec![]));
+            }
+            crate::brush_3d::SCALE => {
+                let strokes = crate::brush_3d::selected_strokes(app)?;
+                return Some(Dialog::new(Kind::ScaleInk { strokes, factor: "2".into() }, vec![]));
+            }
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
             "sketch.intersect" => {
                 let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
@@ -3761,6 +3771,8 @@ fn title(k: &Kind) -> &'static str {
         Kind::Generator(_) => "ui.generator.title",
         Kind::Text(_) => "EDIT TEXT",
         Kind::TextMove(_) => "MOVE/COPY TEXT",
+        Kind::ScaleInk { .. } => "cmd.sketch.scale_ink",
+        Kind::EditInk(_) => "cmd.sketch.edit_ink",
         Kind::SketchModify(k) => k.title(),
         _ => k.simple_metadata().map_or("", |(_, title)| title),
     }
@@ -5473,7 +5485,10 @@ pub(crate) fn corner_confirms(d: &Dialog) -> bool {
 /// view, sized to its content. The right edge is its place, except while a sketch is open: the
 /// Sketch Palette keeps the right there, and the dialog takes the left so both stay on screen.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    let escape_routed_here = !crate::viewport_status::enabled(app) || app.escape_owner.is_none_or(|owner| owner == crate::EscapeOwner::Dialog);
+    // The Custom Opacity card is drawn after this dialog and owns the keyboard while it is open.
+    let opacity_card = crate::opacity_menu::asking(app);
+    let escape_routed_here =
+        !opacity_card && (!crate::viewport_status::enabled(app) || app.escape_owner.is_none_or(|owner| owner == crate::EscapeOwner::Dialog));
     // A click in the view's corner is for the dialog open this frame, or for none.
     let corner = app.viewport.corner.take();
     app.viewport.corner_ok = false;
@@ -5582,6 +5597,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::Sketch => false,
         // Nothing picked is an answer too: OK adds no pill.
         Kind::ChatContext => true,
+        Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(_) => crate::dialogs_save_mesh::ready(&d.inputs),
         // OK waits for values the engine takes; the drawing says why it does not.
@@ -5794,7 +5810,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     d.had_keyboard_focus = ctx.memory(|m| m.focused()).is_some();
     // Each prompt draws only for its own dialog, so both run (`|`, not `||`).
     let preset_prompt = crate::hole_presets::name_prompt(ctx, &mut d, &mut app.preferences.hole_presets, &app.session.doc)
-        | crate::personal_sheet_rules::name_prompt(ctx, &mut d, &mut app.preferences.personal_sheet_rules, &app.session.doc);
+        | crate::personal_sheet_rules::name_prompt(ctx, &mut d, &mut app.preferences.personal_sheet_rules, &app.session.doc)
+        | opacity_card;
     crate::sheet_rule_library::run_request(ctx, app);
     if preset_prompt {
         enter = false;
@@ -7276,6 +7293,15 @@ pub(crate) fn report_title(d: &Dialog) -> String {
     title_of(d).to_string()
 }
 
+fn ink_scale_factor(app: &SolveApp, factor: &str) -> Result<f64, &'static str> {
+    app.session
+        .doc
+        .eval(factor, ValueKind::Unitless)
+        .ok()
+        .filter(|factor| (0.01..=100.0).contains(factor))
+        .ok_or_else(|| solidcraft_ui_text::tr("sketch.brush_3d.scale_range"))
+}
+
 /// The commands OK runs (an edit rebuilds its feature in place); the live preview runs the same.
 pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
     // Remove Tube on every tube of an edited Frame Member: OK deletes it, as `frame.remove_member`
@@ -8404,6 +8430,11 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             };
             ("solid.split_body", p)
         }
+        Kind::EditInk(edit) => (crate::brush_3d::EDIT, edit.params().ok_or_else(|| solidcraft_ui_text::tr("sketch.brush_3d.style_required"))?),
+        Kind::ScaleInk { strokes, factor } => {
+            let factor = ink_scale_factor(app, factor)?;
+            (crate::brush_3d::SCALE, json!({"strokes": strokes, "factor": factor}))
+        }
         Kind::Scale { .. } => {
             need(0, "bodies")?;
             let bodies = sels(d, 0).body_names();
@@ -9447,9 +9478,10 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
     let mut indices: Vec<usize> = match sel {
         ProfileSel::All => (0..ps.len()).collect(),
         ProfileSel::Indices { indices } => indices.iter().copied().filter(|i| *i < ps.len()).collect(),
-        ProfileSel::OffsetBoundaries { .. } | ProfileSel::WholeBoundaries { .. } | ProfileSel::TextRegions { .. } => {
-            solidcraft_engine::doc::profile_selection_indices(ss, sel).unwrap_or_default()
-        }
+        ProfileSel::OffsetBoundaries { .. }
+        | ProfileSel::WholeBoundaries { .. }
+        | ProfileSel::TextRegions { .. }
+        | ProfileSel::LinkedFaces { .. } => solidcraft_engine::doc::profile_selection_indices(ss, sel).unwrap_or_default(),
         // The regions the feature builds, also those a change of the regions left to the closest
         // match (#22548): re-saving the dialog must not drop them.
         ProfileSel::SidedCurves { .. } => {
@@ -11450,7 +11482,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     if let Some(body) = model.body(&anchor.target.body) {
                         let owner = s.doc.model_body_component(body);
                         let name = s.doc.world_body_name(&model, &body.name, owner, &anchor.path);
-                        if st.body(&name).is_some() && !s.body_visible(&name) {
+                        if st.body(&name).is_some() && (!s.body_visible(&name) || s.display_opacity(&name) <= 0.0) {
                             d.edit_source_bodies.push(name);
                         }
                     }
@@ -11480,6 +11512,14 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
 mod param_refusal_tests {
     use super::*;
     use solidcraft_engine::Session;
+
+    #[test]
+    fn scale_strokes_accepts_the_range_shown_by_the_dialog() {
+        let app = SolveApp::new(Session::default(), Default::default());
+        assert_eq!(ink_scale_factor(&app, "0.01"), Ok(0.01));
+        assert_eq!(ink_scale_factor(&app, "100"), Ok(100.0));
+        assert_eq!(ink_scale_factor(&app, "101"), Err(solidcraft_ui_text::tr("sketch.brush_3d.scale_range")));
+    }
 
     #[test]
     fn a_refused_parameter_change_shows_why() {

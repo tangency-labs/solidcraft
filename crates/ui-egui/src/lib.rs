@@ -26,6 +26,7 @@ pub mod browser_prompts;
 pub mod browser_search;
 #[cfg(test)]
 mod browser_search_tests;
+mod brush_3d;
 pub mod canvas;
 mod card_resize;
 pub mod cli_link;
@@ -277,6 +278,7 @@ pub mod new_window;
 pub use navigation::WebWheelGestures;
 pub mod network_prompt;
 pub mod op_auto;
+pub mod opacity_menu;
 pub mod open_elsewhere;
 pub(crate) mod open_meshing;
 pub mod operations;
@@ -876,6 +878,9 @@ pub struct SolveApp {
     pub render_workspace: render_workspace::State,
     pub drawing_workspace: drawing_workspace::State,
     pub tool: Option<tools::Tool>,
+    pub(crate) ink_color: Option<[u8; 3]>,
+    pub(crate) ink_diameter: f64,
+    pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
@@ -975,6 +980,7 @@ pub struct SolveApp {
     pub last_command: Option<(String, String)>,
     /// Bodies copied with Copy (by name), pasted into the active component by Paste.
     pub copied_bodies: Vec<String>,
+    pub(crate) copied_ink: Vec<solidcraft_engine::schema::sketch_3d::CopiedInk>,
     /// Text a copy left for the system clipboard, written on the next frame (so a paste event
     /// follows: the window system sends one only while the clipboard holds text).
     pub(crate) clipboard_text: Option<String>,
@@ -1324,6 +1330,9 @@ impl SolveApp {
             render_workspace,
             drawing_workspace: Default::default(),
             tool: None,
+            ink_color: None,
+            ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
+            ink_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),
             remembered_commands: Vec::new(),
@@ -1374,6 +1383,7 @@ impl SolveApp {
             apply_gate: None,
             last_command: None,
             copied_bodies: Vec::new(),
+            copied_ink: Vec::new(),
             clipboard_text: None,
             copied_placements: Vec::new(),
             cut: Default::default(),
@@ -2148,6 +2158,7 @@ impl SolveApp {
         };
         if let Ok(v) = &r {
             sheet_views::command_opened(self, id, v);
+            brush_3d::forget_picks(self);
             // A sketch id can be reused after undo or deletion. Its predecessor's view
             // must never become the starting camera of the newly created sketch.
             if id == "sketch.create"
@@ -2786,7 +2797,15 @@ impl SolveApp {
         // A tool can be started outside the frame's scope (a direct `start`, a shortcut in
         // `logic`): build its hint in the user's language, not the thread default.
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        if id == brush_3d::ERASE {
+            brush_3d::select_mode(self, brush_3d::Mode::Erase);
+            return;
+        }
+        if id == brush_3d::COMMAND && brush_3d::select_mode(self, brush_3d::Mode::Draw) {
+            return;
+        }
         self.viewport.edit_dimensions = None;
+        let id = if id == "solid.scale" && brush_3d::has_stroke_selection(self) { brush_3d::SCALE } else { id };
         if solidcraft_engine::panels::commands::is_command(id) {
             if let Err(why) = self.run(id, json!({})) {
                 self.set_status(why, true);
@@ -2802,6 +2821,10 @@ impl SolveApp {
             if !context_menu::press_shortcut(self, "V") {
                 context_menu::toggle_visibility(self);
             }
+            return;
+        }
+        if id == "browser.opacity" {
+            opacity_menu::ask_for_selection(self);
             return;
         }
         // Dialog OK runs OK in the open dialog and starts nothing (#17416).
@@ -3519,6 +3542,19 @@ impl SolveApp {
             return;
         }
         if let Some(mut t) = tools::Tool::for_command(id) {
+            if id == brush_3d::COMMAND && self.session.active_sketch.is_none() {
+                let name = self.session.doc.unique_name("Brush");
+                if let Err(error) = self.run("sketch.create3d", json!({"name": name})) {
+                    self.set_status(error, true);
+                    self.restore_command_tab();
+                    return;
+                }
+                self.session.mark_sketch_entered_by_person();
+            }
+            if t.kind == tools::Kind::Brush3d {
+                let Some(sketch) = self.session.active_sketch else { return };
+                self.ink_sketches.insert(self.session.uid, sketch);
+            }
             t.classic = self.preferences.construction_line_classic;
             t.arc_modes = self.preferences.sketch_arc_tangent_snap;
             if t.classic && solidcraft_engine::cmd::construction_line_mode(id).is_some() {
@@ -3582,7 +3618,9 @@ impl SolveApp {
             } else if tools::is_constraint_pick_tool(&t) && !self.session.selection.is_empty() {
                 let _ = self.session.execute("select.clear", &json!({}));
             }
-            if self.session.has_selection() && (matches!(t.kind, tools::Kind::Draw(_)) || crate::sketch_tools::is_drawing_tool(id)) {
+            if self.session.has_selection()
+                && (matches!(t.kind, tools::Kind::Draw(_) | tools::Kind::Brush3d) || crate::sketch_tools::is_drawing_tool(id))
+            {
                 let _ = self.session.execute("select.clear", &json!({}));
             }
             // An open sketch window would keep the keyboard from the tool's size boxes.
@@ -3854,6 +3892,10 @@ impl SolveApp {
     }
 
     pub(crate) fn edit_sketch_at_view(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>) {
+        self.open_sketch(id, placement, view, true);
+    }
+
+    pub(crate) fn open_sketch(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>, turn: bool) {
         let activate = |app: &mut Self| {
             if let Some((component, path)) = placement {
                 let _ = app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path}));
@@ -3892,7 +3934,10 @@ impl SolveApp {
         let opened_in = self.session.active_component;
         let moved = (opened_in, &self.session.active_occurrence_path) != (context.0, &context.1);
         self.pre_sketch_component = moved.then_some(PreSketchComponent { sketch: id, component: context.0, path: context.1, opened_in });
-        self.look_at_opened_sketch(before);
+        self.session.mark_sketch_entered_by_person();
+        if turn {
+            self.open_sketch_camera(before, true);
+        }
     }
 
     /// Make a component active again, in the placement it was active in.
@@ -4035,6 +4080,9 @@ impl SolveApp {
     }
 
     fn sketch_closed_in(&mut self, open: Option<u64>, owner: Option<u64>) {
+        if self.ink_sketches.get(&self.session.uid).copied() == open {
+            self.ink_sketches.remove(&self.session.uid);
+        }
         self.take_sketch_exit();
         self.tool = None;
         // A dialog whose command works only in a sketch (Offset, Mirror, Project...) has nothing
@@ -4071,7 +4119,32 @@ impl SolveApp {
     /// Visibility in the editor's scene: hidden face-profile sources are temporarily shown
     /// without changing the session's visibility or either history stack.
     pub(crate) fn body_visible(&self, name: &str) -> bool {
-        self.session.body_visible(name) || self.dialog.as_ref().is_some_and(|d| d.edit_source_bodies.iter().any(|source| source == name))
+        self.session.body_visible(name) || self.edits_source(name)
+    }
+
+    /// How much of its appearance's opacity the modelling view draws a body with, 0 to 1
+    /// (`browser.opacity`). The Render workspace draws bodies as their appearances say, and a body
+    /// at 0% that the open dialog takes its source from is drawn so too.
+    #[inline]
+    pub(crate) fn display_opacity(&self, name: &str) -> f64 {
+        if self.session.visibility.opacity.is_empty() || render_workspace::active(self) {
+            return 1.0;
+        }
+        match self.session.display_opacity(name) {
+            shown if shown <= 0.0 && self.edits_source(name) => 1.0,
+            shown => shown,
+        }
+    }
+
+    /// Does the open dialog take its source from this body, shown for it though it is hidden?
+    fn edits_source(&self, name: &str) -> bool {
+        self.dialog.as_ref().is_some_and(|d| d.edit_source_bodies.iter().any(|source| source == name))
+    }
+
+    /// Is a body drawn in the view, and picked there? A shown body at 0% ([`Self::display_opacity`])
+    /// is neither, though the Browser shows it as shown.
+    pub(crate) fn body_drawn(&self, name: &str) -> bool {
+        self.body_visible(name) && self.display_opacity(name) > 0.0
     }
 
     /// Everything shown as selected, including the Assistant's temporary highlights.
@@ -5425,6 +5498,7 @@ impl SolveApp {
         context_menu::show(self, ui.ctx());
         mouse_gesture::show(self, ui.ctx());
         delete::show(self, ui.ctx());
+        opacity_menu::show(self, ui.ctx());
         easyprint_ui::show(self, ui.ctx());
         plugin_install::show(self, ui.ctx());
         workshop::show(self, ui.ctx());
@@ -5839,6 +5913,7 @@ mod test_support;
 /// `start`.
 const STARTED_WITH_VALUES: &[&str] = &[
     "body.print_face",
+    "browser.opacity",
     "browser.visibility",
     "component.move_features",
     "component.relink",

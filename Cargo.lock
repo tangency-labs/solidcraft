@@ -1384,6 +1384,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-script"
+version = "0.52.0"
+dependencies = [
+ "rhai",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cranelift-assembler-x64"
 version = "0.135.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6259,6 +6268,7 @@ version = "0.52.0"
 dependencies = [
  "craft-plugin",
  "craft-plugin-wasm",
+ "craft-script",
  "crc32fast",
  "flate2",
  "image",
@@ -6266,7 +6276,6 @@ dependencies = [
  "png",
  "quick-xml",
  "resvg",
- "rhai",
  "rustls",
  "schemars",
  "semver",

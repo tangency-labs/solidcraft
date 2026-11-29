@@ -6,24 +6,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map, Position, Scope};
+use craft_script::{Compiled, HostError, Limits, Profile, Run, Runtime};
 use serde_json::Value as Json;
 
 use super::code_template::{Params, Template, match_any};
 use super::csv_table::{Table, key_text};
-
-/// Operations one call may run.
-pub const MAX_OPERATIONS: u64 = 100_000;
-pub const MAX_CALL_LEVELS: usize = 16;
-pub const MAX_EXPR_DEPTH: usize = 32;
-pub const MAX_FN_EXPR_DEPTH: usize = 16;
-pub const MAX_STRING_SIZE: usize = 4096;
-pub const MAX_ARRAY_SIZE: usize = 1024;
-pub const MAX_MAP_SIZE: usize = 256;
-/// A script file, in bytes.
-pub const MAX_SCRIPT_BYTES: usize = 32 * 1024;
-/// Nesting of a value passed between SolidCraft and the script.
-const MAX_VALUE_DEPTH: usize = 16;
 
 /// Why a code is refused by the script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,188 +61,103 @@ impl std::error::Error for ScriptError {}
 
 /// A compiled script and the data it can see.
 pub struct Script {
-    engine: Engine,
-    ast: AST,
-    contextual: Vec<Engine>,
+    runtime: Runtime,
+    compiled: Compiled,
+    templates: Arc<Vec<Template>>,
 }
 
-fn to_dynamic(v: &Json, depth: usize) -> Dynamic {
-    if depth > MAX_VALUE_DEPTH {
-        return Dynamic::UNIT;
-    }
-    match v {
-        Json::Null => Dynamic::UNIT,
-        Json::Bool(b) => Dynamic::from(*b),
-        Json::Number(n) => match n.as_i64() {
-            Some(i) => Dynamic::from(i),
-            None => Dynamic::from(n.as_f64().unwrap_or(0.0)),
-        },
-        Json::String(s) => Dynamic::from(s.clone()),
-        Json::Array(a) => Dynamic::from_array(a.iter().map(|x| to_dynamic(x, depth + 1)).collect::<Array>()),
-        Json::Object(o) => {
-            let mut m = Map::new();
-            for (k, x) in o {
-                m.insert(k.as_str().into(), to_dynamic(x, depth + 1));
-            }
-            Dynamic::from_map(m)
+/// Decode only generator refusals; the shared runtime owns sandbox error classification.
+fn generator_error(error: craft_script::ScriptError) -> ScriptError {
+    match error {
+        craft_script::ScriptError::Refused { kind, message } => {
+            let kind = if kind == "not_modelled" { RefusalKind::NotModelled } else { RefusalKind::Invalid };
+            ScriptError::Refused { kind, message }
         }
-    }
-}
-
-fn from_dynamic(d: &Dynamic, depth: usize) -> Result<Json, String> {
-    if depth > MAX_VALUE_DEPTH {
-        return Err("a value nests too deeply".into());
-    }
-    if d.is_unit() {
-        return Ok(Json::Null);
-    }
-    if let Ok(b) = d.as_bool() {
-        return Ok(Json::Bool(b));
-    }
-    if let Ok(i) = d.as_int() {
-        return Ok(Json::from(i));
-    }
-    if let Ok(x) = d.as_float() {
-        return serde_json::Number::from_f64(x).map(Json::Number).ok_or_else(|| "a number is not finite".to_string());
-    }
-    if d.is_string() {
-        return d.clone().into_string().map(Json::String).map_err(|t| format!("expected text, found {t}"));
-    }
-    if let Some(a) = d.clone().try_cast::<Array>() {
-        return a.iter().map(|x| from_dynamic(x, depth + 1)).collect::<Result<Vec<_>, _>>().map(Json::Array);
-    }
-    if let Some(m) = d.clone().try_cast::<Map>() {
-        let mut out = serde_json::Map::new();
-        for (k, x) in &m {
-            out.insert(k.to_string(), from_dynamic(x, depth + 1)?);
-        }
-        return Ok(Json::Object(out));
-    }
-    Err(format!("a value of type {} cannot be used here", d.type_name()))
-}
-
-fn refusal(kind: &str, message: &str) -> Box<EvalAltResult> {
-    let mut m = Map::new();
-    m.insert("refusal".into(), Dynamic::from(kind.to_string()));
-    m.insert("message".into(), Dynamic::from(message.to_string()));
-    Box::new(EvalAltResult::ErrorRuntime(Dynamic::from_map(m), Position::NONE))
-}
-
-fn failure(message: impl Into<String>) -> Box<EvalAltResult> {
-    Box::new(EvalAltResult::ErrorRuntime(Dynamic::from(message.into()), Position::NONE))
-}
-
-fn map_error(e: EvalAltResult) -> ScriptError {
-    match e {
-        EvalAltResult::ErrorInFunctionCall(_, _, inner, _) => map_error(*inner),
-        EvalAltResult::ErrorTooManyOperations(..) => ScriptError::Limit(format!("it ran more than {MAX_OPERATIONS} operations")),
-        EvalAltResult::ErrorStackOverflow(..) => ScriptError::Limit(format!("it called functions more than {MAX_CALL_LEVELS} deep")),
-        EvalAltResult::ErrorDataTooLarge(what, _) => ScriptError::Limit(format!("{what} grew too large")),
-        EvalAltResult::ErrorTerminated(..) => ScriptError::Limit("it was stopped".into()),
-        EvalAltResult::ErrorRuntime(d, _) => {
-            if let Some(m) = d.clone().try_cast::<Map>()
-                && let Some(kind) = m.get("refusal").and_then(|k| k.clone().into_string().ok())
-            {
-                let message = m.get("message").and_then(|k| k.clone().into_string().ok()).unwrap_or_default();
-                let kind = if kind == "not_modelled" { RefusalKind::NotModelled } else { RefusalKind::Invalid };
-                return ScriptError::Refused { kind, message };
-            }
-            ScriptError::Script(d.clone().into_string().unwrap_or_else(|_| d.to_string()))
-        }
+        e @ (craft_script::ScriptError::Limit { .. } | craft_script::ScriptError::Cancelled { .. }) => ScriptError::Limit(e.to_string()),
         other => ScriptError::Script(other.to_string()),
     }
 }
 
-fn params_of(map: &Map) -> Result<Params, Box<EvalAltResult>> {
-    let mut out = Params::new();
-    for (k, v) in map {
-        out.insert(k.to_string(), from_dynamic(v, 0).map_err(failure)?);
-    }
-    Ok(out)
+fn params_of(value: &Json) -> Result<Params, HostError> {
+    let map = value.as_object().ok_or_else(|| HostError::failed("code_template() takes a map"))?;
+    Ok(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+fn text_arg(args: &[Json], index: usize) -> Result<&str, HostError> {
+    args.get(index).and_then(Json::as_str).ok_or_else(|| HostError::failed("expected text"))
 }
 
 impl Script {
-    /// Compile `source`. `templates` and `tables` are what `code_template` and `table` see.
+    /// Compile once with a generator profile; the matched template is supplied on each call.
     pub fn compile(source: &str, templates: Arc<Vec<Template>>, tables: Arc<BTreeMap<String, Table>>) -> Result<Script, ScriptError> {
-        if source.len() > MAX_SCRIPT_BYTES {
-            return Err(ScriptError::Limit(format!("the script is larger than {} KiB", MAX_SCRIPT_BYTES / 1024)));
+        let mut profile = Profile::new(Limits::generator()).function("refuse", 2, |_, args| {
+            let kind = text_arg(args, 0)?;
+            let message = text_arg(args, 1)?;
+            match kind {
+                "invalid" | "not_modelled" => Err(HostError::Refused { kind: kind.into(), message: message.into() }),
+                other => Err(HostError::failed(format!("refuse() takes \"invalid\" or \"not_modelled\", not \"{other}\""))),
+            }
+        });
+        for arity in [2, 3] {
+            let tables = tables.clone();
+            profile = profile.function("table", arity, move |_, args| {
+                let name = text_arg(args, 0)?;
+                let table = tables.get(name).ok_or_else(|| HostError::failed(format!("there is no table `{name}`")))?;
+                let column = if arity == 3 { Some(text_arg(args, 2)?) } else { None };
+                if let Some(column) = column
+                    && !table.columns.iter().any(|c| c == column)
+                {
+                    return Err(HostError::failed(format!("the table `{name}` has no column `{column}`")));
+                }
+                let Some(key) = args.get(1).and_then(key_text) else { return Ok(Json::Null) };
+                let Some(row) = table.row(&key) else { return Ok(Json::Null) };
+                if let Some(column) = column {
+                    Ok(row.into_iter().find(|(c, _)| *c == column).map_or(Json::Null, |(_, v)| v.clone()))
+                } else {
+                    Ok(Json::Object(row.into_iter().map(|(c, v)| (c.to_string(), v.clone())).collect()))
+                }
+            });
         }
-        let engine = Self::engine(templates.clone(), tables.clone());
-        let contextual = templates.iter().map(|t| Self::engine(Arc::new(vec![t.clone()]), tables.clone())).collect();
-        let ast = engine.compile(source).map_err(|e| ScriptError::Script(e.to_string()))?;
-        Ok(Script { engine, ast: ast.clone_functions_only(), contextual })
-    }
-
-    fn engine(templates: Arc<Vec<Template>>, tables: Arc<BTreeMap<String, Table>>) -> Engine {
-        let mut engine = Engine::new();
-        engine.set_max_operations(MAX_OPERATIONS);
-        engine.set_max_call_levels(MAX_CALL_LEVELS);
-        engine.set_max_expr_depths(MAX_EXPR_DEPTH, MAX_FN_EXPR_DEPTH);
-        engine.set_max_string_size(MAX_STRING_SIZE);
-        engine.set_max_array_size(MAX_ARRAY_SIZE);
-        engine.set_max_map_size(MAX_MAP_SIZE);
-        engine.set_max_variables(256);
-        engine.disable_symbol("eval");
-        engine.on_print(|_| {});
-        engine.on_debug(|_, _, _| {});
-
-        engine.register_fn("refuse", |kind: ImmutableString, message: ImmutableString| -> Result<Dynamic, Box<EvalAltResult>> {
-            match kind.as_str() {
-                "invalid" | "not_modelled" => Err(refusal(kind.as_str(), message.as_str())),
-                other => Err(failure(format!("refuse() takes \"invalid\" or \"not_modelled\", not \"{other}\""))),
-            }
-        });
-
-        let t = tables.clone();
-        engine.register_fn("table", move |name: ImmutableString, key: Dynamic| -> Result<Dynamic, Box<EvalAltResult>> {
-            let Some(table) = t.get(name.as_str()) else { return Err(failure(format!("there is no table `{name}`"))) };
-            let Some(key) = from_dynamic(&key, 0).ok().as_ref().and_then(key_text) else { return Ok(Dynamic::UNIT) };
-            let Some(row) = table.row(&key) else { return Ok(Dynamic::UNIT) };
-            let mut m = Map::new();
-            for (col, v) in row {
-                m.insert(col.into(), to_dynamic(v, 0));
-            }
-            Ok(Dynamic::from_map(m))
-        });
-        let t = tables;
-        engine.register_fn("table", move |name: ImmutableString, key: Dynamic, column: ImmutableString| -> Result<Dynamic, Box<EvalAltResult>> {
-            let Some(table) = t.get(name.as_str()) else { return Err(failure(format!("there is no table `{name}`"))) };
-            if !table.columns.iter().any(|c| c == column.as_str()) {
-                return Err(failure(format!("the table `{name}` has no column `{column}`")));
-            }
-            let Some(key) = from_dynamic(&key, 0).ok().as_ref().and_then(key_text) else { return Ok(Dynamic::UNIT) };
-            let Some(row) = table.row(&key) else { return Ok(Dynamic::UNIT) };
-            Ok(row.into_iter().find(|(c, _)| *c == column.as_str()).map_or(Dynamic::UNIT, |(_, v)| to_dynamic(v, 0)))
-        });
-
-        engine.register_fn("code_template", move |values: Map| -> Result<String, Box<EvalAltResult>> {
-            let params = params_of(&values)?;
+        let host_templates = templates.clone();
+        profile = profile.function("code_template", 1, move |call, args| {
+            let values = args.first().ok_or_else(|| HostError::failed("code_template() takes a map"))?;
+            let params = params_of(values)?;
+            let matched = call.context.as_u64().and_then(|i| usize::try_from(i).ok());
             let mut last = None;
-            for t in templates.iter() {
-                match t.print(&params) {
-                    Ok(code) => return Ok(code),
+            for (index, template) in host_templates.iter().enumerate() {
+                if matched.is_some_and(|i| i != index) {
+                    continue;
+                }
+                match template.print(&params) {
+                    Ok(code) => return Ok(Json::String(code)),
                     Err(e) => last = Some(e.to_string()),
                 }
             }
-            Err(failure(last.unwrap_or_else(|| "the generator has no template".into())))
+            Err(HostError::failed(last.unwrap_or_else(|| "the generator has no template".into())))
         });
-
-        engine
+        let runtime = Runtime::new(profile).map_err(|e| ScriptError::Script(e.to_string()))?;
+        let compiled = runtime.compile(source).map_err(generator_error)?;
+        Ok(Script { runtime, compiled, templates })
     }
 
     /// Whether the script defines `name` with `arity` parameters.
     pub fn defines(&self, name: &str, arity: usize) -> bool {
-        self.ast.iter_functions().any(|f| f.name == name && f.params.len() == arity)
+        self.compiled.defines(name, arity)
     }
 
     fn call(&self, name: &str, arg: Json) -> Result<Json, ScriptError> {
-        self.call_in(&self.engine, name, arg)
+        self.call_in(&Run::new(), name, arg)
     }
 
-    fn call_in(&self, engine: &Engine, name: &str, arg: Json) -> Result<Json, ScriptError> {
-        let mut scope = Scope::new();
-        let out = engine.call_fn::<Dynamic>(&mut scope, &self.ast, name, (to_dynamic(&arg, 0),)).map_err(|e| map_error(*e))?;
-        from_dynamic(&out, 0).map_err(ScriptError::Script)
+    fn call_in(&self, run: &Run, name: &str, arg: Json) -> Result<Json, ScriptError> {
+        self.runtime.call(&self.compiled, name, &[arg], run).map(|out| out.value).map_err(generator_error)
+    }
+
+    fn matched_run(&self, template: usize) -> Result<Run, ScriptError> {
+        if self.templates.get(template).is_none() {
+            return Err(ScriptError::Script("no such template".into()));
+        }
+        Ok(Run::new().context(Json::from(template)))
     }
 
     /// `resolve(fields)`: `{configuration, parameters}` for a code's fields, or a refusal.
@@ -272,8 +174,8 @@ impl Script {
         if !self.defines("resolve", 1) {
             return Ok(None);
         }
-        let engine = self.contextual.get(template).ok_or_else(|| ScriptError::Script("no such template".into()))?;
-        self.call_in(engine, "resolve", Json::Object(fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect())).map(Some)
+        let run = self.matched_run(template)?;
+        self.call_in(&run, "resolve", Json::Object(fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect())).map(Some)
     }
 
     /// Describe using the matched template for the script's `code_template` helper.
@@ -281,8 +183,8 @@ impl Script {
         if !self.defines("describe", 1) {
             return Ok(None);
         }
-        let engine = self.contextual.get(template).ok_or_else(|| ScriptError::Script("no such template".into()))?;
-        match self.call_in(engine, "describe", Json::Object(fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()))? {
+        let run = self.matched_run(template)?;
+        match self.call_in(&run, "describe", Json::Object(fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()))? {
             Json::String(s) => Ok(Some(s)),
             Json::Null => Ok(None),
             other => Err(ScriptError::Script(format!("describe() must return text, not {other}"))),

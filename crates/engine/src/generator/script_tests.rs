@@ -1,4 +1,4 @@
-//! The generator script sandbox: what a script can do, and that every runaway ends cleanly.
+//! Generator-profile callbacks and returned data; the shared runtime tests its sandbox.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,49 +46,9 @@ fn resolve_returns_data_and_can_use_table_and_code_template() {
 fn a_script_without_resolve_gives_none_and_a_throw_is_a_script_error() {
     assert_eq!(script("fn other(x) { x }").unwrap().resolve(&Params::new()).unwrap(), None);
     let s = script(r#"fn resolve(f) { throw "bad row"; }"#).unwrap();
-    assert_eq!(s.resolve(&Params::new()).unwrap_err(), ScriptError::Script("bad row".into()));
+    assert!(matches!(s.resolve(&Params::new()), Err(ScriptError::Script(message)) if message.contains("bad row")));
     let s = script(r#"fn resolve(f) { refuse("nope", "x") }"#).unwrap();
     assert!(matches!(s.resolve(&Params::new()), Err(ScriptError::Script(_))));
-}
-
-#[test]
-fn runaway_scripts_stop_with_a_limit_not_a_hang() {
-    for src in [
-        "fn resolve(f) { loop { } }",
-        "fn resolve(f) { let i = 0; while true { i += 1; } }",
-        "fn resolve(f) { resolve(f) }",
-        r#"fn resolve(f) { let s = "x"; loop { s += s; } }"#,
-        "fn resolve(f) { let a = []; loop { a.push(1); } }",
-        "fn resolve(f) { let m = #{}; let i = 0; loop { m[i.to_string()] = i; i += 1; } }",
-    ] {
-        let s = script(src).unwrap();
-        let e = s.resolve(&Params::new()).unwrap_err();
-        assert!(matches!(e, ScriptError::Limit(_)), "{src}: {e:?}");
-    }
-}
-
-#[test]
-fn deep_expressions_and_oversized_scripts_are_refused_when_compiled() {
-    let deep = format!("fn resolve(f) {{ {}1{} }}", "(".repeat(200), ")".repeat(200));
-    assert!(script(&deep).is_err());
-    let big = format!("fn resolve(f) {{ 1 }} // {}", "x".repeat(40 * 1024));
-    assert!(matches!(script(&big), Err(ScriptError::Limit(_))));
-    assert!(script("fn resolve(f) {").is_err());
-}
-
-#[test]
-fn a_script_cannot_reach_files_modules_eval_or_the_clock() {
-    for src in [
-        r#"import "other" as o; fn resolve(f) { 1 }"#,
-        r#"fn resolve(f) { eval("1 + 1") }"#,
-        r#"fn resolve(f) { timestamp() }"#,
-        r#"fn resolve(f) { open("/etc/passwd") }"#,
-    ] {
-        match script(src) {
-            Err(_) => {}
-            Ok(s) => assert!(s.resolve(&Params::new()).is_err(), "{src}"),
-        }
-    }
 }
 
 #[test]
@@ -118,4 +78,24 @@ fn csv_keys_keep_their_original_decimal_spelling() {
     assert_eq!(t.row("1.50").unwrap()[1].1, &json!("not_modelled"));
     assert!(t.row("1.5").is_none());
     assert_eq!(t.row("abc").unwrap()[1].1, &json!("needs_review"));
+}
+
+#[test]
+fn matched_template_is_per_call_and_does_not_leak_to_the_next_call() {
+    let templates = ["A{size: int 7..15}", "B{size: int 7..15}"].iter().map(|source| Template::parse(source, &Declared::new()).unwrap()).collect();
+    let s = Script::compile("fn resolve(f) { code_template(f) } fn describe(f) { code_template(f) }", Arc::new(templates), Arc::new(BTreeMap::new()))
+        .unwrap();
+    let f = fields(json!({"size": 15}));
+    assert_eq!(s.resolve_in(&f, 1).unwrap(), Some(json!("B15")));
+    assert_eq!(s.describe_in(&f, 0).unwrap(), Some("A15".into()));
+    assert_eq!(s.resolve(&f).unwrap(), Some(json!("A15")));
+    assert_eq!(s.describe_in(&f, 1).unwrap(), Some("B15".into()));
+    assert!(s.resolve_in(&f, 2).is_err());
+}
+
+#[test]
+fn generator_fields_keep_options_and_raw_data() {
+    let s = script("fn resolve(f) { #{ options: f.options, raw: f.raw } }").unwrap();
+    let f = fields(json!({"options": {"seal": "ZZ"}, "raw": "MGN15R600"}));
+    assert_eq!(s.resolve(&f).unwrap(), Some(json!({"options": {"seal": "ZZ"}, "raw": "MGN15R600"})));
 }
