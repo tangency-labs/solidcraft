@@ -24196,12 +24196,9 @@ mod display_preparation_tests {
     use super::*;
 
     #[test]
-    fn copy_identity_keeps_gaps_in_surviving_output_and_refuses_unknown_lineage() {
+    fn copy_identity_refuses_a_body_without_copy_lineage() {
+        // Copy numbers come from lineage; the engine pattern tests cover real copies and skipped ones.
         let source = state().bodies.remove(0);
-        // Instance 2 missed: surviving bodies still carry instances 1 and 3.
-        let surviving: Vec<_> =
-            [1, 3].into_iter().map(|instance| ModelBody::traced_new("Copy".into(), moved_copy(&source, source.body.clone(), instance), 2)).collect();
-        assert_eq!(surviving.iter().map(|body| feature_copy_instance(body, 3).unwrap()).collect::<Vec<_>>(), [1, 3]);
         assert!(feature_copy_instance(&source, 3).is_err());
     }
 
