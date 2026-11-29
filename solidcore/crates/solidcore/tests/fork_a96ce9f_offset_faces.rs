@@ -468,7 +468,7 @@ fn round_gap(radius: f64, round: f64, lo: f64, hi: f64, width: impl Fn(f64) -> f
         let u = (f64::from(i) + 0.5) / f64::from(n);
         let rho = hi - (hi - lo) * u * u;
         let drho = 2.0 * (hi - lo) * u / f64::from(n);
-        let gap = round - (round * round - (rho - inner).powi(2)).max(0.0).sqrt();
+        let gap = round - (round * round - det::powi(rho - inner, 2)).max(0.0).sqrt();
         sum += gap * width(rho) * rho * drho;
     }
     sum
@@ -493,8 +493,8 @@ fn a_rim_round_a_notch_cuts_follows_the_top() {
     assert_eq!(ex.followed_blends(), 2);
     assert!(brep_is_manifold_solid(&b).unwrap());
     // the notch's footprint in the disc: x in [-2, 2], 16 <= y <= sqrt(400 - x^2)
-    let footprint = 2.0 * 396f64.sqrt() + 400.0 * 0.1f64.asin() - 64.0;
-    let gap = round_gap(20.0, 2.0, 18.0, 20.0, |rho| 2.0 * (2.0 / rho).asin());
+    let footprint = 2.0 * 396f64.sqrt() + 400.0 * det::asin(0.1) - 64.0;
+    let gap = round_gap(20.0, 2.0, 18.0, 20.0, |rho| 2.0 * det::asin(2.0 / rho));
     let want = rim_rounded_volume(20.0, 62.0, 2.0) - (12.0 * footprint - gap);
     let got = volume(&k, &mut b);
     assert!(near(got, want, 1e-9), "volume {got}, want {want}");
@@ -519,7 +519,7 @@ fn a_rim_round_a_hole_cuts_follows_the_top() {
     assert!(brep_is_manifold_solid(&b).unwrap());
     // the hole's angular width at rho: rho^2 + 17^2 - 34 rho cos(phi) <= 4
     let gap = round_gap(20.0, 2.0, 18.0, 19.0, |rho| {
-        2.0 * ((rho * rho + 285.0) / (34.0 * rho)).clamp(-1.0, 1.0).acos()
+        2.0 * det::acos(((rho * rho + 285.0) / (34.0 * rho)).clamp(-1.0, 1.0))
     });
     let want = rim_rounded_volume(20.0, 62.0, 2.0) - (PI * 4.0 * 12.0 - gap);
     let got = volume(&k, &mut b);
@@ -542,9 +542,7 @@ fn a_small_hole_into_the_rim_round_follows_the_top_up() {
     assert!(brep_is_manifold_solid(&b).unwrap());
     let (c, h) = (0.85, 0.12);
     let gap = round_gap(1.0, 0.1, 0.9, c + h, |rho| {
-        2.0 * ((rho * rho + c * c - h * h) / (2.0 * c * rho))
-            .clamp(-1.0, 1.0)
-            .acos()
+        2.0 * det::acos(((rho * rho + c * c - h * h) / (2.0 * c * rho)).clamp(-1.0, 1.0))
     });
     let want = rim_rounded_volume(1.0, 3.8, 0.1) - (PI * h * h * 1.8 - gap);
     let got = volume(&k, &mut b);
