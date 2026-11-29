@@ -1982,7 +1982,7 @@ impl<'t> Assembly<'t> {
         let poles = SurfaceEval::new(&surface).ok();
         let at_pole = |uv: [f64; 2], reach: f64| -> R<bool> {
             Ok(match &poles {
-                Some(e) => e.pole_within(uv, reach)?.iter().any(|p| *p),
+                Some(e) => e.pole_if_certified(uv, reach)?.iter().any(|p| *p),
                 None => false,
             })
         };
