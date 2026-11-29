@@ -4107,8 +4107,10 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// [`Error::Argument`] for a law that is no clamped B-spline of degree 1 to 3 from 0 to 1 with
 /// 2 to [`MAX_LAW_RADII`] radii each in [0, [`MAX_SIZE`]], an index past its list, or a
 /// `start` that is not a vertex of the edge; [`Error::Unsupported`] for a law whose radius is
-/// zero inside the edge; [`Error::NoRoom`] for a law whose balls fold over one another; the
-/// refusals of [`blend`]; those of the result contract ([`Contract::Closed`]).
+/// zero inside the edge, and for a law that ends at another radius than it starts at on a
+/// closed edge (its two ends one vertex, where the round would need both radii);
+/// [`Error::NoRoom`] for a law whose balls fold over one another; the refusals of [`blend`];
+/// those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable(
     body: &Body,
     edge: usize,
@@ -4364,6 +4366,17 @@ fn fillet_variable_impl(
         };
         if order.is_some() && !b.edge_list().contains(&e) {
             return Ok(Err(Error::Argument));
+        }
+        // a closed edge's two ends are one vertex: a law ending at another radius than it
+        // starts at asks for both radii there, so no round has it
+        if radii.first() != radii.last() {
+            if let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? {
+                if s == t {
+                    return Ok(Err(Error::Unsupported(
+                        "a radius law that ends at another radius than it starts at, on a closed edge",
+                    )));
+                }
+            }
         }
         let reversed = match start {
             VariableStart::Vertex(start) => {
