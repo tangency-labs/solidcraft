@@ -1254,7 +1254,7 @@ fn left_out_bodies(link: &DesignLink, from: Option<&str>, flat: bool, validation
 fn read_step_once(file: &Path, from: Option<&str>, step_names: &str, flat: bool, validation: solidcraft_kernel::Validation) -> StepReadOnce {
     let bytes = read_link(file, from, false).map_err(|e| e.to_string())?;
     let probe = DesignLink { step_names: Some(step_names.to_string()), ..Default::default() };
-    let ((_, feature, ..), _) = source_bodies(file, &bytes, &probe, flat, validation).map_err(|e| e.to_string())?;
+    let ((_, feature, ..), _, _) = source_bodies(file, &bytes, &probe, flat, validation, false, false).map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
     Ok((name, kind, body_names, invisible, warnings, import, DesignLink::file_digest(&bytes)))
 }
@@ -2086,7 +2086,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
         if body.body.is_mesh() || !linked(body) {
             continue;
         }
-        let source_faces = solidcraft_doc::naming::face_names(source);
+        let source_faces = solidcraft_doc::naming::face_names(body);
         let multi_lump = painted_b.body.record().material_regions().len() >= 2;
         let lumps = if multi_lump { painted_b.body.lumps().map_err(|e| EngineError::Other(format!("{shown}: {e}")))? } else { Vec::new() };
         if lumps.len() <= 1 {
@@ -2136,14 +2136,14 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     // Each kept body's component and the frame that takes it from where the design shows it into
     // that component's own frame, in the order the Import feature builds them.
     if !source.is_empty() {
-        let mut frames: std::collections::BTreeMap<u64, Mat> = std::collections::BTreeMap::new();
+        let mut frames: std::collections::BTreeMap<u64, solidcraft_doc::Mat> = std::collections::BTreeMap::new();
         for body in &sources {
             let component = owners.get(&body.name).map_or(0, |(component, _)| *component);
             let frame = match frames.get(&component) {
                 Some(frame) => *frame,
                 None => {
                     let placed = if component == 0 { solidcraft_doc::IDENTITY } else { part.doc.component_transform(component) };
-                    let frame = mat_inverse(&placed)
+                    let frame = solidcraft_doc::mat_inverse(&placed)
                         .ok_or_else(|| EngineError::Other(format!("{shown}: the placement of linked body {} can't be inverted", body.name)))?;
                     frames.insert(component, frame);
                     frame
@@ -3269,7 +3269,7 @@ struct ApplyContext<'a> {
     needs_first_refresh: &'a mut bool,
     /// Links whose bodies changed and whose design's components are kept: their placements are
     /// synced once the refresh has the new bodies.
-    tree_queue: &'a mut Vec<(u64, u64, tree::SourceTree, tree::Keep, Option<solidcraft_doc::ModelState>)>,
+    tree_queue: &'a mut Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
 }
 
 fn link_threads_for(sources: &[SourceProperties]) -> Vec<Vec<solidcraft_doc::ThreadInfo>> {
@@ -3296,10 +3296,11 @@ fn eval_job_sequential(job: &EvalJob, validation: solidcraft_kernel::Validation)
         ..Default::default()
     };
     source_bodies(&job.file, &job.bytes, &probe, job.flat, validation, job.structure, job.joints)
-        .map(|((_, sf, faces, metadata, properties, meshes), source, _)| EvaluatedLink {
+        .map(|((_, sf, faces, metadata, properties, meshes, repair_notes), source, _)| EvaluatedLink {
             kind: sf.kind,
             body_names: sf.body_names,
             warnings: sf.warnings,
+            repair_notes,
             import: sf.import,
             faces,
             metadata,
@@ -3733,7 +3734,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut realigned_features: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut post_entries: Vec<PostRefreshEntry> = Vec::new();
     let mut needs_first_refresh = false;
-    let mut tree_queue: Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<solidcraft_doc::ModelState>)> = Vec::new();
+    let mut tree_queue: Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
 
     for (slot, target) in targets.into_iter().enumerate() {
         if solidcraft_doc::progress::cancelled() {
@@ -4003,7 +4004,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     // calls them, once the refresh has its new bodies.
     let mut tree_changed: std::collections::HashMap<u64, bool> = std::collections::HashMap::new();
     for (slot, comp, feature, source, keep, as_it_was) in tree_queue {
-        let synced = tree::sync(s, comp, feature, &source, keep, as_it_was.as_ref(), &mut link_warnings[slot])?;
+        let synced = tree::sync(s, comp, feature, &source, keep, as_it_was.as_deref(), &mut link_warnings[slot])?;
         if synced.changed {
             tree_changed.insert(comp, true);
         }
@@ -5306,13 +5307,14 @@ fn take_design(
     // Read/evaluate the candidate before changing anything. Session::execute owns the single
     // undo step and restores both the document and evaluated state on any later failure.
     let joints = !keep.flexible_in(&s.doc, comp).is_empty();
-    let ((source_name, sf, faces, metadata, properties, meshes), source, read) =
+    let ((source_name, sf, faces, metadata, properties, meshes, repair_notes), source, read) =
         linked_bodies_read(file, s.path.as_deref(), configuration, s.validation(), structure, joints).map_err(|e| bad(cmd, e.to_string()))?;
     let source_names = sf.body_names.clone();
     let geometry_changed = !s.doc.feature(link.feature).is_some_and(|f| same_import_source(&f.kind, &sf.kind))
         || link_meshes(s, comp, link.feature) != meshes.as_slice();
     let path = stored(s.path.as_deref(), file);
     let mut warnings = sf.warnings;
+    warnings.extend(repair_notes);
     if structure || link.tree.is_some() {
         tree::fits(s, comp, &source, keep).map_err(|e| bad(cmd, e.to_string()))?;
     }
@@ -6662,7 +6664,8 @@ mod tests {
         let bytes = solidcraft_io::write_design(&doc).unwrap();
         for name in ["part.FCStd", "part.fcstd", "part.3dm"] {
             let source = Source::File(dir.join(name));
-            let ((_, feature, ..), _) = design_bodies(&source, &bytes, None, Default::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let ((_, feature, ..), _, _) =
+                design_bodies(&source, &bytes, None, Default::default(), false, false).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(feature.body_names.len(), 1, "{name}");
         }
         assert_eq!(step_label("/a/part.FCStd"), "/a/part.step");

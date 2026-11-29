@@ -681,6 +681,7 @@ pub(super) fn sync(
                     parent,
                     name,
                     transform: o.transform,
+                    base_transform: None,
                     grounded: false,
                     bom_type: o.bom_type,
                     expressed_moves: Vec::new(),

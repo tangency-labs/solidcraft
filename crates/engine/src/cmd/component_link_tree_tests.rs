@@ -1861,6 +1861,7 @@ fn every_placement_is_refused_where_a_design_has_more_placements_than_can_be_lis
                 parent,
                 name,
                 transform: solidcraft_doc::IDENTITY,
+                base_transform: None,
                 grounded: false,
                 bom_type: None,
                 expressed_moves: Vec::new(),

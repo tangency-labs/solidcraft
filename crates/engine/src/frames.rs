@@ -309,9 +309,6 @@ impl Mapper<'_> {
             return Some(Value::Object(object));
         };
         let under = if self.here { None } else { frame_at(self.s, self.world, &self.f, p, body, None) };
-
-        let p = crate::params::vec3(v)?;
-        let under = if self.here { None } else { frame_at(self.s, self.world, &self.f, p, body, None) };
         let m = if self.here { self.f.sketch } else { under.as_ref().map(|(m, _)| *m).unwrap_or(self.f.active) };
         self.first.get_or_insert(m);
         let out = self.local_point(&m, p);
