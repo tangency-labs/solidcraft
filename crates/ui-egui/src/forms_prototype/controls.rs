@@ -113,7 +113,7 @@ pub(super) fn sync(app: &mut SolveApp) {
     }
 }
 fn labels(app: &SolveApp) -> [String; 3] {
-    ["forms.prototype.x", "forms.prototype.y", "forms.prototype.z"].map(|s| app.tr(s).to_owned())
+    [msg!("forms.prototype.x"), msg!("forms.prototype.y"), msg!("forms.prototype.z")].map(|s| app.tr(s).to_owned())
 }
 fn inputs(ui: &mut egui::Ui, labels: &[String; 3], values: &mut [String; 3]) {
     for (label, value) in labels.iter().zip(values) {
@@ -124,7 +124,7 @@ pub(super) fn transform_mode(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let response = crate::ui_kit::button(
             ui,
-            app.tr("forms.prototype.move_mode"),
+            tr!(app, "forms.prototype.move_mode"),
             if !app.forms_prototype.scale { crate::ui_kit::Button::SmallSelected } else { crate::ui_kit::Button::Small },
         );
         crate::scenario::publish_target("forms_move_mode", response.rect);
@@ -133,7 +133,7 @@ pub(super) fn transform_mode(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         let response = crate::ui_kit::button(
             ui,
-            app.tr("forms.prototype.scale_mode"),
+            tr!(app, "forms.prototype.scale_mode"),
             if app.forms_prototype.scale { crate::ui_kit::Button::SmallSelected } else { crate::ui_kit::Button::Small },
         );
         crate::scenario::publish_target("forms_scale_mode", response.rect);
@@ -143,8 +143,9 @@ pub(super) fn transform_mode(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 pub(super) fn transform_frame(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let labels: [String; 3] = ["forms.prototype.global", "forms.prototype.view", "forms.prototype.selection"].map(|s| app.tr(s).to_owned());
-    let name = app.tr("forms.prototype.orientation").to_owned();
+    let labels: [String; 3] =
+        [msg!("forms.prototype.global"), msg!("forms.prototype.view"), msg!("forms.prototype.selection")].map(|s| app.tr(s).to_owned());
+    let name = tr!(app, "forms.prototype.orientation").to_owned();
     crate::ui_kit::choice_row(
         ui,
         &name,
@@ -156,11 +157,11 @@ pub(super) fn transform_frame(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !app.forms_prototype.elements.is_empty()
         && let Err(key) = basis(app)
     {
-        ui.colored_label(Tokens::get().warning, app.tr(key));
+        ui.colored_label(Tokens::get().warning, app.tr_by_id(key));
     }
-    let labels: [String; 4] =
-        ["forms.prototype.view_plane", "forms.prototype.x", "forms.prototype.y", "forms.prototype.z"].map(|s| app.tr(s).to_owned());
-    let name = app.tr("forms.prototype.drag_constraint").to_owned();
+    let labels: [String; 4] = [msg!("forms.prototype.view_plane"), msg!("forms.prototype.x"), msg!("forms.prototype.y"), msg!("forms.prototype.z")]
+        .map(|s| app.tr(s).to_owned());
+    let name = tr!(app, "forms.prototype.drag_constraint").to_owned();
     let mut axis = match app.forms_prototype.axis {
         Axis::View => 0,
         Axis::X => 1,
@@ -178,30 +179,31 @@ pub(super) fn transform_frame(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn symmetry(app: &mut SolveApp, ui: &mut egui::Ui) {
     let current = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref().map(|s| s.axis));
     let mut selected = current.map_or(0, |n| n + 1);
-    let labels: [String; 4] = ["forms.prototype.off", "forms.prototype.yz", "forms.prototype.xz", "forms.prototype.xy"].map(|s| app.tr(s).to_owned());
-    let label = app.tr("forms.prototype.symmetry").to_owned();
+    let labels: [String; 4] = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
+        .map(|s| app.tr(s).to_owned());
+    let label = tr!(app, "forms.prototype.symmetry").to_owned();
     crate::ui_kit::choice_row(ui, &label, "forms_symmetry", &mut selected, &labels.iter().map(String::as_str).collect::<Vec<_>>());
     let axis = selected.checked_sub(1);
     if axis != current {
         run(app, "form.prototype.symmetry", json!({"axis":axis}));
     }
     ui.horizontal(|ui| {
-        if crate::ui_kit::button(ui, app.tr("forms.prototype.pivot"), crate::ui_kit::Button::Normal).clicked() {
+        if crate::ui_kit::button(ui, tr!(app, "forms.prototype.pivot"), crate::ui_kit::Button::Normal).clicked() {
             app.forms_prototype.setting_pivot = true;
         }
-        if crate::ui_kit::button(ui, app.tr("forms.prototype.reset_pivot"), crate::ui_kit::Button::Normal).clicked() {
+        if crate::ui_kit::button(ui, tr!(app, "forms.prototype.reset_pivot"), crate::ui_kit::Button::Normal).clicked() {
             app.forms_prototype.pivot = None;
             app.forms_prototype.setting_pivot = false;
         }
     });
 }
 pub(super) fn parameters(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let dimensions = app.tr("forms.prototype.dimensions").to_owned();
-    let segments = app.tr("forms.prototype.segments").to_owned();
-    let apply = app.tr("forms.prototype.apply_parameters").to_owned();
+    let dimensions = tr!(app, "forms.prototype.dimensions").to_owned();
+    let segments = tr!(app, "forms.prototype.segments").to_owned();
+    let apply = tr!(app, "forms.prototype.apply_parameters").to_owned();
     let kind = app.session.forms_prototype.as_ref().map_or("box", |f| f.parameters.kind.as_str());
     let rows = parameter_rows(kind);
-    let translated = |rows: ParameterRows| rows.iter().map(|&(i, key)| (i, app.tr(key).to_owned())).collect::<Vec<_>>();
+    let translated = |rows: ParameterRows| rows.iter().map(|&(i, key)| (i, app.tr_by_id(key).to_owned())).collect::<Vec<_>>();
     let (dimension_rows, segment_rows, radius_rows) = (translated(rows.0), translated(rows.1), translated(rows.2));
     let locked = app.session.forms_prototype.as_ref().is_some_and(|f| f.hierarchy.is_some() || f.parameters.build().is_ok_and(|c| c != f.cage));
     let mut clicked = false;
@@ -232,7 +234,7 @@ pub(super) fn parameters(app: &mut SolveApp, ui: &mut egui::Ui) {
         clicked = response.clicked();
     });
     if locked {
-        ui.add(egui::Label::new(app.tr("forms.prototype.parameters_locked")).wrap());
+        ui.add(egui::Label::new(tr!(app, "forms.prototype.parameters_locked")).wrap());
     }
     if clicked {
         let f = &app.forms_prototype.controls;
@@ -251,13 +253,13 @@ pub(super) fn parameters(app: &mut SolveApp, ui: &mut egui::Ui) {
                         json!({"dimensions":d,"segments":s.map(|v|v as usize),"radii":[r0,r1],"tolerance":tolerance}),
                     );
                 } else {
-                    app.set_status(app.tr("forms.prototype.invalid_number").to_owned(), true);
+                    app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
                 }
             } else {
-                app.set_status(app.tr("forms.prototype.invalid_number").to_owned(), true);
+                app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
             }
         } else {
-            app.set_status(app.tr("forms.prototype.invalid_number").to_owned(), true);
+            app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
         }
     }
 }
@@ -282,12 +284,13 @@ fn parameter_rows(kind: &str) -> (ParameterRows, ParameterRows, ParameterRows) {
 }
 pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     if cfg!(target_arch = "wasm32") && surface::cap_selected(app) {
-        ui.add(egui::Label::new(app.tr("forms.fill.cap_rim_editing")).wrap());
+        ui.add(egui::Label::new(tr!(app, "forms.fill.cap_rim_editing")).wrap());
         return;
     }
     let labels = labels(app);
-    let titles: [String; 3] = ["forms.prototype.translation", "forms.prototype.rotation", "forms.prototype.scale"].map(|s| app.tr(s).to_owned());
-    let apply = app.tr("forms.prototype.transform").to_owned();
+    let titles: [String; 3] =
+        [msg!("forms.prototype.translation"), msg!("forms.prototype.rotation"), msg!("forms.prototype.scale")].map(|s| app.tr(s).to_owned());
+    let apply = tr!(app, "forms.prototype.transform").to_owned();
     let fields = &mut app.forms_prototype.controls;
     ui.label(&titles[0]);
     inputs(ui, &labels, &mut fields.translation);
@@ -304,20 +307,21 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     let previous = (app.forms_prototype.controls.tolerance.clone(), app.forms_prototype.controls.operation);
     let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
-    let tolerance = app.tr("forms.prototype.tolerance").to_owned();
-    let operation = app.tr("forms.prototype.operation").to_owned();
+    let tolerance = tr!(app, "forms.prototype.tolerance").to_owned();
+    let operation = tr!(app, "forms.prototype.operation").to_owned();
     let options: [String; 4] =
-        ["forms.prototype.new_body", "forms.prototype.join", "forms.prototype.cut", "forms.prototype.intersect"].map(|s| app.tr(s).to_owned());
+        [msg!("forms.prototype.new_body"), msg!("forms.prototype.join"), msg!("forms.prototype.cut"), msg!("forms.prototype.intersect")]
+            .map(|s| app.tr(s).to_owned());
     let fields = &mut app.forms_prototype.controls;
     crate::ui_kit::expr_row(ui, &tolerance, &mut fields.tolerance);
     if !profile {
         crate::ui_kit::choice_row(ui, &operation, "forms_operation", &mut fields.operation, &options.iter().map(String::as_str).collect::<Vec<_>>());
         if fields.operation != 0 {
-            let label = app.tr("forms.prototype.show_combination").to_owned();
+            let label = tr!(app, "forms.prototype.show_combination").to_owned();
             let response = crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.show_combination);
             crate::scenario::publish_handle("forms_show_combination", response.rect.center());
             if let Some(Err(error)) = combine_preview::result(app) {
-                let detail = solidcraft_ui_text::format("forms.prototype.combination_error", &[("error", error)]);
+                let detail = tr!("forms.prototype.combination_error", error = error);
                 crate::ui_kit::text(ui, &detail, crate::ui_kit::Text::Note("form_combination_error"));
             }
         }
@@ -337,19 +341,19 @@ pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn delete_selected_cap(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     let Some(cap) = surface::selected_cap(app) else { return false };
     if let Some(reason) = tool_panel::topology_unavailable(app, "delete_faces") {
-        app.set_status(app.tr(reason).to_owned(), true);
+        app.set_status(app.tr_by_id(reason).to_owned(), true);
         return true;
     }
     let Some(tolerance) = tolerance(app) else {
-        app.set_status(app.tr("forms.prototype.invalid_tolerance").to_owned(), true);
+        app.set_status(tr!(app, "forms.prototype.invalid_tolerance").to_owned(), true);
         return true;
     };
     finish::command(app, ctx, "form.prototype.topology", json!({"tool":"delete_faces","faces":[cap],"tolerance":tolerance}));
     true
 }
 pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let distance = app.tr("forms.prototype.distance").to_owned();
-    let sharpness = app.tr("forms.prototype.sharpness").to_owned();
+    let distance = tr!(app, "forms.prototype.distance").to_owned();
+    let sharpness = tr!(app, "forms.prototype.sharpness").to_owned();
     crate::ui_kit::expr_row(ui, &distance, &mut app.forms_prototype.controls.distance);
     crate::ui_kit::expr_row(ui, &sharpness, &mut app.forms_prototype.controls.sharpness);
     let mut action = None;
@@ -374,8 +378,8 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
             let reason = tool_panel::topology_unavailable(app, tool);
             // The button must take part in this row's wrap calculation.
             // An enabled child scope allocates only after drawing its content.
-            let r = ui.add_enabled(reason.is_none(), |ui: &mut egui::Ui| crate::ui_kit::button(ui, app.tr(key), crate::ui_kit::Button::Normal));
-            let r = if let Some(reason) = reason { r.backing_on_disabled_hover_text(app.tr(reason)) } else { r };
+            let r = ui.add_enabled(reason.is_none(), |ui: &mut egui::Ui| crate::ui_kit::button(ui, app.tr_by_id(key), crate::ui_kit::Button::Normal));
+            let r = if let Some(reason) = reason { r.backing_on_disabled_hover_text(app.tr_by_id(reason)) } else { r };
             crate::scenario::publish_target(&format!("forms_topology_{tool}"), r.rect);
             if r.clicked() {
                 action = Some(tool);
@@ -384,7 +388,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     if let Some(tool) = action {
         if let Some(reason) = tool_panel::topology_unavailable(app, tool) {
-            app.set_status(app.tr(reason).to_owned(), true);
+            app.set_status(app.tr_by_id(reason).to_owned(), true);
             return;
         }
         if let Some(mode) = tool_panel::topology_mode(tool) {
@@ -411,7 +415,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let dirs = match basis(app) {
                     Ok(dirs) => dirs,
                     Err(key) => {
-                        app.set_status(app.tr(key).to_owned(), true);
+                        app.set_status(app.tr_by_id(key).to_owned(), true);
                         return;
                     }
                 };
@@ -439,15 +443,15 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
                 app.forms_prototype.pivot = None;
             }
         } else {
-            app.set_status(app.tr("forms.prototype.invalid_number").to_owned(), true);
+            app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
         }
     }
 }
 pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let label = app.tr("forms.prototype.projection_direction").to_owned();
+    let label = tr!(app, "forms.prototype.projection_direction").to_owned();
     let options: [String; 5] =
         ["forms.prototype.best_fit", "forms.prototype.x", "forms.prototype.y", "forms.prototype.z", "forms.prototype.oriented_normal"]
-            .map(|s| app.tr(s).to_owned());
+            .map(|s| app.tr_by_id(s).to_owned());
     crate::ui_kit::choice_row(
         ui,
         &label,
@@ -455,16 +459,16 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
         &mut app.forms_prototype.controls.projection_direction,
         &options.iter().map(String::as_str).collect::<Vec<_>>(),
     );
-    let label = app.tr("forms.prototype.projection_controls").to_owned();
+    let label = tr!(app, "forms.prototype.projection_controls").to_owned();
     crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.controls.projection_controls);
     let mut action = None;
     ui.horizontal(|ui| {
-        let r = crate::ui_kit::button(ui, app.tr("forms.prototype.flatten"), crate::ui_kit::Button::Normal);
+        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.flatten"), crate::ui_kit::Button::Normal);
         crate::scenario::publish_handle("forms_flatten", r.rect.center());
         if r.clicked() {
             action = Some("flatten");
         }
-        let r = crate::ui_kit::button(ui, app.tr("forms.prototype.straighten"), crate::ui_kit::Button::Normal);
+        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.straighten"), crate::ui_kit::Button::Normal);
         crate::scenario::publish_handle("forms_straighten", r.rect.center());
         if r.clicked() {
             action = Some("straighten");
@@ -482,7 +486,7 @@ pub(super) fn operation(app: &SolveApp) -> usize {
 }
 pub(super) fn commit_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     let fields = &app.forms_prototype.controls;
-    let tolerance = tolerance(app).ok_or_else(|| app.tr("forms.prototype.invalid_tolerance").to_owned())?;
+    let tolerance = tolerance(app).ok_or_else(|| tr!(app, "forms.prototype.invalid_tolerance").to_owned())?;
     if app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some()) {
         return Ok(json!({"tolerance":tolerance}));
     }
@@ -506,11 +510,11 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
     let (Some(t), Some(r), Some(s)) =
         (array(app, &fields.translation, Kind::Length), array(app, &fields.rotation, Kind::Angle), array(app, &fields.scale, Kind::Unitless))
     else {
-        app.set_status(app.tr("forms.prototype.invalid_number").to_owned(), true);
+        app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
         return;
     };
     if t.iter().chain(&r).chain(&s).any(|v| !v.is_finite()) || s.iter().any(|v| *v <= 0.0) {
-        app.set_status(app.tr("forms.prototype.invalid_number").to_owned(), true);
+        app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
         return;
     }
     let Some(triad) = triad(app) else {
@@ -519,7 +523,7 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
     let dirs = match basis(app) {
         Ok(dirs) => dirs,
         Err(key) => {
-            app.set_status(app.tr(key).to_owned(), true);
+            app.set_status(app.tr_by_id(key).to_owned(), true);
             return;
         }
     };
@@ -538,7 +542,7 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
         .map(|(&point, &weight)| solidcraft_kernel::services::form_transform::numeric(point, center, dirs, t, r, s, weight).map(|p| [p.x, p.y, p.z]))
         .collect();
     let Some(positions) = positions else {
-        app.set_status(app.tr("forms.prototype.invalid_number").to_owned(), true);
+        app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
         return;
     };
     let command = if targets.control { "form.prototype.set_vertices" } else { "form.prototype.set_surface_vertices" };
