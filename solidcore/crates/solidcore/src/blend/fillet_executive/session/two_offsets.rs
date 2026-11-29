@@ -2328,18 +2328,39 @@ mod tests {
             let d = 0.2;
             let mut k = fixed_kernel();
             let mut b = cut_bar(&mut k, 0.0);
-            let rim = bar_rim(&k, &b);
-            assert_eq!(rim.len(), 8);
-            let mut s = FilletSession::new(&mut k, &mut b).unwrap();
-            s.prepare_chamfers_along(&k, &rim, &[ChamferSize::Distances([d, d])], &[])
+            let start = crate::topology::brep::p1::edges(&b, None)
+                .unwrap()
+                .into_iter()
+                .find(|&e| {
+                    crate::query::api_queries::edge_closest_point(
+                        &k,
+                        &b,
+                        e,
+                        Point3::new(0.0, 20.0, 6.0),
+                    )
+                    .unwrap()
+                    .closest
+                    .distance
+                        < 1e-9
+                })
                 .unwrap();
-            s.create_corners(&k, None).unwrap();
-            for corner in s.fillet_corners().unwrap() {
-                s.set_corner_bevel(corner, true).unwrap();
-            }
-            s.do_filleting(&mut k, None).unwrap();
-            drop(s);
+            let chain = crate::blend::blend_refusal::tangent_chain(
+                &k,
+                &mut b,
+                &[start],
+                0.5_f64.to_radians(),
+            )
+            .unwrap();
+            assert_eq!(chain.len(), 8);
+            let end = face_holding(&k, &b, |bx| {
+                bx.min().z < 0.5 && bx.max().z > 5.5 && bx.min().y > 18.0 && bx.max().y < 25.0
+            });
+            assert_eq!(end.len(), 1);
+            chamfer_setbacks(&mut k, &mut b, &chain, &[[d, d]; 8], &[end[0]; 8]).unwrap();
             assert!(closed(&b));
+            // built as chamfers of setbacks, one per rim edge (no piece: the square cut's seams
+            // lie in the station planes)
+            assert_eq!(setback_faces(&k, &b).len(), 8);
             let want = 20.0 * (236.0 + PI) - d * d * (42.0 + PI * (1.0 - d / 3.0));
             let got = volume(&k, &mut b);
             assert!((got - want).abs() <= 1e-9 * want, "{got} against {want}");
