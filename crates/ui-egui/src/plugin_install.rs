@@ -184,6 +184,7 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
         .iter()
         .map(|group| match group.as_str() {
             "app" | "doc" | "file" | "plugin" => tr(&std::format!("prefs.plugin_group_{group}")).to_string(),
+            "gpu-compute" => tr("prefs.plugin_group_gpu_compute").to_string(),
             other => other.to_string(),
         })
         .collect();

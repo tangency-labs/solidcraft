@@ -79,6 +79,7 @@ fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, grant
     }
     Ok(())
 }
+mod compute;
 include!(concat!(env!("OUT_DIR"), "/panels.rs"));
 include!(concat!(env!("OUT_DIR"), "/exporter.rs"));
 
@@ -1302,6 +1303,7 @@ fn execute<H: PluginHost + 'static>(
             Wit::Current => {
                 let mut linker = Linker::new(&engine);
                 link_host_query(&mut linker, &store.data().granted_capabilities)?;
+                compute::link_compute(&mut linker, &store.data().granted_capabilities)?;
                 folders::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 let guest = bindings::CommandPlugin::instantiate(&mut store, &component, &linker)?;
@@ -1342,7 +1344,11 @@ fn execute<H: PluginHost + 'static>(
     // Fuel can run out between epoch ticks. If a hook has also crossed its deadline, report
     // the typed timeout even when the fuel trap was the first opportunity to stop it.
     let expired = dialog && store.data().deadline.expired(Instant::now());
-    (store.into_data(), outcome.map_err(|error| with_limits(if expired { deadline() } else { error }, deadline_ms)))
+    let mut state = store.into_data();
+    if state.granted_capabilities.iter().any(|capability| capability == craft_plugin::compute::CAPABILITY) {
+        state.host.finish_compute();
+    }
+    (state, outcome.map_err(|error| with_limits(if expired { deadline() } else { error }, deadline_ms)))
 }
 
 fn store_limits(limits: &Limits, table_elements: usize) -> StoreLimits {
@@ -1522,9 +1528,11 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
     } else if ui::enabled(runtime) || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
     {
         panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        compute::link_compute(&mut linker, &manifest.granted_capabilities()).map_err(link)?;
         panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else {
         bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        compute::link_compute(&mut linker, &manifest.granted_capabilities()).map_err(link)?;
         bindings::CommandPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     }
     Ok(())

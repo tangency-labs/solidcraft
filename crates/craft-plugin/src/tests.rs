@@ -2431,3 +2431,94 @@ fn a_manifest_without_themes_reads_and_writes_as_before() {
     assert_eq!(written["runtime"]["module"], "plugin.wasm");
     assert!(parse(&json!({"id":"sample","name":"Sample","version":"1","themes":[{"id":"a","source":"a.json"}]})).is_err());
 }
+
+#[derive(Default)]
+struct MockCompute;
+
+impl crate::compute::BufferBackend for MockCompute {
+    type Buffer = std::cell::RefCell<Vec<u8>>;
+
+    fn allocate(&mut self, bytes: u64) -> crate::Result<Self::Buffer> {
+        Ok(std::cell::RefCell::new(vec![0; bytes as usize]))
+    }
+
+    fn upload(&mut self, buffer: &mut Self::Buffer, offset: u64, bytes: &[u8]) -> crate::Result<()> {
+        let start = offset as usize;
+        buffer.get_mut()[start..start + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn download(&mut self, buffer: &Self::Buffer, offset: u64, bytes: u64) -> crate::Result<Vec<u8>> {
+        Ok(buffer.borrow()[offset as usize..(offset + bytes) as usize].to_vec())
+    }
+
+    fn submit_axpy(&mut self, batch: &[crate::compute::ResidentAxpy<'_, Self::Buffer>]) -> crate::Result<()> {
+        for operation in batch {
+            let source = operation.source.borrow();
+            let mut destination = operation.destination.borrow_mut();
+            for index in 0..operation.elements as usize {
+                let start = index * 4;
+                let x = f32::from_le_bytes(source[start..start + 4].try_into().unwrap());
+                let y = f32::from_le_bytes(destination[start..start + 4].try_into().unwrap());
+                destination[start..start + 4].copy_from_slice(&(y + operation.alpha * x).to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn compute_buffer_scope_checks_current_authority_and_resource_ownership() {
+    use crate::compute::{Authorization, BufferScope, Limits};
+
+    let approved = Authorization { declared: true, approved_package: Some("approved-package") };
+    let revoked = Authorization { approved_package: None, ..approved };
+    let different = Authorization { approved_package: Some("replaced-package"), ..approved };
+    let undeclared = Authorization { declared: false, ..approved };
+    let limits =
+        Limits { live_bytes: 16, buffers: 2, bytes_per_transfer: 8, total_transfer_bytes: 12, operations_per_batch: 4, total_work_items: 16 };
+    let make = |auth| BufferScope::new(MockCompute, "approved-package".into(), limits, auth);
+    assert!(make(undeclared).is_err());
+    let mut first = make(approved).unwrap();
+    let mut other = make(approved).unwrap();
+    let buffer = first.allocate(16, approved).unwrap();
+    let foreign = other.allocate(4, approved).unwrap();
+    assert!(matches!(first.download(foreign, 0, 4, approved), Err(crate::HostError::InvalidInput { .. })));
+    assert!(matches!(first.upload(buffer, 0, &[1; 4], revoked), Err(crate::HostError::PermissionDenied { .. })));
+    assert!(matches!(first.download(buffer, 0, 4, different), Err(crate::HostError::PermissionDenied { .. })));
+    assert!(matches!(first.allocate(4, approved), Err(crate::HostError::LimitExceeded { .. })));
+    assert!(first.download(buffer, u64::MAX - 3, 8, approved).is_err());
+    assert!(first.download(buffer, 0, 12, approved).is_err());
+    assert_eq!(first.download(buffer, 0, 4, approved).unwrap(), [0; 4]);
+    first.upload(buffer, 4, &[1, 2, 3, 4], approved).unwrap();
+    assert_eq!(first.download(buffer, 4, 4, approved).unwrap(), [1, 2, 3, 4]);
+    assert!(matches!(first.download(buffer, 0, 4, approved), Err(crate::HostError::LimitExceeded { .. })));
+    first.release(buffer).unwrap();
+    let replacement = first.allocate(16, approved).unwrap();
+    assert_ne!(buffer, replacement);
+    assert!(first.release(buffer).is_err());
+}
+
+#[test]
+fn compute_iterations_reuse_resident_buffers_and_refuse_invalid_batches_atomically() {
+    use crate::compute::{Authorization, Axpy, BufferScope, Limits};
+
+    let auth = Authorization { declared: true, approved_package: Some("fixture") };
+    let limits = Limits { live_bytes: 16, buffers: 2, bytes_per_transfer: 8, total_transfer_bytes: 24, operations_per_batch: 2, total_work_items: 6 };
+    let mut scope = BufferScope::new(MockCompute, "fixture".into(), limits, auth).unwrap();
+    let source = scope.allocate(8, auth).unwrap();
+    let destination = scope.allocate(8, auth).unwrap();
+    let data = |values: [f32; 2]| values.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    scope.upload(source, 0, &data([1.0, -2.0]), auth).unwrap();
+    scope.upload(destination, 0, &data([10.0, 20.0]), auth).unwrap();
+    let update = Axpy { source, destination, elements: 2, alpha: 2.0 };
+    let invalid = Axpy { elements: 3, ..update };
+    assert!(scope.submit_axpy(&[update, invalid], auth).is_err());
+    assert!(scope.submit_axpy(&[Axpy { destination: source, ..update }], auth).is_err());
+    assert!(scope.submit_axpy(&[update, update, update], auth).is_err());
+    scope.submit_axpy(&[update, update], auth).unwrap();
+    scope.submit_axpy(&[Axpy { source: destination, destination: source, alpha: 0.5, ..update }], auth).unwrap();
+    assert!(matches!(scope.submit_axpy(&[update], auth), Err(crate::HostError::LimitExceeded { .. })));
+    assert_eq!(scope.download(source, 0, 8, auth).unwrap(), data([8.0, 4.0]));
+    assert!(scope.download(destination, 0, 8, auth).is_err());
+}

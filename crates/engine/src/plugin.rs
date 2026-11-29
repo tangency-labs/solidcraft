@@ -341,7 +341,16 @@ fn validate_manifest(manifest: Manifest) -> Result<Manifest> {
 /// - `doc`: opens, creates, recovers or switches designs, or reads the open one's file (`doc.info`);
 /// - `app`: app settings, the window and diagnostics, outside any design;
 /// - `plugin`: reviews, installs, removes, inspects or runs plugins.
-pub const COMMAND_GROUPS: &[&str] = &["app", "doc", "file", "plugin"];
+pub const COMMAND_GROUPS: &[&str] = &["app", "doc", "file", "gpu-compute", "plugin"];
+
+pub use craft_plugin::compute;
+type ComputeFactory = dyn Fn(&str) -> craft_plugin::Result<Box<dyn compute::Buffers + Send>> + Send + Sync;
+static COMPUTE_FACTORY: std::sync::OnceLock<Box<ComputeFactory>> = std::sync::OnceLock::new();
+
+/// The native app installs its compute provider at the application boundary.
+pub fn configure_compute(factory: Box<ComputeFactory>) -> Result<()> {
+    COMPUTE_FACTORY.set(factory).map_err(|_| error("plugin compute provider is already configured"))
+}
 
 /// Commands outside the `file.` family that read or write files.
 const FILE_COMMANDS: &[&str] = &[
@@ -631,6 +640,8 @@ fn update_dialog_with_schema(
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
         scratch.plugin_state.storage_caller = storage_caller(&package.manifest, rt);
         let host = SolidCraftHost {
+            compute: None,
+            compute_identity: None,
             session: scratch,
             input_folders: Vec::new(),
             transaction: None,
@@ -877,6 +888,11 @@ fn run_package(
         scratch.plugin_state.caller_design = groups.contains("doc").then(|| session.doc_info());
         scratch.plugin_state.storage_caller = storage_caller(&package.manifest, rt);
         let host = SolidCraftHost {
+            compute: None,
+            compute_identity: (!read_only
+                && groups.contains("gpu-compute")
+                && package.manifest.granted_capabilities().iter().any(|cap| cap == compute::CAPABILITY))
+            .then(|| (package.manifest.id.clone(), package.approval.clone())),
             session: scratch,
             input_folders,
             transaction: None,
@@ -958,6 +974,8 @@ pub use tools::{explain_importer, explain_named, missing_grant, structured_error
 
 /// The application adapter owns a scratch transaction. Wasmtime sees only PluginHost.
 pub struct SolidCraftHost {
+    compute: Option<Box<dyn compute::Buffers + Send>>,
+    compute_identity: Option<(String, String)>,
     pub session: Session,
     input_folders: Vec<FileGrant>,
     transaction: Option<Session>,
@@ -1039,6 +1057,33 @@ fn storage_error(call: &str, error: crate::EngineError) -> HostError {
 /// `timeline.roll_to` moves only that private session's marker.
 pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", "model.edges", "model.faces", "timeline.roll_to"];
 impl PluginHost for SolidCraftHost {
+    fn compute_buffers(&mut self) -> craft_plugin::Result<compute::Access<'_>> {
+        let (id, package) = self.compute_identity.as_ref().ok_or_else(|| HostError::PermissionDenied { permission: "gpu-compute".into() })?;
+        self.session.plugin_state.refresh_stored();
+        if !self
+            .session
+            .plugin_state
+            .grants
+            .get(id)
+            .is_some_and(|grant| grant.package_hash.as_deref() == Some(package) && grant.command_groups.contains("gpu-compute"))
+        {
+            return Err(HostError::PermissionDenied { permission: "gpu-compute".into() });
+        }
+        if self.compute.is_none() {
+            let provider = COMPUTE_FACTORY.get().ok_or_else(|| HostError::UnsupportedCapability {
+                capability: compute::CAPABILITY.into(),
+                reason: "this application has no GPU compute provider".into(),
+            })?;
+            self.compute = Some(provider(package)?);
+        }
+        let buffers = self.compute.as_deref_mut().ok_or_else(|| HostError::Trap { reason: "compute scope could not be opened".into() })?;
+        Ok(compute::Access { buffers, authorization: compute::Authorization { declared: true, approved_package: Some(package) } })
+    }
+
+    fn finish_compute(&mut self) {
+        self.compute = None;
+    }
+
     fn importer_stage(&mut self, plugin: &str, preparing: bool) {
         solidcraft_doc::progress::importer_stage(Some((plugin, preparing)));
     }
