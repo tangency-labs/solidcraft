@@ -16590,6 +16590,59 @@ fn a_panel_let_go_on_the_toolbar_band_floats_just_below_it_drawn_every_frame() {
     }
 }
 
+/// A `controls` panel (docs/design/plugin-ui.md) draws a tree of the kit's own controls and sends
+/// presses and changes by node id to the entries the tree names, with the values from its data.
+#[test]
+fn plugin_controls_panel_sends_presses_and_changes_by_node_id() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    let mut data = PanelData::default();
+    data.set_data(&[Datum { path: "/coolant".into(), value: UiValue::Flag(true) }]).unwrap();
+    data.merge_frame();
+    panel.data = data;
+    let root = serde_json::json!({"control": "column", "id": "setup", "children": [
+        {"control": "label", "id": "title", "text": "Setup", "role": "heading"},
+        {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "choose"},
+        {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "show"}
+    ]});
+    panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Controls(ControlsSpec { root }) }] };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    {
+        let mut frame = |events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0);
+                },
+            )
+        };
+        frame(Vec::new());
+        assert!(crate::scenario::rect_of("plugin-panel:machining:tools:title").is_some(), "the label is drawn");
+        let post = crate::scenario::rect_of("plugin-panel:machining:tools:post").unwrap().center();
+        frame(crate::test_support::pointer(post, true));
+        frame(crate::test_support::pointer(post, false));
+        let coolant = crate::scenario::rect_of("plugin-panel:machining:tools:coolant").unwrap().left_center() + egui::vec2(6.0, 0.0);
+        frame(crate::test_support::pointer(coolant, true));
+        frame(crate::test_support::pointer(coolant, false));
+    }
+    assert_eq!(
+        actions,
+        vec![
+            ("show".into(), UiEvent { panel: "tools".into(), event: EventKind::Press, path: "post".into(), row: None, value: None }),
+            (
+                "choose".into(),
+                UiEvent { panel: "tools".into(), event: EventKind::Change, path: "coolant".into(), row: None, value: Some(UiValue::Flag(false)) }
+            ),
+        ]
+    );
+}
+
 /// #23395: an item list with nothing selected leaves a button's event without a row; an empty
 /// row id would have the whole press refused.
 #[test]

@@ -1131,3 +1131,26 @@ fn a_face_attachment_follows_its_face_into_the_piece_a_join_splits_off() {
     let want = 100_000.0 + 40.0 * a - 10.0 * o;
     assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));
 }
+
+#[test]
+fn a_face_extrude_whose_face_outline_cant_be_read_again_fails_instead_of_keeping_the_old_one() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Base"}));
+    let pad =
+        run(&mut s, "solid.extrude", json!({"face": [5, 5, 20], "distance": 10, "operation": "join", "name": "Pad"}))["feature"].as_u64().unwrap();
+    let FeatureKind::Extrude { sketch, .. } = s.doc.feature(pad).unwrap().kind else { panic!("extrude") };
+    let sketch = sketch.0;
+    check(&mut s, 1200.0 * 30.0, false, 30.0);
+    // The face's outline no longer reads as the attached face's (its link names another face):
+    // the sketch can't say where the face's edges are now.
+    let link = s.doc.sketch(sketch).unwrap().links.iter().position(|link| link.auto_face).unwrap();
+    s.doc_mut().sketch_mut(sketch).unwrap().links[link].face_name = Some("F9:start".into());
+    s.refresh();
+    let result = |id: u64| s.model.results.iter().find(|r| r.id == id).unwrap().clone();
+    let failed = result(sketch).error.unwrap_or_else(|| panic!("the sketch keeps its last outline: {:?}", result(sketch)));
+    assert!(failed.contains("is lost"), "{failed}");
+    assert!(result(pad).error.is_some(), "the pad is built from the stale outline");
+    // Only Base is left: 40 x 30 x 20.
+    let got: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((got - 24_000.0).abs() < 1e-6, "{got}");
+}

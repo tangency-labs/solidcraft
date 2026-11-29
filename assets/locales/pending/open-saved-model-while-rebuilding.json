@@ -1,0 +1,34 @@
+{
+  "en": {
+    "file_load.provisional": "Rebuilding {name}… Showing the saved model, view only, until this version of SolidCraft has rebuilt it.",
+    "file_load.provisional_done": "{name} is rebuilt."
+  },
+  "ar": {
+    "file_load.provisional": "جارٍ إعادة بناء {name}… يُعرض النموذج المحفوظ للعرض فقط حتى يُكمل هذا الإصدار من SolidCraft إعادة بنائه.",
+    "file_load.provisional_done": "اكتملت إعادة بناء {name}."
+  },
+  "de": {
+    "file_load.provisional": "{name} wird neu aufgebaut … Das gespeicherte Modell wird nur zum Ansehen gezeigt, bis diese Version von SolidCraft es neu aufgebaut hat.",
+    "file_load.provisional_done": "{name} ist neu aufgebaut."
+  },
+  "he": {
+    "file_load.provisional": "בונה מחדש את {name}… המודל השמור מוצג לצפייה בלבד עד שגרסה זו של SolidCraft תסיים לבנות אותו מחדש.",
+    "file_load.provisional_done": "{name} נבנה מחדש."
+  },
+  "ja": {
+    "file_load.provisional": "{name} を再構築しています… このバージョンの SolidCraft が再構築を終えるまで、保存されたモデルを表示のみで表示します。",
+    "file_load.provisional_done": "{name} の再構築が完了しました。"
+  },
+  "ko": {
+    "file_load.provisional": "{name}을(를) 다시 빌드하는 중… 이 버전의 SolidCraft가 다시 빌드를 마칠 때까지 저장된 모델을 보기 전용으로 보여 줍니다.",
+    "file_load.provisional_done": "{name}을(를) 다시 빌드했습니다."
+  },
+  "vi": {
+    "file_load.provisional": "Đang dựng lại {name}… Đang hiển thị mô hình đã lưu, chỉ để xem, cho đến khi phiên bản SolidCraft này dựng lại xong.",
+    "file_load.provisional_done": "Đã dựng lại {name}."
+  },
+  "zh": {
+    "file_load.provisional": "正在重建 {name}… 在此版本的 SolidCraft 完成重建之前，仅显示已保存的模型（仅供查看）。",
+    "file_load.provisional_done": "{name} 已重建。"
+  }
+}

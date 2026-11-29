@@ -10,7 +10,7 @@ kit itself. The rest of RFC 0015 stays: data binding with `set-data`, `repeat` a
 A plugin panel should look and behave exactly like a built-in one. Today the widget kinds are a
 second, hand-written list (`craft_plugin::ui::Widget`) with its own mapping onto kit calls in
 `crates/ui-egui/src/panel_runtime/plugin.rs`. Each new plugin need grows that list, or a JSON
-Schema annotation such as `x-solidcraft-choice` (#23421), one widget at a time. Each is a contract
+Schema annotation (`x-solidcraft-choice`, #23421, since reverted), one widget at a time. Each is a contract
 we keep forever, and each drifts a little from the kit control it imitates.
 
 So the kit becomes the vocabulary. A plugin names the kit control it wants and gives its props.
@@ -121,11 +121,11 @@ all panel data is (RFC 0015 section 1), and shown in the user's units.
 {"control": "column", "id": "drill", "children": [
   {"control": "label", "id": "title", "text": "Peck drilling", "role": "heading"},
   {"control": "line", "id": "mode", "children": [
-    {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "/peck"}, "on_change": "set_peck"},
-    {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set_coolant"}
+    {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "/peck"}, "on_change": "set-peck"},
+    {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set-coolant"}
   ]},
   {"control": "slider", "id": "depth", "label": "Peck depth", "unit": "length", "min": 0.5, "max": 10, "step": 0.5,
-   "value": {"bind": "/depth"}, "on_change": "set_depth"},
+   "value": {"bind": "/depth"}, "on_change": "set-depth"},
   {"control": "label", "id": "hint", "text": "Retracts fully after each peck.", "role": "hint"},
   {"control": "line", "id": "actions", "children": [
     {"control": "button", "id": "preview", "label": "Preview", "on_press": "preview"},
@@ -142,10 +142,10 @@ template a bind is relative to the item, and an event's `path` names the item's 
 {"control": "repeat", "id": "ops", "bind": "/ops", "kind_field": "kind", "children": [
   {"control": "template", "id": "pocket", "kind": "pocket", "children": [
     {"control": "slider", "id": "depth", "label": "Depth", "unit": "length", "min": 0, "max": 50,
-     "value": {"bind": "depth"}, "on_change": "op_edit"}
+     "value": {"bind": "depth"}, "on_change": "op-edit"}
   ]},
   {"control": "template", "id": "drill", "kind": "drill", "children": [
-    {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "peck"}, "on_change": "op_edit"}
+    {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "peck"}, "on_change": "op-edit"}
   ]}
 ]}
 ```
@@ -161,7 +161,7 @@ template a bind is relative to the item, and an event's `path` names the item's 
   let tree = panel! {
       column(id = "gear") {
           label(id = "title", text = "Gear", role = "heading")
-          slider(id = "teeth", label = "Teeth", min = 6, max = 120, step = 1, value = Bind("/teeth"), on_change = "set_teeth")
+          slider(id = "teeth", label = "Teeth", min = 6, max = 120, step = 1, value = Bind("/teeth"), on_change = "set-teeth")
           button(id = "make", label = "Make gear", tone = "primary", on_press = "make")
       }
   };
@@ -229,7 +229,7 @@ against it. The engine uses it at install, in `plugin test` and on every `set-co
 the app uses the same function before it draws. A kit test fails when a marker and the table
 disagree. So the CLI and the app refuse exactly the same trees.
 
-From the same table, the xtask also writes `docs/plugin-ui/generated/`:
+From the same table, the xtask also writes the kit crate's `plugin-ui/` folder (inside the crate, so it builds on its own):
 
 1. `solidcraft-ui.v<N>.schema.json`, a JSON Schema per version, for editors and authors. It
    describes shapes and values; the rules a schema can't express (unique ids, caps, declared
@@ -308,8 +308,9 @@ for it. Some controls are new kit-backed entries; the table names the kit functi
 **Plugin dialogs (the JSON Schema forms of entries)** stay as they are for authors: an entry's
 `input_schema` still makes its dialog. Underneath, the host builds the dialog as a control tree from
 the schema (a `number` property is a `number`, a string `oneOf` a `choice`, and so on), so dialogs
-and panels share one vocabulary and one renderer. `x-solidcraft-choice` (#23421) becomes the mapping
-"this property is drawn by the `icon_choices` control" and is kept for the plugins that use it. New
+and panels share one vocabulary and one renderer. A row of icon buttons for a choice is a
+presentation of the kit's own choice control, not a schema annotation (`x-solidcraft-choice`,
+#23421, was reverted before it shipped). New
 presentations are chosen by naming a control, never by a new `x-solidcraft-*` annotation. Later an
 entry may ship an optional `dialog` layout (a control tree bound to its schema's properties) for a
 dialog that wants sections or another order.

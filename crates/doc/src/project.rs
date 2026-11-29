@@ -1323,15 +1323,17 @@ fn saved_spline_pieces(sk: &Sketch, id: &str, geom: Vec<LinkGeom>, names: &[Stri
     if held.len() < 2 {
         return (geom, names.to_vec(), Vec::new());
     }
-    let ends: Vec<Vec2> = held.iter().flat_map(|(_, e)| *e).collect();
     let named = names.len() == geom.len();
     let mut out = Vec::with_capacity(geom.len());
     let mut out_names = Vec::with_capacity(names.len());
     let mut pieces_of = Vec::new();
     for (i, g) in geom.into_iter().enumerate() {
         let name = names.get(i).cloned().unwrap_or_default();
+        // Only the held pieces of this edge (by its name) cut it: another edge's end near one
+        // of its knots is no place to cut it.
+        let ends: Vec<Vec2> = held.iter().filter(|(k, _)| !name.is_empty() && held_names.get(*k) == Some(&name)).flat_map(|(_, e)| *e).collect();
         let cut = match &g {
-            LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(n) } => {
+            LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(n) } if ends.len() >= 4 => {
                 let spline = solidcraft_kernel::projection::PlanarSpline {
                     degree: usize::from(*degree),
                     knots: n.knots.clone(),
@@ -2521,7 +2523,9 @@ pub(crate) fn refresh_sketch_links_with(
         } else if l.auto_face {
             anchor
                 .filter(|anchor| {
-                    l.face_name.as_ref() == Some(&anchor.target.name) && matches!(&l.source,LinkSource::Face {body,..} if *body==anchor.target.body)
+                    // Either spelling of the face's name (a design saved before `blend(…)`).
+                    l.face_name.as_deref().is_some_and(|name| crate::persistent_name::same_face(name, &anchor.target.name))
+                        && matches!(&l.source,LinkSource::Face {body,..} if *body==anchor.target.body)
                 })
                 .ok_or_else(|| lost("exact auto-projected attachment"))
                 .and_then(|anchor| resolve_anchored_face_omitting(doc, st, plane, l.kind, anchor, &skip))
@@ -2608,6 +2612,14 @@ pub(crate) fn refresh_sketch_links_with(
                         warn.push(format!("projected {}: {e}", l.source.describe()));
                     }
                 }
+            }
+            // The outline of the face the sketch is attached to that can't be read again fails the
+            // sketch, as a projection lost by its name does: kept at its last geometry, it would
+            // hand the features after it the face as it was, not as it is. A sketch saved without
+            // its attachment (a design from before attachments) keeps its last outline as before.
+            Err(_) if l.auto_face && anchor.is_some() => {
+                let name = l.face_name.clone().or_else(|| anchor.map(|anchor| anchor.target.name.clone())).unwrap_or_default();
+                lost_by_name.push(lose_named(doc, sk, l, &name, lost_names, &mut warn));
             }
             Err(e) => {
                 sk.set_link_lost(&l.id, true);
