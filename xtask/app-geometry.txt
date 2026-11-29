@@ -901,7 +901,6 @@ crates/kernel/src/body.rs:Body::projected_on_cylinder cross,dot
 crates/kernel/src/body.rs:Body::retained_bytes triangles
 crates/kernel/src/body.rs:Body::transformed_sources cross,dot
 crates/kernel/src/boundary.rs:check_input normalized
-crates/kernel/src/boundary_network.rs:EdgeFaces::frame cross,dot,normalized
 crates/kernel/src/bridge.rs:ChainLine::nearest_with_distance dot
 crates/kernel/src/bridge.rs:Support::station cross,dot,normalized
 crates/kernel/src/bridge.rs:blend_between normalized
@@ -1018,11 +1017,6 @@ crates/kernel/src/meshbody.rs:mesh_ray cross,dot,normalized,raycast,triangles
 crates/kernel/src/meshbody.rs:unify_winding triangles
 crates/kernel/src/meshbody.rs:weld_mesh normalized,triangles
 crates/kernel/src/native/preview.rs:native_preview_mesh triangles
-crates/kernel/src/network.rs:EndCondition::natural dot
-crates/kernel/src/network.rs:EndCondition::scale dot
-crates/kernel/src/network.rs:end_frame dot,normalized
-crates/kernel/src/network.rs:network_surface dot
-crates/kernel/src/network.rs:refine dot
 crates/kernel/src/offset.rs:Surf::same dot
 crates/kernel/src/offset.rs:axes cross,normalized
 crates/kernel/src/offset.rs:surf_of cross,dot,normalized
