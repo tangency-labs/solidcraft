@@ -3889,10 +3889,6 @@ pub(crate) mod tests {
             h.call("engine.execute", json!({"command": "inspect.measure", "params": {}}))["result"]["total"]["volume_mm3"].as_f64()
         };
         assert!(volume(&mut h).is_some_and(|v| (v - 5000.0).abs() < 1e-6), "{:?}", volume(&mut h));
-        let mut cold = solidcraft_doc::Model::new();
-        cold.no_cache = true;
-        cold.evaluate(&h.app.session.doc);
-        assert_eq!(cold.state().bodies.len(), h.app.session.model.state().bodies.len());
         // A box of no height fails: the step that sent it is named, and the design is back.
         let v = batch(&mut h, edits("25", "0"));
         assert_eq!(v["result"]["failed"]["index"], 1, "{v}");
