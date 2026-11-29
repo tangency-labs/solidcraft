@@ -440,7 +440,7 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
             )
         });
         match made {
-            Ok(_) => app.set_localized_status(solidcraft_ui_text::format("ui.saved_to", &[("path", crate::display_user_path(&path))]), false),
+            Ok(_) => app.set_localized_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),
             Err(e) => app.set_status(e.to_string(), true),
         }
     });
@@ -524,9 +524,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
                 crate::ui_kit::section(ui, format!("contact:{id}"), &n, true, |ui| {
                     ui.horizontal(|ui| {
                         let count = s.get("occurrences").and_then(Value::as_array).map_or(0, Vec::len);
-                        ui.label(
-                            RichText::new(solidcraft_ui_text::format("contact.components_count", &[("count", &count.to_string())])).color(t.text_dim),
-                        );
+                        ui.label(RichText::new(tr!("contact.components_count", count = &count.to_string())).color(t.text_dim));
                         let suppress = crate::ui_kit::button(
                             ui,
                             solidcraft_ui_text::tr_label(if off { "Unsuppress" } else { "Suppress" }),
@@ -558,10 +556,8 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
                     } else if hits.is_empty() {
                         ui.label(RichText::new(solidcraft_ui_text::tr_label("none")).color(t.text_dim));
                     } else {
-                        let columns = [
-                            crate::ui_kit::Column::new(solidcraft_ui_text::tr("ui.bodies"), 2.0).flex(),
-                            crate::ui_kit::Column::new(solidcraft_ui_text::tr("ui.depth"), 1.0).flex(),
-                        ];
+                        let columns =
+                            [crate::ui_kit::Column::new(tr!("ui.bodies"), 2.0).flex(), crate::ui_kit::Column::new(tr!("ui.depth"), 1.0).flex()];
                         crate::ui_kit::report_list(ui, "contact_collisions", crate::ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| {
                             for (index, h) in hits.iter().enumerate() {
                                 table.row(ui, &index.to_string(), false, |row| {
@@ -700,7 +696,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         let labels: Vec<String> = moving.iter().map(|(_, n, _)| n.clone()).collect();
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let mut pos = moving.iter().position(|(i, _, _)| *i == tr.joint).unwrap_or(0);
-        form_row(ui, &solidcraft_ui_text::format("motion.track_name", &[("number", &(ti + 1).to_string())]), |ui| {
+        form_row(ui, &tr!("motion.track_name", number = &(ti + 1).to_string()), |ui| {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - t.control_height - t.space_8).max(0.0);
                 ui.allocate_ui(vec2(width, t.control_height), |ui| combo(ui, &format!("ms_joint{ti}"), &refs, &mut pos));
@@ -775,7 +771,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
                 .clicked();
         });
     });
-    // Show the pose at this step (again when the step or the keys change).
+    // Show the pose at this step (again when the step, the keys, or the design change).
     let params = study_params(&app.session, name, study.as_deref(), steps, tracks);
     if export {
         match &params {
@@ -785,8 +781,11 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
     }
     let key = {
         use std::hash::{Hash, Hasher};
+        let token = app.session.design_token();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         format!("{params:?}").hash(&mut h);
+        token.document_id.hash(&mut h);
+        token.revision.hash(&mut h);
         h.finish()
     };
     if *shown != Some((u64::from(now), key)) {
@@ -1584,5 +1583,49 @@ mod tests {
         assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "swing"]));
         assert_eq!(listed["studies"][0]["keys"][1]["points"][1][1], json!(30.0));
         assert_eq!(listed["studies"][0]["keys"][1]["expressions"], json!([null, "stroke"]));
+    }
+
+    #[test]
+    fn motion_study_preview_refreshes_when_referenced_parameter_changes() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 20)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let a_id = h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with("A:")).unwrap().id;
+        let b_id = h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with("B:")).unwrap().id;
+        h.app.run("occurrence.ground", json!({"occurrence": a_id, "grounded": true})).unwrap();
+        h.app.run("parameters.add", json!({"name": "stroke", "expression": "20 mm"})).unwrap();
+        h.app.run("joint.create", json!({"type": "slider", "name": "Rail", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}})).unwrap();
+        h.app.run("motion.study", json!({"name": "Drive", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]})).unwrap();
+
+        h.app.start("motion.study");
+        {
+            let k = &mut h.app.dialog.as_mut().unwrap().kind;
+            let Kind::Motion(mo) = k else { panic!("no Motion Study dialog") };
+            preset(&h.app.session, mo, &json!({"study": "Drive"})).unwrap();
+            let Mo::MotionStudy { step, .. } = mo else { panic!("no Motion Study dialog") };
+            *step = 10.0;
+        }
+        h.frame();
+        let base_x = h.app.session.doc.occurrences.iter().find(|o| o.id == b_id).unwrap().transform[3][0];
+        let move_x = |h: &crate::scenario::Harness| h.app.session.pending_moves.get(&b_id).map(|m| m[3][0] - base_x).unwrap_or(f64::NAN);
+        assert!((move_x(&h) - 20.0).abs() < 1e-6, "expected 20 mm preview delta, got {}", move_x(&h));
+
+        // Repeated frame with unchanged inputs/design does not recompute the preview.
+        let rev_idle = h.app.session.revision;
+        h.frame();
+        assert_eq!(h.app.session.revision, rev_idle);
+
+        // Changing the referenced parameter refreshes the open dialog preview immediately.
+        h.app.run("parameters.change", json!({"name": "stroke", "expression": "35 mm"})).unwrap();
+        h.frame();
+        assert!((move_x(&h) - 35.0).abs() < 1e-6, "expected refreshed 35 mm preview delta, got {}", move_x(&h));
+
+        let rev_after = h.app.session.revision;
+        h.frame();
+        assert_eq!(h.app.session.revision, rev_after);
     }
 }

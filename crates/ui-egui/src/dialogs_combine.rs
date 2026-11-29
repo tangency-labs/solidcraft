@@ -7,7 +7,6 @@
 use serde_json::{Value, json};
 use solidcraft_engine::doc::CombineConstraint;
 use solidcraft_engine::doc::joints::Constraint;
-use solidcraft_ui_text::tr;
 
 use crate::SolveApp;
 use crate::dialogs_assembly::{SNAPS, SnapPt, picked_snap};
@@ -70,7 +69,7 @@ fn pending(app: &SolveApp, inputs: &[SelInput]) -> Option<(Vec<Constraint>, Valu
 fn next_rule(app: &SolveApp, f: &PlacementForm, inputs: &[SelInput]) -> Option<Result<Value, String>> {
     let (fit, target, tool) = pending(app, inputs)?;
     let Some(rule) = f.rule.filter(|c| fit.contains(c)).or(fit.first().copied()) else {
-        return Some(Err(tr("constrain.none_fit").to_string()));
+        return Some(Err(tr!("constrain.none_fit").to_string()));
     };
     let mut p = json!({"type": rule.name(), "target": target, "tool": tool});
     match rule {
@@ -92,7 +91,7 @@ pub(crate) fn placement(app: &SolveApp, f: &PlacementForm, inputs: &[SelInput], 
         return None;
     }
     if tools != 1 {
-        return Some(Err(tr("ui.combine_placement_one_tool").to_string()));
+        return Some(Err(tr!("ui.combine_placement_one_tool").to_string()));
     }
     let mut rules = f.rules.clone();
     match next_rule(app, f, inputs) {
@@ -101,7 +100,7 @@ pub(crate) fn placement(app: &SolveApp, f: &PlacementForm, inputs: &[SelInput], 
         None => {}
     }
     if rules.is_empty() {
-        return Some(Err(tr("ui.combine_placement_empty").to_string()));
+        return Some(Err(tr!("ui.combine_placement_empty").to_string()));
     }
     Some(Ok(Value::Array(rules)))
 }
@@ -116,14 +115,14 @@ fn rule_label(i: usize, rule: &Value) -> String {
 /// True when Enter was pressed in a value.
 pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, f: &mut PlacementForm, inputs: &mut Vec<SelInput>, active: &mut usize, tools: usize) -> bool {
     let mut enter = false;
-    ui_kit::section(ui, "combine_placement", tr("ui.combine_placement"), f.on, |ui| {
+    ui_kit::section(ui, "combine_placement", tr!("ui.combine_placement"), f.on, |ui| {
         let one = tools == 1;
         ui.add_enabled_ui(one, |ui| {
-            let r = ui_kit::checkbox(ui, tr("ui.combine_place_tool"), &mut f.on);
+            let r = ui_kit::checkbox(ui, tr!("ui.combine_place_tool"), &mut f.on);
             crate::scenario::publish_handle("dialog:combine_place_tool", r.rect.center());
         });
         if !one {
-            status_line(ui, tr("ui.combine_placement_one_tool"), StatusTone::Dim);
+            status_line(ui, tr!("ui.combine_placement_one_tool"), StatusTone::Dim);
         }
         let shown = f.on && one;
         crate::dialogs::set_object_accepting(inputs, active, TOOL_REFERENCE, SNAPS, shown);
@@ -136,7 +135,7 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, f: &mut PlacementForm, inp
         for (i, rule) in f.rules.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(rule_label(i, rule));
-                let r = ui_kit::button(ui, tr("ui.combine_placement_remove"), ui_kit::Button::Normal);
+                let r = ui_kit::button(ui, tr!("ui.combine_placement_remove"), ui_kit::Button::Normal);
                 crate::scenario::publish_handle(&format!("dialog:combine_remove:{}", i + 1), r.rect.center());
                 if r.clicked() {
                     remove = Some(i);
@@ -149,25 +148,25 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, f: &mut PlacementForm, inp
         // The next rule: the rules its picks fit, its gap or angle, and Add.
         match pending(app, inputs) {
             None => {
-                status_line(ui, tr("ui.combine_placement_hint"), StatusTone::Dim);
+                status_line(ui, tr!("ui.combine_placement_hint"), StatusTone::Dim);
             }
             Some((fit, ..)) if fit.is_empty() => {
-                status_line(ui, tr("constrain.none_fit"), StatusTone::Error);
+                status_line(ui, tr!("constrain.none_fit"), StatusTone::Error);
             }
             Some((fit, ..)) => {
                 let mut pos = f.rule.and_then(|r| fit.iter().position(|c| *c == r)).unwrap_or(0);
                 let labels: Vec<&str> = fit.iter().map(|c| crate::dialogs_constrain::label(*c)).collect();
-                choice_row(ui, tr("constrain.type"), "combine_rule", &mut pos, &labels);
+                choice_row(ui, tr!("constrain.type"), "combine_rule", &mut pos, &labels);
                 f.rule = fit.get(pos).copied();
                 match f.rule {
-                    Some(Constraint::Angle) => enter |= expr_row(ui, tr("constrain.angle"), &mut f.angle),
+                    Some(Constraint::Angle) => enter |= expr_row(ui, tr!("constrain.angle"), &mut f.angle),
                     Some(Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent) => {
-                        enter |= expr_row(ui, tr("constrain.offset"), &mut f.offset)
+                        enter |= expr_row(ui, tr!("constrain.offset"), &mut f.offset)
                     }
                     _ => {}
                 }
-                ui_kit::checkbox(ui, tr("constrain.flip"), &mut f.flip);
-                let r = ui_kit::button(ui, tr("ui.combine_placement_add"), ui_kit::Button::Normal);
+                ui_kit::checkbox(ui, tr!("constrain.flip"), &mut f.flip);
+                let r = ui_kit::button(ui, tr!("ui.combine_placement_add"), ui_kit::Button::Normal);
                 crate::scenario::publish_handle("dialog:combine_add", r.rect.center());
                 if r.clicked()
                     && let Some(Ok(p)) = next_rule(app, f, inputs)
@@ -204,9 +203,9 @@ fn freedom(app: &SolveApp, inputs: &[SelInput]) -> Option<(String, bool)> {
         _ => String::new(),
     };
     let text = match dof {
-        0 => solidcraft_ui_text::format("constrain.fixed", &[("part", &tool)]),
-        1 => solidcraft_ui_text::format("constrain.dof_one", &[("part", &tool)]),
-        n => solidcraft_ui_text::format("constrain.dof", &[("part", &tool), ("count", &n.to_string())]),
+        0 => tr!("constrain.fixed", part = &tool),
+        1 => tr!("constrain.dof_one", part = &tool),
+        n => tr!("constrain.dof", part = &tool, count = &n.to_string()),
     };
     Some((text, false))
 }
