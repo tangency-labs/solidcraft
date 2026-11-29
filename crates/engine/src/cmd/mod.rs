@@ -68,6 +68,7 @@ mod features;
 mod features_more;
 mod hole_stacks;
 mod join_pieces;
+mod tab_slot;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
@@ -100,6 +101,8 @@ pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
 pub(crate) use features::PLANE_FORMS;
 pub use features::auto_operation;
+#[cfg(test)]
+pub(crate) use features::auto_operation_point_tests;
 pub(crate) use features::axis_dir_form;
 pub(crate) use features::axis_expr_form;
 pub(crate) use features::axis_line_object;
@@ -188,8 +191,11 @@ mod config;
 mod design_link;
 mod documents;
 mod file;
+#[cfg(test)]
+pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 mod file_library;
 pub(crate) use file_library::uses_file as file_library_uses_file;
+mod forms_prototype;
 pub mod frame;
 mod frame_end_cap;
 mod frame_gusset;
@@ -677,6 +683,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(dogbone::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
     v.extend(cell_grid::COMMANDS.iter());
+    v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(stretch::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
@@ -686,6 +693,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sheet::COMMANDS.iter());
     v.extend(plastic::COMMANDS.iter());
     v.extend(frame::COMMANDS.iter());
+    v.extend(forms_prototype::COMMANDS.iter());
     v.extend(frame_end_cap::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());

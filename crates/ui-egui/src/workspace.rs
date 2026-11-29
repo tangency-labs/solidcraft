@@ -462,7 +462,7 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
                 label: "Bodies",
                 ids: &["solid.shell", "solid.combine", "solid.finger_joint", "solid.split_body", "solid.scale", "solid.stretch", "solid.remove"],
             },
-            CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone"] },
+            CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone", "solid.tab_slot"] },
         ],
         _ => &[],
     }
@@ -598,7 +598,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "MODEL",
         panel: "MODIFY",
         promoted: 4,
-        ids: &["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull", "sheet.convert"],
+        ids: &["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull", "sheet.convert", "solid.tab_slot"],
     },
     Section {
         tab: "MODEL",
@@ -629,6 +629,12 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "MODEL", panel: "FINISH EDITING", promoted: 1, ids: &["component.finish_edit"] },
     // Sketches drive surfaces too: New Sketch leads the tab, as on MODEL and SHEET METAL.
     Section { tab: "SURFACE", panel: "SKETCH", promoted: 1, ids: &["sketch.create"] },
+    Section {
+        tab: "SURFACE",
+        panel: "FORMS",
+        promoted: 3,
+        ids: &["form.prototype.create", "form.pipe", "form.surface", "form.refined_weld", "form.blend.import", "form.blend.export"],
+    },
     Section {
         tab: "SURFACE",
         panel: "CREATE",
@@ -2090,6 +2096,7 @@ mod tests {
                 "solid.remove",
                 "sheet.convert",
                 "solid.dogbone",
+                "solid.tab_slot",
                 "timeline.delete",
             ]
         );

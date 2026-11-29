@@ -893,6 +893,50 @@ fn two_large_cylinders_touching_along_a_line_union() {
     }
 }
 
+/// tangency-labs/solidcraft#18235: two equal cylinders of radius 5 along z from −30 to 30, at
+/// x = 26 and x = 36 − ε, so that they overlap by ε, united, with the seam where solidcore puts
+/// a cylinder's (on the touching line) and where SolidCraft does (`rod`). Up to the contact
+/// tolerance (1e-5), at it too, the walls touch along one line and the coplanar caps' rims at
+/// one point (docs/booleans.md §6). At exactly 1e-5 each cylinder's rim point at the touch lies
+/// the tolerance inside the other's cap, a rounding past it: the face classification took it
+/// for a point inside that cap, each cap got an isolated vertex at its own rim vertex, and the
+/// union failed the check (`SmFace` tests 32 and 39). The point is on the rim, as the contact
+/// says, and the union is the two valid solids touching along the line, of the two volumes
+/// 2 · π · 5² · 60 (the lens they share is under 6e-6 mm³).
+#[test]
+fn two_cylinders_overlapping_by_up_to_the_tolerance_unite_as_touching() {
+    all_fixes();
+    let want = 2.0 * PI * 25.0 * 60.0;
+    for eps in [1e-7, 5e-6, 1e-5] {
+        let pairs = [
+            (
+                solidcore_ops::make_cylinder([26.0, 0.0, -30.0], 5.0, 60.0).unwrap(),
+                solidcore_ops::make_cylinder([36.0 - eps, 0.0, -30.0], 5.0, 60.0).unwrap(),
+                [7, 8, 4],
+            ),
+            (
+                round_tripped(&rod([26.0, 0.0, -30.0], 5.0, 60.0)),
+                round_tripped(&rod([36.0 - eps, 0.0, -30.0], 5.0, 60.0)),
+                [6, 10, 6],
+            ),
+        ];
+        for (a, b, counts) in pairs {
+            let u = boolean(a, b, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{eps}: {e:?}"))
+                .unwrap();
+            let report = u.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{eps}: {}", report.text);
+            assert_eq!(u.solid_count().unwrap(), 2, "{eps}");
+            assert_eq!(u.counts().unwrap(), counts, "{eps}");
+            assert!(
+                near(volume(&u), want),
+                "{eps}: {}, closed form {want}",
+                volume(&u)
+            );
+        }
+    }
+}
+
 /// Two equal holes of radius 0.9 crossing at right angles in a 25 x 20.9 x 4.5 block, one
 /// along z, the other along y with its axis `d` off the first's along x
 /// (tangency-labs/solidcraft#18475). At d = 0 the walls cross in two ellipses; for nonzero d
@@ -1831,8 +1875,8 @@ fn a_coil_cut_from_a_circle_on_a_shafts_end_face_builds_like_its_mirror_image() 
     let (pitch, turns) = (3.0, 6.0);
     // SolidCraft's coil tolerance: a ten-thousandth of the pitch
     let tolerance = pitch * 1e-4;
-    let lens = r * r * ((d * d + r * r - big * big) / (2.0 * d * r)).acos()
-        + big * big * ((d * d + big * big - r * r) / (2.0 * d * big)).acos()
+    let lens = r * r * det::acos((d * d + r * r - big * big) / (2.0 * d * r))
+        + big * big * det::acos((d * d + big * big - r * r) / (2.0 * d * big))
         - ((-d + r + big) * (d + r - big) * (d - r + big) * (d + r + big)).sqrt() / 2.0;
     let exact = PI * big * big * height - pitch * turns * lens;
     let cut = |s: f64| {
@@ -4783,6 +4827,40 @@ fn a_boss_overhanging_a_half_torus_flat_face_by_a_tolerance_at_its_seam_joins() 
     }
 }
 
+/// tangency-labs/solidcraft#18235: a half torus of radii 30 and 8 (cut flat at z = 0), and
+/// two pins of radius 0.95 and height 1.9 joined in turn under its flat face at x = 36.4,
+/// their axes 1.9 − ε apart so that they overlap by ε, all through their records as SolidCraft
+/// hands them on. At ε = 1e-5, exactly the contact tolerance, the second join failed the check
+/// (`SmFace` tests 32 and 39), as the two cylinders of
+/// `two_cylinders_overlapping_by_up_to_the_tolerance_unite_as_touching` did: each pin's rim
+/// point at the touch lay the tolerance inside the other's bottom, and each bottom got an
+/// isolated vertex there. The join is one valid solid of the volumes added,
+/// π² · 30 · 8² + 2 · π · 0.95² · 1.9 (the pins' lens is under 1e-7 mm³).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn two_pins_overlapping_by_the_tolerance_join_under_a_half_torus() {
+    all_fixes();
+    let want = PI * PI * 30.0 * 64.0 + 2.0 * PI * 0.95 * 0.95 * 1.9;
+    for eps in [5e-6, 1e-5] {
+        let torus = round_tripped(&torus_above(30.0, 8.0, 0.0));
+        let first = round_tripped(&rod([36.4, -0.95 + eps / 2.0, -1.9], 0.95, 1.9));
+        let one = boolean(torus, first, BooleanOp::Union).unwrap().unwrap();
+        let second = round_tripped(&rod([36.4, 0.95 - eps / 2.0, -1.9], 0.95, 1.9));
+        let two = boolean(round_tripped(&one), second, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{eps}: {e:?}"))
+            .unwrap();
+        let report = two.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{eps}: {}", report.text);
+        assert_eq!(two.solid_count().unwrap(), 1, "{eps}");
+        assert_eq!(two.counts().unwrap(), [6, 13, 8], "{eps}");
+        assert!(
+            near(volume(&two), want),
+            "{eps}: {}, closed form {want}",
+            volume(&two)
+        );
+    }
+}
+
 /// Stress corpus S2170: a boss of radius 0.12 and height 0.24 joined on the top face (z = 3,
 /// a rim of radius 1) of a frustum of radii 2 and 1, at x = 0.88001, so that it overhangs the
 /// rim by exactly the contact tolerance (1e-5); the operands through their records, as
@@ -4813,6 +4891,113 @@ fn a_boss_overhanging_a_frustums_rim_by_exactly_the_tolerance_joins() {
         "{}, closed form {want}",
         volume(&joined)
     );
+}
+
+/// #22816 (stress corpus S7573): a frustum of the same radii with its top rim rounded by a variable
+/// radius, 0.14 at (1, 0, 3) rising linearly to 0.28 half way round and back (SolidCraft's
+/// `type: variable` with `mid: [[0.5, 0.28]]`), less a Ø0.2 hole 0.8 deep from the top whose
+/// rim runs across the round. The hole at (0, -0.85) failed ("the traced UV control polygon
+/// is not proved inside the surface domain"): the drop of the round's tangent edge on the top
+/// face onto the round clamped its ends onto the round's boundary, and the UV tangent kept
+/// across that boundary put a control point of the span outside the domain, by 2e-16 here
+/// and by 7e-7 for the hole at (-0.8, 0.3). The mirror holes at (0, 0.85) and (-0.8, -0.3)
+/// built. Each cut is one valid solid (Level 2), and by the part's mirror symmetry in y (the
+/// law takes the same radius at angles θ and -θ) each hole's volume is its mirror's. Both
+/// lie between the closed forms that bound them: the frustum 7π, less the rim's constant
+/// round of 0.28 (0.14), the corner's area r²(cot(α/2) - (π - α)/2) (α the rim's angle,
+/// cos α = -1/√10) turned about z at its centroid (Pappus), and less the hole's column
+/// through z 2.2..3 (through z 2.2..2.72, below every round).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_hole_through_a_variable_round_on_a_frustums_rim_cuts_on_either_side() {
+    all_fixes();
+    // the frustum as SolidCraft's cone makes it: its half section turned about -z, which
+    // runs the rim's parameter, and the round's, clockwise from the seam at +x
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let section = [
+        line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+        line([2.0, 0.0, 0.0], [1.0, 0.0, 3.0]),
+        line([1.0, 0.0, 3.0], [0.0, 0.0, 3.0]),
+        line([0.0, 0.0, 3.0], [0.0, 0.0, 0.0]),
+    ];
+    let rounded = || {
+        let b = round_tripped(&revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap());
+        let rim = solidcore_ops::pick::edges(&b, &[[0.0, -1.0, 3.0]], 1e-6)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::fillet_variable_from(
+            &b,
+            rim[0],
+            [1.0, 0.0, 3.0],
+            1,
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+            &[0.14, 0.28, 0.14],
+        )
+        .unwrap();
+        round_tripped(&b)
+    };
+    // the round removed from the rim (1, 3) at radius r, turned about z at its centroid
+    let alpha = (-1.0 / 10.0_f64.sqrt()).acos();
+    let removed = |r: f64| {
+        let t = r / (alpha / 2.0).tan();
+        let (u1, u2) = ([-1.0, 0.0], [1.0 / 10.0_f64.sqrt(), -3.0 / 10.0_f64.sqrt()]);
+        let bis = [u1[0] + u2[0], u1[1] + u2[1]];
+        let n = bis[0].hypot(bis[1]);
+        let d = r / (alpha / 2.0).sin();
+        let c = [1.0 + bis[0] / n * d, 3.0 + bis[1] / n * d];
+        // the corner, the two tangent points and the arc between them, as a polygon fine
+        // enough that its centroid is the region's to far below the bounds' slack
+        let a1 = (3.0 - c[1]).atan2(1.0 - t - c[0]);
+        let a2 = (3.0 + u2[1] * t - c[1]).atan2(1.0 + u2[0] * t - c[0]);
+        let da = (a2 - a1 + PI).rem_euclid(TAU) - PI;
+        let mut pts = vec![[1.0, 3.0], [1.0 - t, 3.0]];
+        pts.extend((1..4000).map(|k| {
+            let a = a1 + da * f64::from(k) / 4000.0;
+            [c[0] + r * a.cos(), c[1] + r * a.sin()]
+        }));
+        pts.push([1.0 + u2[0] * t, 3.0 + u2[1] * t]);
+        let (mut area, mut moment) = (0.0, 0.0);
+        for (p, q) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+            let cross = p[0] * q[1] - q[0] * p[1];
+            area += cross / 2.0;
+            moment += (p[0] + q[0]) * cross / 6.0;
+        }
+        let closed = r * r * (1.0 / (alpha / 2.0).tan() - (PI - alpha) / 2.0);
+        assert!(
+            (area.abs() - closed).abs() <= 1e-6 * closed,
+            "{area} {closed}"
+        );
+        TAU * moment.abs()
+    };
+    let column = |h: f64| PI * 0.1 * 0.1 * h;
+    let frustum = 7.0 * PI;
+    let (low, high) = (
+        frustum - removed(0.28) - column(0.8),
+        frustum - removed(0.14) - column(0.52),
+    );
+    for [x, y] in [[0.0, 0.85], [-0.8, 0.3]] {
+        let mut volumes = Vec::new();
+        for side in [-1.0, 1.0] {
+            let hole = round_tripped(&rod([x, side * y, 2.2], 0.1, 0.8));
+            let cut = boolean(rounded(), hole, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("({x}, {}): {e:?}", side * y))
+                .unwrap();
+            let report = cut.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "({x}, {}): {}", side * y, report.text);
+            assert_eq!(cut.solid_count().unwrap(), 1, "({x}, {})", side * y);
+            let v = volume(&cut);
+            assert!(
+                low < v && v < high,
+                "({x}, {}): {v} not in {low}..{high}",
+                side * y
+            );
+            volumes.push(v);
+        }
+        assert!(
+            near(volumes[0], volumes[1]),
+            "({x}, ±{y}): {volumes:?} differ by more than the mirror allows"
+        );
+    }
 }
 
 /// #18274: the r 2 ball cut flat at z 1.2 (a cap edge of radius 1.6), less a notch of radius
