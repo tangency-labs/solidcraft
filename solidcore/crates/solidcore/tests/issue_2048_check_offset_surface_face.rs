@@ -41,7 +41,7 @@ fn m20_external_definition(k: &mut Kernel) -> Brep {
     use solidcore::math::{Point3, Vec3};
     use solidcore::primitive::api_curves::create_line_segment;
     use solidcore::primitive::api_primitives::create_cylinder;
-    use solidcore::sweep::screw::screw_sweep;
+    use solidcore::sweep::screw::{screw_sweep_with, Walls};
 
     let base = Point3::new(-1.0, -64.0, 0.0);
     let pitch = 2.5;
@@ -69,7 +69,18 @@ fn m20_external_definition(k: &mut Kernel) -> Brep {
         solidcore::geom::tol::SmallTopoType::NormalSize,
     );
     // The cutter runs one pitch beyond each free end.
-    let groove = screw_sweep(k, &profile, base, Vec3::Z, pitch, 10.0, tolerance).unwrap();
+    let groove = screw_sweep_with(
+        k,
+        &profile,
+        base,
+        Vec3::Z,
+        pitch,
+        10.0,
+        None,
+        tolerance,
+        Walls::Joined,
+    )
+    .unwrap();
     boolean_difference(k, stock, groove).unwrap()
 }
 

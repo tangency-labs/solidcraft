@@ -782,33 +782,19 @@ mod tests {
             .collect();
         let stock = api_primitives::create_cylinder(&mut k, base, 10.0, 20.0).unwrap();
         let tolerance = brep_approx_tol_3d(&k, &stock, SmallTopoType::NormalSize);
-        let cutter = if segmented {
-            let law: Vec<_> = (0..=5).map(|i| (2.0 * f64::from(i), 0.0)).collect();
-            crate::sweep::screw::screw_sweep_radial(
-                &mut k,
-                &profile,
-                base,
-                Vec3::Z,
-                pitch,
-                10.0,
-                &law,
-                tolerance,
-            )
-            .unwrap()
-        } else {
-            screw_sweep_with(
-                &mut k,
-                &profile,
-                base,
-                Vec3::Z,
-                pitch,
-                10.0,
-                None,
-                tolerance,
-                Walls::Joined,
-            )
-            .unwrap()
-        };
+        let law: Vec<_> = (0..=5).map(|i| (2.0 * f64::from(i), 0.0)).collect();
+        let cutter = screw_sweep_with(
+            &mut k,
+            &profile,
+            base,
+            Vec3::Z,
+            pitch,
+            10.0,
+            segmented.then_some(law.as_slice()),
+            tolerance,
+            Walls::Joined,
+        )
+        .unwrap();
         let body = boolean_difference(&mut k, stock, cutter).unwrap();
         (k, body)
     }

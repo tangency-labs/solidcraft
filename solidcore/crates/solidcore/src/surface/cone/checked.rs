@@ -7,6 +7,7 @@ use super::Cone;
 use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
 use crate::curve::ellipse::Ellipse;
 use crate::error::{Result, SolidError};
+use crate::geom::tol::{context_approx_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::knots::Side;
@@ -205,8 +206,9 @@ pub(crate) fn polar_coefficients(
 
 /// The bits of every surface value the checked cylinder data is derived from (the
 /// frame, the STEP and NURB domains, the height map's branch, the polar chart's frame,
-/// degree, knots and controls); see [`Cone::checked_memo`].
-const KEY_SCALARS: usize = 35;
+/// degree, knots and controls), plus the seam's approximation budget;
+/// see [`Cone::checked_memo`].
+const KEY_SCALARS: usize = 36;
 
 /// A cylinder point that passed its check: the bits of its parameters and candidate, and
 /// the two out-of-bounds settings.
@@ -447,7 +449,8 @@ impl Cone {
                     polar_frame.domain.max(),
                 ]
                 .map(f64::to_bits),
-            );
+            )
+            .chain([context_approx_tol_3d(k, None, SmallTopoType::NormalSize).to_bits()]);
         let mut scalars = [0_u64; KEY_SCALARS];
         let mut filled = 0;
         for (slot, bits) in scalars.iter_mut().zip(parts) {
@@ -618,9 +621,11 @@ impl Cone {
 
     /// A uniform accuracy requirement for a successful native cylinder point.
     /// This is enforced on every returned point, never assumed of scalar libm.
-    /// The exact normalized polar curve is the reference; the metadata's distance
-    /// from an ideal rational arc is a separate construction term.
-    pub(crate) fn cylinder_runtime_allowance(&self, _k: &Kernel) -> Result<Option<f64>> {
+    /// The exact normalized polar curve is the reference. Close to either end,
+    /// conversion measures the angle from the stored endpoint and uses the
+    /// declared meridian. Include the displacement of that rotation even after
+    /// a translation has moved the rounded polar controls near the origin.
+    pub(crate) fn cylinder_runtime_allowance(&self, k: &Kernel) -> Result<Option<f64>> {
         let frame = self.canonical();
         let Some(polar) = self.full_circle_polar() else {
             return Ok(None);
@@ -652,13 +657,42 @@ impl Cone {
             domain.v_interval()
         };
         let height = HeightMap::new(self)?.range(Ivl::new(native.min(), native.max()))?;
+        let radial_scale = Ivl::from(frame.radius)
+            * (norm(boxed(frame.origin.x_axis())) + norm(boxed(frame.origin.y_axis())));
         let size = Ivl::from(1.0)
             + norm(boxed(frame.origin.origin()))
-            + Ivl::from(frame.radius)
-                * (norm(boxed(frame.origin.x_axis())) + norm(boxed(frame.origin.y_axis())))
+            + radial_scale
             + norm(boxed(frame.origin.z_axis())) * (Ivl::from(1.0) + Ivl::from(height.mag()));
+        let raw = polar.base().control_points()?;
+        let first = raw
+            .first_chunk::<3>()
+            .ok_or_else(|| bad("missing first polar span"))?;
+        let last = raw
+            .last_chunk::<3>()
+            .ok_or_else(|| bad("missing last polar span"))?;
+        let [first, ..] = polar_coefficients(polar, first)?;
+        let [.., last] = polar_coefficients(polar, last)?;
+        let mut seam_error = 0.0_f64;
+        for ([x, y, _], weight) in [first, last] {
+            // A rotation taking a unit endpoint e to (1, 0) displaces any
+            // unit direction by |e - (1, 0)|. Normalizing XY cancels the weight.
+            let length = (square(x) + square(y)).sqrt();
+            if weight.lo <= 0.0 || x.lo <= 0.0 || length.lo <= 0.0 || !length.hi.is_finite() {
+                return Err(bad(
+                    "the cylinder polar endpoints do not enclose its meridian",
+                ));
+            }
+            let chord = norm([x / length - Ivl::from(1.0), y / length, Ivl::from(0.0)]);
+            seam_error = seam_error.max((radial_scale * chord).hi);
+        }
+        let seam_budget = context_approx_tol_3d(k, None, SmallTopoType::NormalSize);
+        if !seam_error.is_finite() || !seam_budget.is_finite() || seam_error > seam_budget {
+            return Err(bad(
+                "the cylinder polar meridian exceeds the approximation tolerance",
+            ));
+        }
         let g = gamma(256);
-        let cap = (Ivl::checked(g, g) * size).hi;
+        let cap = (Ivl::checked(g, g) * size + Ivl::from(seam_error)).hi;
         if !cap.is_finite() || cap <= 0.0 {
             return Err(bad("cylinder runtime accuracy requirement is not finite"));
         }

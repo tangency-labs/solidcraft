@@ -99,6 +99,7 @@ impl Protocol for SolidCraft {
             "plugin_tools": true,
             "joint_drive": true,
             "joint_pose": true,
+            "assistant_bridge": true,
         })
     }
 }
@@ -335,6 +336,8 @@ mod tests {
         // What the app's control channel does beyond the methods every version has (#9184).
         let r = watcher(json!({"id": 0, "method": "control.capabilities", "token": token}));
         assert_eq!((&r["ok"], &r["result"]["param_check"]), (&json!(true), &json!(["off", "warn", "strict"])), "{r}");
+        // The Assistant bridge's methods (#23624) are advertised, so a client need not probe them.
+        assert_eq!(r["result"]["assistant_bridge"], true, "{r}");
 
         let mut export = open();
         let path = "/private/part.step";

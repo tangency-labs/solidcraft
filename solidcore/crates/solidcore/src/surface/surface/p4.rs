@@ -2057,13 +2057,28 @@ pub fn classify_curve_surface_xsect_point(
     current_t: f64,
 ) -> Result<XsectClassification> {
     classify_curve_surface_xsect_point_with(
-        k, surface, uv_domain, curve, interval, current_uv, current_t, None,
+        k, surface, uv_domain, curve, interval, current_uv, current_t, None, None,
     )
 }
 
 /// [`classify_curve_surface_xsect_point`] by a caller that resolves the tolerance of
 /// the curve's owning edge (`pCurveOwner->GetTolerance()`): `edge_tolerance`, `None`
-/// when it cannot.
+/// when it cannot; and by a solve that knows its distance tolerance,
+/// `intersection_tolerance`.
+///
+/// Not upstream (solidcraft#19692): where a line (the curve, or the surface's flat normal
+/// section) meets the other's osculating circle, its two crossings are one tangent point
+/// only when the chord's midpoint lies on the circle within the solve's distance tolerance
+/// (and within the band, as upstream). Upstream merges them whenever the chord is shorter
+/// than the band, which for a bare curve or surface is a thousandth of the circle's radius:
+/// a sphere's meridian r 1080 and a cylinder's ruling 1e-4 inside it cross at two points
+/// 0.93 apart, under that band of 1.08, so the second crossing was never guessed and its
+/// solve found only the first, though the meridian stands 1e-4 off the cylinder between
+/// them, ten times the solve's tolerance. Beyond the tolerance the two points are two roots,
+/// as the circle intersectors take a chord whose midpoint lies off the circle (the band and
+/// the point tolerance apart, [`line_coplanar_circle_intersect_distinct`]). The guess is only
+/// a start for the solve, which keeps a root only within its tolerance, and the solutions
+/// closer than that are combined, so a guess more finds no point that is not a root.
 ///
 /// # Errors
 ///
@@ -2079,6 +2094,7 @@ pub fn classify_curve_surface_xsect_point_with(
     current_uv: Point2,
     current_t: f64,
     edge_tolerance: Option<f64>,
+    intersection_tolerance: Option<f64>,
 ) -> Result<XsectClassification> {
     // (the fork's `SER`s: WR-663, tangency-labs/smlib 21dcf69)
     let mut out = XsectClassification {
@@ -2331,6 +2347,9 @@ pub fn classify_curve_surface_xsect_point_with(
         surface_tol = surface_radius / 1000.0;
     }
     let tol_3d = curve_tol + surface_tol;
+    // the tangent point of a line and a circle is one only on the circle within the
+    // solve's tolerance, never past the band (solidcraft#19692)
+    let point_tol = intersection_tolerance.map_or(tol_3d, |tol| tol.min(tol_3d));
     let contact_tol = if topology == [true; 2] {
         contact_tol_3d(k)
     } else {
@@ -2374,7 +2393,7 @@ pub fn classify_curve_surface_xsect_point_with(
             surface_circle_normal,
             surface_radius,
             tol_3d,
-            tol_3d,
+            point_tol,
             contact_tol,
         )?;
 
@@ -2409,7 +2428,7 @@ pub fn classify_curve_surface_xsect_point_with(
             curve_circle_normal,
             curve_radius,
             tol_3d,
-            tol_3d,
+            point_tol,
             contact_tol,
         )?;
 
@@ -2435,7 +2454,7 @@ pub fn classify_curve_surface_xsect_point_with(
                 curve_circle_normal,
                 curve_radius,
                 tol_3d,
-                tol_3d,
+                point_tol,
                 contact_tol,
             )?;
 

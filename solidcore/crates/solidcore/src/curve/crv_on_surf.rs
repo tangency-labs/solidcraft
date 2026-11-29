@@ -2824,7 +2824,7 @@ mod tests {
                     &k,
                     Point2::new(0.2, 0.3),
                     Point2::new(0.8, 0.9),
-                    owner.clone_for_evaluation().unwrap(),
+                    owner.clone_for_evaluation_keeping_definition().unwrap(),
                     None,
                     3,
                 )

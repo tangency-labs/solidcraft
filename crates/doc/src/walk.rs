@@ -75,7 +75,7 @@ impl Walk for solidcraft_sketch::Sketch {}
 impl Walk for solidcraft_sketch::PatternAlignment {}
 impl Walk for solidcraft_kernel::StepNode {}
 // An import kept as records holds no expressions, references or names to walk.
-impl Walk for Option<std::sync::Arc<solidcraft_kernel::ImportRecords>> {}
+impl Walk for Option<solidcraft_kernel::SharedRecords> {}
 impl Walk for crate::document::Operation {}
 impl Walk for crate::hardware_catalog::HardwareKind {}
 impl Walk for solidcraft_kernel::Continuity {}
@@ -84,6 +84,8 @@ impl Walk for crate::MorphMapMode {}
 impl Walk for crate::MorphProjection {}
 impl Walk for crate::document::Direction {}
 impl Walk for crate::document::PatternDistance {}
+// A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
+impl Walk for crate::document::SheetPick {}
 impl Walk for crate::document::CellGridMode {}
 impl Walk for solidcore_record::cell_grid::CellShape {}
 impl Walk for solidcore_record::cell_grid::DotGrid {}
@@ -120,6 +122,8 @@ impl Walk for crate::thread_forms::SteepFlank {}
 impl Walk for crate::MoveSpace {}
 // An Align frame's joint origin: picks in its component's coordinates, found by their names.
 impl Walk for Box<crate::joints::JointOrigin> {}
+// A Combine placement's rule (#23542).
+impl Walk for crate::joints::Constraint {}
 
 /// A reference walks itself: a sketch, a feature or a body.
 macro_rules! reference {

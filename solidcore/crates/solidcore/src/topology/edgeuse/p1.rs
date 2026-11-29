@@ -1023,6 +1023,11 @@ pub fn calc_max_edge_face_gap(
             .as_ref()
             .ok_or_else(|| null("CalcMaxEdgeFaceGap: face without surface"))?;
         let mut gf = GapFunction::crv_srf(xsect_tol, curve, &interval, surface, 20);
+        // Close turns on an exact screw can have distinct local feet within the face's
+        // domain. The stored trim identifies the turn this edge actually bounds.
+        if surface.retained_screw().is_some() {
+            gf = gf.with_surface_trim_seed(uv_trim_curve(b, eu)?.0);
+        }
         // get max gap sample - forces lazy evaluation
         *gf.max_gap_sample(k, false)?
     };

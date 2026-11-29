@@ -1657,7 +1657,7 @@ impl Cone {
 
         // use the step position for tighter tolerances (statuses only select it)
         if let Some(step_uv) = ignored(self.convert_uv_from_nurbs_to_step(k, uv))? {
-            if let Some(p) = ignored(self.evaluate_step_point(step_uv))? {
+            if let Some(p) = ignored(self.evaluate_mapped_step_point(step_uv))? {
                 if let Some(slot) = d.first_mut().and_then(|row| row.first_mut()) {
                     *slot = p;
                 }
@@ -1683,9 +1683,20 @@ impl Cone {
         let step_uv = self.convert_uv_from_nurbs_to_step(k, uv)?;
 
         // Preserve the candidate, then certify the complete native conversion.
-        let point = self.evaluate_step_point(step_uv)?;
+        let point = self.evaluate_mapped_step_point(step_uv)?;
         self.verify_cylinder_runtime_point(k, uv, point)?;
         Ok(point)
+    }
+
+    fn evaluate_mapped_step_point(&self, mut step_uv: Point2) -> Result<Point3> {
+        let angular = self.rev.anal_uv_domain.u_interval();
+        if step_uv.x == 360.0 && angular.min() == 0.0 && angular.max() == 360.0 {
+            // Both ends of the closed chart lie on the same meridian. Keep their
+            // distinct parameters in the conversion and evaluate their common point
+            // without a transverse residue from sin(2π).
+            step_uv.x = 0.0;
+        }
+        self.evaluate_step_point(step_uv)
     }
 
     /// The point and triangular derivatives at the STEP parameters `uv` (degrees,
@@ -3240,6 +3251,28 @@ mod tests {
             .evaluate_step_point(Point2::new(exact.x, step.y))
             .unwrap();
         assert!((point - reference).length() <= 4.0 * ulp);
+    }
+
+    #[test]
+    fn cone_nurbs_seam_has_one_point_and_two_step_parameters() {
+        let k = k();
+        let cone =
+            Cone::create_canonical(&k, &std_placement(), 2.0, 4.0, 1.0, false, true).unwrap();
+        let domain = cone.rev().base().natural_uv_domain();
+        let first_uv = Point2::new(domain.u_min(), domain.v_min());
+        let last_uv = Point2::new(domain.u_max(), domain.v_min());
+        let first = cone.convert_uv_from_nurbs_to_step(&k, first_uv).unwrap();
+        let last = cone.convert_uv_from_nurbs_to_step(&k, last_uv).unwrap();
+        assert_eq!((first.x, last.x), (0.0, 360.0));
+        assert_eq!(first.y, last.y);
+        let expected = Vec3::new(cone.radius(first.y), 0.0, first.y);
+        for uv in [first_uv, last_uv] {
+            assert_eq!(cone.evaluate_point(&k, uv).unwrap(), expected);
+            let rows = cone
+                .evaluate_rows(&k, uv, 1, 1, EvaluateFlags::default())
+                .unwrap();
+            assert_eq!(rows[0][0], expected);
+        }
     }
 
     #[test]

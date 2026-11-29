@@ -1605,6 +1605,8 @@ pub enum SamplesState {
 pub struct GapFunction<'a> {
     /// The shapes (the derived class and its members; `m_eSampleType`).
     geometry: GapGeometry<'a>,
+    /// An existing face trim, evaluated in the edge's parameterization when valid.
+    surface_trim_seed: Option<&'a Curve>,
     /// `m_sXSectTol3d`.
     xsect_tol_3d: f64,
     /// `m_sSampleIvlU`.
@@ -1888,6 +1890,7 @@ impl<'a> GapFunction<'a> {
     ) -> Self {
         let mut g = Self {
             geometry,
+            surface_trim_seed: None,
             xsect_tol_3d,
             sample_ivl_u,
             sample_ivl_v,
@@ -1977,6 +1980,13 @@ impl<'a> GapFunction<'a> {
             this_ivl,
             sample_cnt_u,
         )
+    }
+
+    /// Seed curve-to-surface drops from an attached UV trim on a newly created gap function.
+    #[must_use]
+    pub(crate) fn with_surface_trim_seed(mut self, trim: Option<&'a Curve>) -> Self {
+        self.surface_trim_seed = trim;
+        self
     }
 
     /// `SmSrfPtGapFunction(rXSectTol3d, pThisSurface, rThisDomain, pOtherPoint,
@@ -2686,6 +2696,38 @@ impl<'a> GapFunction<'a> {
         Ok(())
     }
 
+    /// A trim can identify a screw turn that the previous sample's foot misses.
+    /// Require the sample to agree in edge parameter and 3D position before using it.
+    fn surface_trim_guess(
+        &self,
+        k: &Kernel,
+        this_u: f64,
+        this_pos: Point3,
+        surface: &Surface,
+        domain: &Extent2d,
+    ) -> Result<Option<Point2>> {
+        let Some(trim) = self.surface_trim_seed else {
+            return Ok(None);
+        };
+        if this_pos.is_undef() || !trim.natural_interval().contains_value(this_u, 0.0) {
+            return Ok(None);
+        }
+        let Some(uv) = ignored(trim.evaluate_point(k, this_u))? else {
+            return Ok(None);
+        };
+        if uv.is_undef() {
+            return Ok(None);
+        }
+        let uv = Point2::new(uv.x, uv.y);
+        if !domain.contains_point(uv, 0.0) {
+            return Ok(None);
+        }
+        let point = ignored(surface.evaluate_point(k, uv))?;
+        Ok(point
+            .filter(|p| !p.is_undef() && p.distance(this_pos) <= self.xsect_tol_3d)
+            .map(|_| uv))
+    }
+
     /// The drop to the other surface of `SmCrvSrfGapFunction::Evaluate` and
     /// `SmSrfSrfGapFunction::Evaluate`.
     #[allow(clippy::too_many_arguments)]
@@ -2707,6 +2749,9 @@ impl<'a> GapFunction<'a> {
             _ => None,
         };
         let domain = other.natural_uv_domain_with_nurb(k)?;
+        let guess = self
+            .surface_trim_guess(k, this_u, this_pos, other, &domain)?
+            .or(guess);
         let (mut success, mut uv, mut dist) = surface_drop(k, other, this_pos, &domain, guess)?;
 
         // If we don't like the result of the drop with a guess, try without a guess

@@ -752,6 +752,16 @@ pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
 }
 
+/// Face `face` of a body alone, as a surface body of one face (its edges and vertices only).
+pub(crate) fn face_sheet(body: &Body, face: usize) -> Result<Body> {
+    body.require_brep("face sheet")?;
+    let r = body.record();
+    if face >= r.faces.len() {
+        return Err(invalid("the body has no such face"));
+    }
+    taken(body, r, &[(face, false)])
+}
+
 /// The three faces of a surface body rounded between two surfaces, each as its own surface body:
 /// the face at `a`, the face at `b` and the round (the face the body's history says the fillet
 /// made from an edge), in that order. Their histories are over `[body]`. A point nearer the round
@@ -940,14 +950,14 @@ const SAMPLES: usize = 64;
 /// The parameter of the curve's point nearest `p` inside `interval`, and the distance: the
 /// nearest of evenly spaced samples, then a golden-section search between its neighbours.
 pub(crate) fn nearest_parameter(c: &CurveEval, interval: [f64; 2], p: Vec3) -> Option<(f64, f64)> {
-    nearest_parameter_in(c, interval, p, SAMPLES)
+    nearest_parameter_in(|t| c.point(t), interval, p, SAMPLES)
 }
 
 /// [`nearest_parameter`] from `samples` evenly spaced samples: a curve of many spans needs
 /// several in each, or the search can settle beside the point on the wrong span.
-pub(crate) fn nearest_parameter_in(c: &CurveEval, [a, b]: [f64; 2], p: Vec3, samples: usize) -> Option<(f64, f64)> {
+pub(crate) fn nearest_parameter_in(point: impl Fn(f64) -> Option<Vec3>, [a, b]: [f64; 2], p: Vec3, samples: usize) -> Option<(f64, f64)> {
     let samples = samples.max(1);
-    let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
+    let dist = |t: f64| point(t).map_or(f64::INFINITY, |q| q.dist(p));
     let at = |k: usize| a + (b - a) * k as f64 / samples as f64;
     let best = (0..=samples).min_by(|&i, &j| dist(at(i)).total_cmp(&dist(at(j))))?;
     let (mut lo, mut hi) = (at(best.saturating_sub(1)), at((best + 1).min(samples)));

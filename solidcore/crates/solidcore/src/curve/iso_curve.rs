@@ -651,10 +651,7 @@ pub(crate) fn screw_patch_enclosure(
         ));
     }
     let net = sweep.net().gw_nurb().ok_or_else(|| {
-        SolidError::curve(
-            OP_SCREW_BOX,
-            crate::error::curve::CurveFailure::Missing("the retained screw net's NURBS form"),
-        )
+        SolidError::port_invariant(OP_SCREW_BOX, "the retained screw net has no NURBS form")
     })?;
     let u_support = net
         .u_knots()

@@ -491,6 +491,7 @@ fn clip_height(
     base: Ivl,
     slope: Ivl,
     heights: [Ivl; 2],
+    wall_stations: Option<[f64; 2]>,
 ) -> Result<Option<ClippedOrbit>> {
     if slope.mig() <= 0.0 || !slope.lo.is_finite() || !slope.hi.is_finite() {
         return Err(bad("cylinder height clipping needs nonzero proved pitch"));
@@ -503,8 +504,27 @@ fn clip_height(
     } else {
         [last, first]
     };
-    let lower = Ivl::new(lower.lo.max(wall.angle.lo), lower.hi.max(wall.angle.lo));
-    let upper = Ivl::new(upper.lo.min(wall.angle.hi), upper.hi.min(wall.angle.hi));
+    // At the natural wall ends the station itself is a parameter, while its
+    // angle is enclosed to rounding. The outer limits of those enclosures
+    // must not create a spurious winding across a coincident cylinder seam.
+    let wall_limits = if let Some([first, last]) = wall_stations {
+        [
+            wall.definition.mathematical_turn_range(Ivl::from(first))?,
+            wall.definition.mathematical_turn_range(Ivl::from(last))?,
+        ]
+    } else {
+        [Ivl::from(wall.angle.lo), Ivl::from(wall.angle.hi)]
+    };
+    let at_start = lower.hi <= wall_limits[0].lo;
+    let at_end = upper.lo >= wall_limits[1].hi;
+    let lower = Ivl::new(
+        lower.lo.max(wall_limits[0].lo),
+        lower.hi.max(wall_limits[0].hi),
+    );
+    let upper = Ivl::new(
+        upper.lo.min(wall_limits[1].lo),
+        upper.hi.min(wall_limits[1].hi),
+    );
     if ![lower.lo, lower.hi, upper.lo, upper.hi]
         .iter()
         .all(|v| v.is_finite())
@@ -517,12 +537,30 @@ fn clip_height(
     if lower.hi >= upper.lo {
         return Err(bad("cylinder height boundary contact is not resolved"));
     }
-    let angles = [lower.mid(), upper.mid()];
-    let [begin, end] = angles;
-    let parameters = [
-        wall.definition.parameter_at_angle(begin)?,
-        wall.definition.parameter_at_angle(end)?,
+    let mut angles = [lower.mid(), upper.mid()];
+    if let Some(ends) = wall_stations {
+        for ((angle, station), (at_wall, limit)) in angles
+            .iter_mut()
+            .zip(ends)
+            .zip([(at_start, lower), (at_end, upper)])
+        {
+            if at_wall && limit.lo <= station && station <= limit.hi {
+                *angle = station;
+            }
+        }
+    }
+    let mut parameters = [
+        wall.definition.parameter_at_angle(angles[0])?,
+        wall.definition.parameter_at_angle(angles[1])?,
     ];
+    if let Some([first, last]) = wall_stations {
+        if at_start {
+            parameters[0] = first;
+        }
+        if at_end {
+            parameters[1] = last;
+        }
+    }
     let mut error = 0.0_f64;
     for (parameter, target) in parameters.into_iter().zip([lower, upper]) {
         let actual = wall
@@ -730,7 +768,14 @@ fn intersect_candidate(
             + (pz - Ivl::from(center.z)) * Ivl::from(z.z);
         let slope_box =
             Ivl::from(cylinder.sense) * Ivl::from(motion.pitch()) / Ivl::checked(TAU, TAU);
-        let Some(trim) = clip_height(&wall, root.first, base, slope_box, cylinder.height_limits)?
+        let Some(trim) = clip_height(
+            &wall,
+            root.first,
+            base,
+            slope_box,
+            cylinder.height_limits,
+            exact_wall_ends.then_some([v_trim.min(), v_trim.max()]),
+        )?
         else {
             continue;
         };
@@ -1190,6 +1235,12 @@ mod tests {
         };
         let cylinder_chart = Cylinder::new(&k, cone, &cylinder_domain, Vec3::Z, tolerance).unwrap();
         let wall_chart = Wall::new(&wall, &domain).unwrap().unwrap();
+        assert_eq!(
+            candidate.curves_3d.len(),
+            1,
+            "a wall starting on the seam has one winding"
+        );
+        assert!(covers_wall_interval(&candidate, 0, false, stations).unwrap());
         let first = candidate
             .surface1_uv_curves
             .first()

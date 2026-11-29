@@ -623,8 +623,9 @@ impl BlendQuadric {
             return Ok(Self::default());
         }
 
-        // the offset there, along the base's normal
-        let (p, n) = point_and_normal(k, base, uv)?;
+        // the offset there, along the base's normal at its foot (SolidCraft #19679: past a
+        // periodic seam, `uv` wrapped as the offset wraps it)
+        let (p, n) = point_and_normal(k, base, offset.evaluated_uv(k, uv)?)?;
         let q = surface.evaluate_point(k, uv)?;
         Ok(base_q.offset((q - p).dot(n), tol))
     }
@@ -1678,12 +1679,18 @@ pub fn classify_exact_blend(
         let q = slot.surface.surface.evaluate_point_extending(k, uv)?;
         // A station past the face's edge is read where its offset was: on the extension
         // just made, which a base surface does not reach (its point there clamps to the
-        // edge, and `q - p` is no offset).
+        // edge, and `q - p` is no offset). Not the fork (SolidCraft #19679): and at the
+        // point the offset read, which past a periodic seam (a sphere's or cone's section
+        // beside its seam) is `uv` wrapped across it; read at `uv` itself the base clamps
+        // to the seam, and `q - p` was the offset only to 1.7e-8 (a 0.22 round 0.0036 of a
+        // turn past it): the class built from it put its spine that far off the face's
+        // offset, and the section's arc failed.
+        let at = slot.surface.surface.evaluated_uv(k, uv)?;
         let base = slot.surface.base_surface();
         let (p, n) = slot
             .surface
             .surface
-            .with_extended_base_surface(|ext| point_and_normal(k, ext.unwrap_or(base), uv))?;
+            .with_extended_base_surface(|ext| point_and_normal(k, ext.unwrap_or(base), at))?;
         if let (Some(f), Some(u), Some(o)) = (faces.get_mut(i), uvs.get_mut(i), offs.get_mut(i)) {
             *f = face;
             *u = uv;
@@ -3582,11 +3589,11 @@ fn exact_fillet_geom_of_class(
     };
     match blend.spine {
         BlendSpine::Line => {
-            // a chamfer on a straight spine is traced (its line from rail to rail is the
-            // face's plane)
-            if generator_type(ops).ok_or_else(|| {
+            let generator = generator_type(ops).ok_or_else(|| {
                 SolidError::blend(OP, BlendFailure::InputMissing(BlendInput::SurfaceGenerator))
-            })? != FilletSurfaceGeneratorType::Circular
+            })?;
+            if generator != FilletSurfaceGeneratorType::Circular
+                && generator != FilletSurfaceGeneratorType::Linear
             {
                 return Ok(false);
             }
@@ -3599,6 +3606,21 @@ fn exact_fillet_geom_of_class(
             }
             if c[0].distance(c[1]) <= EFF_ZERO_SQRT * 1.0_f64.max(blend.radius) {
                 return Ok(false);
+            }
+            if generator == FilletSurfaceGeneratorType::Linear {
+                // a chamfer on a straight spine: its rails are lines along the spine, so
+                // the section from rail to rail sweeps a plane, built exactly from the
+                // stations at the trace's ends and run on as far as the round's cylinder
+                // (#22797: no trace, whose domains end short of a mitre past a short edge)
+                return FilletSolver::calc_line_spine_chamfer_geom(
+                    ops,
+                    k,
+                    b,
+                    pseudo,
+                    blend,
+                    tsects,
+                    fillet_geom,
+                );
             }
             FilletSolver::calc_line_spine_fillet_geom(
                 ops,

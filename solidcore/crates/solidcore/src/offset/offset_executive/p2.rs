@@ -5814,6 +5814,7 @@ mod tests {
         use crate::curve::curve::Curve;
         use crate::primitive::api_curves::create_line_segment;
         use crate::surface::plane::Plane;
+        use crate::sweep::screw::{screw_sweep_with, Walls};
 
         let mut kernel = Kernel::default();
         let corners = [
@@ -5827,14 +5828,16 @@ mod tests {
             .zip(corners.iter().cycle().skip(1))
             .map(|(&a, &b)| Curve::from(create_line_segment(a, b).unwrap()))
             .collect();
-        let mut body = crate::sweep::screw::screw_sweep(
+        let mut body = screw_sweep_with(
             &mut kernel,
             &profile,
             Vec3::ZERO,
             Vec3::Z,
             1.5,
             1.25,
+            None,
             1e-4,
+            Walls::Joined,
         )
         .unwrap();
         let face = body

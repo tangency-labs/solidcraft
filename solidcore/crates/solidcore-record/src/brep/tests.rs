@@ -748,6 +748,47 @@ fn the_item_budget_bounds_input_records_and_not_the_kernels_own() {
     );
 }
 
+/// A valid record of more than [`MAX_SHELLS`] shells: one square per shell, side by side along x
+/// (#23997).
+fn over_the_shell_cap() -> Brep {
+    let squares: Vec<[f64; 3]> = (0..=MAX_SHELLS)
+        .flat_map(|k| {
+            let x = k as f64;
+            [[x, 0., 0.], [x + 1., 0., 0.], [x + 1., 1., 0.], [x, 1., 0.]]
+        })
+        .collect();
+    let cells: Vec<[usize; 4]> = (0..=MAX_SHELLS)
+        .map(|k| [4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3])
+        .collect();
+    let each: Vec<[&[usize]; 1]> = cells.iter().map(|c| [&c[..]]).collect();
+    let shells: Vec<&[&[usize]]> = each.iter().map(|c| &c[..]).collect();
+    faceted(
+        &squares,
+        &shells,
+        vec![infinite((0..=MAX_SHELLS as u32).collect())],
+    )
+}
+
+#[test]
+fn the_shell_cap_bounds_input_records_and_not_the_kernels_own() {
+    // A record from a file or the control channel is refused past the cap; the same record built by
+    // the kernel in memory is its own size and is taken. Sewing the patches of a large Form goes
+    // through one record in which every loose patch is a shell of its own, and the sewn body is one
+    // closed shell: the 1,472 patches of a Form sphere ended in "shell count" (#23997).
+    let many = over_the_shell_cap();
+    assert_eq!(many.shells.len(), MAX_SHELLS + 1);
+    assert_eq!(many.validate().map_err(|e| e.0), Err("shell count"));
+    assert_eq!(
+        many.validate_file(1),
+        Err("portable B-rep: shell count".to_string())
+    );
+    many.validate_built().unwrap();
+    // A record of no shell is refused however it got here.
+    let mut none = sheet();
+    none.shells.clear();
+    assert_eq!(none.validate_built().map_err(|e| e.0), Err("shell count"));
+}
+
 /// File-sized cap (#812): `file_bytes / ITEM_BYTES`, between [`MAX_ITEMS`] and
 /// [`ITEM_LIMIT_CEILING`], the same on every machine.
 #[test]
@@ -851,6 +892,7 @@ fn spline_domains_weights_and_nesting_are_bounded() {
         Budget {
             used: MAX_ITEMS,
             limit: MAX_ITEMS,
+            caps: true,
             overflowed: None,
         }
         .add(1)

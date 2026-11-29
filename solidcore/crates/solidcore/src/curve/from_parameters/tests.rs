@@ -868,3 +868,79 @@ fn a_flat_arc_about_a_far_centre_is_proved_on_its_circle_and_no_further() {
     assert!(on_conic(&arc(0.0), o, x, y, r, r, true).unwrap());
     assert!(!on_conic(&arc(1e-11 * r), o, x, y, r, r, true).unwrap());
 }
+
+/// A spline whose last span is shorter than the scaled zero of its end knots: the kernel's
+/// knot fix-up makes its knots one (knot 1 three times at degree 1, `u_2 = u_4`), and the
+/// record of it, as an edge curve and as a trim, leaves out the control point that bears on
+/// no parameter, so no knot repeats more than degree + 1 times (WR-23969).
+#[test]
+fn a_record_leaves_out_a_control_point_of_an_emptied_span() {
+    let k = k();
+    let d = 1.278_532_835_158_330_3e-12;
+    let pw = vec![
+        CPoint::new(0.0, 0.0, 0.0, NOW),
+        CPoint::new(1.0, 0.0, 0.0, NOW),
+        CPoint::new(1.0 + d, 0.0, 0.0, NOW),
+    ];
+    let nurb = NurbCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d]).unwrap();
+    let c = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+    assert_eq!(
+        b_spline_part(&k, &c)
+            .unwrap()
+            .unwrap()
+            .gw_nurb()
+            .unwrap()
+            .knots(),
+        [0.0, 0.0, 1.0, 1.0, 1.0]
+    );
+    let made = record_of(&k, &c, &Extent1d::from_raw(0.0, 1.0)).unwrap();
+    assert_eq!(
+        made.curve,
+        Record::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        }
+    );
+    let trim = Record2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d],
+        points: vec![[0.0, 0.0], [1.0, 0.0], [1.0 + d, 0.0]],
+    };
+    let edge = Extent1d::from_raw(0.0, 1.0 + d);
+    let kernel_trim = Curve::from(BSplineCurve::from_gw_nurb(
+        2,
+        b_spline_part(&k, &uv_trim(&trim, &edge, [1.0, 1.0]).unwrap())
+            .unwrap()
+            .unwrap()
+            .gw_nurb()
+            .unwrap(),
+    ));
+    assert_eq!(
+        record_trim(&k, &kernel_trim, &edge, [0.0, 1.0 + d], [1.0, 1.0]).unwrap(),
+        Record2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [1.0, 0.0]],
+        }
+    );
+    // a rational trim, its knots mapped from the kernel's interval onto one twice as long and
+    // its points scaled as a plane's: the same point is left out, and the knot 1 it ends on,
+    // no longer the interval's end, maps to 2
+    let rational = Record2::RationalSpline {
+        knots: vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d],
+        homogeneous: vec![[0.0, 0.0, 1.0], [2.0, 0.0, 2.0], [2.0 + 2.0 * d, 0.0, 2.0]],
+    };
+    let kernel_trim = Curve::from(BSplineCurve::from_gw_nurb(
+        2,
+        b_spline_part(&k, &uv_trim(&rational, &edge, [1.0, 1.0]).unwrap())
+            .unwrap()
+            .unwrap()
+            .gw_nurb()
+            .unwrap(),
+    ));
+    assert_eq!(
+        record_trim(&k, &kernel_trim, &edge, [0.0, 2.0 + 2.0 * d], [2.0, 0.5]).unwrap(),
+        Record2::RationalSpline {
+            knots: vec![0.0, 0.0, 2.0, 2.0],
+            homogeneous: vec![[0.0, 0.0, 1.0], [4.0, 0.0, 2.0]],
+        }
+    );
+}

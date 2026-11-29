@@ -8824,9 +8824,14 @@ mod tests {
             assert!(again.net_is_fitted());
             assert!(LineNet::of(&k, &again).unwrap().is_none());
         }
-        // the swept wall's net is planar: its copy with analytics is a plane, which keeps no
-        // sweep, but keeps that it is made from the fitted net
-        let plane = swept.copy_and_add_analytics(&k).unwrap();
+        // A live screw stays exact. Its detached planar net can become a plane,
+        // but the analytic copy still carries the fitted-net provenance.
+        assert!(swept
+            .copy_and_add_analytics(&k)
+            .unwrap()
+            .retained_screw()
+            .is_some());
+        let plane = copy.copy_and_add_analytics(&k).unwrap();
         assert!(matches!(
             plane.kind(),
             crate::surface::surface::SurfaceKind::Plane(_)

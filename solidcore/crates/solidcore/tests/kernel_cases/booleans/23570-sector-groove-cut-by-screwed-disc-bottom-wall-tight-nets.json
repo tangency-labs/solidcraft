@@ -1,0 +1,265 @@
+{
+  "area": "booleans",
+  "case": "23570-sector-groove-cut-by-screwed-disc-bottom-wall-tight-nets",
+  "sources": [
+    "tangency-labs/solidcraft#23570"
+  ],
+  "what": "A 60 degree ring sector (r 8..12, z -1..1, theta -60..0) with a groove screwed through it (the rectangle r 9..11, z -0.5..0.5 screwed about z, lead 0.5, from -140 to +140 degrees), cut by the screw sweep (same axis, lead and turns) of the disc of radius 1 about r 10 lying square to the axis at the groove's bottom wall (z -0.5 at the start). The swept disc is a thin helical ramp whose wall touches the groove's corner helices exactly, tangent there to the groove's side walls. Both screw sweeps at tolerance 2e-6, so their nets agree along the contact within the boolean's resolution.",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "revolve",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "angle": 1.0471975511965976,
+        "cap": true,
+        "direction": [
+          -0.0,
+          -0.0,
+          -1.0
+        ],
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "profile": [
+          {
+            "line": {
+              "end": [
+                12.0,
+                0.0,
+                -1.0
+              ],
+              "start": [
+                8.0,
+                0.0,
+                -1.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                12.0,
+                0.0,
+                1.0
+              ],
+              "start": [
+                12.0,
+                0.0,
+                -1.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                8.0,
+                0.0,
+                1.0
+              ],
+              "start": [
+                12.0,
+                0.0,
+                1.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                8.0,
+                0.0,
+                -1.0
+              ],
+              "start": [
+                8.0,
+                0.0,
+                1.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "screw_sweep",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "pitch": 0.5,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                -8.426488874308756,
+                -7.070663706551934,
+                -0.6944444444444444
+              ],
+              "start": [
+                -6.894399988070801,
+                -5.7850884871788555,
+                -0.6944444444444444
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -8.426488874308756,
+                -7.070663706551934,
+                0.3055555555555556
+              ],
+              "start": [
+                -8.426488874308756,
+                -7.070663706551934,
+                -0.6944444444444444
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -6.894399988070801,
+                -5.7850884871788555,
+                0.3055555555555556
+              ],
+              "start": [
+                -8.426488874308756,
+                -7.070663706551934,
+                0.3055555555555556
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -6.894399988070801,
+                -5.7850884871788555,
+                -0.6944444444444444
+              ],
+              "start": [
+                -6.894399988070801,
+                -5.7850884871788555,
+                0.3055555555555556
+              ]
+            }
+          }
+        ],
+        "tolerance": 2e-06,
+        "turns": 0.7777777777777778
+      }
+    },
+    {
+      "inputs": [
+        "b1",
+        "b3"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "screw_sweep",
+      "outputs": [
+        "b7"
+      ],
+      "params": {
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "pitch": 0.5,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                -7.660444431189779,
+                -6.427876096865395,
+                -0.6944444444444444
+              ],
+              "end": 6.283185307179586,
+              "radius": 1.0,
+              "reference": [
+                -0.7660444431189779,
+                -0.6427876096865395,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ],
+        "tolerance": 2e-06,
+        "turns": 0.7777777777777778
+      }
+    },
+    {
+      "inputs": [
+        "b5",
+        "b7"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b9"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "result": [
+    {
+      "body": "Ring",
+      "made": "b9"
+    }
+  ],
+  "expected": {
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#23570"
+    ],
+    "body_count": 1,
+    "volume_mm3": 62.70095337789629,
+    "tolerance": {
+      "rel": 4e-06
+    },
+    "method": "Cut 1 is the sector less the groove: the sector is (60/360) pi (12^2 - 8^2) 2 = 80 pi / 3; the groove is the screw sweep of a 2 x 1 rectangle whose centroid is at r 10, sweeping int r dA = 20 per radian, 20 pi / 3 over the sector's pi / 3 (it stays inside z -1..1 there): cut 1 = 20 pi. A point at (r, theta) lies in the ramp when the disc, turned by phi and lifted lead phi / (2 pi), covers it: z - z_wall(theta) = -lead q / (2 pi) for an angle q of the disc's chord at radius r, |q| <= a(r) = acos((r^2 + 99) / (20 r)), with z_wall(theta) = -0.5 + lead theta / (2 pi) the groove's bottom wall. So the ramp spans z_wall +- lead a(r) / (2 pi), symmetric about the wall: its lower half lies in the sector's material, the other in the groove. Per radian the ramp's volume is int lead 2 a(r) / (2 pi) r dr = (lead / (2 pi)) (the disc's area pi) = lead / 2 (its flux), so its half in the material is lead / 4 per radian and (lead / 4)(pi / 3) = pi / 24 over the sector (the ramp's ends, 5.74 degrees past -140 and +140, are outside the sector's -60..0, and its z stays inside -1..1). The right cut is V = 20 pi - pi / 24 = 479 pi / 24 = 62.70095337789629. Tolerance: each net is within its bound (at most the sweep tolerance, 2e-6) of the exact surface, so the volume can move by at most 2e-6 times the area of the screw walls the result keeps in the sector: the groove's two helicoids (about 20 mm^2 per radian each), its walls r 9 and r 11 (9 and 11 per radian) and the ramp's strip (under 21 per radian), about 81 per radian, 85 mm^2 over pi/3: 1.7e-4 mm^3, 2.7e-6 relative; relative 4e-6 covers it."
+  },
+  "operation_expressible": true,
+  "expressible": true,
+  "why_not": [],
+  "ungraded": [],
+  "gallery_note": "Builds: with both sweeps' nets within 2e-6 of their exact screw surfaces the contact stays within the boolean's resolution. The ramp's slot is 8 micrometres thin, not visible at the part's scale in the render."
+}

@@ -1639,13 +1639,10 @@ mod tests {
         }
     }
 
-    /// The seam snap is real: on a full-turn cylinder of radius 12.5 the surface evaluated
-    /// `5e-8` before its `u` domain's end is snapped onto the seam (its rounded polar point
-    /// within `τ = 1e-7` of the end), more than `1e-8` from the exact net's point there
-    /// (measured about `4.5e-8`), so no bound of a full-turn net under `1e-8` can hold (the
-    /// `1e-9` the trims' tests asked before); the bound covers it.
+    /// Immediately before the closed seam, the polar conversion preserves the interior
+    /// parameter. The formula and the rational circle agree to rounding there.
     #[test]
-    fn a_full_turn_cones_seam_snap_is_inside_the_bound() {
+    fn a_full_turn_cone_agrees_with_its_net_just_before_the_seam() {
         let k = Kernel::default();
         let mut c = Cone::new_bounded(
             Point3::ZERO,
@@ -1670,7 +1667,7 @@ mod tests {
         let p = s.evaluate_point(&k, uv).unwrap();
         let n = c.rev.base.evaluate_point(uv).unwrap();
         let gap = (p - n).length();
-        assert!(gap > 1.0e-8, "the snap tears {gap:e}");
+        assert!(gap <= 32.0 * f64::EPSILON * 12.5, "near-seam gap {gap:e}");
         assert!(gap <= b, "{gap:e} over the bound {b:e}");
     }
 
@@ -1862,11 +1859,10 @@ mod tests {
         }
     }
 
-    /// An offset of a cone evaluates the cone's formula point plus the distance along its
-    /// net's normal (#20643 review): at a nonzero distance it is off the net's offset by the
-    /// base's tear, which the bisections' residual counts (it was `0`).
+    /// The formula point agrees with the net near the seam, and the offset follows
+    /// its base normal by the requested distance. The residual covers their rounding.
     #[test]
-    fn an_offset_cones_seam_snap_is_inside_its_residual() {
+    fn an_offset_cones_near_seam_gap_is_inside_its_residual() {
         use super::super::bisection_residual;
         use crate::surface::offset_surface::OffsetSurface;
         let k = Kernel::default();
@@ -1888,9 +1884,9 @@ mod tests {
         let d = c.rev.base.natural_uv_domain();
         let v = 0.5 * (d.v_interval().min() + d.v_interval().max());
         let uv = Point2::new(d.u_interval().max() - 5.0e-8, v);
-        let tear = (base.evaluate_point(&k, uv).unwrap() - c.rev.base.evaluate_point(uv).unwrap())
+        let gap = (base.evaluate_point(&k, uv).unwrap() - c.rev.base.evaluate_point(uv).unwrap())
             .length();
-        assert!(tear > 1.0e-8, "the snap tears {tear:e}");
+        assert!(gap <= 32.0 * f64::EPSILON * 12.5, "near-seam gap {gap:e}");
         let s = Surface::from(OffsetSurface::new(&k, 1.5, base.clone(), true, 0).unwrap());
         // (the offset's point is the base's plus the distance along the net's normal)
         let step =
@@ -1899,7 +1895,7 @@ mod tests {
         let net = NetSurface::of_exact(&k, &s, &[]).unwrap().unwrap();
         assert!(net.offset.is_some());
         let r = bisection_residual(&k, &s, &net, None).unwrap().unwrap();
-        assert!(tear <= r, "{tear:e} over the residual {r:e}");
+        assert!(gap <= r, "{gap:e} over the residual {r:e}");
     }
 
     /// The rational quadratic of the circle of radius `r` about the z axis at height `h` from
