@@ -3257,8 +3257,8 @@ pub(crate) mod tests {
         for g in [1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7] {
             let c = [0.0, 0.0, 5.0 + g];
             let ball = crate::make_sphere(c, 5.0).unwrap();
-            ball.transform(&rotation_about(c, [1.0, 2.0, 3.0], 0.3))
-                .unwrap();
+            let turn = crate::affine::rotation(c, [1.0, 2.0, 3.0], 0.3).unwrap();
+            ball.transform(&turn).unwrap();
             let bo = kernel_order(&ball);
             let bf = faces_on(&ball, &bo, |s| matches!(s, SurfaceKind::Sphere(_)));
             let m = ball.closest_faces(&bo, &bf, &plate, &po, &top).unwrap();
@@ -3270,33 +3270,6 @@ pub(crate) mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:?}");
-    }
-
-    /// The matrix [`Body::transform`] takes for a turn of `angle` about the unit `axis` through
-    /// `centre` (rows the images of x, y and z, row 3 the translation).
-    fn rotation_about(centre: [f64; 3], axis: [f64; 3], angle: f64) -> [[f64; 4]; 4] {
-        let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-        let k = axis.map(|v| v / n);
-        let (s, c) = angle.sin_cos();
-        // Rodrigues: R x = x cos + (k × x) sin + k (k·x)(1 - cos); row i is R e_i.
-        let mut m = [[0.0; 4]; 4];
-        for (i, row) in m.iter_mut().take(3).enumerate() {
-            let mut e = [0.0; 3];
-            e[i] = 1.0;
-            let cross = [
-                k[1] * e[2] - k[2] * e[1],
-                k[2] * e[0] - k[0] * e[2],
-                k[0] * e[1] - k[1] * e[0],
-            ];
-            for j in 0..3 {
-                row[j] = e[j] * c + cross[j] * s + k[j] * k[i] * (1.0 - c);
-            }
-        }
-        for j in 0..3 {
-            m[3][j] = centre[j] - (0..3).map(|i| centre[i] * m[i][j]).sum::<f64>();
-        }
-        m[3][3] = 1.0;
-        m
     }
 
     /// The order of a body made in the kernel with no record between: the kernel's own lists.
