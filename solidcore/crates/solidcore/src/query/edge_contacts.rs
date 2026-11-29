@@ -11,8 +11,10 @@
 //! Planar faces and straight edges only. Any other face or edge, and a seam, is no candidate
 //! and is passed over; a query that fails is the caller's error, never taken for no contact.
 
+use crate::geom::tol::ANG_TOL_RAD;
 use crate::intersect::api_intersectors::curve_plane_parameters;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::query::api_queries::{edge_inward, face_normal_at_edge, get_edges, get_faces};
 use crate::query::face::p1::point_on_face;
 use crate::topology::edgeuse::p1 as eu;
@@ -243,9 +245,10 @@ pub fn edges_on_faces(
 
 /// Edges of two bodies (each from [`side_edges`]) side by side within `reach` over the stretch
 /// they share, a face beside each facing the other within `reach`, and the other faces beside
-/// them flush: the other edge in their plane within `tol`. A pair is kept only when it holds
-/// measured from either edge, so swapping the two lists gives the same pairs, each entry's fields
-/// swapped (its run and gap then measured from the other edge).
+/// them flush: parallel within the kernel's angle tolerance ([`ANG_TOL_RAD`]) and the other edge
+/// in their plane within `tol`. A pair is kept only when it holds measured from either edge, so
+/// swapping the two lists gives the same pairs, each entry's fields swapped (its run and gap then
+/// measured from the other edge).
 #[must_use]
 pub fn flush_edges(a: &[SideEdge], b: &[SideEdge], reach: f64, tol: f64) -> Vec<FlushEdges> {
     let mut out = Vec::new();
@@ -282,8 +285,9 @@ pub fn flush_edges(a: &[SideEdge], b: &[SideEdge], reach: f64, tol: f64) -> Vec<
 
 /// Measured from `sa`: the stretch of `sa` that `sb` shares, both edges within `reach` of each
 /// other at its ends, `sa`'s face `facing[0]` and `sb`'s face `facing[1]` facing each other with
-/// `sb`'s edge within `reach` of the first's plane, and the other faces flush (`sb`'s edge within
-/// `tol` of `sa`'s other face's plane). The run's ends on `sa` and the gap from its facing face.
+/// `sb`'s edge within `reach` of the first's plane, and the other faces flush (parallel within
+/// [`ANG_TOL_RAD`], `sb`'s edge within `tol` of `sa`'s other face's plane). The run's ends on
+/// `sa` and the gap from its facing face.
 fn side_by_side(
     sa: &SideEdge,
     sb: &SideEdge,
@@ -319,6 +323,11 @@ fn side_by_side(
     let (&(_, fa), &(_, ta)) = (sa.faces.get(i)?, sa.faces.get(1 - i)?);
     let (&(_, fb), &(_, tb)) = (sb.faces.get(j)?, sb.faces.get(1 - j)?);
     if fa.normal.dot(fb.normal) >= 0.0 || ta.normal.dot(tb.normal) <= 0.0 {
+        return None;
+    }
+    // Flush faces lie in one plane: parallel within the kernel's angle tolerance, and the other
+    // edge on this one's plane within `tol`.
+    if ta.normal.dot(tb.normal) < det::cos(ANG_TOL_RAD) {
         return None;
     }
     if [lo, hi].iter().any(|&s| ta.height(on_b(s)).abs() > tol) {

@@ -106,6 +106,8 @@ pub struct AppState {
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
+    /// Window-owned set of plugins with an open panel or workspace.
+    pub listener_open_plugins: Option<BTreeSet<String>>,
     /// Host fetch service for URL installation; native CLI/MCP use the bounded GitHub client by default.
     pub http: Option<github::Client>,
     /// Set by the host for a workspace enter or exit hook: grouped commands that reach files are
@@ -937,7 +939,7 @@ pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
 mod panels;
-pub use panels::{PanelPackage, PanelSnapshot, sync_panels};
+pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1267,9 +1269,15 @@ impl PluginHost for SolidCraftHost {
         panels::set_data(self.transaction.as_mut(), panel, updates)
     }
     fn ui_clear_data(&mut self, panel: &str) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.clear-data from listener".into() });
+        }
         panels::clear_data(self.transaction.as_mut(), panel)
     }
     fn ui_show_panel(&mut self, panel: &str, visible: bool) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.show-panel from listener".into() });
+        }
         panels::show_panel(self.transaction.as_mut(), panel, visible)
     }
     fn granted_command_groups(&self) -> BTreeSet<String> {
