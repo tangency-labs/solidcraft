@@ -12566,6 +12566,13 @@ fn hole_free_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> FreeStar
     free_start_in(st, &scope, p, dir)
 }
 
+/// The least cosine between a hole's axis and a face's inward normal at which the axis counts as
+/// entering the material there; less is a graze.
+const ENTRY_COS: f64 = 1e-6;
+
+/// Why a start inside a body stays where it was put.
+const START_INSIDE: &str = "the hole's start is inside the body, not on a face: it starts where it was placed";
+
 /// How far from a face's boundary a point still counts as on the edge, in mm.
 const HOLE_EDGE_BAND: f64 = 1e-4;
 
@@ -12598,7 +12605,7 @@ impl FreeStart {
 
 fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeStart {
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
-    let probe = size * 1e-5;
+    let Some(unit) = crate::unit_direction(dir) else { return FreeStart::On };
     let mut inside = false;
     let mut best: Option<Vec3> = None;
     let (mut edge, mut grazed) = (false, false);
@@ -12630,18 +12637,23 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
                 edge = true;
                 break;
             }
-            if matches!(b.body.classify_point(q + dir * probe), Ok(kernel::PointClass::Inside)) {
+            // Exact: the axis enters the material where the face's outward normal turns against
+            // it. A face the axis runs along or touches (a tangent contact) is not an entry.
+            if solidcraft_kernel::affine::distance_along([0.0; 3], [hit.normal.x, hit.normal.y, hit.normal.z], [unit.x, unit.y, unit.z]) < -ENTRY_COS
+            {
                 if best.is_none_or(|bq| q.dist(p) < bq.dist(p)) {
                     best = Some(q);
                 }
                 break;
             }
             grazed = true;
-            from = q + dir * probe;
+            // Past the contact, scaled by this body (a thin sheet is no thicker for a large
+            // body elsewhere in the model).
+            from = q + dir * (b.body.size() * 1e-5);
         }
     }
     if inside {
-        return FreeStart::Stays("the hole's start is inside the body, not on a face: it starts where it was placed");
+        return FreeStart::Stays(START_INSIDE);
     }
     match best {
         Some(q) => FreeStart::Snapped(q),
@@ -12817,7 +12829,10 @@ pub(crate) fn hole_spots<'a>(
             let dir = self::direction(vals, direction, "direction")?;
             let p = single_hole_position(vals, st, position, at, points)?;
             if *from_position {
-                return Ok((vec![HoleSpot { at: p, point: None }], dir, StartReport::default()));
+                // The start is the position, in the air by intent; only one inside the material
+                // (a sealed void nobody can see) is said, as for a free start in a component.
+                let problem = hole_free_start(st, f, p, dir).problem().filter(|why| *why == START_INSIDE).map(str::to_owned);
+                return Ok((vec![HoleSpot { at: p, point: None }], dir, StartReport { problem, ..StartReport::default() }));
             }
             // Why a free start stays off the faces, said by every path that evaluates the hole.
             let problem = (*position_in_component && points.is_none()).then(|| hole_free_start(st, f, p, dir).problem()).flatten().map(str::to_owned);

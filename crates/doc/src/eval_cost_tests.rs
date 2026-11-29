@@ -9268,6 +9268,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 references: Vec::new(),
                 old_surface_start: false,
                 hardware: None,
+                from_position: false,
+                position_in_component: false,
             },
             Some("ArmHole"),
         )
