@@ -104,6 +104,12 @@ by default) reads STEP, IGES, FreeCAD and Rhino files with cadmpeg straight into
 through SolidCraft's own STEP and IGES readers, to compare the two. Mesh bodies render,
 measure, move and export, but solid features need B-rep bodies.
 
+A FreeCAD or Rhino object whose shape lists loose edges or points beside its faces (a compound
+made from a vendor STEP often holds the solids' own edges a second time) comes in as its solids:
+when those loose pieces make the file's model fail cadmpeg's check, they are left out with a
+warning naming how many, rather than the whole file being refused. A file that still fails is
+refused with the errors named.
+
 The stand-up offer for STEP and IGES files remembers your answer for unchanged files; Preferences › Design lets you turn this memory off or forget all remembered answers.
 
 Reopening an unchanged STEP or IGES file reuses its untouched import from a local cache,

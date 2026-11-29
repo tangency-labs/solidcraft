@@ -2,6 +2,9 @@ use super::*;
 
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
+/// One object holding a compound of the same box and, again, the box's own 12 edges, as a
+/// compound made from a vendor STEP can (`fixtures/make_edged_block_fcstd.py`, FreeCAD 26.3).
+const EDGED_BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/edged_block.FCStd");
 
 /// The same box as a Rhino 7 file, written with McNeel's MIT-licensed rhino3dm package
 /// (`fixtures/make_block_3dm.py`).
@@ -82,6 +85,21 @@ fn freecad_box_imports_as_a_solid() {
     let bytes = BLOCK_FCSTD;
     assert!(bytes.starts_with(b"PK"), "an FCStd file is a ZIP archive");
     imports_the_block(bytes, "block.FCStd");
+}
+
+/// cadmpeg reads the compound's loose edges and points as shells beside the box's faces, which
+/// its own check refuses; they are left out with a warning, and the box imports alone.
+#[test]
+fn a_compound_listing_its_solids_edges_again_imports_the_solid() {
+    let (step, warnings) = native_cad_to_step(EDGED_BLOCK_FCSTD, "edged.FCStd").unwrap_or_else(|e| panic!("{e}"));
+    assert!(step.contains("MANIFOLD_SOLID_BREP"), "no solid in the restated STEP");
+    assert!(warnings.iter().any(|w| w.contains("12 loose edges and points")), "{warnings:?}");
+    for reader in READERS {
+        let sf = read(EDGED_BLOCK_FCSTD, "dir/edged.FCStd", reader);
+        assert_eq!(sf.import.bodies.len(), 1, "{reader:?}");
+        let v = sf.import.bodies.first().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume));
+        assert!(matches!(v, Some(Ok(v)) if (v - 6000.0).abs() < 1e-6), "{reader:?}: volume {v:?}");
+    }
 }
 
 #[test]
