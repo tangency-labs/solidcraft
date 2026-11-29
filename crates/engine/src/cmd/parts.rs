@@ -30,6 +30,10 @@ const INSERT_CONTRACT: TypedContract<PartsInsertParams> = TypedContract::new();
 const RESIZE_CONTRACT: TypedContract<PartsResizeParams> = TypedContract::new();
 const SEATS_CONTRACT: TypedContract<PartsSeatsParams> = TypedContract::new();
 
+/// `auto_length`: a screw's length from the stack of its hole, and the same read for placed screws.
+#[path = "fastener_stack.rs"]
+pub(super) mod stack;
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("parts.library", "Standard Parts", crate::checked!("parts.library", library))
         .icon("library")
@@ -42,7 +46,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("fastener")
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
-        .params("the Insert Part dialog's command (same as parts.insert): family, size, length?, at?|point?+direction? (from the shank's tip toward the head), flip?, name?, material?"),
+        .params("the Insert Part dialog's command (same as parts.insert): family, size, length?, at?|point?+direction? (from the shank's tip toward the head), flip?, name?, material?, \
+                 auto_length? (length from the hole's stack), min_engagement_d?, washer_thickness_mm?, through_bolt?"),
     CommandSpec::new("parts.insert", "Insert Part", crate::checked!("parts.insert", insert_atomic)).begins_edit()
         .icon("fastener")
         .contract(&INSERT_CONTRACT)
@@ -59,8 +64,12 @@ pub static COMMANDS: &[CommandSpec] = &[
          head up, shank down -z); flip?: bool (default false: turned over, head into the material with at, +z against direction \
          with point); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
-         turns) → component, occurrence, thread? (how the thread was made, for a part with a metric thread), joint?, directions (each placement's head direction in the world, the one \
-         chosen), and with at: occurrences, joints (one per pick, in pick order); hardness_class?, property_class?, warnings? (non-blocking)",
+         turns); auto_length?: bool (default false; with at, and no length: measure the stack of coaxial holes under each picked rim and \
+         take the shortest standard length that engages the tapped layer min_engagement_d? nominal diameters (default 1.5) without passing a blind \
+         tapped hole's floor less two thread pitches (bottoming clearance), or, with no thread, with through_bolt?: bool, clears a nut and two pitches; washer_thickness_mm? (default 0) is the thickness of a washer not placed in the model, added under the head (ignored, with a warning, when the pick is on a placed washer); \
+         when nothing fits the default length stays and warnings says why) → component, occurrence, thread? (how the thread was made, for a part with a metric thread), \
+         joint?, directions (each placement's head direction in the world, the one \
+         chosen), and with at: occurrences, joints (one per pick, in pick order); hardness_class?, property_class?, length_mm?, warnings? (non-blocking)",
         ),
     CommandSpec::new("parts.seats", "Resolve Fastener Seats", crate::checked!("parts.seats", resolve_seats))
         .icon("fastener")
@@ -1166,6 +1175,21 @@ fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name:
     Ok(())
 }
 
+/// A family's standard lengths (mm), for the families that have one.
+fn family_lengths(id: &str) -> Option<Vec<f64>> {
+    match id {
+        "socket_head_cap_screw" | "button_head_cap_screw" | "countersunk_socket_screw" | "hex_bolt" | "set_screw" | "dowel_pin" => {
+            Some(LENGTHS.to_vec())
+        }
+        "hex_bolt_gost" => Some(GOST_BOLT_LENGTHS.to_vec()),
+        "socket_head_cap_screw_gost" => Some(GOST_SCREW_LENGTHS.to_vec()),
+        "set_screw_gost" => Some(GOST_SET_SCREW_LENGTHS.to_vec()),
+        "dowel_pin_gost" => Some(GOST_PIN_LENGTHS.to_vec()),
+        "hex_cap_screw_inch" => Some(inch_lengths()),
+        _ => None,
+    }
+}
+
 /// `parts.library`: the families, or with `family` one family's sizes (the rows of its table, in
 /// mm) and its standard lengths.
 fn library(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -1217,17 +1241,7 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
             _ => Vec::new(),
         };
         let (_, name, standard) = FAMILIES.iter().find(|f| f.0 == id).copied().unwrap_or(("", "", ""));
-        let lengths = match id {
-            "socket_head_cap_screw" | "button_head_cap_screw" | "countersunk_socket_screw" | "hex_bolt" | "set_screw" | "dowel_pin" => {
-                Some(LENGTHS.to_vec())
-            }
-            "hex_bolt_gost" => Some(GOST_BOLT_LENGTHS.to_vec()),
-            "socket_head_cap_screw_gost" => Some(GOST_SCREW_LENGTHS.to_vec()),
-            "set_screw_gost" => Some(GOST_SET_SCREW_LENGTHS.to_vec()),
-            "dowel_pin_gost" => Some(GOST_PIN_LENGTHS.to_vec()),
-            "hex_cap_screw_inch" => Some(inch_lengths()),
-            _ => None,
-        };
+        let lengths = family_lengths(id);
         if lengths.is_some() {
             for row in &mut sizes {
                 let Some(size) = row.get("size").and_then(Value::as_str).map(str::to_string) else { continue };
@@ -1389,11 +1403,13 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.insert (Insert Fastener)";
     let family = canonical_family(str_(p, "family").ok_or_else(|| bad(cmd, "`family` is required (parts.library)"))?);
     let size = str_(p, "size").ok_or_else(|| bad(cmd, "`size` is required"))?.to_string();
-    let sh = shape(&family, &size, length_param(p, cmd)?).map_err(|e| bad(cmd, e))?;
+    let explicit = length_param(p, cmd)?;
+    let mut sh = shape(&family, &size, explicit).map_err(|e| bad(cmd, e))?;
     let hardness = hardness_param(p, cmd, &family)?;
     let property_class = property_class_param(p, cmd, &family, &sh)?;
     let mode = thread_mode(p, cmd, &family, ThreadMode::Cosmetic)?;
     check_turns(&family, &sh, mode).map_err(|e| bad(cmd, e))?;
+    let auto = stack::Opts::parse(p, cmd)?;
     // A pick on a hole's rim also touches its end face: step onto the wall just inside the rim.
     // Each hole's occurrence is found before the part exists, so a pick off every body fails the
     // insert before anything is made.
@@ -1405,6 +1421,24 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         let wall = found.unwrap_or(HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0 });
         let host = super::joints::occurrence_at(s, wall.at).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
         add_seat(&mut seats, i, host, wall, flat);
+    }
+    // `auto_length`: the length the holes' stacks ask for, where no `length` is given.
+    let (mut auto_length, mut warnings) = (None, Vec::new());
+    if auto.auto && explicit.is_some() {
+        warnings.push("auto_length is ignored: `length` is given".to_string());
+    } else if auto.auto {
+        let walls: Vec<&HoleWall> = seats.iter().map(|seat| &seat.2).collect();
+        let chosen = stack::resolve(s, &auto, &family, &size, &sh, &walls);
+        warnings = chosen.warnings;
+        if let Some(l) = chosen.length {
+            match shape(&family, &size, Some(l)) {
+                Ok(longer) if check_turns(&family, &longer, mode).is_ok() => {
+                    sh = longer;
+                    auto_length = Some(l);
+                }
+                _ => warnings.push(format!("auto_length: a {l} mm {family} cannot be made: the length is the default")),
+            }
+        }
     }
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| part_name(&family, &size, &sh));
     let active = s.active_component;
@@ -1439,7 +1473,8 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         directions: Vec::new(),
         hardness_class: hardness.map(str::to_string),
         property_class: property_class.map(str::to_string),
-        warnings: Vec::new(),
+        length_mm: auto_length,
+        warnings,
         param_warnings: Vec::new(),
     };
     // The part's −z (its shank) mates with the seat's outward z; flipped, its +z does.
@@ -3418,6 +3453,8 @@ mod tests {
             let r = run(&mut s, "parts.insert", screw);
             assert!(warnings(&r).is_empty(), "{washer} {r}");
         }
+    }
+
     fn names_of(s: &Session, comp: u64) -> (String, Vec<String>) {
         let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
         (name, s.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.name.clone()).collect())
@@ -3524,5 +3561,151 @@ mod tests {
         assert_ne!(a_occ[0], format!("{b_name}:1"));
         assert!(a_occ[0].starts_with(&format!("{b_name}:")));
         assert_eq!(names_of(&s, b).1, b_occ);
+    }
+
+    /// A 40 x 30 plate from z0, `t` thick, as its own body, with a Ø6.4 hole through it at (20, 15).
+    fn clamped_plate(s: &mut Session, name: &str, z0: f64, t: f64) {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": t, "corner": [0, 0, z0], "operation": "new", "body_name": name}));
+        run(s, "solid.hole", json!({"position": [20, 15, z0 + t], "diameter": 6.4, "depth": t}));
+    }
+
+    /// A 5 mm plate on a 20 mm block with a tapped M6 hole `depth` deep, the plate's hole over it.
+    fn plate_on_tapped_block(s: &mut Session, depth: f64) {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "Block"}));
+        run(s, "solid.hole", json!({"position": [20, 15, 20], "thread": "M6", "depth": depth}));
+        clamped_plate(s, "Plate", 20.0, 5.0);
+    }
+
+    fn placed_length(s: &Session, r: &Value) -> Option<f64> {
+        s.doc.parts.get(&r["component"].as_u64().unwrap_or(0)).and_then(|p| p.length)
+    }
+
+    fn warnings(r: &Value) -> String {
+        r["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" | ")).unwrap_or_default()
+    }
+
+    /// #24115: `auto_length` takes the shortest standard length that engages the tapped hole under
+    /// a clamped plate by `min_engagement_d` diameters, and without it the length is the default.
+    #[test]
+    fn auto_length_engages_the_tapped_hole_under_a_plate() {
+        // A fresh design for each screw: the plate and the 18 mm tapped hole under it.
+        let screw = |extra: Value| {
+            let mut s = Session::default();
+            plate_on_tapped_block(&mut s, 18.0);
+            let mut p = json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 25]});
+            if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(extra.clone());
+            }
+            let r = run(&mut s, "parts.fastener", p);
+            (placed_length(&s, &r), r)
+        };
+        // 5 mm of plate and 2 diameters (12 mm) of thread: 17 mm asks for the 20 mm screw.
+        let (length, r) = screw(json!({"auto_length": true, "min_engagement_d": 2}));
+        assert_eq!((length, r["length_mm"].as_f64()), (Some(20.0), Some(20.0)), "{r}");
+        assert_eq!(warnings(&r), "", "{r}");
+        // The default engagement of 1.5 diameters (14 mm) asks for 16 mm, as does the default length.
+        assert_eq!(screw(json!({"auto_length": true})).0, Some(16.0));
+        // A washer under the head is clamped too: 5 + 3 + 12 = 20 mm.
+        assert_eq!(screw(json!({"auto_length": true, "min_engagement_d": 2, "washer_thickness_mm": 3})).0, Some(20.0));
+        // Without it, and with an explicit length, nothing changes.
+        let (length, r) = screw(json!({"min_engagement_d": 3}));
+        assert_eq!((length, r.get("length_mm"), r.get("warnings")), (Some(16.0), None, None), "{r}");
+        let (length, r) = screw(json!({"auto_length": true, "length": 12}));
+        assert_eq!((length, r.get("length_mm")), (Some(12.0), None), "{r}");
+        assert!(warnings(&r).contains("`length` is given"), "{r}");
+        let mut s = Session::default();
+        assert!(s.execute("parts.fastener", &json!({"family": "socket_head_cap_screw", "size": "M6", "auto_length": 1})).is_err());
+        assert!(
+            s.execute("parts.fastener", &json!({"family": "socket_head_cap_screw", "size": "M6", "auto_length": true, "min_engagement_d": 0}))
+                .is_err()
+        );
+        // Read only with `auto_length`: a call without it behaves as before.
+        assert!(s.execute("parts.fastener", &json!({"family": "socket_head_cap_screw", "size": "M6", "min_engagement_d": 0})).is_ok());
+    }
+
+    /// #24115: a blind hole's floor stops the length: the longest that fits, with a warning that it
+    /// engages less than asked, or the default when not even a plate's grip fits.
+    #[test]
+    fn auto_length_stops_at_a_blind_hole_floor_and_says_so() {
+        let mut s = Session::default();
+        plate_on_tapped_block(&mut s, 8.0);
+        // 5 mm of plate and 8 mm of hole: a floor 13 mm from the seat, less two pitches (2 x 1 mm)
+        // of bottoming clearance: 11 mm at most, where 1.5 diameters ask for 5 + 9 = 14 mm. The
+        // longest standard length under 11 mm and over the 5 mm grip is 10.
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 25], "auto_length": true}));
+        assert_eq!(placed_length(&s, &r), Some(10.0), "{r}");
+        assert!(warnings(&r).contains("blind hole's floor"), "{r}");
+    }
+
+    /// #24115: a drilled hole's cone leaves empty space past its wall, which is still a floor: with
+    /// 10 mm of hole under 5 mm of plate (a floor 15 mm from the seat, 13 mm with the clearance) the
+    /// length stops at 12 (the default engagement asks for 14 mm), where a hole read as open would
+    /// have taken 16.
+    #[test]
+    fn auto_length_sees_a_drill_point_as_a_floor() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "Block"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 5, "depth": 10, "type": "drilled", "tip_angle": "118 deg"}));
+        clamped_plate(&mut s, "Plate", 20.0, 5.0);
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 25], "auto_length": true}));
+        assert_eq!(placed_length(&s, &r), Some(12.0), "{r}");
+        assert!(warnings(&r).contains("blind hole's floor"), "{r}");
+    }
+
+    /// #24115: a floor thinner than the bore is still a floor. The tapped hole is 18 mm deep in a
+    /// 20 mm block (a 2 mm floor) under 5 mm of plate; 3 diameters of thread ask for 5 + 18 = 23 mm.
+    /// The floor is 23 mm from the seat, 21 mm less two 1 mm pitches: the longest standard length
+    /// under 21 mm is 20.
+    #[test]
+    fn auto_length_sees_a_thin_floor() {
+        let mut s = Session::default();
+        plate_on_tapped_block(&mut s, 18.0);
+        let r = run(
+            &mut s,
+            "parts.fastener",
+            json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 25], "auto_length": true, "min_engagement_d": 3}),
+        );
+        assert_eq!(placed_length(&s, &r), Some(20.0), "{r}");
+        assert!(warnings(&r).contains("blind hole's floor"), "{r}");
+    }
+
+    /// #24115: a plate with a through hole resting on a block with none ends on the block: the
+    /// block is the floor, so no length is sized into it (no thread, so the default stays and the
+    /// reply says why).
+    #[test]
+    fn auto_length_does_not_size_a_screw_into_a_solid_block() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "Block"}));
+        clamped_plate(&mut s, "Plate", 20.0, 5.0);
+        let r = run(
+            &mut s,
+            "parts.fastener",
+            json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 25], "auto_length": true, "through_bolt": true}),
+        );
+        assert_eq!((placed_length(&s, &r), r.get("length_mm")), (Some(16.0), None), "{r}");
+        assert!(warnings(&r).contains("blind hole"), "{r}");
+    }
+
+    /// #24115: through two plates with no thread, the screw is sized for a nut (5.2 mm for an M6)
+    /// and two pitches (2 mm), and washers add to the grip; without `through_bolt` the length stays
+    /// the default and the reply says why.
+    #[test]
+    fn auto_length_clears_a_nut_through_a_stack() {
+        let screw = |through_bolt: bool, washer: f64| {
+            let mut s = Session::default();
+            clamped_plate(&mut s, "Bottom", 0.0, 5.0);
+            clamped_plate(&mut s, "Top", 5.0, 5.0);
+            let p = json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 10], "auto_length": true, "through_bolt": through_bolt, "washer_thickness_mm": washer});
+            let r = run(&mut s, "parts.fastener", p);
+            (placed_length(&s, &r), r)
+        };
+        // 10 + 5.2 + 2 = 17.2 mm: the 20 mm screw.
+        assert_eq!(screw(true, 0.0).0, Some(20.0));
+        // 10 + 3 + 5.2 + 2 = 20.2 mm: the 25 mm screw.
+        let (length, r) = screw(true, 3.0);
+        assert_eq!((length, r["length_mm"].as_f64()), (Some(25.0), Some(25.0)), "{r}");
+        let (length, r) = screw(false, 0.0);
+        assert_eq!((length, r.get("length_mm")), (Some(16.0), None), "{r}");
+        assert!(warnings(&r).contains("through_bolt"), "{r}");
     }
 }

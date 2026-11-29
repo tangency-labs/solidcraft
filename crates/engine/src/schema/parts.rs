@@ -73,6 +73,31 @@ pub struct PartsInsertParams {
     #[serde(default)]
     #[schemars(schema_with = "property_class_schema")]
     pub property_class: Option<String>,
+    /// A screw's length from the stack of its hole (default false; `length` wins when given):
+    /// with `at`, the coaxial bores under each picked rim are measured (clamped plates with
+    /// clearance holes, then a tapped hole) and the shortest standard length that engages the
+    /// tapped layer by `min_engagement_d` diameters without passing a blind tapped hole's floor
+    /// less two thread pitches (bottoming clearance) is taken. With no tapped layer and `through_bolt`, it clears a nut and two thread pitches.
+    /// When nothing fits, the default length stays and `warnings` says why. A boolean rather
+    /// than `length: "auto"`, which `length`'s number contract (shared with `parts.resize`)
+    /// would refuse.
+    #[serde(default)]
+    pub auto_length: Option<bool>,
+    /// With `auto_length`: the thread's engagement as a multiple of the nominal diameter
+    /// (above 0, at most 10; default 1.5).
+    #[serde(default)]
+    #[schemars(schema_with = "engagement_schema")]
+    pub min_engagement_d: Option<f64>,
+    /// With `auto_length`: the thickness in mm of washers under the head that are NOT placed in
+    /// the model (0 to 100, default 0). A pick on a placed washer already counts it, and this is
+    /// then ignored with a warning.
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub washer_thickness_mm: Option<f64>,
+    /// With `auto_length`: with no tapped layer, size the screw for a nut (its height) and two
+    /// thread pitches of protrusion (default false).
+    #[serde(default)]
+    pub through_bolt: Option<bool>,
 }
 
 fn hardness_class_schema(_: &mut SchemaGenerator) -> Schema {
@@ -207,6 +232,15 @@ fn length_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+fn engagement_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "With auto_length: the thread's engagement as a multiple of the nominal diameter (above 0, at most 10; default 1.5).",
+        "type": ["number", "null"],
+        "exclusiveMinimum": 0,
+        "maximum": 10
+    })
+}
+
 /// A component's id or name, as the resize reads it, with its message.
 fn component<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     match Value::deserialize(d)? {
@@ -334,6 +368,10 @@ pub struct InsertedPart {
     pub property_class: Option<String>,
     /// Non-blocking notes on what was placed: a washer under 300 HV with a screw of property
     /// class 10.9 or 12.9. Left out when there are none.
+    /// With `auto_length`: the length it chose, in mm (left out when none was).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_mm: Option<f64>,
+    /// With `auto_length`: what kept it from a length, or from the engagement asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
