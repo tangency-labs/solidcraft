@@ -9,6 +9,12 @@
 //! - A variable round (a general procedural blend): the nearest point on its definition S of a
 //!   point of its net is within the certified bound, its residual along S's normal; a point off
 //!   S along its normal has that point for its nearest.
+//! - A NURBS face that is exactly an analytic surface is reported as that surface, to 1e-9: the
+//!   rational quadratic cylinder of radius 5 about the Z line through (10, 0), the cone of radius
+//!   5 at z = 0 and 3 at z = 10, the plane z = 3. A surface that is not (an oval of radii 5 and
+//!   5.01, a cylinder with one control point 1e-3 off, a freeform patch) is never reported as
+//!   one; degenerate knots, zero weights and a NaN control point are refused or left as NURBS,
+//!   and never panic.
 
 #![allow(
     clippy::unwrap_used,
@@ -24,7 +30,7 @@ mod common;
 use common::{all_fixes, edge_at, vertex_at};
 use solidcore_ops::blend::{blend, fillet_variable, Blend, Corners};
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::face_surface::{Exact, FaceSurface};
+use solidcore_ops::face_surface::{Analytic, Exact, FaceSurface};
 use solidcore_ops::{make_box, make_cylinder, Body, BooleanOp, Error};
 use solidcore_record::brep::{Brep as Record, Surface};
 
@@ -300,4 +306,165 @@ fn two_faces_on_one_plane_are_one_surface_inside_their_box_and_an_inverted_box_i
         same_surface(floor, under, 1e-9, hi, lo),
         Err(Error::Refused { .. })
     ));
+}
+
+/// The rational quadratic circle of radius `r` about (`cx`, `cy`), nine control points of
+/// weights 1 and sqrt(1/2) alternately (ISO 10303-42), at height `z`: `[x w, y w, z w, w]`.
+fn circle_row(cx: f64, cy: f64, rx: f64, ry: f64, z: f64) -> Vec<[f64; 4]> {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let unit = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ];
+    unit.iter()
+        .map(|&(x, y, w)| [(cx + rx * x) * w, (cy + ry * y) * w, z * w, w])
+        .collect()
+}
+
+/// A rational NURBS face, u round the circle (knots 0..4), v along z (0..1), with the rows at
+/// the two ends given: the first face of a plate with its surface replaced.
+fn nurbs_face(rows: [Vec<[f64; 4]>; 2]) -> Record {
+    let (mut record, _) = plate().to_record().unwrap();
+    let [lo, hi] = rows;
+    let homogeneous = lo.into_iter().zip(hi).map(|(a, b)| vec![a, b]).collect();
+    let face = &mut record.faces[0];
+    face.nurbs = None;
+    face.surface = Surface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        homogeneous,
+    };
+    face.domain = [[0.0, 4.0], [0.0, 1.0]];
+    record
+}
+
+fn recognised(record: &Record) -> Option<Analytic> {
+    match FaceSurface::of(record, 0).map(|s| s.exact().clone()) {
+        Ok(Exact::Recognised(a)) => Some(a),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_nurbs_cylinder_is_reported_as_its_cylinder() {
+    all_fixes();
+    // radius 5 about the line x = 10, y = 0, from z = 0 to 20
+    let record = nurbs_face([circle_row(10.0, 0.0, 5.0, 5.0, 0.0), circle_row(10.0, 0.0, 5.0, 5.0, 20.0)]);
+    let Some(Analytic::Cylinder { origin, axis, radius }) = recognised(&record) else {
+        panic!("not a cylinder: {:?}", FaceSurface::of(&record, 0).map(|s| s.exact().clone()));
+    };
+    assert!((radius - 5.0).abs() <= 1e-9, "radius {radius}");
+    assert!(axis[0].abs() <= 1e-9 && axis[1].abs() <= 1e-9, "axis {axis:?}");
+    assert!((length(axis) - 1.0).abs() <= 1e-9 && (axis[2].abs() - 1.0).abs() <= 1e-9);
+    // a point of the axis: on the line x = 10, y = 0
+    assert!((origin[0] - 10.0).abs() <= 1e-9 && origin[1].abs() <= 1e-9, "origin {origin:?}");
+    // the face keeps its own (u, v): the range is the NURBS's, and u = 0, v = 1/2 is (15, 0, 10)
+    let s = FaceSurface::of(&record, 0).unwrap();
+    assert_eq!(s.domain(), [[0.0, 4.0], [0.0, 1.0]]);
+    let p = s.point([0.0, 0.5]).unwrap();
+    assert!(length(sub(p, [15.0, 0.0, 10.0])) <= 1e-9, "{p:?}");
+}
+
+#[test]
+fn a_nurbs_cone_is_reported_as_its_cone() {
+    all_fixes();
+    // radius 5 at z = 0 and 3 at z = 10: the apex is at z = 25, the half-angle atan(0.2)
+    let record = nurbs_face([circle_row(0.0, 0.0, 5.0, 5.0, 0.0), circle_row(0.0, 0.0, 3.0, 3.0, 10.0)]);
+    let Some(Analytic::Cone { apex, axis, half_angle }) = recognised(&record) else {
+        panic!("not a cone: {:?}", FaceSurface::of(&record, 0).map(|s| s.exact().clone()));
+    };
+    assert!(apex[0].abs() <= 1e-9 && apex[1].abs() <= 1e-9 && (apex[2] - 25.0).abs() <= 1e-9, "apex {apex:?}");
+    assert!((half_angle - 0.2_f64.atan()).abs() <= 1e-9, "half-angle {half_angle}");
+    // the axis points into the cone, away from the apex: -z
+    assert!(length(sub(axis, [0.0, 0.0, -1.0])) <= 1e-9, "axis {axis:?}");
+}
+
+#[test]
+fn a_nurbs_plane_is_reported_as_its_plane_and_a_freeform_patch_is_not() {
+    all_fixes();
+    let (mut record, _) = plate().to_record().unwrap();
+    let face = &mut record.faces[0];
+    face.nurbs = None;
+    face.surface = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![
+            vec![[0.0, 0.0, 3.0], [0.0, 4.0, 3.0]],
+            vec![[6.0, 0.0, 3.0], [6.0, 4.0, 3.0]],
+        ],
+    };
+    face.domain = [[0.0, 1.0], [0.0, 1.0]];
+    let Some(Analytic::Plane { point, normal }) = recognised(&record) else {
+        panic!("not a plane: {:?}", FaceSurface::of(&record, 0).map(|s| s.exact().clone()));
+    };
+    assert!((point[2] - 3.0).abs() <= 1e-9, "point {point:?}");
+    assert!(normal[0].abs() <= 1e-9 && normal[1].abs() <= 1e-9 && (normal[2].abs() - 1.0).abs() <= 1e-9);
+
+    // a doubly curved bicubic patch is no analytic surface
+    let bump = |i: usize, j: usize| {
+        let (x, y) = (i as f64, j as f64);
+        [x, y, 0.4 * x * x - 0.3 * y * y * y + 0.1 * x * y]
+    };
+    let face = &mut record.faces[0];
+    face.surface = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        points: (0..4).map(|i| (0..4).map(|j| bump(i, j)).collect()).collect(),
+    };
+    assert_eq!(recognised(&record), None);
+    assert_eq!(*FaceSurface::of(&record, 0).unwrap().exact(), Exact::Nurbs);
+}
+
+#[test]
+fn a_nurbs_that_only_nearly_is_a_cylinder_is_not_reported_as_one() {
+    all_fixes();
+    let straight = |rx, ry| nurbs_face([circle_row(0.0, 0.0, rx, ry, 0.0), circle_row(0.0, 0.0, rx, ry, 20.0)]);
+    // radii (5, 5): the cylinder; an oval of radii 5 and 5.01 is not
+    assert!(matches!(recognised(&straight(5.0, 5.0)), Some(Analytic::Cylinder { .. })));
+    assert_eq!(recognised(&straight(5.0, 5.01)), None);
+    // a cylinder with one control point of the top ring 1e-3 off
+    let mut record = straight(5.0, 5.0);
+    if let Surface::RationalSpline { homogeneous, .. } = &mut record.faces[0].surface {
+        homogeneous[2][1][0] += 1e-3;
+    }
+    assert_eq!(recognised(&record), None);
+    assert_eq!(*FaceSurface::of(&record, 0).unwrap().exact(), Exact::Nurbs);
+}
+
+#[test]
+fn hostile_nurbs_are_never_reported_and_never_panic() {
+    all_fixes();
+    let good = || nurbs_face([circle_row(0.0, 0.0, 5.0, 5.0, 0.0), circle_row(0.0, 0.0, 5.0, 5.0, 20.0)]);
+    let edit = |f: &dyn Fn(&mut Vec<f64>, &mut Vec<f64>, &mut Vec<Vec<[f64; 4]>>)| {
+        let mut r = good();
+        if let Surface::RationalSpline { u_knots, v_knots, homogeneous } = &mut r.faces[0].surface {
+            f(u_knots, v_knots, homogeneous);
+        }
+        r
+    };
+    let cases = [
+        edit(&|u, _, _| u.iter_mut().for_each(|k| *k = 0.0)),
+        edit(&|_, v, _| v.iter_mut().for_each(|k| *k = 1.0)),
+        edit(&|u, _, _| u.iter_mut().for_each(|k| *k = f64::NAN)),
+        edit(&|u, _, _| u.truncate(3)),
+        edit(&|_, _, h| h.iter_mut().flatten().for_each(|p| p[3] = 0.0)),
+        edit(&|_, _, h| h[1][0][3] = 0.0),
+        edit(&|_, _, h| h[3][1][3] = -1.0),
+        edit(&|_, _, h| h[4][0][1] = f64::NAN),
+        edit(&|_, _, h| h[2][1][0] = f64::INFINITY),
+        edit(&|_, _, h| h.truncate(1)),
+        edit(&|_, _, h| h.clear()),
+    ];
+    for (i, record) in cases.iter().enumerate() {
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| FaceSurface::of(record, 0).map(|s| s.exact().clone())));
+        let got = got.unwrap_or_else(|_| panic!("case {i} panicked"));
+        assert!(!matches!(got, Ok(Exact::Recognised(_))), "case {i} reported {got:?}");
+    }
 }

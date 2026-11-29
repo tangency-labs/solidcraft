@@ -135,6 +135,10 @@ pub enum Exact {
         /// The net's certified bound from S.
         bound: f64,
     },
+    /// A B-spline or NURBS surface that is exactly one of the analytic surfaces (a plane,
+    /// cylinder, cone, sphere or torus, as [`FaceSurface::of`] recognises it): the face's
+    /// (u, v) stay its NURBS's.
+    Recognised(Analytic),
     /// A B-spline or NURBS surface: the face is its NURBS.
     Nurbs,
 }
