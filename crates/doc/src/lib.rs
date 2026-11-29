@@ -37,6 +37,7 @@ pub mod dogbone;
 pub mod drafting_profile;
 pub mod drawing;
 pub mod drawing_view;
+mod driven_own;
 pub mod end_cap;
 mod envelope;
 mod eval;
