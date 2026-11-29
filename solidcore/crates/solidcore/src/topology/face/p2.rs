@@ -1457,7 +1457,9 @@ pub fn review_start_and_stop_on_seam_crv_classifies<O: ClassObject>(
 
 /// `CalculateAnInternalPoint`: a point of the face inside its boundaries, found by
 /// classifying 20 constant-V then 20 constant-U UV lines across the face's UV domain
-/// and evaluating the first interior interval at 45% of its range.
+/// and evaluating the first interior interval at 45% of its range. A face's domain may
+/// reach far past its trims (a surface extended long and cut back), so that every line
+/// passes a small face by: the lines are then laid across the box of its UV trim curves.
 ///
 /// # Errors
 ///
@@ -1465,7 +1467,19 @@ pub fn review_start_and_stop_on_seam_crv_classifies<O: ClassObject>(
 /// without surface, for a surface without owner, and when no line meets the face
 /// interior; [`SolidError::Unported`] from the line classification.
 pub fn calculate_an_internal_point(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Point3> {
-    internal_point(k, b, f)
+    let none = match internal_point(k, &mut *b, f) {
+        Err(e) if e.upstream_status() == Some(SM_ERR) => e,
+        other => return other,
+    };
+    // Without trim curves to take a box from, the first answer stands.
+    let Ok(trims) = super::p1::calculate_uv_domain_from_uv_trim_curves(k, b, f, true, false, false)
+    else {
+        return Err(none);
+    };
+    interior_line_points(k, b, f, Some(trims.domain), 0.45, true)?
+        .into_iter()
+        .next()
+        .ok_or(none)
 }
 
 /// [`calculate_an_internal_point`] for a caller that holds only `&Brep`
@@ -1568,7 +1582,7 @@ impl QueryBrep for &mut Brep {
 
 /// `CalculateAnInternalPoint` on `b` (see [`QueryBrep`]).
 fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
-    interior_line_points(k, b, f, 0.45, true)?
+    interior_line_points(k, b, f, None, 0.45, true)?
         .into_iter()
         .next()
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoInteriorPoint))
@@ -1587,7 +1601,7 @@ pub(crate) fn interior_line_samples(
     f: FaceId,
     at: f64,
 ) -> Result<Vec<Point3>> {
-    interior_line_points(k, b, f, at, false)
+    interior_line_points(k, b, f, None, at, false)
 }
 
 /// [`interior_line_samples`] on `b` (see [`QueryBrep`]).
@@ -1595,12 +1609,13 @@ fn interior_line_points<B: QueryBrep>(
     k: &Kernel,
     b: B,
     f: FaceId,
+    over: Option<Extent2d>,
     at: f64,
     first_only: bool,
 ) -> Result<Vec<Point3>> {
     // locals
     let face = b.brep().face(f)?;
-    let uv_dom = face.uv_domain;
+    let uv_dom = over.unwrap_or(face.uv_domain);
     let u_min = uv_dom.u_min();
     let u_max = uv_dom.u_max();
     let v_min = uv_dom.v_min();

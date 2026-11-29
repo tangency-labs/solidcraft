@@ -844,6 +844,26 @@ mod tests {
         assert!(to(&stair, ExtendMode::Tangent).is_err());
     }
 
+    /// A sheet in the plane y = 0, x 2…20 and z 2…10, extended down to z = 0, then trimmed by the
+    /// plane through the origin at 15° to it, which cuts a small corner off the top left: the
+    /// extension runs long before it is cut back, and the corner is a sliver of that long surface.
+    /// 18 · 10 less the corner (x from 2 to z·tan 15°, above z = 2 / tan 15°).
+    #[test]
+    fn a_sheet_extended_up_to_a_plane_trims_obliquely() {
+        let chain = vec![Seg2::Line { a: Vec2::new(2.0, 0.0), b: Vec2::new(20.0, 0.0) }];
+        let from = Plane { origin: Vec3::new(0.0, 0.0, 2.0), ..Plane::XY };
+        let s = crate::extrude_sheet(&from, &[chain], 0.0, 8.0).unwrap();
+        let floor = SplitTool::Plane(Plane::XY);
+        let long = extend_surface(&s, &[Vec3::new(11.0, 0.0, 2.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&floor), true)).unwrap();
+        assert!(rel(area(&long), 180.0) < 1e-9, "{}", area(&long));
+        let (sin, cos) = (15.0_f64.to_radians().sin(), 15.0_f64.to_radians().cos());
+        let slope = SplitTool::Plane(Plane { origin: Vec3::ZERO, x: Vec3::new(sin, 0.0, cos), y: Vec3::new(0.0, 1.0, 0.0) });
+        let out = crate::trim(&long, &slope, Vec3::new(15.0, 0.0, 6.0)).unwrap();
+        let tan = sin / cos;
+        let corner = (10.0 * tan - 2.0) * (10.0 - 2.0 / tan) / 2.0;
+        assert!(rel(area(&out), 180.0 - corner) < 1e-9, "{} vs {}", area(&out), 180.0 - corner);
+    }
+
     fn law(angle_deg: f64, limit: ExtendLimit) -> ExtendOptions {
         ExtendOptions { mode: ExtendMode::Law, limit, neighbours: true, angle: angle_deg.to_radians() }
     }

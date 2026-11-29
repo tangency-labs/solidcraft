@@ -1676,6 +1676,35 @@ fn curve_face_gap_bound_bounds_splines_and_conics_and_honours_cancel() {
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
 }
 
+/// A face whose surface domain reaches far past its trims (a sheet extended long and cut back)
+/// still has an internal point: no line across the whole domain meets it, so they are laid across
+/// its trims.
+#[test]
+fn a_small_face_of_a_long_domain_has_an_internal_point() {
+    all_fixes();
+    let (lo, hi) = ([1.0, -2.0, 3.0], [11.0, 18.0, 33.0]);
+    let (mut record, _) = make_box([1.0, -2.0, 3.0], [10.0, 20.0, 30.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    for d in record.faces.iter_mut().flat_map(|f| f.domain.iter_mut()) {
+        *d = [d[0] - 5000.0, d[1] + 7000.0];
+    }
+    let (b, order) = Body::from_record(&record, true).unwrap();
+    for (f, p) in b
+        .face_internal_points(&order)
+        .unwrap()
+        .into_iter()
+        .enumerate()
+    {
+        let on = (0..3)
+            .filter(|&a| (p[a] - lo[a]).abs() < 1e-9 || (p[a] - hi[a]).abs() < 1e-9)
+            .count();
+        let within = (0..3).all(|a| p[a] >= lo[a] - 1e-9 && p[a] <= hi[a] + 1e-9);
+        assert!(on == 1 && within, "face {f}: {p:?}");
+    }
+}
+
 /// `Body::face_internal_point` and `Body::face_internal_points` return a point strictly inside
 /// each face of a box and of a holed plate, match per-face calls bit for bit, reject bad indices,
 /// handle empty orders, and stop mid-loop when cancelled.
