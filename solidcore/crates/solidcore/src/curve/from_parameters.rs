@@ -380,6 +380,9 @@ pub struct RecordCurve {
 ///   points copied, over the kernel's interval; an interval past the knots by the rounding of
 ///   the kernel's parameter (10⁻¹² of its size) ends on them.
 ///
+/// A NURBS (a conic's form or the spline) is written without the control points whose basis
+/// function has no support ([`spline_record`]), the same curve on its domain.
+///
 /// # Errors
 ///
 /// `InvalidInput` for an interval not finite and increasing, a curve without its NURBS, or a
