@@ -5742,8 +5742,12 @@ fn hole_far_seat(s: &Session, cmd: &str, p: &Value, near: &solidcraft_doc::HoleK
     let seat = match p.get("far") {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(t)) if t == "same" => match near {
-            HoleKind::Counterbore { cb_diameter, cb_depth, .. } => HoleSeat::Counterbore { cb_diameter: cb_diameter.clone(), cb_depth: cb_depth.clone() },
-            HoleKind::Countersink { cs_diameter, cs_angle, .. } => HoleSeat::Countersink { cs_diameter: cs_diameter.clone(), cs_angle: cs_angle.clone() },
+            HoleKind::Counterbore { cb_diameter, cb_depth, .. } => {
+                HoleSeat::Counterbore { cb_diameter: cb_diameter.clone(), cb_depth: cb_depth.clone() }
+            }
+            HoleKind::Countersink { cs_diameter, cs_angle, .. } => {
+                HoleSeat::Countersink { cs_diameter: cs_diameter.clone(), cs_angle: cs_angle.clone() }
+            }
             _ => return Err(bad(cmd, "`far: \"same\"` needs `type: counterbore` or `type: countersink`")),
         },
         Some(f @ Value::Object(_)) => match f.get("type").and_then(Value::as_str) {

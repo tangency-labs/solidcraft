@@ -18865,8 +18865,10 @@ fn replay(
                                 .collect::<Result<Vec<_>>>()?
                         }
                         None => {
-                            let tools: Vec<Traced> =
-                                hole_tools_reaching(vals, st, &at, d, &diameter, &depth, hole, far.as_ref(), &reach)?.into_iter().map(|(tool, _)| tool).collect();
+                            let tools: Vec<Traced> = hole_tools_reaching(vals, st, &at, d, &diameter, &depth, hole, far.as_ref(), &reach)?
+                                .into_iter()
+                                .map(|(tool, _)| tool)
+                                .collect();
                             if movable {
                                 built = Some(HoleBuilt { at, dir: d, depth: depth.clone(), reach, tools: tools.clone() });
                             }

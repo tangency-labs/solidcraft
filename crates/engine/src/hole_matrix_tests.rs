@@ -1251,11 +1251,7 @@ fn a_through_hole_takes_a_countersink_on_the_far_side() {
     assert!(solid_at(&s, Vec3::new(20.0 + 3.5, 20.0, 5.0)), "the plate beside the bore");
     // It is saved: the hole keeps its far seat.
     let f = s.doc.features.last().unwrap();
-    assert!(
-        matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { far: Some(solidcraft_doc::HoleSeat::Countersink { .. }), .. }),
-        "{:?}",
-        f.kind
-    );
+    assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { far: Some(solidcraft_doc::HoleSeat::Countersink { .. }), .. }), "{:?}", f.kind);
 }
 
 /// #17908: a plain hole drilled To Object on the face it comes out of takes a far counterbore
@@ -1285,7 +1281,8 @@ fn a_hole_to_its_exit_face_takes_a_far_counterbore() {
 fn a_far_seat_goes_on_the_last_face_the_hole_comes_out_of() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Lower"})).unwrap();
-    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 15], "operation": "new", "body_name": "Upper"})).unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 15], "operation": "new", "body_name": "Upper"}))
+        .unwrap();
     let p = json!({"position": [20, 20, 20], "direction": [0, 0, -1], "diameter": 6, "far": {"type": "countersink", "cs_diameter": 12}});
     run(&mut s, "solid.hole", p).unwrap();
     assert!(!solid_at(&s, Vec3::new(25.5, 20.0, 0.2)), "the lower plate's underside is countersunk");
