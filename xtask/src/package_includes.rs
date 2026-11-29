@@ -50,13 +50,14 @@ fn operand(expr: &syn::Expr, package: &Path) -> Result<Option<PathBuf>, String> 
 struct Scanner<'a> {
     package: &'a Path,
     file: &'a Path,
+    module_dir: PathBuf,
+    inline_root: PathBuf,
     errors: Vec<String>,
 }
 impl Scanner<'_> {
-    fn check(&mut self, expr: &syn::Expr, line: usize) {
+    fn check(&mut self, expr: &syn::Expr, line: usize, base: &Path) {
         let result = operand(expr, self.package).and_then(|path| {
             if let Some(path) = path {
-                let base = self.file.parent().unwrap_or(self.package);
                 let resolved = normal(&base.join(path));
                 let resolved = resolved.canonicalize().unwrap_or(resolved);
                 if !resolved.starts_with(self.package) {
@@ -79,7 +80,7 @@ impl Scanner<'_> {
                 {
                     if let Some(TokenTree::Group(group)) = tokens.get(i + 2) {
                         match syn::parse2::<syn::Expr>(group.stream()) {
-                            Ok(expr) => self.check(&expr, name.span().start().line),
+                            Ok(expr) => self.check(&expr, name.span().start().line, self.file.parent().unwrap_or(self.package)),
                             Err(e) => self.errors.push(format!("{}:{}: {e}", self.file.display(), name.span().start().line)),
                         }
                     }
@@ -94,7 +95,16 @@ impl Scanner<'_> {
 impl<'ast> Visit<'ast> for Scanner<'_> {
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         if !test_only(&item.attrs) {
+            let old_dir = self.module_dir.clone();
+            let old_root = self.inline_root.clone();
+            if item.content.is_some() {
+                // Inline modules add their name (and a non-mod.rs file's stem).
+                self.module_dir = self.inline_root.join(item.ident.to_string());
+                self.inline_root = self.module_dir.clone();
+            }
             syn::visit::visit_item_mod(self, item);
+            self.module_dir = old_dir;
+            self.inline_root = old_root;
         }
     }
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
@@ -106,7 +116,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         if attr.path().is_ident("path") {
             if let syn::Meta::NameValue(value) = &attr.meta {
                 use syn::spanned::Spanned;
-                self.check(&value.value, attr.span().start().line);
+                self.check(&value.value, attr.span().start().line, &self.module_dir.clone());
             }
         }
     }
@@ -114,7 +124,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         if mac.path.is_ident("include_str") || mac.path.is_ident("include_bytes") || mac.path.is_ident("include") {
             use syn::spanned::Spanned;
             match syn::parse2::<syn::Expr>(mac.tokens.clone()) {
-                Ok(expr) => self.check(&expr, mac.span().start().line),
+                Ok(expr) => self.check(&expr, mac.span().start().line, self.file.parent().unwrap_or(self.package)),
                 Err(e) => self.errors.push(e.to_string()),
             }
         } else {
@@ -125,56 +135,135 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
 
 pub(super) fn scan(package: &Path, file: &Path, source: &str) -> Result<Vec<String>, String> {
     let syntax = syn::parse_file(source).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut scanner = Scanner { package, file, errors: Vec::new() };
+    let module_dir = file.parent().unwrap_or(package).to_owned();
+    let inline_root = match file.file_stem().and_then(|s| s.to_str()) {
+        Some("lib" | "main" | "mod") | None => module_dir.clone(),
+        Some(stem) => module_dir.join(stem),
+    };
+    let mut scanner = Scanner { package, file, module_dir, inline_root, errors: Vec::new() };
     scanner.visit_file(&syntax);
     Ok(scanner.errors)
 }
 
-pub fn run(root: &Path) -> Result<(), String> {
-    fn walk(dir: &Path, package: Option<&Path>, errors: &mut Vec<String>) -> Result<(), String> {
-        let manifest = dir.join("Cargo.toml");
-        let package = if manifest.exists() {
-            let text = std::fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
-            let value: toml::Value = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
-            if let Some(info) = value.get("package") {
-                if info.get("publish").and_then(toml::Value::as_bool) == Some(false) {
-                    return Ok(());
-                }
-                Some(dir)
-            } else {
-                package
+fn walk(dir: &Path, package: Option<&Path>, errors: &mut Vec<String>) -> Result<(), String> {
+    let manifest = dir.join("Cargo.toml");
+    let package = if manifest.exists() {
+        let text = std::fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
+        let value: toml::Value = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+        if let Some(info) = value.get("package") {
+            if info.get("publish").and_then(toml::Value::as_bool) == Some(false) {
+                return Ok(());
             }
+            Some(dir)
         } else {
             package
-        };
-        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                if !name.starts_with('.')
-                    && !["target", "vendor", "solidcore", "tests", "examples", "benches", "embedded"].contains(&name.as_ref())
-                    && !name.starts_with("target-")
-                {
-                    walk(&path, package, errors)?;
-                }
-            } else if path.extension().is_some_and(|e| e == "rs") && !name.contains("test") {
-                if let Some(package) = package {
-                    errors.extend(scan(package, &path, &std::fs::read_to_string(&path).map_err(|e| e.to_string())?)?);
-                }
+        }
+    } else {
+        package
+    };
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            if !name.starts_with('.')
+                && !["target", "vendor", "solidcore", "tests", "examples", "benches"].contains(&name.as_ref())
+                && !name.starts_with("target-")
+            {
+                walk(&path, package, errors)?;
+            }
+        } else if path.extension().is_some_and(|e| e == "rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+            if let Some(package) = package {
+                errors.extend(scan(package, &path, &std::fs::read_to_string(&path).map_err(|e| e.to_string())?)?);
             }
         }
-        Ok(())
     }
+    Ok(())
+}
+
+pub fn run(root: &Path) -> Result<(), String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut errors = Vec::new();
     walk(&root, None, &mut errors)?;
+    check_copies(&root)?;
     errors.sort();
     if errors.is_empty() {
         println!("package-includes: all production includes stay inside their package");
         Ok(())
     } else {
         Err(errors.join("\n"))
+    }
+}
+
+// One inventory for all crate-local copies, including fixtures and generated data.
+fn check_copies(root: &Path) -> Result<(), String> {
+    for line in include_str!("../package-copies.txt").lines().filter(|line| !line.starts_with('#') && !line.is_empty()) {
+        let (copy, source) = line.split_once('\t').ok_or_else(|| format!("invalid package copy pair: {line}"))?;
+        let read = |path: &str| std::fs::read(root.join(path)).map_err(|e| format!("{path}: {e}"));
+        if read(copy)? != read(source)? {
+            return Err(format!("{copy} differs from {source}; refresh the packaged copy"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_includes_path_uses_module_directory_but_includes_use_source() {
+        let package = Path::new("/package");
+        for file in ["/package/src/lib.rs", "/package/src/mod.rs"] {
+            let source = r#"mod assets { #[path="../../shared.rs"] mod shared; }"#;
+            assert!(scan(package, Path::new(file), source).unwrap().is_empty());
+        }
+        assert!(scan(package, Path::new("/package/src/widget.rs"), r#"mod assets { #[path="../../../shared.rs"] mod shared; }"#).unwrap().is_empty());
+        assert_eq!(
+            scan(package, Path::new("/package/src/lib.rs"), r#"mod assets { const X: &str = include_str!("../../outside"); }"#).unwrap().len(),
+            1
+        );
+        assert_eq!(scan(package, Path::new("/package/src/lib.rs"), r#"mod assets { #[path="../../../outside.rs"] mod shared; }"#).unwrap().len(), 1);
+    }
+
+    fn fixture(files: &[(&str, &str)]) -> Vec<String> {
+        let root = std::env::temp_dir().join(format!(
+            "package-includes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname='fixture'\nversion='0.1.0'\n").unwrap();
+        for (name, source) in files {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        let mut errors = Vec::new();
+        walk(&root, None, &mut errors).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        errors
+    }
+
+    #[test]
+    fn package_includes_scans_embedded_production_modules() {
+        let errors = fixture(&[("embedded/assets/library.rs", r#"include!("../../../../outside.rs");"#)]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("library.rs"));
+    }
+
+    #[test]
+    fn package_includes_latest_is_production_and_test_conventions_are_excluded() {
+        let external = r#"include!("../../outside.rs");"#;
+        let errors = fixture(&[
+            ("src/latest.rs", external),
+            ("src/tests.rs", external),
+            ("src/widget_tests.rs", external),
+            ("tests/arbitrary.rs", external),
+            ("src/lib.rs", r#"#[cfg(test)] mod fixture { include!("../../outside.rs"); }"#),
+        ]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("latest.rs"));
     }
 }

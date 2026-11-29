@@ -624,6 +624,10 @@ jobs:
         run: cargo xtask icons
       - name: Licences
         run: cargo xtask licences --check
+      - name: Package includes and copies
+        run: |
+          cargo xtask package-includes
+          cargo test -p xtask package_includes --locked
       - name: Dependency layers
         run: cargo xtask layers
       - name: Universal UI containers
