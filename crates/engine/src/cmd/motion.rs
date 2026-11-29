@@ -122,8 +122,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&STUDY_CONTRACT)
         .output(output_schema_for::<MotionStudySaved>)
         .params(
-            "name?; study? (edit an existing one); steps? (timeline length, default 100); keys: [{joint, index?, points: [[step, value], …]}] \
-         (values: degrees for angles, mm for distances, or expressions; expressions naming parameters are kept and re-evaluated when parameters or configurations change)",
+            "name?; study? (edit an existing one); steps? (timeline length, default 100); keys: [{joint, index?, points: [[step, value], …], expressions?}] \
+         (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change)",
         ),
     CommandSpec::new("motion.play", "Play Motion Study", crate::checked!("motion.play", play))
         .icon("play")
@@ -993,12 +993,27 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if pts.is_empty() || pts.len() > 10_000 {
                 return Err(bad(cmd, "a key needs 1…10000 points"));
             }
+            let exprs_arr = match k.get("expressions") {
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| bad(cmd, "a key's `expressions` must be a list"))?;
+                    if arr.len() != pts.len() {
+                        return Err(bad(cmd, "a key's `expressions` must match `points` in length"));
+                    }
+                    if !arr.iter().all(|e| matches!(e, Value::Null | Value::String(_))) {
+                        return Err(bad(cmd, "each entry in `expressions` must be a string or null"));
+                    }
+                    Some(arr)
+                }
+                None => None,
+            };
             let mut raw_points = Vec::new();
-            for pt in pts {
+            for (i, pt) in pts.iter().enumerate() {
                 let (Some(st), Some(v)) = (pt.get(0).and_then(Value::as_f64).filter(|x| x.is_finite() && x.abs() < 1e9), pt.get(1)) else {
                     return Err(bad(cmd, "points are [step, value]"));
                 };
-                raw_points.push((st, value(s, v, kind.is_angle(index), cmd)?, super::joints::typed(Some(v))));
+                let expr_v = exprs_arr.and_then(|arr| arr.get(i)).filter(|e| !e.is_null());
+                let src = if v.is_string() { v } else { expr_v.unwrap_or(v) };
+                raw_points.push((st, value(s, src, kind.is_angle(index), cmd)?, super::joints::typed(Some(src))));
             }
             raw_points.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut points = Vec::with_capacity(raw_points.len());

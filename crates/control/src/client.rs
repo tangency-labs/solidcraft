@@ -410,6 +410,20 @@ impl Connection {
         Ok(reply)
     }
 
+    fn roundtrip_with_timeout(&mut self, line: &str, timeout: Option<Duration>) -> std::io::Result<String> {
+        if self.conn.is_none() {
+            self.connect()?;
+        }
+        if let Some(t) = timeout {
+            self.set_read_timeout(t);
+        }
+        let reply = self.roundtrip(line);
+        if timeout.is_some() {
+            self.set_read_timeout(READ_TIMEOUT);
+        }
+        reply
+    }
+
     fn set_read_timeout(&self, t: Duration) {
         if let Some((_, writer)) = &self.conn {
             writer.set_read_timeout(Some(t)).ok();
@@ -633,6 +647,15 @@ impl Connection {
     /// one (unless [`Request::once`]), and when nothing listens any more the app went away, maybe
     /// while running it ([`CallError::Lost`]); [`CallError::StillRunning`]; [`CallError::BadReply`].
     pub fn exchange(&mut self, request: Request, retry_busy: bool) -> Result<Value, CallError> {
+        self.exchange_with_timeout(request, retry_busy, None)
+    }
+
+    /// [`Connection::exchange`] with a custom socket read timeout for this request (restored to
+    /// [`READ_TIMEOUT`] afterwards).
+    ///
+    /// # Errors
+    /// As [`Connection::exchange`].
+    pub fn exchange_with_timeout(&mut self, request: Request, retry_busy: bool, read_timeout: Option<Duration>) -> Result<Value, CallError> {
         let Request { method, params, what, effect, once } = request;
         if method != "control.running" {
             self.settle_earlier()?;
@@ -644,14 +667,18 @@ impl Connection {
             // A fresh connection (an idle one may have been closed by an app restart; connecting
             // again sends nothing).
             self.connect().or_else(|_| self.connect()).and_then(|()| {
-                self.set_read_timeout(ONCE_TIMEOUT);
+                self.set_read_timeout(read_timeout.map_or(ONCE_TIMEOUT, |t| ONCE_TIMEOUT.max(t)));
                 let r = self.roundtrip(&line);
                 self.set_read_timeout(READ_TIMEOUT);
                 r
             })
         } else {
-            self.roundtrip(&line).or_else(|lost| {
-                self.roundtrip(&line).map_err(|e| if e.kind() == std::io::ErrorKind::NotConnected && lost.kind() != e.kind() { lost } else { e })
+            self.roundtrip_with_timeout(&line, read_timeout).or_else(|lost| {
+                if matches!(lost.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                    return Err(lost);
+                }
+                self.roundtrip_with_timeout(&line, read_timeout)
+                    .map_err(|e| if e.kind() == std::io::ErrorKind::NotConnected && lost.kind() != e.kind() { lost } else { e })
             })
         }
         .map_err(|e| self.explain(&e))?;
@@ -688,7 +715,7 @@ impl Connection {
         {
             self.outstanding = Some(Outstanding { what: "an earlier request".into(), effect: None, since: Instant::now() });
             self.settle_earlier()?;
-            return self.exchange(Request { method, params, what, effect, once }, false);
+            return self.exchange_with_timeout(Request { method, params, what, effect, once }, false, read_timeout);
         }
         Ok(v)
     }

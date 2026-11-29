@@ -493,18 +493,25 @@ stitch:
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
 
-`shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through,
-first turns the seam of each cone or cylinder face whose loops are a band and holes about its
-axis to the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the
-offset keeps each face's loops, so a hole whose offset grows past a seam its rim did not reach
-would cross an edge nothing splits. The faces the shell keeps get their seams
-back afterwards. A face that is not such a band is left, and the reason is kept as a value
-(`Leave`), not as an error. A turn that is tried and fails is a failure: the face keeps the
-seam it had, and the turn's typed cause goes into the shell's `SeamReport`
-(`shell_brep_simple_reporting`). It does not refuse the shell, because a seam turn moves no
-point of the body. If a turn before the shell fails, the shell builds, or is refused, exactly
-as it would without that turn. If a turn back fails, the result is the same valid body, with
-that face's seam left on the turned ruling. An inward closed shell refused for a thin feature
+`shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
+turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
+the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the offset keeps
+each face's loops, so a hole whose offset grows past a seam its rim did not reach would cross an
+edge nothing splits. The faces the shell keeps get their seams back afterwards. Where that shell
+is refused, the shell is made again with more seams turned (#18285). A notch cut into such a
+band's rim then counts as a hole: the seam is turned clear of the notch's vertices and of its
+edges that do not reach the seam, so that the seam's end stays on the rim and does not move onto
+the notch's offset floor. Before those turns, two faces on one cone that its seam splits apart (a
+notch's wall crossing its own seam) are joined into one face on the surface turned clear of both:
+one of them can be a sliver whose offset is empty. A joined face the shell keeps is split at its
+seam again. The second shell is the same solid as the first would be, and the first refusal stands
+where the second is refused too. A face that is not such a band is left, and the reason is kept as
+a value (`Leave`), not as an error. A turn that is tried and fails is a failure: the face keeps
+the seam it had, and the turn's typed cause goes into the shell's `SeamReport`
+(`shell_brep_simple_reporting`). It does not refuse the shell, because a seam turn moves no point
+of the body. If a turn before the shell fails, the shell builds, or is refused, exactly as it
+would without that turn. If a turn back fails, the result is the same valid body, with that face's
+seam left on the turned ruling. An inward closed shell refused for a thin feature
 (`offset/thin_features.rs`) takes off together every feature with a face whose inset collapses,
 then each other feature on its own. Each cap's rim is taken out where the cap and the face beside
 it lie on one plane (`remove_cap_rims`), so that face runs on across the footprint; left in, a
