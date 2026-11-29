@@ -453,8 +453,9 @@ impl Harness {
             // The sketch palette's options scroll the same way (under its pinned footer, or above
             // the area). A widget in the options' columns within the scrolled-out content's height
             // above or below the visible area is taken for an option; accessibility bounds are not
-            // clipped, so such an option may lie outside the palette's card. A widget of another
-            // card in that band only scrolls the options to their end before it is clicked.
+            // clipped, so such an option may lie outside the palette's card. Any other widget in
+            // that band (the card's own header, or another card) only scrolls the options to their
+            // end before it is clicked.
             let palette = || {
                 rect_of("sketch_palette:options").filter(|body| {
                     let scroll = count_of("sketch_palette:options:scroll_y").unwrap_or(0.0);
@@ -472,7 +473,8 @@ impl Harness {
                     let more_below = scroll + f64::from(body.height()) < content - 0.5;
                     (at.y < body.top() && more_above) || (at.y > body.bottom() && more_below) || body.contains(at)
                 });
-                dialog.or_else(palette)
+                // Only a widget in the dialog's columns is its; one beside it may be a palette option.
+                dialog.filter(|body| body.x_range().contains(at.x)).or_else(palette)
             };
             let chrome = [
                 "prefs:ok",
