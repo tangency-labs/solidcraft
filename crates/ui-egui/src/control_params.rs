@@ -426,6 +426,29 @@ pub(crate) struct Quit {
     pub force: bool,
 }
 
+/// `assistant.read {document?, since?, limit?}` (#23624): `document` is a tab's document id, tab
+/// id, path or title (the shown tab when left out); `since` the first transcript item to return
+/// (the newest `limit` when left out).
+#[derive(Deserialize)]
+pub(crate) struct AssistantRead {
+    pub document: Option<IdOrName>,
+    pub since: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+/// `assistant.send {prompt, document?}`.
+#[derive(Deserialize)]
+pub(crate) struct AssistantSend {
+    pub prompt: String,
+    pub document: Option<IdOrName>,
+}
+
+/// `assistant.stop {document?}`.
+#[derive(Deserialize)]
+pub(crate) struct AssistantStop {
+    pub document: Option<IdOrName>,
+}
+
 /// `ui.worldToScreen {points}`, `ui.sketchToScreen {points}`: the first 1000 points.
 #[derive(Deserialize)]
 #[serde(bound = "T: DeserializeOwned")]

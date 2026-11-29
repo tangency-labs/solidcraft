@@ -2665,7 +2665,41 @@ fn a_vertex_near_an_edge_end_inside_the_end_vertex_tolerance_unions() {
         .unwrap()
         .lines();
     assert!(lines.is_empty(), "{lines:?}");
-    // most of b lies outside a: more than a and half of b, less than both apart
+    // The part of b inside a, by hand: b's face u = 0 (x - 0.0155 = 3y + 2z) and its face
+    // v = 0.2 (3x + y = 0.2 sqrt 10 + 0.0225) cut a's faces y = 0 and z = 0 in the tetrahedron
+    // (x1, 0, 0), (x2, 0, 0), (x2, 0, d/2), (x1 + 0.9d, 0.3d, 0) with x1 = 0.0155,
+    // x2 = (0.2 sqrt 10 + 0.0225)/3 and d = x2 - x1; a's other faces lie past b. Its volume is
+    // d * d/2 * 0.3d / 6 = d^3/40 (2.0858e-4). The volume is measured to 1e-7 and the union's
+    // vertices sit within their tolerances (b's corner (0, 0.2, 0) is 0.0015 under a's face
+    // z = 0), so 1e-6, half a percent of that part.
+    let x1 = 0.0155;
+    let x2 = (0.2 * 10f64.sqrt() + 0.0225) / 3.0;
+    let d = x2 - x1;
+    let want = 1.0 + 0.2 * 0.2 * 0.2 - d * d * d / 40.0;
     let v = volume_of(&k, &mut u);
-    assert!(v > 1.0 + 0.5 * 0.008 && v < 1.008 - 1e-6, "{v}");
+    assert!((v - want).abs() < 1e-6, "{v} vs {want}");
+    // Each box keeps its six faces: every cut face loses one triangle reaching its edge. Edges:
+    // a's 12 with its edge along x split in two by b (13), b's 12 with its edge u = 0, v = 0.2
+    // cut back to (x2, 0, d/2), and the 4 crossings of b's faces u = 0, v = 0.2 with a's faces
+    // y = 0, z = 0. Vertices: 8 of each box and the tetrahedron's first three corners; its
+    // fourth is b's corner (0, 0.2, 0), within a's face tolerance of z = 0.
+    assert_eq!(counts(&u), [12, 29, 19]);
+    let points: Vec<_> = p1::vertices(&u, None)
+        .unwrap()
+        .into_iter()
+        .map(|x| solidcore::topology::vertex::point(&u, x).unwrap())
+        .collect();
+    let near = |q: Point3| {
+        points
+            .iter()
+            .map(|&p| (p - q).length())
+            .fold(f64::INFINITY, f64::min)
+    };
+    // The corners on b's face v = 0.2 and a's face y = 0 are where those planes meet; the one
+    // on a's edge along x and b's face u = 0, and b's corner standing for the fourth, lie
+    // within the edge's and the face's 0.005 of them.
+    assert!(near(p(x2, 0.0, 0.0)) < 1e-9, "{points:?}");
+    assert!(near(p(x2, 0.0, d / 2.0)) < 1e-9, "{points:?}");
+    assert!(near(p(x1, 0.0, 0.0)) < 0.005, "{points:?}");
+    assert!(near(p(x1 + 0.9 * d, 0.3 * d, 0.0)) < 0.005, "{points:?}");
 }

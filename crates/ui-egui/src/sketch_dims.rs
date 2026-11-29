@@ -856,7 +856,7 @@ fn rectangle_switch(ui: &mut egui::Ui, t: &mut Tool) {
     let Some(i) = t.dims.iter().position(|b| b.label == "Width") else { return };
     let Some(width_box) = ui.ctx().memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))) else { return };
     let tokens = Tokens::get();
-    let options = [solidcraft_ui_text::tr("sketch.rectangle.fixed"), solidcraft_ui_text::tr("sketch.rectangle.can_turn")];
+    let options = [tr!("sketch.rectangle.fixed"), tr!("sketch.rectangle.can_turn")];
     let mut selected = usize::from(t.rotatable);
     let frame = crate::ui_kit::Container::popup_frame(ui.style()).inner_margin(egui::Margin::same(1)).fill(tokens.panel);
     crate::ui_kit::Container::new(ui.ctx(), crate::ui_kit::Surface::Canvas)
