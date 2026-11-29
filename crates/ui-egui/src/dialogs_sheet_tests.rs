@@ -271,6 +271,28 @@ fn flat_exports_use_the_save_picker() {
     }
 }
 
+/// A flat pattern saved to a file named like an English engine sentence says where it went, and
+/// German keeps that name.
+#[cfg(unix)]
+#[test]
+fn german_flat_export_status_keeps_a_stitch_diagnostic_file_name() {
+    crate::i18n::install();
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.preferences.language = "de".into();
+    let _language = solidcraft_ui_text::scope("de");
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    let dir = std::env::temp_dir().join(format!("solidcraft-flat-status-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Stitch result `A` remains open (boundary edges: 2).csv").to_string_lossy().into_owned();
+    let chosen = path.clone();
+    app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+    export_flat(&mut app, "Body1", None);
+    crate::file_picker::tick(&mut app, &crate::fonts::test_context());
+    let line = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(line, format!("Exported {path}"));
+}
+
 #[test]
 fn shallow_pocket_overlay_labels_depth_without_drawing_a_through_void() {
     for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {

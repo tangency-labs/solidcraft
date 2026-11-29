@@ -1778,7 +1778,7 @@ fn show_provisional(app: &mut SolveApp) {
     if let Some(r) = app.file_load.running.as_mut() {
         r.provisional.tab = Some(tab);
     }
-    app.set_status(tr!("file_load.provisional", name = &name), false);
+    app.set_localized_status(tr!("file_load.provisional", name = &name), false);
 }
 
 /// Close the tab `tab` while it still shows a provisional design: its open did not finish.
@@ -2025,7 +2025,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
     {
         let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&made.session.doc.name);
         if crate::documents::replace_provisional_behind(app, tab, made.session) {
-            app.set_status(tr!("file_load.provisional_done", name = &name), false);
+            app.set_localized_status(tr!("file_load.provisional_done", name = &name), false);
             running.request.answer(Ok(made.result));
             crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Done);
         } else {
@@ -3485,6 +3485,68 @@ M30
             assert_eq!(app.session.path.as_deref(), Some("part.sc"));
             assert_eq!(app.cam, turned, "the view the person turned stays");
             assert!(app.run("solid.box", json!({"length": 1, "width": 1, "height": 1, "operation": "new_body"})).is_ok());
+        }
+    }
+
+    /// The two statuses of a rebuild that shows the saved model first name the design. A design
+    /// named like an English engine sentence keeps its name in German, in the tab shown and in
+    /// the tab behind.
+    #[cfg(unix)]
+    #[test]
+    fn german_provisional_statuses_keep_a_stitch_diagnostic_design_name() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        for behind in [false, true] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.preferences.language = "de".into();
+            app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+            let part = || {
+                let mut part = Session::default();
+                part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+                part.doc_mut().name = sentence.into();
+                part.path = Some("part.sc".into());
+                part
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+            app.file_load.running = Some(Running {
+                request: Request::new("part.sc", Kind::Open),
+                base: app.session.doc.clone(),
+                base_revision: app.session.revision,
+                before: Vec::new(),
+                rx,
+                phase: Arc::new(AtomicU8::new(0)),
+                progress: Arc::new(Progress::default()),
+                preview_rx: None,
+                preview: None,
+                partial_rx: None,
+                built: None,
+                provisional: Provisional { rx: Some(stale_rx), tab: None },
+                staged: None,
+                ready: None,
+                sketch: None,
+            });
+            let mut saved = part();
+            saved.provisional = true;
+            saved.read_only = true;
+            stale_tx.send(saved).unwrap();
+            tick(&mut app, &ctx);
+            let status = status_line(&app);
+            assert_eq!(status, tr!("file_load.provisional", name = sentence), "{status}");
+            assert!(!status.contains(&stitch), "{status}");
+            if behind {
+                let first = app.docs.active.saturating_sub(1);
+                crate::documents::switch(&mut app, first);
+                tx.send(Ok(Made { session: part(), result: json!({"path": "part.sc"}), thumbnail: false })).unwrap();
+                tick(&mut app, &ctx);
+                let status = status_line(&app);
+                assert_eq!(status, tr!("file_load.provisional_done", name = sentence), "{status}");
+                assert!(!status.contains(&stitch), "{status}");
+            }
         }
     }
 

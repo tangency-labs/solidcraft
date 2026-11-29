@@ -244,6 +244,12 @@ fn report_json(shown: &Shown) -> Result<String, String> {
     serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
 }
 
+/// The status line when the report could not be written. `error` is an engine or system
+/// message, so it is translated on its own; the line around it is built here and shown as is.
+fn save_failed_status(error: &str) -> String {
+    tr!("import_report.save_failed", error = &crate::i18n::tr_diagnostic(error))
+}
+
 /// Save report…: a `.txt` file gets the text, a `.json` file the report as programs get it.
 fn save(app: &mut SolveApp) {
     let Some(shown) = app.import_report.as_ref() else { return };
@@ -258,7 +264,7 @@ fn save(app: &mut SolveApp) {
             .and_then(|body| solidcraft_engine::io::vfs::write(&path, body.as_bytes()).map_err(|e| e.to_string()));
         match written {
             Ok(()) => app.set_localized_status(tr!("import_report.saved", path = crate::display_user_path(&path)), false),
-            Err(error) => app.set_localized_status(tr!("import_report.save_failed", error = &error), true),
+            Err(error) => app.set_localized_status(save_failed_status(&error), true),
         }
     });
 }
@@ -602,5 +608,18 @@ mod tests {
         let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
         assert_eq!(status, format!("Importbericht gespeichert unter {path}"));
         assert!(!status.contains("Das Ergebnis des Vernähens"), "{status}");
+    }
+
+    /// Save report… failing says why. An engine sentence inside the reason is translated on its
+    /// own, the way the other statuses of this window's language show one.
+    #[test]
+    fn german_import_report_save_failure_translates_an_engine_error() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let error = "Stitch result `A` remains open (boundary edges: 2).";
+        let translated = crate::i18n::tr_diagnostic(error);
+        assert_ne!(translated, error, "the sample is a known engine sentence");
+        assert_eq!(save_failed_status(error), tr!("import_report.save_failed", error = &translated));
+        assert!(save_failed_status(error).contains(&translated));
     }
 }

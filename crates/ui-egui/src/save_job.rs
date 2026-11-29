@@ -189,11 +189,11 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
         app.home.add_recent(path);
         crate::home::remember_session(&mut app.home, &copy);
         let status = tr!(app, "ui.design_saved", path = crate::display_user_path(path));
-        app.set_status(status, false);
+        app.set_localized_status(status, false);
     }
     if dirty && let Some(path) = copy.path.as_deref() {
         let status = tr!(app, "ui.browser_saved_earlier", path = crate::display_user_path(path));
-        app.set_status(status, false);
+        app.set_localized_status(status, false);
     }
     show_warning(app, &result);
     if active {
@@ -276,6 +276,7 @@ fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::tr;
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -316,6 +317,61 @@ mod tests {
         assert!(!h.app.session.is_dirty(), "the shown tab is unaffected");
         assert!(h.app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains("quota exceeded")));
         assert!(h.app.home.recent.is_empty());
+    }
+
+    /// A design file named like an English engine sentence, which German must not rewrite.
+    #[cfg(unix)]
+    const STITCH_FILE: &str = "Stitch result `A` remains open (boundary edges: 2).sc";
+
+    #[cfg(unix)]
+    fn said(app: &crate::SolveApp) -> String {
+        app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default()
+    }
+
+    /// A save says where the file went, and the file's name is shown as it is in German: for the
+    /// shown tab (`file.save`), for a tab behind that was saved, and for a tab whose changes came
+    /// after the file was written.
+    #[cfg(unix)]
+    #[test]
+    fn german_save_statuses_keep_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let stitch = crate::i18n::tr_diagnostic("Stitch result `A` remains open (boundary edges: 2).");
+        assert_ne!(stitch, "Stitch result `A` remains open (boundary edges: 2).", "the sample is a known engine sentence");
+        // The shown tab, saved on this thread.
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let path = h.dir.join(STITCH_FILE).to_string_lossy().into_owned();
+        h.app.session.path = Some(path.clone());
+        h.app.finish_command("file.save", &Ok(json!({"path": path})));
+        assert_eq!(said(&h.app), tr!("ui.design_saved", path = &path));
+        assert!(!said(&h.app).contains(&stitch), "{}", said(&h.app));
+        // A tab behind, saved by the host.
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let path = h.dir.join(STITCH_FILE).to_string_lossy().into_owned();
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": path})));
+        crate::documents::new_tab(&mut h.app);
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(said(&h.app), tr!("ui.design_saved", path = &path));
+        assert!(!said(&h.app).contains(&stitch), "{}", said(&h.app));
+        // The shown tab, changed while the host wrote.
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let path = h.dir.join(STITCH_FILE).to_string_lossy().into_owned();
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": path})));
+        h.app.run("solid.sphere", json!({"diameter":5})).unwrap();
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(said(&h.app), tr!("ui.browser_saved_earlier", path = &path));
+        assert!(!said(&h.app).contains(&stitch), "{}", said(&h.app));
     }
 
     #[test]

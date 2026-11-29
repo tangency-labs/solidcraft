@@ -846,14 +846,16 @@ fn report(app: &mut SolveApp, result: &Value) {
     let skipped = result.get("skipped").and_then(Value::as_array).map_or(Vec::new(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
     // Bodies left out of the file: said plainly, naming each one, in a warning that stays until it is dismissed.
     let skipped_suffix = if skipped.is_empty() { String::new() } else { format!("\n{}", tr!("ui.export_skipped", bodies = &skipped.join(", "))) };
-    let say = |app: &mut SolveApp, line: String| if skipped.is_empty() { app.set_status(line, false) } else { app.set_status_sticky(line) };
+    let say = |app: &mut SolveApp, line: String| {
+        if skipped.is_empty() { app.set_localized_status(line, false) } else { app.set_localized_status_sticky(line) }
+    };
     match result.get("slicer_error").and_then(Value::as_str) {
         Some(e) => app.set_status(e.to_string(), true),
         None => match result.get("slicer").and_then(Value::as_str) {
             // A file kept in the user's folder: say where, and skip the hint about the slicer's own folder.
             Some(s) if result.get("copy").and_then(Value::as_bool) == Some(true) => {
                 let line = tr!("ui.sent_to_slicer_saved", slicer = s, path = path);
-                app.set_status(line, false);
+                app.set_localized_status(line, false);
             }
             Some(s) => {
                 let mut line = match (result.get("numbered").and_then(Value::as_bool), std::path::Path::new(path).file_name()) {
@@ -1648,5 +1650,39 @@ mod tests {
         h.app.status_sticky_at = Some(old);
         h.frames(3);
         assert!(h.app.status.as_ref().is_some_and(|s| s.0 == text), "a minute later the warning is still shown");
+    }
+
+    /// The status after a save or a send names the file. A file named like an English engine
+    /// sentence stays as it is in German, whether it was saved, sent with a copy kept, or sent
+    /// as a numbered copy, and with a left-out body that keeps the warning on screen.
+    #[cfg(unix)]
+    #[test]
+    fn german_save_mesh_report_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let file = "Stitch result `A` remains open (boundary edges: 2).stl";
+        let path = format!("/work/{file}");
+        let stitch = crate::i18n::tr_diagnostic("Stitch result `A` remains open (boundary edges: 2).");
+        let said = |app: &SolveApp| app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+        for (result, expected) in [
+            (json!({"path": path}), tr!("ui.saved_to", path = &path)),
+            (json!({"path": path, "slicer": "Prusa", "copy": true}), tr!("ui.sent_to_slicer_saved", slicer = "Prusa", path = &path)),
+            (
+                json!({"path": path, "slicer": "Prusa", "numbered": true}),
+                format!("{}. {}", tr!("ui.sent_to_slicer_copy", slicer = "Prusa", file = file), tr!("ui.slicer_resend_hint")),
+            ),
+        ] {
+            app.preferences.slicer_resend_hint_seen = false;
+            report(&mut app, &result);
+            let status = said(&app);
+            assert_eq!(status, expected);
+            assert!(status.contains(file), "{status}");
+            assert!(!status.contains(&stitch), "{status}");
+        }
+        report(&mut app, &json!({"path": path, "skipped": ["Body 1"]}));
+        let status = said(&app);
+        assert!(status.contains(file) && !status.contains(&stitch), "{status}");
     }
 }

@@ -1161,13 +1161,13 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     let shown = crate::display_user_path(path);
     let mut line = format!("Exported {shown}");
     if let Some(first) = warnings.first() {
-        line.push_str(&format!(" with {} warning(s): {first}", warnings.len()));
+        line.push_str(&format!(" with {} warning(s): {}", warnings.len(), crate::i18n::tr_diagnostic(first)));
     }
     let skipped = listed("skipped");
     if !skipped.is_empty() {
         line.push_str(&format!(" (skipped {})", skipped.join(", ")));
     }
-    app.set_status(line, false);
+    app.set_localized_status(line, false);
 }
 
 /// Commands opt into persistent presentation; the engine status list remains the only truth.
@@ -3671,6 +3671,28 @@ mod header_report_tests {
 
         exported(&mut h.app, "part.step", &json!({"path": "part.step"}));
         assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Exported part.step"));
+    }
+
+    /// The export status names the file. A file named like an English engine sentence keeps its
+    /// name in German, with warnings and left-out bodies after it, and the first warning is still
+    /// translated.
+    #[cfg(unix)]
+    #[test]
+    fn german_export_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let path = format!("/work/{sentence}step");
+        exported(&mut h.app, &path, &json!({"path": path}));
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(line, format!("Exported {path}"));
+        exported(&mut h.app, &path, &json!({"path": path, "warnings": [sentence], "skipped": ["Hidden"]}));
+        let line = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(line, format!("Exported {path} with 1 warning(s): {stitch} (skipped Hidden)"));
     }
 
     /// New designs are saved as `.sc`. A design opened from a `.solidcraft` file is saved back to
