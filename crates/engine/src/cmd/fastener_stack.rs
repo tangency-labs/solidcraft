@@ -207,7 +207,8 @@ impl Scene {
             let placed = if forward { t >= lo - slack && t <= hi - 1e-3 } else { t <= hi + slack && t >= lo + 1e-3 };
             let gap = if forward { (lo - t).max(0.0) } else { (t - hi).max(0.0) };
             let rank = (gap > 1e-3, gap, off);
-            let better = |o: &(bool, f64, f64)| (!rank.0 && o.0) || (rank.0 == o.0 && (rank.1 < o.1 - 1e-6 || (rank.1 <= o.1 + 1e-6 && rank.2 < o.2)));
+            let better =
+                |o: &(bool, f64, f64)| (!rank.0 && o.0) || (rank.0 == o.0 && (rank.1 < o.1 - 1e-6 || (rank.1 <= o.1 + 1e-6 && rank.2 < o.2)));
             if off <= OFF_AXIS && placed && best.as_ref().is_none_or(|(o, _)| better(o)) {
                 best = Some((rank, Hit { run, forward, t }));
             }
