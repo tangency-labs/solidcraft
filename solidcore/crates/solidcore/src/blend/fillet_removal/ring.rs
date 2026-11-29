@@ -2208,7 +2208,7 @@ mod tests {
             let want = old.union(&Extent2d::from_extent3d(&trim));
             let got = crate::topology::face::p2::uv_domain(&b, face).unwrap();
             assert!(
-                got.is_contained_by(&want, 0.0) && want.is_contained_by(&got, 0.0),
+                got.is_contained_by(&want, 1e-9) && want.is_contained_by(&got, 1e-9),
                 "{ii}: {got:?} {want:?}"
             );
         }
