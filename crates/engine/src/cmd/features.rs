@@ -3397,7 +3397,11 @@ fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("copy").is_some_and(|v| !v.is_boolean()) {
         return Err(bad(cmd, "copy must be a boolean"));
     }
-    if p.get("body_features").is_none_or(Value::is_null) {
+    let body_features = feature_body_refs(s, p, "body_features", cmd)?;
+    if !body_features.is_empty() && copied_components(p)?.is_some() {
+        return Err(bad(cmd, "cannot combine `body_features` with component `occurrences` in one move"));
+    }
+    if body_features.is_empty() {
         if let Some(paths) = copied_components(p)? {
             return copy_components(s, p, paths);
         }
@@ -3628,7 +3632,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let rotate_about = move_turn_about(s, p, cmd)?;
     let copy = bool_(p, "copy").unwrap_or(false);
     // The command boundary captures these before instance names become definition names.
-    let copy_frames: Vec<solidcraft_doc::Mat> = if copy && body_features.is_empty() {
+    let copy_frames: Vec<solidcraft_doc::Mat> = if copy && !bodies.is_empty() {
         p.get("_copy_frames")
             .cloned()
             .or_else(crate::frames::take_copy_frames)

@@ -301,6 +301,9 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
     let mut targets = string_list(cmd, p, "targets")?;
     let mut target_features = super::features::feature_body_refs(s, p, "target_features", cmd)?;
     let search_targets = super::features::resolved_body_names(s, &targets, &target_features);
+    if !target_features.is_empty() && search_targets.is_empty() {
+        return Err(bad(cmd, "selected target features currently have no bodies"));
+    }
     let face = if let Some(value) = p.get("face") {
         let local = vec3(value).ok_or_else(|| bad(cmd, "`face` must be a finite point [x,y,z]"))?;
         let at = solidcraft_doc::apply_point(&s.active_component_frame(), local);
@@ -728,13 +731,30 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // in their component's frame, so both ends go into the first moved body's frame. A body
     // picked in another placed component (aligning two imported parts) is found where it
     // is shown, not where its own frame has it.
-    let frame = resolved.first().and_then(|first| {
-        s.placed_document()
-            .body_frames_with_source(&s.model.state())
-            .into_iter()
-            .find(|(world, own, ..)| world == first || own == first)
-            .map(|(.., m)| m)
-    });
+    let body_frames = s.placed_document().body_frames_with_source(&s.model.state());
+    let find_frame = |name: &str| body_frames.iter().find(|(world, own, ..)| world == name || own == name).map(|(.., m)| *m);
+    let same_frame =
+        |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
+    let frame = resolved.first().and_then(|first| find_frame(first));
+    if !s.doc.occurrences.is_empty()
+        && let Some(ref f0) = frame
+    {
+        for name in resolved.iter().skip(1) {
+            if let Some(m) = find_frame(name)
+                && !same_frame(f0, &m)
+            {
+                return Err(bad(cmd, "aligned bodies must share one component frame"));
+            }
+        }
+        for fid in &body_features {
+            if let Some(src) = s.doc.feature(fid.0) {
+                let cf = s.doc.component_transform(src.component);
+                if !same_frame(f0, &cf) {
+                    return Err(bad(cmd, "aligned bodies must share one component frame"));
+                }
+            }
+        }
+    }
     let inverse = frame.and_then(|m| solidcraft_doc::mat_inverse(&m)).unwrap_or(solidcraft_doc::IDENTITY);
     // A side is a plane (`from_plane`/`to_plane`: XY|XZ|YZ, a construction or offset plane, or
     // {origin, normal}), kept as a plane so the bodies follow it when it moves; or a point and, for

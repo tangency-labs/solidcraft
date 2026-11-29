@@ -6585,7 +6585,10 @@ fn set_extrude_targets(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &m
             // An edited Intersect can have stored targets without a pick input. Moving to
             // Join or Cut transfers them into the input, which now owns the selection.
             if let Some(Value::Array(targets)) = extra.remove("targets") {
-                input.items = targets.iter().filter_map(Value::as_str).map(|name| Sel::Body { name: name.into() }).collect();
+                input.items.extend(targets.iter().filter_map(Value::as_str).map(|name| Sel::Body { name: name.into() }));
+            }
+            if let Some(Value::Array(features)) = extra.remove("target_features") {
+                input.items.extend(features.iter().filter_map(Value::as_u64).map(|id| Sel::Feature { id }));
             }
             inputs.push(input);
         }

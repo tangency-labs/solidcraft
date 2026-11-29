@@ -220,6 +220,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if resolved_bodies.is_empty() {
                 return Err(DocError::Invalid("no bodies to align".into()));
             }
+            if !doc.occurrences.is_empty() && resolved_bodies.len() > 1 {
+                let mut first_frame: Option<crate::Mat> = None;
+                for n in &resolved_bodies {
+                    if let Some(mb) = st.body(n) {
+                        let cf = doc.component_transform(doc.model_body_component(mb));
+                        match first_frame {
+                            None => first_frame = Some(cf),
+                            Some(ref f0) if f0.iter().flatten().zip(cf.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9) => {
+                                return Err(DocError::Invalid("aligned bodies must share one component frame".into()));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
             for n in &resolved_bodies {
                 let i = st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
                 if let Some(mb) = st.bodies.get_mut(i) {

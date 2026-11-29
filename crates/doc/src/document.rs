@@ -6107,14 +6107,74 @@ impl Document {
                         (!bodies.iter().any(|b| b.0.as_str() == body)).then_some(CopyMaterialSources::Unanimous(bodies.as_slice()))
                     }
                 }
-                FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => {
-                    bodies.get(idx).map(|b| b.0.as_str()).filter(|s| *s != body).map(CopyMaterialSources::Single)
+                FeatureKind::Move { bodies, body_features, copy: true, .. } if !bodies.is_empty() || !body_features.is_empty() => {
+                    if body_features.is_empty() {
+                        bodies.get(idx).map(|b| b.0.as_str()).filter(|s| *s != body).map(CopyMaterialSources::Single)
+                    } else {
+                        let seeds = self.move_copy_seeds(f.id, bodies, body_features);
+                        seeds.get(idx).copied().filter(|s| *s != body).map(CopyMaterialSources::Single)
+                    }
                 }
                 _ => None,
             };
             return sources.unwrap_or(CopyMaterialSources::None);
         }
         CopyMaterialSources::None
+    }
+
+    /// Ordered seed body names for a `Move` copy that references `body_features`, matching
+    /// `resolve_body_inputs` order so each copied output inherits its source body's material.
+    fn move_copy_seeds<'a>(&'a self, move_id: u64, bodies: &'a [BodyName], body_features: &'a [FeatureId]) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::with_capacity(bodies.len() + body_features.len());
+        for b in bodies {
+            if !out.contains(&b.0.as_str()) {
+                out.push(b.0.as_str());
+            }
+        }
+        for id in body_features {
+            let Some(src) = self.features.iter().take_while(|g| g.id != move_id).find(|g| g.id == id.0 && !g.suppressed) else {
+                continue;
+            };
+            for name in self.feature_seed_bodies(src, 0) {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    fn feature_seed_bodies<'a>(&'a self, f: &'a Feature, depth: usize) -> Vec<&'a str> {
+        if depth > 16 {
+            return Vec::new();
+        }
+        if !f.body_names.is_empty() {
+            return f.body_names.iter().map(String::as_str).collect();
+        }
+        match &f.kind {
+            FeatureKind::Combine { target, .. } => vec![target.0.as_str()],
+            FeatureKind::Move { bodies, body_features, copy: false, .. }
+            | FeatureKind::Scale { bodies, body_features, .. }
+            | FeatureKind::Align { bodies, body_features, .. } => {
+                let mut out: Vec<&'a str> = bodies.iter().map(|b| b.0.as_str()).collect();
+                for id in body_features {
+                    if let Some(src) = self.features.iter().take_while(|g| g.id != f.id).find(|g| g.id == id.0 && !g.suppressed) {
+                        for name in self.feature_seed_bodies(src, depth + 1) {
+                            if !out.contains(&name) {
+                                out.push(name);
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            FeatureKind::Fillet { body: Some(b), .. }
+            | FeatureKind::Chamfer { body: Some(b), .. }
+            | FeatureKind::Shell { body: Some(b), .. }
+            | FeatureKind::Draft { body: Some(b), .. }
+            | FeatureKind::OffsetFace { body: Some(b), .. } => vec![b.0.as_str()],
+            _ => Vec::new(),
+        }
     }
 
     /// The seed body `body` was copied from by the active feature that created it

@@ -2912,6 +2912,51 @@ fn feature_body_selection_works_across_multi_body_commands_and_targets() {
     assert!(r_only.error.is_some(), "0 bodies left must error");
 }
 
+#[test]
+fn feature_body_selection_preserves_material_saved_cache_and_guards() {
+    // 1. Feature-selected Move copy inherits source material.
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    let b = s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    let b_id = b["feature"].as_u64().unwrap();
+    s.doc_mut().materials.insert("Block".into(), "Steel".into());
+    let mv = s.execute("solid.move", &json!({"body_features": [b_id], "translate": [30, 0, 0], "copy": true, "name": "CopyMove"})).unwrap();
+    let copied = mv["created_bodies"].as_array().unwrap()[0].as_str().unwrap().to_string();
+    assert_eq!(s.doc.body_material(&copied), "Steel", "feature-selected Move copy must inherit source material");
+
+    // 2. SavedModel persists `feature_bodies` for modifying features (Combine) across save/reopen.
+    let mut s2 = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    s2.execute("solid.box", &json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+    s2.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Add"})).unwrap();
+    let comb = s2.execute("solid.combine", &json!({"target": "Base", "tools": ["Add"], "operation": "join", "name": "Comb1"})).unwrap();
+    let comb_id = comb["feature"].as_u64().unwrap();
+    let mv2 = s2.execute("solid.move", &json!({"body_features": [comb_id], "translate": [0, 15, 0], "name": "MoveComb"})).unwrap();
+    let mv2_id = mv2["feature"].as_u64().unwrap();
+    let saved = s2.model.saved(&s2.doc).expect("Model::saved");
+    let mut reopened = Session::default();
+    reopened.doc = s2.doc.clone();
+    reopened.model = solidcraft_doc::Model::adopt(&reopened.doc, &saved).expect("Model::adopt");
+    reopened
+        .execute(
+            "timeline.redefine",
+            &json!({"feature": mv2_id, "command": "solid.move", "params": {"body_features": [comb_id], "translate": [0, 25, 0]}}),
+        )
+        .unwrap();
+    assert!(reopened.model.result(mv2_id).and_then(|r| r.error.as_ref()).is_none(), "reopened Combine feature_bodies must resolve");
+    assert!((reopened.model.state().body("Base").unwrap().mesh().bounds().min.y - 25.0).abs() < 1e-3);
+
+    // 3. Emboss rejects empty-resolved target_features rather than searching all bodies.
+    let mut s3 = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    s3.execute("parameters.add", &json!({"name": "n", "expression": "1", "unit": ""})).unwrap();
+    s3.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "body_name": "Other"})).unwrap();
+    let pat = s3.execute("solid.pattern.rectangular", &json!({"bodies": ["Other"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 30})).unwrap();
+    let pat_id = pat["feature"].as_u64().unwrap();
+    s3.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s3.execute("sketch.circle.center", &json!({"center": [5, 5], "radius": 2})).unwrap();
+    s3.execute("sketch.finish", &json!({})).unwrap();
+    let err = s3.execute("solid.emboss", &json!({"depth": 1, "face": [5, 5, 10], "target_features": [pat_id]})).unwrap_err();
+    assert!(err.to_string().contains("no bodies"), "unexpected error: {err}");
+}
+
 /// A through-all cut whose joints are rounded to 9 decimals, the straight edge lying on
 /// the tube's end face. Those literals are the rounded input, not a stand-in for `SQRT_2`.
 /// The same notch with √2 at full precision builds the same solid. Tube R 10, r 9, height 12

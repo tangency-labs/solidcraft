@@ -338,7 +338,10 @@ fn on_moved(moved: &[String], s: &Sel) -> bool {
 /// (the bodies its placement shows, as a Browser row lists them).
 fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let st = crate::open_meshing::session_world(&app.session);
+    let st = match d.editing {
+        Some((eid, _)) => app.session.model.state_before(eid),
+        None => crate::open_meshing::session_world(&app.session),
+    };
     for sel in items(d, 0) {
         let names = match sel {
             Sel::Body { name } => vec![name.clone()],
@@ -931,7 +934,8 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
                 p["carry"] = carry;
             }
         } else if keep {
-            let through = axes_through(app, d.editing.map(|(id, _)| id), &bodies);
+            let all_bodies = bodies_of(app, d);
+            let through = axes_through(app, d.editing.map(|(id, _)| id), &all_bodies);
             if !through.is_empty() {
                 p["carry"] = json!(through);
             }
