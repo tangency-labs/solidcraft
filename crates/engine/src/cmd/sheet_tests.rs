@@ -7572,6 +7572,11 @@ fn walls_at_90_and_60_degrees_close_their_corner_either_way_round() {
 /// outside, flipped, their heights to the outer face. The part's volume, its faces, edges and
 /// vertices, and the length of its last bend.
 fn floor_web_and_wall(floor: f64, right: bool, wall: bool) -> (f64, [u64; 3], f64) {
+    floor_web_and_set_back_wall(floor, right, wall, json!({}))
+}
+
+/// [`floor_web_and_wall`] with the wall's set-backs and extensions `ends`.
+fn floor_web_and_set_back_wall(floor: f64, right: bool, wall: bool, ends: Value) -> (f64, [u64; 3], f64) {
     let mut s = Session::default();
     run(&mut s, "sheet.manage_rules", json!({"active": true, "bend_radius": "2.5 mm", "k_factor": 0.325, "name": "Blech", "thickness": "2.5 mm"}));
     run(&mut s, "sketch.create", json!({"name": "S", "offset": -92, "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
@@ -7584,9 +7589,13 @@ fn floor_web_and_wall(floor: f64, right: bool, wall: bool) -> (f64, [u64; 3], f6
     run(&mut s, "sheet.flange", flange([23.75, 92.0, 5.0], floor));
     run(&mut s, "sheet.flange", flange([x(-0.5), 92.0, 45.75], 15.0));
     if wall {
-        run(&mut s, "sheet.flange", flange([x(-5.5), 77.0, 45.75], 33.5));
+        let mut p = flange([x(-5.5), 77.0, 45.75], 33.5);
+        if let (Some(p), Some(ends)) = (p.as_object_mut(), ends.as_object()) {
+            p.extend(ends.clone());
+        }
+        run(&mut s, "sheet.flange", p);
     }
-    let what = format!("floor {floor}, right {right}, wall {wall}");
+    let what = format!("floor {floor}, right {right}, wall {wall}, {ends}");
     assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{what}: {m}");
@@ -7629,6 +7638,27 @@ fn a_wall_on_a_web_mitred_to_a_floor_builds_whatever_the_floor_reaches_under_it(
         assert!(rel(added, added_shallow) < 1e-9, "right {right}: {added} vs {added_shallow}");
         assert_eq!(deep_counts, shallow_counts, "right {right}");
         assert_eq!(deep_without_counts, shallow_without_counts, "right {right}");
+    }
+}
+
+/// The same wall set back at the end where the corner's rip runs up the web: the rip's lap
+/// already holds the wall's bend (g/2)·√2 = 1.767767 off the web's end there, so a set-back up to
+/// that changes nothing, and a longer one shortens the bend by what it reaches past the lap. A
+/// short set-back used to start the strip on the rip's edge, past the lap, and the sew refused it
+/// as #23534 did ("sew: ambiguous edge contact").
+#[test]
+fn a_set_back_shorter_than_a_rips_lap_starts_the_wall_on_the_lap() {
+    let lap = (2.5 / 2.0) * 2.0_f64.sqrt();
+    for right in [false, true] {
+        let key = if right { "start_setback" } else { "end_setback" };
+        let (none, none_counts, none_bend) = floor_web_and_wall(92.0, right, true);
+        for by in [0.1, 1.7] {
+            let (v, counts, bend) = floor_web_and_set_back_wall(92.0, right, true, json!({ key: format!("{by} mm") }));
+            assert!(rel(v, none) < 1e-9 && (bend - none_bend).abs() < 1e-6, "right {right}, {by}: {v} {bend} vs {none} {none_bend}");
+            assert_eq!(counts, none_counts, "right {right}, {by}");
+        }
+        let (_, _, bend) = floor_web_and_set_back_wall(92.0, right, true, json!({ key: "3 mm" }));
+        assert!((bend - (none_bend - (3.0 - lap))).abs() < 1e-6, "right {right}: {bend} vs {none_bend}");
     }
 }
 

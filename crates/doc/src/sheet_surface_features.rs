@@ -1390,7 +1390,8 @@ impl SurfaceSheet {
             // the side back from the rip's edge, so the strip and the bend start on the lap's
             // inner line, as they do on a side set back past a shorter rip. Started on the rip's
             // edge, the strip would add metal past the rip's end, which no cut takes, under the
-            // bend's end (#23534).
+            // bend's end (#23534). A set-back there shorter than the lap starts on the lap's
+            // line too; a longer one keeps its own place.
             let past_rip = |at: Vec2, into: Vec2| -> f64 {
                 let mut most: f64 = 0.0;
                 for joint in &self.sheet.joints {
@@ -1412,7 +1413,10 @@ impl SurfaceSheet {
                 most
             };
             if by > 1e-9 {
-                let (s0, s1) = (if cut.0 { 0.0 } else { past_rip(a, d) }, if cut.1 { 0.0 } else { past_rip(b, -d) });
+                let (s0, s1) = (
+                    if junction.0 { 0.0 } else { (past_rip(a, d) - if set.0 { own.setback.0 + bent_back(a) } else { 0.0 }).max(0.0) },
+                    if junction.1 { 0.0 } else { (past_rip(b, -d) - if set.1 { own.setback.1 + bent_back(b) } else { 0.0 }).max(0.0) },
+                );
                 anchor = (anchor.0 + d * s0, anchor.1 - d * s1);
                 strip = (strip.0 + d * s0, strip.1 - d * s1);
             }
