@@ -774,6 +774,16 @@ pub(crate) fn decode(
             return Err(DocError::Invalid(format!("damaged design: joint `{}` has an out-of-range base value", j.name)));
         }
     }
+    for study in &d.assembly.studies {
+        for key in &study.keys {
+            if key.exprs.len() > key.points.len() {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more expressions than points", study.name)));
+            }
+            if key.exprs.iter().flatten().any(|e| e.len() > 4096) {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long expression", study.name)));
+            }
+        }
+    }
     if !all_unique(d.features.iter().map(|f| f.id))
         || !all_unique(d.components.iter().map(|c| c.id))
         || !all_unique(d.occurrences.iter().map(|o| o.id))
