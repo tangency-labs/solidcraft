@@ -169,7 +169,7 @@ pub(super) fn edge(s: &mut Session, p: &Value) -> Result<Value> {
     let radius = length / (2.0 * half.sin());
     let apothem = radius * half.cos();
     let mid = (a + b) * 0.5;
-    let dir = (b - a).normalized().unwrap_or(Vec2::X);
+    let dir = (b - a) * (1.0 / length);
     let center = mid + dir.perp() * apothem;
     let rotation = (a - center).angle();
     create(s, p, cmd, Shape { support: Support::New { center, radius }, sides, mode: PolygonMode::Edge, rotation, size: None })
