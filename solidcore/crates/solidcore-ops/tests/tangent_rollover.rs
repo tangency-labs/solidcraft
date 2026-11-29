@@ -3272,9 +3272,12 @@ fn slot_roots_on_both_sides_of_a_hole_s_seam_build_apart_or_are_refused_overlapp
 /// Controls for #18830: slots at 14.8 and -14.8 degrees put a side 5 degrees either side of
 /// the hole's seam, and both those rounds roll over the seam, from opposite sides, so their
 /// bands overlap. Each round's closed form rolls over the seam, so neither is apart from the
-/// other: both go to the ball's sections, as on main, and the fillet is refused there with the
-/// corner error, in either order of the edges. (Taken as apart, each would roll in closed form
+/// other: both go to the ball's sections, as on main, and the fillet is refused there as the
+/// bands overlap, in either order of the edges. (Taken as apart, each would roll in closed form
 /// and the overlap would surface later, as an edge of the fillet that maps back to no edge.)
+/// Test change: the expectation was the corner error ("Corner Edge Computation Failure"), which
+/// came from the seam contact clamped at the seam; the bands check now counts the face a round
+/// rolls off, so the refusal is `NoRoom` (BandsOverlap).
 #[test]
 fn slot_roots_rolling_over_one_seam_from_both_sides_are_not_apart() {
     fixes();
@@ -3287,8 +3290,7 @@ fn slot_roots_rolling_over_one_seam_from_both_sides_are_not_apart() {
             edges.reverse();
         }
         match blend(&b, Blend::Round, &edges, &[0.5; 4], &[], Corners::Filled) {
-            Err(Error::BlendFailed { phrase, .. })
-                if phrase.contains("Corner Edge Computation Failure") => {}
+            Err(Error::NoRoom) => {}
             other => panic!("edges reversed {reversed}: {other:?}"),
         }
     }
