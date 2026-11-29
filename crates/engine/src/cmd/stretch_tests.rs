@@ -408,3 +408,22 @@ fn a_body_in_a_moved_component_stretches_by_its_own_size() {
     let (min, max, _) = size(&s);
     assert!((max.y - min.y - 35.0).abs() < 1e-6, "{min:?} {max:?}");
 }
+
+#[test]
+fn edit_sketch_keeps_the_unit_a_length_was_written_in() {
+    // A 4 in plate (101.6 mm), its length a parameter in inches: 1 in more is `5 in`, not mm.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "4 in"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let sides = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [101.6, 60]}))["sides"].clone();
+    run(&mut s, "sketch.dimension", json!({"entities": [sides["bottom"]], "value": "long"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [sides["right"]], "value": 60}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": sides["left"], "fixed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 10, "body_name": "Plate"}));
+    let v = run(&mut s, "solid.stretch", json!({"body": "Plate", "direction": "+x", "at": 50, "distance": "1 in", "edit_sketch": true}));
+    assert_eq!(v["made_by"], json!("sketch"), "{v}");
+    assert!((plate_box(&s).1.x - 127.0).abs() < 1e-6);
+    let long = s.doc.all_param_exprs().into_iter().find(|(n, ..)| n == "long").map(|(_, e, _)| e);
+    assert_eq!(long.as_deref(), Some("5 in"));
+}

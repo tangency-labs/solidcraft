@@ -144,3 +144,20 @@ fn a_thread_axis_moves_or_grows_with_the_stretch() {
     let (p, s, e) = stretch_axis(Vec3::new(90.0, 30.0, 5.0), -x, -10.0, 70.0, cut, x, 15.0);
     assert_eq!((p, s, e), (Vec3::new(90.0, 30.0, 5.0), -25.0, 70.0));
 }
+
+#[test]
+fn a_length_in_a_message_is_never_more_than_it_is() {
+    use super::{place, shown};
+    assert_eq!(shown(0.99996), "0.999");
+    assert_eq!(shown(16.9375), "16.937");
+    assert_eq!(shown(8.0), "8");
+    assert_eq!(shown(0.3), "0.3");
+    assert_eq!(shown(-0.0), "0");
+    assert_eq!(shown(0.0004), "0");
+    assert_eq!(shown(100000.25), "100000.25");
+    // Coordinates are rounded: a hair below zero is 0, not -0 or -0.001.
+    assert_eq!(place(-0.0001), "0");
+    assert_eq!(place(-1.8369701987210296e-15), "0");
+    assert_eq!(place(37.9996), "38");
+    assert_eq!(place(-12.3456), "-12.346");
+}

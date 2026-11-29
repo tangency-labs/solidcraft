@@ -152,30 +152,41 @@ fn input_param(feature: &solidcraft_doc::Feature, label: &str) -> Option<String>
     feature.param_names.iter().zip(feature.kind.inputs()).find(|(n, (l, ..))| !n.is_empty() && *l == label).map(|(n, _)| n.clone())
 }
 
-/// `name`'s new expression, grown by `by` mm: a plain length gets the sum; an expression that is
-/// just another parameter's name grows that parameter instead.
+/// `name`'s new expression, grown by `by` mm: a plain length gets the sum, in the unit it was
+/// written in (`2 in` grown by 25.4 mm is `3 in`; a bare number stays a bare number, in the
+/// design's unit); an expression that is just another parameter's name grows that parameter
+/// instead.
 fn grown(s: &Session, exprs: &[(String, String, Kind)], name: &str, by: f64) -> Result<(String, String), String> {
     let (_, e, _) = exprs.iter().find(|(n, ..)| n == name).ok_or_else(|| format!("no parameter `{name}`"))?;
     let e = e.trim();
     if exprs.iter().any(|(n, ..)| n == e) && e != name {
         return grown(s, exprs, e, by);
     }
-    if !plain(e) {
+    let Some((number, unit)) = plain(e) else {
         return Err(format!("`{name}` is the formula `{e}`, which Stretch does not rewrite"));
-    }
+    };
     let value = s.doc.eval(e, Kind::Length).map_err(|err| format!("`{name}`: {err}"))?;
     let next = value + by;
     if !(next > 0.0) {
         return Err(format!("`{name}` would be {next} mm"));
     }
-    Ok((name.to_string(), format!("{} mm", (next * 1e6).round() / 1e6)))
+    // mm per unit as written: the value over the number (a zero length has none; it is mm).
+    let per = if number != 0.0 && value != 0.0 { value / number } else { 1.0 };
+    let shown = (next / per * 1e6).round() / 1e6;
+    let written = match (unit, number == 0.0) {
+        ("", false) => format!("{shown}"),
+        ("", true) => format!("{shown} mm"),
+        (unit, _) => format!("{shown} {unit}"),
+    };
+    Ok((name.to_string(), written))
 }
 
-/// A number, alone or with a length unit after it.
-fn plain(e: &str) -> bool {
+/// A number, alone or with a length unit after it: the number and the unit (empty for none).
+fn plain(e: &str) -> Option<(f64, &str)> {
     let number = e.trim_end_matches(|c: char| c.is_ascii_alphabetic()).trim();
     let unit = e.get(number.len()..).unwrap_or("").trim();
-    !number.is_empty() && number.parse::<f64>().is_ok_and(f64::is_finite) && matches!(unit, "" | "mm" | "cm" | "m" | "in" | "ft")
+    let n = number.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    matches!(unit, "" | "mm" | "cm" | "m" | "in" | "ft").then_some((n, unit))
 }
 
 /// The parameters of the driving dimensions of `sketch` (drawn `on` its plane) that measure
@@ -225,4 +236,20 @@ fn arr(v: Vec3) -> [f64; 3] {
 
 fn xy(p: Vec2) -> [f64; 2] {
     [p.x, p.y]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain;
+
+    #[test]
+    fn a_plain_length_is_its_number_and_unit() {
+        assert_eq!(plain("100 mm"), Some((100.0, "mm")));
+        assert_eq!(plain("2.5in"), Some((2.5, "in")));
+        assert_eq!(plain("60"), Some((60.0, "")));
+        assert_eq!(plain("1e2 mm"), Some((100.0, "mm")));
+        assert_eq!(plain("width + 5 mm"), None);
+        assert_eq!(plain("5 parsecs"), None);
+        assert_eq!(plain("mm"), None);
+    }
 }

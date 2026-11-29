@@ -99,9 +99,9 @@ fn refusal(why: &Refusal) -> String {
             };
             format!(
                 "The cut plane crosses {kind} near ({}, {}, {}), which a stretch would change: move the plane clear of it.",
-                shown(at[0]),
-                shown(at[1]),
-                shown(at[2])
+                place(at[0]),
+                place(at[1]),
+                place(at[2])
             )
         }
         Refusal::TooDeep { shrink, room } => {
@@ -110,11 +110,20 @@ fn refusal(why: &Refusal) -> String {
     }
 }
 
-/// A length as shown in a message: to a thousandth of a millimetre, never more than it is.
+/// A length as shown in a message: to a thousandth of a millimetre, never more than it is (the
+/// most a shrink can take, shown, is a shrink that builds).
 fn shown(x: f64) -> String {
-    let s = format!("{x:.4}");
-    let s = s.get(..s.len().saturating_sub(1)).unwrap_or(&s);
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    thousandths((x * 1000.0).floor())
+}
+
+/// A coordinate as shown in a message: to the nearest thousandth of a millimetre.
+fn place(x: f64) -> String {
+    thousandths((x * 1000.0).round())
+}
+
+fn thousandths(t: f64) -> String {
+    // No "-0" for a value a hair below zero.
+    if t == 0.0 { "0".into() } else { format!("{}", t / 1000.0) }
 }
 
 #[cfg(test)]

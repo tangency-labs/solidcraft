@@ -173,6 +173,111 @@ fn a_cylinder_cut_across_its_axis_is_refused_as_a_sideways_round() {
     assert_eq!(crossing(&r), Some(Crossing::SidewaysRound), "{r:?}");
 }
 
+/// Where a refusal says the crossing face is.
+fn crossing_at(r: &std::result::Result<Body, Refused>) -> Option<[f64; 3]> {
+    match r {
+        Err(
+            Refused::Stretch(Refusal::Crosses { at, .. })
+            | Refused::Shrink {
+                why: Refusal::Crosses { at, .. },
+                ..
+            },
+        ) => Some(*at),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_refusal_names_a_place_on_the_face_that_crosses() {
+    // Once a round across the cut was named at its axis's origin, off the part: a hole straight
+    // down at (20, 10) gave a point at z = -5, below the block.
+    let on = |p: [f64; 3], lo: [f64; 3], hi: [f64; 3]| {
+        (0..3).all(|i| p[i] >= lo[i] - 1e-6 && p[i] <= hi[i] + 1e-6)
+    };
+    let holed = minus(
+        make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap(),
+        make_cylinder([20.0, 10.0, -5.0], 3.0, 20.0).unwrap(),
+    );
+    let r = stretch(&holed, [20.0, 0.0, 0.0], X, 10.0).unwrap();
+    let at = crossing_at(&r).unwrap();
+    assert!(on(at, [17.0, 7.0, 0.0], [23.0, 13.0, 10.0]), "{at:?}");
+    // Rounds on the far end's top and bottom edges (along y, r 2): cut through them at x = 39.
+    let block = make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap();
+    let edges = crate::pick::edges(&block, &[[40.0, 10.0, 0.0], [40.0, 10.0, 10.0]], 1e-6)
+        .unwrap()
+        .unwrap();
+    crate::blend(
+        &block,
+        crate::Blend::Round,
+        &edges,
+        &[2.0],
+        &[],
+        crate::Corners::Filled,
+    )
+    .unwrap();
+    let r = stretch(&block, [39.0, 0.0, 0.0], X, 10.0).unwrap();
+    assert_eq!(crossing(&r), Some(Crossing::SidewaysRound), "{r:?}");
+    let at = crossing_at(&r).unwrap();
+    assert!(on(at, [38.0, 0.0, 0.0], [40.0, 20.0, 10.0]), "{at:?}");
+    // Clear of them (cut at 20) the rounds move with the end; a shrink into them stops at 8.
+    let out = stretch(&block, [20.0, 0.0, 0.0], X, 10.0).unwrap().unwrap();
+    assert!(close(bounds(&out).1[0], 50.0, 1e-6));
+    match stretch(&block, [30.0, 0.0, 0.0], X, -9.0).unwrap() {
+        Err(Refused::Shrink { most, .. }) => assert!(most <= 8.0 && most > 7.99, "{most}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn rounds_and_chamfers_along_the_direction_stretch_with_their_section() {
+    // The four edges along x rounded r 2: the section is 200 less 4 (4 - π) at the corners.
+    let along = [
+        [20.0, 0.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [20.0, 0.0, 10.0],
+        [20.0, 20.0, 10.0],
+    ];
+    let section = 200.0 - 4.0 * (4.0 - PI);
+    let block = make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap();
+    let edges = crate::pick::edges(&block, &along, 1e-6).unwrap().unwrap();
+    crate::blend(
+        &block,
+        crate::Blend::Round,
+        &edges,
+        &[2.0],
+        &[],
+        crate::Corners::Filled,
+    )
+    .unwrap();
+    let before = volume(&block);
+    for d in [10.0, -10.0, 500.0] {
+        let out = stretch(&block, [20.0, 0.0, 0.0], X, d).unwrap().unwrap();
+        assert!(
+            close(volume(&out), before + section * d, 1e-4),
+            "{d}: {}",
+            volume(&out)
+        );
+    }
+    // Chamfered 2 mm instead: the corners lose 4 x 2 x 2 / 2.
+    let block = make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap();
+    let edges = crate::pick::edges(&block, &along, 1e-6).unwrap().unwrap();
+    crate::blend(
+        &block,
+        crate::Blend::Chamfer,
+        &edges,
+        &[2.0],
+        &[],
+        crate::Corners::Filled,
+    )
+    .unwrap();
+    let out = stretch(&block, [20.0, 0.0, 0.0], X, 10.0).unwrap().unwrap();
+    assert!(
+        close(volume(&out), volume(&block) + (200.0 - 8.0) * 10.0, 1e-4),
+        "{}",
+        volume(&out)
+    );
+}
+
 #[test]
 fn bad_input_is_refused_and_nothing_to_do_changes_nothing() {
     let block = make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap();

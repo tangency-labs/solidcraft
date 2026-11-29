@@ -451,9 +451,10 @@ pub fn band(
             }
             continue;
         }
-        if let Some((origin, axis, _)) = cylinder_of(surface) {
+        if let Some((_, axis, _)) = cylinder_of(surface) {
             if 1.0 - axis.dot(n).abs() > SQUARE {
-                return Ok(crosses(Crossing::SidewaysRound, Some(origin)));
+                // A point on the face: the axis's origin may lie off the body.
+                return Ok(crosses(Crossing::SidewaysRound, None));
             }
             continue;
         }
@@ -629,9 +630,10 @@ pub fn cut_point(normal: [f64; 3], from: Option<[f64; 3]>, low: f64, at: f64) ->
 
 /// Where a straight feature on a stretched body goes (a cosmetic thread's axis): the axis
 /// through `point` along unit `axis`, used from `start` to `end` along it, after the stretch at
-/// the plane through `at` along `normal` by `distance`. Wholly beyond the cut, it moves with the
-/// part; running along the normal across the cut, its end beyond the cut moves and its length
-/// changes with the body's; anything else stays where it is.
+/// the plane through `at` along `normal` by `distance`. Each end moves as the body does there:
+/// beyond the cut by the distance; for a shrink, an end in the slab taken out onto the cut.
+/// Both ends moving alike, the axis moves; running along the normal, an end that moves
+/// differently lengthens or shortens it; anything else stays where it is.
 #[must_use]
 pub fn moved_axis(
     point: [f64; 3],
@@ -647,24 +649,26 @@ pub fn moved_axis(
     };
     let (p, a) = (Point3::from(point), Vec3::from(axis));
     let level = Point3::from(at).dot(n);
-    let beyond = |t: f64| (p + a * t).dot(n) > level;
-    match (beyond(start), beyond(end)) {
-        (true, true) => ((p + n * distance).to_array(), start, end),
-        (false, false) => (point, start, end),
-        (start_beyond, _) => {
-            let along = a.dot(n);
-            if (along.abs() - 1.0).abs() > SQUARE {
-                return (point, start, end);
-            }
-            // Exactly one end is beyond the cut: it moves by the distance along the normal.
-            let shift = distance * along;
-            if start_beyond {
-                (point, start + shift, end)
-            } else {
-                (point, start, end + shift)
-            }
+    // How far the body moves along the normal at parameter `t`.
+    let shift = |t: f64| {
+        let x = (p + a * t).dot(n);
+        if !(x > level) {
+            0.0
+        } else if distance >= 0.0 || x >= level - distance {
+            distance
+        } else {
+            level - x
         }
+    };
+    let (s, e) = (shift(start), shift(end));
+    if s == e {
+        return ((p + n * s).to_array(), start, end);
     }
+    let along = a.dot(n);
+    if (along.abs() - 1.0).abs() > SQUARE {
+        return (point, start, end);
+    }
+    (point, start + s * along, end + e * along)
 }
 
 /// The scale by `k` along unit `n` about the plane at level `base` along it.

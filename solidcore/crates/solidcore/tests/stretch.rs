@@ -184,3 +184,28 @@ fn a_thread_axis_moves_or_grows_with_the_stretch() {
         ([90.0, 30.0, 5.0], -25.0, 70.0)
     );
 }
+
+#[test]
+fn a_shrink_takes_a_thread_end_in_the_slab_onto_the_cut() {
+    // A 15 mm shrink at x = 50 takes out x 50…65 and moves what is past 65 back by 15.
+    let cut = [50.0, 0.0, 0.0];
+    // Along X from x = 10 to 90: its far end goes back to 75 (the axis is 65 long).
+    assert_eq!(
+        moved_axis([10.0, 30.0, 5.0], X, 0.0, 80.0, cut, X, -15.0),
+        ([10.0, 30.0, 5.0], 0.0, 65.0)
+    );
+    // Ending at x = 60, inside the slab: it ends on the cut, not 15 back past it.
+    assert_eq!(
+        moved_axis([10.0, 30.0, 5.0], X, 0.0, 50.0, cut, X, -15.0),
+        ([10.0, 30.0, 5.0], 0.0, 40.0)
+    );
+    // Upright at x = 60, in the slab: onto the cut. At x = 80, beyond it: back 15.
+    assert_eq!(
+        moved_axis([60.0, 30.0, 0.0], Z, 0.0, 10.0, cut, X, -15.0),
+        ([50.0, 30.0, 0.0], 0.0, 10.0)
+    );
+    assert_eq!(
+        moved_axis([80.0, 30.0, 0.0], Z, 0.0, 10.0, cut, X, -15.0),
+        ([65.0, 30.0, 0.0], 0.0, 10.0)
+    );
+}
