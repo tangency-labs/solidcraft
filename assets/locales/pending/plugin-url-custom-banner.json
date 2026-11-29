@@ -1,0 +1,26 @@
+{
+  "en": {
+    "plugin_install.custom_banner": "Not in the Workshop, not reviewed"
+  },
+  "ar": {
+    "plugin_install.custom_banner": "غير مدرج في Workshop، ولم تتم مراجعته"
+  },
+  "de": {
+    "plugin_install.custom_banner": "Nicht im Workshop, nicht geprüft"
+  },
+  "he": {
+    "plugin_install.custom_banner": "לא ב-Workshop, לא נבדק"
+  },
+  "ja": {
+    "plugin_install.custom_banner": "Workshop未掲載、未審査"
+  },
+  "ko": {
+    "plugin_install.custom_banner": "Workshop에 등록되지 않았으며 검토되지 않음"
+  },
+  "vi": {
+    "plugin_install.custom_banner": "Không có trong Workshop, chưa được xét duyệt"
+  },
+  "zh": {
+    "plugin_install.custom_banner": "未收录于Workshop，未经审查"
+  }
+}
