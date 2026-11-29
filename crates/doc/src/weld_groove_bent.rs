@@ -43,7 +43,7 @@ use solidcraft_kernel::{
 };
 
 use crate::weld_groove::{ALLOWANCE, GrooveRefusal, JointPart, WeldNote, ends, near, reversed, same_walls, weld_note, zone_tolerance};
-use crate::weld_groove_revolved::{mirrored, seg};
+use crate::weld_groove_revolved::seg;
 
 /// One part's side of a joint of lines and arcs.
 #[derive(Debug, Clone, Copy)]
@@ -145,12 +145,10 @@ struct Toe {
     outer: usize,
 }
 
-/// The section across one toe edge: both walls from their toes, which groove faces gave them,
-/// and whether it was read mirrored (welded from the inside of the bend).
+/// The section across one toe edge: both walls from their toes, and which groove faces gave them.
 struct Station {
     walls: [Vec<Seg2>; 2],
     faces: [Vec<usize>; 2],
-    flip: bool,
 }
 
 /// Where along a toe edge `length` long the section is read (fractions of it): twice the
@@ -170,14 +168,13 @@ fn stations(length: f64, tol: f64) -> [f64; 3] {
 /// through its start. Across each toe edge, twice the tolerance in from each end and in its
 /// middle, the section is read in the plane square to the edge: its origin on the toe, `x` across the joint (square
 /// to the plane of the toe, from the first part to the second), `y` along the outer face's
-/// outward normal on a line, out from the axis on an arc. Each part's groove faces give their
+/// outward normal at the toe (on the bend's face too, whichever side of the bend is welded). Each part's groove faces give their
 /// lines and arcs there ([`revolved_face_section`]): a plane only where it is square to the cut
 /// (it runs along the line, or across the arc's axis), a cylinder, cone or torus only where the
 /// cut holds its axis, so the faces read across an arc are proved turned about it. Each wall is
 /// walked from its toe (the first part's at the origin, the second's where its groove meets its
-/// outer faces first across the joint), each next line or arc starting where the one before ends. A
-/// root above the toe on an arc (a weld from the inside of the bend) is read mirrored, its face on
-/// top. Every reading must give the same section; it is filled ([`fill_channel`]) and swept along
+/// outer faces first across the joint), each next line or arc starting where the one before ends.
+/// Every reading must give the same section; it is filled ([`fill_channel`]) and swept along
 /// the toe ([`sweep`]). The depth is measured along `y` where the second part's toe is level with
 /// the first's, else from the chord between the toes. Every groove face must give a wall
 /// somewhere, and every wall must reach both ends of each toe edge (its ends, placed in the
@@ -289,13 +286,13 @@ pub fn bent_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Res
         Err(refusal) => return Err(GrooveRefusal::Fill { why: refusal.why, fit: refusal.fit }.into()),
     };
     // the sweep starts where `across` × y runs along the path; else from the toe's other end
-    let mut path: Vec<(PathSeg, usize, bool)> = toe.iter().zip(&sections).map(|(t, s)| (t.seg, t.outer, s.flip)).collect();
+    let mut path: Vec<(PathSeg, usize)> = toe.iter().map(|t| (t.seg, t.outer)).collect();
     let (plane, forward) = start_plane(left, path.first(), across, false)?;
     if !forward {
-        path = path.into_iter().rev().map(|(s, o, f)| (s.reversed(), o, f)).collect();
+        path = path.into_iter().rev().map(|(s, o)| (s.reversed(), o)).collect();
     }
     let (plane, _) = if forward { (plane, true) } else { start_plane(left, path.first(), across, true)? };
-    let path: Vec<PathSeg> = path.into_iter().map(|(s, _, _)| s).collect();
+    let path: Vec<PathSeg> = path.into_iter().map(|(s, _)| s).collect();
     let body = sweep(&plane, &fill.region, &path)?;
     Ok(BentGrooveWeld { body, section: plane, path, fill, zone })
 }
@@ -435,15 +432,8 @@ fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], through
         walk(&right_pieces, right_toe, tol).ok_or(no(JointPart::Right))?
     };
     let faces = [left_wall.iter().map(|&(f, _)| f).collect(), right_wall.iter().map(|&(f, _)| f).collect()];
-    let mut walls = [left_wall.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), right_wall.into_iter().map(|(_, s)| s).collect()];
-    // welded from the inside of the bend: the root above the toe, read mirrored
-    let flip = walls[0].last().is_some_and(|s| ends(s).1.y > tol);
-    if flip {
-        for s in walls.iter_mut().flatten() {
-            *s = mirrored(s);
-        }
-    }
-    Ok(Station { walls, faces, flip })
+    let walls = [left_wall.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), right_wall.into_iter().map(|(_, s)| s).collect()];
+    Ok(Station { walls, faces })
 }
 
 /// A T joint's through part's wall in a cut, from its face's `pieces` there: along the line of
@@ -490,27 +480,28 @@ fn through_wall(
 }
 
 /// The cut across toe edge `t` a fraction `f` of the way along it: its origin on the toe and its
-/// `y`, out of the weld's face (the outer face's outward normal on a line, out from the axis on an
-/// arc), square to `across`.
+/// `y`, out of the weld's face ([`out_of_face`]), square to `across`.
 fn cut_frame(pick: &BentPick<'_>, t: &Toe, f: f64, across: [f64; 3]) -> Result<([f64; 3], [f64; 3])> {
-    let Some((p, d)) = t.seg.along(f) else {
+    let Some((p, _)) = t.seg.along(f) else {
         return Err(GrooveRefusal::Invalid("a toe edge that does not evaluate").into());
     };
     let p = arr(p);
-    let out = match t.seg {
-        PathSeg::Line { .. } => outer_normal(pick, t.outer)?,
-        PathSeg::Arc { center, .. } => outward(arr(center), p, arr(d), across)?,
-        _ => return Err(BentRefusal::ToeNotLineOrArc { edge: t.edge }),
-    };
-    let [_, y] = affine::frame_axes(across, out)?;
+    let [_, y] = affine::frame_axes(across, out_of_face(pick, t.seg, t.outer, p)?)?;
     Ok((p, y))
 }
 
-/// The direction out from an arc's `center` at its point `p`, where it runs along `tangent`, the
-/// arc turning about `axis`: square to both, on `p`'s side.
-fn outward(center: [f64; 3], p: [f64; 3], tangent: [f64; 3], axis: [f64; 3]) -> Result<[f64; 3]> {
-    let [r, _] = affine::frame_axes(tangent, axis)?;
-    Ok(if affine::distance_along(center, r, p) >= 0.0 { r } else { r.map(|c| -c) })
+/// Out of the weld's face at toe point `p` of `seg`: the outward normal of the outer face `outer`
+/// there (a plane's on a line; on an arc the bend's, out of the sheet whichever side of the bend
+/// is welded), from the kernel.
+fn out_of_face(pick: &BentPick<'_>, seg: PathSeg, outer: usize, p: [f64; 3]) -> Result<[f64; 3]> {
+    match seg {
+        PathSeg::Line { .. } => outer_normal(pick, outer),
+        PathSeg::Arc { .. } => match pick.part.face_normal_at(outer, v3(p))? {
+            Some(n) => Ok(arr(n)),
+            None => Err(GrooveRefusal::Invalid("a toe point off its outer face").into()),
+        },
+        _ => Err(GrooveRefusal::Invalid("a toe edge that is no line or arc").into()),
+    }
 }
 
 /// Both walls of `section` (read inside toe edge `t`) reach the edge's very ends: every end of
@@ -528,9 +519,7 @@ fn reaches_ends(picks: [&BentPick<'_>; 2], t: &Toe, section: &Station, across: [
             for (s, &face) in walls.iter().zip(faces) {
                 let (a, b) = ends(s);
                 for q in [a, b] {
-                    // read mirrored from the inside of the bend: back to the cut's own y
-                    let qy = if section.flip { -q.y } else { q.y };
-                    let at = affine::parallelogram_point(p, across, y, q.x, qy);
+                    let at = affine::parallelogram_point(p, across, y, q.x, q.y);
                     if !pick.part.closest_to_point(&[face], &[], at)?.is_some_and(|c| c.distance <= tol) {
                         return Err(BentRefusal::NoSection { part, edge: t.edge });
                     }
@@ -586,26 +575,18 @@ fn walk(pieces: &[(usize, Seg2)], toe: Vec2, tol: f64) -> Option<Vec<(usize, Seg
     (!wall.is_empty()).then_some(wall)
 }
 
-/// The plane the sweep starts in, at the start of `first` (a toe edge, its outer face and whether
-/// its section was read mirrored): origin on the toe, `x` `across`, `y` out of the weld's face;
+/// The plane the sweep starts in, at the start of `first` (a toe edge and its outer face): origin
+/// on the toe, `x` `across`, `y` out of the weld's face ([`out_of_face`]);
 /// and whether `across` × `y` runs along the path there (else the path must run the other way).
 /// With `check`, a path that does not is refused.
-fn start_plane(pick: &BentPick<'_>, first: Option<&(PathSeg, usize, bool)>, across: [f64; 3], check: bool) -> Result<(Plane, bool)> {
-    let Some(&(seg, outer, flip)) = first else {
+fn start_plane(pick: &BentPick<'_>, first: Option<&(PathSeg, usize)>, across: [f64; 3], check: bool) -> Result<(Plane, bool)> {
+    let Some(&(seg, outer)) = first else {
         return Err(GrooveRefusal::Invalid("a toe with no edge").into());
     };
     let (Some((p, d)), start) = (seg.along(0.0), arr(seg.start())) else {
         return Err(GrooveRefusal::Invalid("a toe edge that does not evaluate").into());
     };
-    let out = match seg {
-        PathSeg::Line { .. } => outer_normal(pick, outer)?,
-        PathSeg::Arc { center, .. } => {
-            let out = outward(arr(center), arr(p), arr(d), across)?;
-            if flip { out.map(|c| -c) } else { out }
-        }
-        _ => return Err(GrooveRefusal::Invalid("a toe edge that is no line or arc").into()),
-    };
-    let [_, y] = affine::frame_axes(across, out)?;
+    let [_, y] = affine::frame_axes(across, out_of_face(pick, seg, outer, arr(p))?)?;
     let [x, _] = affine::frame_axes(arr(d), y)?;
     let forward = affine::distance_along([0.0; 3], across, x) > 0.0;
     if check && !forward {
