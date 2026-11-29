@@ -15,7 +15,8 @@
 //! those that still disagree are reported.
 
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::{Plane, Vec3};
@@ -1648,14 +1649,23 @@ pub fn resolve_axis_ref(doc: &Document, st: &ModelState, occurrence: u64, axis: 
 /// Resolve a joint origin to a frame in its component's coordinates (its `occurrence`'s: an
 /// origin with occurrences `inside` is resolved on its part and carried up through them).
 pub fn resolve_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat> {
+    resolve_origin_with(doc, st, o, &|comp| component_bodies(doc, st, comp))
+}
+
+fn resolve_origin_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    o: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Result<Mat> {
     if !o.inside.is_empty() {
-        let on_part = resolve_origin(doc, st, &JointOrigin::new(o.part(), o.snap.clone()))?;
+        let on_part = resolve_origin_with(doc, st, &JointOrigin::new(o.part(), o.snap.clone()), bodies_for)?;
         return Ok(mat_mul(&inside_transform(doc, o)?, &on_part));
     }
     // Geometry snaps search the component's bodies, but their frames do not depend on the
     // joint's values: kept for as long as the component's bodies are the same.
     if o.snap.uses_body_only_cache() {
-        let kept = origin_key(doc, st, o);
+        let kept = origin_key(doc, o, bodies_for);
         if let Some((key, bodies)) = &kept
             && let Some(found) = st.origin_frames.get(key, bodies)
         {
@@ -1674,14 +1684,18 @@ pub fn resolve_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Resul
 /// What [`ModelState::origin_frames`] keys an origin by: its definition, its component, and each
 /// body of the component's identity and offset, with the bodies themselves to check a hit
 /// against. `None` when a body has no identity to key by.
-fn origin_key(doc: &Document, st: &ModelState, o: &JointOrigin) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
+fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    o: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
     use std::hash::{Hash, Hasher};
     if o.snap.helper_alignment() {
         return None;
     }
     let comp = component_of(doc, o.part()).ok()?;
     let (mut bodies, mut kept) = (Vec::new(), Vec::new());
-    for b in component_bodies(doc, st, comp) {
+    for b in bodies_for(comp) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         b.name.hash(&mut h);
         doc.model_body_offset(b).iter().flat_map(|m| m.iter().flatten()).for_each(|v| v.to_bits().hash(&mut h));
@@ -3637,8 +3651,18 @@ fn build<'a>(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint], 
     // share (a panel face every part sits on) is found once.
     let mut frames: BTreeMap<u64, JointFrames> = BTreeMap::new();
     let mut found: BTreeMap<(u64, String), std::result::Result<Mat, String>> = BTreeMap::new();
+    // Only geometry snaps need body identities. Group bodies once per solve, in model order,
+    // so checking one joint side does not search the timeline for every unrelated body.
+    let by_component = LazyCell::new(|| {
+        let mut groups: HashMap<u64, Vec<&crate::ModelBody>> = HashMap::new();
+        for (body, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
+            groups.entry(owner).or_default().push(body);
+        }
+        groups
+    });
+    let bodies_for = |comp| by_component.get(&comp).into_iter().flatten().copied();
     let mut resolve = |o: &JointOrigin| -> Result<Mat> {
-        let Ok(comp) = component_of(doc, o.occurrence) else { return resolve_origin(doc, st, o) };
+        let Ok(comp) = component_of(doc, o.occurrence) else { return resolve_origin_with(doc, st, o, &bodies_for) };
         // A plane or axis side resolves in the world and is mapped into the side's exact
         // occurrence's frame (`in_occurrence`), so its frame depends on the occurrence, not just
         // on the component: two placements of one component whose sides name the same datum must
@@ -3650,7 +3674,7 @@ fn build<'a>(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint], 
         };
         found
             .entry((keyed, format!("{:?}", (&o.inside, &o.snap))))
-            .or_insert_with(|| resolve_origin(doc, st, o).map_err(|e| e.to_string()))
+            .or_insert_with(|| resolve_origin_with(doc, st, o, &bodies_for).map_err(|e| e.to_string()))
             .clone()
             .map_err(DocError::Invalid)
     };
@@ -4534,7 +4558,7 @@ mod tests {
                 },
             },
         );
-        assert!(origin_key(&doc, &st, &face).is_none());
+        assert!(origin_key(&doc, &face, &|comp| component_bodies(&doc, &st, comp)).is_none());
         st.construct[0].geom = ConstructGeom::Axis { origin: Vec3::ZERO, dir: Vec3::Z };
         assert!(resolve_origin(&doc, &st, &o).is_err(), "collinear projected X is refused");
         st.construct[0].geom = ConstructGeom::Point(Vec3::ZERO);
