@@ -483,3 +483,207 @@ fn a_long_cubic_gives_its_middle_at_the_model_tolerance() -> Result<()> {
     }
     Ok(())
 }
+
+/// A line of 10 along X, then the quarter arc of radius 10 that leaves it tangent, turning
+/// up into Y: total length 10 + 5 pi.
+fn line_then_arc() -> (eval::Curve, eval::Curve) {
+    (
+        eval::Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [10.0, 0.0, 0.0],
+        },
+        // centre (10,10,0); from (10,0,0) at angle -pi/2 to (20,10,0) at 0
+        eval::Curve::Circle {
+            frame: frame([10.0, 10.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            radius: 10.0,
+        },
+    )
+}
+
+/// The rounding of a unit tangent made of one angle's sine and cosine: a sum of two products
+/// and a normalisation, each a few rounded operations ([`CIRCLE_ROUNDED_OPS`] bounds them).
+fn tangent_rounding() -> f64 {
+    gamma(CIRCLE_ROUNDED_OPS)
+}
+
+#[test]
+fn a_chain_point_is_on_the_piece_its_length_falls_in() -> Result<()> {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let (line, arc) = line_then_arc();
+    let pieces = [(&line, [0.0, 1.0]), (&arc, [-FRAC_PI_2, 0.0])];
+    let total = 10.0 + 5.0 * PI;
+    let radius = 10.0;
+    // the arc's point and unit tangent `s` along it from the join
+    let on_arc = |s: f64| {
+        let a = s / radius;
+        (
+            Point3::new(
+                10.0 + radius * det::sin(a),
+                10.0 - radius * det::cos(a),
+                0.0,
+            ),
+            Vec3::new(det::cos(a), det::sin(a), 0.0),
+        )
+    };
+    // on the line: 5 along
+    let a = point_at_fraction_of_chain(&k, &pieces, 5.0 / total, &tol)?;
+    assert!((a.point - Point3::new(5.0, 0.0, 0.0)).length() <= a.bound);
+    assert!((a.tangent - Vec3::new(1.0, 0.0, 0.0)).length() <= tangent_rounding());
+    assert!(a.bound <= tol.linear);
+    // at the join, and a hundredth either side of it
+    let join = point_at_fraction_of_chain(&k, &pieces, 10.0 / total, &tol)?;
+    assert!((join.point - Point3::new(10.0, 0.0, 0.0)).length() <= join.bound);
+    let before = point_at_fraction_of_chain(&k, &pieces, 9.99 / total, &tol)?;
+    assert!((before.point - Point3::new(9.99, 0.0, 0.0)).length() <= before.bound);
+    let after = point_at_fraction_of_chain(&k, &pieces, 10.01 / total, &tol)?;
+    let (p, d) = on_arc(0.01);
+    assert!((after.point - p).length() <= after.bound);
+    // the tangent turns by the arc's error over its radius, and its own rounding
+    assert!((after.tangent - d).length() <= after.bound / radius + tangent_rounding());
+    // half way round the arc
+    let b = point_at_fraction_of_chain(&k, &pieces, (10.0 + 2.5 * PI) / total, &tol)?;
+    let (p, d) = on_arc(2.5 * PI);
+    assert!((b.point - p).length() <= b.bound);
+    assert!((b.tangent - d).length() <= b.bound / radius + tangent_rounding());
+    assert!((d - Vec3::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0)).length() <= tangent_rounding());
+    // the ends
+    let start = point_at_fraction_of_chain(&k, &pieces, 0.0, &tol)?;
+    assert!(start.point.length() <= start.bound);
+    let end = point_at_fraction_of_chain(&k, &pieces, 1.0, &tol)?;
+    assert!((end.point - Point3::new(20.0, 10.0, 0.0)).length() <= end.bound);
+    // past the end
+    let past = point_at_fraction_of_chain(&k, &pieces, 1.5, &tol).err();
+    assert_eq!(
+        past.and_then(|e| e.datum_failure().copied()),
+        Some(DatumFailure::PastEnd { fraction: 1.5 })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_chain_with_a_gap_is_refused_naming_the_piece() {
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let a = eval::Curve::Line {
+        start: [0.0, 0.0, 0.0],
+        end: [10.0, 0.0, 0.0],
+    };
+    // starts 1 past where the first ends
+    let b = eval::Curve::Line {
+        start: [11.0, 0.0, 0.0],
+        end: [21.0, 0.0, 0.0],
+    };
+    let refused = point_at_fraction_of_chain(&k, &[(&a, [0.0, 1.0]), (&b, [0.0, 1.0])], 0.5, &tol)
+        .err()
+        .and_then(|e| e.datum_failure().copied());
+    assert_eq!(refused, Some(DatumFailure::ChainNotConnected { after: 0 }));
+    // the second piece running back to the first's start is not head to tail either
+    let back = eval::Curve::Line {
+        start: [0.0, 0.0, 0.0],
+        end: [0.0, 10.0, 0.0],
+    };
+    let refused =
+        point_at_fraction_of_chain(&k, &[(&a, [0.0, 1.0]), (&back, [0.0, 1.0])], 0.5, &tol)
+            .err()
+            .and_then(|e| e.datum_failure().copied());
+    assert_eq!(refused, Some(DatumFailure::ChainNotConnected { after: 0 }));
+}
+
+#[test]
+fn a_chain_of_a_cubic_and_a_line_is_within_its_bound() -> Result<()> {
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    // the symmetric cubic (its middle (20, 7.5, 0) at half its length), then a line of 40
+    // along X from its end
+    let curve = cubic(vec![
+        [0.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [30.0, 10.0, 0.0],
+        [40.0, 0.0, 0.0],
+    ]);
+    let line = eval::Curve::Line {
+        start: [40.0, 0.0, 0.0],
+        end: [80.0, 0.0, 0.0],
+    };
+    // the cubic's length to within its bracket: the fraction of the chain at half the cubic
+    // is then off by at most half the bracket's half-width along the chain (the share of the
+    // cubic in the chain is under 1), which the point may be off by along the curve
+    let e = from_parameters(&k, &curve, [0.0, 1.0])?;
+    let bracket = e.curve.length_reached(&k, &e.interval, 1e-9)?.bracket;
+    let (length, half) = (bracket.mid(), 0.5 * (bracket.upper - bracket.lower));
+    let fraction = 0.5 * length / (length + 40.0);
+    let pieces = [(&curve, [0.0, 1.0]), (&line, [0.0, 1.0])];
+    let a = point_at_fraction_of_chain(&k, &pieces, fraction, &tol)?;
+    assert!((a.point - Point3::new(20.0, 7.5, 0.0)).length() <= a.bound + 0.5 * half);
+    assert!(a.bound <= tol.linear);
+    // a chain of one piece: the cubic's middle, within the chain's bound
+    let single = point_at_fraction_of_chain(&k, &pieces[..1], 0.5, &tol)?;
+    assert!((single.point - Point3::new(20.0, 7.5, 0.0)).length() <= single.bound);
+    Ok(())
+}
+
+#[test]
+fn a_chain_too_short_or_too_fine_is_refused_by_variant() -> Result<()> {
+    let k = Kernel::default();
+    let model = Tolerances::of_model(&k);
+    // two lines of 2e-6 head to tail: 4e-6 in all, within the model's 1e-5
+    let a = eval::Curve::Line {
+        start: [0.0, 0.0, 0.0],
+        end: [2e-6, 0.0, 0.0],
+    };
+    let b = eval::Curve::Line {
+        start: [2e-6, 0.0, 0.0],
+        end: [4e-6, 0.0, 0.0],
+    };
+    let short = point_at_fraction_of_chain(&k, &[(&a, [0.0, 1.0]), (&b, [0.0, 1.0])], 0.5, &model)
+        .err()
+        .and_then(|e| e.datum_failure().copied());
+    assert_eq!(short, Some(DatumFailure::NoDirection));
+
+    // a line of 40, then the symmetric cubic, asked a tolerance its brackets cannot reach:
+    // what the pieces carry (the brackets' half-widths, the slack) passes it before the cubic
+    // is solved, and the chain refuses there, naming the tolerance asked
+    let line = eval::Curve::Line {
+        start: [-40.0, 0.0, 0.0],
+        end: [0.0, 0.0, 0.0],
+    };
+    let curve = cubic(vec![
+        [0.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [30.0, 10.0, 0.0],
+        [40.0, 0.0, 0.0],
+    ]);
+    let fine = Tolerances {
+        linear: 1e-9,
+        reach: model.reach,
+    };
+    // the precondition, read off the brackets the chain asks for: the cubic's own half-width
+    // and the slack at three quarters already pass the tolerance
+    let e = from_parameters(&k, &curve, [0.0, 1.0])?;
+    let cubic_bracket = e
+        .curve
+        .length_reached(&k, &e.interval, fine.linear / 8.0)?
+        .bracket;
+    let cubic_half = 0.5 * (cubic_bracket.upper - cubic_bracket.lower);
+    assert!(cubic_half + 0.75 * cubic_half > fine.linear, "{cubic_half}");
+    let pieces = [(&line, [0.0, 1.0]), (&curve, [0.0, 1.0])];
+    let refused = point_at_fraction_of_chain(&k, &pieces, 0.75, &fine)
+        .err()
+        .and_then(|e| e.datum_failure().copied());
+    assert!(
+        matches!(refused, Some(DatumFailure::LengthBelowFloor { asked, floor })
+            if asked == fine.linear && floor > fine.linear),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_empty_chain_is_invalid_input() {
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let err = point_at_fraction_of_chain(&k, &[], 0.5, &tol).err();
+    assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+}

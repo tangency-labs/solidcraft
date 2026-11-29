@@ -76,6 +76,12 @@ pub enum DatumFailure {
     NoDirection,
     /// There are no points to choose from (the nearest of none).
     NoPoints,
+    /// A chain of curves is not connected head to tail: piece `after` does not end within the
+    /// linear tolerance of where piece `after + 1` starts.
+    ChainNotConnected {
+        /// The piece whose end is apart from the next piece's start.
+        after: usize,
+    },
 }
 
 impl DatumFailure {
@@ -93,7 +99,7 @@ impl DatumFailure {
     /// [`DatumFailure::PastEnd`]; [`ErrorKind::InvalidInput`] for a curve or surface that is
     /// not of the kind asked ([`DatumFailure::NotStraight`], [`DatumFailure::NotCircular`],
     /// [`DatumFailure::NoAxis`], [`DatumFailure::NoCentre`], [`DatumFailure::NotAnalytic`]) and
-    /// for [`DatumFailure::NoPoints`];
+    /// for [`DatumFailure::NoPoints`] and [`DatumFailure::ChainNotConnected`];
     /// [`ErrorKind::Degenerate`] for the rest, input whose datum is not one.
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
@@ -104,7 +110,8 @@ impl DatumFailure {
             | Self::NoAxis
             | Self::NoCentre
             | Self::NotAnalytic
-            | Self::NoPoints => ErrorKind::InvalidInput,
+            | Self::NoPoints
+            | Self::ChainNotConnected { .. } => ErrorKind::InvalidInput,
             Self::ParallelPlanes
             | Self::ParallelLines
             | Self::LineParallelToPlane
@@ -155,6 +162,10 @@ impl core::fmt::Display for DatumFailure {
             ),
             Self::NoDirection => f.write_str("the direction has no length"),
             Self::NoPoints => f.write_str("there are no points to choose from"),
+            Self::ChainNotConnected { after } => write!(
+                f,
+                "the curve {after} of the chain does not end where the next one starts"
+            ),
         }
     }
 }

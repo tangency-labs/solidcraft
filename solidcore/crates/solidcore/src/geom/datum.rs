@@ -32,6 +32,7 @@
 //! | [`midplane`]       | (none)   |
 //! | [`plane_perpendicular_through_line`] | (none) |
 //! | [`plane_square_to_line`] | (none) |
+//! | [`plane_through_point`] | (none) |
 //! | [`plane_at_angle`] | (none)   |
 //! | [`centroid`]       | (none)   |
 //! | [`nearest_point`]  | (none)   |
@@ -578,6 +579,22 @@ pub fn plane_perpendicular_through_line(p: &Plane, l: &Line, tol: &Tolerances) -
 /// As [`Plane::from_normal`].
 pub fn plane_square_to_line(l: &Line, at: Point3) -> Result<Plane> {
     Plane::from_normal(at, l.direction)
+}
+
+/// The plane `base` moved along its normal to hold `p`, its frame kept: origin
+/// `o + n ((p - o) . n)` (the foot of `p` on the normal line through the base's origin), and
+/// the base's unit normal and x.
+///
+/// # Errors
+/// `invalid_input` for a coordinate not finite.
+pub fn plane_through_point(base: &Plane, p: Point3) -> Result<Plane> {
+    const OP: &str = "geom::datum::plane_through_point";
+    check_finite(&[base.origin, base.normal, base.x, p], OP)?;
+    let n = base.normal;
+    Ok(Plane {
+        origin: base.origin + n * (p - base.origin).dot(n),
+        ..*base
+    })
 }
 
 /// The plane turned by `angle` (radians, right-hand rule) about the line `axis`, in the world

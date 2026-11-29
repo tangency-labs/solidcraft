@@ -463,3 +463,25 @@ fn the_midplane_of_facing_planes_is_na_minus_nb() {
     let want = (Z - b.normal).unitize().expect("a direction");
     assert_close(m.normal, want, 1e-15);
 }
+
+#[test]
+fn a_plane_through_a_point_keeps_its_base_frame() -> Result<()> {
+    // a tilted base: normal (0, 0.6, 0.8), x along X, origin (1,2,3); through (4,5,6) the
+    // origin moves (p - o) . n = 0.6 * 3 + 0.8 * 3 = 4.2 along the normal, to (1, 4.52, 6.36)
+    let base = Plane::new(v(1.0, 2.0, 3.0), v(0.0, 0.6, 0.8), v(1.0, 0.0, 0.0))?;
+    let p = plane_through_point(&base, v(4.0, 5.0, 6.0))?;
+    // the unitised normal, then the dot, the product and the sum on coordinates up to 6
+    let rounding = crate::nurbs::math::gamma(12) * 6.0;
+    assert!(
+        (p.origin - v(1.0, 4.52, 6.36)).length() <= rounding,
+        "{:?}",
+        p.origin
+    );
+    assert_eq!((p.normal, p.x), (base.normal, base.x));
+    let bad = plane_through_point(&base, v(f64::NAN, 0.0, 0.0)).err();
+    assert_eq!(
+        bad.map(|e| e.kind()),
+        Some(crate::error::ErrorKind::InvalidInput)
+    );
+    Ok(())
+}

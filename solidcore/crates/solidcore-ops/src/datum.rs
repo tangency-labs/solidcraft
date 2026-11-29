@@ -188,6 +188,12 @@ pub enum DatumRefusal {
         /// The record's face index.
         face: Option<usize>,
     },
+    /// A chain of curves is not connected head to tail: curve `after` does not end where curve
+    /// `after + 1` starts (within the linear tolerance).
+    ChainNotConnected {
+        /// The curve whose end is apart from the next one's start.
+        after: usize,
+    },
     /// A fraction outside 0 (the start) to 1 (the end) of a curve.
     PastEnd {
         /// The fraction asked.
@@ -223,12 +229,14 @@ impl DatumRefusal {
             }
             kd::DatumFailure::NoDirection => Self::NoDirection,
             kd::DatumFailure::NoPoints => Self::NoVertex,
+            kd::DatumFailure::ChainNotConnected { after } => Self::ChainNotConnected { after },
         }
     }
 
     /// The stable kind of the refusal, as the kernel's failure of the same reason states it:
     /// [`ErrorKind::OutsideDomain`] for [`DatumRefusal::PastEnd`]; [`ErrorKind::InvalidInput`]
-    /// for a curve or face that is not of the kind asked and for [`DatumRefusal::NoVertex`];
+    /// for a curve or face that is not of the kind asked, for [`DatumRefusal::NoVertex`] and for
+    /// [`DatumRefusal::ChainNotConnected`];
     /// [`ErrorKind::Degenerate`] for the rest.
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
@@ -239,7 +247,8 @@ impl DatumRefusal {
             | Self::NoAxis { .. }
             | Self::NoCentre { .. }
             | Self::NotAnalytic { .. }
-            | Self::NoVertex => ErrorKind::InvalidInput,
+            | Self::NoVertex
+            | Self::ChainNotConnected { .. } => ErrorKind::InvalidInput,
             Self::ParallelPlanes
             | Self::ParallelLines
             | Self::LineParallelToPlane
@@ -303,6 +312,10 @@ impl std::fmt::Display for DatumRefusal {
             Self::PastEnd { fraction } => write!(
                 f,
                 "the fraction {fraction} is outside 0 (the start) to 1 (the end)"
+            ),
+            Self::ChainNotConnected { after } => write!(
+                f,
+                "the curve {after} of the chain does not end where the next one starts"
             ),
         }
     }
@@ -682,6 +695,18 @@ pub fn plane_square_to_line(l: &Line, at: Point) -> Result<Plane> {
     })
 }
 
+/// The plane `base` moved along its normal to hold `p`, its frame kept: origin at the foot of
+/// `p` on the normal line through the base's origin, the base's normal and x.
+///
+/// # Errors
+/// [`Error::Argument`] for a number not finite.
+pub fn plane_through_point(base: &Plane, p: Point) -> Result<Plane> {
+    finite(&[base.origin, base.normal, base.x, p])?;
+    run("datum::plane_through_point", |_| {
+        Ok(oplane(kd::plane_through_point(&kplane(base)?, v(p))?))
+    })
+}
+
 /// A plane turned `angle` radians about an axis (right-hand rule).
 ///
 /// # Errors
@@ -824,6 +849,36 @@ pub fn point_along_curve(curve: &Curve, interval: [f64; 2], fraction: f64) -> Re
         let tol = kd::Tolerances::of_model(k);
         Ok(oalong(kd::curve::point_at_fraction(
             k, &c, interval, fraction, &tol,
+        )?))
+    })
+}
+
+/// The point a fraction of the way along a chain of curves, each over its interval (its own
+/// parameter), by arc length from the first's start: the piece's point, its unit tangent and
+/// the bound the kernel proves for the whole chain ([`kd::curve::point_at_fraction_of_chain`]).
+///
+/// # Errors
+/// [`DatumRefusal::PastEnd`] for a fraction outside 0 to 1, [`DatumRefusal::LengthBelowFloor`]
+/// for a bound past the tolerance, [`DatumRefusal::ChainNotConnected`] for curves not head to
+/// tail; [`Error::Argument`] for no curves, a curve the record refuses or a number not finite.
+pub fn point_along_curves(curves: &[(Curve, [f64; 2])], fraction: f64) -> Result<Along> {
+    finite_scalar(fraction)?;
+    if curves.is_empty() {
+        return Err(Error::Argument);
+    }
+    let mut converted = Vec::new();
+    for (curve, interval) in curves {
+        finite_scalar(interval[0])?;
+        finite_scalar(interval[1])?;
+        let c = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+        converted.push((c, *interval));
+    }
+    run("datum::point_along_curves", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        let pieces: Vec<(&solidcore::eval::Curve, [f64; 2])> =
+            converted.iter().map(|(c, i)| (c, *i)).collect();
+        Ok(oalong(kd::curve::point_at_fraction_of_chain(
+            k, &pieces, fraction, &tol,
         )?))
     })
 }

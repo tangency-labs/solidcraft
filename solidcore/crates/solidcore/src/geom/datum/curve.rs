@@ -8,6 +8,7 @@
 //! | [`line_of`]                      | (none)   |
 //! | [`circle_of`]                    | (none)   |
 //! | [`point_at_fraction`], [`Along`] | (none)   |
+//! | [`point_at_fraction_of_chain`]   | (none)   |
 //!
 //! Deviations: no upstream counterpart. No recursion.
 
@@ -231,6 +232,19 @@ pub fn point_at_fraction(
     fraction: f64,
     tol: &Tolerances,
 ) -> Result<Along> {
+    point_within(k, c, interval, fraction, tol.linear, tol)
+}
+
+/// [`point_at_fraction`] with the bound held within `budget`, the degeneracies decided by
+/// `tol` (a chain asks a piece for what its other terms leave of `tol.linear`).
+fn point_within(
+    k: &Kernel,
+    c: &Record,
+    interval: [f64; 2],
+    fraction: f64,
+    budget: f64,
+    tol: &Tolerances,
+) -> Result<Along> {
     if fraction.is_nan() {
         return Err(SolidError::invalid_input(
             OP,
@@ -274,7 +288,7 @@ pub fn point_at_fraction(
                 bound,
             })
         }
-        _ => along_by_arc_length(k, c, interval, fraction, tol),
+        _ => along_by_arc_length(k, c, interval, fraction, budget, tol),
     }
 }
 
@@ -285,15 +299,15 @@ fn along_by_arc_length(
     c: &Record,
     interval: [f64; 2],
     fraction: f64,
+    budget: f64,
     tol: &Tolerances,
 ) -> Result<Along> {
-    let budget = tol.linear;
     let e = from_parameters(k, c, interval)?;
     let whole = e
         .curve
         .length_reached(k, &e.interval, budget / LENGTH_SHARES)?
         .bracket;
-    if whole.upper <= budget {
+    if whole.upper <= tol.linear {
         return Err(refuse(DatumFailure::NoDirection));
     }
     // The target is `fraction` of the bracket's middle: within `fraction` of its half-width of
@@ -337,6 +351,156 @@ fn along_by_arc_length(
         tangent,
         bound,
     })
+}
+
+/// The point a fraction of the way along a chain of curves, each over its interval, by arc
+/// length from the first piece's start, with its unit tangent in the piece's direction and
+/// its bound.
+///
+/// The chain must run head to tail: each piece ends within `tol.linear` of where the next one
+/// starts (their evaluated ends), so the chain's length is the sum of its pieces' and it runs
+/// one way. A chain that does not is refused, naming the piece.
+///
+/// Each piece's length is bracketed by [`Curve::length_reached`], asked a width of
+/// `tol.linear / (LENGTH_SHARES n)` for n pieces and returned as narrow as its rounding lets
+/// it be (wider than asked where that floor is wider). The brackets are summed. The target,
+/// `fraction` of the total's middle, falls in the piece `i` where the cumulative middles pass
+/// it, at `t` past that piece's start. The point there is that piece's at `t / mid_i` (a line
+/// or a circle label in closed form), held within what is left of `tol.linear`. The bound
+/// adds:
+/// - the pieces before `i`, each its bracket's half-width (where the piece starts);
+/// - the target's slack, `fraction` of the total's half-width;
+/// - piece `i`'s half-width (`t / mid_i` of its exact length is within that of `t`);
+/// - the rounding of the sums, the target and the local fraction, `gamma(n + 6)` of the total;
+/// - the piece's own bound.
+///
+/// Where those leave nothing of the tolerance, the point is refused, not estimated.
+///
+/// # Errors
+///
+/// - `PastEnd { fraction }` for a fraction outside `[0, 1]`;
+/// - `ChainNotConnected { after }` where piece `after` does not end at piece `after + 1`'s start;
+/// - `LengthBelowFloor { asked: tol.linear, .. }` when the bound would pass `tol.linear`;
+/// - `NoDirection` for a chain of length within `tol.linear`;
+/// - `InvalidInput` for no pieces, a fraction that is NaN, or an interval not finite and
+///   increasing;
+/// - those of [`point_at_fraction`] and the length brackets.
+pub fn point_at_fraction_of_chain(
+    k: &Kernel,
+    pieces: &[(&Record, [f64; 2])],
+    fraction: f64,
+    tol: &Tolerances,
+) -> Result<Along> {
+    const OP: &str = "geom::datum::curve::point_at_fraction_of_chain";
+    if fraction.is_nan() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the fraction is not a number",
+        ));
+    }
+    if !(0.0..=1.0).contains(&fraction) {
+        return Err(refuse(DatumFailure::PastEnd { fraction }));
+    }
+    if pieces.is_empty() {
+        return Err(SolidError::invalid_input(OP, "a chain of no pieces"));
+    }
+    let budget = tol.linear;
+    let count = pieces.len();
+    // the count of pieces as a share of the bracket budget (exact for any count a chain holds)
+    #[allow(clippy::cast_precision_loss)]
+    let share = budget / (LENGTH_SHARES * count as f64);
+    let mut brackets = Vec::new();
+    let mut last_end: Option<Point3> = None;
+    for (j, (c, interval)) in pieces.iter().enumerate() {
+        let [lo, hi] = *interval;
+        if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "an interval not finite and increasing",
+            ));
+        }
+        let e = from_parameters(k, c, *interval)?;
+        let (first, last) = (
+            end_point(k, &e.curve, e.interval.min())?,
+            end_point(k, &e.curve, e.interval.max())?,
+        );
+        if let Some(previous) = last_end {
+            if (first - previous).length() > budget {
+                return Err(refuse(DatumFailure::ChainNotConnected {
+                    after: j.saturating_sub(1),
+                }));
+            }
+        }
+        last_end = Some(last);
+        brackets.push(e.curve.length_reached(k, &e.interval, share)?.bracket);
+    }
+    let (lower, upper) = brackets
+        .iter()
+        .fold((0.0, 0.0), |(l, u), b| (l + b.lower, u + b.upper));
+    if upper <= budget {
+        return Err(refuse(DatumFailure::NoDirection));
+    }
+    let target = fraction * 0.5 * (lower + upper);
+    let slack = fraction * 0.5 * (upper - lower);
+    // the n-term sums, the cumulative middles, the target and the local fraction: each a few
+    // rounded operations on lengths at most the total
+    let rounding = gamma(count.saturating_add(6)) * upper;
+    // the piece the target falls in: the first whose cumulative middle reaches it, else the
+    // last (a target past the cumulative middles, as at the fraction 1)
+    let mut before = 0.0;
+    let mut prior = 0.0;
+    let mut found = None;
+    for (j, ((c, interval), b)) in pieces.iter().zip(&brackets).enumerate() {
+        let (mid, half) = (b.mid(), 0.5 * (b.upper - b.lower));
+        found = Some((c, interval, mid, half));
+        if target <= before + mid || j + 1 == count {
+            break;
+        }
+        before += mid;
+        prior += half;
+    }
+    let Some((c, interval, mid, half)) = found else {
+        return Err(SolidError::invalid_input(OP, "a chain of no pieces"));
+    };
+    let t = (target - before).max(0.0).min(mid);
+    let local = if mid > 0.0 { t / mid } else { 0.0 };
+    let carried = prior + slack + half + rounding;
+    let left = budget - carried;
+    if left <= 0.0 {
+        return Err(refuse(DatumFailure::LengthBelowFloor {
+            asked: budget,
+            floor: carried,
+        }));
+    }
+    // the piece's floor is reported as the chain's: what it carries added, asked the caller's
+    // tolerance
+    let along =
+        point_within(k, c, *interval, local, left, tol).map_err(|e| match e.datum_failure() {
+            Some(&DatumFailure::LengthBelowFloor { floor, .. }) => {
+                refuse(DatumFailure::LengthBelowFloor {
+                    asked: budget,
+                    floor: carried + floor,
+                })
+            }
+            _ => e,
+        })?;
+    let bound = carried + along.bound;
+    if bound > budget {
+        return Err(refuse(DatumFailure::LengthBelowFloor {
+            asked: budget,
+            floor: bound,
+        }));
+    }
+    Ok(Along { bound, ..along })
+}
+
+/// The point of an evaluated curve at parameter `t`.
+fn end_point(k: &Kernel, c: &crate::curve::curve::Curve, t: f64) -> Result<Point3> {
+    let samples = c.evaluate(k, t, 0, false, false)?;
+    samples
+        .first()
+        .copied()
+        .ok_or_else(|| SolidError::invalid_input(OP, "the evaluation gave no point"))
 }
 
 #[cfg(test)]

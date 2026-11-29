@@ -615,3 +615,49 @@ fn a_point_along_a_box_edge_is_a_quarter_along() {
         Err(Error::Datum(DatumRefusal::PastEnd { fraction: 1.5 }))
     );
 }
+
+#[test]
+fn a_point_along_a_line_and_an_arc_is_on_the_arc_past_the_line() {
+    // a line of 10 along X, then the quarter arc of radius 10 about (10,10,0) from (10,0,0) to
+    // (20,10,0): half way round the arc is 10 + 5 pi / 2 along, at (10 + 5 sqrt2, 10 - 5 sqrt2)
+    let line = Curve::Line {
+        start: ORIGIN,
+        end: [10.0, 0.0, 0.0],
+    };
+    let arc = Curve::Circle {
+        frame: Frame {
+            origin: [10.0, 10.0, 0.0],
+            x_axis: X,
+            y_axis: Y,
+        },
+        radius: 10.0,
+    };
+    let total = 10.0 + 5.0 * std::f64::consts::PI;
+    let chain = [(line, [0.0, 1.0]), (arc, [-FRAC_PI_2, 0.0])];
+    let a = point_along_curves(&chain, (10.0 + 2.5 * std::f64::consts::PI) / total).unwrap();
+    let s = 5.0 * 2f64.sqrt();
+    assert_close(a.point, [10.0 + s, 10.0 - s, 0.0], a.bound);
+    assert_eq!(
+        point_along_curves(&chain, 1.5),
+        Err(Error::Datum(DatumRefusal::PastEnd { fraction: 1.5 }))
+    );
+    assert_eq!(point_along_curves(&[], 0.5), Err(Error::Argument));
+}
+
+#[test]
+fn a_plane_through_a_point_keeps_its_frame() {
+    // a tilted base: normal (0, 0.6, 0.8), x along X, origin (1,2,3); through (4,5,6) the
+    // origin moves 0.6 * 3 + 0.8 * 3 = 4.2 along the normal, to (1, 4.52, 6.36)
+    let base = plane([1.0, 2.0, 3.0], [0.0, 0.6, 0.8], X);
+    let p = plane_through_point(&base, [4.0, 5.0, 6.0]).unwrap();
+    // the kernel unitises the normal (a few rounded operations of it), then a dot, a product
+    // and a sum on coordinates up to 6
+    let gamma = solidcore::nurbs::math::gamma;
+    assert_close(p.normal, [0.0, 0.6, 0.8], gamma(4));
+    assert_close(p.origin, [1.0, 4.52, 6.36], gamma(12) * 6.0);
+    assert_eq!(p.x, X);
+    assert_eq!(
+        plane_through_point(&base, [f64::NAN, 0.0, 0.0]),
+        Err(Error::Argument)
+    );
+}
