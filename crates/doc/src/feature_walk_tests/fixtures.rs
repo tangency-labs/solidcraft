@@ -36,6 +36,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ),
         ("frame_member_turn", json!({"type":"frame_member_turn","member":{"feature":7,"line":"l1"},"angle":"turn.angle"})),
         (
+            "form",
+            json!({"type":"form","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "cage":{"points":[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],"faces":[[0,1,2,3]]},
+                "parameters":{"kind":"face","dimensions":[10,10,10],"segments":[1,1,1]}},"tolerance":"form.tolerance","targets":["B"]}),
+        ),
+        (
             "dogbone",
             json!({"type": "dogbone", "edges": [o], "faces": [o], "diameter": "dogbone.diameter", "style": "minimal", "gap": "dogbone.gap",
                 "max_angle": "dogbone.max_angle", "along": [0, 0, 1]}),
@@ -443,6 +450,7 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "scale" => json!({"origin": p(8.0)}),
         "transform_face" => json!({"origin": p(8.0)}),
         "move" => json!({"rotate_axis": [0.0, 1.0, 0.0]}),
+        "split_face" => json!({"wires": ["w1"], "direction": [0.0, 0.6, 0.8]}),
         "unstitch" | "reverse_normal" => json!({"faces": [p(10.0)]}),
         _ => json!({}),
     };
