@@ -1575,6 +1575,15 @@ pub enum FeatureKind {
         /// has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         face_as_drawn: bool,
+        /// A Thread of a design saved before threads saved their series, with no form and a
+        /// designation that is a text parameter or expression, takes its series on each rebuild
+        /// from the words its designation comes to then, as the last release read its thread from
+        /// them ([`crate::thread_forms::formless_series`]: never a Unified one), until it is edited
+        /// (`eval_thread.rs`); `series` is only where it starts. Only the format note sets it
+        /// (`format/pending/thread-series.rs`); an edit saves the series the thread is built in and
+        /// drops it, and a thread made now never has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        series_from_designation: bool,
         /// Other cylindrical faces threaded with the same options, in selection order.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         additional_faces: Vec<FacePick>,

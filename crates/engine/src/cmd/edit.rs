@@ -1866,6 +1866,21 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *face_as_drawn = false;
     }
+    // A Thread of an older design that takes its series from its designation's words
+    // (`series_from_designation`) does so until it is edited: an edit that changes it saves the
+    // series it is built in, that of the words its designation comes to now (or the series the edit
+    // names), and drops the mark, as `timeline.redefine` does. No edit sets the mark.
+    let took_series = matches!(f.kind, FeatureKind::Thread { series_from_designation: true, .. }) && !sets_path(set, "series");
+    if nf.kind != f.kind
+        && let FeatureKind::Thread { series_from_designation, series, designation, .. } = &mut nf.kind
+    {
+        if took_series {
+            let vals = s.doc.param_values().0;
+            let words = designation.as_deref().map(|text| s.doc.eval_thread_designation(text, &vals));
+            *series = solidcraft_doc::thread_forms::formless_series(words.as_deref());
+        }
+        *series_from_designation = false;
+    }
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -3411,6 +3426,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // A thread saved before holes were sized by their nominal diameter keeps the size it had
     // when it is edited without naming one. Its face kept as drawn (`face_as_drawn`, a Thread's
     // or a tapped Hole's) is not carried over: the edited thread sets its face to the thread's size.
+    // Nor is a Thread's series taken from its designation's words (`series_from_designation`): the
+    // edited thread saves the series `solid.thread` gives it.
     if let FeatureKind::Thread { old_auto_size: true, .. } = &old.kind
         && cid == "solid.thread"
         && let Some(parameters) = params.as_object_mut()

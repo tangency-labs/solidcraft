@@ -32,20 +32,36 @@
 //! `unified` with `1/4-28 UNF`: UNF), else the form's own (`metric`: ISO metric coarse, `unified`:
 //! UNC, `trapezoidal`, `acme`, `buttress`: the metric buttress, `buttress_asme`: the inch buttress,
 //! `square`, `bspp`: G, `rp` and `bspt`: R, Rp and Rc, `npt`), so an automatic size is picked from
-//! that series' catalogue sizes. A designation that is a text expression is read as the words it
-//! comes to from the design's text parameters as saved (`Size`, with `Size` at `Tr20x4`:
-//! trapezoidal), as the last release read the thread from those words on each rebuild; one that
-//! shows a number parameter, whose value only the evaluation has, names no series here. A Thread
-//! with no form takes the series its designation names, else ISO metric coarse, but never a Unified
-//! one: an older release refused an inch callout with no form as metric (v69's
-//! `unified-thread-form`), and opening the design does not opt it in, so it stays ISO metric coarse
-//! and is refused as before until it is made again or edited, which saves its series. A Unified
-//! callout keeps its class in its designation (`1/4-20 UNC-2A`), which the service reads as the
-//! class. A cosmetic thread record's `form` is read the same way, and a class its designation
-//! writes is set apart in its `class`, as a record made now has it. The old forms' names and the
-//! series each held, and the Unified series the last release refused with no form, are this step's
-//! own copy, as history: the last release's forms, which nothing else reads now (a thread now is
-//! its series, and the thread service's family groups the series).
+//! that series' catalogue sizes. A Thread with no form takes the series its designation names,
+//! else ISO metric coarse, but never a Unified one (`crate::thread_forms::formless_series`): an
+//! older release refused an inch callout with no form as metric (v69's `unified-thread-form`), and
+//! opening the design does not opt it in, so it stays ISO metric coarse and is refused as before
+//! until it is made again or edited, which saves its series. A designation that is a text
+//! parameter or expression is read as the words it comes to from the design's text parameters as
+//! saved (`Size`, with `Size` at `Tr20x4`: trapezoidal; one that shows a number parameter, whose
+//! value only the evaluation has, names no series here), and such a Thread goes on taking its
+//! series from its words as they come to on each rebuild (below). A Unified callout keeps its class
+//! in its designation (`1/4-20 UNC-2A`), which the service reads as the class. A cosmetic thread
+//! record's `form` is read the same way, and a class its designation writes is set apart in its
+//! `class`, as a record made now has it. The old forms' names and the series each held are this
+//! step's own copy, as history: the last release's forms, which nothing else reads now (a thread
+//! now is its series, and the thread service's family groups the series). The Unified series the
+//! last release refused with no form, and its reading of a formless designation, are history in
+//! `crate::thread_forms` (`UNIFIED_FORM_SERIES`, `formless_series`), which a marked Thread's
+//! evaluation reads too.
+//!
+//! The last release worked a formless Thread's thread out on each rebuild from the words its
+//! designation came to then, so one whose designation is a text parameter or expression followed
+//! its parameters (`'Tr' + number(Lead) + 'x4'` with the number parameter `Lead` at 20: Tr20x4;
+//! `Size` changed from `Tr20x4` to `M20`: M20). `step` sets `series_from_designation` on each Thread
+//! saved with no form whose designation is no size the thread service reads, and such a Thread
+//! takes its series on each rebuild from the words its designation comes to then, by the same rule
+//! (`formless_series`: never a Unified one), its saved `series` only where it starts, until it is
+//! edited, which saves the series it is built in then and drops the mark. A Thread with a form or
+//! with a size as its designation has no mark, nor has a tapped Hole, whose thread is always of its
+//! designation's own series; a design made now never carries it. The last release keeps the mark as
+//! a field it doesn't know and works the thread out from its designation's words on each rebuild, as
+//! it always did.
 //!
 //! The last release opens a design with this change with a warning about the newer format number
 //! and keeps what it can't read (`crates/doc/src/newer_file.rs`): it reads a Thread's designation
@@ -58,11 +74,7 @@ use serde_json::{Map, Value};
 
 use crate::DocError;
 use crate::text_params::Show;
-use crate::thread_forms::{ThreadItem, default_series, is_default_series, read_thread, series_key, series_of};
-
-/// The series the last release's `unified` thread form held, its own first (UNC, UNF, UNEF, UN and
-/// UNS): history, as that release read them; a Thread saved with no form never opens into one.
-const UNIFIED_FORM: &[ThreadItem] = &[ThreadItem::Unc, ThreadItem::Unf, ThreadItem::Unef, ThreadItem::UnConstantPitch, ThreadItem::Uns];
+use crate::thread_forms::{ThreadItem, UNIFIED_FORM_SERIES, default_series, formless_series, is_default_series, read_thread, series_key, series_of};
 
 /// The series an old thread form's name meant, by the last release's forms (history): the series
 /// of the designation's thread when the form held it (`metric` with `M10x1`: ISO metric fine;
@@ -74,7 +86,7 @@ fn series_of_form(form: &str, designation: Option<&str>) -> Option<ThreadItem> {
     use ThreadItem as I;
     let members: &[ThreadItem] = match form.trim().to_ascii_lowercase().as_str() {
         "metric" => &[I::IsoMetricCoarse, I::IsoMetricFine],
-        "unified" => UNIFIED_FORM,
+        "unified" => UNIFIED_FORM_SERIES,
         "trapezoidal" => &[I::Trapezoidal],
         "acme" => &[I::Acme],
         "buttress" => &[I::ButtressMetric],
@@ -97,7 +109,11 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
     for feature in features.iter_mut() {
         let Some(f) = feature.as_object_mut() else { continue };
         if f.get("type").and_then(Value::as_str) == Some("thread") {
+            let from_designation = takes_series_from_designation(f);
             read_series(f, false, &texts)?;
+            if from_designation {
+                f.insert("series_from_designation".into(), Value::Bool(true));
+            }
         }
         if modelled_thread(f) {
             f.insert("face_as_drawn".into(), Value::Bool(true));
@@ -123,6 +139,16 @@ fn modelled_thread(f: &Map<String, Value>) -> bool {
         Some("hole") => modeled && f.get("thread").and_then(Value::as_str).is_some(),
         _ => false,
     }
+}
+
+/// Whether Thread `f` of an older design takes its series from its designation on each rebuild, as
+/// the last release worked its thread out: one saved with no form whose designation is no size the
+/// thread service reads, a text parameter or expression (`Size`, `'Tr' + number(Lead) + 'x4'`),
+/// whose words follow the parameters and may show a number parameter's value, which only the
+/// evaluation has.
+fn takes_series_from_designation(f: &Map<String, Value>) -> bool {
+    matches!(f.get("form"), None | Some(Value::Null))
+        && f.get("designation").and_then(Value::as_str).is_some_and(|d| !d.trim().is_empty() && read_thread(d).is_err())
 }
 
 /// The design's text parameters, by name (`text_params`: `name` and `text`), which a Thread's
@@ -172,10 +198,11 @@ fn read_series(thread: &mut Map<String, Value>, record: bool, texts: &BTreeMap<S
     let series = match form.as_deref() {
         Some(form) => series_of_form(form, words.as_deref())
             .ok_or_else(|| DocError::Invalid(format!("unknown thread form `{}`", form.chars().take(64).collect::<String>())))?,
-        // A Thread saved with no form keeps the reading the last release gave it: its designation's
-        // series, but never a Unified one, which it refused as metric and opening must not opt into.
-        // A record, a thread made before, keeps its designation's series.
-        None => words.as_deref().and_then(series_of).filter(|item| record || !UNIFIED_FORM.contains(item)).unwrap_or_else(default_series),
+        // A record, a thread made before, keeps its designation's series. A Thread saved with no
+        // form keeps the reading the last release gave it: its designation's series, but never a
+        // Unified one, which it refused as metric and opening must not opt into.
+        None if record => words.as_deref().and_then(series_of).unwrap_or_else(default_series),
+        None => formless_series(words.as_deref()),
     };
     if record
         && let Some(read) = designation.as_deref().and_then(|d| read_thread(d).ok())
@@ -392,5 +419,57 @@ mod tests {
         assert!((thread.major_diameter - 20.0).abs() < 1e-9 && (thread.pitch - 4.0).abs() < 1e-9, "{thread:?}");
         let again: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
         assert_eq!((&again["features"][1]["designation"], &again["features"][1]["series"]), (&json!("Size"), &json!("trapezoidal")));
+    }
+
+    /// An older design's Thread saved with no form whose designation is a text parameter or
+    /// expression takes its series from it on each rebuild, as the last release worked its thread
+    /// out: the step marks each such Thread `series_from_designation`, one that shows a number
+    /// parameter too (it starts in ISO metric coarse, its words being the evaluation's), and nothing
+    /// else (a size, a blank designation or none, a Thread with a form, a tapped hole's expression,
+    /// a linked Import's thread record, another feature). A design this build saves names the
+    /// change, so the step never runs on it: read back, its Thread carries no mark, and the same
+    /// design as the last release saved it, with no series, is marked.
+    #[test]
+    fn only_an_older_designs_formless_designation_expressions_take_their_series_from_them() {
+        let mut v = json!({
+            "text_params": [{"name": "Size", "text": "Tr20x4"}],
+            "features": [
+                {"type": "thread", "designation": "Size"},
+                {"type": "thread", "designation": "'Tr' + number(Lead) + 'x4'"},
+                {"type": "thread", "form": null, "designation": "Size"},
+                {"type": "thread", "designation": "Tr20x4"},
+                {"type": "thread", "designation": " "},
+                {"type": "thread"},
+                {"type": "thread", "form": "trapezoidal", "designation": "Size"},
+                {"type": "hole", "thread": "Size"},
+                {"type": "import", "link_threads": [[{"designation": "M8", "form": "metric"}]]},
+                {"type": "extrude", "designation": "Size"}
+            ]
+        });
+        super::step(&mut v).unwrap();
+        let features = v["features"].as_array().unwrap();
+        let marked: Vec<bool> = features.iter().map(|f| f.get("series_from_designation") == Some(&json!(true))).collect();
+        assert_eq!(marked, [true, true, true, false, false, false, false, false, false, false]);
+        assert!(features[8]["link_threads"][0][0].get("series_from_designation").is_none());
+        // Where each marked Thread starts: the series of its words from the text parameters as saved.
+        let series: Vec<Option<&str>> = features[..3].iter().map(|f| f.get("series").and_then(|s| s.as_str())).collect();
+        assert_eq!(series, [Some("trapezoidal"), None, Some("trapezoidal")]);
+        // A Thread threaded `Size`, in a design as this build saves it.
+        let mut saved: serde_json::Value = serde_json::from_str(&crate::Document::default().to_json()).unwrap();
+        saved["text_params"] = json!([{"name": "Size", "text": "Tr20x4"}]);
+        saved["features"] = json!([
+            {"id": 1, "name": "Thread1", "type": "thread", "face": [10, 0, 15], "designation": "Size", "series": "trapezoidal"}
+        ]);
+        saved["next_id"] = json!(2);
+        let takes = |text: &str| {
+            let doc = crate::Document::from_json(text).unwrap();
+            doc.features.iter().map(|f| matches!(f.kind, crate::FeatureKind::Thread { series_from_designation: true, .. })).collect::<Vec<bool>>()
+        };
+        assert_eq!(takes(&saved.to_string()), [false]);
+        // The same design as the last release, format 75, saved it: no change named, and no series.
+        saved["format"] = json!(crate::format::format_string(75));
+        saved.as_object_mut().unwrap().remove("format_pending");
+        saved["features"][0].as_object_mut().unwrap().remove("series");
+        assert_eq!(takes(&saved.to_string()), [true]);
     }
 }

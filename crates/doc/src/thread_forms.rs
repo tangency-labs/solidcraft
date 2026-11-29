@@ -7,8 +7,9 @@
 //! tapped hole accepts ([`ScrewThread::drill_range`]), how a designation is spelled and what a
 //! groove is at a radius. This module reads a designation through it ([`read_thread`],
 //! [`tapped_thread`]) and words its refusals, lists the series and their sizes ([`thread_series`],
-//! [`series_sizes`]), and holds a thread's options (hand, tip, the buttress's steep flank).
-//! docs/threads.md.
+//! [`series_sizes`]), and holds a thread's options (hand, tip, the buttress's steep flank). It
+//! keeps one rule of the last release, as history: the series a Thread saved with no form was read
+//! in ([`formless_series`]). docs/threads.md.
 //!
 //! The catalogue's last series, Custom, is a thread off the standards' lists: its designation
 //! names its diameter, pitch and profile (`Custom 10x1.5x60`, `Custom Tr20x2.5`, [`custom_designation`]), and the
@@ -181,6 +182,21 @@ pub fn series_from_name(name: &str) -> Option<ThreadItem> {
 /// The series of the thread a designation names, as the service reads it. None where it reads none.
 pub fn series_of(designation: &str) -> Option<ThreadItem> {
     read_thread(designation).ok().map(|t| t.series)
+}
+
+/// The series the last release's `unified` thread form held, its own first (UNC, UNF, UNEF, UN and
+/// UNS): history, as that release read them. It refused a Thread saved with no form whose
+/// designation named one of them, as metric ([`formless_series`]).
+pub const UNIFIED_FORM_SERIES: &[ThreadItem] = &[ThreadItem::Unc, ThreadItem::Unf, ThreadItem::Unef, ThreadItem::UnConstantPitch, ThreadItem::Uns];
+
+/// The series the last release read a Thread saved with no form in, from the `words` its
+/// designation came to: the series of the thread they name, but never a Unified one
+/// ([`UNIFIED_FORM_SERIES`]), which it refused as metric; else ISO metric coarse. History, as that
+/// release read them: the series an older design's formless Thread opens in, and, while its
+/// designation is a text parameter or expression, the one it is built in on each rebuild, from the
+/// words that designation comes to then (a Thread's `series_from_designation`).
+pub fn formless_series(words: Option<&str>) -> ThreadItem {
+    words.and_then(series_of).filter(|item| !UNIFIED_FORM_SERIES.contains(item)).unwrap_or_else(default_series)
 }
 
 /// A thread as the thread service reads its designation: what every thread tool works from (a

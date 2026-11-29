@@ -476,6 +476,38 @@ fn a_saved_thread_reopens_with_every_option() {
     }
 }
 
+/// A Thread of an older design that takes its series from its designation's words reopens in the
+/// series it is built in now: threaded `Size` with no form, it opened trapezoidal with Size at
+/// Tr20x4, and with Size changed to M20 it is the ISO metric coarse M20, which the Series row shows,
+/// so OK without changes keeps that thread, saving its series and dropping the mark.
+#[test]
+fn an_older_designs_thread_reopens_in_the_series_its_designation_comes_to() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"Size","expression":"Tr20x4","unit":"text"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius":10,"height":30})).unwrap();
+    let id = h.app.run("solid.thread", json!({"face":[10,0,15],"designation":"Size"})).unwrap()["feature"].as_u64().unwrap();
+    // What the last release, format 75, wrote: no pending changes, and no series.
+    let mut old: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+    old["format"] = json!("solidcraft/75");
+    old.as_object_mut().unwrap().remove("format_pending");
+    for f in old["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["type"] == "thread") {
+        f.as_object_mut().unwrap().remove("series");
+    }
+    *h.app = crate::SolveApp::new(Session::new(Document::from_json(&old.to_string()).unwrap()), crate::Services::default());
+    h.app.run("parameters.change", json!({"name":"Size","expression":"M20"})).unwrap();
+    let m20 = |h: &Harness| {
+        let state = h.app.session.model.state();
+        state.threads.iter().any(|t| t.feature == id && t.series == ThreadItem::IsoMetricCoarse && (t.major_diameter - 20.0).abs() < 1e-9)
+    };
+    assert!(m20(&h), "{:?}", h.app.session.model.state().threads);
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(matches!(&d.kind, Kind::Thread { designation, options, .. } if designation == "Size" && options.series == ThreadItem::IsoMetricCoarse));
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    let FeatureKind::Thread { series, series_from_designation, .. } = &h.app.session.doc.feature(id).unwrap().kind else { panic!("Thread") };
+    assert_eq!((*series, *series_from_designation), (ThreadItem::IsoMetricCoarse, false));
+    assert!(m20(&h), "{:?}", h.app.session.model.state().threads);
+}
+
 /// Four separate cylindrical faces on an extruded boss and its circular-pattern copies.
 fn patterned_shafts() -> (Harness, Vec<Sel>) {
     let mut h = Harness::new();

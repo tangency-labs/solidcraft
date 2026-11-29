@@ -6483,6 +6483,9 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         // Never given: a thread made or redefined now sets its face to the thread's size. Only the
         // format note keeps an older design's modelled thread's face as drawn.
         face_as_drawn: false,
+        // Never given either: a thread made or redefined now saves its series. Only the format note
+        // has an older design's Thread take its series from its designation's words.
+        series_from_designation: false,
         additional_faces: additional_faces.iter().copied().map(FacePick).collect(),
         target_bodies,
         single_face_selection,

@@ -69,6 +69,15 @@ such as `"M8x1"` keeps its existing meaning. An unknown evaluated size is refuse
 the evaluated text in the existing error message. The cylindrical face must still fit
 the selected size.
 
+A Thread of a design saved before threads saved their series, with no form and a designation
+that is a text parameter or expression, is marked `series_from_designation` as it opens
+(`crates/doc/src/format/pending/thread-series.rs`) and, as the last release did, takes its
+series on each rebuild from the size its designation comes to then:
+`'Tr' + number(Lead) + 'x4'` with `Lead` at 20 is trapezoidal, and `Size` changed from
+`Tr20x4` to `M20` builds M20. It never takes a Unified series that way, so an inch callout
+with no form is refused as metric, as before. Editing such a thread saves the series it is
+built in and drops the mark; a thread made now never has it.
+
 Tapped holes accept the same text expressions in their `thread` field. Their thread
 designation always follows the evaluated size when parameters or configurations change.
 The bore follows it only when neither `diameter` nor `clearance` was given.

@@ -4095,6 +4095,86 @@ fn an_older_designs_modelled_threads_keep_their_faces_as_drawn_until_edited() {
     assert!((across_crests(&reopened, "Blk") - (12.0 - 1.082532 * 1.75)).abs() < 1e-6, "{}", across_crests(&reopened, "Blk"));
 }
 
+/// A Thread of a design saved before threads saved their series, with no form and a designation that
+/// is a text parameter or expression, takes its series on each rebuild from the words its designation
+/// comes to then, as the last release worked its thread out: `'Tr' + number(Lead) + 'x4'` with the
+/// number parameter Lead at 20 is Tr20x4, trapezoidal, 20 mm across with a 4 mm pitch; `Size` at
+/// Tr20x4 is trapezoidal, and with Size changed to M20 it is ISO metric coarse M20 (ISO 261's
+/// 2.5 mm pitch); an inch callout is refused as metric, as before. Edited, a Thread saves the series
+/// it is built in and loses its mark (the Tr20x4 made left-handed is saved trapezoidal, the M20 made
+/// again ISO metric coarse, so with Size back at Tr20x4 it is refused as a thread made now is). A
+/// Thread left as it was keeps its mark, and a design made now carries none.
+#[test]
+fn an_older_designs_designation_expressions_take_their_series_on_each_rebuild_until_edited() {
+    use solidcraft_doc::thread_forms::ThreadItem;
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Lead", "expression": "20", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "Size", "expression": "Tr20x4", "unit": "text"}));
+    run(&mut s, "parameters.add", json!({"name": "InchSize", "expression": "1/4-20 UNC", "unit": "text"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [40, 0, 0], "radius": 10, "height": 30, "body_name": "B", "operation": "new"}));
+    run(&mut s, "solid.cylinder", json!({"base": [80, 0, 0], "radius": 3.175, "height": 10, "body_name": "C", "operation": "new"}));
+    let lead = run(&mut s, "solid.thread", json!({"face": [10, 0, 15], "designation": "'Tr' + number(Lead) + 'x4'"}))["feature"].as_u64().unwrap();
+    let size = run(&mut s, "solid.thread", json!({"face": [50, 0, 15], "designation": "Size"}))["feature"].as_u64().unwrap();
+    let inch = run(&mut s, "solid.thread", json!({"face": [83.175, 0, 5], "designation": "InchSize"}))["feature"].as_u64().unwrap();
+    assert!(!s.doc.to_json().contains("series_from_designation"), "a design made now carries no mark");
+    // What the last release, format 75, wrote: no pending changes, and a Thread with no form names no
+    // series.
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!("solidcraft/75");
+    old.as_object_mut().unwrap().remove("format_pending");
+    for f in old["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["type"] == "thread") {
+        f.as_object_mut().unwrap().remove("series");
+    }
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let takes = |s: &Session, id: u64| {
+        matches!(s.doc.feature(id).map(|f| &f.kind), Some(solidcraft_doc::FeatureKind::Thread { series_from_designation: true, .. }))
+    };
+    let built = |s: &Session, id: u64| s.model.state().threads.iter().find(|t| t.feature == id).map(|t| (t.series, t.major_diameter, t.pitch));
+    let is = |got: Option<(ThreadItem, f64, f64)>, series: ThreadItem, major: f64, pitch: f64| matches!(got, Some((was, d, p)) if was == series && (d - major).abs() < 1e-9 && (p - pitch).abs() < 1e-9);
+    let error = |s: &Session, id: u64| s.model.result(id).and_then(|r| r.error.clone());
+    assert!(takes(&reopened, lead) && takes(&reopened, size) && takes(&reopened, inch));
+    assert_eq!((error(&reopened, lead), error(&reopened, size)), (None, None));
+    let (tr, sized) = (built(&reopened, lead), built(&reopened, size));
+    assert!(is(tr, ThreadItem::Trapezoidal, 20.0, 4.0), "{tr:?}");
+    assert!(is(sized, ThreadItem::Trapezoidal, 20.0, 4.0), "{sized:?}");
+    let refused = error(&reopened, inch).unwrap_or_default();
+    assert!(refused.contains("not metric"), "an inch callout with no form is refused as metric: {refused}");
+    // Size changed: the Thread follows it, and keeps its mark.
+    run(&mut reopened, "parameters.change", json!({"name": "Size", "expression": "M20"}));
+    let m20 = built(&reopened, size);
+    assert!(is(m20, ThreadItem::IsoMetricCoarse, 20.0, 2.5), "{m20:?} {:?}", error(&reopened, size));
+    assert!(takes(&reopened, size), "a parameter change is no edit of the thread");
+    // Edited, each saves the series it is built in and loses its mark.
+    run(&mut reopened, "timeline.edit", json!({"feature": lead, "set": {"hand": "left"}}));
+    let made_again = json!({"feature": size, "command": "solid.thread", "params": {"face": [50, 0, 15], "designation": "Size"}});
+    run(&mut reopened, "timeline.redefine", made_again);
+    assert!(!takes(&reopened, lead) && !takes(&reopened, size) && takes(&reopened, inch));
+    let tr = built(&reopened, lead);
+    assert!(is(tr, ThreadItem::Trapezoidal, 20.0, 4.0), "{tr:?} {:?}", error(&reopened, lead));
+    let m20 = built(&reopened, size);
+    assert!(is(m20, ThreadItem::IsoMetricCoarse, 20.0, 2.5), "{m20:?} {:?}", error(&reopened, size));
+    let saved: Value = serde_json::from_str(&reopened.doc.to_json()).unwrap();
+    let field = |id: u64, key: &str| {
+        let feature = saved["features"].as_array().unwrap().iter().find(|f| f["id"].as_u64() == Some(id)).cloned();
+        feature.and_then(|f| f.get(key).cloned())
+    };
+    assert_eq!(field(lead, "series"), Some(json!("trapezoidal")));
+    assert_eq!(field(size, "series"), None, "ISO metric coarse, the default, is left out");
+    let marked: Vec<u64> = saved["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f.get("series_from_designation") == Some(&json!(true)))
+        .filter_map(|f| f["id"].as_u64())
+        .collect();
+    assert_eq!(marked, [inch]);
+    // The edited M20 thread's series is checked as a thread made now is.
+    run(&mut reopened, "parameters.change", json!({"name": "Size", "expression": "Tr20x4"}));
+    let refused = error(&reopened, size).unwrap_or_default();
+    assert!(refused.contains("Tr20x4") && built(&reopened, size).is_none(), "{refused}");
+}
+
 /// A cosmetic thread's chamfered ends are cut as a modelled thread's are, the thread itself only
 /// listed: on a d10 x 20 shaft an M10 with `tip: both` loses the ISO 4753 ring at each free end, the
 /// material outside a 45 degree cone down to the root diameter d3 = d - 17H/12 (ISO 724, H = √3/2

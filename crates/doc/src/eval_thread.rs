@@ -3,7 +3,10 @@
 //! designation ([`crate::thread_forms`]): its size, sides, classes, drill and groove. A modelled
 //! thread first sets its face to the thread's own size ([`sized_face`]), then cuts its groove. A
 //! modelled thread of a design saved before then keeps its face as drawn, cut as it was made, until
-//! it is edited ([`ThreadAsk::face_as_drawn`], [`narrowed_bore`]).
+//! it is edited ([`ThreadAsk::face_as_drawn`], [`narrowed_bore`]). A Thread of a design saved before
+//! threads saved their series, whose designation is a text parameter or expression, takes its series
+//! from the words that designation comes to on each rebuild until it is edited (its
+//! `series_from_designation`, [`crate::thread_forms::formless_series`]).
 
 use super::*;
 use crate::thread_forms::{self as forms, ScrewThread, SteepFlank, ThreadGroove, ThreadGroup, ThreadHand, ThreadItem, ThreadTip};
@@ -1116,6 +1119,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         steep_flank,
         old_auto_size,
         face_as_drawn,
+        series_from_designation,
         additional_faces,
         target_bodies: _,
         single_face_selection: _,
@@ -1144,10 +1148,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         (None, None) => Extent::Full,
     };
     // The thread is its series and its designation as the thread service reads it: the size a
-    // text parameter or expression comes to now, evaluated.
+    // text parameter or expression comes to now, evaluated. A Thread of an older design that takes
+    // its series from its designation (`series_from_designation`) is of the series of that size, as
+    // the last release read its thread from it on each rebuild, never a Unified one.
     let designation = designation.as_deref().map(|text| doc.eval_thread_designation(text, vals));
+    let series = if *series_from_designation { forms::formless_series(designation.as_deref()) } else { *series };
     let ask = ThreadAsk {
-        series: Some(*series),
+        series: Some(series),
         designation: designation.as_deref(),
         class: class.as_deref(),
         hand: *hand,

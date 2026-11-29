@@ -1551,6 +1551,8 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         // Not a dialog option either, and dropped by the edit: the edited thread is made at the
         // thread's size.
         face_as_drawn: _,
+        // Dropped by the edit too, which saves the series the Series row shows.
+        series_from_designation,
         additional_faces,
         target_bodies,
         single_face_selection,
@@ -1562,8 +1564,15 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
     if *modeled {
         d.extra.insert("modeled".into(), json!(true));
     }
+    // A Thread of an older design that takes its series from its designation's words shows the
+    // series it is built in now, that of the words its designation comes to, so OK keeps the thread.
+    let series = if *series_from_designation {
+        threads::formless_series(designation.as_deref().map(|text| evaluated_designation(&s.doc, text)).as_deref())
+    } else {
+        *series
+    };
     let options = Options {
-        series: *series,
+        series,
         class: class.clone(),
         saved_class: class.is_some(),
         hand: *hand,
@@ -1583,7 +1592,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         chamfer_depth: chamfer_depth.as_ref().map(expr).unwrap_or_default(),
         steep_flank: *steep_flank,
         // A custom thread's rows, read from its designation.
-        custom: designation.as_deref().filter(|_| threads::is_custom(*series)).and_then(CustomRows::of),
+        custom: designation.as_deref().filter(|_| threads::is_custom(series)).and_then(CustomRows::of),
     };
     let refill = |slot: usize, saved| {
         let target = kind.thread_target_body(slot);
