@@ -38,8 +38,8 @@ use solidcore::surface::procedural_sweep::{ProceduralSweep, MAX_HALF_ANGLE};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::sweep::screw::MAX_STATIONS;
 use solidcore::sweep::screw::{
-    screw_sweep, screw_sweep_body, screw_sweep_radial, screw_sweep_radial_body, screw_sweep_with,
-    Walls,
+    screw_sweep, screw_sweep_body, screw_sweep_radial, screw_sweep_radial_body, screw_sweep_walls,
+    screw_sweep_with, Walls,
 };
 use solidcore::topology::brep::{p1, p2};
 use solidcore::topology::{edgeuse, face};
@@ -48,7 +48,7 @@ use solidcore::{Brep, Kernel};
 
 use solidcore::math::det;
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 const O: Point3 = Point3::new(0.0, 0.0, 0.0);
 const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
@@ -366,6 +366,39 @@ fn issue_22577_a_thread_of_202_turns_builds() {
         (v - expected).abs() <= bound,
         "volume {v}, expected {expected} within {bound}"
     );
+}
+
+/// #22577: a 446 mm lead screw thread of 281 turns at pitch 1.5875 (tolerance 1e-4 of pitch)
+/// decides positive volume through the certified enclosure (`volume_sign`), holding Pappus's
+/// volume within the wall tolerance bound.
+#[test]
+fn issue_22577_a_lead_screw_coil_of_281_turns_decides_positive_volume() {
+    use solidcore::mass::enclosure::{volume_sign, EnclosureStop, VolumeSign};
+    let mut k = Kernel::default();
+    let (p, turns) = (1.5875, 281.0);
+    let tol = p * 1e-4;
+    let m = Meridian::Polygon(vec![(7.2, 0.6), (8.5, 0.0), (8.5, 1.2)]);
+    let mut b = screw_sweep(&mut k, &m.curves(), O, Z, p, turns, tol).unwrap();
+    assert!(p2::is_manifold_solid(&b).unwrap());
+    let halves = 2 * turns as usize;
+    assert_eq!(p1::faces(&b, None).unwrap().len(), 3 * halves + 2);
+    let (area, centroid) = (0.5 * 1.2 * 1.3, (7.2 + 8.5 + 8.5) / 3.0);
+    let expected = area * 2.0 * PI * centroid * turns;
+    let flank = det::hypot(0.6f64, 1.3);
+    let helix = det::hypot(2.0 * PI * 8.5, p) * turns;
+    let bound = tol * (1.2 + 2.0 * flank) * helix;
+    match volume_sign(&k, &mut b).unwrap() {
+        VolumeSign::Positive(e) => {
+            assert_eq!(e.stop, EnclosureStop::Reached, "{e:?}");
+            assert!(
+                e.lo > 0.0 && e.lo <= expected + bound && expected - bound <= e.hi,
+                "enclosure [{}, {}] misses {expected} +- {bound} ({e:?})",
+                e.lo,
+                e.hi
+            );
+        }
+        other => panic!("expected Positive volume sign for 281-turn lead screw, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1124,8 +1157,6 @@ fn issue_22930_a_cylinder_pieces_path_trims_are_proved_at_once() {
     assert!(proved >= 24, "{proved} cylinder piece trims");
 }
 
-// ---- tangency-labs/solidcore#3446: a drop onto a wall finds no saddle ---------------------
-
 /// tangency-labs/solidcore#3446: the coil of SolidCraft's helical groove cut from a shaft's
 /// end face, a circle of radius 1 about (10, 0, 30) in the plane z = 30, carried 6 turns at
 /// pitch 3 down the axis (-z through (0, 0, 30)). Every point of the circle lies on the
@@ -1213,6 +1244,133 @@ fn issue_3446_a_point_of_a_walls_start_station_drops_onto_it() {
                     guess = Some(d.result_uv);
                 }
             }
+        }
+    }
+}
+
+/// The union's closed forms, for the section `w(r) = 5 - 0.55 r` on `[6, 8]` of issue 22576:
+/// `I(a, b)` is the integral of `w(r) r dr` from `a` to `b`, `O` the overlap's, where `w`
+/// exceeds the pitch 1.6 (`r* = 3.4 / 0.55`).
+fn section_integral(a: f64, b: f64) -> f64 {
+    let f = |r: f64| 2.5 * r * r - (0.55 / 3.0) * r * r * r;
+    f(b) - f(a)
+}
+
+fn overlap_integral() -> f64 {
+    let f = |r: f64| 1.7 * r * r - (0.55 / 3.0) * r * r * r;
+    f(3.4 / 0.55) - f(6.0)
+}
+
+fn union_volume(k: &Kernel, b: &mut Brep) -> f64 {
+    let store = AttributeStore::default();
+    let attrs = PropertyAttributes {
+        store: &store,
+        key_of: &|_| ObjectKey(0),
+    };
+    brep_volume(k, b, 1e-10, &attrs).unwrap()
+}
+
+#[test]
+fn issue_22576_turns_that_overlap_build_their_union() {
+    let mut k = Kernel::default();
+    // Eight turns of pitch 1.6; the section is 1.7 tall, so each turn meets its neighbour.
+    let m = Meridian::Polygon(vec![(8.0, -1.3), (8.0, -0.7), (6.0, -0.15), (6.0, -1.85)]);
+    let mut b = screw_sweep(&mut k, &m.curves(), O, Z, 1.6, 8.0, 1.6e-4).unwrap();
+    assert!(p2::is_manifold_solid(&b).unwrap());
+    // The union is the sweep of the section's interval along each radius: 8 w - 7 (w - 1.6)
+    // where w exceeds the pitch.
+    let want = TAU * (8.0 * section_integral(6.0, 8.0) - 7.0 * overlap_integral());
+    let got = union_volume(&k, &mut b);
+    assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
+}
+
+#[test]
+fn issue_22576_touching_round_wires_are_refused_with_the_reason() {
+    let mut k = Kernel::default();
+    // A round wire of diameter 2 at pitch 2: each turn touches the next along a line.
+    let m = Meridian::Circle {
+        r: 10.0,
+        z: 0.0,
+        radius: 1.0,
+    };
+    let err = screw_sweep(&mut k, &m.curves(), O, Z, 2.0, 3.0, 2e-4).err();
+    let text = err.map(|e| e.to_string()).unwrap_or_default();
+    assert!(text.contains("touch along a line"), "{text}");
+}
+
+#[test]
+fn issue_22576_round_wires_that_overlap_build_their_union() {
+    let mut k = Kernel::default();
+    // Circles of radius 2 at r = 20, a pitch of 1: three discs 1 apart in every half-plane.
+    // Their union's area is one disc plus two crescents, and by symmetry its centroid lies
+    // on the circle of radius 20, so the volume is the Pappus volume of that area.
+    let m = Meridian::Circle {
+        r: 20.0,
+        z: 0.0,
+        radius: 2.0,
+    };
+    let area = 12.0 * PI - 16.0 * det::acos(0.25) + 15f64.sqrt();
+    let want = TAU * 20.0 * area;
+    for tol in [1e-3, 1e-4, 1e-5, 1e-6] {
+        let mut b = screw_sweep(&mut k, &m.curves(), O, Z, 1.0, 3.0, tol).unwrap();
+        assert!(p2::is_manifold_solid(&b).unwrap());
+        let got = union_volume(&k, &mut b);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "tolerance {tol}: {got} vs {want}"
+        );
+    }
+}
+
+#[test]
+fn issue_22576_every_trimmed_wall_reports_its_profile_curve() {
+    const PITCH: f64 = 1.6;
+    let mut k = Kernel::default();
+    let corners = [(8.0, -1.3), (8.0, -0.7), (6.0, -0.15), (6.0, -1.85)];
+    let m = Meridian::Polygon(corners.to_vec());
+    let s = screw_sweep_walls(&mut k, &m.curves(), O, Z, 1.6, 8.0, 1.6e-4).unwrap();
+    assert!(p2::is_manifold_solid(&s.brep).unwrap());
+    let faces = p1::faces(&s.brep, None).unwrap();
+    // every face but the two caps is a wall, listed once, with a profile curve's index
+    assert_eq!(s.walls.len(), faces.len() - 2);
+    let mut listed: Vec<_> = s.walls.iter().map(|&(f, _)| f).collect();
+    listed.sort();
+    listed.dedup();
+    assert_eq!(listed.len(), s.walls.len());
+    // every profile curve has walls, and no index is out of the profile
+    for curve in 0..corners.len() {
+        assert!(s.walls.iter().any(|&(_, c)| c == curve), "curve {curve}");
+    }
+    assert!(s.walls.iter().all(|&(_, c)| c < corners.len()));
+    // A B-spline wall of curve i lies over the radii and heights that curve spans. The two
+    // flanks span the same radii, so the height decides: a point's height less its turn's
+    // rise is its profile's height plus whole pitches.
+    for &(face, curve) in &s.walls {
+        let surface = face::p2::surface(&s.brep, face).unwrap().unwrap();
+        let Some(sweep) = surface.procedural_sweep() else {
+            continue;
+        };
+        let net = sweep.net();
+        let dom = net.natural_uv_domain();
+        let (a, b) = (corners[curve], corners[(curve + 1) % corners.len()]);
+        let (z_lo, z_span) = (a.1.min(b.1).rem_euclid(PITCH), (a.1 - b.1).abs());
+        let v_span = dom.v_interval();
+        for j in 0..=4 {
+            let v = v_span.min() + v_span.length() * f64::from(j) / 4.0;
+            let uv = Point2::new(dom.u_interval().mid(), v);
+            let p = sweep.definition().evaluate_definition_point(uv).unwrap();
+            let r = det::hypot(p.x, p.y);
+            assert!(
+                r >= a.0.min(b.0) - 1e-9 && r <= a.0.max(b.0) + 1e-9,
+                "curve {curve}: radius {r}"
+            );
+            let turn = det::atan2(p.y, p.x).rem_euclid(TAU) / TAU;
+            let z_in_profile = (p.z - PITCH * turn - z_lo).rem_euclid(PITCH);
+            assert!(
+                z_in_profile <= z_span + 1e-9 || z_in_profile >= PITCH - 1e-9,
+                "curve {curve}: height {} is not the curve's",
+                p.z
+            );
         }
     }
 }

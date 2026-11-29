@@ -8,6 +8,8 @@
 //! solidcraft-cli check <design.sc|script.json> [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE] Check Drawing on its drawings; exit 1 on findings
 //! solidcraft-cli script <design.sc> [--out script.json]     the design's history as a command script
 //! solidcraft-cli textconv <design.sc|design.json|drawing.scdwg> a design or drawing file as text, for git diff
+//! solidcraft-cli export-snapshot <design.sc> --out snapshot.json [--param NAME=VALUE]... [--tolerance MM | --relative-tolerance SHARE] [--body NAME]... [--suppress ID]... [--edits edits.json] [--record]
+//!                                                             the exchange snapshot analysis tools read (docs/formats/exchange-snapshot.md)
 //! solidcraft-cli bench-open <design.sc | part.step> [--parse-only] [--save OUT.sc] [--display LEVEL [--edit NAME EXPR]] [--ops script.json] loading timings as JSON lines
 //! solidcraft-cli bench-agent [--scale F] [--save F] [--script-out F] a ~1,300-body design built command by command, timed
 //! solidcraft-cli bench-assistant --connect 127.0.0.1:PORT [--token T] --base-url URL --model NAME [--tasks 1,2,5] [--repeat N]
@@ -21,7 +23,7 @@
 //! solidcraft-cli oracle <case-dir>...                         replay recipes and compare with expected.json
 //! solidcraft-cli kernel-cases [--json] [--dumps=DIR] [--validation=MODE] <case-dir>... the kernel regression rig (tests/kernel-cases)
 //! solidcraft-cli mcp [--headless] [--in design|script] [--connect HOST:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]
-//!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured]
+//!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools]
 //!                    [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]
 //!                                                             MCP server on stdio or local loopback Streamable HTTP (docs/mcp.md)
 //! solidcraft-cli mcp setup [--dry-run] [--client NAME] [--live] (alias: mcp install) add it to OpenCode, Claude Desktop, Claude Code, Cursor
@@ -83,6 +85,8 @@ const USAGE_CHECK: &str = "  solidcraft-cli check <design.sc|script.json> [--dra
 const USAGE_SCRIPT: &str = "  solidcraft-cli script <design.sc|script.json> [--out script.json]\n      (the design's history as a command script that eval and run replay)\n";
 /// `textconv`'s lines in the usage.
 const USAGE_TEXTCONV: &str = "  solidcraft-cli textconv <design.sc|design.json|drawing.scdwg>\n      (prints a design or drawing file as text for git diff. A container's container.json comes first on one line, then\n       its design or drawing, laid out as a .json save lays it out. Then each other file it holds gets one line with its\n       size and SHA-256. The model cache, the preview and plugin caches are left out, since a save or a plugin writes them afresh. A file it cannot show prints\n       one line with its size and SHA-256 and still exits 0. The user guide's Designs in Git section has the git setup.)\n";
+/// `export-snapshot`'s lines in the usage.
+const USAGE_EXPORT_SNAPSHOT: &str = "  solidcraft-cli export-snapshot <design.sc> --out snapshot.json [--param NAME=VALUE]... [--tolerance MM | --relative-tolerance SHARE] [--body NAME]... [--suppress ID]... [--edits edits.json] [--record]\n      (the design evaluated at the parameter values given, as the exchange snapshot analysis tools read: parameters, materials,\n       a welded mesh per body with named, typed faces, edges and corners, and the feature timeline; docs/formats/exchange-snapshot.md.\n       --suppress F<ID> rebuilds without that feature; --edits applies a JSON array of edits (suppress, partition, split_face) after it. VALUE is a number in the parameter's\n       own unit or an expression (`3 cm`, `width / 2`); --tolerance is the chord tolerance in mm, --relative-tolerance a share\n       of each body's size (default 2e-4); --body keeps only the bodies named; --record adds each body's exact B-rep; the JSON is the same bytes for the same input)\n";
 /// `bench-open`'s lines in the usage.
 const USAGE_BENCH_OPEN: &str = "  solidcraft-cli bench-open <design.sc | part.step> [--parse-only] [--save OUT.sc] [--display LEVEL [--edit NAME EXPR]] [--ops script.json] [--profile] [--profile-out trace.json]\n      (--profile and --profile-out as for run)\n      (--ops: after opening, run each command of the script and undo it, timing the command, the\n       evaluations it caused and the view it leaves: placing and meshing what changed)\n";
 /// `bench-agent`'s lines in the usage.
@@ -107,23 +111,26 @@ const USAGE_KERNEL_CASES: &str = "  solidcraft-cli kernel-cases <case-dir>... [-
 const USAGE_FUZZ: &str =
     "  solidcraft-cli fuzz [--from N] [--count N] [--jobs J] [--timeout S] [--steps N] [--minimise] [--out DIR] [--report FILE]\n";
 /// `mcp`'s lines in the usage.
-const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so multiple local clients share one warm session; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
+const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so multiple local clients share one warm session; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, skill_reference and pending; every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
 /// The plugin operations' lines in the usage. The macro holds one text for each operation, so
 /// `plugin --help` prints both and an operation's own `--help` prints its own lines alone
 /// (#19237): what the operation does, its arguments and its exit codes.
 macro_rules! define_plugin_usage {
-    ($check:literal, $test:literal) => {
+    ($check:literal, $test:literal, $precompile:literal) => {
         /// `check`'s lines: what `plugin check --help` prints.
         const USAGE_PLUGIN_CHECK: &str = $check;
         /// `test`'s lines: what `plugin test --help` prints.
         const USAGE_PLUGIN_TEST: &str = $test;
-        /// Both operations' lines: what `plugin --help` and the top-level usage print.
-        const USAGE_PLUGIN: &str = concat!($check, $test);
+        /// `precompile`'s lines: what `plugin precompile --help` prints.
+        const USAGE_PLUGIN_PRECOMPILE: &str = $precompile;
+        /// Every operation's lines: what `plugin --help` and the top-level usage print.
+        const USAGE_PLUGIN: &str = concat!($check, $test, $precompile);
     };
 }
 define_plugin_usage!(
     "  solidcraft-cli plugin check <folder|plugin.zip> [--json]    what Install and a call would refuse, with fixes\n      (check: what Install and a call would refuse, without running the plugin: the manifest and its size, permissions\n       (net is refused), limits, the component's WIT world and version; each problem with how to fix it; exits non-zero on an error;\n       a folder is checked without its tests folder and hidden files; plugin.inspect and plugin.run need the folder named after\n       the plugin's id, as Install names it)\n",
-    "  solidcraft-cli plugin test <folder|plugin.zip> [--json] [--out DIR] [--require-cases]  run the plugin's tests/*.json on the real host\n      (test: installs the package in a scratch folder and runs its test cases, tests/*.json, on the real host and limits;\n       an entry with no case runs once with its defaults when it can; --json prints pass or fail per case; --out DIR keeps\n       each case's resulting design and log; exits non-zero when a case fails; --require-cases also fails an entry no case\n       covers, instead of skipping it; see the plugin guide in the docs)\n"
+    "  solidcraft-cli plugin test <folder|plugin.zip> [--json] [--out DIR] [--require-cases]  run the plugin's tests/*.json on the real host\n      (test: installs the package in a scratch folder and runs its test cases, tests/*.json, on the real host and limits;\n       an entry with no case runs once with its defaults when it can; --json prints pass or fail per case; --out DIR keeps\n       each case's resulting design and log; exits non-zero when a case fails; --require-cases also fails an entry no case\n       covers, instead of skipping it; see the plugin guide in the docs)\n",
+    "  solidcraft-cli plugin precompile <plugin>    compile an installed plugin into the disk cache\n      (precompile: compiles an installed plugin with the optimizing compiler into the plugin compile cache and returns, so\n       later command-line and headless runs load it from the cache; exits non-zero when the plugin is unknown or there is\n       no cache folder)\n"
 );
 
 /// `crashes`'s lines in the usage.
@@ -155,6 +162,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "check", usage: USAGE_CHECK, listed: true },
     Command { name: "script", usage: USAGE_SCRIPT, listed: true },
     Command { name: "textconv", usage: USAGE_TEXTCONV, listed: true },
+    Command { name: "export-snapshot", usage: USAGE_EXPORT_SNAPSHOT, listed: true },
     Command { name: "bench-open", usage: USAGE_BENCH_OPEN, listed: true },
     Command { name: "bench-agent", usage: USAGE_BENCH_AGENT, listed: true },
     Command { name: "bench-assistant", usage: USAGE_BENCH_ASSISTANT, listed: true },
@@ -274,6 +282,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("check") => check::run(&args[1..]),
         Some("script") => cmd_script(&args[1..]),
         Some("textconv") => textconv::run(&args[1..]),
+        Some("export-snapshot") => cmd_export_snapshot(&args[1..]),
         Some("snapshot") => cmd_snapshot(&args[1..]),
         Some("render") => render::run(&args[1..]),
         Some("exec") => cmd_exec(&args[1..]),
@@ -473,6 +482,7 @@ fn command_usage(cmd: &str, args: &[String]) -> String {
 fn plugin_usage(operation: Option<&str>) -> String {
     match operation {
         Some("check") => format!("usage:\n{USAGE_PLUGIN_CHECK}"),
+        Some("precompile") => format!("usage:\n{USAGE_PLUGIN_PRECOMPILE}"),
         Some("test") => format!("usage:\n{USAGE_PLUGIN_TEST}"),
         _ => format!("usage:\n{USAGE_PLUGIN}"),
     }
@@ -605,7 +615,27 @@ fn print_file_warnings(path: &str, reply: &Value) {
 /// Run `script`, read from `path`, on `s`. At the warn level each step's `param_warnings` go to
 /// stderr as the step completes, even when a later step fails (stdout stays the caller's).
 fn run_script_warning(s: &mut Session, path: &str, script: &Value) -> Result<Vec<Value>, String> {
-    s.run_script_each(script, &mut |step, r| print_param_warnings(path, step, r)).map_err(|e| e.to_string())
+    run_script_noting(s, path, script, &mut Vec::new())
+}
+
+/// [`run_script_warning`], also keeping in `lost` what each `component.update_links` step
+/// warned about (a feature that newly fails after the update, as `<feature>: <error>`).
+fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec<String>) -> Result<Vec<Value>, String> {
+    s.run_script_each(script, &mut |step, r| {
+        print_param_warnings(path, step, r);
+        note_lost_references(r, lost);
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// The warnings of a `component.update_links` result that updated something, added to `lost`.
+/// Such a result says which timeline features the update left failing, each as
+/// `<feature>: <error>`; any other result adds nothing.
+fn note_lost_references(r: &Value, lost: &mut Vec<String>) {
+    let updated = r.get("updated").and_then(Value::as_array).is_some_and(|u| !u.is_empty());
+    if updated && r.get("unchanged").is_some_and(Value::is_array) {
+        lost.extend(r.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+    }
 }
 
 /// Step `step`'s `param_warnings` and plugin warnings on stderr, one per line, named after the script at `path`.
@@ -664,6 +694,7 @@ fn positional_index(args: &[String]) -> Option<usize> {
                     | "--schemas"
                     | "--script-relative"
                     | "--transparent"
+                    | "--record"
             ) {
                 1
             } else {
@@ -759,6 +790,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let script = path.is_some_and(|p| p == "-" || is_script(p));
     let profile = script && args.iter().any(|a| a == "--profile" || a == "--profile-out");
     let timings = profile || args.iter().any(|a| a == "--timings");
+    let mut lost = Vec::new();
     let (mut s, results) = if want_results || timings {
         // Collect every command's result or time (scripts only), then process requested files too.
         let (mut s, for_script) = match base {
@@ -780,8 +812,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let script = path.ok_or(needs)?;
         let mut v = script_of(read_script_json(script)?)?;
         override_script("run", &mut v, &for_script, base.is_some())?;
-        let run =
-            s.run_script_kept(&v, timings.then_some(profile), &mut |step, r| print_param_warnings(script, step, r)).map_err(|e| e.to_string())?;
+        let run = s
+            .run_script_kept(&v, timings.then_some(profile), &mut |step, r| {
+                print_param_warnings(script, step, r);
+                note_lost_references(r, &mut lost);
+            })
+            .map_err(|e| e.to_string())?;
         let mut out = match run.timings {
             Some(mut t) => {
                 if want_results && let Some(o) = t.as_object_mut() {
@@ -803,15 +839,21 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
         (s, Some(out))
     } else {
-        (open_overriding(base, path, check, validation, "run", &overrides)?, None)
+        (open_overriding(base, path, check, validation, "run", &overrides, &mut lost)?, None)
     };
     // A feature that fails leaves the bodies as they were before it (a parameter change can
     // break a feature without failing the command that made it): writing them would hand out
     // the wrong part with success, so fail the run unless asked to write it anyway.
     // A feature only a newer SolidCraft can build isn't a broken design: saving the design keeps it
-    // and hands out no part. Exporting bodies without it would, so that still stops.
+    // and hands out no part. Exporting bodies without it would, so that still stops. Likewise a
+    // feature whose reference `component.update_links` just lost: the design keeps it, failed, so
+    // it can be reselected there (the update warned about it), while body files are not written.
+    let saves_only = flags(args, "--out").is_empty();
+    if !saves_only {
+        lost.clear();
+    }
     if !args.iter().any(|a| a == "--allow-errors") {
-        timeline_ok(&s, flags(args, "--out").is_empty(), "so nothing was written (--allow-errors writes the bodies anyway)")?;
+        timeline_ok(&s, saves_only, &lost, "so nothing was written (--allow-errors writes the bodies anyway)")?;
     }
     for out in flags(args, "--out") {
         let mut params = json!({"path": out});
@@ -842,6 +884,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         warn_if_open_elsewhere(p);
         let reply = s.execute("file.save_as", &json!({"path": p})).map_err(|e| e.to_string())?;
         print_file_warnings(p, &reply);
+    }
+    // The features the update left failing are saved failed: say so, unless asked to be quiet.
+    if saves_only && !args.iter().any(|a| a == "--quiet") && !args.iter().any(|a| a == "--allow-errors") {
+        for r in &s.model.results {
+            if let Some(e) = r.error.as_ref().filter(|e| lost.contains(&lost_text(&r.name, e))) {
+                solidcraft_engine::note!("warning: {}", lost_text(&r.name, e));
+            }
+        }
     }
     if let Some(results) = results {
         print_json(&results, json_out)?;
@@ -925,6 +975,7 @@ fn open_overriding(
     validation: solidcraft_engine::kernel::Validation,
     cmd: &str,
     overrides: &[(String, String)],
+    lost: &mut Vec<String>,
 ) -> Result<Session, String> {
     let load = |p: &str| load_with(p, check, validation);
     match (base, path) {
@@ -935,7 +986,7 @@ fn open_overriding(
             let rest = apply_known_overrides(cmd, &mut s, overrides)?;
             let mut script = script_of(read_script_json(p)?)?;
             override_script(cmd, &mut script, &rest, true)?;
-            run_script_warning(&mut s, p, &script)?;
+            run_script_noting(&mut s, p, &script, lost)?;
             Ok(s)
         }
         (Some(b), None) => {
@@ -951,7 +1002,7 @@ fn open_overriding(
             let mut s = Session::default();
             s.param_check = check;
             s.set_validation(validation);
-            run_script_warning(&mut s, "-", &script)?;
+            run_script_noting(&mut s, "-", &script, lost)?;
             Ok(s)
         }
         (None, Some(p)) if !overrides.is_empty() && is_script(p) => {
@@ -960,7 +1011,7 @@ fn open_overriding(
             let mut s = Session::default();
             s.param_check = check;
             s.set_validation(validation);
-            run_script_warning(&mut s, p, &script)?;
+            run_script_noting(&mut s, p, &script, lost)?;
             Ok(s)
         }
         (None, Some(p)) => {
@@ -1139,16 +1190,24 @@ fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], po
     Ok(())
 }
 
+/// How `component.update_links` words a feature that fails after the update: `<feature>: <error>`.
+fn lost_text(name: &str, error: &str) -> String {
+    if error.starts_with(&format!("{name}: ")) { error.to_string() } else { format!("{name}: {error}") }
+}
+
 /// Every failing timeline feature, one per line, as an error that says `what_now` (what the
 /// command did about it); Ok when none fails. `run` and `eval` fail on this one rule (#11225).
 /// With `skip_newer_features`, a feature from a newer SolidCraft that this build can't rebuild
 /// doesn't count.
-fn timeline_ok(s: &Session, skip_newer_features: bool, what_now: &str) -> Result<(), String> {
+fn timeline_ok(s: &Session, skip_newer_features: bool, lost: &[String], what_now: &str) -> Result<(), String> {
     let newer = |id: u64| {
         skip_newer_features && s.doc.feature(id).is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::NewerFileFeature { .. }))
     };
+    // A feature `component.update_links` left failing, with the very error it warned about, is not
+    // skipped when the error has changed since: that failure is a different one.
+    let skipped = |r: &solidcraft_engine::doc::FeatureResult| newer(r.id) || r.error.as_ref().is_some_and(|e| lost.contains(&lost_text(&r.name, e)));
     let failed: Vec<String> =
-        s.model.results.iter().filter(|r| !newer(r.id)).filter_map(|r| r.error.as_ref().map(|e| format!("  {}: {e}", r.name))).collect();
+        s.model.results.iter().filter(|r| !skipped(r)).filter_map(|r| r.error.as_ref().map(|e| format!("  {}: {e}", r.name))).collect();
     if failed.is_empty() {
         return Ok(());
     }
@@ -1238,7 +1297,15 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     )?;
     let validation = validation_flag("eval", args)?;
     let overrides = param_overrides("eval", args)?;
-    let mut s = open_overriding(flag(args, "--in"), positional(args), solidcraft_engine::schema::ParamCheck::Off, validation, "eval", &overrides)?;
+    let mut s = open_overriding(
+        flag(args, "--in"),
+        positional(args),
+        solidcraft_engine::schema::ParamCheck::Off,
+        validation,
+        "eval",
+        &overrides,
+        &mut Vec::new(),
+    )?;
     let m = s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?;
     let d = s.execute("document.inspect", &json!({})).map_err(|e| e.to_string())?;
     let mut out = json!({
@@ -1262,7 +1329,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     // good one. `--allow-errors` keeps status 0 for a design inspected on purpose. A newer
     // file's features are reported under `newer_file`, not counted as failures.
     if !args.iter().any(|a| a == "--allow-errors") {
-        timeline_ok(&s, true, "so eval exits with status 1 (the report lists them; --allow-errors exits 0)")?;
+        timeline_ok(&s, true, &[], "so eval exits with status 1 (the report lists them; --allow-errors exits 0)")?;
     }
     Ok(())
 }
@@ -1281,6 +1348,70 @@ fn cmd_script(args: &[String]) -> Result<(), String> {
         Some(out) => solidcraft_engine::note!("{out}: {} steps", r["steps"]),
         None => println!("{}", pretty(&r["script"])),
     }
+    Ok(())
+}
+
+/// `export-snapshot`: a design file evaluated at the given parameter values and written as the
+/// exchange snapshot's JSON (solidcraft-exchange).
+fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
+    use solidcraft_exchange::{BodyName, Edit, FeatureId, Options, Override, Tolerance};
+    known_args(
+        "export-snapshot",
+        args,
+        &["--out", "--param", "--tolerance", "--relative-tolerance", "--body", "--suppress", "--edits"],
+        &["--record"],
+        true,
+    )?;
+    let path = positional(args).ok_or_else(|| command_usage("export-snapshot", &[]))?;
+    let out = flag(args, "--out").ok_or("export-snapshot: --out FILE is required")?;
+    let bytes = solidcraft_engine::io::vfs::read(path, solidcraft_engine::io::limits::max_design_bytes())
+        .map_err(|e| format!("{path}: {}", solidcraft_engine::io::limits::explain(solidcraft_engine::io::limits::Kind::Design, e)))?;
+    let design = solidcraft_exchange::open(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    let mut options = Options::default();
+    let params = design.parameters();
+    for p in flags(args, "--param") {
+        let (name, value) = p.split_once('=').ok_or_else(|| format!("--param {p}: expected NAME=VALUE"))?;
+        let (name, value) = (name.trim(), value.trim());
+        // A bare number is in the unit the design shows the parameter in.
+        let unit = params.iter().find(|q| q.name == *name).map(|q| q.display_unit.as_str()).unwrap_or_default();
+        let expression = if value.parse::<f64>().is_ok() && !unit.is_empty() { format!("{value} {unit}") } else { value.to_string() };
+        options = options.with_override(name, Override::Expression(expression));
+    }
+    let number = |flag_name: &str| -> Result<Option<f64>, String> {
+        flag(args, flag_name).map(|t| t.parse::<f64>().map_err(|_| format!("{flag_name} {t}: expected a number"))).transpose()
+    };
+    match (number("--tolerance")?, number("--relative-tolerance")?) {
+        (Some(_), Some(_)) => return Err("export-snapshot: give --tolerance or --relative-tolerance, not both".into()),
+        (Some(mm), None) => options = options.with_tolerance(Tolerance::Absolute(mm)),
+        (None, Some(share)) => options = options.with_tolerance(Tolerance::Relative(share)),
+        (None, None) => {}
+    }
+    let bodies = flags(args, "--body");
+    if !bodies.is_empty() {
+        options = options.with_bodies(bodies.iter().map(|b| BodyName::from(*b)).collect());
+    }
+    let mut edits = Vec::new();
+    for id in flags(args, "--suppress") {
+        let n = id.trim_start_matches('F').parse::<u64>().map_err(|_| format!("--suppress {id}: expected a feature id (F12 or 12)"))?;
+        edits.push(Edit::Suppress(FeatureId(n)));
+    }
+    if let Some(file) = flag(args, "--edits") {
+        let text = solidcraft_engine::io::vfs::read(file, 16 << 20).map_err(|e| format!("{file}: {e}"))?;
+        edits.extend(serde_json::from_slice::<Vec<Edit>>(&text).map_err(|e| format!("{file}: edits: {e}"))?);
+    }
+    if !edits.is_empty() {
+        options = options.with_edits(edits);
+    }
+    if args.iter().any(|a| a == "--record") {
+        options = options.with_record(true);
+    }
+    let snapshot = design.snapshot(&options).map_err(|e| format!("{path}: {e}"))?;
+    let mut text = solidcraft_exchange::to_json(&snapshot).map_err(|e| e.to_string())?;
+    text.push('\n');
+    solidcraft_engine::io::write_atomic(std::path::Path::new(out), text.as_bytes(), false).map_err(|e| format!("{out}: {e}"))?;
+    let faces: usize = snapshot.bodies.iter().map(|b| b.faces.len()).sum();
+    let triangles: usize = snapshot.bodies.iter().flat_map(|b| &b.faces).map(|f| f.triangles.len()).sum();
+    solidcraft_engine::note!("{out}: {} bodies, {faces} faces, {triangles} triangles", snapshot.bodies.len());
     Ok(())
 }
 
@@ -1371,6 +1502,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         solidcraft_engine::kernel::Validation::default(),
         "snapshot",
         &overrides,
+        &mut Vec::new(),
     )?;
     // How the bodies are drawn and where the model is cut, through the commands the app's
     // Appearance dialog and Section Analysis run (`preview`).
@@ -1524,8 +1656,15 @@ fn cmd_mcp_setup(args: &[String]) -> Result<(), String> {
 const MCP_HTTP_VALUED_FLAGS: &[&str] = &["--http", "--http-token-file", "--http-info-file"];
 const MCP_VALUED_FLAGS: &[&str] =
     &["--in", "--connect", "--token", "--allow-path", "--param-check", "--http", "--http-token-file", "--http-info-file"];
-const MCP_SWITCH_FLAGS: &[&str] =
-    &["--headless", "--allow-any-path", "--require-allow-path", "--render-gpu", solidcraft_mcp::COMPACT_FLAG, solidcraft_mcp::STRUCTURED_FLAG];
+const MCP_SWITCH_FLAGS: &[&str] = &[
+    "--headless",
+    "--allow-any-path",
+    "--require-allow-path",
+    "--render-gpu",
+    solidcraft_mcp::COMPACT_FLAG,
+    solidcraft_mcp::STRUCTURED_FLAG,
+    solidcraft_mcp::ALL_TOOLS_FLAG,
+];
 
 struct McpHttpArgs {
     addr: std::net::SocketAddr,
@@ -2053,6 +2192,7 @@ mod tests {
             "--render-gpu",
             "--compact",
             "--structured",
+            "--all-tools",
             "--http",
             "127.0.0.1:0",
             "--http-token-file",
