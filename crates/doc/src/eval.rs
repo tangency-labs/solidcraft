@@ -25360,7 +25360,7 @@ mod migrated_placement_digest_tests {
         let mut pins = Vec::new();
         for i in 0..8u64 {
             let comp = doc.add_component(Some(&format!("Part {i}")), 0).unwrap();
-            let mut body = ModelBody::new(format!("Body{i}").into(), kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap(), i + 1);
+            let mut body = ModelBody::new(format!("Body{i}"), kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap(), i + 1);
             body.component = comp;
             body.transferred = true;
             st.bodies.push(body);
