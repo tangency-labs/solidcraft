@@ -24,9 +24,12 @@ use egui_wgpu::WgpuConfiguration;
 /// Losses in one session after which the next device is the software renderer's.
 pub const SOFTWARE_AFTER: u32 = 3;
 
-/// How long the lost device's window surfaces may take to be released before the new device
-/// gives up on them (`Painter::reset_device`).
-pub const SURFACE_RELEASE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the lost device's window surfaces (and the device, which is polled until it has
+/// finished its work) may take to be released before the new device gives up on them
+/// (`Painter::reset_device`). The software renderer (WARP, llvmpipe) on a busy machine can take
+/// more than 3 s to finish the frames in flight: 3 s made one in-place recovery in a few on CI's
+/// Windows runner fall back to the restart. This only bounds a driver that never returns (#9044).
+pub const SURFACE_RELEASE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the app does about its `losses`-th lost device this session (counting this one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

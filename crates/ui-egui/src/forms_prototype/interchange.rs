@@ -80,7 +80,7 @@ fn start_command(app: &mut SolveApp, import: bool, params: serde_json::Value) {
         // Closing the editor drops the receiver while its import or export may
         // still be computing. The worker owns the shared slot until it finishes.
         let Some(permit) = worker_permit() else {
-            app.set_status(app.tr("forms.prototype.command_worker_busy").to_owned(), true);
+            app.set_status(tr!(app, "forms.prototype.command_worker_busy").to_owned(), true);
             return;
         };
         let mut copy = app.session.scratch();
@@ -128,7 +128,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
             return;
         }
-        Err(_) => Outcome::Imported(Err(app.tr("forms.prototype.interchange_stopped").to_owned())),
+        Err(_) => Outcome::Imported(Err(tr!(app, "forms.prototype.interchange_stopped").to_owned())),
     };
     app.forms_prototype.interchange = None;
     match outcome {
@@ -146,17 +146,19 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 }
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut evaluated = surface(app);
-    let r = crate::ui_kit::checkbox(ui, app.tr("forms.prototype.blend_surface_mesh"), &mut evaluated);
+    let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.blend_surface_mesh"), &mut evaluated);
     crate::scenario::publish_handle("forms_blend_surface_mesh", r.rect.center());
     if r.changed() {
         app.forms_prototype.blend_surface = Some(evaluated);
     }
-    ui.add(egui::Label::new(app.tr(if evaluated { "forms.prototype.blend_surface_help" } else { "forms.prototype.blend_cage_help" })).wrap());
+    ui.add(
+        egui::Label::new(if evaluated { tr!(app, "forms.prototype.blend_surface_help") } else { tr!(app, "forms.prototype.blend_cage_help") }).wrap(),
+    );
     ui.horizontal_wrapped(|ui| {
         for (import, key, handle) in
             [(true, "forms.prototype.blend_import", "forms_blend_import"), (false, "forms.prototype.blend_export", "forms_blend_export")]
         {
-            let r = crate::ui_kit::button(ui, app.tr(key), crate::ui_kit::Button::Normal);
+            let r = crate::ui_kit::button(ui, app.tr_by_id(key), crate::ui_kit::Button::Normal);
             crate::scenario::publish_handle(handle, r.rect.center());
             if r.clicked() {
                 pick(app, import);
@@ -183,7 +185,7 @@ mod tests {
         for import in [false, true] {
             start_command(&mut app, import, json!({"path":"unused.blend"}));
             assert!(app.forms_prototype.interchange.is_none());
-            assert_eq!(app.status.as_ref().unwrap().0, app.tr("forms.prototype.command_worker_busy"));
+            assert_eq!(app.status.as_ref().unwrap().0, tr!(app, "forms.prototype.command_worker_busy"));
         }
         drop(permit);
         assert!(worker_permit().is_some());
