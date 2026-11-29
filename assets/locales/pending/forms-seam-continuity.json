@@ -1,0 +1,90 @@
+{
+  "en": {
+    "forms.diagnostics.seam_crease_value": "Seams: {count} · largest normal angle {angle}° (sharp by design)",
+    "forms.diagnostics.seam_value": "Seams: {count} · largest normal angle {angle}° · largest curvature jump {jump} 1/mm",
+    "forms.diagnostics.seams": "Seam continuity",
+    "forms.diagnostics.seams_beside_star": "Seams beside a star point",
+    "forms.diagnostics.seams_crease": "Crease seams",
+    "forms.diagnostics.seams_ending_at_star": "Seams ending at a star point",
+    "forms.diagnostics.seams_flagged": "Past {angle}° normal angle or {jump} 1/mm curvature jump: {count}",
+    "forms.diagnostics.seams_regular": "Regular seams",
+    "forms.diagnostics.seams_unmeasured": "Not measured: {count}"
+  },
+  "de": {
+    "forms.diagnostics.seam_crease_value": "Nähte: {count} · größter Normalenwinkel {angle}° (gewollt scharf)",
+    "forms.diagnostics.seam_value": "Nähte: {count} · größter Normalenwinkel {angle}° · größter Krümmungssprung {jump} 1/mm",
+    "forms.diagnostics.seams": "Nahtstetigkeit",
+    "forms.diagnostics.seams_beside_star": "Nähte neben einem Sternpunkt",
+    "forms.diagnostics.seams_crease": "Knicknähte",
+    "forms.diagnostics.seams_ending_at_star": "Nähte, die an einem Sternpunkt enden",
+    "forms.diagnostics.seams_flagged": "Über {angle}° Normalenwinkel oder {jump} 1/mm Krümmungssprung: {count}",
+    "forms.diagnostics.seams_regular": "Reguläre Nähte",
+    "forms.diagnostics.seams_unmeasured": "Nicht gemessen: {count}"
+  },
+  "ar": {
+    "forms.diagnostics.seam_crease_value": "الدروز: {count} · أكبر زاوية بين العموديات {angle}° (حادة عن قصد)",
+    "forms.diagnostics.seam_value": "الدروز: {count} · أكبر زاوية بين العموديات {angle}° · أكبر قفزة في الانحناء {jump} 1/mm",
+    "forms.diagnostics.seams": "استمرارية الدروز",
+    "forms.diagnostics.seams_beside_star": "دروز بجوار نقطة نجمية",
+    "forms.diagnostics.seams_crease": "دروز الثنيات",
+    "forms.diagnostics.seams_ending_at_star": "دروز تنتهي عند نقطة نجمية",
+    "forms.diagnostics.seams_flagged": "تتجاوز {angle}° في زاوية العموديات أو {jump} 1/mm في قفزة الانحناء: {count}",
+    "forms.diagnostics.seams_regular": "دروز منتظمة",
+    "forms.diagnostics.seams_unmeasured": "لم تُقَس: {count}"
+  },
+  "he": {
+    "forms.diagnostics.seam_crease_value": "תפרים: {count} · זווית הנורמלים הגדולה ביותר {angle}° (חדה במכוון)",
+    "forms.diagnostics.seam_value": "תפרים: {count} · זווית הנורמלים הגדולה ביותר {angle}° · קפיצת העקמומיות הגדולה ביותר {jump} 1/mm",
+    "forms.diagnostics.seams": "רציפות התפרים",
+    "forms.diagnostics.seams_beside_star": "תפרים לצד נקודת כוכב",
+    "forms.diagnostics.seams_crease": "תפרי קפל",
+    "forms.diagnostics.seams_ending_at_star": "תפרים המסתיימים בנקודת כוכב",
+    "forms.diagnostics.seams_flagged": "מעבר ל-{angle}° בזווית הנורמלים או ל-{jump} 1/mm בקפיצת העקמומיות: {count}",
+    "forms.diagnostics.seams_regular": "תפרים רגילים",
+    "forms.diagnostics.seams_unmeasured": "לא נמדדו: {count}"
+  },
+  "ja": {
+    "forms.diagnostics.seam_crease_value": "継ぎ目: {count} · 最大法線角 {angle}°（意図した折れ）",
+    "forms.diagnostics.seam_value": "継ぎ目: {count} · 最大法線角 {angle}° · 最大曲率差 {jump} 1/mm",
+    "forms.diagnostics.seams": "継ぎ目の連続性",
+    "forms.diagnostics.seams_beside_star": "スターポイントに隣接する継ぎ目",
+    "forms.diagnostics.seams_crease": "折り目の継ぎ目",
+    "forms.diagnostics.seams_ending_at_star": "スターポイントで終わる継ぎ目",
+    "forms.diagnostics.seams_flagged": "法線角 {angle}° または曲率差 {jump} 1/mm を超えるもの: {count}",
+    "forms.diagnostics.seams_regular": "通常の継ぎ目",
+    "forms.diagnostics.seams_unmeasured": "未測定: {count}"
+  },
+  "ko": {
+    "forms.diagnostics.seam_crease_value": "이음매: {count} · 최대 법선 각도 {angle}° (의도된 꺾임)",
+    "forms.diagnostics.seam_value": "이음매: {count} · 최대 법선 각도 {angle}° · 최대 곡률 차이 {jump} 1/mm",
+    "forms.diagnostics.seams": "이음매 연속성",
+    "forms.diagnostics.seams_beside_star": "스타 포인트 옆 이음매",
+    "forms.diagnostics.seams_crease": "크리스 이음매",
+    "forms.diagnostics.seams_ending_at_star": "스타 포인트에서 끝나는 이음매",
+    "forms.diagnostics.seams_flagged": "법선 각도 {angle}° 또는 곡률 차이 {jump} 1/mm 초과: {count}",
+    "forms.diagnostics.seams_regular": "일반 이음매",
+    "forms.diagnostics.seams_unmeasured": "측정되지 않음: {count}"
+  },
+  "vi": {
+    "forms.diagnostics.seam_crease_value": "Đường nối: {count} · góc pháp tuyến lớn nhất {angle}° (sắc theo thiết kế)",
+    "forms.diagnostics.seam_value": "Đường nối: {count} · góc pháp tuyến lớn nhất {angle}° · bước nhảy độ cong lớn nhất {jump} 1/mm",
+    "forms.diagnostics.seams": "Độ liên tục của đường nối",
+    "forms.diagnostics.seams_beside_star": "Đường nối cạnh điểm sao",
+    "forms.diagnostics.seams_crease": "Đường nối nếp gấp",
+    "forms.diagnostics.seams_ending_at_star": "Đường nối kết thúc tại điểm sao",
+    "forms.diagnostics.seams_flagged": "Vượt quá góc pháp tuyến {angle}° hoặc bước nhảy độ cong {jump} 1/mm: {count}",
+    "forms.diagnostics.seams_regular": "Đường nối thông thường",
+    "forms.diagnostics.seams_unmeasured": "Chưa đo được: {count}"
+  },
+  "zh": {
+    "forms.diagnostics.seam_crease_value": "接缝：{count} · 最大法向夹角 {angle}°（有意设为尖锐）",
+    "forms.diagnostics.seam_value": "接缝：{count} · 最大法向夹角 {angle}° · 最大曲率跳变 {jump} 1/mm",
+    "forms.diagnostics.seams": "接缝连续性",
+    "forms.diagnostics.seams_beside_star": "星点旁的接缝",
+    "forms.diagnostics.seams_crease": "折痕接缝",
+    "forms.diagnostics.seams_ending_at_star": "止于星点的接缝",
+    "forms.diagnostics.seams_flagged": "超过法向夹角 {angle}° 或曲率跳变 {jump} 1/mm：{count}",
+    "forms.diagnostics.seams_regular": "常规接缝",
+    "forms.diagnostics.seams_unmeasured": "未测量：{count}"
+  }
+}

@@ -700,6 +700,26 @@ pub struct Refusal {
     pub internal: bool,
 }
 
+/// The largest normal angle and curvature jump along one seam ([`Body::seam_extremes`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeamExtreme {
+    /// The edge, by its index in the record.
+    pub edge: usize,
+    /// G1: the largest angle between the two faces' outward normals, degrees.
+    pub normal_angle_deg: f64,
+    /// G2: the largest jump of the normal sections' curvature across the seam, 1/mm.
+    pub curvature_jump_per_mm: f64,
+}
+
+/// Every seam between two faces of a body, each with its extremes ([`Body::seam_extremes`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeamExtremes {
+    /// The seams measured, in record order.
+    pub seams: Vec<SeamExtreme>,
+    /// Seams between two faces of which no station measured, in record indices.
+    pub unmeasured: Vec<usize>,
+}
+
 /// Where a ray first meets a body ([`Body::fire_ray`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayPick {
@@ -2921,6 +2941,44 @@ impl Body {
         let form = self.exact_form("direction into a face")?;
         let (body, order) = &*form;
         body.edge_inward(order, edge, face).map_err(|e| ops_failure("direction into a face", e))
+    }
+
+    /// The largest normal angle and curvature jump along each seam between two faces, at
+    /// `stations` even steps of its curve's parameter, its ends included, as solidcore measures
+    /// them ([`solidcore_ops::Body::continuity_report`] on every such edge, between the faces'
+    /// outward uses). Seams with no station measured are listed apart, in record indices.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, a station count outside
+    /// [`solidcore_ops::continuity::MIN_STATIONS`]..=[`solidcore_ops::continuity::MAX_STATIONS`],
+    /// a face with material on both sides and the kernel's failure.
+    pub fn seam_extremes(&self, stations: usize) -> Result<SeamExtremes> {
+        const WHAT: &str = "seam continuity";
+        let form = self.exact_form(WHAT)?;
+        let (body, order) = &*form;
+        let defaults = crate::ContinuityTolerances::default();
+        // Only the stations' values are read; the verdicts these tolerances give are not.
+        let tolerances = solidcore_ops::continuity::ContinuityTolerances {
+            gap_mm: defaults.gap_mm,
+            angle_rad: defaults.angle_deg.to_radians(),
+            curvature_per_mm: defaults.curvature_per_mm,
+            curvature_change_per_mm2: defaults.curvature_change_per_mm2,
+            curvature_change_rate_per_mm3: defaults.curvature_change_rate_per_mm3,
+        };
+        let report = body.continuity_report(order, &[], stations, tolerances).map_err(|e| ops_failure(WHAT, e))?;
+        let worst = |seam: &solidcore_ops::continuity::SeamReport, order: usize| seam.worst.get(order).and_then(|&i| seam.stations.get(i)).copied();
+        let seams = report
+            .seams
+            .iter()
+            .filter_map(|seam| {
+                Some(SeamExtreme {
+                    edge: seam.edge,
+                    normal_angle_deg: worst(seam, 1)?.normal_angle_deg,
+                    curvature_jump_per_mm: worst(seam, 2)?.curvature_jump_per_mm,
+                })
+            })
+            .collect();
+        Ok(SeamExtremes { seams, unmeasured: report.unmeasured })
     }
 
     /// The body's straight edges with exactly two planar faces, in record indices, for

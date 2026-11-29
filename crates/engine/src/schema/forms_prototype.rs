@@ -468,6 +468,49 @@ pub enum CheckStage {
     Fitting,
     Complete,
 }
+/// Which kind of seam between two fitted patches. A star point is a cage point where other than
+/// four edges meet (more than three on an open boundary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeamKind {
+    /// Neither patch touches a star point.
+    Regular,
+    /// A patch of it touches a star point, but the seam does not end at one.
+    BesideStarPoint,
+    /// The seam ends at a star point.
+    EndingAtStarPoint,
+    /// The seam lies on a creased cage edge: sharp by design, never flagged.
+    Crease,
+}
+/// One kind of seam: how many there are and how smoothly the patches meet across them.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub struct SeamRow {
+    pub kind: SeamKind,
+    /// Seams of this kind that measured.
+    pub seams: usize,
+    /// G1: the largest angle between the two patches' normals across these seams, degrees.
+    pub max_normal_angle_deg: f64,
+    /// G2: the largest jump of the curvature across them, 1/mm.
+    pub max_curvature_jump_per_mm: f64,
+    /// Seams past either threshold of [`SeamContinuity`].
+    pub over_threshold: usize,
+    /// Seams of this kind of which no station measured.
+    pub unmeasured: usize,
+}
+/// How smoothly the fitted patches meet, measured by the kernel along every seam between two of
+/// them at `stations` even steps, the ends included.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub struct SeamContinuity {
+    pub stations: usize,
+    /// A seam whose normal angle passes this is flagged, degrees.
+    pub angle_threshold_deg: f64,
+    /// A seam whose curvature jump passes this is flagged, 1/mm.
+    pub curvature_threshold_per_mm: f64,
+    /// One row per kind of seam the Form has.
+    pub kinds: Vec<SeamRow>,
+    /// Why the seams were not measured; then `kinds` is empty.
+    pub message: Option<String>,
+}
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct ValidationReply {
     pub tolerance_mm: f64,
@@ -479,4 +522,7 @@ pub struct ValidationReply {
     pub conversion: CheckResult,
     pub record: CheckResult,
     pub smlib: CheckResult,
+    /// The fitted patches' seams; `None` until the fit converted.
+    #[serde(default)]
+    pub seams: Option<SeamContinuity>,
 }

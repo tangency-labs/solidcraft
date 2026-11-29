@@ -6,7 +6,9 @@
 //! point is a vertex where other than four seams meet (more than three on an open boundary,
 //! where three is the regular count), and a crease is a seam on a creased cage edge.
 use super::Definition;
-use crate::Result;
+use crate::{DocError, Result};
+use solidcore_record::brep::Brep;
+use std::collections::BTreeSet;
 
 /// Stations along each seam, its ends included, so a seam's star-point end is one of them.
 pub const STATIONS: usize = crate::kernel::DEFAULT_SAMPLES;
@@ -52,7 +54,119 @@ pub fn thresholds() -> (f64, f64) {
 }
 
 /// The seams between two faces of `body`, the fitted Form of `definition`, one entry per kind
-/// that has any, in [`SeamKind`] order. Not measured yet: the test comes first.
-pub fn seam_continuity(_definition: &Definition, _body: &crate::kernel::Body, _patch_roots: Option<&[usize]>) -> Result<Vec<SeamKindContinuity>> {
-    Ok(Vec::new())
+/// that has any, in [`SeamKind`] order. `patch_roots` names each face's cage face, in record
+/// order; without it no seam is a crease.
+pub fn seam_continuity(definition: &Definition, body: &crate::kernel::Body, patch_roots: Option<&[usize]>) -> Result<Vec<SeamKindContinuity>> {
+    let kinds = seam_kinds(definition, body.record(), patch_roots)?;
+    let measured = body.seam_extremes(STATIONS)?;
+    let (angle, jump) = thresholds();
+    let mut rows: Vec<SeamKindContinuity> = SeamKind::ALL
+        .into_iter()
+        .map(|kind| SeamKindContinuity { kind, seams: 0, max_normal_angle_deg: 0.0, max_curvature_jump_per_mm: 0.0, over_threshold: 0, unmeasured: 0 })
+        .collect();
+    let kind_of = |edge: usize| kinds.get(edge).copied().flatten();
+    for seam in &measured.seams {
+        let Some(row) = kind_of(seam.edge).and_then(|kind| rows.iter_mut().find(|row| row.kind == kind)) else { continue };
+        row.seams += 1;
+        row.max_normal_angle_deg = row.max_normal_angle_deg.max(seam.normal_angle_deg);
+        row.max_curvature_jump_per_mm = row.max_curvature_jump_per_mm.max(seam.curvature_jump_per_mm);
+        // A value that is not a number is past its threshold too.
+        if row.kind != SeamKind::Crease && !(seam.normal_angle_deg <= angle && seam.curvature_jump_per_mm <= jump) {
+            row.over_threshold += 1;
+        }
+    }
+    for &edge in &measured.unmeasured {
+        if let Some(row) = kind_of(edge).and_then(|kind| rows.iter_mut().find(|row| row.kind == kind)) {
+            row.unmeasured += 1;
+        }
+    }
+    rows.retain(|row| row.seams + row.unmeasured > 0);
+    Ok(rows)
+}
+
+/// Each record edge's kind; `None` for an edge that is not a seam between two faces.
+fn seam_kinds(definition: &Definition, record: &Brep, patch_roots: Option<&[usize]>) -> Result<Vec<Option<SeamKind>>> {
+    let faces: Vec<Vec<u32>> = record
+        .edges
+        .iter()
+        .map(|edge| {
+            let mut faces: Vec<u32> = edge.uses.iter().map(|u| u.face).collect();
+            faces.sort_unstable();
+            faces.dedup();
+            faces
+        })
+        .collect();
+    // Per vertex: the edges that meet there, and whether one of them is on an open boundary.
+    let mut meets = vec![(0_usize, false); record.vertices.len()];
+    for (edge, faces) in record.edges.iter().zip(&faces) {
+        let [start, end] = edge.vertices;
+        for vertex in if start == end { vec![start] } else { vec![start, end] } {
+            if let Some(meet) = meets.get_mut(vertex as usize) {
+                meet.0 += 1;
+                meet.1 |= faces.len() < 2;
+            }
+        }
+    }
+    let star = |vertex: u32| meets.get(vertex as usize).is_some_and(|&(edges, boundary)| if boundary { edges > 3 } else { edges != 4 });
+    let mut star_face = vec![false; record.faces.len()];
+    for (edge, faces) in record.edges.iter().zip(&faces) {
+        if edge.vertices.iter().any(|&v| star(v)) {
+            for &face in faces {
+                if let Some(slot) = star_face.get_mut(face as usize) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    let creased = creased_face_pairs(definition, patch_roots)?;
+    Ok(record
+        .edges
+        .iter()
+        .zip(&faces)
+        .map(|(edge, faces)| {
+            let &[a, b] = faces.as_slice() else { return None };
+            let root = |face: u32| patch_roots.and_then(|roots| roots.get(face as usize)).copied();
+            let on_crease = matches!((root(a), root(b)), (Some(ra), Some(rb)) if creased.contains(&(ra.min(rb), ra.max(rb))));
+            Some(if on_crease {
+                SeamKind::Crease
+            } else if edge.vertices.iter().any(|&v| star(v)) {
+                SeamKind::EndingAtStarPoint
+            } else if [a, b].iter().any(|&f| star_face.get(f as usize).copied().unwrap_or(false)) {
+                SeamKind::BesideStarPoint
+            } else {
+                SeamKind::Regular
+            })
+        })
+        .collect())
+}
+
+/// The pairs of cage faces (by their patch-root index, smaller first) that share a creased cage
+/// edge. A hierarchical Form's roots are its layout's faces, as Finish names them.
+fn creased_face_pairs(definition: &Definition, patch_roots: Option<&[usize]>) -> Result<BTreeSet<(usize, usize)>> {
+    let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    let creases: BTreeSet<(usize, usize)> =
+        definition.cage.edge_creases.iter().filter(|c| c.sharpness > 0.0).map(|c| key(c.edge[0], c.edge[1])).collect();
+    if creases.is_empty() || patch_roots.is_none() {
+        return Ok(BTreeSet::new());
+    }
+    let layout = definition.hierarchy.as_ref().map(|h| h.layout()).transpose().map_err(|e| DocError::Invalid(e.to_string()))?;
+    let cage_faces = layout.as_ref().map_or(&definition.cage.faces, |layout| &layout.faces);
+    // Each creased cage edge to the faces that hold it.
+    let mut holders: std::collections::BTreeMap<(usize, usize), Vec<usize>> = std::collections::BTreeMap::new();
+    for (index, face) in cage_faces.iter().enumerate() {
+        for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
+            if creases.contains(&key(a, b)) {
+                holders.entry(key(a, b)).or_default().push(index);
+            }
+        }
+    }
+    let mut pairs = BTreeSet::new();
+    for faces in holders.values() {
+        for (i, &a) in faces.iter().enumerate() {
+            for &b in faces.iter().skip(i + 1) {
+                pairs.insert(key(a, b));
+            }
+        }
+    }
+    Ok(pairs)
 }
