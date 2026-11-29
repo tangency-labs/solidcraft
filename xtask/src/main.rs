@@ -52,9 +52,10 @@ commands:
   ui-containers   enforce the universal container for all UI hosts and the kit's tooltips
   layers          enforce the crate dependency layering (plan/architecture.md §3)
                   and the per-crate count of paths into solidcore internals (xtask/solidcore-paths.txt);
-                  `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet
-                  (xtask/kernel-coupling.txt): app crates' solidcore dependencies and references only fall;
-                  `layers --kernel-coupling-shrink` lowers its lines to today's counts,
+                  `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet: no app
+                  crate gains a solidcore dependency or reference over the merge base with origin/main
+                  (on main it only warns; with no git history, over xtask/kernel-coupling.txt);
+                  `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
                   `layers --kernel-coupling-print` prints today's coupling in its format
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
@@ -433,22 +434,7 @@ fn cmd_layers() -> Result<(), String> {
     }
     violations.extend(solidcore_paths::check(&paths, &baseline));
     let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&all));
-    let allowlist = std::fs::read_to_string(root().join(kernel_coupling::ALLOWLIST)).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
-    let verdict = kernel_coupling::check(&coupling, &allowlist);
-    println!(
-        "\nApp crates' coupling to solidcore ({}): {} direct dependencies, {} references in {} crates",
-        kernel_coupling::ALLOWLIST,
-        coupling.deps.len(),
-        coupling.refs.values().sum::<usize>(),
-        coupling.refs.len()
-    );
-    if !verdict.shrunk.is_empty() {
-        println!("update the allowlist: the coupling fell, so lower {} (`cargo xtask layers --kernel-coupling-shrink`):", kernel_coupling::ALLOWLIST);
-        for s in &verdict.shrunk {
-            println!("  - {s}");
-        }
-    }
-    violations.extend(verdict.errors);
+    violations.extend(kernel_coupling_verdict(&coupling, &all)?);
     violations.extend(kernel_coupling::renamed(&meta, &root()));
     println!();
     if violations.is_empty() {
@@ -461,6 +447,55 @@ fn cmd_layers() -> Result<(), String> {
         }
         Err(format!("{} layering violation(s)", violations.len()))
     }
+}
+
+/// The kernel-coupling ratchet (xtask/src/kernel_coupling.rs): against the merge base with
+/// origin/main, so main's drift since a branch started never fails it; on main itself it only
+/// warns; with no git history, against the allowlist. Returns the failures.
+fn kernel_coupling_verdict(
+    coupling: &kernel_coupling::Coupling,
+    all: &std::collections::BTreeMap<String, Vec<solidcore_paths::Site>>,
+) -> Result<Vec<String>, String> {
+    let root = root();
+    println!(
+        "\nApp crates' coupling to solidcore: {} direct dependencies, {} references in {} crates",
+        coupling.deps.len(),
+        coupling.refs.values().sum::<usize>(),
+        coupling.refs.len()
+    );
+    let on_main = std::env::var("GITHUB_REF").is_ok_and(|r| r == "refs/heads/main");
+    let Some(base) = kernel_coupling::find_base(&root, on_main) else {
+        println!("no git base: judging against {}", kernel_coupling::ALLOWLIST);
+        let allowlist = std::fs::read_to_string(root.join(kernel_coupling::ALLOWLIST)).map_err(|e| format!("{}: {e}", kernel_coupling::ALLOWLIST))?;
+        let verdict = kernel_coupling::check(coupling, &allowlist);
+        if !verdict.shrunk.is_empty() {
+            println!("the coupling fell below {} (`cargo xtask layers --kernel-coupling-shrink` lowers it):", kernel_coupling::ALLOWLIST);
+            for s in &verdict.shrunk {
+                println!("  - {s}");
+            }
+        }
+        return Ok(verdict.errors);
+    };
+    let idents = solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root)?);
+    let (files, manifests) = kernel_coupling::touched(&root, &base.rev, &idents, all)?;
+    let verdict = kernel_coupling::judge(coupling, &files, &manifests);
+    println!("judging what this tree adds to {} ({})", &base.rev[..base.rev.len().min(10)], base.how);
+    for s in &verdict.shrunk {
+        println!("  coupling fell: {s}");
+    }
+    if base.mode == kernel_coupling::Mode::Warn {
+        let gha = std::env::var_os("GITHUB_ACTIONS").is_some();
+        for e in &verdict.errors {
+            if gha {
+                // One annotation line: GitHub ends a workflow command at the first newline.
+                println!("::warning title=Kernel coupling rose on main::{}", e.replace('\n', "%0A"));
+            } else {
+                println!("warning (main, not a failure): {e}");
+            }
+        }
+        return Ok(Vec::new());
+    }
+    Ok(verdict.errors)
 }
 
 /// `cargo xtask layers --kernel-coupling-shrink`: lower xtask/kernel-coupling.txt to today's
