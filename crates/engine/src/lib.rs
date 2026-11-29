@@ -2959,8 +2959,8 @@ impl Session {
     /// later counted bodies once).
     ///
     /// Skipped when nothing the pass reads changed since the last one: the features (with the
-    /// names they pin), the reserved names and the model's results. A joint drag frame changes
-    /// only where occurrences are and the joints' values; walking every feature's result for it
+    /// names they pin), the reserved names, configuration table and the model's results. A joint
+    /// drag frame changes only where occurrences are and the joints' values; walking every feature's result for it
     /// took 40 ms a frame in a 5,484-feature assembly. The model is compared by allocation: the
     /// weak reference keeps the allocation, so a later model can't be mistaken for it.
     pub(crate) fn pin_body_names(&mut self) {
@@ -2970,7 +2970,10 @@ impl Session {
         let state = self.model.state();
         let unchanged = self.names_pinned.as_ref().is_some_and(|(doc, model)| {
             std::sync::Weak::as_ptr(model) == Arc::as_ptr(&state)
-                && (Arc::ptr_eq(doc, &self.doc) || (doc.features == self.doc.features && doc.reserved_body_names == self.doc.reserved_body_names))
+                && (Arc::ptr_eq(doc, &self.doc)
+                    || (doc.features == self.doc.features
+                        && doc.reserved_body_names == self.doc.reserved_body_names
+                        && doc.configs == self.doc.configs))
         });
         if unchanged {
             return;
@@ -2983,9 +2986,74 @@ impl Session {
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
+    // Only a table that proves mutual exclusion may keep a requested name through overlap.
+    fn configuration_alternatives(&self, first: u64, second: u64) -> bool {
+        use solidcraft_doc::config::{Column, RuleEffect, suppression_cell};
+
+        let table = &self.doc.configs;
+        let driven = |id| {
+            table.columns.contains(&Column::Suppress(id))
+                || table.rules.iter().any(|rule| rule.enabled && matches!(rule.effect, RuleEffect::DriveSuppression { feature, .. } if feature == id))
+        };
+        if first == second || table.rows.is_empty() || !driven(first) || !driven(second) {
+            return false;
+        }
+        if table.rules.is_empty() {
+            let column = |id| table.columns.iter().position(|column| *column == Column::Suppress(id));
+            let (Some(a), Some(b)) = (column(first), column(second)) else { return false };
+            return table.rows.iter().all(|row| {
+                let suppressed = |index: usize| row.cells.get(index).and_then(|cell| suppression_cell(cell.as_str()).ok());
+                matches!((suppressed(a), suppressed(b)), (Some(a), Some(b)) if a || b)
+            });
+        }
+        // Rules can override table cells; use the same effective suppression as activation.
+        table.rows.iter().all(|row| {
+            let mut trial = self.doc.as_ref().clone();
+            trial.apply_configuration(row.id).is_ok()
+                && matches!((trial.feature(first), trial.feature(second)), (Some(a), Some(b)) if a.suppressed || b.suppressed)
+        })
+    }
+
+    /// Restore recorded requests pinned before configuration authoring proved mutual exclusion.
+    /// Include suppressed features: their next activation must request the shared name too.
+    fn restore_configuration_body_names(&mut self) {
+        let mut restored = Vec::new();
+        for feature in &self.doc.features {
+            if feature.requested_body_names.is_empty() || matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
+                continue;
+            }
+            let mut names = feature.body_names.clone();
+            for (index, slot) in names.iter_mut().enumerate() {
+                let Some(base) = feature.requested_body_names.get(index).filter(|name| !name.is_empty()) else { continue };
+                if self.doc.features.iter().any(|other| {
+                    other.id != feature.id
+                        && other.body_names.iter().any(|name| name == base)
+                        && self.configuration_alternatives(feature.id, other.id)
+                }) {
+                    *slot = base.to_string();
+                }
+            }
+            if names != feature.body_names {
+                restored.push((feature.id, names));
+            }
+        }
+        if restored.is_empty() {
+            return;
+        }
+        for (id, names) in restored {
+            if let Some(feature) = self.doc_mut().feature_mut(id) {
+                feature.body_names = names;
+            }
+        }
+        // Unlike ordinary pins these change evaluated names. Rebuild, rather than blessing
+        // the old fingerprints, so downstream features see the restored names immediately.
+        self.refresh();
+    }
+
     /// The pass of [`Session::pin_body_names`] over every feature's result, run when something
     /// it reads changed.
     fn pin_body_names_pass(&mut self) {
+        self.restore_configuration_body_names();
         // With no body left and no feature holding a stored name, nothing the reserved numbers
         // guard is left, so the next body starts again at `Body1`.
         if !self.doc.reserved_body_names.is_empty()
@@ -3048,7 +3116,10 @@ impl Session {
                     names.resize(made.len(), String::new());
                 }
                 for (slot, &name) in names.iter_mut().zip(&made) {
-                    if *slot != name {
+                    let requested_is_taken = !matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })
+                        && !slot.trim().is_empty()
+                        && r.state.body(slot).is_some_and(|holder| self.configuration_alternatives(f.id, holder.feature));
+                    if *slot != name && !requested_is_taken {
                         *slot = name.to_string();
                     }
                 }

@@ -2530,6 +2530,7 @@ impl ImportLayout {
         }
         let mut source = f.clone();
         source.body_names.clear();
+        source.requested_body_names.clear();
         if let FeatureKind::Import { skip, .. } = &mut source.kind {
             skip.clear();
         }
@@ -2814,6 +2815,20 @@ fn hash_feature_json(f: &Feature, steps: &ImportDigests, h: &mut impl Hasher) ->
 }
 
 fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
+    // Requests record the user's naming intent; only the evaluated pins affect evaluation.
+    // Strip provenance for every kind, including imports and sketches, without changing
+    // document serialization or the full Feature equality used by history and script replay.
+    let definition;
+    let f = if f.requested_body_names.is_empty() {
+        f
+    } else {
+        definition = {
+            let mut feature = f.clone();
+            feature.requested_body_names.clear();
+            feature
+        };
+        &definition
+    };
     if matches!(&f.kind, FeatureKind::MeshImport { .. }) {
         let mut g = f.clone();
         let mut digests = Vec::new();
@@ -22888,7 +22903,7 @@ impl BodyNames {
         }
         let mut i = self.next.get(base).copied().unwrap_or(2);
         let name = loop {
-            let candidate = format!("{base} ({i})");
+            let candidate = disambiguated_body_name(base, i);
             i += 1;
             if self.taken.insert(candidate.clone()) {
                 break candidate;
@@ -22902,7 +22917,7 @@ impl BodyNames {
     fn first_free(&mut self, base: &str, from: u64) -> String {
         let mut i = from.max(self.next.get(base).map_or(0, |n| *n as u64));
         loop {
-            let candidate = format!("{base} ({i})");
+            let candidate = disambiguated_body_name(base, i);
             i += 1;
             if self.taken.insert(candidate.clone()) {
                 return candidate;
@@ -22911,13 +22926,26 @@ impl BodyNames {
     }
 }
 
+/// The canonical numbered fallback used by body-name allocation.
+fn disambiguated_body_name(base: &str, number: impl std::fmt::Display) -> String {
+    format!("{base} ({number})")
+}
+
+/// The base of a canonical numbered fallback, excluding spellings allocation never produces.
+/// This recognises the spelling only; callers must establish whether restoring it is appropriate.
+pub fn disambiguated_body_name_base(name: &str) -> Option<&str> {
+    let (base, suffix) = name.strip_suffix(')')?.rsplit_once(" (")?;
+    let number = suffix.parse::<usize>().ok()?;
+    (number >= 2 && !base.is_empty() && base.trim() == base && disambiguated_body_name(base, number) == name).then_some(base)
+}
+
 /// `base`, or `base (2)`, `base (3)`… if a body already has that name.
 fn unique_body_name(st: &ModelState, base: &str) -> String {
     let base = if base.trim().is_empty() { "Body" } else { base.trim() };
     if st.body(base).is_none() {
         return base.to_string();
     }
-    (2..).map(|i| format!("{base} ({i})")).find(|n| st.body(n).is_none()).unwrap_or_else(|| base.to_string())
+    (2..).map(|i| disambiguated_body_name(base, i)).find(|n| st.body(n).is_none()).unwrap_or_else(|| base.to_string())
 }
 
 /// The model as a component sees it: bodies and sketches of components placed differently from
@@ -24709,6 +24737,15 @@ pub(crate) mod cost_tests;
 #[cfg(test)]
 mod body_name_tests {
     use super::*;
+
+    #[test]
+    fn fallback_base_requires_the_allocators_canonical_spelling() {
+        assert_eq!(disambiguated_body_name_base("Nut (2)"), Some("Nut"));
+        assert_eq!(disambiguated_body_name_base("Nut (2) (3)"), Some("Nut (2)"));
+        for name in ["Nut", "Nut (1)", "Nut (0)", "Nut (02)", "Nut (+2)", "Nut ( 2)", " Nut (2)", "Nut (2) ", " (2)"] {
+            assert_eq!(disambiguated_body_name_base(name), None, "{name}");
+        }
+    }
 
     /// Imported bodies get the names one-at-a-time naming gives them, in time linear in the
     /// bodies: a board file with thousands of same-named parts once took minutes (#883).
