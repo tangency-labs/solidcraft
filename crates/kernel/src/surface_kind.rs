@@ -502,6 +502,18 @@ impl FaceSurface {
 /// ([`solidcore_ops::extended_levels::extended_levels`]). Empty for a plane that spans none.
 #[must_use]
 pub fn extended_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3]) -> Vec<f64> {
+    carried_levels(surface, plane, points, false)
+}
+
+/// Where the line through each of `points` along `plane`'s normal truly meets `surface` carried on
+/// without end: as [`extended_levels`], and for a torus the meetings with its tube (up to four a
+/// line) in place of its bounding span. Empty for a plane that spans none.
+#[must_use]
+pub fn meeting_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3]) -> Vec<f64> {
+    carried_levels(surface, plane, points, true)
+}
+
+fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3], exact: bool) -> Vec<f64> {
     use solidcore_ops::extended_levels::{Carried, extended_levels};
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let unit = |u: UnitVec3| arr(u.vec());
@@ -510,11 +522,14 @@ pub fn extended_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, p
         FaceSurface::Cylinder { origin, axis, radius } => Carried::Cylinder { origin: arr(origin), axis: unit(axis), radius },
         FaceSurface::Cone { apex, axis, half_angle } => Carried::Cone { apex: arr(apex), axis: unit(axis), half_angle },
         FaceSurface::Sphere { center, radius } => Carried::Sphere { center: arr(center), radius },
+        FaceSurface::Torus { center, axis, major, minor } if exact => Carried::TorusAbout { center: arr(center), axis: unit(axis), major, minor },
         FaceSurface::Torus { center, major, minor, .. } => Carried::Torus { center: arr(center), major, minor },
     };
     let points: Vec<[f64; 3]> = points.iter().map(|p| arr(*p)).collect();
     extended_levels(&carried, arr(plane.origin), arr(plane.x), arr(plane.y), &points).unwrap_or_default()
 }
+
+pub use solidcore_ops::bore_copies;
 
 #[cfg(test)]
 mod tests {
