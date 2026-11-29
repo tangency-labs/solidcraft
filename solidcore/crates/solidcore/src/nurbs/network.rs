@@ -13,7 +13,7 @@
 //! |----------------------|----------|
 //! | [`network_surface`]  | none     |
 //! | [`NetCurve`], [`PointCurve`], [`CrossFace`], [`FaceFrame`] | none |
-//! | [`NetworkRefusal`]   | none     |
+//! | [`NetworkSurfaceRefusal`]   | none     |
 //!
 //! Method:
 //! - Each curve is measured by (normalised) arc length. Where curves of the two directions cross
@@ -66,7 +66,7 @@
 //!   and the corner changes nothing further in. G2 on curves of both directions is not supported
 //!   yet, and closed curves are not supported yet.
 //!
-//! Deviations: none (no upstream counterpart). Refusals are [`NetworkRefusal`]s naming each
+//! Deviations: none (no upstream counterpart). Refusals are [`NetworkSurfaceRefusal`]s naming each
 //! curve by its family and its index in the caller's list ([`CurveId`]), where the SolidCraft
 //! copy formatted a message with its label. Input is hostile: sizes are capped, every
 //! evaluation is checked, and nothing here panics. No recursion.
@@ -101,7 +101,7 @@ const MIN_SPANS: usize = 8;
 /// Samples of a curve's arc-length table (its joints are added to them).
 const TABLE: usize = 256;
 /// Most joints of one curve ([`NetCurve::joints`]). A curve with more joints is refused
-/// ([`NetworkRefusal::TooManyPieces`]). It is above
+/// ([`NetworkSurfaceRefusal::TooManyPieces`]). It is above
 /// [`sources::MAX_CHAIN_CURVES`], so every chain of sketch curves a source accepts fits; only a
 /// chain of a body's edges, which has no limit of its own, can reach it.
 const MAX_JOINTS: usize = 1024;
@@ -239,7 +239,7 @@ pub struct Tolerances {
     pub fit: f64,
 }
 
-/// What a fit that could not be made close enough was fitting ([`NetworkRefusal::NotFitted`]).
+/// What a fit that could not be made close enough was fitting ([`NetworkSurfaceRefusal::NotFitted`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fitted {
     /// The curve itself.
@@ -250,7 +250,7 @@ pub enum Fitted {
 
 /// Why a network has no surface here, naming its curves as the caller gave them.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum NetworkRefusal {
+pub enum NetworkSurfaceRefusal {
     /// The curve has more than [`MAX_JOINTS`] joints (one more piece than joints).
     TooManyPieces {
         /// The curve.
@@ -438,7 +438,7 @@ pub enum NetworkRefusal {
 /// What stops a construction step: a refusal, or a failure of the kernel.
 #[derive(Debug)]
 enum Stop {
-    Refused(NetworkRefusal),
+    Refused(NetworkSurfaceRefusal),
     Failed(SolidError),
 }
 
@@ -448,15 +448,15 @@ impl From<SolidError> for Stop {
     }
 }
 
-impl From<NetworkRefusal> for Stop {
-    fn from(r: NetworkRefusal) -> Self {
+impl From<NetworkSurfaceRefusal> for Stop {
+    fn from(r: NetworkSurfaceRefusal) -> Self {
         Stop::Refused(r)
     }
 }
 
 type Step<T> = std::result::Result<T, Stop>;
 
-fn refuse<T>(r: NetworkRefusal) -> Step<T> {
+fn refuse<T>(r: NetworkSurfaceRefusal) -> Step<T> {
     Err(Stop::Refused(r))
 }
 
@@ -599,7 +599,7 @@ impl<'a> Track<'a> {
         } = c;
         let mut joints = curve.joints();
         if joints.len() > MAX_JOINTS {
-            return refuse(NetworkRefusal::TooManyPieces { curve: id });
+            return refuse(NetworkSurfaceRefusal::TooManyPieces { curve: id });
         }
         joints.retain(|j| j.is_finite() && *j > 0.0 && *j < 1.0);
         joints.sort_by(f64::total_cmp);
@@ -615,10 +615,9 @@ impl<'a> Track<'a> {
         let (t, is_joint): (Vec<f64>, Vec<bool>) = t.into_iter().unzip();
         let point = curve.is_point();
         let mut at = |tk: f64| -> Step<Vec3> {
-            curve
-                .point(tk)
-                .filter(|p| finite(*p))
-                .ok_or(Stop::Refused(NetworkRefusal::NotEvaluated { curve: id }))
+            curve.point(tk).filter(|p| finite(*p)).ok_or(Stop::Refused(
+                NetworkSurfaceRefusal::NotEvaluated { curve: id },
+            ))
         };
         let mut pts = Vec::new();
         for &tk in &t {
@@ -635,13 +634,13 @@ impl<'a> Track<'a> {
         if point {
             // Its parameter runs evenly: every value is the same point.
             if acc > 1e-9 || !acc.is_finite() {
-                return refuse(NetworkRefusal::PointMoves { curve: id });
+                return refuse(NetworkSurfaceRefusal::PointMoves { curve: id });
             }
             if condition
                 .as_ref()
                 .is_some_and(|(g, _)| *g != Continuity::G0)
             {
-                return refuse(NetworkRefusal::PointConditioned { curve: id });
+                return refuse(NetworkSurfaceRefusal::PointConditioned { curve: id });
             }
             let step = step(&t);
             return Ok(Track {
@@ -660,7 +659,7 @@ impl<'a> Track<'a> {
             });
         }
         if !(acc > 1e-9 && acc.is_finite()) {
-            return refuse(NetworkRefusal::NoLength { curve: id });
+            return refuse(NetworkSurfaceRefusal::NoLength { curve: id });
         }
         for x in &mut s {
             *x /= acc;
@@ -741,7 +740,9 @@ impl<'a> Track<'a> {
         self.curve
             .point(t)
             .filter(|p| finite(*p))
-            .ok_or(Stop::Refused(NetworkRefusal::NotEvaluated { curve: id }))
+            .ok_or(Stop::Refused(NetworkSurfaceRefusal::NotEvaluated {
+                curve: id,
+            }))
     }
 
     /// Normalised arc length at the curve's joints, in its current direction.
@@ -898,7 +899,7 @@ fn closest(a: &mut Track, b: &mut Track, tol: f64) -> Step<Crossing> {
         [c] => Ok(*c),
         [] => {
             let (gap, at) = miss.unwrap_or((f64::INFINITY, Vec3::ZERO));
-            refuse(NetworkRefusal::Miss {
+            refuse(NetworkSurfaceRefusal::Miss {
                 a: a.id,
                 b: b.id,
                 gap,
@@ -906,7 +907,7 @@ fn closest(a: &mut Track, b: &mut Track, tol: f64) -> Step<Crossing> {
                 tol,
             })
         }
-        _ => refuse(NetworkRefusal::CrossTwice { a: a.id, b: b.id }),
+        _ => refuse(NetworkSurfaceRefusal::CrossTwice { a: a.id, b: b.id }),
     }
 }
 
@@ -1178,7 +1179,7 @@ fn fit_direction(
             // the limit counts the even spans: the halvings add at most 2 MAX_HALVINGS more
             Some((_, what, off, joint)) if even.saturating_sub(1) * 2 > MAX_SPANS => {
                 // A joint is named only when it turns: pieces that meet tangent are no corner.
-                return refuse(NetworkRefusal::NotFitted {
+                return refuse(NetworkSurfaceRefusal::NotFitted {
                     what,
                     off,
                     joint: joint
@@ -1285,7 +1286,7 @@ fn placement(
         nodes.iter().map(|n| n.0).collect(),
         nodes.iter().map(|n| n.1).collect(),
     )
-    .map_err(|_| Stop::Refused(NetworkRefusal::CrossedOutOfOrder { curve: track.id }))?;
+    .map_err(|_| Stop::Refused(NetworkSurfaceRefusal::CrossedOutOfOrder { curve: track.id }))?;
     let mut at = Vec::new();
     let mut shift = Vec::new();
     for &(x, s, q) in crossings {
@@ -1352,7 +1353,7 @@ pub fn network_surface(
     u: Vec<NetworkCurve>,
     v: Vec<NetworkCurve>,
     tol: Tolerances,
-) -> Result<std::result::Result<BSplineSurface, NetworkRefusal>> {
+) -> Result<std::result::Result<BSplineSurface, NetworkSurfaceRefusal>> {
     match build(u, v, tol) {
         Ok(s) => Ok(Ok(s)),
         Err(Stop::Refused(r)) => Ok(Err(r)),
@@ -1366,7 +1367,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         return Err(Stop::Failed(bad("the tolerances must be positive")));
     }
     if u.len() > MAX_NETWORK_CURVES || v.len() > MAX_NETWORK_CURVES {
-        return refuse(NetworkRefusal::TooManyCurves);
+        return refuse(NetworkSurfaceRefusal::TooManyCurves);
     }
     let id = |family: Family, index: usize| CurveId { family, index };
     let mut us: Vec<Track> = u
@@ -1385,7 +1386,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             .zip(t.pts.last())
             .is_some_and(|(a, b)| a.distance(*b) <= tol.cross)
         {
-            return refuse(NetworkRefusal::Closed { curve: t.id });
+            return refuse(NetworkSurfaceRefusal::Closed { curve: t.id });
         }
     }
     let conditioned = |ts: &[Track]| ts.iter().any(|t| t.condition.is_some());
@@ -1394,14 +1395,14 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         // Conditions on curves of both directions meet at corners: two curves each way, and
         // G1 only (the corners of G2 on both are not built yet).
         if us.len() < 2 || vs.len() < 2 {
-            return refuse(NetworkRefusal::ConditionsBothWays);
+            return refuse(NetworkSurfaceRefusal::ConditionsBothWays);
         }
         if us
             .iter()
             .chain(&vs)
             .any(|t| t.continuity() == Continuity::G2)
         {
-            return refuse(NetworkRefusal::CurvatureBothWays);
+            return refuse(NetworkSurfaceRefusal::CurvatureBothWays);
         }
     }
     // Conditions go on the u-curves (on both directions when both carry some), and there are
@@ -1418,8 +1419,8 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         });
     let size = size.map_or(0.0, |(lo, hi)| lo.distance(hi));
     match (us.len(), vs.len()) {
-        (0, _) | (1, 0) => return refuse(NetworkRefusal::TooFewCurves),
-        (1, _) if !conditioned(&us) => return refuse(NetworkRefusal::OneCurve),
+        (0, _) | (1, 0) => return refuse(NetworkSurfaceRefusal::TooFewCurves),
+        (1, _) if !conditioned(&us) => return refuse(NetworkSurfaceRefusal::OneCurve),
         _ => {}
     }
     let (nu, nv) = (us.len(), vs.len());
@@ -1430,7 +1431,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         (0, 0) => {}
         (1, 0) if nu >= 2 && nv != 1 => {}
         (0, 1) if nv >= 2 && nu >= 2 => {}
-        _ => return refuse(NetworkRefusal::PointMisplaced),
+        _ => return refuse(NetworkSurfaceRefusal::PointMisplaced),
     }
 
     // Crossings: x[i][j] where u-curve i meets v-curve j (s along u-curve i, r along v-curve j).
@@ -1480,7 +1481,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                         }
                     }
                 }
-                None => return refuse(NetworkRefusal::OutOfOrder { curve: vj.id }),
+                None => return refuse(NetworkSurfaceRefusal::OutOfOrder { curve: vj.id }),
             }
         }
     } else if nv >= 1 {
@@ -1516,7 +1517,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                         c.s = 1.0 - c.s;
                     }
                 }
-                None => return refuse(NetworkRefusal::OutOfOrder { curve: ui.id }),
+                None => return refuse(NetworkSurfaceRefusal::OutOfOrder { curve: ui.id }),
             }
         }
     } else {
@@ -1565,7 +1566,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                 if let [a, b] = w {
                     if meet(*a, *b)? {
                         let (a, b) = (track(&mut us, i)?.id, track(&mut us, i + 1)?.id);
-                        return refuse(NetworkRefusal::MeetAtEnd { a, b });
+                        return refuse(NetworkSurfaceRefusal::MeetAtEnd { a, b });
                     }
                 }
             }
@@ -1576,14 +1577,14 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
     for ts in [&us, &vs] {
         for (i, t) in ts.iter().enumerate() {
             if t.point && i != 0 && i + 1 != ts.len() {
-                return refuse(NetworkRefusal::PointInside { curve: t.id });
+                return refuse(NetworkSurfaceRefusal::PointInside { curve: t.id });
             }
         }
     }
     // Conditions only on the first and last u-curve.
     for (i, t) in us.iter().enumerate() {
         if t.condition.is_some() && i != 0 && i + 1 != nu {
-            return refuse(NetworkRefusal::ConditionInside { curve: t.id });
+            return refuse(NetworkSurfaceRefusal::ConditionInside { curve: t.id });
         }
     }
     let end_order = [
@@ -1597,7 +1598,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
     // Conditions only on the first and last v-curve.
     for (j, t) in vs.iter().enumerate() {
         if t.condition.is_some() && j != 0 && j + 1 != nv {
-            return refuse(NetworkRefusal::ConditionInside { curve: t.id });
+            return refuse(NetworkSurfaceRefusal::ConditionInside { curve: t.id });
         }
     }
     let end_order_v = [
@@ -1634,7 +1635,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         for (j, vj) in vs.iter().enumerate() {
             if cross_at(&x, 0, j)?.r * vj.length > tol.cross {
                 let u0 = track(&mut us, 0)?.id;
-                return refuse(NetworkRefusal::MustStartOn { v: vj.id, u: u0 });
+                return refuse(NetworkSurfaceRefusal::MustStartOn { v: vj.id, u: u0 });
             }
         }
         vec![0.0]
@@ -2176,11 +2177,11 @@ fn end_conditions(
             let (d1, d2) = place.ders(vt, param(own, i)?)?;
             let len = d1.length();
             if !gt(len, 0.0) {
-                return refuse(NetworkRefusal::NoDirection { v: vl, u: ul });
+                return refuse(NetworkSurfaceRefusal::NoDirection { v: vl, u: ul });
             }
             if d1.dot(frame.n).abs() > det::sin(TANGENT_TOL) * len {
                 let degrees = det::asin((d1.dot(frame.n).abs() / len).clamp(0.0, 1.0)).to_degrees();
-                return refuse(NetworkRefusal::LeavesFace {
+                return refuse(NetworkSurfaceRefusal::LeavesFace {
                     v: vl,
                     u: ul,
                     continuity,
@@ -2190,7 +2191,7 @@ fn end_conditions(
             let a = d1.dot(frame.b);
             let outward = if end == 0 { a } else { -a };
             if outward <= det::sin(TANGENT_TOL) * len {
-                return refuse(NetworkRefusal::TurnsBack { v: vl, u: ul });
+                return refuse(NetworkSurfaceRefusal::TurnsBack { v: vl, u: ul });
             }
             let c = d1.dot(frame.t);
             let (mut kb, mut kt) = (0.0, 0.0);
@@ -2200,7 +2201,7 @@ fn end_conditions(
                 let got = d2.dot(frame.n) / d1.length_squared();
                 let scale = want.abs().max(1.0 / size.max(1e-9));
                 if (got - want).abs() > CURVATURE_TOL * scale {
-                    return refuse(NetworkRefusal::CurvatureOff {
+                    return refuse(NetworkSurfaceRefusal::CurvatureOff {
                         v: vl,
                         u: ul,
                         got,
@@ -2380,7 +2381,7 @@ impl EndCondition {
             let out = d1.dot(frame.b) * if self.end == 0 { 1.0 } else { -1.0 };
             if !gt(out, 0.0) {
                 let curve = track(us, self.curve)?.id;
-                return refuse(NetworkRefusal::TangentTurnsBack { curve });
+                return refuse(NetworkSurfaceRefusal::TangentTurnsBack { curve });
             }
             big = [big[0].max(d1.length()), big[1].max(d2.length())];
         }
@@ -2401,15 +2402,16 @@ fn end_frame(us: &mut [Track], up: &[Placement], i: usize, x: f64) -> Step<Frame
         .map(|(_, f)| f)
         .ok_or_else(|| internal("a conditioned curve without its face"))?;
     let f = face.frame(p, d1).ok_or_else(|| {
-        Stop::Refused(NetworkRefusal::FaceNotEvaluated {
+        Stop::Refused(NetworkSurfaceRefusal::FaceNotEvaluated {
             curve,
             at: p.to_array(),
         })
     })?;
-    let n = unit(f.normal).ok_or(Stop::Refused(NetworkRefusal::FaceNoNormal { curve }))?;
-    let t = unit(d1 - n * d1.dot(n)).ok_or(Stop::Refused(NetworkRefusal::AlongNormal { curve }))?;
+    let n = unit(f.normal).ok_or(Stop::Refused(NetworkSurfaceRefusal::FaceNoNormal { curve }))?;
+    let t = unit(d1 - n * d1.dot(n))
+        .ok_or(Stop::Refused(NetworkSurfaceRefusal::AlongNormal { curve }))?;
     let mut b = f.outward - n * f.outward.dot(n);
-    b = unit(b - t * b.dot(t)).ok_or(Stop::Refused(NetworkRefusal::NoOutward { curve }))?;
+    b = unit(b - t * b.dot(t)).ok_or(Stop::Refused(NetworkSurfaceRefusal::NoOutward { curve }))?;
     Ok(Frame {
         n,
         t,
@@ -2486,7 +2488,7 @@ fn network_params(rows: &[Vec<f64>], count: usize) -> Step<Vec<f64>> {
             let firsts: Vec<f64> = rows.iter().filter_map(|r| r.first().copied()).collect();
             let at_end = |x: f64| x <= 1e-9 || x >= 1.0 - 1e-9;
             if firsts.iter().any(|x| at_end(*x)) && !firsts.iter().all(|x| at_end(*x)) {
-                return refuse(NetworkRefusal::CrossEndAndPartway);
+                return refuse(NetworkSurfaceRefusal::CrossEndAndPartway);
             }
             Ok(vec![firsts.iter().sum::<f64>() / n])
         }
@@ -2497,7 +2499,7 @@ fn network_params(rows: &[Vec<f64>], count: usize) -> Step<Vec<f64>> {
                     return Err(internal("a curve without crossings"));
                 };
                 if !gt(b - a, 1e-12) {
-                    return refuse(NetworkRefusal::CrossOutOfOrder);
+                    return refuse(NetworkSurfaceRefusal::CrossOutOfOrder);
                 }
                 for (o, x) in out.iter_mut().zip(r) {
                     *o += (x - a) / (b - a) / n;
@@ -2510,7 +2512,7 @@ fn network_params(rows: &[Vec<f64>], count: usize) -> Step<Vec<f64>> {
                 *last = 1.0;
             }
             if out.windows(2).any(|w| !matches!(w, [a, b] if b - a > 1e-9)) {
-                return refuse(NetworkRefusal::SamePlace);
+                return refuse(NetworkSurfaceRefusal::SamePlace);
             }
             Ok(out)
         }
@@ -2532,7 +2534,7 @@ fn chord_params(us: &mut [Track]) -> Step<Vec<f64>> {
         }
         if !gt(d, 1e-9) {
             let (a, b) = (track(us, i - 1)?.id, track(us, i)?.id);
-            return refuse(NetworkRefusal::OnEachOther { a, b });
+            return refuse(NetworkSurfaceRefusal::OnEachOther { a, b });
         }
         acc += d;
         out.push(acc);
@@ -2632,7 +2634,7 @@ mod tests {
         s.nurb.as_ref().unwrap().clone()
     }
 
-    fn refused(u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>) -> NetworkRefusal {
+    fn refused(u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>) -> NetworkSurfaceRefusal {
         network_surface(u, vs, TOL).unwrap().unwrap_err()
     }
 
@@ -2821,11 +2823,11 @@ mod tests {
         let (a, b, c) = (Vec3::ZERO, v(10.0, 0.0, 0.0), v(4.0, 8.0, 0.0));
         assert_eq!(
             refused(vec![apex(a), apex(c)], vec![]),
-            NetworkRefusal::PointMisplaced
+            NetworkSurfaceRefusal::PointMisplaced
         );
         assert_eq!(
             refused(vec![line(a, b), apex(c)], vec![apex(a), line(c, b)]),
-            NetworkRefusal::PointMisplaced
+            NetworkSurfaceRefusal::PointMisplaced
         );
         assert!(!matches!(
             network_surface(vec![apex(c)], vec![line(a, c), line(c, b)], TOL),
@@ -2833,7 +2835,7 @@ mod tests {
         ));
         assert_eq!(
             refused(vec![line(a, b), apex(c)], vec![line(a, c)]),
-            NetworkRefusal::PointMisplaced
+            NetworkSurfaceRefusal::PointMisplaced
         );
         // A point between two curves of its direction.
         let mid = refused(
@@ -2844,14 +2846,14 @@ mod tests {
             ],
             vec![],
         );
-        assert_eq!(mid, NetworkRefusal::PointInside { curve: u_id(1) });
+        assert_eq!(mid, NetworkSurfaceRefusal::PointInside { curve: u_id(1) });
         let moving = NetworkCurve {
             curve: Box::new(Moving),
             condition: None,
         };
         assert_eq!(
             refused(vec![line(a, b), moving], vec![]),
-            NetworkRefusal::PointMoves { curve: u_id(1) }
+            NetworkSurfaceRefusal::PointMoves { curve: u_id(1) }
         );
         let with_g1 = NetworkCurve {
             curve: Box::new(PointCurve(c)),
@@ -2859,7 +2861,7 @@ mod tests {
         };
         assert_eq!(
             refused(vec![line(a, b), with_g1], vec![]),
-            NetworkRefusal::PointConditioned { curve: u_id(1) }
+            NetworkSurfaceRefusal::PointConditioned { curve: u_id(1) }
         );
     }
 
@@ -2926,7 +2928,7 @@ mod tests {
         };
         assert_eq!(
             refused(vec![curve(arc), line(a, c), line(b, c)], vec![]),
-            NetworkRefusal::MeetAtEnd {
+            NetworkSurfaceRefusal::MeetAtEnd {
                 a: u_id(0),
                 b: u_id(1)
             }
@@ -3037,7 +3039,7 @@ mod tests {
             vec![faint, line(v(0.0, 5.0, 0.0), v(10.0, 5.0, 0.0))],
             vec![],
         );
-        assert_eq!(r, NetworkRefusal::FaceNoNormal { curve: u_id(0) });
+        assert_eq!(r, NetworkSurfaceRefusal::FaceNoNormal { curve: u_id(0) });
         assert!(unit(v(2e-9, 0.0, 0.0)).is_some());
         assert!(unit(v(1e-9, 0.0, 0.0)).is_none());
     }
@@ -3149,7 +3151,7 @@ mod tests {
         let steep = line(v(0.0, 0.0, 0.0), v(0.0, 10.0, 5.0));
         let err = refused(vec![edge(), far], vec![steep, curve(side(10.0))]);
         assert!(
-            matches!(err, NetworkRefusal::LeavesFace { v, u, .. } if v == v_id(0) && u == u_id(0)),
+            matches!(err, NetworkSurfaceRefusal::LeavesFace { v, u, .. } if v == v_id(0) && u == u_id(0)),
             "{err:?}"
         );
     }
@@ -3377,7 +3379,7 @@ mod tests {
             ],
         );
         assert!(
-            matches!(miss, NetworkRefusal::Miss { a, b, .. }
+            matches!(miss, NetworkSurfaceRefusal::Miss { a, b, .. }
                 if (a == u_id(0) || a == u_id(1)) && b == v_id(1)),
             "{miss:?}"
         );
@@ -3396,14 +3398,14 @@ mod tests {
         });
         assert_eq!(
             refused(vec![circle, l([0.0, 0.0, 1.0], [1.0, 0.0, 1.0])], vec![]),
-            NetworkRefusal::Closed { curve: u_id(0) }
+            NetworkSurfaceRefusal::Closed { curve: u_id(0) }
         );
         assert_eq!(
             refused(
                 vec![l([0.0; 3], [0.0; 3]), l([0.0, 0.0, 1.0], [1.0, 0.0, 1.0])],
                 vec![]
             ),
-            NetworkRefusal::NoLength { curve: u_id(0) }
+            NetworkSurfaceRefusal::NoLength { curve: u_id(0) }
         );
         let nan = network_surface(
             vec![
@@ -3424,7 +3426,7 @@ mod tests {
             vec![l([0.0, 0.0, 0.0], [0.0, 5.0, 0.0]), wave],
         );
         assert!(
-            matches!(twice, NetworkRefusal::CrossTwice { .. }),
+            matches!(twice, NetworkSurfaceRefusal::CrossTwice { .. }),
             "{twice:?}"
         );
         // G2 on both directions: the corners of G2 both ways are not built yet.
@@ -3445,7 +3447,7 @@ mod tests {
                 l([10.0, 0.0, 0.0], [10.0, 5.0, 0.0]),
             ],
         );
-        assert_eq!(both, NetworkRefusal::CurvatureBothWays);
+        assert_eq!(both, NetworkSurfaceRefusal::CurvatureBothWays);
         let bad_tol = network_surface(
             vec![
                 l([0.0; 3], [1.0, 0.0, 0.0]),

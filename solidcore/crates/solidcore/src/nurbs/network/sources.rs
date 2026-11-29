@@ -43,7 +43,7 @@ const OP: &str = "nurbs::network::sources";
 
 /// Most pieces of one chain of sketch curves. A chain of a body's edges has no limit here: the
 /// network refuses any curve of more than its `MAX_JOINTS` joints (1024,
-/// [`super::NetworkRefusal::TooManyPieces`]). This limit is below that one, so the network
+/// [`super::NetworkSurfaceRefusal::TooManyPieces`]). This limit is below that one, so the network
 /// never refuses a chain of sketch curves for its pieces.
 pub const MAX_CHAIN_CURVES: usize = 1000;
 /// Most points a curve through 3D points follows (a longer list is resampled).

@@ -3,6 +3,9 @@
 //! are the record's ([`Curve`]), each over its natural range; ops checks the counts, converts,
 //! hands the kernel the model's zone tolerance and names its refusals.
 
+pub use solidcore::nurbs::network::sources::SourceRefusal;
+pub use solidcore::nurbs::network::{Continuity, CurveId, Family, Fitted, NetworkSurfaceRefusal};
+
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::math::Vec3;
@@ -88,18 +91,6 @@ macro_rules! refused {
 /// Most curves in one direction of a boundary surface's network.
 pub const MAX_BOUNDARY_CURVES: usize = net::MAX_NETWORK_CURVES;
 
-/// How smoothly a boundary surface meets the face beside one of its curves.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Continuity {
-    /// Position only.
-    #[default]
-    G0,
-    /// Tangent: the same tangent plane along the curve.
-    G1,
-    /// Curvature: the same tangent plane and normal curvature along the curve.
-    G2,
-}
-
 /// The face beside an edge of a boundary curve: its surface over its domain, and whether its
 /// loop runs the edge the way the chain does.
 #[derive(Clone, Debug, PartialEq)]
@@ -142,268 +133,9 @@ pub enum BoundaryCurve {
     Point([f64; 3]),
 }
 
-/// A curve of a boundary surface's network as the caller gave it: in `v` (else `u`), at
-/// `index`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CurveRef {
-    /// Whether it is one of the cross curves (`v`).
-    pub v: bool,
-    /// Its index in its list.
-    pub index: usize,
-}
-
-/// Why a curve of a boundary surface cannot be measured or evaluated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SourceProblem {
-    /// No pieces, or too many.
-    Count,
-    /// Pieces that do not meet end to end.
-    Apart,
-    /// No length.
-    NoLength,
-    /// It cannot be evaluated.
-    NotEvaluated,
-    /// A point that is not a finite number.
-    NotFinite,
-    /// A curve the kernel cannot make from its numbers, and why.
-    Refused(&'static str),
-    /// The face beside an edge, which the kernel cannot make from its numbers, and why.
-    FaceRefused(&'static str),
-    /// 3D points no smooth curve can be found through, and why.
-    NotFollowed(&'static str),
-}
-
-/// What a fit that could not be made close enough was fitting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FitTarget {
-    /// The curve itself.
-    Curve(CurveRef),
-    /// The surface's cross-boundary tangent along the curve.
-    CrossTangent(CurveRef),
-}
-
-/// Why a boundary surface is refused, naming its curves as the caller gave them (the kernel's
-/// `solidcore::nurbs::network::NetworkRefusal`, and a curve that cannot be made).
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(missing_docs)] // each field is the kernel's, documented there
-pub enum BoundaryRefusal {
-    Source {
-        curve: CurveRef,
-        problem: SourceProblem,
-    },
-    TooManyPieces {
-        curve: CurveRef,
-    },
-    NotEvaluated {
-        curve: CurveRef,
-    },
-    PointMoves {
-        curve: CurveRef,
-    },
-    PointConditioned {
-        curve: CurveRef,
-    },
-    NoLength {
-        curve: CurveRef,
-    },
-    Miss {
-        a: CurveRef,
-        b: CurveRef,
-        gap: f64,
-        at: [f64; 3],
-        tol: f64,
-    },
-    CrossTwice {
-        a: CurveRef,
-        b: CurveRef,
-    },
-    NotFitted {
-        what: FitTarget,
-        off: f64,
-        joint: Option<([f64; 3], f64)>,
-    },
-    CrossedOutOfOrder {
-        curve: CurveRef,
-    },
-    TooManyCurves,
-    Closed {
-        curve: CurveRef,
-    },
-    ConditionsBothWays,
-    CurvatureBothWays,
-    TooFewCurves,
-    OneCurve,
-    PointMisplaced,
-    OutOfOrder {
-        curve: CurveRef,
-    },
-    MeetAtEnd {
-        a: CurveRef,
-        b: CurveRef,
-    },
-    PointInside {
-        curve: CurveRef,
-    },
-    ConditionInside {
-        curve: CurveRef,
-    },
-    MustStartOn {
-        v: CurveRef,
-        u: CurveRef,
-    },
-    NoDirection {
-        v: CurveRef,
-        u: CurveRef,
-    },
-    LeavesFace {
-        v: CurveRef,
-        u: CurveRef,
-        continuity: Continuity,
-        degrees: f64,
-    },
-    TurnsBack {
-        v: CurveRef,
-        u: CurveRef,
-    },
-    CurvatureOff {
-        v: CurveRef,
-        u: CurveRef,
-        got: f64,
-        want: f64,
-    },
-    TangentTurnsBack {
-        curve: CurveRef,
-    },
-    FaceNotEvaluated {
-        curve: CurveRef,
-        at: [f64; 3],
-    },
-    FaceNoNormal {
-        curve: CurveRef,
-    },
-    AlongNormal {
-        curve: CurveRef,
-    },
-    NoOutward {
-        curve: CurveRef,
-    },
-    CrossEndAndPartway,
-    CrossOutOfOrder,
-    SamePlace,
-    OnEachOther {
-        a: CurveRef,
-        b: CurveRef,
-    },
-}
-
-fn curve_ref(c: net::CurveId) -> CurveRef {
-    CurveRef {
-        v: c.family == net::Family::V,
-        index: c.index,
-    }
-}
-
-fn continuity_of(c: net::Continuity) -> Continuity {
-    match c {
-        net::Continuity::G0 => Continuity::G0,
-        net::Continuity::G1 => Continuity::G1,
-        net::Continuity::G2 => Continuity::G2,
-    }
-}
-
-/// The kernel's refusal as ops names it (field for field).
-fn boundary_refusal(r: net::NetworkRefusal) -> BoundaryRefusal {
-    use net::NetworkRefusal as K;
-    use BoundaryRefusal as B;
-    let c = curve_ref;
-    match r {
-        K::TooManyPieces { curve } => B::TooManyPieces { curve: c(curve) },
-        K::NotEvaluated { curve } => B::NotEvaluated { curve: c(curve) },
-        K::PointMoves { curve } => B::PointMoves { curve: c(curve) },
-        K::PointConditioned { curve } => B::PointConditioned { curve: c(curve) },
-        K::NoLength { curve } => B::NoLength { curve: c(curve) },
-        K::Miss { a, b, gap, at, tol } => B::Miss {
-            a: c(a),
-            b: c(b),
-            gap,
-            at,
-            tol,
-        },
-        K::CrossTwice { a, b } => B::CrossTwice { a: c(a), b: c(b) },
-        K::NotFitted { what, off, joint } => B::NotFitted {
-            what: match what {
-                net::Fitted::Curve(x) => FitTarget::Curve(c(x)),
-                net::Fitted::CrossTangent(x) => FitTarget::CrossTangent(c(x)),
-            },
-            off,
-            joint,
-        },
-        K::CrossedOutOfOrder { curve } => B::CrossedOutOfOrder { curve: c(curve) },
-        K::TooManyCurves => B::TooManyCurves,
-        K::Closed { curve } => B::Closed { curve: c(curve) },
-        K::ConditionsBothWays => B::ConditionsBothWays,
-        K::CurvatureBothWays => B::CurvatureBothWays,
-        K::TooFewCurves => B::TooFewCurves,
-        K::OneCurve => B::OneCurve,
-        K::PointMisplaced => B::PointMisplaced,
-        K::OutOfOrder { curve } => B::OutOfOrder { curve: c(curve) },
-        K::MeetAtEnd { a, b } => B::MeetAtEnd { a: c(a), b: c(b) },
-        K::PointInside { curve } => B::PointInside { curve: c(curve) },
-        K::ConditionInside { curve } => B::ConditionInside { curve: c(curve) },
-        K::MustStartOn { v, u } => B::MustStartOn { v: c(v), u: c(u) },
-        K::NoDirection { v, u } => B::NoDirection { v: c(v), u: c(u) },
-        K::LeavesFace {
-            v,
-            u,
-            continuity,
-            degrees,
-        } => B::LeavesFace {
-            v: c(v),
-            u: c(u),
-            continuity: continuity_of(continuity),
-            degrees,
-        },
-        K::TurnsBack { v, u } => B::TurnsBack { v: c(v), u: c(u) },
-        K::CurvatureOff { v, u, got, want } => B::CurvatureOff {
-            v: c(v),
-            u: c(u),
-            got,
-            want,
-        },
-        K::TangentTurnsBack { curve } => B::TangentTurnsBack { curve: c(curve) },
-        K::FaceNotEvaluated { curve, at } => B::FaceNotEvaluated {
-            curve: c(curve),
-            at,
-        },
-        K::FaceNoNormal { curve } => B::FaceNoNormal { curve: c(curve) },
-        K::AlongNormal { curve } => B::AlongNormal { curve: c(curve) },
-        K::NoOutward { curve } => B::NoOutward { curve: c(curve) },
-        K::CrossEndAndPartway => B::CrossEndAndPartway,
-        K::CrossOutOfOrder => B::CrossOutOfOrder,
-        K::SamePlace => B::SamePlace,
-        K::OnEachOther { a, b } => B::OnEachOther { a: c(a), b: c(b) },
-    }
-}
-
-fn source_problem(p: sources::SourceRefusal) -> SourceProblem {
-    match p {
-        sources::SourceRefusal::Count => SourceProblem::Count,
-        sources::SourceRefusal::Apart => SourceProblem::Apart,
-        sources::SourceRefusal::NoLength => SourceProblem::NoLength,
-        sources::SourceRefusal::NotEvaluated => SourceProblem::NotEvaluated,
-        sources::SourceRefusal::NotFinite => SourceProblem::NotFinite,
-        sources::SourceRefusal::Refused(why) => SourceProblem::Refused(why),
-        sources::SourceRefusal::FaceRefused(why) => SourceProblem::FaceRefused(why),
-        sources::SourceRefusal::NotFollowed(why) => SourceProblem::NotFollowed(why),
-    }
-}
-
 /// The refusal of the source of the curve `at`.
-fn source_refused(at: CurveRef, problem: sources::SourceRefusal) -> Error {
-    Error::Boundary(BoundaryRefusal::Source {
-        curve: at,
-        problem: source_problem(problem),
-    })
+fn source_refused(at: CurveId, problem: SourceRefusal) -> Error {
+    Error::BoundarySource { curve: at, problem }
 }
 
 /// A record curve over a record interval, run the way `interval` runs, as the kernel's piece of
@@ -412,16 +144,11 @@ fn piece(
     k: &Kernel,
     curve: &Curve,
     interval: [f64; 2],
-    at: CurveRef,
+    at: CurveId,
 ) -> solidcore::Result<Out<sources::Piece>> {
     let record = match solidcore_convert::curve(curve) {
         Ok(record) => record,
-        Err(e) => {
-            return Ok(Err(source_refused(
-                at,
-                sources::SourceRefusal::Refused(e.0),
-            )))
-        }
+        Err(e) => return Ok(Err(source_refused(at, SourceRefusal::Refused(e.0)))),
     };
     Ok(sources::Piece::of_record(k, &record, interval)?.map_err(|p| source_refused(at, p)))
 }
@@ -431,12 +158,7 @@ macro_rules! sourced {
     ($e:expr, $at:expr) => {
         match $e {
             Ok(x) => x,
-            Err(problem) => {
-                return Ok(Err(Error::Boundary(BoundaryRefusal::Source {
-                    curve: $at,
-                    problem: source_problem(problem),
-                })))
-            }
+            Err(problem) => return Ok(Err(source_refused($at, problem))),
         }
     };
 }
@@ -445,7 +167,7 @@ macro_rules! sourced {
 fn net_curve<'k>(
     k: &'k Kernel,
     c: &BoundaryCurve,
-    at: CurveRef,
+    at: CurveId,
 ) -> solidcore::Result<Out<net::NetworkCurve<'k>>> {
     let mut condition = None;
     let curve: Box<dyn net::NetCurve + 'k> = match c {
@@ -475,7 +197,7 @@ fn net_curve<'k>(
                     let record = match solidcore_convert::surface(&b.surface) {
                         Ok(record) => record,
                         Err(e) => {
-                            let problem = sources::SourceRefusal::FaceRefused(e.0);
+                            let problem = SourceRefusal::FaceRefused(e.0);
                             return Ok(Err(source_refused(at, problem)));
                         }
                     };
@@ -487,11 +209,7 @@ fn net_curve<'k>(
             }
             if *continuity != Continuity::G0 {
                 let faces = sourced!(sources::EdgeFaces::new(k, sides)?, at);
-                let order = match continuity {
-                    Continuity::G2 => net::Continuity::G2,
-                    _ => net::Continuity::G1,
-                };
-                condition = Some((order, Box::new(faces) as Box<dyn net::CrossFace + 'k>));
+                condition = Some((*continuity, Box::new(faces) as Box<dyn net::CrossFace + 'k>));
             }
             Box::new(sourced!(
                 sources::CurveChain::new(k, chain, sources::Measure::Sampled, false)?,
@@ -521,13 +239,14 @@ fn record_spline(s: &BSplineSurface) -> Out<Surface> {
 
 /// The surface Boundary Surface builds through the curves `u` and the cross curves `v` (possibly
 /// none): the kernel's curve-network surface (`solidcore::nurbs::network`), curves crossing
-/// within `cross` and fitted within `fit` (mm). Ops converts the curves and faces and names the
-/// kernel's refusals ([`BoundaryRefusal`]).
+/// within `cross` and fitted within `fit` (mm). Ops converts the curves and faces and passes on
+/// the kernel's refusals.
 ///
 /// # Errors
-/// [`Error::Boundary`] for a network the kernel refuses, or a curve, an interval or a face it
-/// cannot make (naming the curve, [`BoundaryRefusal::Source`]); [`Error::Argument`] for a G1 or
-/// G2 edge with no face beside it; the kernel's status.
+/// [`Error::Boundary`] for a network the kernel refuses ([`NetworkSurfaceRefusal`]);
+/// [`Error::BoundarySource`] for a curve, an interval or a face it cannot make, naming the curve
+/// ([`SourceRefusal`]); [`Error::Argument`] for a G1 or G2 edge with no face beside it; the
+/// kernel's status.
 pub fn boundary_surface(
     u: &[BoundaryCurve],
     v: &[BoundaryCurve],
@@ -537,22 +256,15 @@ pub fn boundary_surface(
     run("network::boundary_surface", |k| {
         let k: &Kernel = k;
         let mut nets = [Vec::new(), Vec::new()];
-        for (family, list) in [u, v].iter().enumerate() {
+        for (slot, (family, list)) in nets.iter_mut().zip([(Family::U, u), (Family::V, v)]) {
             for (index, c) in list.iter().enumerate() {
-                let at = CurveRef {
-                    v: family == 1,
-                    index,
-                };
-                let made = refused!(net_curve(k, c, at)?);
-                if let Some(slot) = nets.get_mut(family) {
-                    slot.push(made);
-                }
+                slot.push(refused!(net_curve(k, c, CurveId { family, index })?));
             }
         }
         let [nu, nv] = nets;
         match net::network_surface(nu, nv, net::Tolerances { cross, fit })? {
             Ok(s) => Ok(record_spline(&s)),
-            Err(r) => Ok(Err(Error::Boundary(boundary_refusal(r)))),
+            Err(r) => Ok(Err(Error::Boundary(r))),
         }
     })?
 }
@@ -705,7 +417,10 @@ mod tests {
         }
     }
 
-    const U0: CurveRef = CurveRef { v: false, index: 0 };
+    const U0: CurveId = CurveId {
+        family: Family::U,
+        index: 0,
+    };
 
     /// A loft between two parallel lines is the plane strip between them, z = y / 2.
     #[test]
@@ -743,7 +458,10 @@ mod tests {
             1e-4,
         );
         assert!(
-            matches!(miss, Err(Error::Boundary(BoundaryRefusal::Miss { .. }))),
+            matches!(
+                miss,
+                Err(Error::Boundary(NetworkSurfaceRefusal::Miss { .. }))
+            ),
             "{miss:?}"
         );
         let bare = edges(
@@ -804,12 +522,7 @@ mod tests {
     #[test]
     fn edge_chains_name_what_the_kernel_refuses() {
         let far = || points([0.0, 10.0, 5.0], [10.0, 10.0, 5.0]);
-        let source = |problem| {
-            Err(Error::Boundary(BoundaryRefusal::Source {
-                curve: U0,
-                problem,
-            }))
-        };
+        let source = |problem| Err(Error::BoundarySource { curve: U0, problem });
         for interval in [[f64::NAN, 1.0], [0.0, f64::NAN]] {
             let nan = edges(
                 vec![edge(line([0.0; 3], [10.0, 0.0, 0.0]), interval, None)],
@@ -817,7 +530,7 @@ mod tests {
             );
             assert_eq!(
                 boundary_surface(&[nan, far()], &[], 0.01, 1e-4),
-                source(SourceProblem::NotEvaluated)
+                source(SourceRefusal::NotEvaluated)
             );
         }
         // a spline with two knots too few for its points
@@ -837,10 +550,10 @@ mod tests {
         assert!(
             matches!(
                 r,
-                Err(Error::Boundary(BoundaryRefusal::Source {
+                Err(Error::BoundarySource {
                     curve: U0,
-                    problem: SourceProblem::Refused(_)
-                }))
+                    problem: SourceRefusal::Refused(_)
+                })
             ),
             "{r:?}"
         );
@@ -873,10 +586,10 @@ mod tests {
         assert!(
             matches!(
                 r,
-                Err(Error::Boundary(BoundaryRefusal::Source {
+                Err(Error::BoundarySource {
                     curve: U0,
-                    problem: SourceProblem::FaceRefused(_)
-                }))
+                    problem: SourceRefusal::FaceRefused(_)
+                })
             ),
             "{r:?}"
         );

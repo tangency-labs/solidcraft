@@ -11,7 +11,9 @@
 //! The two-curve bridge with G0–G3 against a sketch's plane is [`crate::boundary`]; this is the
 //! general case: three or four sides, interior curves, 3D curves and edges.
 
-use solidcore_ops::network::{self as ops_net, Beside, BoundaryCurve as OpsCurve, BoundaryRefusal, CurveRef, EdgePiece, FitTarget, SourceProblem};
+use solidcore_ops::network::{
+    self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, NetworkSurfaceRefusal, SourceRefusal,
+};
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::brep::eval::CurveEval;
@@ -115,31 +117,41 @@ pub(crate) fn point_text(p: Vec3) -> String {
     format!("({}, {}, {})", c(p.x), c(p.y), c(p.z))
 }
 
+/// The curve `c` names, of `u` or `v`.
+fn curve_of<'c, 'a>(c: CurveId, u: &'c [BoundaryCurve<'a>], v: &'c [BoundaryCurve<'a>]) -> Option<&'c BoundaryCurve<'a>> {
+    (if c.family == Family::V { v } else { u }).get(c.index)
+}
+
+/// The label of the curve `c` names, or "a curve".
+fn label_of(c: CurveId, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> String {
+    curve_of(c, u, v).map_or_else(|| "a curve".to_owned(), |x| x.label.clone())
+}
+
+/// A curve the kernel cannot make, in the words the boundary surface has always used, naming
+/// it by label.
+fn describe_source(curve: CurveId, problem: SourceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
+    let l = label_of(curve, u, v);
+    let edges = matches!(curve_of(curve, u, v).map(|c| &c.source), Some(CurveSource::Edges { .. }));
+    KernelError::Invalid(match problem {
+        SourceRefusal::Count => format!("{l} has no curves, or too many"),
+        SourceRefusal::Apart => format!("{l}: its curves don't meet end to end"),
+        SourceRefusal::NoLength => format!("{l} has no length"),
+        SourceRefusal::NotEvaluated if edges => format!("{l}: an edge can't be evaluated"),
+        SourceRefusal::NotEvaluated => format!("{l} can't be evaluated"),
+        SourceRefusal::NotFinite => format!("{l} has a point that is not a finite number"),
+        SourceRefusal::Refused(why) => format!("{l}: {why}"),
+        SourceRefusal::FaceRefused(why) => return KernelError::Failed(format!("boundary surface: {l}: the face beside it: {why}")),
+        SourceRefusal::NotFollowed(why) => format!("{l} can't be followed smoothly: {why}"),
+    })
+}
+
 /// The refusal in the words the boundary surface has always used, naming the curves by label.
-fn describe(r: BoundaryRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
-    use BoundaryRefusal as R;
-    let label = |c: CurveRef| {
-        let list = if c.v { v } else { u };
-        list.get(c.index).map_or_else(|| "a curve".to_owned(), |x| x.label.clone())
-    };
+fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
+    use NetworkSurfaceRefusal as R;
+    let label = |c: CurveId| label_of(c, u, v);
     let invalid = KernelError::Invalid;
     let unsupported = |m: String| KernelError::Invalid(format!("not supported yet: {m}"));
     match r {
-        R::Source { curve, problem } => {
-            let l = label(curve);
-            let edges = matches!((if curve.v { v } else { u }).get(curve.index).map(|c| &c.source), Some(CurveSource::Edges { .. }));
-            invalid(match problem {
-                SourceProblem::Count => format!("{l} has no curves, or too many"),
-                SourceProblem::Apart => format!("{l}: its curves don't meet end to end"),
-                SourceProblem::NoLength => format!("{l} has no length"),
-                SourceProblem::NotEvaluated if edges => format!("{l}: an edge can't be evaluated"),
-                SourceProblem::NotEvaluated => format!("{l} can't be evaluated"),
-                SourceProblem::NotFinite => format!("{l} has a point that is not a finite number"),
-                SourceProblem::Refused(why) => format!("{l}: {why}"),
-                SourceProblem::FaceRefused(why) => return KernelError::Failed(format!("boundary surface: {l}: the face beside it: {why}")),
-                SourceProblem::NotFollowed(why) => format!("{l} can't be followed smoothly: {why}"),
-            })
-        }
         R::TooManyPieces { curve } => KernelError::TooLarge(format!("{} has more than 1024 pieces", label(curve))),
         R::NotEvaluated { curve } => invalid(format!("{} can't be evaluated", label(curve))),
         R::PointMoves { curve } => invalid(format!("{} is meant to be a point but moves", label(curve))),
@@ -156,8 +168,8 @@ fn describe(r: BoundaryRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Ker
         R::CrossTwice { a, b } => invalid(format!("{} and {} cross more than once", label(a), label(b))),
         R::NotFitted { what, off, joint } => {
             let name = match what {
-                FitTarget::Curve(c) => label(c),
-                FitTarget::CrossTangent(c) => format!("the cross-boundary tangent along {}", label(c)),
+                Fitted::Curve(c) => label(c),
+                Fitted::CrossTangent(c) => format!("the cross-boundary tangent along {}", label(c)),
             };
             let what = format!("{name} (off by {off:.2e} at the best fit)");
             unsupported(match joint {
@@ -295,6 +307,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         let nv: Vec<OpsCurve> = v.iter().map(&mut to_net).collect::<Result<_>>()?;
         let record = ops_net::boundary_surface(&nu, &nv, CROSS_TOLERANCE, FIT_TOLERANCE).map_err(|e| match e {
             solidcore_ops::Error::Boundary(r) => describe(r, u, v),
+            solidcore_ops::Error::BoundarySource { curve, problem } => describe_source(curve, problem, u, v),
             solidcore_ops::Error::Argument => KernelError::Invalid("boundary surface: a curve or face the kernel refuses".into()),
             other => KernelError::Failed(format!("boundary surface: {other}")),
         })?;
@@ -1300,16 +1313,16 @@ mod tests {
             },
             line3("p", Vec3::ZERO, Vec3::X),
         ];
-        let text = |index: usize, problem: SourceProblem| {
-            let e = describe(BoundaryRefusal::Source { curve: CurveRef { v: false, index }, problem }, &u, &[]);
+        let text = |index: usize, problem: SourceRefusal| {
+            let e = describe_source(CurveId { family: Family::U, index }, problem, &u, &[]);
             (matches!(e, KernelError::Invalid(_)), e.to_string())
         };
         let invalid = |m: &str| (true, KernelError::Invalid(m.into()).to_string());
-        assert_eq!(text(0, SourceProblem::NotEvaluated), invalid("s can't be evaluated"));
-        assert_eq!(text(1, SourceProblem::NotEvaluated), invalid("e: an edge can't be evaluated"));
-        assert_eq!(text(1, SourceProblem::Refused("why")), invalid("e: why"));
-        assert_eq!(text(2, SourceProblem::NotFollowed("why")), invalid("p can't be followed smoothly: why"));
-        let (is_invalid, face) = text(1, SourceProblem::FaceRefused("why"));
+        assert_eq!(text(0, SourceRefusal::NotEvaluated), invalid("s can't be evaluated"));
+        assert_eq!(text(1, SourceRefusal::NotEvaluated), invalid("e: an edge can't be evaluated"));
+        assert_eq!(text(1, SourceRefusal::Refused("why")), invalid("e: why"));
+        assert_eq!(text(2, SourceRefusal::NotFollowed("why")), invalid("p can't be followed smoothly: why"));
+        let (is_invalid, face) = text(1, SourceRefusal::FaceRefused("why"));
         assert!(!is_invalid && face.contains("e") && face.contains("why"), "{face}");
     }
 
