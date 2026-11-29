@@ -24,11 +24,14 @@
 //!
 //! A span's end is square (a planar cap in the station's plane), tapered or rounded
 //! ([`BeadEnd`]). A shaped end is a **leg law** ([`FootRamp`]): over the end's zone the legs
-//! and the sagitta shrink together by one share, so each station's section is the full one
-//! scaled about the root, down to the root itself at the tip; nothing is cut. A taper's share
-//! falls in a straight line over a zone as long as the bead is high (the bead's middle comes
-//! down at 45 degrees); a rounded end's share is `sin(theta)` over a zone one bead reach long,
-//! its stations placed by the angle `theta`, so the toes' outline on flat plates is a round.
+//! and the sagitta shrink together by one share, down to the root itself at the tip; nothing
+//! is cut. Each station's feet are solved on the supports at those legs: between two planes
+//! that is the full section scaled about the root, on a curved support a section of its own.
+//! A taper's share falls in a straight line over a zone as long as the bead is high (the
+//! bead's middle comes down at 45 degrees); a rounded end's share is `sin(theta)` over a zone
+//! one bead reach long, its stations placed by the angle `theta`, so on flat plates each toe's
+//! outline is a quarter ellipse, the zone's length along the joint and that toe's leg across
+//! it: a round where the leg is the reach.
 //!
 //! A station refused is a typed failure ([`crate::error::blend::BlendFailure`]): no toe at
 //! the leg on the face's side, or an arc that would cut into a face, are refusals that name
@@ -2484,22 +2487,63 @@ impl FootBlend {
         ))
     }
 
+    /// Whether the joint runs straight between two planes, read from the blend's own parts:
+    /// both supports planes and the leader's control points on one line, to rounding. The
+    /// edge's reading ([`FootBlend::of_edge`], which keeps the wedge) says so only where this
+    /// does; a definition's blend ([`FootBlendDefinition::blend`]) has no edge to read, so
+    /// what a build and its rebuild have to decide alike is decided from here.
+    ///
+    /// # Errors
+    ///
+    /// Those of reading the leader's control points.
+    fn straight_between_planes(&self) -> Result<bool> {
+        let flat = |side: &FootSide| {
+            matches!(
+                side.surface.geometry().kind(),
+                crate::surface::surface::p2::SurfaceKind::Plane(_)
+            )
+        };
+        if !self.sides.iter().all(flat) {
+            return Ok(false);
+        }
+        let (points, _) = self.leader.control_polygon()?;
+        let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+            return Ok(false);
+        };
+        let run = last - first;
+        let length = run.length();
+        if length <= 0.0 {
+            return Ok(false);
+        }
+        let dir = run * (1.0 / length);
+        // a control point off the line by rounding only: a few ulps of the leader's length
+        let slack = 1e-12 * (1.0 + length);
+        Ok(points.iter().all(|&p| {
+            let v = p - first;
+            (v - dir * v.dot(dir)).length() <= slack
+        }))
+    }
+
     /// Refuses a shaped end's section at the station `s` whose sagitta `sagitta` (the weld's,
     /// scaled with the section) is not below the station's bound
     /// ([`FootBlend::station_bound`]). Sampled, at the end's stations and between them, as the
     /// end's net is: the bound proved over the span ([`FootBlend::sagitta_within`]) is the
-    /// full section's, and a section scaled about the root has its own on a curved support.
-    /// On a straight edge between two planes nothing is read: the bound is the legs' times a
+    /// full section's, and a section at smaller legs has its own on a curved support.
+    /// On a straight joint between two planes nothing is read: the bound is the legs' times a
     /// number of the wedge alone, so the scaled sagitta is below the scaled section's bound
     /// wherever the weld's is below the full section's, which the span's check has shown (the
     /// planar bead's own size; a station's bound in floats could miss it by a last place).
+    /// That joint is known from the blend's own parts
+    /// ([`FootBlend::straight_between_planes`]), so a definition's rebuild, whose blend keeps
+    /// no wedge, skips the station's bound where its build did: read there, a convex sagitta
+    /// between the overhang bound and the planar bead's would build and then not rebuild.
     ///
     /// # Errors
     ///
     /// [`crate::blend::fillet_executive::NoRoomReason::BeadCutsFace`] at the station's root,
     /// with no size; those of [`FootBlend::station_bound`].
     fn ramp_sagitta(&self, k: &Kernel, s: &FootStation, sagitta: f64) -> Result<()> {
-        if self.planar.is_some() {
+        if self.planar.is_some() || self.straight_between_planes()? {
             return Ok(());
         }
         if sagitta != 0.0 && sagitta.abs() >= self.station_bound(k, s, sagitta)? {

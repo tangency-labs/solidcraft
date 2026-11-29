@@ -1341,9 +1341,11 @@ impl WallCut {
 /// - every corner: square ends there, no spans, each edge with one end at the vertex, and the
 ///   beads on one face (the floor), each with its other face (its wall);
 /// - an outside corner: two beads of the same legs on each face, the floor a plane (its
-///   normal the turning axis), each wall square to the floor where the bead meets it, to the
-///   weld's fit tolerance over the wall's leg (the turned section's gap to the second's);
+///   normal the turning axis), each wall's foot over the root along that normal, to the
+///   weld's fit tolerance (a wall square to the floor where the bead meets it; the turned
+///   section's gap to the second's);
 /// - an inside corner below 90°: both walls planes (each bead is cut in the other's plane),
+///   each square to the floor in the same way (the cut's block is sized for a square wall),
 ///   and each bead longer than its part behind the other's wall.
 ///
 /// Everything else at a corner is refused by `refuse`.
@@ -1444,6 +1446,22 @@ fn corner_beads(
                 })?
                 .unitize()
         };
+        // how far the foot on support `w` of a corner's bead end stands off the normal of its
+        // support `j` (the floor) through the root: `leg sin(delta)` for a wall `delta` off
+        // square to the floor. Read from the foot's place, not from the wall's normal at the
+        // foot: a wall curved in its section can stand upright at a foot that is not over
+        // the root
+        let off_square = |k: &Kernel, e: &CornerEnd, j: usize, w: usize| -> Result<f64> {
+            let root_uv = e.station.root_uv.get(j).copied().ok_or_else(|| {
+                defect("a corner's bead end had no root parameters on its floor, though every station is built with both")
+            })?;
+            let axis = normal(k, e, j, root_uv)?;
+            let foot = e.station.feet.get(w).copied().ok_or_else(|| {
+                defect("a corner's bead end had no foot on its wall, though every station is built with both")
+            })?;
+            let rise = foot - e.station.root;
+            Ok((rise - axis * rise.dot(axis)).length())
+        };
         let pairs: Vec<(usize, usize)> = (0..corner.len())
             .flat_map(|a| ((a + 1)..corner.len()).map(move |b| (a, b)))
             .collect();
@@ -1501,6 +1519,13 @@ fn corner_beads(
                     if !(ea.planar(wa) && eb.planar(wb)) {
                         return Err(refuse(v));
                     }
+                    // each wall square to the floor, as round an outside corner: the block
+                    // below is sized for a square wall (a bead's part behind a leaning wall
+                    // runs farther along it than `lead / sine`)
+                    let off = off_square(k, ea, ja, wa)? + off_square(k, eb, jb, wb)?;
+                    if off > WELD_FIT_TOLERANCE {
+                        return Err(refuse(v));
+                    }
                     // each bead is cut by a block sized from its own legs: its part behind
                     // the other's wall runs at most `lead / sine` along it from the vertex
                     for (me, cut_end, wall_end, w, u) in [
@@ -1541,18 +1566,14 @@ fn corner_beads(
                 } else {
                     -axis
                 };
-                // each wall square to the floor where the bead meets it: a wall `delta` off
-                // square leaves the turned section's wall foot `leg sin(delta)` off the
-                // second's, for each wall; built where that stays within the weld's fit
-                // tolerance, as every other rung of a bead
-                let off = |e: &CornerEnd, w: usize| -> Result<f64> {
-                    let uv = e.station.uv.get(w).copied().ok_or_else(|| {
-                        defect("a corner's bead end had no foot on its wall, though every station is built with both")
-                    })?;
-                    Ok(normal(k, e, w, uv)?.dot(axis).abs())
-                };
-                let wall_leg = legs_a.get(wa).copied().unwrap_or(0.0);
-                if wall_leg * (off(ea, wa)? + off(eb, wb)?) > WELD_FIT_TOLERANCE {
+                // each wall's foot over the root along the floor's normal: a foot `d` off it
+                // (`leg sin(delta)` for a wall `delta` off square) leaves the turned
+                // section's wall foot `d` off the axis, and the second's its own; built where
+                // the two together stay within the weld's fit tolerance, as every other rung
+                // of a bead. The floor feet and the root meet by construction (a planar
+                // floor, the same legs, the angle between the feet's directions)
+                let off = off_square(k, ea, ja, wa)? + off_square(k, eb, jb, wb)?;
+                if off > WELD_FIT_TOLERANCE {
                     return Err(refuse(v));
                 }
                 let angle = det::acos(ua.dot(ub).clamp(-1.0, 1.0));

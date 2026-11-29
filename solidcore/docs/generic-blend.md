@@ -345,12 +345,16 @@ rolling-ball blend, which it leaves unchanged.
   proof alone. A side whose support has no NURBS form is not proved and is searched as before;
   so are a shaped end's stations nearer its tip than its proof reaches.
 - **Shaped ends.** A tapered or rounded end is a **leg law** (`FootRamp`), not a cut: over the
-  end's zone, inside the span, the legs and the sagitta are the weld's times one share, so each
-  station's section is the whole one scaled about the root, down to the root alone at the tip. A
+  end's zone, inside the span, the legs and the sagitta are the weld's times one share, down to
+  the root alone at the tip. It is the leg distances that are scaled: each station's feet are
+  solved on the supports at those legs. Between two planes that is the whole section scaled about
+  the root; on a curved support it is a section of its own, not the whole one scaled. A
   taper's share falls in a straight line over a zone as long as the bead is high (the bead's middle
   comes down at 45 degrees; the zone holds a third of its prism, A L / 3). A rounded end's share is
   sin θ with the zone's fraction from the tip x = 1 − cos θ, over one bead reach R, so on flat
-  plates the toes' outline is a round of radius R (the zone holds 2 A R / 3); its net runs evenly
+  plates each toe's outline is a quarter ellipse, R along the joint and that toe's own leg across
+  it: a round of radius R where the leg is the reach (equal legs; with legs 3 and 5 the reach is 5
+  and the shorter toe runs on an ellipse of 3 by 5). The zone holds 2 A R / 3; its net runs evenly
   in θ, where the toe moves smoothly to the tip (in the leader's parameter it would move as √x).
   The zone's length is measured by arc length on the whole section at the span's end (its height
   along the direction to the chord's middle, its reach from the root, at 65 points) and kept as
@@ -434,20 +438,26 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
   (`lead` the larger leg plus the sagitta's size), so the block is `4 lead / sin θ` deep and twice
   that wide each way. A bead no longer than that part lies wholly behind the wall and is refused.
   Only the toes inside the block are excused from the toe check: just what the cut removes. Both
-  walls must be planes.
+  walls must be planes, each square to the floor where its bead meets it, to the weld's fit
+  tolerance as at an outside corner: the block's size is a square wall's (behind a leaning wall
+  a bead's part runs farther along it).
 - **Outside corner:** two beads only, of the same legs on each face, the shared face (the floor)
   a plane, whose normal is the turning axis, positive about `u1 × u2` (the directions to the floor
   feet). The first bead's end section is turned onto the second's by the angle between them (180
   degrees less the walls' angle). Each wall must be square to the floor where its bead meets it:
-  a wall `δ` off square leaves the turned section's wall foot `leg · sin δ` off the second's, and
-  the corner is built where the two walls' `leg (sin δ1 + sin δ2)` stays within the weld's fit
-  tolerance (0.01 mm), as every rung of a bead; the walls may be curved (a boss's arc). The piece
+  the bead's foot on the wall has to stand over the root along the floor's normal. A foot `d` off
+  that line (`leg · sin δ` for a wall `δ` off square) leaves the turned section's wall foot `d`
+  off the axis, and the corner is built where the two walls' `d1 + d2` stays within the weld's
+  fit tolerance (0.01 mm), as every rung of a bead. It is read from the foot's place, not from
+  the wall's normal there, so a wall curved in its section that is upright only at the foot is
+  refused; a wall curved along the joint may be built (a boss's arc). The piece
   is a solid of revolution (a cone and planes for a flat bead; Pappus gives its volume).
 
 The section faces keep their foot blend definitions through the joins and cuts (their records
 are the whole edge's; the cut is the face's trim). Spans or a shaped end at the vertex, an edge
 with both ends there, a third bead or different legs round an outside corner, a floor that is not
-a plane or a wall off square there, walls that are not planes below 90 degrees, beads with no
+a plane there, a wall off square to the floor (round an outside corner, or in an inside one
+below 90 degrees), walls that are not planes below 90 degrees, beads with no
 face in common and a bead wholly behind the other's wall are refused, naming the vertex.
 
 **Refusals.** Every refusal is typed, with a size that builds where one is proved:
