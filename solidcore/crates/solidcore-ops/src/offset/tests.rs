@@ -5114,6 +5114,11 @@ fn grown_napkin_ring(distance: f64) -> (Body, [usize; 3], crate::Result<()>) {
 ///   2 sin t0) + 2 (3/2 (pi - t0) - 4/15) (sectors) = 332/3 + 3 (pi - t0);
 /// - L = 16 (r = 2 over 8) + 57.6 (36 2 sin t0) + 2 (3 (pi - t0) - 4/5) = 72 + 6 (pi - t0).
 ///
+/// Each measure is within its relative accuracy, and the faces are placed within the body's
+/// tolerance `e`: the volume within `e A`, and each face's area within `e` times its boundary's
+/// length, the edges between the faces being the circles of radius 2 at z = +-4 and 3.6 at
+/// z = +-4.8, each on two faces: `2 (2 (2 pi 2) + 2 (2 pi 3.6))`.
+///
 /// Each face of the ring is moved onto its offset and each rim gets its tube: two faces more
 /// than the ring.
 #[test]
@@ -5131,15 +5136,16 @@ fn a_napkin_ring_grows_by_its_rims_ring_tori() {
     let (want_volume, want_area) = (2.0 * PI * moment, 2.0 * PI * boundary);
     let tolerance = grown.tolerance().unwrap();
     let (measured_volume, measured_area) = (volume(&grown), grown.area(1e-8).unwrap());
-    // each measure within its relative accuracy, the faces placed within the body's tolerance
     let bound = 1e-8 * want_volume + tolerance * want_area;
     assert!(
         (measured_volume - want_volume).abs() <= bound,
         "volume {measured_volume} vs {want_volume} within {bound}"
     );
+    let rims = 2.0 * (2.0 * (2.0 * PI * 2.0) + 2.0 * (2.0 * PI * 3.6));
+    let bound = 1e-8 * want_area + tolerance * rims;
     assert!(
-        rel(measured_area, want_area) <= 1e-8,
-        "area {measured_area} vs {want_area}"
+        (measured_area - want_area).abs() <= bound,
+        "area {measured_area} vs {want_area} within {bound} (tolerance {tolerance})"
     );
     let [f, _, _] = grown.counts().unwrap();
     assert_eq!(f, faces + 2, "the ring's {faces} faces, {edges} edges, {vertices} vertices");
