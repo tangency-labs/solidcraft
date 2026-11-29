@@ -2078,12 +2078,16 @@ fn blend_impl_in(
         ) if matches!(kind, Blend::Chamfer | Blend::Round) && setbacks.is_empty() => {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
             // which says what to change, the answer
-            if let Ok(Some(made)) = blend_running_out(body, order, kind, edges, &each) {
-                return Ok(Blended {
-                    dropped: vec![false; edges.len()],
-                    holes: Vec::new(),
-                    made,
-                });
+            match blend_running_out(body, order, kind, edges, &each) {
+                Ok(Some(made)) => {
+                    return Ok(Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made,
+                    });
+                }
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Ok(None) | Err(_) => {}
             }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,
             // built in turns; where they do not build, the refusal stands
@@ -3576,20 +3580,28 @@ fn cut_running_out(
 /// with the faces at the edge's ends carried on, stands behind it. Which backing gives that is
 /// decided from the geometry first, and only that one is built: where the part behind one of
 /// the edge's faces is a uniform prism along that face's normal ([`prism_slab`]), that slab
-/// moved past the face ([`slab_fill`]); else the part with each of the edge's faces moved the
-/// section's reach out along its normal, the faces around it extended or trimmed to meet it
-/// ([`moved_faces_fill`]). The fill so ends where the faces beside the edge's ends, carried on,
-/// close it. `None` where there is no such piece or a boolean gives nothing.
+/// moved past the face ([`slab_fill`]); else, or where that fill fails, the part with each of
+/// the edge's faces moved the section's reach out along its normal, the faces around it
+/// extended or trimmed to meet it ([`moved_faces_fill`]). The fill so ends where the faces
+/// beside the edge's ends, carried on, close it. `None` where there is no such piece or a
+/// boolean gives nothing.
 ///
 /// # Errors
-/// The kernel's errors from the slabs, the prism, the booleans and the classification.
+/// The kernel's errors from the moved faces, the prism, the booleans and the classification;
+/// [`Error::Cancelled`] and [`Error::OutOfFuel`] from any step.
 fn fill_running_out(
     out: &Body,
     prism: &Prism,
     p: &solidcore::blend::run_out::RunOut,
 ) -> Result<Option<Body>> {
     let fill = match prism_slab(out, p)? {
-        Some((slab, behind)) => slab_fill(prism, &slab, behind)?,
+        // a slab fill that fails is no backing: the faces moved out are, as where there is no
+        // such slab, unless the work was stopped
+        Some((slab, behind)) => match slab_fill(prism, &slab, behind) {
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(_) => moved_faces_fill(out, prism, p)?,
+            Ok(fill) => fill,
+        },
         None => moved_faces_fill(out, prism, p)?,
     };
     let Some(fill) = fill else {
@@ -3646,10 +3658,12 @@ fn moved_faces_fill(
 /// own tolerance ([`solidcore::blend::run_out::slab_is_prism`]). The faces it meets (those at
 /// the edge's ends, and those they run on into, a cove split between the two faces' sides among
 /// them) are then extrusions along `d`. `None` where neither slab is such a prism, or the part
-/// has nothing within it.
+/// has nothing within it; a face whose slab, boolean or check fails is skipped as one whose
+/// slab is not such a prism.
 ///
 /// # Errors
-/// The kernel's errors from the slab, the boolean and the check.
+/// The kernel's error from copying the part; [`Error::Cancelled`] and [`Error::OutOfFuel`] from
+/// any step.
 fn prism_slab(
     out: &Body,
     p: &solidcore::blend::run_out::RunOut,
@@ -3668,13 +3682,22 @@ fn prism_slab(
             holes: Vec::new(),
         };
         let [lo, hi] = s.levels;
-        let slab = crate::prism::extrude_planar_regions(&plane, &[rect], lo, hi)?;
-        let Some(behind) = crate::boolean::boolean(out.copy()?, slab, crate::BooleanOp::Intersect)?
-        else {
-            continue;
+        // a step that fails is a face whose slab is not such a prism, unless the work was
+        // stopped
+        let slab = match crate::prism::extrude_planar_regions(&plane, &[rect], lo, hi) {
+            Ok(slab) => slab,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(_) => continue,
         };
-        if read_body("prism_slab", &behind, |k, b| slab_is_prism(k, b, &s))? {
-            return Ok(Some((s, behind)));
+        let behind = match crate::boolean::boolean(out.copy()?, slab, crate::BooleanOp::Intersect) {
+            Ok(Some(behind)) => behind,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(None) | Err(_) => continue,
+        };
+        match read_body("prism_slab", &behind, |k, b| slab_is_prism(k, b, &s)) {
+            Ok(true) => return Ok(Some((s, behind))),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(false) | Err(_) => {}
         }
     }
     Ok(None)
