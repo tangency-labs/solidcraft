@@ -489,7 +489,7 @@ fn a_resident_mesh_matches_the_cpu() {
     for (name, body) in bodies() {
         let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: 0.01, angle: Some(std::f64::consts::PI / 9.0) }));
         let cpu = plan.evaluate_mesh();
-        let mut mesh = ok(gpu.prepare(&gpu_form(&plan)));
+        let mesh = ok(gpu.prepare(&gpu_form(&plan)));
         assert_eq!(mesh.vertex_count as usize, cpu.positions.len(), "{name}");
         assert_eq!(mesh.index_count as usize, cpu.triangles.len() * 3, "{name}");
         assert_eq!(mesh.vertex_face.len(), cpu.positions.len(), "{name}");
@@ -497,9 +497,6 @@ fn a_resident_mesh_matches_the_cpu() {
             assert!(t.iter().all(|&i| mesh.vertex_face[i as usize] == *f), "{name}: a triangle's vertices belong to its face");
         }
         let d = gpu.device();
-        let mut recorded = d.create_command_encoder(&Default::default());
-        gpu.record(&mut recorded, &mut mesh);
-        gpu.queue().submit([recorded.finish()]);
         let read = |src: &wgpu::Buffer, size: u64| {
             let dst = d.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("test read"),
@@ -508,6 +505,7 @@ fn a_resident_mesh_matches_the_cpu() {
                 mapped_at_creation: false,
             });
             let mut enc = d.create_command_encoder(&Default::default());
+            gpu.record(&mut enc, &mesh);
             enc.copy_buffer_to_buffer(src, 0, &dst, 0, size);
             gpu.queue().submit([enc.finish()]);
             let slice = dst.slice(..);
@@ -536,7 +534,7 @@ fn a_scene_in_one_dispatch_matches_each_body_on_the_cpu() {
         .collect();
     let gpu_plans: Vec<TessPlan> = plans.iter().map(gpu_form).collect();
     let refs: Vec<&TessPlan> = gpu_plans.iter().collect();
-    let mut mesh = ok(gpu.prepare_many(&refs));
+    let mesh = ok(gpu.prepare_many(&refs));
     assert_eq!(mesh.parts.len(), plans.len());
     let d = gpu.device();
     let size = u64::from(mesh.vertex_count) * VERTEX_STRIDE;
@@ -547,7 +545,7 @@ fn a_scene_in_one_dispatch_matches_each_body_on_the_cpu() {
         mapped_at_creation: false,
     });
     let mut enc = d.create_command_encoder(&Default::default());
-    gpu.record(&mut enc, &mut mesh);
+    gpu.record(&mut enc, &mesh);
     enc.copy_buffer_to_buffer(&mesh.vertices, 0, &dst, 0, size);
     gpu.queue().submit([enc.finish()]);
     let slice = dst.slice(..);

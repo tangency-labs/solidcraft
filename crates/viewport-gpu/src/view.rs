@@ -3302,9 +3302,9 @@ impl Batches {
                 None => {
                     let plans: Vec<&solidcore_tess::TessPlan> = chunk.iter().map(|b| &*b.plan).collect();
                     match tess.prepare_many(&plans) {
-                        Ok(mut m) => {
+                        Ok(m) => {
                             self.uploads.evaluated += plans.iter().map(|p| p.vertex_count() as u64).sum::<u64>();
-                            tess.record(encoder, &mut m);
+                            tess.record(encoder, &m);
                             let m = Arc::new(m);
                             self.resident.insert(k.clone(), (chunk.iter().map(|b| b.plan.clone()).collect(), m.clone()));
                             m

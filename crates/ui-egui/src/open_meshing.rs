@@ -392,9 +392,7 @@ pub(crate) fn warm(
     if plans && b.placed_definition().is_none_or(|id| !repeated.contains(&id)) {
         let _ = b.gpu_plan_at(q);
     }
-    // At Normal quality, `shown_mesh` computes `plan_mesh` lazily on hover via `plan_mesh_soon`
-    // (#3745), so building a second full CPU mesh for every body up-front wastes memory (#23914).
-    if q != DisplayQuality::Normal {
+    if plans || q != DisplayQuality::Normal {
         let _ = b.plan_mesh_in_place_at(q);
     }
 }

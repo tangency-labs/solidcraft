@@ -119,16 +119,14 @@ fn check_empty_tessellation(gpu: &TessGpu, plan: &TessPlan) {
     assert!(evaluated.normals.is_empty());
     assert!(evaluated.triangles.is_empty());
 
-    let mut mesh = ok(gpu.prepare(plan));
+    let mesh = ok(gpu.prepare(plan));
     assert_eq!(mesh.vertex_count, 0);
     assert_eq!(mesh.index_count, 0);
-    let eval = mesh.eval.as_ref().expect("compute inputs present before record");
-    assert!(eval._inputs[1].size() >= std::mem::size_of::<[u32; SURFACE_WORDS]>() as u64);
-    assert!(eval._inputs[2].size() >= std::mem::size_of::<f32>() as u64);
-    assert!(eval._inputs[3].size() >= std::mem::size_of::<[u32; VERTEX_WORDS]>() as u64);
+    assert!(mesh._inputs[1].size() >= std::mem::size_of::<[u32; SURFACE_WORDS]>() as u64);
+    assert!(mesh._inputs[2].size() >= std::mem::size_of::<f32>() as u64);
+    assert!(mesh._inputs[3].size() >= std::mem::size_of::<[u32; VERTEX_WORDS]>() as u64);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    gpu.record(&mut encoder, &mut mesh);
-    assert!(mesh.eval.is_none(), "compute inputs released after record");
+    gpu.record(&mut encoder, &mesh);
     gpu.queue.submit([encoder.finish()]);
     ok(gpu.device.poll(wgpu::PollType::wait_indefinitely()));
     let error = pollster::block_on(scope.pop());
