@@ -56,15 +56,18 @@
 //!   cross-boundary field has its own there. They agree only when the two faces bend alike at
 //!   the corner (S. A. Coons, 1967: the twist compatibility of a patch with cross-boundary
 //!   derivatives). So each field `T` is split into a coarse part `c` (its values at the
-//!   crossings, and a zero twist at a corner) and a residual `ρ = T − c`. The coarse parts give
-//!   a Boolean sum `C` as above, and each residual is added with Gregory's weight
-//!   (J. A. Gregory, "Smooth interpolation without twist constraints", 1974; R. E. Barnhill and
-//!   J. A. Gregory, "Compatible smooth interpolation in triangles", 1975):
-//!   `S = C + Σ β(t) ρ(s) a(s) / (a(s) + b(t))`, with `s` along the field's curve, `t` across,
-//!   `β` the across operator's basis for the field's derivative, `b` the parameter distance from
-//!   the field's own curve and `a` the distance to the conditioned crossing curves. Each
-//!   weight is 1 on its own curve and 0 on the crossing ones, so the surface takes each field
-//!   exactly along its curve and no twist is chosen. A weighted term is not a polynomial: it is
+//!   crossings, and a twist `X` at a corner: the mean of the two fields' there) and a residual
+//!   `ρ = T − c`. The coarse parts give a Boolean sum `C` as above, and each residual is added
+//!   with a weight after Gregory (J. A. Gregory, "Smooth interpolation without twist
+//!   constraints", 1974; R. E. Barnhill and J. A. Gregory, "Compatible smooth interpolation in
+//!   triangles", 1975): `S = C + Σ β(t) ρ(s) a(s)² / (a(s)² + b(t)²)`, with `s` along the
+//!   field's curve, `t` across, `β` the across operator's basis for the field's derivative, `a`
+//!   the product of the distances to the conditioned crossing curves and `b` the same product
+//!   over the conditioned curves of the field's own family ([`Weighted`]). The weights of the
+//!   two families add to 1, so `X` cancels and the surface does not depend on it; each weight
+//!   is 1 on its own curve and 0 on the crossing ones, so the surface takes each field exactly
+//!   along its curve. The squares keep the surface from bending off a face just inside its
+//!   edge, which a weight `a / (a + b)` does. A weighted term is not a polynomial: it is
 //!   fitted ([`fit_weighted`]) on a mesh graded toward each corner, so that the misfit the two
 //!   twists force stays in one small cell there, and a corner whose faces have no common
 //!   tangent plane is refused ([`NetworkSurfaceRefusal::CreasedCorner`]). With conditions on
@@ -102,11 +105,25 @@ const MAX_SPANS: usize = 512;
 /// about 1e-13 of rounding from the curves' crossings, so finer breaks resolve nothing. A
 /// corner's graded mesh ([`fit_weighted`]) stops above it.
 const BREAK_GAP: f64 = 1e-12;
-/// Where a fit is checked in each span, as fractions of the span: the quarter points and the
-/// midpoint. The error of a cubic that meets its data at a span's ends is `f⁗ h⁴ t²(1 − t)² / 24`
-/// (NURBS Book §9.2, Hermite remainder), largest at the midpoint; at the quarter points alone a
-/// check sees `t²(1 − t)²` at 9/16 of that peak.
+/// Where a corner's weighted terms are checked in each cell ([`fit_weighted`]), as fractions of
+/// the cell: the quarter points and the midpoint. The error of a cubic that meets its data at a
+/// cell's ends is `f⁗ h⁴ t²(1 − t)² / 24` (NURBS Book §9.2, Hermite remainder), largest at the
+/// midpoint; at the quarter points alone a check sees `t²(1 − t)²` at 9/16 of that peak.
 const SAMPLES: [f64; 3] = [0.25, 0.5, 0.75];
+/// Where the fits of one direction ([`fit_direction`]) are checked in each span: the quarter
+/// points, as in the construction this module was moved from. Checking them at [`SAMPLES`] too
+/// is a separate change.
+const DIRECTION_SAMPLES: [f64; 2] = [0.25, 0.75];
+/// The largest value, over the cells of a mesh graded by halving toward an end ([`graded`]),
+/// of the cubic spline with values 0 at every break, slope 1 at that end and slope 0 at the
+/// other, in units of the smallest cell's width `ε` ([`fit_weighted`]). The slopes `m_k` at the
+/// breaks follow from the continuity of the second derivative, `h_k m_(k−1) + 2 (h_(k−1) + h_k)
+/// m_k + h_(k−1) m_(k+1) = 0`; on cells `ε, ε, 2ε, 4ε, …` they give `m_1 = −0.2743`, and the
+/// first cell's cubic `ε (τ (1 − τ)² − m_1 τ² (1 − τ))` peaks at `0.1706 ε`. Each cell further
+/// out is twice as wide and its slopes about 0.35 times as large, so the first cell holds the
+/// peak (computed for 0 to 12 halvings, with spans beyond the graded ones from a quarter to
+/// four times as wide as the last of them).
+const CORNER_PEAK: f64 = 0.171;
 /// Fewest spans the fitting starts with in one direction.
 const MIN_SPANS: usize = 8;
 /// Samples of a curve's arc-length table (its joints are added to them).
@@ -1111,7 +1128,7 @@ impl EndFit {
 
 /// The common cubic space of a direction and each target's control points in it: breaks at
 /// `base` (increasing, from 0 to 1) each split into equal parts, refined until every target is
-/// within its tolerance at [`SAMPLES`] of every span. A G2 end gets one more knot in its end
+/// within its tolerance at [`DIRECTION_SAMPLES`] of every span. A G2 end gets one more knot in its end
 /// span, room for its second derivative. `ders` counts the derivatives at each end; a target
 /// that gives fewer there (a cross-boundary field at a corner, which is fitted free, #23840) is
 /// matched with values inside the end span in their place.
@@ -1187,7 +1204,7 @@ fn fit_direction(
                 .collect::<Step<_>>()?;
             let ctrl = fit.interp.fit(&data)?;
             for k in 0..spans {
-                for q in SAMPLES {
+                for q in DIRECTION_SAMPLES {
                     let t = br(k) + (br(k + 1) - br(k)) * q;
                     let off = space.eval(&ctrl, t, 0)?.distance((tg.value)(t)?);
                     if off > tg.tol && worst.as_ref().is_none_or(|(w, ..)| off / tg.tol > *w) {
@@ -1960,12 +1977,11 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
     }
     // The twist at each corner where conditioned curves of both directions meet
     // (`twist[eu][ev]`, #23840): the mean of the two fitted fields' derivatives there, exact from
-    // their splines. Where each field meets one conditioned crossing curve the two weights at the
-    // corner add to 1 and the twist cancels from the surface. Where a field meets two (`a = s (1
-    // − s)`) they add to less than 1 inside the patch, and the twist stays in the surface times
-    // `β β (1 − w_u − w_v)`: a surface whose faces agree then comes back only with their common
-    // twist, which the mean is. It also makes each residual's slope at the corner half the faces'
-    // disagreement, which sets the corner cell ([`fit_weighted`]).
+    // their splines. The weights add to 1 ([`Weighted`]), so the twist cancels from the surface
+    // and any value gives the same surface up to the fit. The mean is chosen because it makes
+    // each residual's slope at the corner half the faces' disagreement, not all of it on one
+    // side: that halves the misfit the corner cell holds and so doubles the cell
+    // ([`fit_weighted`]).
     let mut twist = [[Vec3::ZERO; 2]; 2];
     if both {
         for cu in ends.iter().flatten() {
@@ -2174,7 +2190,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             beta,
             rho_space: u_space.clone(),
             rho: rho.clone(),
-            own: cond.end,
+            family: flag(end_order),
             crossing: flag(end_order_v),
         });
         if let Some(slot) = rho_u.get_mut(cond.end) {
@@ -2204,15 +2220,16 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             beta,
             rho_space: v_space.clone(),
             rho: rho.clone(),
-            own: cond.end,
+            family: flag(end_order_v),
             crossing: flag(end_order),
         });
         if let Some(slot) = rho_v.get_mut(cond.end) {
             *slot = Some(rho);
         }
     }
-    // The corners, each with the size of its smallest cell: there the fit's cross derivative is
-    // off by about |ρ'| times the cell's width, kept within the fields' tolerance.
+    // The corners, each with the size of its smallest cell: along each edge the fit's cross
+    // derivative is off by at most CORNER_PEAK |ρ'| ε ([`fit_weighted`]), with ρ' the other
+    // field's residual slope at the corner, kept within the fields' tolerance.
     let tol_der = field_tols.iter().copied().fold(f64::INFINITY, f64::min);
     let mut corners: Vec<Corner> = Vec::new();
     for cu in ends.iter().flatten() {
@@ -2230,7 +2247,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                 v: track(&mut vs, cv.curve)?.id,
                 at,
                 cell: if gt(steep, 0.0) {
-                    tol_der / steep
+                    tol_der / (CORNER_PEAK * steep)
                 } else {
                     f64::INFINITY
                 },
@@ -2400,19 +2417,36 @@ fn end_conditions(
     Ok(ends)
 }
 
-/// A cross-boundary field's residual with Gregory's weight, where conditioned curves of both
-/// directions meet (#23840; J. A. Gregory, "Smooth interpolation without twist constraints",
-/// 1974; R. E. Barnhill and J. A. Gregory, 1975): `W(s, t) = β(t) ρ(s) a(s) / (a(s) + b(t))`,
-/// with `s` the network parameter along the field's curve and `t` across it.
+/// A cross-boundary field's residual with a Gregory-type weight, where conditioned curves of
+/// both directions meet (#23840; J. A. Gregory, "Smooth interpolation without twist
+/// constraints", 1974; R. E. Barnhill and J. A. Gregory, 1975):
+/// `W(s, t) = β(t) ρ(s) a(s)² / (a(s)² + b(t)²)`, with `s` the network parameter along the
+/// field's curve and `t` across it.
 ///
 /// `ρ` is the field less its coarse part (zero at every crossing), `β` the across operator's
 /// basis for the field's derivative (zero at every curve across, slope 1 at the field's own).
-/// `b` is the parameter distance from the field's own curve: `t`, or `1 − t` at the far end.
-/// `a` is the distance to the conditioned curves that cross it: conditions sit only on the first
-/// and last curve of a direction, at network parameter 0 and 1 ([`network_params`] puts them
-/// there), so `a` is `s`, `1 − s` or `s (1 − s)`. The weight is 1 along the field's curve (`b`
-/// = 0) and 0 along a conditioned crossing curve (`a` = 0): the surface takes each field there
-/// and adds nothing to the other's.
+/// Conditions sit only on the first and last curve of a direction, at network parameter 0 and 1
+/// ([`network_params`] puts them there). `a` is the product of the distances to the conditioned
+/// curves that cross the field's curve: `s`, `1 − s` or `s (1 − s)`. `b` is the same product
+/// over the conditioned curves of the field's own family, in `t`: `t`, `1 − t` or `t (1 − t)`.
+/// So with `A(u)` the product over the conditioned v-curves and `B(v)` the one over the
+/// conditioned u-curves, every u-field has the weight `w_u = A² / (A² + B²)` and every v-field
+/// `w_v = B² / (A² + B²)`. They add to 1 for any number of conditioned sides, so the twists of
+/// the coarse parts cancel from the surface: the coarse sum gains `X β(u) β(v)` at a corner and
+/// the two terms there lose `X β(u) β(v) (w_u + w_v)`. Each weight is 1 along its field's curve
+/// (`b` = 0) and 0 along a conditioned crossing curve (`a` = 0): the surface takes each field
+/// there and adds nothing to the other's.
+///
+/// Why squares. Along a u-curve at `v = 0`, the v-field's term `β(u) ρ_v(v) w_v` adds nothing
+/// to the value or the cross derivative (`ρ_v(0) = 0`, `w_v = 0`). Its second cross derivative
+/// is `β(u) (ρ_v'' w_v + 2 ρ_v' ∂_v w_v + ρ_v ∂_vv w_v)`, at `v = 0` just `2 β(u) D ∂_v w_v`
+/// with `D = ρ_v'(0) = T_v'(0) − X` (with the mean twist, half the faces' twist
+/// disagreement). With the weight `B / (A + B)`, `∂_v w_v = 1 / A` there: the surface bends off
+/// the face just inside the edge by `2 D β(u) / u` (one conditioned v-curve, at `u = 0`), all
+/// along the edge, whatever the faces' bend radius. With squares, `∂_v w_v = 2 B B' A² /
+/// (A² + B²)²` is 0 at `B = 0`, and so is the second cross derivative. The first term left is
+/// in the third, `3 ρ_v' ∂_vv w_v = 6 β D / A²` (`∂_vv w_v = 2 / A²` at `B = 0`), which tilts
+/// the cross derivative a distance `δ` inside the edge by `3 β D δ² / u²`.
 struct Weighted {
     /// The field's curve runs along u (a u-curve); else along v.
     along_u: bool,
@@ -2420,20 +2454,37 @@ struct Weighted {
     beta: Vec<f64>,
     rho_space: Space,
     rho: Vec<Vec3>,
-    /// The end of the across parameter where the field's curve is (0 or 1).
-    own: usize,
+    /// Which ends of the across parameter carry a conditioned curve of the field's own family
+    /// (its own curve's end is one of them).
+    family: [bool; 2],
     /// Which ends of the field's own parameter carry a conditioned crossing curve.
     crossing: [bool; 2],
 }
 
-/// A weighted term at one parameter along its field: `ρ` and `ρ'`, `a` and `a'`.
+/// The product of the distances from `x` to the ends of `[0, 1]` flagged in `ends`, and its
+/// derivative. An empty product is 1.
+fn distance_product(ends: [bool; 2], x: f64) -> [f64; 2] {
+    match ends {
+        [true, true] => [x * (1.0 - x), 1.0 - 2.0 * x],
+        [true, false] => [x, 1.0],
+        [false, true] => [1.0 - x, -1.0],
+        [false, false] => [1.0, 0.0],
+    }
+}
+
+/// A squared distance product `d²` and its derivative `2 d d'`.
+fn squared([d, dd]: [f64; 2]) -> [f64; 2] {
+    [d * d, 2.0 * d * dd]
+}
+
+/// A weighted term at one parameter along its field: `ρ` and `ρ'`, `a²` and `(a²)'`.
 #[derive(Clone, Copy)]
 struct AlongField {
     rho: [Vec3; 2],
     a: [f64; 2],
 }
 
-/// A weighted term at one parameter across its field: `β` and `β'`, `b` and `b'`.
+/// A weighted term at one parameter across its field: `β` and `β'`, `b²` and `(b²)'`.
 #[derive(Clone, Copy)]
 struct AcrossField {
     beta: [f64; 2],
@@ -2446,13 +2497,8 @@ impl Weighted {
             self.rho_space.eval(&self.rho, s, 0)?,
             self.rho_space.eval(&self.rho, s, 1)?,
         ];
-        let a = match self.crossing {
-            [true, true] => [s * (1.0 - s), 1.0 - 2.0 * s],
-            [true, false] => [s, 1.0],
-            [false, true] => [1.0 - s, -1.0],
-            // no conditioned crossing curve: the weight is 1 ([`Weighted::partial`])
-            [false, false] => [1.0, 0.0],
-        };
+        // no conditioned crossing curve: the weight is 1 ([`Weighted::partial`])
+        let a = squared(distance_product(self.crossing, s));
         Ok(AlongField { rho, a })
     }
 
@@ -2461,19 +2507,17 @@ impl Weighted {
             self.beta_space.eval(&self.beta, t, 0)?,
             self.beta_space.eval(&self.beta, t, 1)?,
         ];
-        let b = if self.own == 0 {
-            [t, 1.0]
-        } else {
-            [1.0 - t, -1.0]
-        };
+        let b = squared(distance_product(self.family, t));
         Ok(AcrossField { beta, b })
     }
 
-    /// The `(ds, dt)`-th partial derivative of `W` (each order 0 or 1). Where `a + b = 0` (the
-    /// corner itself, where the weight has no value) the weight is taken as on the field's own
-    /// curve: 1, with no slope. There `β = 0` and `ρ = 0`, so only the twist `β' ρ'` is left,
+    /// The `(ds, dt)`-th partial derivative of `W` (each order 0 or 1). With `P = a²` and
+    /// `Q = b²` the weight is `P / (P + Q)`. Where `P + Q = 0` (a corner, where the weight has
+    /// no value) the weight is taken as on the field's own curve: 1, with no slope. At the
+    /// corner of the field's own curve `β = 0` and `ρ = 0`, so only the twist `β' ρ'` is left,
     /// which keeps the field exact along its curve; the other curve's side is the misfit the
-    /// corner cell holds ([`fit_weighted`]).
+    /// corner cell holds ([`fit_weighted`]). At a corner away from its own curve `β` and `β'`
+    /// are both 0 and the term is 0 to first order.
     fn partial(&self, p: &AlongField, q: &AcrossField, ds: usize, dt: usize) -> Vec3 {
         let ([a, da], [b, db]) = (p.a, q.b);
         let sum = a + b;
@@ -2675,20 +2719,26 @@ impl TermGrid {
 /// along u and v and the net.
 ///
 /// The spaces are the directions' fitting spaces, graded toward each corner ([`graded`]) to its
-/// cell width. The sum is interpolated ([`complete`]) from its values at the breaks and its
-/// first derivatives at the ends. Interpolation is linear, so this is the sum of each term's
+/// cell width. The sum is interpolated ([`complete`]) from its values at the
+/// breaks and its first derivatives at the ends. Interpolation is linear, so this is the sum of each term's
 /// interpolant. Along a term's field's curve it takes value 0 and the residual as cross
 /// derivative, which the space holds exactly (the field's own control points less its coarse
 /// part's), so the surface's tangent there is exact; along a conditioned crossing curve, value
 /// 0 and cross derivative 0. At the corner the two ask for different twists, and each term
-/// takes its own field's ([`Weighted::partial`]): the other curve's cross derivative is then
-/// off by `ρ'` times a cubic that is 0 at every break with slope 1 at the corner, about
-/// `0.15 |ρ'| ε` in the first cell of width `ε`, and less in each cell further out. The cell
-/// width is set so that `|ρ'| ε` is within the fields' tolerance `tol_der`.
+/// takes its own field's ([`Weighted::partial`]). Along an edge the interpolant's cross
+/// derivative is the one-direction interpolant of the edge's data (the tensor interpolant's
+/// cross-derivative condition there), and the data are the field's own except the end slope at
+/// the corner, which is off by the other field's residual slope `ρ'`. So the cross derivative
+/// is off by `ρ'` times the cubic spline that is 0 at every break with slope 1 at the corner:
+/// at most [`CORNER_PEAK`] `|ρ'| ε` on the mesh graded to a smallest cell `ε`. The weight does
+/// not enter (it is 1 on the field's own edge and 0 on the other, with no slope across either).
+/// The caller sets `ε = tol_der / (CORNER_PEAK |ρ'|)`, `|ρ'|` the larger of the two residual
+/// slopes at the corner, so that this is within the fields' tolerance `tol_der`; the grading
+/// stops at a cell between `ε / 2` and `ε`.
 ///
 /// The sum, which is what the surface carries, is checked at [`SAMPLES`] of every cell: its
 /// value against `tol_pos` and its first derivatives against `tol_der`. A term alone is not
-/// checked: with a twist at a corner each term holds a part `X β β w` that only cancels in the
+/// checked: each term holds a part `X β β w` of the corner's twist that only cancels in the
 /// sum. A cell out of tolerance is split in the directions its misfit comes from and the sum is
 /// fitted again. A split that takes a direction past its fitting space's breaks and [`MAX_SPANS`]
 /// more (about twice `MAX_SPANS` basis functions, within the dense solve's
@@ -2754,9 +2804,13 @@ fn fit_weighted(
             return Ok((fu, fv, net));
         };
         // Which direction each failing sample's misfit comes from: the misfit of interpolation
-        // along u alone (through the sum at the sample's v, and its v-derivative) and along v
-        // alone. A cell is split in each direction whose own misfit is past half the tolerance,
-        // and in both where neither is (the misfit is then the two directions' together).
+        // along u alone (through the sum at the sample's v, and its v-derivative), `E_u`, and
+        // along v alone, `E_v`. The tensor interpolant is `I_u I_v`, and `1 − I_u I_v = (1 − I_u)
+        // + I_u (1 − I_v)`: its misfit is `E_u` plus `E_v` carried along u by `I_u`, which is
+        // `E_v` to within `I_u`'s own misfit on it. So a misfit past the tolerance has `E_u` or
+        // `E_v` past half of it, unless `I_u` carries `E_v` poorly. A cell is split in each
+        // direction whose own misfit is past half the tolerance, and in both where neither is
+        // (the misfit then comes from the two directions together).
         let rows = TermGrid::new(terms, &params(&iu), &pts(&gv))?;
         let cols = TermGrid::new(terms, &pts(&gu), &params(&iv))?;
         let line = |interp: &Interpolant, f: &dyn Fn(usize) -> Vec3| -> Step<Vec<Vec3>> {
@@ -3852,19 +3906,26 @@ mod tests {
     /// [0, 10]^2, the first u-curve G1 against the plane z = 0, the first v-curve G1 against
     /// z = c x y e^(-(x^2 + y^2) / r^2) over x < 0; and that face's slope along x = 0.
     fn sharp_corner(c: f64, r: f64) -> (Surface, impl Fn(f64) -> f64) {
-        let (us, vs) = sharp_curves(c, r);
+        let (us, vs) = sharp_curves(c, r, [false, false]);
         (built(us, vs), move |y: f64| {
             c * y * det::exp(-y * y / (r * r))
         })
     }
 
-    /// The curves of [`sharp_corner`].
-    fn sharp_curves<'a>(c: f64, r: f64) -> (Vec<NetworkCurve<'a>>, Vec<NetworkCurve<'a>>) {
-        let plane = Given(|_: Vec3| FaceFrame {
-            normal: v(0.0, 0.0, 1.0),
-            outward: v(0.0, 1.0, 0.0),
-            form: [0.0; 3],
-        });
+    /// The curves of [`sharp_corner`]; with `far` the last u-curve (y = 10) and the last
+    /// v-curve (x = 10) G1 against the plane z = 0 beyond them too.
+    fn sharp_curves<'a>(
+        c: f64,
+        r: f64,
+        far: [bool; 2],
+    ) -> (Vec<NetworkCurve<'a>>, Vec<NetworkCurve<'a>>) {
+        let plane = |outward: Vec3| {
+            Given(move |_: Vec3| FaceFrame {
+                normal: v(0.0, 0.0, 1.0),
+                outward,
+                form: [0.0; 3],
+            })
+        };
         // along x = 0: f_x = c y g and f_xy = c g (1 - 2 y^2 / r^2), g = e^(-y^2 / r^2)
         let bump = Given(move |at: Vec3| {
             let g = det::exp(-at.y * at.y / (r * r));
@@ -3878,27 +3939,64 @@ mod tests {
         });
         let u0 = NetworkCurve {
             curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
-            condition: Some((Continuity::G1, Box::new(plane) as Box<dyn CrossFace>)),
+            condition: Some((
+                Continuity::G1,
+                Box::new(plane(v(0.0, 1.0, 0.0))) as Box<dyn CrossFace>,
+            )),
         };
         let v0 = NetworkCurve {
             curve: Box::new(F(|t: f64| v(0.0, 10.0 * t, 0.0))),
             condition: Some((Continuity::G1, Box::new(bump) as Box<dyn CrossFace>)),
         };
-        let flat = |a: Vec3, b: Vec3| curve(move |t: f64| lerp(a, b, t));
-        (
-            vec![u0, flat(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0))],
-            vec![v0, flat(v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0))],
-        )
+        let edge = |a: Vec3, b: Vec3, outward: Option<Vec3>| NetworkCurve {
+            curve: Box::new(F(move |t: f64| lerp(a, b, t))),
+            condition: outward.map(|o| (Continuity::G1, Box::new(plane(o)) as Box<dyn CrossFace>)),
+        };
+        let u1 = edge(
+            v(0.0, 10.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            far[0].then(|| v(0.0, -1.0, 0.0)),
+        );
+        let v1 = edge(
+            v(10.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            far[1].then(|| v(-1.0, 0.0, 0.0)),
+        );
+        (vec![u0, u1], vec![v0, v1])
     }
+
+    /// The bending face of [`sharp_curves`] along x = 0: its slope `f_x` and twist `f_xy` at `y`.
+    fn sharp_face(c: f64, r: f64, y: f64) -> (f64, f64) {
+        let g = det::exp(-y * y / (r * r));
+        (c * y * g, c * g * (1.0 - 2.0 * y * y / (r * r)))
+    }
+
+    /// The fields' fit tolerance on the networks of [`sharp_curves`]: 1e-4 of the largest
+    /// field, and every field there is the step to the curve across, 10 mm per unit.
+    const SHARP_TOL_DER: f64 = 1e-3;
+
+    /// How far the surface of [`sharp_curves`] may rise off the plane beyond 5 r, where every
+    /// face is flat. Every curve and the plane faces' fields have z = 0, and a fit of zero data
+    /// is zero, so only the bending face's field gives height. With the weights adding to 1
+    /// ([`Weighted`]) the corners' twists cancel, and the height is `β(u) ρ_v(v) w_v` with `ρ_v`
+    /// that field less its values at the crossings (0 at y = 0, below 1e-8 at y = 10). Beyond
+    /// 5 r the field is below 10 c 5 r e^-25 (1e-8 for c, r ≤ 10) plus its fit error: within
+    /// `SHARP_TOL_DER` at the quarter points of each span, so within 16/9 of it at the midpoint
+    /// (the Hermite remainder `t²(1 − t)²`, [`SAMPLES`]). `β` is at most 1/4 (`u (1 − u)`; with
+    /// both v-curves conditioned `u (1 − u)²`, at most 4/27) and `w_v` at most 1. The weighted
+    /// terms' fit adds up to `TOL.fit`.
+    const SHARP_FLAT: f64 = 0.25 * (16.0 / 9.0 * SHARP_TOL_DER + 1e-8) + TOL.fit;
 
     /// G1 on a curve and a cross curve that meet at a corner where one face bends sharply and
     /// the other not at all (#23840). At the corner the faces are tangent, and their twists
-    /// differ by c x 10 x 10 against fields of 10 (up to 3000 times the field). The surface
+    /// differ by c x 10 x 10 against fields of 10 (up to 1000 times the field). The surface
     /// leaves both faces tangent along both edges within 0.01° (the fields' tolerance, 1e-4 of
     /// the field, is about 0.006°), also at 1e-2 to 1e-7 of the edge from the corner, inside
-    /// and outside the corner's smallest cell. The corner stays local: beyond 5 r from it, where
-    /// both faces are flat, the surface is the plane. (Fed into the blends across the patch,
-    /// the faces' mean twist made the middle sag by up to 9 mm.)
+    /// and outside the corner's smallest cell. Just inside the edges (0.5 % and 2 % in, half
+    /// the edge or more from the corner) the tilt is within [`sharp_inside_bounds`]. The corner
+    /// stays local: beyond 5 r from it, where both faces are flat, the surface is the plane.
+    /// (Fed into the blends across the patch, the faces' mean twist made the middle sag by up
+    /// to 9 mm.)
     #[test]
     fn a_face_bending_sharply_at_a_corner_is_local() {
         for c in [0.3, 1.0, 3.0, 10.0] {
@@ -3910,7 +4008,6 @@ mod tests {
                 // more samples near the corner, where the faces differ
                 let near = (2..=7).map(|k| det::powi(10.0, -k));
                 let along = (0..=80).map(|k| det::powi(f64::from(k) / 80.0, 2));
-                let mut worst = [0.0f64; 2];
                 for f in along.chain(near) {
                     let (u, w) = at(f, f);
                     let p = eval(&s, u, dv[0]);
@@ -3925,27 +4022,27 @@ mod tests {
                         off_v < 0.01,
                         "c = {c}, r = {r}: {off_v}° off the bending face at {q:?}"
                     );
-                    worst = [worst[0].max(off_u), worst[1].max(off_v)];
                 }
-                // just inside the plane's edge (0.5 % and 2 % in) and the bending face's, half
-                // the edge or more from the corner, for the record: G1 does not fix them
-                let mut inside = [0.0f64; 4];
                 for k in 20..=40 {
                     let f = f64::from(k) / 40.0;
-                    for (slot, g) in inside.chunks_mut(2).zip([0.005, 0.02]) {
-                        let (u, w) = at(f, g);
-                        slot[0] = slot[0].max(normal_off(&s, u, w, v(0.0, 0.0, 1.0)));
-                        let (u, w) = at(g, f);
-                        let q = eval(&s, du[0], w);
-                        slot[1] = slot[1].max(normal_off(&s, u, w, v(-slope(q.y), 0.0, 1.0)));
+                    for d in [0.005, 0.02] {
+                        let (plane_bound, bend_bound) = sharp_inside_bounds(c, r, f, d);
+                        let (u, w) = at(f, d);
+                        let off = normal_off(&s, u, w, v(0.0, 0.0, 1.0));
+                        assert!(
+                            off < plane_bound,
+                            "c = {c}, r = {r}: {off}° off the plane {d} in at {f}, bound {plane_bound}°"
+                        );
+                        let (u, w) = at(d, f);
+                        let q = eval(&s, u, w);
+                        let (fx, fxy) = sharp_face(c, r, q.y);
+                        let off = normal_off(&s, u, w, v(-fx, -q.x * fxy, 1.0));
+                        assert!(
+                            off < bend_bound,
+                            "c = {c}, r = {r}: {off}° off the bending face {d} in at {f}, bound {bend_bound}°"
+                        );
                     }
                 }
-                eprintln!(
-                    "sharp c = {c}, r = {r}: on the edges {worst:?}; 0.5 % in (plane, bend) {:?}, 2 % in {:?}",
-                    &inside[..2],
-                    &inside[2..]
-                );
-                // beyond 5 r the bending face is flat to c 5 r e^-25 (below 1e-9)
                 for i in 0..=20 {
                     for j in 0..=20 {
                         let (u, w) = at(f64::from(i) / 20.0, f64::from(j) / 20.0);
@@ -3959,12 +4056,167 @@ mod tests {
             }
         }
         // c = 30: the bending face's own field (up to 64 per unit, with its slope 3000 at the
-        // corner) is not fitted within 512 spans of the v-direction, before any weighting
+        // corner) is not fitted within 512 spans of the v-direction, before any weighting.
+        //
+        // No test reaches CornerNotFitted, and none can cheaply: the corner's cell needs
+        // `tol_der / (CORNER_PEAK s)` for a residual slope `s` at the corner, and goes below the
+        // break floor (4e-12) only for `s` near 1e9 times the fields' tolerance, while a field
+        // whose slope at the corner is 3000 times its size already fails its own fit, as here.
+        // Away from the corner the terms are the fields' splines times a weight that is smooth
+        // at the scale of the distance to the corner, which the graded mesh resolves.
         for r in [0.5, 1.0, 2.0] {
-            let (us, vs) = sharp_curves(30.0, r);
+            let (us, vs) = sharp_curves(30.0, r, [false, false]);
             let got = network_surface(us, vs, TOL).unwrap();
-            eprintln!("sharp c = 30, r = {r}: {:?}", got.as_ref().map(|_| "built"));
+            assert!(
+                matches!(
+                    got,
+                    Err(NetworkSurfaceRefusal::NotFitted {
+                        what: Fitted::CrossTangent(id),
+                        joint: None,
+                        ..
+                    }) if id == v_id(0)
+                ),
+                "c = 30, r = {r}: {:?}",
+                got.map(|_| "built")
+            );
         }
+    }
+
+    /// The bounds (degrees) on the tilt of [`sharp_curves`]'s surface at the fraction `f` along
+    /// an edge and `d` in from it: off the plane inside its edge (v = d), and off the bending
+    /// face inside its edge (u = d). The surface maps `(u, v)` to about `(10 u, 10 v)` in the
+    /// plane, and its height is `β(u) ρ(v) w_v` ([`SHARP_FLAT`]), with `β = u (1 − u)`,
+    /// `w_v = v² / (u² + v²)` and `ρ` the bending face's field less its crossings' values:
+    /// `|ρ(v)| ≤ D v` and `|ρ'| ≤ D` with `D = 100 c` (its twist at the corner in network units;
+    /// the field is `10 sin atan f_x`).
+    ///
+    /// Inside the plane's edge ([`Weighted`]): `w_v ≤ d² / u²` and `∂_v w_v ≤ 2 d / u²`, so
+    /// `|∂_v z| ≤ β (D d · 2 d + D d²) / u² = 3 β D d² / u²`, the remainder after the squared
+    /// weight; and `|∂_u z| ≤ (|1 − 2u| + 2β / u) D d³ / u²`. Inside the bending face's edge the
+    /// face's normal at the same point is `(−f_x, −x f_xy, 1)`, and the surface's slopes differ
+    /// from it by `|f_x| (2 d + 3 d² / v²)` across (the across operator's own curvature, `2 d`,
+    /// which G1 leaves free, and the weight's `3 d² / v²`) and `d² (10 |f_xy| (1 + d / v²) +
+    /// 2 |f_x| d / v³)` along. Each bound is the angle of those slopes over 10 mm per unit,
+    /// times a safety factor of 1.25 for the steps taken as exact (the plane map, the normal
+    /// taken from the slopes alone), plus 0.01° for the fits.
+    fn sharp_inside_bounds(c: f64, r: f64, f: f64, d: f64) -> (f64, f64) {
+        let big_d = 100.0 * c;
+        let beta = f * (1.0 - f);
+        let zv = 3.0 * beta * big_d * d * d / (f * f);
+        let zu = ((1.0 - 2.0 * f).abs() + 2.0 * beta / f) * big_d * d * d * d / (f * f);
+        // the angle (degrees) of a slope (mm per mm)
+        let angle = |slope: f64| (1.25 * det::atan(slope)).to_degrees() + 0.01;
+        let (fx, fxy) = sharp_face(c, r, 10.0 * f);
+        let across = fx.abs() * (2.0 * d + 3.0 * d * d / (f * f));
+        let along =
+            d * d * (10.0 * fxy.abs() * (1.0 + d / (f * f)) + 2.0 * fx.abs() * d / (f * f * f));
+        (
+            angle(det::hypot(zu, zv) / 10.0),
+            angle(det::hypot(across, along)),
+        )
+    }
+
+    /// Three and four sides G1 on [`sharp_curves`] (#23840): the far u-curve, and then the far
+    /// v-curve too, against the plane, so the bending face's field meets two conditioned
+    /// curves (`a = v (1 − v)`) and at its corner the faces disagree. Tangent to its face along
+    /// every conditioned edge within 0.01° (the fields' tolerance, about 0.006°), also near the
+    /// corners; flat beyond 5 r within [`SHARP_FLAT`]. (With the weight `b` the plain distance
+    /// from a field's own edge, the weights added to less than 1 and the mean twist stayed in
+    /// the surface: 0.27 mm off the plane beyond 5 r at c = 1, 2.7 mm at c = 10.)
+    #[test]
+    fn conditions_on_three_and_four_sides_where_the_faces_disagree() {
+        for far in [[true, false], [true, true]] {
+            for c in [1.0, 10.0] {
+                for r in [0.5, 1.0, 2.0] {
+                    let (us, vs) = sharp_curves(c, r, far);
+                    let s = built(us, vs);
+                    let (du, dv) = domain(&s);
+                    let at =
+                        |f: f64, g: f64| (du[0] + (du[1] - du[0]) * f, dv[0] + (dv[1] - dv[0]) * g);
+                    let near = (2..=7).map(|k| det::powi(10.0, -k));
+                    let along = (0..=80).map(|k| det::powi(f64::from(k) / 80.0, 2));
+                    let up = v(0.0, 0.0, 1.0);
+                    for f in along.chain(near).flat_map(|f| [f, 1.0 - f]) {
+                        let mut edges = vec![("first u", at(f, 0.0)), ("last u", at(f, 1.0))];
+                        if far[1] {
+                            edges.push(("last v", at(1.0, f)));
+                        }
+                        for (name, (u, w)) in edges {
+                            let off = normal_off(&s, u, w, up);
+                            assert!(off < 0.01, "{far:?} c = {c}, r = {r}: {off}° off the plane on the {name} curve at {f}");
+                        }
+                        let (u, w) = at(0.0, f);
+                        let q = eval(&s, u, w);
+                        let off = normal_off(&s, u, w, v(-sharp_face(c, r, q.y).0, 0.0, 1.0));
+                        assert!(
+                            off < 0.01,
+                            "{far:?} c = {c}, r = {r}: {off}° off the bending face at {q:?}"
+                        );
+                    }
+                    for i in 0..=20 {
+                        for j in 0..=20 {
+                            let (u, w) = at(f64::from(i) / 20.0, f64::from(j) / 20.0);
+                            let p = eval(&s, u, w);
+                            assert!(
+                                p.y < 5.0 * r || p.z.abs() < SHARP_FLAT,
+                                "{far:?} c = {c}, r = {r}: {p:?} off the plane, bound {SHARP_FLAT}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same network given with its curves reversed and in the other order, both ways
+    /// (#23840): the network orders and orients them, so the surface is the same, to rounding.
+    #[test]
+    fn conditions_both_ways_with_curves_reversed_and_out_of_order() {
+        struct Rev(Box<dyn NetCurve>);
+        impl NetCurve for Rev {
+            fn point(&mut self, t: f64) -> Option<Vec3> {
+                self.0.point(1.0 - t)
+            }
+        }
+        let flip = |cs: Vec<NetworkCurve<'static>>| -> Vec<NetworkCurve<'static>> {
+            cs.into_iter()
+                .rev()
+                .map(|c| NetworkCurve {
+                    curve: Box::new(Rev(c.curve)),
+                    condition: c.condition,
+                })
+                .collect()
+        };
+        let kn = sphere_cap();
+        let (qs, ps) = (&[0.0, 0.4, 1.0], &[0.0, 0.25, 0.6, 1.0]);
+        let g1 = [true, false, true, false];
+        let (us, vs) = known_curves(&kn, qs, ps, g1, even);
+        let plain = built(us, vs);
+        let (us, vs) = known_curves(&kn, qs, ps, g1, even);
+        let (mut us, vs) = (flip(us), flip(vs));
+        // and the u-curves out of order
+        us.swap(0, 1);
+        let other = built(us, vs);
+        let (du, dv) = domain(&plain);
+        let (eu, ev) = domain(&other);
+        let lerp1 = |r: [f64; 2], f: f64| r[0] + (r[1] - r[0]) * f;
+        // the second surface may run either way in each direction
+        let gap = [(false, false), (false, true), (true, false), (true, true)]
+            .iter()
+            .map(|&(fu, fv)| {
+                let mut worst = 0.0f64;
+                for i in 0..=20 {
+                    for j in 0..=20 {
+                        let (a, b) = (f64::from(i) / 20.0, f64::from(j) / 20.0);
+                        let p = eval(&plain, lerp1(du, a), lerp1(dv, b));
+                        let (a, b) = (if fu { 1.0 - a } else { a }, if fv { 1.0 - b } else { b });
+                        worst = worst.max(p.distance(eval(&other, lerp1(eu, a), lerp1(ev, b))));
+                    }
+                }
+                worst
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(gap < 1e-9, "{gap}");
     }
 
     /// A known surface `K(p, q)` over `[0, 1]²` (#23840 tests): its point and first partials,
@@ -4183,9 +4435,17 @@ mod tests {
     /// inside them, and close to it. The bilinear surface lies in the network's spaces, so it
     /// comes back to the fits' tolerance (1e-5 mm, tangent 1e-4 of the field: about 0.006°):
     /// on the curves, inside, and everywhere. On the sphere cap and the torus the edges are
-    /// tangent to that tolerance; inside, the surface's normal curvature across the edge is the
-    /// network's own (G1 does not fix it), so its normal may part from the known surface's by
-    /// up to the known surface's curvature times the distance in.
+    /// tangent to that tolerance. Inside, the surface's section across an edge is the across
+    /// operator's: the quadratic `g` with the known section `f`'s value and slope at the edge
+    /// and its value at the far curve. Their difference has `e(0) = e'(0) = e(1) = 0` and
+    /// `e''' = f'''`, so `e''(0) = −f'''/3` and `e'(δ)` is about `|f'''| δ / 3`. A circle of
+    /// radius `ρ` run at speed `s` has `|f'''| = s³ / ρ²`, so the normal parts by about
+    /// `(s / ρ)² δ / 3` radians a fraction `δ` in. The sphere cap's sections are circles of
+    /// radius 19.36 to 20 run at up to 10.35 mm per unit, `(s / ρ)² ≤ 0.286`; the torus patch's
+    /// are circles of radius 8 run at 8 (and of radius `w` run at `w / 2`), `(s / ρ)² ≤ 1`.
+    /// The weights' remainder is second order in `δ` and, where the faces agree, carries no
+    /// twist disagreement. The bound takes that estimate times 1.5 for the steps taken as
+    /// exact, plus 0.01° for the fits.
     #[test]
     fn conditions_both_ways_on_known_surfaces() {
         let g1 = [true, false, true, false];
@@ -4198,20 +4458,17 @@ mod tests {
             angles.iter().all(|a| *a < 0.01) && far < 1e-5,
             "{angles:?} {far}"
         );
-        for (name, kn, kappa) in [
-            ("sphere cap", sphere_cap(), 1.0_f64 / 20.0),
-            ("torus patch", torus_patch(), 1.0 / 8.0),
+        for (name, kn, bend) in [
+            ("sphere cap", sphere_cap(), 0.286_f64),
+            ("torus patch", torus_patch(), 1.0),
         ] {
             let (us, vs) = known_curves(&kn, &[0.0, 1.0], &[0.0, 1.0], g1, even);
             let s = built(us, vs);
-            let (angles, far) = known_report(&s, &kn, g1);
-            eprintln!("{name}: angles {angles:?}, distance {far:e}");
+            let (angles, _) = known_report(&s, &kn, g1);
             assert!(angles[0] < 0.01, "{name}: {angles:?}");
-            // the network's size is about 10 (sphere) or 10 (torus: θ 0.5 of radius 20 and φ 1
-            // of radius 8): 0.5 % and 2 % of it in
-            for (a, d) in angles.iter().zip([0.0_f64, 0.05, 0.2]).skip(1) {
-                let bound = 0.01 + (kappa * d).to_degrees();
-                assert!(*a < bound, "{name}: {a}° at {d} mm in, bound {bound}°");
+            for (a, d) in angles.iter().zip([0.0_f64, 0.005, 0.02]).skip(1) {
+                let bound = 0.01 + (1.5 * bend * d / 3.0).to_degrees();
+                assert!(*a < bound, "{name}: {a}° at {d} in, bound {bound}°");
             }
         }
     }
@@ -4264,8 +4521,14 @@ mod tests {
         let (cu, cw) = at(0.5, 0.5);
         let centre = eval(&s, cu, cw).z;
         let want = planes_height(0.5, 0.5).0;
-        eprintln!("planes: centre {centre}, coarse {want}");
-        assert!((centre - want).abs() < 3e-5, "centre {centre} vs {want}");
+        // Every field and its coarse part lie in the plane (z = 0, and a fit of zero data is
+        // zero), so the height comes from the two far curves alone, each fitted within
+        // TOL.fit and blended across with weights that add to 1 (`1 − v²` and `v²`); the
+        // crossing points are exact.
+        assert!(
+            (centre - want).abs() < 2.0 * TOL.fit,
+            "centre {centre} vs {want}"
+        );
         let mut worst = [0.0f64; 3];
         for k in 0..=40 {
             let f = f64::from(k) / 40.0;
@@ -4282,7 +4545,6 @@ mod tests {
                 }
             }
         }
-        eprintln!("planes: height and slope off the coarse sum at 0, 0.5 %, 2 % in: {worst:?}");
         assert!(worst.iter().all(|w| *w < 1e-3), "{worst:?}");
     }
 
@@ -4294,9 +4556,8 @@ mod tests {
     /// tangent takes the step's whole length: between the crossings the field is off by at most
     /// 0.0098 per unit (`√(75 + 9p²) − √(75 + 9p² − 81p²/109)` less its chord at p = 1/2) and
     /// the surface by a quarter of that (the largest `β`), 0.0025 mm. (With four sides each
-    /// field meets two conditioned curves and its weight `a = s (1 − s)`: the weights at a
-    /// corner add to less than 1 inside, and only the faces' own twist at each corner gives the
-    /// surface back: with a zero twist the four sides were 0.05° off 2 % in.)
+    /// field meets two conditioned curves and its weight `a = s (1 − s)`. The weights add to 1
+    /// on any number of sides ([`Weighted`]), so the corners' twists cancel.)
     #[test]
     fn conditions_both_ways_at_far_corners_and_on_all_sides() {
         type Case<'c> = (&'c str, [bool; 4], &'c [f64], &'c [f64]);
@@ -4432,12 +4693,17 @@ mod tests {
                 (s, c),
             )
         };
-        // 0.5°: the curves are fitted with the crossing face's field as end derivative, so
-        // each curve's own tangent, 0.5° out of the other face, is a misfit at its end (as on
-        // main for a crossing curve that leans out of its face within the 1°)
+        // 0.5°: each curve is fitted with the crossing face's field as its end derivative, so
+        // its own tangent, 0.5° out of the other face, is a misfit at its end that no number
+        // of spans takes (as on main for a crossing curve that leans out of its face within
+        // the 1°). Taking the curve's lean into the field is a follow-up.
         let (us, vs, _) = net(0.5);
         let r = network_surface(us, vs, TOL).unwrap();
-        eprintln!("0.5° crease: {:?}", r.as_ref().map(|_| "built"));
+        assert!(
+            matches!(r, Err(NetworkSurfaceRefusal::NotFitted { what: Fitted::Curve(id), .. }) if id == u_id(0)),
+            "{:?}",
+            r.map(|_| "built")
+        );
         let (us, vs, _) = net(5.0);
         let r = refused(us, vs);
         assert!(
