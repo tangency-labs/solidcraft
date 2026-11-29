@@ -69,8 +69,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !more_faces.is_empty() {
                 return Err(DocError::Invalid("more target faces need the first target face".into()));
             }
-            if !direction.is_normal_to_sketch() || *stop_at_edge {
-                return Err(DocError::Invalid("Normal to face and Stop at face edge need a Target Face: pick the face to emboss".into()));
+            if let Some(need) = direction.needs_face(*stop_at_edge) {
+                return Err(DocError::Invalid(need.into()));
             }
             let (a, b) = if *deboss { (-d, 0.0) } else { (0.0, d) };
             let tools = kernel::extrude(&ss.plane, &regions, a, b)?;

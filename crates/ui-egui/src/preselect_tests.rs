@@ -974,6 +974,30 @@ fn path_plane_click_retains_source_and_previews_then_edits_in_place() {
     assert_eq!(h.app.session.doc.feature(feature.id).unwrap().kind, feature.kind);
 }
 
+/// #21423: a new Emboss whose profiles lie on a body's face takes that face as its Target Face;
+/// one cleared by hand stays cleared, and a sketch above the face fills in nothing.
+#[test]
+fn emboss_takes_the_face_its_sketch_lies_on_as_the_target_face() {
+    for (z, prefilled) in [(20, true), (30, false)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"})).unwrap();
+        let plane = json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let sketch = h.app.run("sketch.create", json!({"plane": plane, "name": "Marks"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [15, 15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+        h.app.start("solid.emboss");
+        h.frames(2);
+        let items = h.app.dialog.as_ref().unwrap().inputs[1].items.clone();
+        assert_eq!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == "Block"), prefilled, "z {z}: {items:?}");
+        if prefilled {
+            h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+            h.frames(2);
+            assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty());
+        }
+    }
+}
+
 #[test]
 fn cylinder_emboss_empty_target_face_applies_automatic_wrap_and_deboss() {
     for deboss in [false, true] {

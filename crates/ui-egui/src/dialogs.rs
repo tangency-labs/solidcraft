@@ -841,6 +841,9 @@ pub struct Dialog {
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
     pub(crate) opened: u64,
+    /// The sketch whose profiles an Emboss last looked for a Target Face under
+    /// ([`prefill_emboss_face`]), so a face cleared by hand stays cleared.
+    pub(crate) emboss_prefilled: Option<u64>,
 }
 
 /// A new [`Dialog::opened`].
@@ -1181,6 +1184,7 @@ impl Dialog {
             new_sketch: false,
             drag_undo: Default::default(),
             opened: next_opened(),
+            emboss_prefilled: None,
         }
     }
 
@@ -9671,6 +9675,50 @@ fn named_refill_in(s: &Session, body: Option<&str>, name: &str, point: Vec3, edg
 fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
     let only = body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some());
     faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
+}
+
+/// A new Emboss whose picked profiles all lie on one planar face of a shown body takes that
+/// face as its Target Face (#21423). Only the dialog fills it in: a saved emboss without a face
+/// keeps its meaning. Done once per sketch, and never on an edit.
+pub(crate) fn prefill_emboss_face(s: &Session, d: &mut Dialog) {
+    if !matches!(d.kind, Kind::Emboss { .. }) || d.editing.is_some() {
+        return;
+    }
+    let Some(sketch) = d.inputs.first().and_then(|i| {
+        i.items.iter().find_map(|x| match x {
+            Sel::Profile { sketch, .. } => Some(*sketch),
+            _ => None,
+        })
+    }) else {
+        return;
+    };
+    if d.emboss_prefilled == Some(sketch) || d.inputs.get(1).is_none_or(|i| !i.items.is_empty()) {
+        return;
+    }
+    d.emboss_prefilled = Some(sketch);
+    let st = crate::open_meshing::session_world(s);
+    let Some(ss) = st.sketch(sketch) else { return };
+    let plane = ss.plane;
+    let mut found: Option<Sel> = None;
+    for item in &d.inputs[0].items {
+        let Sel::Profile { index, .. } = item else { continue };
+        let Some(profile) = ss.profiles.get(*index) else { return };
+        let p = profile.region.interior_point();
+        let world = plane.origin + plane.x * p.x + plane.y * p.y;
+        let Some(Sel::Face { body, index, point }) = face_sel_on(s, None, world) else { return };
+        let coplanar = planar_face(s, &body, index).is_some_and(|(_, n)| n.dot(plane.normal()).abs() > 1.0 - 1e-9);
+        if !coplanar || !s.body_visible(&body) {
+            return;
+        }
+        match &found {
+            Some(Sel::Face { body: b, index: i, .. }) if (b, *i) != (&body, index) => return,
+            Some(_) => {}
+            None => found = Some(Sel::Face { body, index, point }),
+        }
+    }
+    if let (Some(face), Some(input)) = (found, d.inputs.get_mut(1)) {
+        input.items = vec![face];
+    }
 }
 
 fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::EmbossFace, persistent: &str) -> Option<Sel> {

@@ -1333,6 +1333,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
     // Picked components moved earlier and not captured: Revert Position puts just them back.
     let revertible = if placing { crate::dialogs_move::revertible(app, d) } else { Vec::new() };
     let unresolved_axis = unresolved_coil_axis(d, &app.session);
+    crate::dialogs::prefill_emboss_face(&app.session, d);
+    let target_face = d.inputs.get(1).is_some_and(|i| !i.items.is_empty());
     match &mut d.kind {
         Kind::Revolve { angle, operation, .. } => {
             let cur = usize::from(to_object_on(&d.inputs));
@@ -1514,7 +1516,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             form_row(ui, "ui.emboss_direction", |ui| {
                 ui_kit::segmented(ui, direction, &["ui.emboss_normal_to_sketch", "ui.emboss_normal_to_face"], Default::default());
             });
-            ui_kit::options(ui, "feature_options", &mut [("ui.emboss_stop_at_edge", stop_at_edge)]);
+            // The stop trims at the Target Face's edge, so it waits for one (#21423).
+            if !target_face {
+                *stop_at_edge = false;
+            }
+            let stop = ui.add_enabled_ui(target_face, |ui| ui_kit::options(ui, "feature_options", &mut [("ui.emboss_stop_at_edge", stop_at_edge)]));
+            if !target_face {
+                // Whichever of the two the scope's response counts as, the tip shows.
+                let why = tr!("ui.emboss_stop_at_edge_needs_face");
+                stop.response.backing_on_hover_text(why.clone()).backing_on_disabled_hover_text(why);
+            }
             // Where the profiles go on the face, apart from where the sketch has them (#20386):
             // along the sketch's x and y, and turned about their middle.
             enter |= hint_row(ui, "Offset X", offset_x, tr("none"));

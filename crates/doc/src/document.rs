@@ -802,6 +802,17 @@ impl EmbossDirection {
     pub fn is_normal_to_sketch(&self) -> bool {
         *self == EmbossDirection::NormalToSketch
     }
+
+    /// Why an emboss with this direction and the stop (`stop_at_edge`) needs a target face, naming
+    /// only the options turned on; `None` when it needs none.
+    pub fn needs_face(&self, stop_at_edge: bool) -> Option<&'static str> {
+        match (self.is_normal_to_sketch(), stop_at_edge) {
+            (true, false) => None,
+            (true, true) => Some("Stop at face edge needs a target face: pick a target face"),
+            (false, false) => Some("Normal to face needs a target face: pick a target face"),
+            (false, true) => Some("Normal to face and Stop at face edge need a target face: pick a target face"),
+        }
+    }
 }
 
 /// Where a thin wall lies against its curves. A closed loop's inside is the area it encloses;

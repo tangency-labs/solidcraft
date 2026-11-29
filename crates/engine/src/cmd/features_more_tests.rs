@@ -794,7 +794,7 @@ fn emboss_on_a_face_refuses_a_profile_off_it_and_leaves_the_design() {
     let saved = s.doc.to_json();
     let v = volume(&mut s);
     let e = s.execute("solid.emboss", &json!({"sketch": "Marks", "profiles": "all", "depth": 1, "face": [20, 20, 20]})).unwrap_err().to_string();
-    assert!(e.contains("not fitting the selected target face") && e.contains("profile 2 of 2 lies off it"), "{e}");
+    assert!(e.contains("profile 2 of 2 lies off the target face: move it over the face"), "{e}");
     assert_eq!(s.doc.to_json(), saved);
     assert_eq!(volume(&mut s), v);
 }
@@ -1364,12 +1364,13 @@ fn emboss_normal_to_face_and_the_stop_at_the_edge_build_save_and_replay() {
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-2,15],"p1":[2,25]}));
     run(&mut s, "sketch.finish", json!({}));
     let before = exact_cylinder_volume(&s);
-    for params in [
-        json!({"sketch":"Far Badge","depth":1,"direction":"normal_to_face","targets":["Sleeve"]}),
-        json!({"sketch":"Far Badge","depth":1,"stop_at_edge":true,"targets":["Sleeve"]}),
+    for (params, need) in [
+        (json!({"sketch":"Far Badge","depth":1,"direction":"normal_to_face","targets":["Sleeve"]}), "Normal to face needs a target face"),
+        (json!({"sketch":"Far Badge","depth":1,"stop_at_edge":true,"targets":["Sleeve"]}), "Stop at face edge needs a target face"),
     ] {
         let error = s.execute("solid.emboss", &params).unwrap_err().to_string();
-        assert!(error.contains("need a target face"), "{error}");
+        assert!(error.contains(need) && error.contains("pick a target face"), "{error}");
+        assert!(!error.contains("give"), "{error}");
     }
     run(
         &mut s,
