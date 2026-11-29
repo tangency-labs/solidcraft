@@ -2223,7 +2223,8 @@ fn lock_file_advice(path: &str) -> Option<EngineError> {
     let file = std::path::Path::new(path);
     let name = file.file_name()?.to_str()?.strip_prefix(".~")?.strip_suffix(".lock")?;
     let lock = solidcraft_io::design_lock::read(&file.with_file_name(name))?;
-    let held = !lock.is_stale(solidcraft_io::design_lock::now_secs()) && !lock.owner_is_gone();
+    let now = solidcraft_io::design_lock::now_secs();
+    let held = !lock.is_stale(now) && !matches!(lock.status(now), solidcraft_io::design_lock::LockStatus::Stale(_));
     let holder = if held { format!(" (open in SolidCraft on {})", lock.host) } else { String::new() };
     Some(EngineError::Other(format!("{path}: this is SolidCraft's lock file for {name}{holder}. Open {name} instead.")))
 }
@@ -2284,6 +2285,9 @@ fn opened_design(
     }
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let now = solidcraft_io::design_lock::now_secs();
+    // A lock left behind by an app that is gone is cleared before the question of who has the
+    // design open, and the reply says so (#24214).
+    let stale_lock = stale_lock_warning(path, read_only, now);
     let open_elsewhere = solidcraft_io::design_lock::held_elsewhere(std::path::Path::new(path), now).map(|lock| OpenElsewhere {
         host: lock.host,
         user: lock.user,
@@ -2304,21 +2308,53 @@ fn opened_design(
             not_understood: file.not_understood.clone(),
             notice: file.notice(),
         }),
-        warnings: opened_warnings(s.doc.newer_file.as_ref().map(|file| file.warnings()), s.doc.load_warnings.iter().cloned().chain(linked).collect()),
+        warnings: opened_warnings(
+            s.doc.newer_file.as_ref().map(|file| file.warnings()),
+            s.doc.load_warnings.iter().cloned().chain(linked).collect(),
+            stale_lock,
+        ),
         signature: s.provenance.as_ref().map(signature_report),
         param_warnings: Vec::new(),
     }))
 }
 
 /// `doc.open`'s warnings: a newer file's, then what reading the bodies of linked designs
-/// said (`linked`, of a design saved without them).
-fn opened_warnings(newer: Option<Vec<String>>, linked: Vec<String>) -> Option<Vec<String>> {
-    if linked.is_empty() {
+/// said (`linked`, of a design saved without them), then what became of a stale lock (`stale`).
+fn opened_warnings(newer: Option<Vec<String>>, linked: Vec<String>, stale: Option<String>) -> Option<Vec<String>> {
+    if linked.is_empty() && stale.is_none() {
         return newer;
     }
     let mut warnings = newer.unwrap_or_default();
     warnings.extend(linked);
+    warnings.extend(stale);
     Some(warnings)
+}
+
+/// What `doc.open` says about a stale lock file beside the design at `path` (the app that wrote it
+/// is gone: its process ended, its pid now belongs to another program, or it was not refreshed
+/// for too long), `None` when there is none. A live lock, one that can't be judged, and this
+/// app's own are never touched. The stale lock is removed, unless the design is opened read-only
+/// or the caller may not change that file; the desktop app writes its own lock next, replacing a
+/// file atomically.
+fn stale_lock_warning(path: &str, read_only: bool, now: u64) -> Option<String> {
+    use solidcraft_io::design_lock as lock;
+    let design = std::path::Path::new(path);
+    let (found, reason) = lock::stale_lock(design, now)?;
+    let who = if found.user.is_empty() { found.host.clone() } else { format!("{} ({})", found.host, found.user) };
+    let description = format!("A stale lock on {path} was left by {who}, pid {}: {}", found.pid, reason.describe());
+    if read_only {
+        return Some(format!("{description}; it was left in place because the design is open read-only"));
+    }
+    let lock_file = lock::lock_path(design);
+    if let Err(e) = solidcraft_io::vfs::check_design_path(&lock_file.to_string_lossy(), Some(path)) {
+        return Some(format!("{description}; it was not removed ({e})"));
+    }
+    match lock::reclaim_stale(design, now) {
+        Ok(Some(_)) => Some(format!("{description}; it was removed")),
+        // Refreshed or replaced since: it is no longer stale, and was left alone.
+        Ok(None) => None,
+        Err(e) => Some(format!("{description}; it could not be removed ({e})")),
+    }
 }
 
 /// `doc.open`'s reply, as JSON.
