@@ -581,6 +581,7 @@ pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
 pub use solidcore_ops::measure::turn_to_parallel;
 pub use solidcore_ops::measure::{Straight, StraightBy};
+pub use solidcore_ops::section_reach as section;
 pub use solidcore_ops::section_reach::{box_reach, hatch_origin};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;

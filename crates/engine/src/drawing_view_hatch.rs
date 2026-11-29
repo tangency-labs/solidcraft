@@ -36,6 +36,7 @@ use solidcraft_geom::{ArcMap, Similarity2};
 use solidcraft_kernel::hatch::Mark;
 use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin, History};
 use solidcraft_kernel::hlr::SilhouetteClip;
+use solidcraft_kernel::section::{self, JogEdge as Drawn};
 use solidcraft_kernel::{Body, PlanarPiece};
 use solidcraft_viewport::hatch::{CutPart, HATCH_COLOURS, hatches as pick, seed};
 
@@ -48,9 +49,6 @@ const DOUBT: &str = "its own face on the cutting plane may be hatched too: witho
 const SPACING_LINES: f64 = 10.0;
 /// Each screen colour's spacing on paper, as a share of the base spacing.
 const SPACINGS: [f64; HATCH_COLOURS] = [1.0, 0.6, 1.6];
-/// How near antiparallel a face's normal and the cut plane's must be, by their dot product, for the
-/// face to be a cut face.
-const FACING: f64 = 1.0 - 1e-9;
 /// The cutting tool's place among a section's Boolean operands. The section keeps the
 /// intersection's history over the body, then the tool.
 const CUTTER: usize = 1;
@@ -130,20 +128,10 @@ impl CoplanarFace {
         edge.mapped(map, ArcMap::rigid(map))
     }
 
-    /// Material that reaches a straight jog at this leg coordinate; each interval is in
-    /// the jog's height coordinates. A wall can cover just the upper part of the edge.
+    /// Material that reaches a straight jog at `start`, as depth spans on `first`
+    /// (solidcore's [`section::spans_at_jog`]). A wall can cover just the upper part of the edge.
     fn spans_at(&self, start: Vec3, first: &Plane, tol: f64) -> Vec<[f64; 2]> {
-        let x = self.plane.to_local(start).x;
-        let shift = first.to_local(self.plane.origin).y;
-        self.material
-            .iter()
-            .flat_map(Region2::loops)
-            .flat_map(|l| &l.segs)
-            .filter_map(|seg| {
-                let Seg2::Line { a, b } = *seg else { return None };
-                ((a.x - x).abs() <= tol && (b.x - x).abs() <= tol).then_some([a.y.min(b.y) + shift, a.y.max(b.y) + shift])
-            })
-            .collect()
+        section::spans_at_jog(&self.plane, &self.material, start, first, tol)
     }
 }
 
@@ -155,6 +143,7 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
         return Hatching::default();
     };
     let (basis, map) = (frame.basis(), frame.paper_map());
+    let offset = cut.line.kind() == SectionKind::Offset;
     let mut out = Hatching::default();
     let mut candidates: Vec<(usize, &solidcraft_doc::ModelBody, &CutFaces)> = Vec::new();
     for (at, shown) in set.bodies.iter().enumerate() {
@@ -169,7 +158,9 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
         candidates.push((at, body, telling));
     }
     let extracted = solidcraft_kernel::map_on_threads(&candidates, crate::mesh_lines::WORKERS, |&(_, body, telling)| {
-        let faces = faces_on(&body.body, telling, &planes, &basis);
+        // The planes this body was cut along: an offset line's steps shorter than its tolerance closed.
+        let own = if offset { body.section_line(&cut.line).and_then(|line| line.planes(&cut.parent)).ok() } else { None };
+        let faces = faces_on(&body.body, telling, own.as_deref().unwrap_or(&planes), &basis);
         if faces.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -191,7 +182,6 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
     let parts: Vec<CutPart> = cut_faces.iter().zip(&outlines).map(|((_, name, _), segments)| CutPart { seed: seed(name), segments }).collect();
     let picked = pick(&parts, Vec3::Z);
     let base = SPACING_LINES * LineKind::Thin.width_mm(group);
-    let offset = cut.line.kind() == SectionKind::Offset;
     let jobs: Vec<(usize, Vec<Region2>, f64, f64)> = cut_faces
         .into_iter()
         .zip(picked)
@@ -274,9 +264,8 @@ pub(super) fn cut_faces(uncut: &Body, section: &Body, planes: &[Plane]) -> Optio
     let cut_legs = || {
         planes.iter().step_by(2).filter(|plane| {
             bounds.is_none_or(|b| {
-                let (n, half) = (plane.normal(), b.size() * 0.5);
-                let lowest = plane.height(b.center()) - (n.x.abs() * half.x + n.y.abs() * half.y + n.z.abs() * half.z);
-                lowest < -tol
+                let half = b.size() * 0.5;
+                section::box_lowest(plane, b.center(), [half.x, half.y, half.z]) < -tol
             })
         })
     };
@@ -386,25 +375,22 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
         let Some((start, end)) = record.vertices.get(start as usize).zip(record.vertices.get(end as usize)) else { continue };
         // The cutting planes meet in a line. A jog can meet an uncut wall on a curve,
         // whose interior can reach heights beyond its endpoints.
-        let line_heights = (leg.is_some() || matches!(edge_record.curve, Curve::Line { .. }))
-            .then(|| [start.point, end.point].map(|p| first.to_local(Vec3::from(p)).y));
-        if line_heights.is_some_and(|[a, b]| (b - a).abs() <= record.tolerance) {
-            continue;
-        }
+        let (start, end) = (Vec3::from(start.point), Vec3::from(end.point));
+        let line_heights = if leg.is_some() || matches!(edge_record.curve, Curve::Line { .. }) {
+            // An edge seen end on along the cut's depth draws nothing to omit.
+            let Some(span) = section::depth_span(first, start, end, record.tolerance) else { continue };
+            Some(span)
+        } else {
+            None
+        };
         // The leg's position along the jog distinguishes its sides even when the same leg
         // plane occurs more than once in a cutting line, or the jog faces have different orientations.
-        let along_jog = |p: Vec3| jog_plane.to_local(p).x;
-        let cut_side = leg.map(|_| along_jog(Vec3::from(start.point)) > 0.5 * along_jog(next_leg.origin));
+        let cut_side = leg.map(|_| section::on_next_leg_side(jog_plane, next_leg.origin, start));
         let (Ok(f0), Ok(f1)) = (u32::try_from(a), u32::try_from(b)) else { continue };
         let generated = !proof.origins.iter().any(|origin| matches!(origin, EdgeOrigin::Edge { operand: 0, .. }));
         let material = match (leg, line_heights) {
-            (Some(_), Some([lo, hi])) => {
-                let span = [lo.min(hi), lo.max(hi)];
-                if let Some(part) = corrected(a).or_else(|| corrected(b)) {
-                    shared_spans(&[span], &covered_spans(part.spans_at(Vec3::from(start.point), first, tol), tol))
-                } else {
-                    vec![span]
-                }
+            (Some(_), Some(span)) => {
+                section::edge_material(span, corrected(a).or_else(|| corrected(b)).map(|part| part.spans_at(start, first, tol)), tol)
             }
             _ => Vec::new(),
         };
@@ -414,14 +400,8 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
     // Keep the box lazy because regular jogs only need their straight edges.
     let curve_span = std::cell::OnceCell::new();
     for (jog, edges) in boundaries {
-        let sorted = |[a, b]: [f64; 2]| [a.min(b), a.max(b)];
-        let spans = |side| {
-            covered_spans(
-                edges.iter().filter(|edge| edge.cut_side == Some(side)).flat_map(|edge| edge.material.iter().copied()).collect(),
-                record.tolerance,
-            )
-        };
-        let covered = shared_spans(&spans(false), &spans(true));
+        let sides = edges.iter().filter_map(|edge| Some(edge.cut_side?).map(|side| edge.material.iter().map(move |&span| (side, span)))).flatten();
+        let covered = section::covered_on_both_sides(sides, record.tolerance);
         if covered.is_empty() {
             continue;
         }
@@ -429,8 +409,7 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
         // after its generated edges are omitted. Only clip the silhouette on the jog itself,
         // between the legs and at the heights where both cut material.
         if let Some((plane, next_leg)) = planes.get(jog).zip(planes.get(jog + 1)) {
-            let shift = first.to_local(plane.origin).y;
-            let heights = covered.iter().map(|&[lo, hi]| [lo - shift, hi - shift]).collect();
+            let heights = section::depths_from(first, plane, &covered);
             if let Some(clip) = SilhouetteClip::new(plane.origin, next_leg.origin, first.y, heights, record.tolerance) {
                 joins.silhouettes.push(clip);
             }
@@ -438,82 +417,27 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
         // A jog and a hole wall can meet behind the cut, on the same projection as its legs.
         // Suppress that generated line too wherever both legs cut material.
         for edge in edges.iter().filter(|edge| edge.generated) {
-            let span = edge.line_heights.map_or_else(
-                || {
-                    *curve_span.get_or_init(|| {
-                        body.exact_bounds().map_or([f64::NEG_INFINITY, f64::INFINITY], |bounds| {
-                            let axis = first.y;
-                            let half = bounds.size() * 0.5;
-                            let radius = solidcraft_kernel::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);
-                            let centre = first.to_local(bounds.center()).y;
-                            [centre - radius, centre + radius]
-                        })
+            let span = edge.line_heights.unwrap_or_else(|| {
+                *curve_span.get_or_init(|| {
+                    body.exact_bounds().map_or([f64::NEG_INFINITY, f64::INFINITY], |bounds| {
+                        let half = bounds.size() * 0.5;
+                        section::box_depths(first, bounds.center(), [half.x, half.y, half.z])
                     })
-                },
-                sorted,
-            );
-            let kept = uncovered_spans(span, &covered, record.tolerance);
-            if kept.as_slice() == [span] {
-                continue;
+                })
+            });
+            match section::jog_edge(span, &covered, record.tolerance) {
+                Drawn::Kept => continue,
+                Drawn::Omitted => {
+                    joins.omitted.insert(edge.edge);
+                }
+                Drawn::Clipped(kept) => {
+                    joins.partial.insert(edge.edge, EdgeClip { origin: first.origin, axis: first.y, kept, line_heights: edge.line_heights });
+                }
             }
             joins.faces.insert(edge.faces);
-            if kept.is_empty() {
-                joins.omitted.insert(edge.edge);
-            } else {
-                joins.partial.insert(edge.edge, EdgeClip { origin: first.origin, axis: first.y, kept, line_heights: edge.line_heights });
-            }
         }
     }
     joins
-}
-
-/// Intersect two sorted unions of spans along the same jog.
-fn shared_spans(a: &[[f64; 2]], b: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let (mut i, mut j) = (0, 0);
-    let mut shared = Vec::new();
-    while let (Some(&[a0, a1]), Some(&[b0, b1])) = (a.get(i), b.get(j)) {
-        let (lo, hi) = (a0.max(b0), a1.min(b1));
-        if lo < hi {
-            shared.push([lo, hi]);
-        }
-        if a1 <= b1 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    shared
-}
-
-/// The spans of an edge where the two cut legs do not cover it.
-fn uncovered_spans([lo, hi]: [f64; 2], covered: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
-    let mut cursor = lo;
-    let mut kept = Vec::new();
-    let first = covered.partition_point(|span| span[1] <= lo);
-    for &[a, b] in covered.iter().skip(first).take_while(|span| span[0] < hi) {
-        if a > cursor + tol {
-            kept.push([cursor, a]);
-        }
-        cursor = cursor.max(b);
-    }
-    if hi > cursor + tol {
-        kept.push([cursor, hi]);
-    }
-    kept
-}
-
-/// Sorted union of the projected spans, closing only gaps within the body's tolerance.
-fn covered_spans(mut spans: Vec<[f64; 2]>, tol: f64) -> Vec<[f64; 2]> {
-    spans.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-    let mut merged: Vec<[f64; 2]> = Vec::new();
-    for [lo, hi] in spans {
-        if let Some(last) = merged.last_mut().filter(|last| lo <= last[1] + tol) {
-            last[1] = last[1].max(hi);
-        } else {
-            merged.push([lo, hi]);
-        }
-    }
-    merged
 }
 
 /// The history of `section` over the body and the cutting tool, when it kept one.
@@ -527,9 +451,10 @@ fn facing_out_on(body: &Body, index: usize, plane: &Plane, tol: f64) -> bool {
     body.planar_face(index).is_some_and(|on| facing_out_on_plane(&on, plane, tol))
 }
 
+/// Whether a planar face on `on` lies in `plane` (within `tol`) and faces against its normal:
+/// solidcore's [`section::faces_out_of`].
 fn facing_out_on_plane(on: &Plane, plane: &Plane, tol: f64) -> bool {
-    let (n, m) = (on.normal(), plane.normal());
-    solidcraft_kernel::directions_aligned([-n.x, -n.y, -n.z], [m.x, m.y, m.z], FACING, false) && plane.height(on.origin).abs() <= tol
+    section::faces_out_of(plane, on, tol)
 }
 
 /// The cut faces of `body`, a section, told as `telling` says ([`cut_faces`]): its faces that lie in

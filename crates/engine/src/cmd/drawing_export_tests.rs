@@ -212,6 +212,49 @@ fn a_sheet_with_an_offset_section_exports_both_cuts() {
     }
 }
 
+/// Every jog the cutting line accepts is cut, and hatched. Both legs of `[[-10, 5], [50, 5],
+/// [50, 5 + jog], [110, 5 + jog]]` lie inside the 100 x 50 x 20 block's y = 0..50, so for any jog
+/// the cut faces are the block's whole 100 x 20 side, seen along the cut's depth the same
+/// wherever the legs cross it. A jog within the block's tolerance (2e-5 mm) is closed, the line
+/// cut as the straight one along y = 5: one face, hatched the same for every such jog. A longer
+/// jog is cut: two faces, x = 0..50 and 50..100, hatched the same for every jog, as the jog only
+/// moves them along the depth. That holds down to the shortest jog the line accepts,
+/// `MIN_LENGTH`, and for the block and line a hundredth the size drawn at 100:1, whose faces lie
+/// on a plane to a far finer tolerance than the jogs its own tolerance closes.
+#[test]
+fn an_offset_section_with_a_jog_shorter_than_the_tolerance_is_still_cut() {
+    use solidcraft_doc::drawing::cutting_line::MIN_LENGTH;
+
+    for (k, scale) in [(1.0, "1:1"), (0.01, "100:1")] {
+        let hatched = |points: Value| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 100.0 * k, "width": 50.0 * k, "height": 20.0 * k, "body_name": "Block"}));
+            run(&mut s, "drawing.create", json!({}));
+            let sheet = s.drawing("test").unwrap().sheets[0].id;
+            let top =
+                run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": scale, "position_mm": [150, 170]}));
+            let line = json!({"kind": "offset", "points": points, "arrows": "right"});
+            let section = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+            let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
+            let view = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap().clone();
+            assert_eq!(view["status"], "drawn", "{view}");
+            assert!(view["reason"].is_null(), "{view}");
+            let hatches = view["hatches"].as_array().cloned().unwrap_or_default();
+            assert_eq!(hatches.len(), 1, "{view}");
+            hatches[0]["strokes"].as_u64().unwrap()
+        };
+        let stepped = |jog: f64| {
+            let (y, x) = (5.0 * k, [-10.0 * k, 50.0 * k, 110.0 * k]);
+            hatched(json!([[x[0], y], [x[1], y], [x[1], y + jog], [x[2], y + jog]]))
+        };
+        for jogs in [[MIN_LENGTH, 2.0 * MIN_LENGTH, 1e-5], [1e-4, 0.1 * k, k]] {
+            let strokes = jogs.map(stepped);
+            assert!(strokes[0] > 0, "block {k}, jogs {jogs:?}");
+            assert_eq!(strokes, [strokes[0]; 3], "block {k}, jogs {jogs:?}");
+        }
+    }
+}
+
 /// The jog through a rectangular block is a change of cutting plane. The resulting section
 /// hatches on both sides and omits the shoulder line (Suh, *Engineering Graphics & CADD*, §9.4.3).
 #[test]

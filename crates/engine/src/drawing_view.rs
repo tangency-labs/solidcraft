@@ -881,6 +881,20 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
                 None => return SectionCut::Failed("no plane".into()),
             }
         };
+        // An offset line's steps shorter than the body's tolerance are closed, for its cut as
+        // for its cut faces.
+        let own;
+        let planes = if offset {
+            match body.section_line(&cut.line).and_then(|line| line.planes(&cut.parent)) {
+                Ok(closed) => {
+                    own = closed;
+                    own.as_slice()
+                }
+                Err(e) => return SectionCut::Failed(e.to_string()),
+            }
+        } else {
+            planes
+        };
         match section {
             Ok(Some(section)) => {
                 // A body that only touches the plane is shown whole, and nothing of it is hatched.

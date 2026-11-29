@@ -218,10 +218,18 @@ impl ModelBody {
         self.cached_section(plane, None, || Ok(kernel::half_space(&self.body, plane, true)?.0))
     }
 
+    /// The cutting line this body is cut along: `line` with each step no longer than the body's
+    /// tolerance closed ([`CuttingLine::closed_within`]), as [`Self::offset_section`] cuts it and
+    /// its cut faces are found on.
+    pub fn section_line(&self, line: &CuttingLine) -> Result<CuttingLine> {
+        line.closed_within(self.body.record().tolerance)
+    }
+
     /// What an offset section draws of this body. Intersect the exact body with the prism of
     /// the cutting line's kept region, enclosing the body in the parent plane's depth direction.
     pub fn offset_section(&self, line: &CuttingLine, parent: &Plane) -> Result<Option<ModelBody>> {
         self.cached_section(parent, Some(line), || {
+            let line = self.section_line(line)?;
             let bounds = self.body.exact_bounds()?;
             let half = bounds.size() * 0.5;
             let span = |axis: Vec3| kernel::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);

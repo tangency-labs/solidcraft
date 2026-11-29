@@ -325,3 +325,42 @@ fn a_section_sits_where_a_projected_view_looking_its_way_sits() {
     let slanted = full((0.0, 0.0), (10.0, 3.0), Right);
     assert_eq!((slanted.side(Projection::Third), slanted.side(Projection::First)), (Above, Below));
 }
+
+/// A step no longer than the tolerance is closed: the leg after it moves onto the line of the
+/// leg before, which then run on as one, and a line closed to its two ends is a full section's.
+/// A longer step, and every other point, stays where it is.
+#[test]
+fn a_step_no_longer_than_the_tolerance_is_closed() {
+    use ArrowSide::Right;
+    let stepped = |jog: f64| line(SectionKind::Offset, &[(0.0, 0.0), (5.0, 0.0), (5.0, jog), (9.0, jog)], Right).unwrap();
+    let closed = stepped(1e-6).closed_within(2e-6).unwrap();
+    assert_eq!(closed, full((0.0, 0.0), (9.0, 0.0), Right));
+    assert_eq!(stepped(3e-6).closed_within(2e-6).unwrap(), stepped(3e-6));
+    // Two steps: the first (1e-6) closes, moving the middle leg down 1e-6 onto y = 0; the second,
+    // from there up to y = 4, takes the difference and stays.
+    let two = line(SectionKind::Offset, &[(0.0, 0.0), (5.0, 0.0), (5.0, 1e-6), (7.0, 1e-6), (7.0, 4.0), (9.0, 4.0)], Right).unwrap();
+    let want = line(SectionKind::Offset, &[(0.0, 0.0), (7.0, 0.0), (7.0, 4.0), (9.0, 4.0)], Right).unwrap();
+    assert_eq!(two.closed_within(2e-6).unwrap(), want);
+}
+
+/// An offset section of a block is cut for every step the line accepts. With legs along
+/// y = 0.05 and y = 0.05 + jog through the 1 x 0.5 x 0.2 block at the origin and arrows to the
+/// right (towards -y), what is kept is y = 0..0.05 under the first half (x = 0..0.5) and
+/// y = 0..0.05 + jog under the second: 0.2 * (0.5 * 0.05 + 0.5 * (0.05 + jog)) = 0.01 + 0.1 * jog.
+/// A step no longer than the block's tolerance is closed, the second leg moved onto the first,
+/// which keeps 0.01.
+#[test]
+fn an_offset_section_is_cut_for_every_step_the_line_accepts() {
+    let parent = NamedView::Top.basis();
+    let body = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.5, 0.2)).unwrap();
+    let tol = body.record().tolerance;
+    let block = crate::ModelBody::new("Block".into(), body, 1);
+    for jog in [MIN_LENGTH, 0.5 * tol, tol, 1e-4, 0.1] {
+        let y = 0.05;
+        let stepped = line(SectionKind::Offset, &[(-0.1, y), (0.5, y), (0.5, y + jog), (1.1, y + jog)], ArrowSide::Right).unwrap();
+        let cut = block.offset_section(&stepped, &parent).unwrap().unwrap();
+        let volume = cut.body.volume_at(1e-6).unwrap();
+        let want = if jog <= tol { 0.01 } else { 0.01 + 0.1 * jog };
+        assert!((volume - want).abs() <= 1e-9, "jog {jog}: {volume} not {want}");
+    }
+}
