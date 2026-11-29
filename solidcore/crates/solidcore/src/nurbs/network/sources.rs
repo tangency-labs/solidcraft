@@ -20,7 +20,7 @@
 //! from its numbers: that one is evaluated by its definition ([`CurveEval`]), as the SolidCraft
 //! copy evaluated every edge. No recursion.
 
-use crate::curve::curve::Curve as KCurve;
+use crate::curve::curve::{Curve as KCurve, CurveKind};
 use crate::curve::from_parameters::from_parameters as curve_from_parameters;
 use crate::error::{Result, SolidError};
 use crate::eval::{Curve as CurveRecord, CurveEval, EvalError, Surface as SurfaceRecord};
@@ -183,6 +183,40 @@ impl Piece {
         finite(q).then_some(q)
     }
 
+    /// The parameters strictly inside the interval, in the chain's direction, where the
+    /// kernel's curve has a knot of full multiplicity (at least its degree: a rational
+    /// quadratic arc past a quarter turn has one at each quarter, a body's circle edge at each
+    /// quarter of its frame). The curve's parameter changes pace there, and its derivatives jump.
+    /// None for a traced curve or a kernel curve with no knots of its own (a line).
+    ///
+    /// # Errors
+    ///
+    /// Those of reading the knots.
+    fn breaks(&self) -> Result<Vec<f64>> {
+        let PieceCurve::Kernel(c) = &self.curve else {
+            return Ok(Vec::new());
+        };
+        let spline = match c.kind() {
+            CurveKind::BSpline(b) => b,
+            CurveKind::Ellipse(e) => e.base(),
+            _ => return Ok(Vec::new()),
+        };
+        let [a, z] = self.interval;
+        let (lo, hi) = (a.min(z), a.max(z));
+        let degree = spline.degree()?;
+        let (knots, mults) = spline.knots(None)?;
+        let mut out: Vec<f64> = knots
+            .iter()
+            .zip(&mults)
+            .filter(|(t, m)| **m >= degree && **t > lo && **t < hi)
+            .map(|(t, _)| *t)
+            .collect();
+        if z < a {
+            out.reverse();
+        }
+        Ok(out)
+    }
+
     /// The first derivative at the parameter `t` (from the left of a knot where `left`).
     fn derivative(&self, k: &Kernel, t: f64, left: bool) -> Option<Vec3> {
         match &self.curve {
@@ -194,7 +228,11 @@ impl Piece {
 
 /// The point `f` (0 to 1) of the way along a piece.
 fn along(k: &Kernel, p: &Piece, f: f64) -> Option<Vec3> {
-    let [a, z] = p.interval;
+    span_point(k, p, p.interval, f)
+}
+
+/// The point `f` (0 to 1) of the way along the span `[a, z]` of a piece.
+fn span_point(k: &Kernel, p: &Piece, [a, z]: [f64; 2], f: f64) -> Option<Vec3> {
     p.at(k, a + (z - a) * f.clamp(0.0, 1.0))
 }
 
@@ -206,11 +244,15 @@ fn tangent(k: &Kernel, p: &Piece, f: f64) -> Option<Vec3> {
     Some(if z < a { -d1 } else { d1 })
 }
 
-/// Curves run end to end by length: a point a fraction of the way along a piece is at that
-/// fraction of its interval.
+/// Curves run end to end by length, each piece in spans between its knots of full multiplicity
+/// ([`Piece::breaks`]): a point a fraction of the way along a span is at that fraction of its
+/// interval, and each span ends a joint ([`NetCurve::joints`]).
 pub struct CurveChain<'k> {
     k: &'k Kernel,
     pieces: Vec<Piece>,
+    /// Each span: its piece and its interval in the chain's direction.
+    spans: Vec<(usize, [f64; 2])>,
+    /// The length of the chain at the start of each span.
     starts: Vec<f64>,
     total: f64,
     sharpest: Option<(Vec3, f64)>,
@@ -246,23 +288,35 @@ impl<'k> CurveChain<'k> {
                 }
             }
         }
+        let mut spans = Vec::new();
+        for (i, p) in pieces.iter().enumerate() {
+            let [a, z] = p.interval;
+            let mut from = a;
+            for t in p.breaks()?.into_iter().chain([z]) {
+                spans.push((i, [from, t]));
+                from = t;
+            }
+        }
         let mut starts = Vec::new();
         let mut total = 0.0;
-        for p in &pieces {
+        for &(i, interval) in &spans {
+            let Some(p) = pieces.get(i) else {
+                return Err(bad("a span's piece"));
+            };
             starts.push(total);
             let length = match measure {
                 Measure::Exact => {
                     let PieceCurve::Kernel(c) = &p.curve else {
                         return Ok(Err(SourceRefusal::NotEvaluated));
                     };
-                    let [a, z] = p.interval;
+                    let [a, z] = interval;
                     let range = Extent1d::from_min_max(a.min(z), a.max(z));
                     c.length(k, &range, 1e-12)?
                 }
                 Measure::Sampled => {
                     let mut pts = Vec::new();
-                    for i in 0..=EDGE_SAMPLES {
-                        match along(k, p, i as f64 / EDGE_SAMPLES as f64) {
+                    for j in 0..=EDGE_SAMPLES {
+                        match span_point(k, p, interval, j as f64 / EDGE_SAMPLES as f64) {
                             Some(q) => pts.push(q),
                             None => return Ok(Err(SourceRefusal::NotEvaluated)),
                         }
@@ -301,6 +355,7 @@ impl<'k> CurveChain<'k> {
         Ok(Ok(CurveChain {
             k,
             pieces,
+            spans,
             starts,
             total,
             sharpest,
@@ -319,7 +374,8 @@ impl NetCurve for CurveChain<'_> {
         } else {
             0.0
         };
-        along(self.k, self.pieces.get(i)?, local)
+        let &(piece, interval) = self.spans.get(i)?;
+        span_point(self.k, self.pieces.get(piece)?, interval, local)
     }
 
     fn sharpest_joint(&self) -> Option<(Vec3, f64)> {
@@ -633,6 +689,36 @@ mod tests {
         let (at, angle) = chain.sharpest_joint().unwrap();
         assert!(near(at, v(10.0, 0.0, 0.0), 1e-12));
         assert!((angle - FRAC_PI_2).abs() < 1e-12, "{angle}");
+    }
+
+    /// A half circle of radius 1 as a rational quadratic of two spans (a double knot at its
+    /// quarter): a joint there, halfway along, and each span run by its own fraction, so the
+    /// quarter and three quarters of the way are at 45° and 135° (each span is symmetric).
+    #[test]
+    fn a_half_circle_has_a_joint_at_its_quarter() {
+        let k = Kernel::default();
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let record = CurveRecord::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [1.0, 0.0, 0.0, 1.0],
+                [w, w, 0.0, w],
+                [0.0, 1.0, 0.0, 1.0],
+                [-w, w, 0.0, w],
+                [-1.0, 0.0, 0.0, 1.0],
+            ],
+        };
+        let half = Piece::of_record(&k, &record, [0.0, 1.0]).unwrap().unwrap();
+        let mut chain = CurveChain::new(&k, vec![half], Measure::Exact, true)
+            .unwrap()
+            .unwrap();
+        let joints = chain.joints();
+        assert!(
+            joints.len() == 1 && (joints[0] - 0.5).abs() < 1e-9,
+            "{joints:?}"
+        );
+        assert!(near(chain.point(0.25).unwrap(), v(w, w, 0.0), 1e-12));
+        assert!(near(chain.point(0.75).unwrap(), v(-w, w, 0.0), 1e-12));
     }
 
     /// Sketch pieces that miss each other by more than the sketch gap are refused; a chain of

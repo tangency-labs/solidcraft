@@ -1313,6 +1313,67 @@ mod tests {
         assert!(!is_invalid && face.contains("e") && face.contains("why"), "{face}");
     }
 
+    /// Sketch arcs past a quarter turn are rational quadratics of two (180°) and three (270°)
+    /// spans, run by a fraction of their parameter, which is not their angle. Of radius 300 mm:
+    /// a loft between them, a four-sided patch on each (the arc at two heights and the lines
+    /// between their ends: a piece of the cylinder), and a loft between the two arc edges of a
+    /// sheet extruded from the 270° arc build. Every point of each arc lies on its face within
+    /// ten times the fit tolerance (which the fit meets at the points it checks), and the
+    /// patches and the edge loft lie on the cylinder within that too.
+    #[test]
+    fn arcs_past_a_quarter_turn_build_on_their_circle() {
+        use std::f64::consts::PI;
+        let r = 300.0;
+        let arc = |sweep: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: r, start: 0.0, sweep };
+        let (low, high) = (Plane::XY, Plane::XY.offset(200.0));
+        let on_face = |body: &Body, sweep: f64, z: f64| {
+            let s = face_surface(body);
+            for k in 0..=90 {
+                let a = sweep * k as f64 / 90.0;
+                let p = Vec3::new(r * a.cos(), r * a.sin(), z);
+                let [u, w] = s.project(p, None, f64::INFINITY).unwrap();
+                let d = s.point([u, w]).unwrap().dist(p);
+                assert!(d < 10.0 * FIT_TOLERANCE, "sweep {sweep}: {p:?} is {d} mm from the face");
+            }
+        };
+        let on_cylinder = |body: &Body| {
+            let s = face_surface(body);
+            let [[u0, u1], [v0, v1]] = body.record().faces[0].domain;
+            for i in 0..=40 {
+                for j in 0..=10 {
+                    let q = s.point([u0 + (u1 - u0) * i as f64 / 40.0, v0 + (v1 - v0) * j as f64 / 10.0]).unwrap();
+                    let off = (q.x.hypot(q.y) - r).abs();
+                    assert!(off < 10.0 * FIT_TOLERANCE, "{q:?} is {off} mm off the cylinder");
+                }
+            }
+        };
+        let loft = boundary_surface(&[sketch("half", low, vec![arc(PI)]), sketch("three", high, vec![arc(1.5 * PI)])], &[]).unwrap();
+        on_face(&loft, PI, 0.0);
+        on_face(&loft, 1.5 * PI, 200.0);
+        for sweep in [PI, 1.5 * PI] {
+            let end = Vec3::new(r * sweep.cos(), r * sweep.sin(), 0.0);
+            let patch = boundary_surface(
+                &[sketch("low", low, vec![arc(sweep)]), sketch("high", high, vec![arc(sweep)])],
+                &[line3("start", Vec3::new(r, 0.0, 0.0), Vec3::new(r, 0.0, 200.0)), line3("end", end, end + Vec3::new(0.0, 0.0, 200.0))],
+            )
+            .unwrap();
+            on_face(&patch, sweep, 0.0);
+            on_face(&patch, sweep, 200.0);
+            on_cylinder(&patch);
+        }
+        let wall = crate::extrude_sheet(&low, &[vec![arc(1.5 * PI)]], 0.0, 200.0).unwrap();
+        let at = |z: f64| Vec3::new(r * (0.75 * PI).cos(), r * (0.75 * PI).sin(), z);
+        let rim = |l: &str, z: f64| BoundaryCurve {
+            label: l.into(),
+            source: CurveSource::Edges { body: &wall, at: vec![at(z)] },
+            continuity: Continuity::G0,
+        };
+        let edged = boundary_surface(&[rim("bottom", 0.0), rim("top", 200.0)], &[]).unwrap();
+        on_face(&edged, 1.5 * PI, 0.0);
+        on_face(&edged, 1.5 * PI, 200.0);
+        on_cylinder(&edged);
+    }
+
     /// A side whose distance from the surface cannot be enclosed is refused by name; a proved
     /// distance passes through.
     #[test]
