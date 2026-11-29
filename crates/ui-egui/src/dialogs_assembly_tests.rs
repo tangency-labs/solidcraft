@@ -971,7 +971,7 @@ fn secondary_alignment_feedback_accepts_named_edge_and_tracks_sketch_namespace()
     assert_eq!(commands[0].1["b_alignment"]["reference"]["type"], "edge");
     app.session.scratch().execute(&commands[0].0, &commands[0].1).unwrap();
     d.active = 2;
-    let hit = crate::viewport::Hit::SketchCurve { sketch: 99, id: "l1".into(), straight: true, point: Vec3::ZERO };
+    let hit = crate::viewport::Hit::SketchCurve { sketch: 99, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None };
     assert!(d.candidate(&app.session, &hit).is_none(), "a missing sketch has no matching occurrence");
 }
 
@@ -2529,7 +2529,11 @@ fn stand_and_umbrella() -> (crate::scenario::Harness, u64, u64) {
 }
 
 fn click_row(h: &mut crate::scenario::Harness, occurrence: u64) {
-    let at = h.call("ui.at", json!({"occurrence": [occurrence], "control": "row"}));
+    click_row_at(h, &[occurrence]);
+}
+
+fn click_row_at(h: &mut crate::scenario::Harness, path: &[u64]) {
+    let at = h.call("ui.at", json!({"occurrence": path, "control": "row"}));
     assert_eq!(at["ok"], true, "{at}");
     let clicked = h.call("ui.click", json!({"x": at["result"][0], "y": at["result"][1]}));
     assert_eq!(clicked["ok"], true, "{clicked}");
@@ -2569,6 +2573,206 @@ fn as_built_takes_a_two_body_component_as_one() {
         assert_eq!(c[0].0, "joint.as_built");
         assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(stand), json!(umbrella)));
     }
+}
+
+/// Component Outer holding sub-component Inner, and component Other beside them.
+fn outer_inner_other() -> (crate::scenario::Harness, u64, u64, u64) {
+    outer_inner_other_with(true)
+}
+
+/// As [`outer_inner_other`]; without `outer_body` Outer holds Inner and no body of its own.
+fn outer_inner_other_with(outer_body: bool) -> (crate::scenario::Harness, u64, u64, u64) {
+    let mut h = crate::scenario::Harness::new();
+    let component = |h: &mut crate::scenario::Harness, name: &str, corner: Option<[f64; 3]>| {
+        let occ = h.app.run("component.create", json!({ "name": name })).unwrap()["occurrence"].as_u64().unwrap();
+        if let Some(corner) = corner {
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new_body"})).unwrap();
+        }
+        occ
+    };
+    let outer = component(&mut h, "Outer", outer_body.then_some([0.0, 0.0, 0.0]));
+    let inner = component(&mut h, "Inner", Some([0.0, 0.0, 10.0]));
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let other = component(&mut h, "Other", Some([40.0, 0.0, 0.0]));
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.preferences.browser_components_open = true;
+    h.frames(3);
+    let held = if outer_body { 2 } else { 1 };
+    assert_eq!(h.app.session.occurrence_bodies(&[outer], true).unwrap().len(), held, "Outer holds Inner's body too");
+    assert_eq!(h.app.session.occurrence_bodies(&[outer, inner], true).unwrap().len(), 1);
+    (h, outer, inner, other)
+}
+
+/// A component that holds a sub-component, picked by its Browser row or selected when As-Built
+/// starts, is one component: the body its sub-component places counts as the picked component,
+/// so Components waits for the second one. The sub-component picked by its own row is itself, also
+/// before or after Outer's row; a body picked in the canvas counts as its own component.
+#[test]
+fn as_built_takes_a_component_with_a_sub_component_as_one() {
+    for preselected in [false, true] {
+        let (mut h, outer, _, other) = outer_inner_other();
+        if preselected {
+            h.app.session.selection = vec![Sel::Occurrence { path: vec![outer] }];
+        }
+        h.app.start("joint.as_built");
+        h.frames(2);
+        if !preselected {
+            click_row(&mut h, outer);
+        }
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items.len(), 2, "Outer's body and Inner's");
+        assert_eq!(d.active, 0, "one component: Components stays active (preselected {preselected})");
+        assert_eq!(as_built_hint(&h), None, "nothing to split (preselected {preselected})");
+        assert_eq!(apply_commands(&h.app, d).unwrap_err(), "select two components", "preselected {preselected}");
+        click_row(&mut h, other);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.active, 1, "two components: Position is next");
+        let c = apply_commands(&h.app, d).unwrap();
+        assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(other)));
+    }
+    let (mut h, outer, inner, other) = outer_inner_other();
+    h.app.start("joint.as_built");
+    h.frames(2);
+    click_row_at(&mut h, &[outer, inner]);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "Inner's body alone");
+    click_row(&mut h, other);
+    let d = h.app.dialog.as_ref().unwrap();
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(inner), json!(other)), "the sub-component by its own row");
+
+    // Outer by its row, then Inner by its own: Inner is the second component, not a click that
+    // takes its body out again.
+    let (mut h, outer, inner, _) = outer_inner_other();
+    h.app.start("joint.as_built");
+    h.frames(2);
+    click_row(&mut h, outer);
+    click_row_at(&mut h, &[outer, inner]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (2, 1), "Inner's body stays, Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(inner)), "Outer, then Inner by its own row");
+
+    // The other order: Inner by its own row, then Outer by its row, are two components too.
+    let (mut h, outer, inner, _) = outer_inner_other();
+    h.app.start("joint.as_built");
+    h.frames(2);
+    click_row_at(&mut h, &[outer, inner]);
+    click_row(&mut h, outer);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (2, 1), "both bodies, Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(inner), json!(outer)), "Inner, then Outer by its row");
+
+    // Outer by its row, then a body of Other picked in the canvas.
+    let (mut h, outer, _, other) = outer_inner_other();
+    h.app.start("joint.as_built");
+    h.frames(2);
+    click_row(&mut h, outer);
+    let body = h.app.session.occurrence_bodies(&[other], true).unwrap()[0].clone();
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, Sel::Body { name: body });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.active, 1, "two components: Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(other)), "with a body picked in the canvas");
+
+    // Outer with no body of its own: its row and Inner's hold the same body, and are still two
+    // components, in the order clicked.
+    for outer_first in [true, false] {
+        let (mut h, outer, inner, other) = outer_inner_other_with(false);
+        h.app.start("joint.as_built");
+        h.frames(2);
+        let (first, second) = if outer_first { (vec![outer], vec![outer, inner]) } else { (vec![outer, inner], vec![outer]) };
+        click_row_at(&mut h, &first);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.active, 0, "one component so far (Outer first {outer_first})");
+        click_row_at(&mut h, &second);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((d.inputs[0].items.len(), d.active), (1, 1), "Inner's one body, Position is next (Outer first {outer_first})");
+        let c = apply_commands(&h.app, d).unwrap();
+        let want = if outer_first { (json!(outer), json!(inner)) } else { (json!(inner), json!(outer)) };
+        assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), want, "Outer with no body (Outer first {outer_first})");
+        if outer_first {
+            // Position is active, so Other's row is not a third component, and picks no position.
+            click_row(&mut h, other);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!((d.inputs[0].items.len(), d.active, d.inputs[1].items.len()), (1, 1, 0), "Other's row changes nothing");
+            let c = apply_commands(&h.app, d).unwrap();
+            assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(inner)), "Other's row leaves the two components");
+        }
+    }
+}
+
+/// #23704: As-Built takes exactly two components. Three selected when it starts keep Components
+/// active, with OK refused, until one is taken out there; two selected join at once and one waits
+/// for the second.
+#[test]
+fn as_built_with_three_components_selected_stays_on_components() {
+    let setup = || {
+        let mut h = crate::scenario::Harness::new();
+        let mut occs = Vec::new();
+        for (name, x) in [("A", 0.0), ("B", 40.0), ("C", 80.0)] {
+            occs.push(h.app.run("component.create", json!({ "name": name })).unwrap()["occurrence"].as_u64().unwrap());
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0.0, 0.0], "operation": "new_body"})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        }
+        h.app.preferences.browser_components_open = true;
+        h.frames(3);
+        (h, occs)
+    };
+    let start_with = |h: &mut crate::scenario::Harness, picked: &[u64]| {
+        h.app.session.selection = picked.iter().map(|o| Sel::Occurrence { path: vec![*o] }).collect();
+        h.app.start("joint.as_built");
+        h.frames(2);
+    };
+
+    let (mut h, occs) = setup();
+    start_with(&mut h, &occs);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (3, 0), "three components: Components stays active");
+    assert_eq!(apply_commands(&h.app, d).unwrap_err(), "select two components");
+    // Taking C out there leaves two: Position is next and OK joins A and B.
+    click_row(&mut h, occs[2]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (2, 1), "two components left: Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(occs[0]), json!(occs[1])));
+
+    let (mut h, occs) = setup();
+    start_with(&mut h, &occs[..2]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.active, 1, "two components selected: Position is next");
+    let c = apply_commands(&h.app, d).unwrap();
+    assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(occs[0]), json!(occs[1])));
+
+    let (mut h, occs) = setup();
+    start_with(&mut h, &occs[..1]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.active), (1, 0), "one component: Components waits for the second");
+}
+
+/// Both grounded: Outer, which holds a sub-component, picked by its row, and Other make a joint
+/// that moves neither, as OK counts them; Outer alone is one component, with nothing to say yet.
+#[test]
+fn as_built_grounded_note_counts_a_component_with_a_sub_component_as_one() {
+    let (mut h, outer, _, other) = outer_inner_other();
+    for o in [outer, other] {
+        h.app.run("occurrence.ground", json!({"occurrence": o, "grounded": true})).unwrap();
+    }
+    h.frames(2);
+    h.app.start("joint.as_built");
+    h.frames(2);
+    click_row(&mut h, outer);
+    let held = |h: &crate::scenario::Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("{:?}", d.kind) };
+        grounded_sides(&h.app, f, &d.inputs).map(|g| g.occurrence)
+    };
+    assert_eq!(held(&h), None, "Outer alone");
+    click_row(&mut h, other);
+    assert_eq!(held(&h), Some(other), "two grounded components: the note, and Unground frees the second");
 }
 
 /// #21842: the hint stays for its own case, the bodies of one component picked one by one, and a
@@ -2653,6 +2857,94 @@ fn rigid_group_preserves_two_instances_of_one_component() {
     assert_eq!(commands, vec![("joint.rigid_group".into(), json!({"occurrences": [first, second]}))]);
     crate::dialogs::run_dialog(&mut app, &d).unwrap();
     assert_eq!(app.session.doc.assembly.joints.len(), 1);
+}
+
+/// #23189: Rigid Group counts a component picked whole (its Browser row, or selected when the
+/// window opens) as that component, as As-Built does: Outer, which holds sub-component Inner, is
+/// one component, and OK waits for a second. Inner's own row adds Inner on purpose, before or
+/// after Outer's; a body picked in the canvas counts as its own component.
+#[test]
+fn rigid_group_takes_a_component_with_a_sub_component_as_one() {
+    let group = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+    let want = |occurrences: [u64; 2]| Ok(vec![("joint.rigid_group".to_string(), json!({ "occurrences": occurrences }))]);
+    let select = Err("Select two or more components.".to_string());
+    for preselected in [false, true] {
+        let (mut h, outer, _, other) = outer_inner_other();
+        if preselected {
+            h.app.session.selection = vec![Sel::Occurrence { path: vec![outer] }];
+        }
+        h.app.start("joint.rigid_group");
+        h.frames(2);
+        if !preselected {
+            click_row(&mut h, outer);
+        }
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2, "Outer's body and Inner's (preselected {preselected})");
+        assert_eq!(group(&h), select, "one component (preselected {preselected})");
+        click_row(&mut h, other);
+        assert_eq!(group(&h), want([outer, other]), "Outer and Other (preselected {preselected})");
+    }
+
+    // Outer by its row, then Inner by its own: Inner is a second component, not a click that takes
+    // its body out again. The other order too.
+    for outer_first in [true, false] {
+        let (mut h, outer, inner, _) = outer_inner_other();
+        h.app.start("joint.rigid_group");
+        h.frames(2);
+        let (first, second) = if outer_first { (vec![outer], vec![outer, inner]) } else { (vec![outer, inner], vec![outer]) };
+        click_row_at(&mut h, &first);
+        click_row_at(&mut h, &second);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2, "both bodies (Outer first {outer_first})");
+        let order = if outer_first { [outer, inner] } else { [inner, outer] };
+        assert_eq!(group(&h), want(order), "in the order clicked (Outer first {outer_first})");
+    }
+
+    // Outer by its row, then a body of Other picked in the canvas.
+    let (mut h, outer, _, other) = outer_inner_other();
+    h.app.start("joint.rigid_group");
+    h.frames(2);
+    click_row(&mut h, outer);
+    let body = h.app.session.occurrence_bodies(&[other], true).unwrap()[0].clone();
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, Sel::Body { name: body });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_eq!(group(&h), want([outer, other]), "with a body picked in the canvas");
+
+    // Outer by its row, then Outer's own body taken out in the canvas: what is left is Inner's
+    // body, which counts as Inner again, not as the whole pick that no longer holds.
+    let (mut h, outer, inner, other) = outer_inner_other();
+    h.app.start("joint.rigid_group");
+    h.frames(2);
+    click_row(&mut h, outer);
+    let own = h.app.session.occurrence_bodies(&[outer], false).unwrap()[0].clone();
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, Sel::Body { name: own });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "Inner's body alone");
+    click_row(&mut h, other);
+    assert_eq!(group(&h), want([inner, other]), "Outer's body taken out");
+
+    // Outer with no body of its own: its row alone is one component, and its row and Inner's,
+    // which hold the same body, are two, in the order clicked.
+    let (mut h, outer, _, other) = outer_inner_other_with(false);
+    h.app.start("joint.rigid_group");
+    h.frames(2);
+    click_row(&mut h, outer);
+    assert_eq!(group(&h), select, "Outer with no body alone");
+    click_row(&mut h, other);
+    assert_eq!(group(&h), want([outer, other]), "Outer with no body, then Other");
+    for outer_first in [true, false] {
+        let (mut h, outer, inner, _) = outer_inner_other_with(false);
+        h.app.start("joint.rigid_group");
+        h.frames(2);
+        let (first, second) = if outer_first { (vec![outer], vec![outer, inner]) } else { (vec![outer, inner], vec![outer]) };
+        click_row_at(&mut h, &first);
+        click_row_at(&mut h, &second);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "Inner's one body (Outer first {outer_first})");
+        let order = if outer_first { [outer, inner] } else { [inner, outer] };
+        assert_eq!(group(&h), want(order), "Outer with no body and Inner (Outer first {outer_first})");
+    }
 }
 
 /// Two top faces mate face to face: B ends up upside down on A, not inside it;
@@ -4283,7 +4575,11 @@ fn secondary_alignment_review_helper_markers_follow_their_occurrence_without_a_b
     for (hit, at, z) in [
         (crate::viewport::Hit::Axis { name: "MovingAxis".into() }, Vec3::new(40.0, 10.0, 0.0), Vec3::Y),
         (crate::viewport::Hit::Plane { name: "MovingPlane".into(), point: Vec3::ZERO }, Vec3::new(40.0, 10.0, 0.0), Vec3::X),
-        (crate::viewport::Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::ZERO }, Vec3::new(40.0, 15.0, 0.0), Vec3::Y),
+        (
+            crate::viewport::Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point: Vec3::ZERO, ink_frame: None },
+            Vec3::new(40.0, 15.0, 0.0),
+            Vec3::Y,
+        ),
     ] {
         let marker = review_alignment_marker(&mut app, hit).expect("a valid helper has an alignment marker");
         let expected = solidcraft_engine::doc::apply_point(&shown, at);
@@ -4382,4 +4678,84 @@ fn a_mistyped_dynamics_value_is_refused_with_a_message() {
         }
         assert!(apply_commands(&app, &d).is_err(), "{typed}");
     }
+}
+
+/// #22615: Joint Origin dialog's Between Two Faces mode picks two planar faces and an optional
+/// snap reference, creating a persistent `Snap::BetweenFaces` with `snap: Some(_)`.
+#[test]
+fn joint_origin_dialog_between_two_faces_mode_with_snap() {
+    let mut app = two_boxes();
+    app.start("joint.origin");
+    let mut d = app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::JointOrigin { between_faces, name, .. }) = &mut d.kind else {
+        panic!("not JointOrigin");
+    };
+    *between_faces = true;
+    *name = "MidA".into();
+    sync_joint_origin_inputs(&app, true, &mut d.inputs, &mut d.active);
+    assert_eq!(d.inputs.len(), 3);
+    assert_eq!(d.inputs[0].accept, PLANAR_FACES);
+    assert_eq!(d.inputs[1].accept, PLANAR_FACES);
+    assert_eq!(d.inputs[2].accept, SNAPS);
+
+    // Pick left face (x = 0) and right face (x = 20) of A, plus top face (z = 10) as snap.
+    d.inputs[0].items.push(face_sel(&app.session, Vec3::new(0.0, 10.0, 5.0)).unwrap());
+    d.inputs[1].items.push(face_sel(&app.session, Vec3::new(20.0, 10.0, 5.0)).unwrap());
+    d.inputs[2].items.push(face_sel(&app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap());
+
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].0, "joint.origin");
+    assert!(cmds[0].1["faces"].is_array(), "{cmds:?}");
+    assert!(cmds[0].1["snap"].is_object(), "{cmds:?}");
+    for (id, p) in cmds {
+        app.run(&id, p).unwrap();
+    }
+    let made = app.session.doc.assembly.origins.iter().find(|o| o.name == "MidA").unwrap();
+    assert!(matches!(made.origin.snap, Snap::BetweenFaces { snap: Some(_), .. }), "{:?}", made.origin.snap);
+    let m = app.session.doc.origin_world(&app.session.model.state(), &made.origin).unwrap();
+    let at = solidcraft_engine::doc::apply_point(&m, Vec3::ZERO);
+    assert!(at.dist(Vec3::new(10.0, 10.0, 10.0)) < 1e-6, "{at:?}");
+}
+
+/// #22615: Joint dialog's Between Two Faces side mode creates a joint with `faces` + `snap`, and
+/// Edit Joint reloads both faces and the snap while preserving the origin on offset-only edits.
+#[test]
+fn joint_dialog_between_two_faces_create_and_edit_roundtrip() {
+    let mut app = two_boxes();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+        let was = f.between_faces;
+        f.between_faces[0] = true;
+        sync_joint_side_inputs(&app, was, f, &mut d.inputs, &mut d.active);
+        assert_eq!(f.alignment_base(), 4);
+    }
+    assert_eq!(d.inputs.len(), 6);
+    // Side 1 (A): x = 0 and x = 20 faces + top face snap; Side 2 (B): bottom face at z = 0.
+    d.inputs[0].items.push(face_sel(&app.session, Vec3::new(0.0, 10.0, 5.0)).unwrap());
+    d.inputs[1].items.push(face_sel(&app.session, Vec3::new(20.0, 10.0, 5.0)).unwrap());
+    d.inputs[2].items.push(face_sel(&app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap());
+    d.inputs[3].items.push(face_sel(&app.session, Vec3::new(40.0, 10.0, 0.0)).unwrap());
+
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].0, "joint.create");
+    assert!(cmds[0].1["a"]["faces"].is_array(), "{cmds:?}");
+    assert!(cmds[0].1["a"]["snap"].is_object(), "{cmds:?}");
+    for (id, p) in cmds {
+        app.run(&id, p).unwrap();
+    }
+    let id = app.session.doc.assembly.joints[0].id;
+    let mut edit = edit_joint(&app, id).unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("not Joint") };
+    assert_eq!(f.between_faces, [true, false]);
+    assert_eq!(edit.inputs.len(), 6);
+    assert_eq!(edit.inputs[0].items.len(), 1);
+    assert_eq!(edit.inputs[1].items.len(), 1);
+    assert_eq!(edit.inputs[2].items.len(), 1);
+    // Changing only offset does not resend `a`, preserving the saved BetweenFaces origin.
+    f.offset[2] = "5 mm".into();
+    let edit_cmds = apply_commands(&app, &edit).unwrap();
+    assert_eq!(edit_cmds[0].0, "joint.edit");
+    assert!(edit_cmds[0].1.get("a").is_none(), "{edit_cmds:?}");
+    assert_eq!(edit_cmds[0].1["offset"], json!("5 mm"));
 }
