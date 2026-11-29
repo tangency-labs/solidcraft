@@ -852,6 +852,12 @@ pub(crate) fn ball_section_at(
         if !dropped {
             break;
         }
+        if let Some(guess) =
+            crate::blend::fillet_standard_solver::p2::edge_support_guess(k, base, seed.point)?
+        {
+            *g = guess;
+            continue;
+        }
         let drop = base.drop_point::<NoObject>(
             k,
             seed.point,
