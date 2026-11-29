@@ -30,7 +30,8 @@ const OP: &str = "topology::brep::seam_turn::turn_seam";
 ///    its surface ([`p4::delete_edge`]);
 /// 2. the surface is replaced and the face's UV trim curves dropped ([`p2::replace_surface`]);
 /// 3. the seam of `turned` is completed ([`face1::complete_merged_face_seam`]: the edges it
-///    crosses are split at new vertices);
+///    crosses are split at new vertices), and a seam edge made as a curve on the surface is
+///    given that iso curve exactly as a B-spline ([`face1::store_imported_seam_curve`]);
 /// 4. each vertex the old seam ended at that now only joins two edges between the same faces,
 ///    G1 there (within the kernel's angular tolerance), is taken out and the two edges joined
 ///    ([`p5::delete_topological_vertex_joining`]): they are pieces of the two faces' one
@@ -85,6 +86,21 @@ pub fn turn_seam(k: &mut Kernel, b: &mut Brep, f: FaceId, turned: Surface) -> Re
             false,
         )?;
         face1::complete_merged_face_seam(k, b, Some(&mut *scope.env), f)?;
+        // the seam put in is the surface's iso curve on it, a curve on the surface: stored as
+        // that iso curve exactly, a B-spline the record carries (a B-spline surface's or an
+        // extrusion's seam; an analytic surface's seam is a line or a conic already)
+        for e in face4::edges(b, f, None, false, None)? {
+            let on_surface = matches!(
+                b.edge(e)?
+                    .curve
+                    .as_ref()
+                    .map(crate::curve::curve::Curve::kind),
+                Some(crate::curve::curve::CurveKind::CrvOnSurf(_))
+            );
+            if on_surface && edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)? {
+                face1::store_imported_seam_curve(k, b, e, scope.env)?;
+            }
+        }
         for &v in &ends {
             if !b.vertex_list().contains(&v) {
                 continue;

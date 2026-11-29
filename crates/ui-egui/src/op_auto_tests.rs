@@ -360,7 +360,7 @@ fn an_emboss_with_no_target_face_from_its_window_leaves_hidden_bodies_alone() {
     }
     // The square over the hidden B meets no shown body. Joined, it goes into A as a separate
     // piece, as any Join tool that meets none of its targets does; that rule is not this test's.
-    let refusal = json!(solidcraft_ui_text::tr("dialog.no_shown_body_show_one").to_string());
+    let refusal = json!(tr!("dialog.no_shown_body_show_one").to_string());
     for (deboss, hidden, b, sent, kept) in &found {
         let ok = if *hidden == 1 {
             let shown = Some(json!(["A", "C"]));
@@ -480,7 +480,7 @@ fn a_new_body_edited_to_join_or_with_every_body_hidden_leaves_hidden_bodies_alon
     h.app.run("browser.visibility", json!({"items": ["A", "B"], "visible": false})).unwrap();
     edit(&mut h, Some(CUT));
     let refused = h.app.dialog.as_ref().map(|d| crate::dialogs::apply_commands(&h.app, d));
-    assert_eq!(refused, Some(Err(solidcraft_ui_text::tr("dialog.no_shown_body").to_string())));
+    assert_eq!(refused, Some(Err(tr!("dialog.no_shown_body").to_string())));
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
     let kept = [volume(&h, "A"), volume(&h, "B"), volume(&h, "T")];

@@ -414,6 +414,7 @@ impl Harness {
         let out = match handle(&mut self.app, &self.ctx, &req) {
             Outcome::Done(v) => v,
             Outcome::Screenshot { .. } => json!({"ok": true, "result": null}),
+            Outcome::Deferred => json!({"ok": false, "error": "deferred request requires call_queued"}),
         };
         self.settle();
         out
