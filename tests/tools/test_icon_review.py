@@ -76,7 +76,7 @@ def review_fixture():
         shutil.copytree(TOOLS, design / 'tools')
         (design / 'svg/model').mkdir(parents=True)
         (design / 'svg/model/box.svg').write_text(SVG, encoding='utf-8')
-        shutil.copy2(TOOLS.parent / 'palette.toml', design / 'palette.toml')
+        shutil.copy2(TOOLS.parents[3] / 'color/inputs/palette.toml', design / 'palette.toml')
         (design / 'references.toml').write_text('[category.model]\nlabel="Model"\nrule="Standard projection"\nicons=["box"]\n', encoding='utf-8')
         (design / 'aliases.toml').write_text('[alias]\nbox_alias="box"\n', encoding='utf-8')
         (design / 'review.json').write_text(json.dumps({'final': {'box': ''}, 'notes': {}}), encoding='utf-8')

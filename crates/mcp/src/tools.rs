@@ -217,6 +217,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                      agent may use; the steps run as if they had been sent here"),
                     "rollback": {"type": "boolean", "description": "Undo completed steps when one fails (default true)"},
                     "dry_run": {"type": "boolean", "description": "Run all steps normally (including measure/inspect and `expect`), then unconditionally roll back all document, model and undo/redo history changes so the session is unchanged (`dry_run: true`, `rolled_back: true`). Refuses disk-writing/external steps such as save and export, layout steps and `rollback: false` before anything runs (default false)"},
+                    "report": {"type": "boolean", "description": "Add `report` to the reply: what the batch changed, measured before and after (also with `dry_run: true`, where it is built before the rollback): `bodies` {added, removed, renamed, changed: per body the volume, mass, centre of mass, bounding box, area and face count that moved by more than a relative 1e-9 (an absolute 1e-9 floor), with `turned_or_mirrored: true` when volume, area and face count are unchanged and the inertia tensor's invariants are kept but the tensor or the centre of mass seen from the box's middle changed: second moments cannot tell a mirror from a turn, and a body symmetric under it is not caught; material moved inside a body is not flagged}, `features` and `joints` {`newly_in_error` (conflicts and errors, with their reasons), `no_longer_in_error`, `reason_changed`}, `changed` and `unavailable` (what could not be read). A name made by another feature is a removed and an added body. Costs one measure and one `component.properties` of every body before and one after (the second is skipped when the design's revision did not move). Without it the reply is as before (default false)"},
                     "coalesce_parameters": {"type": "boolean", "description": "Set each run of consecutive plain parameter edits (parameters.change or set_parameter with a name and a value, or changes) together, rebuilding the design once for the run instead of once per edit; a run that is refused goes step by step, naming the refused step. Other steps still see the design up to date. Each step keeps its own result; the run is one undo step (default false)"},
                     "timings": {"type": "boolean", "description": "Add `timings`: [{index, command, ms}] for every step run (the failing one included) and `total_ms` (default false)"},
                     "profile": {"type": "boolean", "description": "Like timings, and each step's `profile`: {boolean_ms, tessellate_ms, other_ms}, its time in kernel booleans, in tessellation and the rest (default false)"},
@@ -2167,8 +2168,19 @@ fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
 /// Unconditionally restore `checkpoint_id` at the end of a `dry_run: true` batch.
 /// When all steps succeeded and `expect` was given, `expect` is evaluated on the simulated
 /// design before restoring the checkpoint.
-fn finish_dry_run(b: &mut dyn Backend, checkpoint_id: u64, mut reply: Value, step_failed: bool, expect: Option<&Expect>) -> BatchOutcome {
+fn finish_dry_run(
+    b: &mut dyn Backend,
+    checkpoint_id: u64,
+    mut reply: Value,
+    step_failed: bool,
+    expect: Option<&Expect>,
+    before: Option<&crate::batch_report::Snapshot>,
+) -> BatchOutcome {
     let expectation = expect.filter(|_| !step_failed).map(|e| evaluate_expect(b, e));
+    // The report measures the simulated design, so it is built before the restore.
+    if !step_failed {
+        crate::batch_report::attach(b, before, &mut reply);
+    }
     match exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id})) {
         Ok(_) => {
             if let Some(o) = reply.as_object_mut() {
@@ -2222,10 +2234,17 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
             None => return text_result(&Value::String("batch: `dry_run` must be true or false".into()), true, opts),
         },
     };
+    let report = match a.get("report").filter(|v| !v.is_null()) {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(flag) => flag,
+            None => return text_result(&Value::String("batch: `report` must be true or false".into()), true, opts),
+        },
+    };
     // Discovery can change the backend while the headless session is still empty. Use one
     // session for preflight, every step, and the final expectation or checkpoint restore.
     let b = if let Some(active) = b.batch_backend() { active } else { b };
-    let outcome = batch_run(b, a, dry_run, expect.as_ref(), ctx);
+    let outcome = batch_run(b, a, dry_run, report, expect.as_ref(), ctx);
     if outcome.is_error {
         return text_result(&outcome.reply, true, opts);
     }
@@ -2276,7 +2295,7 @@ fn preflight_refusal(refusal: solidcraft_engine::batch_preflight::Refusal, count
 }
 
 /// The batch itself: its reply and whether it failed.
-fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect: Option<&Expect>, ctx: &CallContext) -> BatchOutcome {
+fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report: bool, expect: Option<&Expect>, ctx: &CallContext) -> BatchOutcome {
     let from_file = match script_file(a) {
         Ok(f) => f,
         Err(e) => return BatchOutcome::err(json!(e)),
@@ -2424,6 +2443,9 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
     } else {
         None
     };
+    // `report: true`: the design as it is before the first step, to set against what the batch
+    // leaves (taken after the checkpoint, so a dry run's rollback covers nothing it changed).
+    let before = report.then(|| crate::batch_report::Snapshot::take(b));
     if fits_transport {
         match b.call("engine.batch", params) {
             Ok(mut r) => {
@@ -2445,8 +2467,14 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
                     reporter.report(done as f64, Some(total as f64), Some(&message));
                 }
                 return match dry_checkpoint {
-                    Some(id) => finish_dry_run(b, id, reply, is_err, expect),
-                    None => BatchOutcome { reply, is_error: is_err, expectation: None },
+                    Some(id) => finish_dry_run(b, id, reply, is_err, expect, before.as_ref()),
+                    None => {
+                        let mut reply = reply;
+                        if !is_err {
+                            crate::batch_report::attach(b, before.as_ref(), &mut reply);
+                        }
+                        BatchOutcome { reply, is_error: is_err, expectation: None }
+                    }
                 };
             }
             // A newer app may know about tab-switching commands this server cannot preflight.
@@ -2586,7 +2614,7 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
                             "not_run": (i + 1..steps.len()).collect::<Vec<_>>(),
                             "results": results,
                         });
-                        return finish_dry_run(b, id, with_timings(reply, timed, rows, clock.ms()), true, None);
+                        return finish_dry_run(b, id, with_timings(reply, timed, rows, clock.ms()), true, None, None);
                     }
                     let (went_back, undone) = start.rollback(b, i);
                     // Only a rollback asked for is reported as one.
@@ -2614,10 +2642,11 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
             }
         }
     }
-    let reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
+    let mut reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
     if let Some(id) = dry_checkpoint {
-        return finish_dry_run(b, id, reply, false, expect);
+        return finish_dry_run(b, id, reply, false, expect, before.as_ref());
     }
+    crate::batch_report::attach(b, before.as_ref(), &mut reply);
     start.finish(b);
     BatchOutcome::ok(reply)
 }
@@ -2651,7 +2680,7 @@ fn cancel_batch(
             "not_run": (at..steps.len()).collect::<Vec<_>>(),
             "results": results,
         });
-        return finish_dry_run(b, id, with_timings(reply, timed, rows, total_ms), true, None);
+        return finish_dry_run(b, id, with_timings(reply, timed, rows, total_ms), true, None, None);
     }
     let (went_back, undone) = start.rollback(b, completed);
     let rolled_back = rollback && went_back;

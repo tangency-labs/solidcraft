@@ -4016,6 +4016,7 @@ impl Session {
     fn define_inline(&mut self, id: &str, mut v: Value) -> Result<Value> {
         let mut doc = (*self.doc).clone();
         let defined = doc.define_inline().map_err(|e| EngineError::BadParams { cmd: id.to_string(), msg: e.to_string() })?;
+        frames::name_box_corner(&mut doc);
         let Some(first) = defined.first() else {
             // Only definitions of parameters that already exist, typed again as they were made:
             // nothing new to report, but the text now names the parameter.
@@ -5547,3 +5548,12 @@ pub(crate) fn store_link_names(doc: &mut Document, pins: Vec<(u64, String, Optio
         }
     }
 }
+
+/// Shared compile-time input: `docs/plugin-examples/dusk/plugin.json`.
+pub const PLUGIN_DUSK_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/docs/plugin-examples/dusk/plugin.json"));
+/// Path for file-based readers of `docs/plugin-examples/dusk/plugin.json`.
+pub const PLUGIN_DUSK_MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/plugin-examples/dusk/plugin.json");
+/// Shared compile-time input: `docs/plugin-examples/panorama/plugin.json`.
+pub const PLUGIN_PANORAMA_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/docs/plugin-examples/panorama/plugin.json"));
+/// Path for file-based readers of `docs/plugin-examples/panorama/plugin.json`.
+pub const PLUGIN_PANORAMA_MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/plugin-examples/panorama/plugin.json");
