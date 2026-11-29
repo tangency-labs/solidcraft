@@ -291,6 +291,7 @@ fn square_tooth_volume_is_pappus() {
     }
 }
 
+/// A case of [`a_section_with_an_edge_on_the_axis_builds_its_coil`]: the section's corners
 /// #23809: a section with an edge on the axis is a valid coil, its walls meeting along the
 /// axis. A 4 x 2 rectangle from the axis out (area 8, centroid 2 off it), pitch 8, 3 turns: by
 /// Pappus its volume is `2 pi * 3 * 8 * 2 = 96 pi`; half of it cut off along a diagonal, a
@@ -301,7 +302,7 @@ fn square_tooth_volume_is_pappus() {
 /// (`2.6 * 32 pi`), and turns that meet at pitch 1.5: along each radius the union of three
 /// intervals 2 long, 1.5 apart, is `3 * 2 - 2 * 0.5 = 5` long, `2 pi * 8 * 5 = 80 pi`. Moved
 /// 0.5 off the axis by a radial law, the edge sweeps a wall again: centroid 2.5 off the axis,
-/// `2 pi * 3 * 8 * 2.5 = 120 pi`.
+/// `2 pi * 3 * 8 * 2.5 = 120 pi`. An edge a little off the axis sweeps its own cylinder.
 #[test]
 fn a_section_with_an_edge_on_the_axis_builds_its_coil() {
     // a section, pitch, turns, radial law and expected volume
@@ -323,6 +324,11 @@ fn a_section_with_an_edge_on_the_axis_builds_its_coil() {
     cases.push((rectangle.clone(), 8.0, 2.6, None, 2.6 * 32.0 * PI));
     cases.push((rectangle.clone(), 1.5, 3.0, None, 80.0 * PI));
     cases.push((rectangle, 8.0, 3.0, Some(moved), 120.0 * PI));
+    // An edge only 5e-4 off the axis is no edge on it: it sweeps its own thin cylinder, area
+    // times centroid `2 (4 - a) (4 + a) / 2 = 16 - a^2`.
+    let a = 5e-4;
+    let near = vec![(a, -1.0), (4.0, -1.0), (4.0, 1.0), (a, 1.0)];
+    cases.push((near, 8.0, 3.0, None, 6.0 * PI * (16.0 - a * a)));
     for (section, pitch, turns, law, expected) in cases {
         let m = Meridian::Polygon(section.clone());
         let what = format!("{section:?}, pitch {pitch}, {turns} turns, law {law:?}");

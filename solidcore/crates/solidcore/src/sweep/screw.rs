@@ -939,15 +939,18 @@ pub fn holds_axis(profile: &[Curve], origin: Point3, axis: Vec3) -> Result<bool>
     Ok(plane_nearest(&walls, origin, k, farthest * (1.0 / reach), reach).is_some())
 }
 
-/// Whether the wall `w` lies on the axis: every control point within `1e-9 (1 + reach)` of it,
-/// [`plane_nearest`]'s bound. With no radial law such a profile curve sweeps only a stretch of
-/// the axis, no face: the walls and caps on either side of it meet along the axis, and the
-/// stitch splits their edges there where the others' end (#23809).
-fn on_axis(w: &Nurbs, o: Point3, k: Vec3, reach: f64) -> bool {
+/// Whether the wall `w` lies on the axis: every control point's distance from it no more than
+/// the rounding of its coordinates and the origin's, `16 eps (|p| + |o|)` (a point placed on the
+/// axis, `o + t k`, is off it by a few ulps of those). With no radial law such a profile curve
+/// sweeps only a stretch of the axis, no face: the walls and caps on either side of it meet along
+/// the axis, and the stitch splits their edges there where the others' end (#23809). A curve
+/// any further off sweeps a wall of its own, however near.
+fn on_axis(w: &Nurbs, o: Point3, k: Vec3) -> bool {
+    let at_o = (o - Point3::ZERO).length();
     w.points.iter().all(|&p| {
         let mut v = p - o;
         v -= k * v.dot(k);
-        v.length() <= 1e-9 * (1.0 + reach)
+        v.length() <= 16.0 * f64::EPSILON * ((p - Point3::ZERO).length() + at_o)
     })
 }
 
@@ -1343,7 +1346,7 @@ fn sweep(
     // axis sweeps a wall then.
     let axial: Vec<bool> = walls
         .iter()
-        .map(|w| m.offsets.is_empty() && on_axis(w, m.o, m.k, reach))
+        .map(|w| m.offsets.is_empty() && on_axis(w, m.o, m.k))
         .collect();
     let mut brep = crate::topology::brep::p3::new_brep(
         k,
