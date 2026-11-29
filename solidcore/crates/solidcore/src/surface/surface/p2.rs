@@ -837,6 +837,13 @@ pub(crate) fn any_nested_geometry(
                         },
                         // a section blend's definition holds frames, no geometry
                         KeptDefinition::Sweep(_) | KeptDefinition::SectionBlend(_) => {}
+                        KeptDefinition::FootBlend(blend) => {
+                            for i in 0..2 {
+                                if let Some(support) = blend.support(i) {
+                                    push(Geometry::Surface(support));
+                                }
+                            }
+                        }
                         KeptDefinition::Draft(draft) => push(Geometry::Surface(&draft.source)),
                     }
                 }
@@ -1304,6 +1311,12 @@ impl Surface {
             Some(KeptDefinition::SectionBlend(blend)) => {
                 return Some(BlendRef::SectionBlend { blend, net: self })
             }
+            Some(KeptDefinition::FootBlend(blend)) => {
+                return Some(BlendRef::FootBlend {
+                    blend: blend.as_ref(),
+                    net: self,
+                })
+            }
             Some(KeptDefinition::Sweep(_)) | None => {}
         }
         match self.kind() {
@@ -1400,6 +1413,15 @@ impl Surface {
         blend: crate::sweep::section_blend::SectionBlendDefinition,
     ) {
         self.definition = Some(Box::new(KeptDefinition::SectionBlend(blend)));
+    }
+
+    /// Keeps `blend` as the definition of this surface, a foot blend's section face's net
+    /// ([`crate::blend::foot_blend`], a weld bead's, #15129).
+    pub(crate) fn set_foot_blend_definition(
+        &mut self,
+        blend: crate::blend::foot_blend::FootBlendDefinition,
+    ) {
+        self.definition = Some(Box::new(KeptDefinition::FootBlend(Box::new(blend))));
     }
 
     /// Drops any definition this surface keeps.
@@ -2076,9 +2098,17 @@ impl Surface {
 
     /// A copy with analytic information where possible (`CopyAndAddAnalytics`).
     ///
+    /// A foot blend's net (a weld bead's section face, #15129) keeps its definition on the
+    /// copy, so its copy is an analytic only where the definition is proved to be that
+    /// analytic. A plane, where the definition's net is proved to lie in it
+    /// ([`crate::blend::foot_blend::FootBlendDefinition::lies_in_plane`], the test its
+    /// re-check runs on a plane; the recogniser that offers the plane only samples). Any
+    /// other analytic, or a plane not proved, is not taken: the copy is the exact B-spline.
+    ///
     /// # Errors
     ///
-    /// Those of the kind's override (the base default is [`Surface::copy`]).
+    /// Those of the kind's override (the base default is [`Surface::copy`]); for a foot
+    /// blend's net offered as a plane, those of the definition's rebuild.
     pub fn copy_and_add_analytics(&self, k: &Kernel) -> Result<Self> {
         self.copy_and_add_analytics_within(k, f64::INFINITY)
     }
@@ -2086,14 +2116,27 @@ impl Surface {
     /// [`Surface::copy_and_add_analytics`], a B-spline made analytic only where the analytic
     /// gives its points within `tol` too, a hard bound (`f64::INFINITY`: none)
     /// ([`crate::nurbs::b_spline_surface::BSplineSurface::copy_and_add_analytics_within`],
-    /// not upstream, #22584).
+    /// not upstream, #22584). A foot blend's net is copied as its doc there says, at every
+    /// `tol`.
     ///
     /// # Errors
     ///
     /// As [`Surface::copy_and_add_analytics`].
     pub fn copy_and_add_analytics_within(&self, k: &Kernel, tol: f64) -> Result<Self> {
-        self.copy_and_add_analytics_of_kind(k, tol)
-            .map(|c| self.carry_definition(c))
+        let copy = self.copy_and_add_analytics_of_kind(k, tol)?;
+        if let (Some(KeptDefinition::FootBlend(blend)), SurfaceKind::BSpline(net)) =
+            (self.definition.as_deref(), self.kind())
+        {
+            let proved = match copy.kind() {
+                SurfaceKind::BSpline(_) => true,
+                SurfaceKind::Plane(plane) => blend.lies_in_plane(k, plane)?,
+                _ => false,
+            };
+            if !proved {
+                return Ok(self.carry_definition(Self::from(net.copy())));
+            }
+        }
+        Ok(self.carry_definition(copy))
     }
 
     /// [`Surface::copy_and_add_analytics_within`] of the kind alone.

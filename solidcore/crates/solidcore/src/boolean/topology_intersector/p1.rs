@@ -286,6 +286,8 @@ pub(super) fn ignore_soft<T>(r: Result<T>) -> Result<Option<T>> {
 pub(super) fn split_soft<T>(r: Result<T>) -> Result<core::result::Result<T, SolidError>> {
     match r {
         Ok(v) => Ok(Ok(v)),
+        // (not upstream, #23570) a merge the kernel's check would refuse is never soft
+        Err(e) if e.is_edge_merge_overreach() => Err(e),
         Err(
             e @ (SolidError::Unported { .. }
             | SolidError::Cancelled { .. }
