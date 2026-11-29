@@ -5,18 +5,19 @@ use serde::{Deserialize, Serialize};
 
 use super::types::{Point3, StringList};
 
-/// The kind of milling machine the check judges for.
+/// The kind of milling machine the check judges for: `3axis`, three axes from one side, the
+/// cutter coming down along +Z (the default setup is `[0, 0, 1]`); `3plus2`, three axes after
+/// indexing the part to the six cardinal directions (±X, ±Y, ±Z); `5axis`, five axes, whose reach
+/// stage 1 approximates with the same six cardinal directions as `3plus2` (a face no cardinal
+/// direction reaches is reported). (No doc on the variants: they would make the schema a `oneOf`
+/// of constants instead of a plain `enum`.)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub enum Machine {
-    /// Three axes from one side: the cutter comes down along +Z (the default setup is `[0, 0, 1]`).
     #[default]
     #[serde(rename = "3axis")]
     ThreeAxis,
-    /// Three axes after indexing the part to the six cardinal directions (±X, ±Y, ±Z).
     #[serde(rename = "3plus2")]
     ThreePlusTwo,
-    /// Five axes. Stage 1 approximates the reach of a five-axis machine with the same six
-    /// cardinal directions as `3plus2`: a face no cardinal direction reaches is reported.
     #[serde(rename = "5axis")]
     FiveAxis,
 }
