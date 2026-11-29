@@ -88,6 +88,50 @@ impl Linear for [f64; 4] {
     }
 }
 
+/// Numbers carried by the spline space, as its raw components `[x, 0, 0, 0]`.
+impl Linear for f64 {
+    fn zero() -> Self {
+        0.0
+    }
+    fn plus(self, other: Self) -> Self {
+        self + other
+    }
+    fn times(self, scalar: f64) -> Self {
+        self * scalar
+    }
+    fn to_h(self) -> [f64; 4] {
+        [self, 0.0, 0.0, 0.0]
+    }
+    fn from_h([x, ..]: [f64; 4]) -> Self {
+        x
+    }
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
+}
+
+/// Points carried by the spline space, as its raw components `[x, y, z, 0]`.
+impl Linear for Vec3 {
+    fn zero() -> Self {
+        Vec3::ZERO
+    }
+    fn plus(self, other: Self) -> Self {
+        self + other
+    }
+    fn times(self, scalar: f64) -> Self {
+        self * scalar
+    }
+    fn to_h(self) -> [f64; 4] {
+        [self.x, self.y, self.z, 0.0]
+    }
+    fn from_h([x, y, z, _]: [f64; 4]) -> Self {
+        Vec3::new(x, y, z)
+    }
+    fn finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
 /// A clamped B-spline space: a degree and a knot vector whose first and last `degree + 1` knots
 /// are the domain's ends, interior knots repeated at most `degree` times (the space's splines
 /// are continuous).
@@ -597,54 +641,6 @@ fn elevate_bezier<T: Linear>(pts: &[T]) -> Vec<T> {
         .collect()
 }
 
-/// Numbers carried by the spline space, as its raw components `[x, 0, 0, 0]`.
-impl Linear for f64 {
-    fn zero() -> Self {
-        0.0
-    }
-    fn plus(self, other: Self) -> Self {
-        self + other
-    }
-    fn times(self, scalar: f64) -> Self {
-        self * scalar
-    }
-    fn to_h(self) -> [f64; 4] {
-        [self, 0.0, 0.0, 0.0]
-    }
-    fn from_h([x, ..]: [f64; 4]) -> Self {
-        x
-    }
-    fn finite(self) -> bool {
-        self.is_finite()
-    }
-}
-
-/// Points carried by the spline space, as its raw components `[x, y, z, 0]`.
-impl Linear for Vec3 {
-    fn zero() -> Self {
-        Vec3::ZERO
-    }
-    fn plus(self, other: Self) -> Self {
-        self + other
-    }
-    fn times(self, scalar: f64) -> Self {
-        self * scalar
-    }
-    fn to_h(self) -> [f64; 4] {
-        [self.x, self.y, self.z, 0.0]
-    }
-    fn from_h([x, y, z, _]: [f64; 4]) -> Self {
-        Vec3::new(x, y, z)
-    }
-    fn finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
-    }
-}
-
-fn bad(reason: &'static str) -> SolidError {
-    SolidError::invalid_input(OP, reason)
-}
-
 /// A monotone piecewise cubic Hermite function through `(x_k, y_k)`, both strictly increasing
 /// (Fritsch and Carlson): slopes are the weighted harmonic means of the neighbouring secants
 /// (Fritsch and Butland), the secant at the ends. Its slope is positive everywhere, and through
@@ -661,18 +657,18 @@ impl Monotone {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for fewer than two points, counts that differ, or values that are not
-    /// finite or do not increase strictly.
+    /// [`NurbsFailure::Input`] for fewer than two points, counts that differ, or values that
+    /// are not finite or do not increase strictly.
     pub fn new(x: Vec<f64>, y: Vec<f64>) -> Result<Monotone> {
         let n = x.len();
         if n < 2 || y.len() != n {
-            return Err(bad("a monotone cubic needs two points or more"));
+            return refuse(NurbsFailure::Input);
         }
         let increasing = |v: &[f64]| {
             v.iter().all(|t| t.is_finite()) && v.windows(2).all(|w| matches!(w, [a, b] if a < b))
         };
         if !increasing(&x) || !increasing(&y) {
-            return Err(bad("the points of a monotone cubic must increase"));
+            return refuse(NurbsFailure::Input);
         }
         let h: Vec<f64> = x
             .windows(2)
