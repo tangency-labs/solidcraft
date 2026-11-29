@@ -10680,22 +10680,6 @@ fn hole_tools_reaching(
         let prism = more::PrimitivePrism::Cylinder { base: *position + axis * lo, axis, radius: rad, height: hi - lo, reach: hi - lo, part };
         Ok((crate::lineage::part_tool(tool, part), Some(prism)))
     };
-    // For horizontal radial holes (`up.any_perp()` along `±Z`), turn the revolve profile plane
-    // off `±Z` so a full-turn countersink's rim seam vertex does not land directly on a Z-axis
-    // cylinder's tangent crest; keep `up.any_perp()` for vertical holes so their seam alignment
-    // with the bore cylinder is unchanged.
-    let revolve_plane = || -> Result<Plane> {
-        let up = (-dir).normalized().ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-        let side0 = up.any_perp();
-        let side = if side0.z.abs() > 0.5 {
-            let side1 = up.cross(side0);
-            let (sin, cos) = 0.613_f64.sin_cos();
-            side0 * cos + side1 * sin
-        } else {
-            side0
-        };
-        Plane::new(*position, side, up).ok_or_else(|| DocError::Invalid("hole axis".into()))
-    };
     // Reuse the existing drill-point tool for the narrow bore, independently of its entry.
     let bore = |tip_angle: Option<&crate::Expr>| -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
         if let Some(tip_angle) = tip_angle {
@@ -10705,7 +10689,9 @@ fn hole_tools_reaching(
             if depth.is_some() && half > 1e-3 && half < std::f64::consts::FRAC_PI_2 && !exits {
                 // One revolved tool (cylinder with a drill point).
                 let tip = r / half.tan();
-                let rp = revolve_plane()?;
+                let up = -dir;
+                let side = up.any_perp();
+                let rp = Plane::new(*position, side, up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
                 let pts = [Vec2::new(0.0, top), Vec2::new(r, top), Vec2::new(r, bottom), Vec2::new(0.0, bottom - tip)];
                 let region = Region2 { outer: solidcore_record::Loop2::polygon(&pts), holes: vec![] };
                 return Ok(kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
@@ -10766,7 +10752,8 @@ fn hole_tools_reaching(
             let reach = (rc - r * 0.9) / half.tan();
             let len = reach.min(-bottom);
             let r_end = rc - len * half.tan();
-            let rp = revolve_plane()?;
+            let up = -dir;
+            let rp = Plane::new(*position, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
             let pts = [Vec2::new(rc, 0.0), Vec2::new(r_end, -len), Vec2::new(0.0, -len), Vec2::new(0.0, top), Vec2::new(rc, top)];
             let region = Region2 { outer: solidcore_record::Loop2::polygon(&pts), holes: vec![] };
             tools.extend(
