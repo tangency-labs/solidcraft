@@ -13920,10 +13920,17 @@ fn feature_tools_with_constructor(
                     )
                 })
             });
+            // Only the cylinder section helper selects the picked side. Other analytic
+            // surfaces can intersect a profile ray twice; keep their level start and warn
+            // until the section helper can distinguish those intersections.
             let curved_level_because = if curved_from.is_none() {
                 None
             } else if extent.from_curved_level {
                 Some("the design was saved before the start followed the curved face")
+            } else if curved_from.is_some_and(|(bi, fi)| {
+                tst.bodies.get(bi).is_some_and(|target| !matches!(kernel::face_surface(&target.body, fi), Some(kernel::FaceSurface::Cylinder { .. })))
+            }) {
+                Some("picked-side sections are not supported for this curved surface")
             } else if tapered {
                 Some("the extrude is tapered")
             } else if extent.to.is_some() || extent.to2.is_some() {
@@ -14117,18 +14124,24 @@ fn feature_tools_with_constructor(
                 let mut out = Vec::new();
                 for region in &regions {
                     for tool in centered_extrude(&ss.plane, region, start, far, Some(&ss), thin_roles.as_ref(), CapRoles::ByHeight, None)? {
-                        let section = |body: &Body, h: f64| -> Result<Vec<Body>> {
+                        let section = |body: &Body, h: f64| -> Result<Vec<Traced>> {
                             kernel::face_split_if_on_face(&tool.body, body, fi, pick + n * h, &ss.plane, start, far)
-                                .map_err(|e| refusal(&e.to_string()))?
+                                .map_err(|e| match e {
+                                    kernel::KernelError::Internal(_) => DocError::from(e),
+                                    _ => refusal(&e.to_string()),
+                                })?
                                 .filter(|parts| !parts.is_empty())
+                                .map(|parts| parts.into_iter().map(|part| Traced::step(part, &[&tool])).collect())
                                 .ok_or_else(|| refusal("the whole profile must project onto the picked face exactly"))
                         };
                         let below = section(&lower, low)?;
                         for mut part in section(&upper, high)? {
                             for cut in &below {
-                                part = kernel::boolean(&part, cut, BoolOp::Cut)?.ok_or_else(|| refusal("the surface sections leave no solid"))?;
+                                let made = kernel::boolean(&part.body, &cut.body, BoolOp::Cut)?
+                                    .ok_or_else(|| refusal("the surface sections leave no solid"))?;
+                                part = Traced::step(made, &[&part, cut]);
                             }
-                            out.push(Traced::step(part, &[&tool, &trim_operand(target)]));
+                            out.push(part);
                         }
                     }
                 }

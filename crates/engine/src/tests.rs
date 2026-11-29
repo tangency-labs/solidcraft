@@ -6331,6 +6331,23 @@ fn extrude_from_a_cylinder_sweeps_the_surface_at_both_ends() {
     assert!((lo - 11.0).abs() < 1e-6 && (hi - 16.0).abs() < 1e-6, "{lo} {hi}");
 }
 
+/// Until picked-side sphere sections are supported, the upper pick retains its level
+/// start at z=7 with an explicit warning. The 3 by 4 profile swept by 5 has volume 60.
+#[test]
+fn extrude_from_a_sphere_warns_and_keeps_the_picked_level() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 7, "center": [0,0,0], "body_name": "Target"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1.5,-2], "p1": [1.5,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [0,0,7], "distance": 5, "operation": "new", "body_name": "Probe"}));
+    let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(warning.contains("From Object starts on a plane parallel to the sketch") && warning.contains("picked-side"), "{warning}");
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!(lo > 6.0 && (lo - 7.0).abs() < 1e-6 && (hi - 12.0).abs() < 1e-6, "{lo} {hi}");
+    assert!((volume - 60.0).abs() < 1e-5, "{volume}");
+}
+
 /// The legacy level start is z = 18 - 7 = 11 across the rectangle, with
 /// volume 3 * 4 * 5 = 60 and a flat far end at z = 16.
 #[test]
