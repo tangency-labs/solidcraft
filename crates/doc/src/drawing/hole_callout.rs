@@ -880,7 +880,7 @@ fn blind_depth(
     // The floor on the axis, and which way from it is up the bore (air): a face's normal points
     // out of the material, a cone's axis into the cone, which widens up the bore.
     let (at, up) = match *floor {
-        FaceSurface::Plane { normal, point } => (on + dir * along(on, dir, point.into()), Vec3::from(normal)),
+        FaceSurface::Plane { normal, point } => (on + dir * along(on, dir, point), Vec3::from(normal)),
         FaceSurface::Cone { apex, axis, half_angle } => {
             let a = Vec3::from(axis);
             let shoulder = apex + a * (radius / half_angle.tan());
