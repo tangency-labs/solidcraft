@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.hole_far_angle": "Far Angle",
+    "ui.hole_far_depth": "Far Depth",
+    "ui.hole_far_diameter": "Far Diameter",
+    "ui.hole_far_side": "Far Side"
+  },
+  "ar": {
+    "ui.hole_far_angle": "زاوية الجانب البعيد",
+    "ui.hole_far_depth": "عمق الجانب البعيد",
+    "ui.hole_far_diameter": "قطر الجانب البعيد",
+    "ui.hole_far_side": "الجانب البعيد"
+  },
+  "de": {
+    "ui.hole_far_angle": "Winkel Austrittsseite",
+    "ui.hole_far_depth": "Tiefe Austrittsseite",
+    "ui.hole_far_diameter": "Durchmesser Austrittsseite",
+    "ui.hole_far_side": "Austrittsseite"
+  },
+  "he": {
+    "ui.hole_far_angle": "זווית בצד הרחוק",
+    "ui.hole_far_depth": "עומק בצד הרחוק",
+    "ui.hole_far_diameter": "קוטר בצד הרחוק",
+    "ui.hole_far_side": "הצד הרחוק"
+  },
+  "ja": {
+    "ui.hole_far_angle": "裏側の角度",
+    "ui.hole_far_depth": "裏側の深さ",
+    "ui.hole_far_diameter": "裏側の直径",
+    "ui.hole_far_side": "裏側"
+  },
+  "ko": {
+    "ui.hole_far_angle": "반대쪽 각도",
+    "ui.hole_far_depth": "반대쪽 깊이",
+    "ui.hole_far_diameter": "반대쪽 지름",
+    "ui.hole_far_side": "반대쪽"
+  },
+  "vi": {
+    "ui.hole_far_angle": "Góc phía xa",
+    "ui.hole_far_depth": "Độ sâu phía xa",
+    "ui.hole_far_diameter": "Đường kính phía xa",
+    "ui.hole_far_side": "Phía xa"
+  },
+  "zh": {
+    "ui.hole_far_angle": "远端角度",
+    "ui.hole_far_depth": "远端深度",
+    "ui.hole_far_diameter": "远端直径",
+    "ui.hole_far_side": "远端"
+  }
+}

@@ -12957,7 +12957,7 @@ fn hole_diameter(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, sa
 /// The cutting tools of a hole feature at every spot, each with its exact geometry when it is a
 /// straight cylinder (see [`hole_tools_and_prisms`]).
 fn hole_feature_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<HoleTool>> {
-    let FeatureKind::Hole { diameter, depth, hole, to, .. } = &f.kind else { return Err(DocError::Invalid("not a hole".into())) };
+    let FeatureKind::Hole { diameter, depth, hole, to, far, .. } = &f.kind else { return Err(DocError::Invalid("not a hole".into())) };
     let diameter = hole_diameter(doc, vals, f, diameter)?;
     // A hole at sketch points is drilled in its sketch's frame: the bodies it cuts are met where
     // they are shown, so a body of another, moved component is drilled only where the hole
@@ -12975,7 +12975,7 @@ fn hole_feature_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &Model
         let depth = hole_depth_to(st, &spot.at, dir, &to.map(Vec3::from), depth)?;
         let prefix = spot.point.map(hole_point_role);
         tools.extend(
-            hole_tools_and_prisms(vals, st, &spot.at, dir, &diameter, &depth, hole, kept_inside, mesh_scope)?
+            hole_tools_and_prisms(vals, st, &spot.at, dir, &diameter, &depth, hole, far.as_ref(), kept_inside, mesh_scope)?
                 .into_iter()
                 .map(|(tool, prism)| HoleTool { traced: tool.with_part_prefix(prefix.as_deref()), prism, point_role: prefix.clone() }),
         );
@@ -13149,11 +13149,12 @@ fn hole_tools_and_prisms(
     diameter: &str,
     depth: &Option<crate::Expr>,
     hole: &HoleKind,
+    far: Option<&crate::HoleSeat>,
     kept_inside: bool,
     mesh_scope: &[String],
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
-    let reach = hole_reach(vals, st, position, dir, diameter, depth, hole, kept_inside, mesh_scope)?;
-    hole_tools_reaching(vals, st, position, dir, diameter, depth, hole, &reach)
+    let reach = hole_reach(vals, st, position, dir, diameter, depth, hole, far, kept_inside, mesh_scope)?;
+    hole_tools_reaching(vals, st, position, dir, diameter, depth, hole, far, &reach)
 }
 
 /// What a hole's tools at one spot take from the model there, not from the hole's numbers: the
@@ -13169,6 +13170,19 @@ struct HoleReach {
     full_run_on: bool,
     exits: bool,
     bore_end: f64,
+    /// Where a far-side seat goes (#17908), when the hole has one.
+    far: Option<FarReach>,
+}
+
+/// Where a hole leaves the material for the last time along its axis, for a far-side seat
+/// (#17908): `exit` along the axis from the entry point, how far the seat's tools run on past
+/// that face (`top`), and the material nearer than that beyond the face (`above`, cut out of them,
+/// each with the height of its lowest point past the face), as at the entry.
+#[derive(Clone, Debug)]
+struct FarReach {
+    exit: f64,
+    top: f64,
+    above: Vec<(Body, f64)>,
 }
 
 impl HoleReach {
@@ -13183,6 +13197,12 @@ impl HoleReach {
             && self.top == other.top
             && self.exits == other.exits
             && self.bore_end == other.bore_end
+            // A copy through a thicker or thinner wall has its far seat elsewhere.
+            && match (&self.far, &other.far) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.above.is_empty() && b.above.is_empty() && a.exit == b.exit && a.top == b.top,
+                _ => false,
+            }
     }
 }
 
@@ -13197,6 +13217,7 @@ fn hole_reach(
     diameter: &str,
     depth: &Option<crate::Expr>,
     hole: &HoleKind,
+    far: Option<&crate::HoleSeat>,
     kept_inside: bool,
     mesh_scope: &[String],
 ) -> Result<HoleReach> {
@@ -13257,7 +13278,66 @@ fn hole_reach(
         },
         None => bottom,
     };
-    Ok(HoleReach { size, top, above, full_run_on: top == column_top, exits, bore_end })
+    let far = match far {
+        None => None,
+        Some(seat) => {
+            // A fixed depth must end on the face the hole comes out of; Through All seats on the
+            // last face it comes out of along its reach.
+            let exit = match depth {
+                Some(_) if exits => Some(-bottom),
+                Some(_) => None,
+                None => hole_last_exit(st, position, dir, -bottom, mesh_scope),
+            };
+            let Some(exit) = exit else {
+                return Err(DocError::Invalid(
+                    "a far-side seat needs a hole that comes out of the part: Through All, or a depth or To Object that ends on the far face".into(),
+                ));
+            };
+            let wide = match seat {
+                crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. } => {
+                    val(vals, w, Kind::Length).map_or(r, |d| (d / 2.0).max(r))
+                }
+            };
+            let wide = if wide.is_finite() { wide } else { r };
+            let exit_at = at(-exit);
+            let exit_plane = Plane::from_normal(exit_at, dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
+            // As at the entry: clear of a slanted exit face, and never into what lies beyond it.
+            let column = (size * 0.01).max(0.1) + entry_face_rise(st, &exit_at, &exit_plane, wide);
+            let (top, above) = hole_run_on(st, &exit_plane, wide, column);
+            Some(FarReach { exit, top, above })
+        }
+    };
+    Ok(HoleReach { size, top, above, full_run_on: top == column_top, exits, bore_end, far })
+}
+
+/// How far along `dir` from `position` a Through All hole leaves the material for the last time
+/// within `reach` (#17908): the farthest face the axis meets in the bodies the hole drills, where
+/// there is material just before it and none just past it. Exact: the ray meets the faces' own
+/// surfaces ([`solidcraft_kernel::Body::face_hits_by_ray`]) and the bodies classify the points.
+/// None where the axis comes out of nothing, or the kernel cannot tell.
+fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, mesh_scope: &[String]) -> Option<f64> {
+    let size = hole_axis_size(st, position, dir);
+    let eps = size * 1e-6;
+    let origin = [position.x, position.y, position.z];
+    let along = [dir.x, dir.y, dir.z];
+    let mut last: Option<f64> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(mesh_scope, b)) {
+        if !b.body.ray_meets_exact_bounds(*position, dir) {
+            continue;
+        }
+        let Ok(hits) = b.body.face_hits_by_ray(origin, along) else { continue };
+        for h in hits {
+            if h.distance > eps && h.distance <= reach && last.is_none_or(|t| h.distance > t) {
+                last = Some(h.distance);
+            }
+        }
+    }
+    let exit = last?;
+    let classes = |t: f64| hole_point_classes(st, *position + dir * t, mesh_scope).collect::<std::result::Result<Vec<_>, _>>();
+    let probe = eps.max(1e-6) * 10.0;
+    let before = classes(exit - probe).is_ok_and(|c| c.contains(&kernel::PointClass::Inside));
+    let past = classes(exit + probe).is_ok_and(|c| c.iter().all(|c| *c == kernel::PointClass::Outside));
+    (before && past).then_some(exit)
 }
 
 /// Whether the control-point hull of a B-spline surface (inflated by `tol`) contains `p`: a point
@@ -13353,11 +13433,12 @@ fn hole_tools_reaching(
     diameter: &str,
     depth: &Option<crate::Expr>,
     hole: &HoleKind,
+    far: Option<&crate::HoleSeat>,
     reach: &HoleReach,
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
     #[cfg(test)]
     cost_tests::count(|c| c.hole_tools += 1);
-    let HoleReach { size, top, ref above, full_run_on, exits, bore_end } = *reach;
+    let HoleReach { size, top, ref above, full_run_on, exits, bore_end, far: ref far_reach } = *reach;
     let r = val(vals, diameter, Kind::Length)? / 2.0;
     let plane = Plane::from_normal(*position, -dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
     let bottom = match depth {
@@ -13460,8 +13541,28 @@ fn hole_tools_reaching(
             tools.extend(bore(tip_angle.as_ref())?);
         }
     }
+    let mut tools = leave_out_above(tools, above, full_run_on, *position);
+    // The far-side seat (#17908) at the face the hole comes out of, built as the entry's seats
+    // are in a frame turned about: its run-on goes on past that face, never into what lies beyond.
+    if let (Some(seat), Some(fr)) = (far, far_reach) {
+        let exit_at = *position + dir * fr.exit;
+        let far_tools = far_seat_tools(vals, &exit_at, dir, r, seat, fr)?;
+        tools.extend(leave_out_above(far_tools, &fr.above, false, exit_at));
+    }
+    Ok(tools)
+}
+
+/// `tools` with the material `above` their face (at `position`) left out, as [`hole_run_on`]
+/// found it; `full_run_on` when nothing shortened the run-on, so the first (widest) tool holds
+/// the whole column.
+fn leave_out_above(
+    tools: Vec<(Traced, Option<more::PrimitivePrism>)>,
+    above: &[(Body, f64)],
+    full_run_on: bool,
+    position: Vec3,
+) -> Vec<(Traced, Option<more::PrimitivePrism>)> {
     if above.is_empty() {
-        return Ok(tools);
+        return tools;
     }
     // The material above the face the run-on would reach, left out of each tool it meets; such
     // a tool is no longer a plain cylinder. It still holds its cylinder whole up to the lowest
@@ -13488,12 +13589,72 @@ fn hole_tools_reaching(
             // The face lies `(position - base) · axis` along the cylinder from its base, and what
             // was left out lies in the run-on's column, at or above it.
             if let Some(more::PrimitivePrism::Cylinder { base, axis, height, .. }) = &mut prism {
-                *height = height.min((*position - *base).dot(*axis) + low.max(0.0));
+                *height = height.min((position - *base).dot(*axis) + low.max(0.0));
             }
         }
         kept.push((tool, prism));
     }
-    Ok(kept)
+    kept
+}
+
+/// The tools of a far-side seat (#17908) at `exit_at`, where a hole of radius `r` drilling along
+/// `dir` comes out of the part, `fr.exit` from its entry: a counterbore or a countersink cut back
+/// into the material from that face, running on `fr.top` past it. Their faces are named
+/// `far_cbore` and `far_csink`, apart from the entry's seat.
+fn far_seat_tools(
+    vals: &BTreeMap<String, Value>,
+    exit_at: &Vec3,
+    dir: Vec3,
+    r: f64,
+    seat: &crate::HoleSeat,
+    fr: &FarReach,
+) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
+    match seat {
+        crate::HoleSeat::Counterbore { cb_diameter, cb_depth } => {
+            let (rc, dc) = (val(vals, cb_diameter, Kind::Length)? / 2.0, val(vals, cb_depth, Kind::Length)?);
+            if !(rc > r && dc > 0.0 && dc < fr.exit) {
+                return Err(DocError::Invalid("the far counterbore must be wider than the hole and shallower than it".into()));
+            }
+            // The frame turned about: its normal out of the material at the far face.
+            let plane = Plane::from_normal(*exit_at, dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
+            let disc = Region2 { outer: solidcore_record::Loop2::circle_from(Vec2::ZERO, rc, 1.9), holes: vec![] };
+            let tool = kernel::extrude(&plane, &[disc], -dc, fr.top)?.pop().ok_or_else(|| DocError::Invalid("hole tool".into()))?;
+            let axis = plane.normal();
+            let prism = more::PrimitivePrism::Cylinder {
+                base: *exit_at - axis * dc,
+                axis,
+                radius: rc,
+                height: dc + fr.top,
+                reach: dc + fr.top,
+                part: "far_cbore",
+            };
+            Ok(vec![(crate::lineage::part_tool(tool, "far_cbore"), Some(prism))])
+        }
+        crate::HoleSeat::Countersink { cs_diameter, cs_angle } => {
+            let (rc, half) = (val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0);
+            const MIN_ANGLE_DEG: f64 = 0.115;
+            if !(2.0 * half > MIN_ANGLE_DEG.to_radians() && half < std::f64::consts::FRAC_PI_2) {
+                return Err(DocError::Invalid(format!(
+                    "the far countersink angle must be more than {MIN_ANGLE_DEG}° and less than 180°, not {}°",
+                    ((2.0 * half).to_degrees() * 1e6).round() / 1e6
+                )));
+            }
+            if !(rc > r) {
+                return Err(DocError::Invalid("the far countersink must be wider than the hole".into()));
+            }
+            // As the entry's countersink: the cone from its rim on the face to just inside the
+            // hole radius, no longer than the hole, and past the face the rim's cylinder.
+            let len = ((rc - r * 0.9) / half.tan()).min(fr.exit);
+            let r_end = rc - len * half.tan();
+            let rp = Plane::new(*exit_at, dir.any_perp(), dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
+            let pts = [Vec2::new(rc, 0.0), Vec2::new(r_end, -len), Vec2::new(0.0, -len), Vec2::new(0.0, fr.top), Vec2::new(rc, fr.top)];
+            let region = Region2 { outer: solidcore_record::Loop2::polygon(&pts), holes: vec![] };
+            Ok(kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
+                .into_iter()
+                .map(|tool| (crate::lineage::part_tool(tool, "far_csink"), None))
+                .collect())
+        }
+    }
 }
 
 /// How much wider than the hole a bridged counterbore's slot and square are, in mm.
@@ -18586,7 +18747,7 @@ fn replay(
         let mut reaches: Vec<Vec<f64>> = Vec::new();
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
-        if let FeatureKind::Hole { diameter, depth, hole, to, .. } = &src.kind {
+        if let FeatureKind::Hole { diameter, depth, hole, to, far, .. } = &src.kind {
             let diameter = hole_diameter(doc, vals, src, diameter)?;
             // A hole is drilled again at each copy of its spot (found on the surface there), so
             // a blind hole's depth counts from the face at the copy, not from the bottom of the
@@ -18694,7 +18855,7 @@ fn replay(
                     let to = to.map(|t| crate::apply_point(m, carried_to.as_ref().map_or(t.0, |c| crate::apply_point(c, t.0))));
                     let depth = hole_depth_to(st, &at, d, &to, depth)?;
                     reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
-                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, !from_inside, mesh_scope)?;
+                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far.as_ref(), !from_inside, mesh_scope)?;
                     let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                         Some(b) => {
                             let to_here = translation(at - b.at);
@@ -18705,7 +18866,7 @@ fn replay(
                         }
                         None => {
                             let tools: Vec<Traced> =
-                                hole_tools_reaching(vals, st, &at, d, &diameter, &depth, hole, &reach)?.into_iter().map(|(tool, _)| tool).collect();
+                                hole_tools_reaching(vals, st, &at, d, &diameter, &depth, hole, far.as_ref(), &reach)?.into_iter().map(|(tool, _)| tool).collect();
                             if movable {
                                 built = Some(HoleBuilt { at, dir: d, depth: depth.clone(), reach, tools: tools.clone() });
                             }

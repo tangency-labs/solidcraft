@@ -337,6 +337,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "tip_angle?; ",
             "cb_diameter?, cb_depth? (from where the hole starts, as depth), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
             "cs_diameter?, cs_angle?; ",
+            "far?: {type: counterbore, cb_diameter, cb_depth} | {type: countersink, cs_diameter, cs_angle? (default 90°)} | \"same\" (the type's own counterbore or countersink) (a seat on the far side, cut into the face where the hole comes out of the part for the last time along its axis; needs Through All, or a depth or `to` that ends on that face); ",
             "thread?: \"M6\", \"1/4-20 UNC\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\" or \"1/4-18 NPT\" (cosmetic unless modeled); ",
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
             "thread_class?: the tapped thread's tolerance class, saved for drawings and changing no geometry (ISO metric: 6H, 5H, 7G, or a pitch and minor diameter class such as 5H6H; UNC/UNF: 1B, 2B or 3B; G, Rp, Rc and NPT take none; needs thread);thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; must fit that wall); ",
@@ -5666,6 +5667,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (_, Some(_)) => return Err(bad(cmd, "`bridge` needs `type: counterbore`")),
         _ => {}
     }
+    let far = hole_far_seat(s, cmd, p, &kind)?;
     let to = match p.get("to") {
         Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`to` must be a point [x, y, z] on the face to drill to"))?),
         None => None,
@@ -5726,8 +5728,48 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             old_surface_start,
             auto_thread_diameter,
             hardware,
+            far,
         },
     )
+}
+
+/// A hole's seat on its far side, where it comes out of the part (#17908): `far` as
+/// `{type: counterbore, cb_diameter, cb_depth}` or `{type: countersink, cs_diameter, cs_angle?}`
+/// (90° unless given), or `"same"` for the entry's own counterbore or countersink. None: no far
+/// seat.
+fn hole_far_seat(s: &Session, cmd: &str, p: &Value, near: &solidcraft_doc::HoleKind) -> Result<Option<solidcraft_doc::HoleSeat>> {
+    use solidcraft_doc::{HoleKind, HoleSeat};
+    let seat = match p.get("far") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(t)) if t == "same" => match near {
+            HoleKind::Counterbore { cb_diameter, cb_depth, .. } => HoleSeat::Counterbore { cb_diameter: cb_diameter.clone(), cb_depth: cb_depth.clone() },
+            HoleKind::Countersink { cs_diameter, cs_angle, .. } => HoleSeat::Countersink { cs_diameter: cs_diameter.clone(), cs_angle: cs_angle.clone() },
+            _ => return Err(bad(cmd, "`far: \"same\"` needs `type: counterbore` or `type: countersink`")),
+        },
+        Some(f @ Value::Object(_)) => match f.get("type").and_then(Value::as_str) {
+            Some("counterbore") => HoleSeat::Counterbore { cb_diameter: req_expr(cmd, f, "cb_diameter")?, cb_depth: req_expr(cmd, f, "cb_depth")? },
+            Some("countersink") => HoleSeat::Countersink {
+                cs_diameter: req_expr(cmd, f, "cs_diameter")?,
+                cs_angle: match f.get("cs_angle") {
+                    None | Some(Value::Null) => "90 deg".into(),
+                    Some(_) => req_expr(cmd, f, "cs_angle")?,
+                },
+            },
+            _ => return Err(bad(cmd, "`far.type` must be counterbore or countersink")),
+        },
+        Some(_) => return Err(bad(cmd, "`far` must be \"same\" or {type: counterbore|countersink, …}")),
+    };
+    match &seat {
+        HoleSeat::Counterbore { cb_diameter, cb_depth } => {
+            check_expr(s, cb_diameter, Kind::Length, cmd, "far.cb_diameter")?;
+            check_expr(s, cb_depth, Kind::Length, cmd, "far.cb_depth")?;
+        }
+        HoleSeat::Countersink { cs_diameter, cs_angle } => {
+            check_expr(s, cs_diameter, Kind::Length, cmd, "far.cs_diameter")?;
+            check_expr(s, cs_angle, Kind::Angle, cmd, "far.cs_angle")?;
+        }
+    }
+    Ok(Some(seat))
 }
 
 /// A thread's runout parameter: a length, `standard` (ISO 3508's 2.5 P) or `short` (1.25 P);
