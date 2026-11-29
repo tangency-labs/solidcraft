@@ -142,6 +142,9 @@ pub struct Tool {
     /// held parallel and perpendicular with only the bottom one horizontal. Set with the tool's own
     /// Fixed/Can turn switch; a rectangle tool starts at the choice last made.
     pub rotatable: bool,
+    /// The degree Control Point Spline draws at (#12323): the Degree row of the sketch palette's
+    /// Feature Options, 3 (a cubic) unless changed there.
+    pub spline_degree: u8,
     /// True when the constraint/dimension tool was entered from a valid preselection: once that
     /// single operation commits, the tool unselects itself (`app.tool = None`).
     pub preselected: bool,
@@ -211,6 +214,7 @@ impl Tool {
             classic: false,
             arc_modes: false,
             rotatable: crate::sketch_dims::last_rectangle_rotatable(),
+            spline_degree: 3,
             preselected: false,
             finished: false,
             brush: Default::default(),
@@ -1672,7 +1676,11 @@ pub(crate) fn preview_curve(
                 CurveKind::Spline {
                     pts: indices,
                     control: t.cmd != "sketch.spline.fit_point",
-                    degree: if t.cmd == "sketch.spline.control_point_5" { 5 } else { 3 },
+                    degree: match t.cmd {
+                        "sketch.spline.control_point_5" => 5,
+                        "sketch.spline.control_point" => t.spline_degree,
+                        _ => 3,
+                    },
                     periodic,
                     nurbs: None,
                     handles: Vec::new(),
