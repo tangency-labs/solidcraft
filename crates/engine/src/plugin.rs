@@ -189,6 +189,8 @@ impl AppState {
 
     /// A fresh host session for one of `caller`'s plugin calls (an importer's, on its own thread)
     /// reads the caller's time-limit clock. The app's clock always runs, so this does nothing there.
+    /// Built only where the importers that call it are.
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) fn follow_time_limit_clock(&mut self, caller: &AppState) {
         #[cfg(any(test, feature = "test-support"))]
         {
