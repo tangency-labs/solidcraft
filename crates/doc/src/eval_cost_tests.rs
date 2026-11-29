@@ -2812,6 +2812,8 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         references: Vec::new(),
         old_surface_start: false,
         hardware: None,
+        from_position: false,
+        position_in_component: false,
     }
 }
 
@@ -3362,6 +3364,8 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         old_surface_start: false,
         auto_thread_diameter: false,
         hardware: None,
+        from_position: false,
+        position_in_component: false,
     };
     let (work, threads) = marking_work(&mut doc, hole);
     assert_eq!(work.cylinder_search, 1, "only the plate is searched");
@@ -3508,6 +3512,8 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         old_surface_start: false,
         auto_thread_diameter: false,
         hardware: None,
+        from_position: false,
+        position_in_component: false,
     };
     let (work, threads) = marking_work(&mut doc, hole);
     assert_eq!(work.tapped_wall, 3, "Plate, Below and Grazing are read");
@@ -4542,7 +4548,7 @@ fn a_shortened_run_on_checks_its_first_piece() {
     }
     let vals = Default::default();
     let depth = Some("2".into());
-    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, false, &[]).unwrap();
+    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, false, &[], None).unwrap();
     assert!((reach.top - 0.125).abs() < 1e-6);
     assert_eq!(reach.above.len(), 1);
     let work = counted(|| {

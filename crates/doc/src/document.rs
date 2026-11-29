@@ -1494,6 +1494,13 @@ pub enum FeatureKind {
         #[serde(with = "point_expr")]
         #[walk(direction)]
         direction: DirExpr,
+        /// Measure depths from the given position without moving it to the surface.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        from_position: bool,
+        /// A free position and its direction are stored in the feature's component frame.
+        /// Positions picked on faces keep the frame of the picked body.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        position_in_component: bool,
         #[walk(length = "Diameter")]
         diameter: Expr,
         /// Depth to the shoulder; `None` = through all.

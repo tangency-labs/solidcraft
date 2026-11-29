@@ -232,7 +232,7 @@ pub(super) fn faces_body(s: &Session, p: &Value, refs: &[Value], points: &[Vec3]
 /// that was resolved against the placed model names its bodies, as for [`face_at_in`] (#419).
 /// A body's exact box, grown by a micrometre, skips bodies away from the point before the
 /// kernel's exact classification decides.
-fn bodies_on_boundary(st: &solidcraft_doc::ModelState, p: Vec3) -> Vec<String> {
+pub(super) fn bodies_on_boundary(st: &solidcraft_doc::ModelState, p: Vec3) -> Vec<String> {
     if let Some(names) = crate::frames::picked(p).filter(|n| !n.is_empty()) {
         return model_names(st, &names);
     }

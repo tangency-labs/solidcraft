@@ -355,7 +355,7 @@ fn measure(
     let frames = crate::eval::ToolFrames::install(doc, f, before);
     let (before, own) = (crate::eval::targets_as_shown(before, f, &[])?, crate::eval::targets_as_shown(own, f, &[])?);
     let before: &ModelState = &before;
-    let (holes, dir) = crate::eval::hole_spots(doc, vals, before, f)?;
+    let (holes, dir, _) = crate::eval::hole_spots(doc, vals, before, f)?;
     if holes.is_empty() || holes.len() > MAX_HOLES {
         return Err(DocError::Invalid(format!("a hole needs 1…{MAX_HOLES} points")));
     }

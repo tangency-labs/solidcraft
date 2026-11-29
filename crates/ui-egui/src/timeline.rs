@@ -769,6 +769,10 @@ pub(crate) fn feature_tooltip(
         lines.push(solidcraft_ui_text::tr("timeline.feature_rolled_back").to_string());
     }
     lines.extend(sketch_state.map(|state| state.text()));
+    if let Some(distance) = result.and_then(FeatureResult::hole_start_distance) {
+        let distance = format!("{distance:.6}");
+        lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
+    }
     lines.extend(result.map(|r| format!("{:.1} ms", r.ms)));
     lines.push(solidcraft_ui_text::tr("timeline.feature_hint").to_string());
     StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }

@@ -23,6 +23,7 @@ These are the shapes of the commands a part build needs, so an agent rarely has 
   - A cut with a positive distance goes into the wall.
 - **Top face:** sketch on `{"plane":"XY","offset":"h"}`.
 - **Hole direction:** `solid.hole {sketch}` drills into the part from the face nearest the sketch. A hole sketch at z=0, or below the part, drills up into the bottom face. Put the sketch on the face the hole starts from.
+- **Hole start in the air:** Give `solid.hole` an explicit `direction` and `depth` with an off-body `position`. The start moves to the first face along that direction, and the hole and counterbore depths are measured from that face. The reply reports the distance moved. Set `from_position: true` to measure depths from the given position. This requires an off-face point and cannot be combined with `to`.
 
 ## Ids
 

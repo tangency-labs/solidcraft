@@ -749,6 +749,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let r = s.model.result(f.id);
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
+                let note = r.and_then(solidcraft_doc::FeatureResult::hole_start_note);
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
                         id: f.id,
@@ -757,6 +758,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                         error,
                         error_code,
                         warning,
+                        note,
                         suppressed: f.suppressed.then_some(true),
                         rolled_back: (i >= marker).then_some(true),
                     });
@@ -770,6 +772,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                     error,
                     error_code,
                     warning,
+                    note,
                     ms: r.map(|r| r.ms),
                 })
             })
