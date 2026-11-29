@@ -3148,8 +3148,7 @@ fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects() {
         let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
         assert_eq!(opened["errors"], 0, "{opened}");
         let joined = volume(&s, "Body1");
-        s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": operation}}))
-            .unwrap_or_else(|e| panic!("{operation}: {e}"));
+        s.execute("timeline.edit", &json!({"feature": "Extrude4", "set": {"operation": operation}})).unwrap_or_else(|e| panic!("{operation}: {e}"));
         // (a cut that leaves pieces apart gives each its own body)
         let state = s.model.state();
         let pieces: Vec<_> = state
