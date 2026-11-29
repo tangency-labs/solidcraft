@@ -18,6 +18,7 @@ pub mod nav_bar;
 pub mod nav_bar_layout;
 pub mod navigation_bar;
 pub mod panel_runtime;
+pub mod plugin_ui;
 pub mod prefs_window;
 pub mod ribbon;
 pub mod start_page;

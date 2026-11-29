@@ -2316,11 +2316,14 @@ pub fn apply_new_design(app: &mut SolveApp) {
 /// ([`template::is_assembly`]), in the preferred projection and the interface font when that is a
 /// family (drawings name fonts by family, never a file), unless it names them. A template it names
 /// keeps its own projection and font.
-pub fn new_drawing_params(app: &SolveApp, mut params: Value) -> Value {
+pub fn new_drawing_params(app: &SolveApp, params: Value) -> Value {
+    new_drawing_params_for(&app.session.doc, &app.preferences, params)
+}
+
+pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: &Prefs, mut params: Value) -> Value {
     let Some(given) = params.as_object_mut() else { return params };
     if !given.contains_key("template") {
-        let p = &app.preferences;
-        let chosen = if template::is_assembly(&app.session.doc) { &p.assembly_drawing_template } else { &p.part_drawing_template };
+        let chosen = if template::is_assembly(doc) { &p.assembly_drawing_template } else { &p.part_drawing_template };
         given.insert("template".into(), json!(chosen));
         given.entry("projection").or_insert_with(|| json!(p.default_projection));
         let font = p.ui_font.trim();
@@ -12561,6 +12564,22 @@ mod tests {
         assert_eq!(shown, !cfg!(target_os = "macos"), "hidden on macOS only, in a desktop build");
         h.call("ui.prefs", json!({"button":"apply"}));
         assert!(!h.app.preferences.show_window_controls, "a hidden option keeps its value");
+    }
+
+    #[test]
+    fn option_drag_rotation_is_saved_as_an_opt_in_navigation_preference() {
+        let old: Prefs = serde_json::from_value(json!({"nav":"maya"})).unwrap();
+        assert!(!old.prefer_option_drag_rotation);
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:prefer_option_drag_rotation");
+        assert!(h.app.preferences.prefer_option_drag_rotation);
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.prefer_option_drag_rotation);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(!h.app.preferences.prefer_option_drag_rotation);
     }
 
     #[test]
