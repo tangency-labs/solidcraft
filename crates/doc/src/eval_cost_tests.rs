@@ -10152,6 +10152,7 @@ fn planar_surface_network_in_moved_component_recomputes_and_matches_fresh() {
         edges: Vec::new(),
         point: None,
         continuity: kernel::Continuity::G0,
+        strength: None,
     };
     let net = doc
         .add_feature(FeatureKind::SurfaceNetwork { u: vec![nc("u0"), nc("u1")], v: vec![nc("v0"), nc("v1")], operation: Operation::NewBody }, None)

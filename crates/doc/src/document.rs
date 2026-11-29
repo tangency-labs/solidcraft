@@ -3900,7 +3900,8 @@ pub struct BlendSide {
 /// sketch's `curves` (planar or 3D, meeting end to end), a chain of `body`'s edges picked by points
 /// on them (`edges`), or a side collapsed to the point `point` (the apex of a three-sided patch).
 /// A chain of a surface's open edges may carry `continuity` with the face beside it (G0, the
-/// default, G1 or G2).
+/// default, G1 or G2), and with G1 or G2 a tangent `strength`: a unit-less expression, a factor
+/// on the length of the surface's tangent across the curve (none: 1, the kernel's own length).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct NetworkCurve {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3915,6 +3916,9 @@ pub struct NetworkCurve {
     pub point: Option<Position>,
     #[serde(default = "patch_g0", skip_serializing_if = "is_g0")]
     pub continuity: Continuity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(unitless = "Tangent strength")]
+    pub strength: Option<Expr>,
 }
 
 /// How a patch on a loop of edges meets the faces beside the loop: every edge with `all`, but the
