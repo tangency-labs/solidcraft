@@ -5575,7 +5575,12 @@ fn hash_pinned_components(
     };
     "pinned object components".hash(h);
     crate::mat_inverse(&doc.component_transform(author)).is_some().hash(h);
-    for c in doc.body_owners(st) {
+    // Sorted: the owners come as a set, and hashing them in its iteration order made this
+    // fingerprint differ on every call, so a design with such a pick never matched its model and
+    // never saved its cache. The evaluation and `is_current` must hash the same order.
+    let mut owners: Vec<u64> = doc.body_owners(st).into_iter().collect();
+    owners.sort_unstable();
+    for c in owners {
         if c == author {
             continue;
         }
@@ -25395,6 +25400,35 @@ mod migrated_placement_digest_tests {
 
         assert_ne!(mirror_lost, mirror_ok, "mirror digest must invalidate when migration stops resolving");
         assert_ne!(pattern_lost, pattern_ok, "pattern digest must invalidate when migration stops resolving");
+    }
+
+    /// A feature that pins picked components must hash them in a fixed order. The owners come
+    /// from a set, and hashing them in its iteration order changed the digest on every call, so
+    /// `Model::is_current` never matched the evaluated model: the design saved no model cache and
+    /// rebuilt on every open. The digest is compared on every save, so it must not change.
+    #[test]
+    fn pinned_component_placement_digest_is_stable() {
+        let mut doc = Document::default();
+        let mut st = ModelState::default();
+        let mut pins = Vec::new();
+        for i in 0..8u64 {
+            let comp = doc.add_component(Some(&format!("Part {i}")), 0).unwrap();
+            let mut body = ModelBody::new(format!("Body{i}"), kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap(), i + 1);
+            body.component = comp;
+            body.transferred = true;
+            st.bodies.push(body);
+            pins.push(crate::PickedPlacement { component: comp, placement: crate::IDENTITY });
+        }
+        let digest = || {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut reads = PlacementReads::default();
+            assert!(hash_pinned_components(&doc, 0, Some(&st), &pins, &mut reads, &mut h));
+            h.finish()
+        };
+        let first = digest();
+        for _ in 0..100 {
+            assert_eq!(digest(), first, "the pinned placement digest changed between calls");
+        }
     }
 }
 
