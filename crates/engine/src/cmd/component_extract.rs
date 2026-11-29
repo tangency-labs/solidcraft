@@ -819,7 +819,7 @@ pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     // This design: the component's history becomes an Import feature of the new design's bodies
     let shown = file.display().to_string();
     // No mesh bodies: `scope` refuses a component that holds one.
-    let (_, sf, faces, _, properties, _) = session_bodies(&part, &shown)?;
+    let (_, sf, faces, _, properties, _, _) = session_bodies(&part, &shown)?;
     // The link has a body per piece: a body in pieces keeps its name on the first
     let mut solids: Vec<String> = Vec::new();
     for b in part.world_state()?.bodies.iter().filter(|b| !b.body.is_mesh()) {

@@ -501,6 +501,12 @@ pub enum NetworkSurfaceRefusal {
     },
     /// A curve crosses the others at the end of some and partway along others.
     CrossEndAndPartway,
+    /// The one curve across crosses the others at opposite ends: at the start of one and the end
+    /// of another, so they can't be lined up through it.
+    CrossOppositeEnds {
+        /// The curve across.
+        curve: CurveId,
+    },
     /// The curves cross out of order.
     CrossOutOfOrder,
     /// Two curves cross the others at the same place.
@@ -1721,7 +1727,8 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         .filter(|(_, t)| !t.point)
         .map(|(row, _)| row.iter().map(|c| c.s).collect())
         .collect();
-    let ubar = network_params(&rows, nv)?;
+    let v_ids: Vec<CurveId> = vs.iter().map(|t| t.id).collect();
+    let ubar = network_params(&rows, nv, &v_ids)?;
     let vbar: Vec<f64> = if nv == 0 {
         chord_params(&mut us)?
     } else if nu >= 2 {
@@ -1733,7 +1740,8 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                     .collect::<Step<_>>()
             })
             .collect::<Step<_>>()?;
-        network_params(&cols, nu)?
+        let u_ids: Vec<CurveId> = us.iter().map(|t| t.id).collect();
+        network_params(&cols, nu, &u_ids)?
     } else {
         // One conditioned curve, crossed at the start of every v-curve.
         for (j, vj) in vs.iter().enumerate() {
@@ -3145,16 +3153,28 @@ fn sorted_breaks(mut b: Vec<f64>) -> Vec<f64> {
 /// The network parameters of the crossings along one direction: `rows[i][j]` is where curve `j`
 /// of the other direction crosses curve `i` (arc length). With two crossings or more each curve
 /// runs from its first to its last crossing; the parameters are the relative positions,
-/// averaged over the curves. With one, it is its mean position along the whole curves.
-fn network_params(rows: &[Vec<f64>], count: usize) -> Step<Vec<f64>> {
+/// averaged over the curves. With one, it is its mean position along the whole curves; one
+/// crossing curve at the start of some curves and the end of others (`across`, the curves of the
+/// other direction, names it) can't line them up, and is refused.
+fn network_params(rows: &[Vec<f64>], count: usize, across: &[CurveId]) -> Step<Vec<f64>> {
     let n = rows.len().max(1) as f64;
     match count {
         0 => Ok(Vec::new()),
         1 => {
             let firsts: Vec<f64> = rows.iter().filter_map(|r| r.first().copied()).collect();
             let at_end = |x: f64| x <= 1e-9 || x >= 1.0 - 1e-9;
-            if firsts.iter().any(|x| at_end(*x)) && !firsts.iter().all(|x| at_end(*x)) {
+            let all_at_ends = firsts.iter().all(|x| at_end(*x));
+            if firsts.iter().any(|x| at_end(*x)) && !all_at_ends {
                 return refuse(NetworkSurfaceRefusal::CrossEndAndPartway);
+            }
+            // At the start of one and the end of another: their mean, 0.5, is no crossing, and
+            // placing each curve through it would put the crossing curve at their middles.
+            if all_at_ends && firsts.iter().any(|x| *x < 0.5) && firsts.iter().any(|x| *x > 0.5) {
+                let curve = across
+                    .first()
+                    .copied()
+                    .ok_or_else(|| internal("a crossing without its curve"))?;
+                return refuse(NetworkSurfaceRefusal::CrossOppositeEnds { curve });
             }
             Ok(vec![firsts.iter().sum::<f64>() / n])
         }
@@ -4901,6 +4921,48 @@ mod tests {
             matches!(twice, NetworkSurfaceRefusal::CrossTwice { .. }),
             "{twice:?}"
         );
+        // One cross curve at the start of one section and the end of the other (#24164): the
+        // sections can't be lined up through it (their mean crossing, 0.5, would place the cross
+        // curve at their middles), so it is refused, naming the cross curve. Built, it ran
+        // across the patch from corner to corner, not along it: with the first section bowed
+        // (y = -2 sin(pi t)) the surface missed the arched cross curve by 0.63 mm.
+        for first in [
+            l([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            curve(|t: f64| v(10.0 * t, -2.0 * det::sin(std::f64::consts::PI * t), 0.0)),
+        ] {
+            let opposite = refused(
+                vec![first, l([-10.0, 10.0, 0.0], [0.0, 10.0, 0.0])],
+                vec![curve(|t: f64| {
+                    v(0.0, 10.0 * t, 3.0 * det::sin(std::f64::consts::PI * t))
+                })],
+            );
+            assert_eq!(
+                opposite,
+                NetworkSurfaceRefusal::CrossOppositeEnds { curve: v_id(0) }
+            );
+        }
+        // Crossings at the same end of both sections, or partway along both, still build, and
+        // the surface runs through the (arched) cross curve's top.
+        let arch =
+            |x: f64| curve(move |t: f64| v(x, 10.0 * t, 3.0 * det::sin(std::f64::consts::PI * t)));
+        for x in [0.0, 4.0] {
+            let s = built(
+                vec![
+                    l([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+                    l([0.0, 10.0, 0.0], [10.0, 10.0, 0.0]),
+                ],
+                vec![arch(x)],
+            );
+            let top = v(x, 5.0, 3.0);
+            let d = grid(&s, 60)
+                .iter()
+                .map(|q| q.distance(top))
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                d < 0.3,
+                "cross curve at x = {x}: its top is {d} from the surface"
+            );
+        }
         // G2 on both directions: the corners of G2 both ways are not built yet.
         let cond = |a: [f64; 3], b: [f64; 3]| {
             let (a, b) = (Vec3::from(a), Vec3::from(b));

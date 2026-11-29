@@ -1287,3 +1287,39 @@ fn a_face_extrude_keeps_its_face_when_a_cut_put_before_it_only_touches_the_face(
     let got: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
     assert!((got - 36_000.0).abs() < 1e-6, "{got}");
 }
+
+#[test]
+fn a_face_extrude_is_lost_when_a_cut_put_before_it_only_touches_the_face_and_the_face_changes_radius() {
+    // Found again at its saved point, a face must be the face the sketch holds. A disc's radius is
+    // kept on its circle, not on a point (the centre stays): the same edges it is not.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "new", "name": "Base"}));
+    let pad =
+        run(&mut s, "solid.extrude", json!({"face": [0, 0, 20], "distance": 10, "operation": "join", "name": "Pad"}))["feature"].as_u64().unwrap();
+    let FeatureKind::Extrude { sketch, .. } = s.doc.feature(pad).unwrap().kind else { panic!("extrude") };
+    let sketch = sketch.0;
+    run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 20]}, "name": "Tool"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tool", "distance": 10, "operation": "cut", "name": "Air cut"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    s.refresh();
+    let result = |s: &Session, id: u64| s.model.results.iter().find(|r| r.id == id).unwrap().clone();
+    let total = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+    // The face is as it was: the disc 10 round, 20 and 10 tall.
+    assert!(result(&s, sketch).error.is_none(), "{:?}", result(&s, sketch).error);
+    assert!(result(&s, pad).error.is_none(), "{:?}", result(&s, pad).error);
+    let want = 30.0 * PI * 100.0;
+    assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));
+    // 12 round: the circle's centre has not moved, its radius has. The face is not the same one.
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12 mm"}));
+    s.refresh();
+    let sketch_result = result(&s, sketch);
+    let failed = sketch_result.error.unwrap_or_else(|| panic!("a face of another radius was taken for unchanged: {:?}", sketch_result.warning));
+    assert!(failed.contains("is lost"), "{failed}");
+}
