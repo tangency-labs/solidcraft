@@ -313,7 +313,7 @@ pub(crate) fn keep_reachable(s: &Session, d: &mut Dialog) {
     let world = crate::open_meshing::session_world(s);
     for (k, edge) in edges(d).into_iter().enumerate() {
         let Some(p) = edge else { continue };
-        if reference_frame(&world, at, dir, &[(p, None)], true).is_ok() || (k == 0 && circle_frame(&world, at, dir, (p, None), at, true).is_ok()) {
+        if reference_frame(&world, at, dir, &[(p, None)], true).is_ok() || (k == 0 && circle_frame(&world, at, dir, (p, None), true).is_ok()) {
             continue;
         }
         if let Some(inp) = REFERENCES.get(k).and_then(|label| d.inputs.iter_mut().find(|i| i.label == *label)) {
