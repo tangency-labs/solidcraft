@@ -1288,6 +1288,26 @@ pub enum Isolated {
     Paths(Vec<Vec<u64>>),
 }
 
+/// `browser.show_hidden_at` (#24208): a ray in world space, as the view casts it under the
+/// cursor. The app fills it in when the command is started by its key or from command search.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ShowHiddenAtParams {
+    /// Where the ray starts, in mm.
+    pub origin: [f64; 3],
+    /// Which way it runs; any length but zero.
+    pub direction: [f64; 3],
+}
+
+/// What `browser.show_hidden_at` returns: the hidden body it showed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ShownHiddenBody {
+    /// The body shown again.
+    pub body: String,
+    /// Where the ray first meets it, in mm.
+    pub point: [f64; 3],
+}
+
 /// What `browser.visibility` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserVisibilityResult {

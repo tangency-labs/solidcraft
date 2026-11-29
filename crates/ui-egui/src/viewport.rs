@@ -12860,6 +12860,21 @@ pub(crate) fn nearest_quarter_turn(yaw: f64) -> f64 {
 
 /// Turn the view to face the selected planar face or plane, else the active sketch; asked again
 /// while it already faces it, from the other side (#1886).
+/// Show the nearest hidden body under the cursor (`browser.show_hidden_at`, #24208), picked by
+/// the engine on its exact faces along the ray the view casts there. With the cursor off the
+/// view, or no hidden body under it, the status bar says so.
+pub fn show_hidden_under_cursor(app: &mut SolveApp) {
+    let ray = app.viewport.rect.zip(app.viewport.mouse).filter(|(rect, at)| rect.contains(*at)).map(|(rect, at)| projection(app, rect).ray(at));
+    let Some((origin, direction)) = ray else {
+        app.set_status(solidcraft_ui_text::tr("ui.show_hidden_needs_cursor").to_string(), true);
+        return;
+    };
+    let params = json!({"origin": [origin.x, origin.y, origin.z], "direction": [direction.x, direction.y, direction.z]});
+    if let Err(e) = app.run("browser.show_hidden_at", params) {
+        app.set_status(e, true);
+    }
+}
+
 pub fn look_at_selection(app: &mut SolveApp) {
     if solidcraft_engine::find_command("view.normal_to").is_some_and(|command| command.info(&app.session).disabled_reason.is_none()) {
         app.start("view.normal_to");
