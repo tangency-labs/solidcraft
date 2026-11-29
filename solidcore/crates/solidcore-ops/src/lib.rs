@@ -116,6 +116,7 @@ pub mod parameter_line;
 pub mod path_plane;
 pub mod pcurve;
 pub mod pick;
+pub mod plate_contact;
 pub mod point_identity;
 pub mod prism;
 pub mod profile;
