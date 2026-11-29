@@ -291,6 +291,20 @@ fn cpu_preflight_warns_about_fully_metallic_surfaces_without_added_lighting() {
         let runtime = json!({"integrator":"raytrace","settings":{"width":16,"height":16},"raytrace":options});
         assert!(s.execute("render.preflight", &runtime).unwrap().get("warnings").is_none(), "{runtime}");
     }
+    let faces = [[0.0, 34.0, 0.75], [50.0, 34.0, 0.75], [25.0, 0.0, 0.75], [25.0, 68.0, 0.75], [25.0, 34.0, 0.0], [25.0, 34.0, 1.5]];
+    let paint = |s: &mut Session, picks: &[[f64; 3]], metallic| {
+        s.execute(
+            "appearance.assign",
+            &json!({"body":"Plate","faces":picks,"color":"#b4b8bc","pbr":{"metallic":metallic,"roughness":0.3,"dielectric_ior":1.5}}),
+        )
+        .unwrap();
+    };
+    paint(&mut s, &faces[..5], 0);
+    assert_eq!(s.execute("render.preflight", &named).unwrap()["warnings"], checked["warnings"]);
+    paint(&mut s, &faces[5..], 0);
+    assert!(s.execute("render.preflight", &named).unwrap().get("warnings").is_none());
+    paint(&mut s, &faces[5..], 1);
+    assert_eq!(s.execute("render.preflight", &named).unwrap()["warnings"], checked["warnings"]);
 }
 
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]

@@ -622,8 +622,20 @@ pub(crate) fn prepare_with_metadata(
                 && options.sky.is_none()
         })
         && scene.meshes.iter().any(|body| {
-            body.surface.is_some_and(|surface| surface.metallic() == 1.0)
-                || body.faces.iter().any(|face| face.surface.is_some_and(|surface| surface.metallic() == 1.0))
+            if body.faces.iter().any(|face| face.surface.is_some_and(|surface| surface.metallic() == 1.0)) {
+                return true;
+            }
+            let triangles = body.mesh.triangles.len();
+            if triangles == 0 || body.surface.is_none_or(|surface| surface.metallic() != 1.0) {
+                return false;
+            }
+            if body.faces.is_empty() || body.mesh.tri_face.len() < triangles {
+                return true;
+            }
+            // A face appearance replaces the body finish for its triangles, even without PBR.
+            let mut overrides: Vec<u32> = body.faces.iter().map(|face| face.face).collect();
+            overrides.sort_unstable();
+            body.mesh.tri_face.iter().take(triangles).any(|face| overrides.binary_search(face).is_err())
         })
     {
         warnings
