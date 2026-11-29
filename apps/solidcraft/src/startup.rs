@@ -527,7 +527,10 @@ pub fn chosen_backends(preference: Option<&str>) -> Option<eframe::wgpu::Backend
 /// - The software renderer (`cpu`): D3D12 alone on Windows, whose fallback adapter is WARP, so no
 ///   other graphics driver loads beside it; `None` elsewhere (lavapipe, llvmpipe).
 /// - A Preferences › Graphics choice (`preference`): those backends ([`chosen_backends`]).
-/// - Automatic: `None`.
+/// - Automatic: D3D12 alone on Windows, as Firefox's WebGPU (also wgpu) runs there, so neither
+///   the Vulkan nor the OpenGL driver is loaded unless the user picks it: an Intel Vulkan driver
+///   crashed the process while wgpu started it (#22110, T-2962), before any window. `None`
+///   elsewhere (macOS and Linux keep eframe's own set).
 pub fn window_backends(windows: bool, env_set: bool, cpu: bool, preference: Option<&str>) -> Option<eframe::wgpu::Backends> {
     if env_set {
         return None;
@@ -535,7 +538,7 @@ pub fn window_backends(windows: bool, env_set: bool, cpu: bool, preference: Opti
     if cpu {
         return windows.then_some(eframe::wgpu::Backends::DX12);
     }
-    chosen_backends(preference)
+    chosen_backends(preference).or_else(|| windows.then_some(eframe::wgpu::Backends::DX12))
 }
 
 /// `WGPU_BACKEND`: when set, wgpu picks the backends from it, over a Preferences choice.
@@ -1437,6 +1440,7 @@ mod tests {
             solve,
             setup: Default::default(),
             gpu_job: None,
+            recovery: Default::default(),
             window_frames: 0,
             starting: Some(d.clone()),
             backend_attempt: Some((path.clone(), attempt)),
@@ -1551,21 +1555,23 @@ mod tests {
         }
     }
 
-    /// Automatic leaves the backends to eframe and wgpu; a Preferences choice names them,
-    /// `WGPU_BACKEND` wins over it, and the software renderer starts D3D12 alone on Windows.
+    /// Automatic is D3D12 alone on Windows and eframe's own backends elsewhere; a Preferences
+    /// choice names them, `WGPU_BACKEND` wins over it, and the software renderer starts D3D12
+    /// alone on Windows.
     #[test]
-    fn only_a_choice_or_the_software_renderer_names_the_window_backends() {
+    fn automatic_is_d3d12_alone_on_windows_and_a_choice_or_the_software_renderer_names_the_rest() {
         use eframe::wgpu::Backends;
         for windows in [true, false] {
             for automatic in [None, Some(""), Some("auto"), Some(" Auto "), Some("nonsense")] {
-                assert_eq!(window_backends(windows, false, false, automatic), None, "{automatic:?}: eframe's own");
+                let expected = windows.then_some(Backends::DX12);
+                assert_eq!(window_backends(windows, false, false, automatic), expected, "{automatic:?} on Windows {windows}");
             }
             assert_eq!(window_backends(windows, false, false, Some("vulkan")), Some(Backends::VULKAN));
             assert_eq!(window_backends(windows, false, false, Some(" DX12 ")), Some(Backends::DX12));
             assert_eq!(window_backends(windows, false, false, Some("vulkan,gl")), Some(Backends::VULKAN | Backends::GL));
             assert_eq!(window_backends(windows, true, false, Some("vulkan")), None, "WGPU_BACKEND wins");
             assert_eq!(window_backends(windows, true, true, None), None, "WGPU_BACKEND wins over the software renderer too");
-            assert_eq!(window_backends(windows, false, false, Some("cpu")), None, "the software renderer is not an API");
+            assert_eq!(window_backends(windows, false, false, Some("cpu")), windows.then_some(Backends::DX12), "the software renderer is not an API");
         }
         assert_eq!(window_backends(true, false, true, Some("vulkan")), Some(Backends::DX12), "WARP");
         assert_eq!(window_backends(false, false, true, None), None, "lavapipe, llvmpipe: wgpu's own set");

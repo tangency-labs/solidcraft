@@ -622,6 +622,7 @@ impl FileAction {
             Self::VerifySignature => app.session.path.is_some() && app.verifying.is_none(),
             Self::Revert => app.session.path.is_some(),
             Self::AgentChat => crate::agent_chat::app_bar_button_shown(app),
+            Self::Command("document.metadata") => app.session.forms_prototype.is_none(),
             _ => true,
         };
         !app.file_picker_busy() && !app.file_load_holds() && !behind_report && (!needs_design || design_shown(app)) && available
@@ -971,6 +972,10 @@ pub(crate) fn provenance_params(app: &SolveApp) -> Value {
 }
 
 pub fn save(app: &mut SolveApp) {
+    if app.session.forms_prototype.is_some() {
+        app.set_status(app.tr("forms.prototype.finish_before_save").to_owned(), true);
+        return;
+    }
     if crate::save_job::host_pending(app, app.session.uid) {
         if !crate::documents::saving_to_close(app) {
             app.set_status(app.tr("ui.browser_save_in_progress"), true);
@@ -1008,6 +1013,10 @@ fn save_as_with_extension(app: &mut SolveApp, extension: &str) {
 }
 
 pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
+    if app.session.forms_prototype.is_some() {
+        app.set_status(app.tr("forms.prototype.finish_before_save").to_owned(), true);
+        return;
+    }
     if crate::save_job::host_pending(app, app.session.uid) {
         app.set_status(app.tr("ui.browser_save_in_progress"), true);
         return;
@@ -1043,6 +1052,10 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
 
 /// File > Download design (browser build): the open design as a `.sc` file download.
 pub(crate) fn download_design(app: &mut SolveApp) {
+    if app.session.forms_prototype.is_some() {
+        app.set_status(app.tr("forms.prototype.finish_before_save").to_owned(), true);
+        return;
+    }
     if crate::browser::needs_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::DOWNLOAD.into());
         return;
@@ -1733,7 +1746,7 @@ impl RibbonPanels {
                         let checked =
                             (persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed).then(|| persistent_pressed(app, c.id));
                         let mut item = ui_kit::Item::action(c.id, info.label, info.icon)
-                            .key(&crate::keymap::display_for(app, c.id).unwrap_or_default())
+                            .key(&crate::keymap::display_starting(app, c.id).unwrap_or_default())
                             .on_if(can_start(app, c));
                         item.checked = checked;
                         item.tip = persistent_hint(app, c, info.enabled);
@@ -2469,7 +2482,7 @@ impl RowData {
         } else {
             dropdown_checkable(app, c.id).then(|| persistent_pressed(app, c.id))
         };
-        let shortcut = crate::keymap::display_for(app, c.id).unwrap_or_default();
+        let shortcut = crate::keymap::display_starting(app, c.id).unwrap_or_default();
         // A disabled row says why; a documented command also shows its help (#2758).
         let reason = if crate::drawing_workspace::active(app) && c.planned.is_some() {
             coming_soon(app, c).then(|| app.tr("ui.drawing_ribbon.planned"))
@@ -2520,6 +2533,21 @@ fn command_items(app: &SolveApp, commands: &[&'static solidcraft_engine::Command
         .collect()
 }
 
+const SKETCH_CHAMFERS: &[&str] = &["sketch.chamfer.equal_distance", "sketch.chamfer.distance_angle", "sketch.chamfer.two_distance"];
+
+fn is_sketch_chamfer(id: &str) -> bool {
+    SKETCH_CHAMFERS.contains(&id)
+}
+
+/// The Chamfer submenu of Sketch › Modify: its modes in a fixed order, the first one's icon.
+fn sketch_chamfer_item(app: &SolveApp, commands: &[&'static solidcraft_engine::CommandSpec]) -> Option<ui_kit::Item> {
+    let variants: Vec<_> = SKETCH_CHAMFERS.iter().filter_map(|id| commands.iter().find(|c| c.id == *id).copied()).collect();
+    let first = variants.first()?;
+    let mut item = ui_kit::Item::submenu("sketch_chamfer_family", app.tr("ui.chamfer"), first.icon, command_items(app, &variants));
+    item.aliases.push("modify_family:Chamfer".to_owned());
+    Some(item)
+}
+
 fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'static solidcraft_engine::CommandSpec]) -> Vec<ui_kit::Item> {
     if panel == "SELECT" {
         return selection_filter_items(app);
@@ -2549,14 +2577,25 @@ fn command_menu_items(app: &SolveApp, tab: &str, panel: &str, commands: &[&'stat
     };
     let grouped = crate::toolbar_custom::order_grouped(app, tab, panel, grouped);
     let loose = crate::workspace::ungrouped(tab, panel, commands);
+    let chamfer_menu = tab == "SKETCH" && panel == "MODIFY";
     let mut items = Vec::new();
     let mut loose_started = false;
+    let mut chamfer_shown = false;
     for (heading, command) in grouped {
         if !loose_started && loose.contains(&command.id) {
             if !items.is_empty() {
                 items.push(ui_kit::Item::sep());
             }
             loose_started = true;
+        }
+        // Sketch › Modify groups the three chamfer modes in one Chamfer submenu (#10180), where
+        // the first of them would be.
+        if chamfer_menu && is_sketch_chamfer(command.id) {
+            if !chamfer_shown {
+                items.extend(sketch_chamfer_item(app, commands));
+                chamfer_shown = true;
+            }
+            continue;
         }
         if let Some(heading) = heading {
             items.push(ui_kit::Item::heading(&group_heading_text(heading)));
@@ -2862,6 +2901,9 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     {
         return true;
     }
+    if app.viewport.ink_move.take().is_some() {
+        return true;
+    }
     if crate::select_other::is_open(app) {
         crate::select_other::close(app);
     } else if !app.preferences.escape_closes_analyses && app.tool.as_ref().is_some_and(|t| t.cmd == "inspect.curvature_comb") {
@@ -2993,6 +3035,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let popup_owner = egui::Popup::is_any_open(ctx)
         || ui_kit::Menu::any_open(ctx)
         || crate::dialogs_save_mesh::popup_open(ctx)
+        || crate::opacity_menu::asking(app)
         || crate::hole_presets::name_prompt_open(ctx, app.dialog.as_ref())
         || crate::personal_sheet_rules::name_prompt_open(ctx, app.dialog.as_ref());
     let inline_editor = crate::dim_view::editing();
@@ -3071,6 +3114,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let mut ran = Vec::new();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
         use egui::Key;
+        if crate::forms_prototype::shortcut(app, ctx, k, mods) {
+            continue;
+        }
+        if mods.is_none() && crate::forms_prototype::owns_key(app, k) {
+            continue;
+        }
         if drawing && k == Key::S && !mods.command && !mods.shift && !mods.alt {
             app.start("ui.palette");
             continue;
@@ -3224,11 +3273,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 app.last_escape = Some(now);
                 // Not while a tool is still out (its first Esc only ended a chain): this press
                 // puts it down, and the next quick one finishes.
-                if again
+                if !repeat
+                    && app.viewport.ink_move.is_none()
                     && !(crate::viewport_status::enabled(app) && crate::viewport_status::owns_escape(app))
                     && app.tool.is_none()
                     && app.dialog.is_none()
                     && let Some(sketch) = crate::workspace::focused_sketch(app)
+                    && (again || (app.preferences.escape_twice_finishes_sketch && crate::brush_3d::editing(app)))
                 {
                     app.last_escape = None;
                     // A sketch left blank is taken away instead, in one undo step, so no empty
@@ -3236,7 +3287,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     let blank = app.session.doc.sketch(sketch).is_ok_and(crate::sketch_palette::is_blank);
                     let depth = app.session.undo.len();
                     app.finish_sketch();
-                    if blank && app.session.active_sketch.is_none() && app.run("timeline.delete", json!({ "feature": sketch })).is_ok() {
+                    if blank
+                        && app.session.active_sketch.is_none()
+                        && app.session.doc.feature(sketch).is_some()
+                        && app.run("timeline.delete", json!({ "feature": sketch })).is_ok()
+                    {
                         app.session.undo.truncate(depth + 1);
                     }
                     continue;
@@ -3664,6 +3719,19 @@ mod header_report_tests {
         let name = offered.borrow().last().map(|(n, _)| n.clone()).unwrap();
         assert!(name.ends_with(".sc"), "Save As offers .sc: {name}");
         assert!(h.dir.join(&name).is_file() && old.is_file(), "Save As leaves the .solidcraft file as it was");
+    }
+
+    #[test]
+    fn active_form_refuses_save_as_before_requesting_a_path() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.pick_save = Some(Box::new(|_, _| panic!("unfinished Forms must be refused before a path is requested")));
+        h.app.run("form.prototype.create", json!({"primitive":"box"})).unwrap();
+        save_as_named(&mut h.app, "Draft", solidcraft_engine::io::DESIGN_EXT);
+        let (message, _, error) = h.app.status.as_ref().unwrap();
+        assert!(*error);
+        assert_eq!(message, h.app.tr("forms.prototype.finish_before_save"));
+        assert!(h.app.file_picker.is_none());
+        assert!(h.app.tree.capture_prompt.is_none());
     }
 
     /// #8329: Save As (and Save a Copy) offer the name of the file the design came from, not the
@@ -4740,6 +4808,82 @@ mod dropdown_tests {
             h.app.home.open = false;
             h.app.preferences.ribbon_icon_grid = grid;
             assert_eq!(order(&mut h), after, "grid {grid}: kept after a restart");
+        }
+    }
+
+    /// Sketch › Modify groups the three chamfer modes in one Chamfer submenu; each mode opens
+    /// its dialog from there, in the list and in the grid (#10180).
+    #[test]
+    fn sketch_chamfer_submenu_opens_each_mode() {
+        for grid in [false, true] {
+            for id in SKETCH_CHAMFERS {
+                let mut h = crate::scenario::Harness::new();
+                h.app.home.open = false;
+                h.app.preferences.ribbon_icon_grid = grid;
+                h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+                h.frames(4);
+                h.step(&json!({"click":{"handle":"panel:SKETCH:MODIFY"}})).unwrap();
+                h.frames(4);
+                assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_none(), "{id} is inside the submenu, not a top row");
+                h.step(&json!({"click":{"handle":"modify_family:Chamfer"}})).unwrap();
+                h.frames(4);
+                h.step(&json!({"click":{"handle":format!("dropdown:{id}")}})).unwrap();
+                let command = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+                    crate::dialogs::Kind::SketchModify(kind) => Some(crate::sketch_modify_ui::command(kind)),
+                    _ => None,
+                });
+                assert_eq!(command, Some(*id));
+            }
+        }
+    }
+
+    /// The Chamfer row is reached with the arrow keys like any other row, Right opens it and
+    /// Enter starts its first mode.
+    #[test]
+    fn sketch_chamfer_family_is_reachable_by_keyboard() {
+        for grid in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.ribbon_icon_grid = grid;
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.frames(4);
+            let (commands, _) = crate::workspace::layout("SKETCH", "MODIFY", &solidcraft_engine::command_specs()).unwrap();
+            let items = command_menu_items(&h.app, "SKETCH", "MODIFY", &commands);
+            let usable: Vec<_> = items.iter().filter(|item| item.enabled && !item.is_sep() && !item.is_heading()).collect();
+            let at = usable.iter().position(|item| item.id == "sketch_chamfer_family").expect("Chamfer is a usable row");
+            h.step(&json!({"click":{"handle":"panel:SKETCH:MODIFY"}})).unwrap();
+            h.frames(4);
+            h.step(&json!({"key":"Home"})).unwrap();
+            for _ in 0..at {
+                h.step(&json!({"key":"ArrowDown"})).unwrap();
+            }
+            h.step(&json!({"key":"ArrowRight"})).unwrap();
+            h.frames(2);
+            assert!(crate::scenario::handle_at("dropdown:sketch.chamfer.equal_distance").is_some(), "Right opens the Chamfer submenu");
+            h.step(&json!({"key":"Enter"})).unwrap();
+            let command = h.app.dialog.as_ref().and_then(|d| match &d.kind {
+                crate::dialogs::Kind::SketchModify(kind) => Some(crate::sketch_modify_ui::command(kind)),
+                _ => None,
+            });
+            assert_eq!(command, Some(SKETCH_CHAMFERS[0]));
+        }
+    }
+
+    /// A hovered command-search result for a chamfer mode opens the Chamfer submenu on its row.
+    #[test]
+    fn sketch_chamfer_search_preview_reveals_each_mode() {
+        for grid in [false, true] {
+            for id in SKETCH_CHAMFERS {
+                let mut h = crate::scenario::Harness::new();
+                h.app.home.open = false;
+                h.app.preferences.ribbon_icon_grid = grid;
+                h.app.preferences.ribbon_reveal = true;
+                h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+                h.frames(4);
+                h.app.sbox.reveal = Some(crate::shortcut_box::Reveal { id, since: h.ctx.input(|i| i.time), preview: true, back: "SKETCH".into() });
+                h.frames(4);
+                assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_some(), "the preview shows {id} in its submenu");
+            }
         }
     }
 
@@ -7190,6 +7334,7 @@ mod fill_width_tests {
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":1600,"height":900}));
         crate::toolbar_custom::remove(&mut h.app, "MODEL", "sketch.create");
+        crate::toolbar_custom::remove(&mut h.app, "MODEL", "sketch.brush_3d");
         assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "sketch.create").is_none());
         h.frames(3);
         assert!(crate::scenario::handle_at("button:sketch.create").is_none(), "New Sketch is no longer a full button");
@@ -7522,7 +7667,9 @@ mod persistent_ribbon_tests {
         h.app.ui.tab = "SURFACE".into();
         h.frames(3);
         let lists = crate::toolbar_custom::panel_lists_for(&h.app, "SURFACE");
-        assert_eq!(lists.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(), ["SKETCH", "CREATE", "EDIT", "MESH"]);
+        assert_eq!(lists.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(), ["SKETCH", "FORMS", "CREATE", "EDIT", "MESH"]);
+        let (_, forms, _) = lists.iter().find(|(p, _, _)| *p == "FORMS").unwrap();
+        assert!(forms.iter().any(|command| command.id == "form.prototype.create"));
         let (_, mesh, count) = lists.iter().find(|(p, _, _)| *p == "MESH").unwrap();
         assert_eq!(
             mesh.iter().map(|c| c.id).collect::<Vec<_>>(),
@@ -7541,7 +7688,7 @@ mod persistent_ribbon_tests {
         h.app.preferences.legacy_surface_toolbar = true;
         h.frames(3);
         let lists = crate::toolbar_custom::panel_lists_for(&h.app, "SURFACE");
-        assert_eq!(lists.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(), ["SKETCH", "CREATE", "EDIT", "CONVERT"]);
+        assert_eq!(lists.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(), ["SKETCH", "FORMS", "CREATE", "EDIT", "CONVERT"]);
         let (_, create, count) = lists.iter().find(|(p, _, _)| *p == "CREATE").unwrap();
         assert!(!create.iter().any(|c| c.id == "surface.thicken"));
         assert_eq!(*count, 4);

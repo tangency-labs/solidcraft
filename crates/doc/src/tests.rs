@@ -11,6 +11,7 @@ mod weld_tests {
         crate::weld::WeldRecord {
             id: 42,
             number: 1,
+            label: None,
             settings: crate::weld::WeldSettings::default(),
             symbol: Some(solidcraft_geom::weld::Weld {
                 arrow_side: Some(solidcraft_geom::weld::WeldSide {
@@ -118,6 +119,88 @@ mod weld_tests {
         }
     }
     #[test]
+    fn weld_data_fields_validate_round_trip_and_stay_out_of_older_saves() {
+        use crate::weld::{WeldNdt, WeldSettings};
+        let plain = serde_json::to_value(WeldSettings::default()).unwrap();
+        for key in ["position", "quality", "wps", "ndt", "tail_text", "filler"] {
+            assert!(plain.get(key).is_none(), "{key} is not saved while empty");
+        }
+        let full = WeldSettings {
+            process: Some("522+15".into()),
+            position: Some("PH".into()),
+            quality: Some("ISO 13919-2-B".into()),
+            wps: Some("WPS-017 rev 2".into()),
+            ndt: Some(WeldNdt { methods: [("VT".into(), 100.), ("UT".into(), 10.)].into_iter().collect(), note: Some("to ISO 17640".into()) }),
+            tail_text: Some("see note 4".into()),
+            filler: Some("ISO 14341-A G 42 4 M21 3Si1".into()),
+            ..Default::default()
+        };
+        full.validate().unwrap();
+        let back: WeldSettings = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+        for (p, ok) in [
+            ("135", true),
+            ("13", true),
+            ("131-D", true),
+            ("522+15", true),
+            ("522+131-D", true),
+            ("1234", false),
+            ("131-", false),
+            ("131-d", false),
+            ("+15", false),
+            ("135+", false),
+        ] {
+            assert_eq!(crate::weld::process_valid(p), ok, "{p}");
+        }
+        let bad = |f: fn(&mut WeldSettings)| {
+            let mut s = WeldSettings::default();
+            f(&mut s);
+            s.validate().is_err()
+        };
+        assert!(bad(|s| s.position = Some("PL".into())));
+        assert!(bad(|s| s.quality = Some("ISO 5817-A".into())));
+        assert!(bad(|s| s.quality = Some("ISO 9999-C".into())));
+        assert!(bad(|s| s.wps = Some(" ".into())));
+        assert!(bad(|s| s.tail_text = Some("two\nlines".into())));
+        assert!(bad(|s| s.filler = Some("x".repeat(129))));
+        assert!(bad(|s| s.ndt = Some(WeldNdt::default())));
+        assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("XR".into(), 10.)].into_iter().collect(), note: None })));
+        assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 0.)].into_iter().collect(), note: None })));
+        assert!(bad(|s| s.ndt = Some(WeldNdt { methods: [("UT".into(), 100.5)].into_iter().collect(), note: None })));
+        assert!(!bad(|s| s.ndt = Some(WeldNdt { methods: Default::default(), note: Some("visual only".into()) })));
+    }
+    #[test]
+    fn weld_numbers_renumber_in_creation_order_and_labels_stay_unique() {
+        use crate::weld::{next_number, renumber, set_label, set_number};
+        let mut welds: Vec<_> =
+            [(7, 5), (3, 9), (12, 2)].into_iter().map(|(id, number)| crate::weld::WeldRecord { id, number, ..record() }).collect();
+        assert_eq!(next_number(&welds), Some(10));
+        renumber(&mut welds);
+        assert_eq!(welds.iter().map(|w| (w.id, w.number)).collect::<Vec<_>>(), [(7, 2), (3, 1), (12, 3)]);
+        assert!(set_number(&mut welds, 7, 1).is_err(), "W1 is taken");
+        assert!(set_number(&mut welds, 7, 0).is_err());
+        set_number(&mut welds, 7, 12).unwrap();
+        assert_eq!(welds[0].name(), "W12");
+        set_label(&mut welds, 7, Some("A-12".into())).unwrap();
+        assert_eq!((welds[0].name(), welds[0].number), ("A-12".into(), 12));
+        for taken in ["A-12", "W3", "W3 ", " W3", " A-1", "seventeen bytes!!", ""] {
+            assert!(set_label(&mut welds, 3, Some(taken.into())).is_err(), "{taken}");
+        }
+        set_label(&mut welds, 7, None).unwrap();
+        assert_eq!(welds[0].name(), "W12");
+        assert!(set_number(&mut welds, 99, 50).is_err());
+        let mut doc = Document::new("Welds");
+        doc.welds = welds;
+        doc.welds[1].label = Some("Root".into());
+        let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back.welds, doc.welds);
+        let mut value = serde_json::to_value(&doc).unwrap();
+        value["welds"][2]["label"] = serde_json::json!("Root");
+        assert!(crate::format::read(&value.to_string()).is_err(), "labels are unique in a saved design");
+        value["welds"][2]["label"] = serde_json::json!("W4");
+        assert!(crate::format::read(&value.to_string()).is_err(), "a label never reads as another number");
+    }
+    #[test]
     fn weld_graphics_refuse_hostile_saved_records() {
         let mut doc = Document::new("Welds");
         doc.welds.push(record());
@@ -167,6 +250,17 @@ mod weld_tests {
             let back: WeldSettings = serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
             assert_eq!(back, settings);
         }
+        let layered =
+            WeldSettings { weld_type: "butt".into(), size: [("h".into(), 1.)].into_iter().collect(), passes: vec![1, 2, 3], ..Default::default() };
+        layered.validate().unwrap();
+        let back: WeldSettings = serde_json::from_value(serde_json::to_value(&layered).unwrap()).unwrap();
+        assert_eq!(back, layered);
+        assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("passes").is_none(), "no layout saves no passes");
+        for (weld_type, passes) in [("spot", vec![1]), ("butt", vec![0]), ("butt", vec![1; 21])] {
+            let size = if weld_type == "spot" { ("d".into(), 5.) } else { ("h".into(), 1.) };
+            let settings = WeldSettings { weld_type: weld_type.into(), size: [size].into_iter().collect(), passes, ..Default::default() };
+            assert!(settings.validate().is_err(), "{settings:?}");
+        }
         for n in [0., -1., 1.5, f64::NAN, f64::INFINITY] {
             let settings = WeldSettings {
                 weld_type: "tack".into(),
@@ -175,6 +269,29 @@ mod weld_tests {
                 ..Default::default()
             };
             assert!(settings.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn weld_tolerances_are_left_out_of_files_until_set_and_replace_the_silent_band() {
+        use crate::weld::WeldSettings;
+        use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
+        let plain = WeldSettings::default();
+        assert!(serde_json::to_value(&plain).unwrap().get("tolerances").is_none(), "files without it read as before");
+        let sizes = Sizes { t: 10.0, reach: Some(6.0), ..Sizes::default() };
+        let iso = plain.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap();
+        assert!(iso.silent > 1.34 && iso.silent < 1.35, "{}", iso.silent);
+        let aws = WeldSettings { symbol_standard: "aws_a2_4_2020".into(), ..Default::default() };
+        assert_eq!(aws.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap().silent, 2.0);
+        let mine = WeldSettings { tolerances: [("gap".into(), 0.5)].into_iter().collect(), ..Default::default() };
+        mine.validate().unwrap();
+        let band = mine.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap();
+        assert_eq!((band.silent, band.refused_past), (0.5, Some(6.0)));
+        let back: WeldSettings = serde_json::from_value(serde_json::to_value(&mine).unwrap()).unwrap();
+        assert_eq!(back, mine);
+        for (key, value) in [("gaps", 0.5), ("gap", -0.1), ("gap", f64::NAN), ("tilt", 1e6)] {
+            let bad = WeldSettings { tolerances: [(key.into(), value)].into_iter().collect(), ..Default::default() };
+            assert!(bad.validate().is_err(), "{key} {value}");
         }
     }
 }
@@ -2380,6 +2497,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     let pat_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
                     dir1: crate::points::Dir(Vec3::X),
@@ -2459,6 +2577,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     let join_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
                     dir1: crate::points::Dir(Vec3::X),
@@ -2576,6 +2695,7 @@ fn primitives_and_combine() {
             offset_edges: OffsetEdges::Sharp,
             offset_faces: Vec::new(),
             offset_radius: None,
+            placement: Vec::new(),
         },
         None,
     )
@@ -3196,6 +3316,7 @@ fn a_combine_leaves_out_a_tool_whose_feature_is_suppressed() {
                 offset_edges: OffsetEdges::Sharp,
                 offset_faces: Vec::new(),
                 offset_radius: None,
+                placement: Vec::new(),
             },
             None,
         )
@@ -3297,6 +3418,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
             offset_edges: OffsetEdges::Sharp,
             offset_faces: Vec::new(),
             offset_radius: None,
+            placement: Vec::new(),
         },
         None,
     )
@@ -3355,6 +3477,7 @@ fn a_join_splits_off_only_what_touches_along_an_edge() {
                 offset_edges: OffsetEdges::Sharp,
                 offset_faces: Vec::new(),
                 offset_radius: None,
+                placement: Vec::new(),
             },
             None,
         )
@@ -5617,6 +5740,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
     let pattern_pre = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
                     dir1: crate::points::Dir(Vec3::Y),
@@ -6147,6 +6271,79 @@ fn driven_dimension_parameter_rejects_self_and_forward_references_and_edits() {
     m2.evaluate(&bad_fwd);
     let ext_err = m2.result(extrude_id).and_then(|r| r.error.as_deref()).unwrap_or_default();
     assert!(ext_err.contains("forward reference"), "{ext_err}");
+}
+
+/// #11138, #9913: a dimension of the sketch that defines a driven dimension may use it, when it
+/// doesn't move what the driven dimension measures: the sketch settles on the value measured in
+/// the same rebuild. One that moves it would depend on itself: refused as a circular reference.
+#[test]
+fn driven_dimension_parameter_drives_another_dimension_of_its_own_sketch() {
+    let (mut doc, s) = plate_doc();
+    let (cid, slot) = {
+        let sk = doc.sketch_mut(s).unwrap();
+        let (p0, p2) = match (&sk.curves[0].kind, &sk.curves[1].kind) {
+            (solidcraft_sketch::CurveKind::Line { a, .. }, solidcraft_sketch::CurveKind::Line { b, .. }) => (*a, *b),
+            _ => panic!("expected the rectangle's lines"),
+        };
+        let cid = sk.add_constraint(ConstraintKind::Distance { p: p0, q: p2, value: 50.0 }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
+            c.driven = true;
+        }
+        // A line apart from the rectangle.
+        let a = sk.add_point(Vec2::new(60.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(70.0, 0.0), None).unwrap();
+        (cid, sk.add_line_pts(a, b, None).unwrap())
+    };
+    doc.set_driven_dimension_param(s, &cid, Some("diag")).unwrap();
+    let half = doc.new_model_param("diag / 2", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: slot, value: 10.0 }, Some(half.clone())).unwrap();
+    doc.check_driven_timeline().unwrap();
+    let length = |m: &Model| {
+        let state = m.state();
+        let sk = &state.sketch(s).unwrap().sketch;
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(half.as_str())).and_then(|c| c.kind.value()).unwrap()
+    };
+
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    assert!((length(&m) - 25.0).abs() < 1e-6, "{}", length(&m));
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (0, 0), "nothing changed, nothing is built again");
+
+    // A wider plate: the diagonal and the line follow in one rebuild.
+    doc.set_param("width", "60 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    let diag = (60.0_f64.powi(2) + 30.0_f64.powi(2)).sqrt();
+    assert!((length(&m) - diag / 2.0).abs() < 1e-6, "{} != {}", length(&m), diag / 2.0);
+
+    // Saved and opened again, it builds the same.
+    let reopened = Document::from_json(&doc.to_json()).unwrap();
+    let mut m2 = Model::new();
+    m2.evaluate(&reopened);
+    assert!((length(&m2) - diag / 2.0).abs() < 1e-6, "{}", length(&m2));
+
+    // The rectangle's height from the diagonal would depend on itself: refused, and a saved file
+    // that does it fails cleanly instead of looping.
+    let height = doc
+        .sketch(s)
+        .unwrap()
+        .constraints
+        .iter()
+        .find(|c| matches!(c.kind, ConstraintKind::Length { value, .. } if (value - 30.0).abs() < 1e-9))
+        .and_then(|c| c.param.clone())
+        .unwrap();
+    let e = doc.change_param(&height, "diag * 0.5", None, None).unwrap_err().to_string();
+    assert!(e.contains("circular reference"), "{e}");
+    let mut bad = doc.clone();
+    if let Some(p) = bad.params.iter_mut().find(|p| p.name == height) {
+        p.expr = "diag * 0.5".into();
+    }
+    let mut m3 = Model::new();
+    m3.evaluate(&bad);
+    let e = m3.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("circular reference"), "{e}");
 }
 
 /// #18815: a design with a failing feature still keeps a partial model cache for all valid
