@@ -223,7 +223,7 @@ pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
             |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
         let path = shown("path");
         let entry = shown("entry");
-        return Verdict::Ask(solidcraft_ui_text::format("ui.plugin_run_consent", &[("entry", &entry), ("path", &path)]));
+        return Verdict::Ask(tr!("ui.plugin_run_consent", entry = &entry, path = &path));
     }
     // Files, and commands that replace, reload, or close the active design.
     let file_command = id.starts_with("file.") || id.starts_with("doc.") || matches!(id, "render.export" | "render.start" | "document.close");
@@ -492,6 +492,29 @@ mod tests {
         // How a host page keeps the design (#8517) is not the agent's.
         for m in ["document.export", "document.import", "document.saved"] {
             assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
+        }
+    }
+
+    /// The Assistant bridge (#23624) is for an external harness only: the chat's own agent can
+    /// never list, read, send to or stop an Assistant, its own or another tab's, so it cannot
+    /// prompt itself or another conversation. None is in `METHODS`, and none of the approval
+    /// spellings exists either.
+    #[test]
+    fn the_assistant_bridge_is_never_the_agents() {
+        for m in ["assistant.list", "assistant.read", "assistant.send", "assistant.stop", "assistant.reset", "assistant.wait"] {
+            assert!(!METHODS.contains(&m), "{m}");
+            for params in [json!({}), json!({"document": "x"}), json!({"prompt": "hello", "document": "x"})] {
+                assert!(matches!(request(m, &params, 0), Verdict::Refuse(e) if e.contains(m)), "{m} {params}");
+            }
+        }
+        for m in ["assistant.approve", "assistant.permission", "assistant.answer"] {
+            assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
+        }
+        // Nor as a step of an engine call: a batch or `engine.execute` runs commands only.
+        for m in ["assistant.send", "assistant.stop", "assistant.reset", "assistant.wait"] {
+            assert!(!matches!(exec(m, json!({"prompt": "x"})), Verdict::Run { .. }), "{m} as a command");
+            let batch = json!({"commands": [{"command": "solid.box"}, {"command": m, "params": {"prompt": "x"}}]});
+            assert!(!matches!(request("engine.batch", &batch, 0), Verdict::Run { .. }), "{m} in a batch");
         }
     }
 

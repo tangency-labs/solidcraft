@@ -164,7 +164,7 @@ fn the_status_line_reads_the_preview() {
     let block = occ(&app, "Block:1");
     app.preview.placed = Some(json!({"dof": [{"occurrence": block, "dof": 3}], "conflicts": []}));
     let (text, out) = shown(&mut app);
-    let want = solidcraft_ui_text::format("constrain.dof", &[("part", "Block:1"), ("count", "3")]);
+    let want = tr!("constrain.dof", part = "Block:1", count = "3");
     assert!(text.contains(&want), "{text:?}");
     let line = crate::test_support::text_shapes(&out).find(|t| t.galley.text() == want).unwrap();
     let at = line.galley.rect.translate(line.pos.to_vec2());
@@ -173,7 +173,7 @@ fn the_status_line_reads_the_preview() {
     // Nothing previewed: the saved design, where the block is free.
     app.preview.placed = None;
     let (text, _) = shown(&mut app);
-    let free = solidcraft_ui_text::format("constrain.dof", &[("part", "Block:1"), ("count", "6")]);
+    let free = tr!("constrain.dof", part = "Block:1", count = "6");
     assert!(text.contains(&free), "{text:?}");
     // A conflict names the other constraint.
     app.preview.placed = Some(json!({"dof": [], "conflicts": [{"joint": 999, "name": "Other", "why": "off"}]}));
@@ -291,7 +291,7 @@ fn a_datum_reference_names_its_part() {
     assert_eq!(r.parts, [occ(&app, "Plate:1"), occ(&app, "Block:1")]);
     let (text, _) = shown(&mut app);
     assert!(text.iter().any(|t| t.starts_with("Mate1")), "the rule between them is listed: {text:?}");
-    let block = solidcraft_ui_text::format("constrain.dof", &[("part", "Block:1"), ("count", "3")]);
+    let block = tr!("constrain.dof", part = "Block:1", count = "3");
     assert!(text.contains(&block), "{text:?}");
 }
 
@@ -438,4 +438,17 @@ fn both_parts_grounded_offers_to_unground_the_moving_one() {
     assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == block && !o.grounded), "the block is still grounded");
     let (text, _) = shown(&mut h.app);
     assert!(!text.contains(&why), "the warning stays after Unground: {text:?}");
+}
+
+/// With Center on, the dialog makes a Center rule, whatever Type was left at: the grounded warning
+/// names Center, not the Mate picked before Center was ticked.
+#[test]
+fn center_mode_names_the_center_rule() {
+    let mut f = start_form();
+    f.rule = Some(Constraint::Mate);
+    assert_eq!(rule_shown(&f), Some(Constraint::Mate));
+    f.center = true;
+    assert_eq!(rule_shown(&f), Some(Constraint::Center));
+    f.rule = None;
+    assert_eq!(rule_shown(&f), Some(Constraint::Center), "Center before any Type");
 }

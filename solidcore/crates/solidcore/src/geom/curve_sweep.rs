@@ -146,8 +146,12 @@ pub struct ArcStrip {
 }
 
 /// The arc from `start` about `center`, turning `angle` (right hand) about `axis`, swept along
-/// the unit `dir`, when its axis runs along `dir` (within 1e-9): a cylinder strip. `None` for an
-/// axis across `dir`, an arc of no radius, no turn or more than a turn.
+/// the unit `dir`, when its axis runs exactly along `dir` (their cross product is zero): a
+/// cylinder strip. `None` for an axis at any angle to `dir`, however small, an arc of no radius,
+/// no turn or more than a turn; the caller then sweeps the arc's rational pieces along `dir`
+/// ([`arc_beziers`], [`extruded_rows`]), which is exact at any angle. A cylinder about an axis
+/// off `dir` by an angle `a` would drift `t · sin a` from the sheet at sweep distance `t`, so only
+/// the exactly parallel axis gets one.
 #[must_use]
 pub fn arc_strip(
     start: Point3,
@@ -165,7 +169,8 @@ pub fn arc_strip(
     {
         return None;
     }
-    if k.cross(dir).length() > 1e-9 {
+    // Exactly parallel only: a cylinder about a near-parallel axis is not the swept sheet.
+    if k.cross(dir) != Vec3::ZERO {
         return None;
     }
     let y = k.cross(x);
@@ -350,6 +355,9 @@ pub fn turn_about(points: &[Point3], dir: Vec3) -> f64 {
 /// Most points of a closed polyline [`loop_turn`] checks for crossings (pairs of its edges).
 const MAX_LOOP_POINTS: usize = 8192;
 
+/// An edge of [`loop_turn`]'s view along the sweep: its two ends and its length.
+type Edge = ([f64; 2], [f64; 2], f64);
+
 /// Which way a closed polyline `points` (its last point on its first) turns about the unit `dir`,
 /// as seen along `dir`: `Some(true)` counter-clockwise (the left of the curve as the sweep sees
 /// it is inside), `Some(false)` clockwise. `None` where that cannot be told: the view crosses
@@ -382,28 +390,56 @@ pub fn loop_turn(points: &[Point3], dir: Vec3) -> Option<bool> {
         return None;
     }
     // A crossing: two edges that are not neighbours, each with the other's ends strictly on its
-    // two sides (a touch within a billionth of the size counts as none).
+    // two sides, or one with an end on the other (within a billionth of the size): where the
+    // view passes through a vertex of itself. Neighbours share an end and the first edge meets
+    // the last, so those pairs are skipped; a point repeated within a billionth of the size is
+    // taken once, so the edge of no length it would make does not make its neighbours' shared
+    // end a touch.
     let eps = 1e-9 * size * size;
+    let tol = 1e-9 * size;
     let side = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| {
         (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
     };
     let apart = |s: f64, t: f64| (s > eps && t < -eps) || (s < -eps && t > eps);
-    let edges: Vec<([f64; 2], [f64; 2])> = flat
+    // `p` within `tol` of the edge from `a` to `b` of length `l`: of its line, and between its
+    // ends.
+    let on = |(a, b, l): Edge, p: [f64; 2]| {
+        let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+        let t = (p[0] - a[0]) * ex + (p[1] - a[1]) * ey;
+        side(a, b, p).abs() <= tol * l && t >= -tol * l && t <= l * l + tol * l
+    };
+    let mut kept: Vec<[f64; 2]> = Vec::new();
+    let near = |p: [f64; 2], q: [f64; 2]| {
+        let (dx, dy) = (p[0] - q[0], p[1] - q[1]);
+        dx * dx + dy * dy <= tol * tol
+    };
+    for p in &flat {
+        match kept.last() {
+            Some(q) if near(*p, *q) => {}
+            _ => kept.push(*p),
+        }
+    }
+    // Each edge with its length, found once rather than for every pair.
+    let edges: Vec<Edge> = kept
         .windows(2)
         .filter_map(|w| match w {
-            [a, b] => Some((*a, *b)),
+            [a, b] => {
+                let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+                Some((*a, *b, (ex * ex + ey * ey).sqrt()))
+            }
             _ => None,
         })
         .collect();
     let last = edges.len().saturating_sub(1);
-    for (i, (a, b)) in edges.iter().enumerate() {
-        for (j, (c, d)) in edges.iter().enumerate().skip(i + 2) {
+    for (i, &e @ (a, b, _)) in edges.iter().enumerate() {
+        for (j, &f @ (c, d, _)) in edges.iter().enumerate().skip(i + 2) {
             if i == 0 && j == last {
                 continue;
             }
-            if apart(side(*a, *b, *c), side(*a, *b, *d))
-                && apart(side(*c, *d, *a), side(*c, *d, *b))
-            {
+            let through =
+                apart(side(a, b, c), side(a, b, d)) && apart(side(c, d, a), side(c, d, b));
+            let touch = on(e, c) || on(e, d) || on(f, a) || on(f, b);
+            if through || touch {
                 return None;
             }
         }
@@ -578,6 +614,48 @@ mod tests {
         )
         .is_none());
         assert!(arc_strip(Vec3::ZERO, Vec3::ZERO, Vec3::Z, HALF_PI, Vec3::Z).is_none());
+    }
+
+    #[test]
+    fn only_an_exactly_parallel_axis_gets_a_cylinder() {
+        let (start, center) = (Vec3::new(5.0, 0.0, 2.0), Vec3::new(0.0, 0.0, 2.0));
+        // Exactly along the sweep, at any length or either way: the exact cylinder.
+        for axis in [Vec3::Z * 3.0, -Vec3::Z] {
+            let a = arc_strip(start, center, axis, HALF_PI, Vec3::Z).unwrap();
+            assert_eq!((a.origin, a.radius), (center, 5.0));
+        }
+        // An axis 1e-12 off the sweep: a cylinder about it would drift 1e-12 · t from the sheet at
+        // sweep distance t, so none is given and the arc's rational pieces are translated along
+        // the sweep itself, every control point moving exactly along z.
+        let tilted = Vec3::new(1e-12, 0.0, 1.0);
+        assert!(arc_strip(start, center, tilted, HALF_PI, Vec3::Z).is_none());
+        let pieces = arc_beziers(start, center, tilted, HALF_PI).unwrap();
+        assert_eq!(pieces.len(), 1);
+        // The piece is the parallel case's quarter circle (radius 5 about (0, 0, 2), from
+        // (5, 0, 2) to (0, 5, 2)) to within the tilt times the radius.
+        let point = |q: [f64; 4]| Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]);
+        assert!(point(pieces[0][0]).distance(start) < 1e-12);
+        assert!(point(pieces[0][2]).distance(Vec3::new(0.0, 5.0, 2.0)) < 1e-10);
+        let [lo, hi] = extruded_rows(
+            &pieces[0],
+            Vec3::Z,
+            Vec3::new(-1.0, -1.0, -100.0),
+            Vec3::new(6.0, 6.0, 100.0),
+        )
+        .unwrap();
+        for ((l, h), q) in lo.iter().zip(&hi).zip(&pieces[0]) {
+            // The sheet's section is the arc itself: x, y and the weight of each control point
+            // are the piece's (to rounding of the divide and multiply by the weight).
+            let (pl, pq) = (point(*l), point(*q));
+            assert!((pl.x - pq.x).abs() < 1e-12 && (pl.y - pq.y).abs() < 1e-12);
+            assert_eq!(l[3], q[3]);
+            assert_eq!(
+                (l[0], l[1], l[3]),
+                (h[0], h[1], h[3]),
+                "moved off the sweep"
+            );
+            assert!(h[2] / h[3] - l[2] / l[3] >= 200.0, "spans the box along z");
+        }
     }
 
     #[test]
@@ -762,6 +840,27 @@ mod tests {
         ];
         assert_eq!(turn_about(&uneven, Vec3::Z), -4.0);
         assert_eq!(loop_turn(&uneven, Vec3::Z), None);
+        // The same lobes with the crossing at a vertex, (2.4, 2.4) on the diagonal, which the
+        // edge from (0, 4) to (6, 0) passes through: still a crossing.
+        let through_vertex = [
+            Vec3::ZERO,
+            Vec3::new(2.4, 2.4, 0.0),
+            Vec3::new(4.0, 4.0, 0.0),
+            Vec3::new(0.0, 4.0, 0.0),
+            Vec3::new(6.0, 0.0, 0.0),
+            Vec3::ZERO,
+        ];
+        assert_eq!(loop_turn(&through_vertex, Vec3::Z), None);
+        // A repeated point is no touch: the square with a corner sampled twice still turns.
+        let doubled = [
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::X,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+        ];
+        assert_eq!(loop_turn(&doubled, Vec3::Z), Some(true));
         assert_eq!(loop_turn(&square, Vec3::ZERO), None);
     }
 }

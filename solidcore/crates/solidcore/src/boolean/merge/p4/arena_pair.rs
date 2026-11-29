@@ -2261,6 +2261,13 @@ impl ClassGeometryMut<H> for ArenaPair<'_> {
 /// identities. An edit deletes the B-rep's cache (`SmBrep::Notify` `PRE_EDIT`); the next
 /// use rebuilds it.
 impl MergeIntervalBrep<H> for ArenaPair<'_> {
+    fn boolean_result_tolerance(&self) -> Option<f64> {
+        // the result takes its operands' larger tolerance (`boolean/operand_tolerances.rs`)
+        self.breps
+            .iter()
+            .filter_map(|b| b.as_deref().map(Brep::tolerance))
+            .reduce(f64::max)
+    }
     fn merge_context(&mut self, o: H) -> Option<MergeContext<'_, H>> {
         let target = match o.kind {
             K_VERTEX => EntityRef::Vertex(vid(o)),

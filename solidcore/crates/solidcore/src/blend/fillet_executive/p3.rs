@@ -2446,6 +2446,16 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         radius: Option<f64>,
     ) -> Result<Option<crate::blend::fillet_exact::CollapsedOffset>>;
 
+    /// Whether a constant ball whose offset collapses along an open edge closes at both ends
+    /// onto a single fixed point ball (`#2403` corner ball). Defaults to `false` for adapters
+    /// without solvers.
+    ///
+    /// # Errors
+    /// The judging's own errors.
+    fn creation_ball_zone_closed_point(&mut self, _k: &mut Kernel, _solver: O) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Not the fork's (#14846): for a constant ball (of `radius`, `None`: the solver's own),
     /// the end of its edge that every ball on the edge's faces lies past, so that the round
     /// has no section between the edge's ends, and the largest radius that has one
@@ -2789,6 +2799,15 @@ pub trait FaceConstructionAccess<O: ClassObject + SolutionObject + Ord>:
         _k: &mut Kernel,
         _executive: &mut FilletExecutive<O>,
     ) -> Result<()> {
+        Ok(())
+    }
+    /// Split each rail where another blend's rail meets it inside it, on a face the two
+    /// share, before the faces are made. Abstract adapters have no live rails; the session
+    /// supplies that construction.
+    ///
+    /// # Errors
+    /// The touch test's and the splits' errors.
+    fn faces_split_touching_rails(&mut self, _k: &mut Kernel, _solvers: &[O]) -> Result<()> {
         Ok(())
     }
 }
@@ -4158,6 +4177,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     ) -> Result<O> {
         crate::profile::profile_scope!(k, "blend::executive::build_faces");
         let target = self.target.ok_or_else(no_target)?;
+        // not upstream (#23835): a rail is split where another blend's rail meets it, so the
+        // faces are made with the vertex the face between two touching rails passes twice
+        let solvers = self.solvers.clone();
+        if let Err(stage) = caught(access.faces_split_touching_rails(k, &solvers))? {
+            self.error.code = FilletErrorType::EdgeProblem as i32;
+            self.error.comment =
+                "Fillet Error: unable to split rails where two blends touch on a face".into();
+            return Err(failure_after(stage));
+        }
         let fillet = access.faces_new_brep(k)?;
         self.fillet = Some(fillet);
         let tolerance = access.faces_tolerance(k, target)?;
@@ -4391,11 +4419,13 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             let (mut first, const_radius) = access.creation_ball_is_regular(k, solver)?;
             // (#16768) a collapsed offset whose ball zone is open at an end of the edge is the
             // collapsed-offset refusal's (#2401, `refuse_collapsed_offsets`), which names the
-            // size that builds: left to it
+            // size that builds: left to it; one whose zone closes at both ends onto a single
+            // fixed point ball (`#2403`) is built as that corner ball
             if matches!(
                 first.check,
                 BallCheck::Collapsed | BallCheck::CollapsedUnjudged
-            ) && access.creation_ball_zone_open(k, solver, None)?.is_some()
+            ) && (access.creation_ball_zone_open(k, solver, None)?.is_some()
+                || access.creation_ball_zone_closed_point(k, solver)?)
             {
                 first.check = BallCheck::Regular;
             }
