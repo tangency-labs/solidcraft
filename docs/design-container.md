@@ -253,6 +253,24 @@ Any failure (a key or fingerprint mismatch, a malformed record, a body that does
 not decode) is a miss: the design is evaluated from its timeline as before, and
 only that.
 
+### Showing another build's model while opening
+
+A cache whose format, producer, kernel and document digest match but whose
+evaluation source or platform does not (a design saved by an earlier or later
+version, or by the same version on another operating system) is *stale*
+(`CacheStanding::Stale`). It is never the design's model: Open evaluates the
+timeline exactly as for a miss. A person's own Open (in the desktop and web app;
+not a program's `doc.open`, nor with "Wait for files to open") first shows the
+design as that cache has it, in a tab of its own, read with every bound and
+check a current cache has and adopted without evaluating anything
+(`Session::provisional_from`). That design is `provisional`: view only. Every
+command that would change it, save it, export from it or run a plugin is refused
+(`PROVISIONAL_REFUSAL`), so a body another build computed is never saved or
+exported as this build's, and its saves never write a cache. When the
+evaluation is done the evaluated design takes the same tab, keeping the view; a
+cancelled or failed open closes it. A signed file shows nothing, as it adopts no
+cache.
+
 This replaces the earlier rule that a cache never supplies evaluated session
 state. It is safe because the cache is the result of evaluating exactly this
 document with exactly this evaluation source: the hashes tie it to the document (and

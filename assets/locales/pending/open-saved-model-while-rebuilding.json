@@ -1,0 +1,26 @@
+{
+  "en": {
+    "file_load.provisional": "Showing {name} as it was saved, view only, while this version of SolidCraft rebuilds it."
+  },
+  "ar": {
+    "file_load.provisional": "يُعرض {name} كما حُفظ، للعرض فقط، بينما يعيد هذا الإصدار من SolidCraft بناءه."
+  },
+  "de": {
+    "file_load.provisional": "{name} wird so angezeigt, wie es gespeichert wurde, nur zum Ansehen, während diese Version von SolidCraft es neu aufbaut."
+  },
+  "he": {
+    "file_load.provisional": "{name} מוצג כפי שנשמר, לצפייה בלבד, בזמן שגרסה זו של SolidCraft בונה אותו מחדש."
+  },
+  "ja": {
+    "file_load.provisional": "このバージョンの SolidCraft が再構築している間、{name} を保存時の状態で表示しています (表示のみ)。"
+  },
+  "ko": {
+    "file_load.provisional": "이 버전의 SolidCraft가 다시 빌드하는 동안 {name}을(를) 저장된 상태로 보여 줍니다(보기 전용)."
+  },
+  "vi": {
+    "file_load.provisional": "Đang hiển thị {name} như lúc được lưu, chỉ để xem, trong khi phiên bản SolidCraft này dựng lại nó."
+  },
+  "zh": {
+    "file_load.provisional": "正在按保存时的样子显示 {name}（仅供查看），此版本的 SolidCraft 正在重建它。"
+  }
+}

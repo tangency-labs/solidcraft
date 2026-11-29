@@ -2075,6 +2075,16 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     super::component_link::resolve_design_links(&mut doc, Some(path));
     let which = super::component_link::LinkedRead::read(p, "doc.open")?;
     let linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
+    // A cache another build computed is shown while this build evaluates the design, when the
+    // caller asked to be given it; it never becomes the model.
+    if let (Some(stale), Some(show)) = (file.stale.as_ref(), s.open_stale.take())
+        && let Some(mut provisional) = Session::provisional_from(doc.clone(), stale)
+    {
+        provisional = provisional.located_with(Some(path), file.chain.clone());
+        provisional.disk = disk;
+        show(provisional);
+    }
+    drop(file.stale);
     let opened = Session::opened_validating(doc, file.model.as_ref(), s.validation()).located_with(Some(path), file.chain.clone());
     opened_design(s, opened, path, read_only, disk, verify.then_some(file.report), file.chain, linked)
 }
@@ -5830,6 +5840,84 @@ mod tests {
             reads[4],
             bytes.len()
         );
+    }
+
+    /// A design file whose model cache another build computed (an earlier version, or the same
+    /// one on another platform) is evaluated again by `doc.open`, as before; the caller that asked
+    /// is first given the design as that cache has it, view only: nothing that would change, save
+    /// or export it runs, so a body another build computed is never saved as this build's.
+    #[test]
+    fn a_stale_model_cache_is_shown_view_only_while_the_open_rebuilds_the_design() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let path = dir.path().join("stale.sc");
+        s.execute("file.save", &json!({"path": path})).unwrap();
+        let opening = |path: &std::path::Path| {
+            let shown = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let given = shown.clone();
+            let mut opened = Session {
+                open_stale: Some(Box::new(move |provisional| {
+                    if let Ok(mut slot) = given.lock() {
+                        *slot = Some(provisional);
+                    }
+                })),
+                ..Session::default()
+            };
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            let provisional = shown.lock().unwrap().take();
+            (opened, provisional)
+        };
+        // This build's own cache is the model: nothing provisional is shown.
+        let (current, provisional) = opening(&path);
+        assert!(provisional.is_none());
+        assert_eq!(current.model.last_recomputed, 0, "a current cache is adopted");
+        // The same file with another build's evaluation key.
+        let bytes = std::fs::read(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if name == "cache/model.json" {
+                let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+                manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+                data = serde_json::to_vec(&manifest).unwrap();
+            }
+            zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+            zip.write_all(&data).unwrap();
+        }
+        zip.finish().unwrap();
+        std::fs::write(&path, out.into_inner()).unwrap();
+        let (opened, provisional) = opening(&path);
+        let mut provisional = provisional.expect("the stale model is shown");
+        // The open itself evaluated the design: the stale cache is not its model.
+        assert!(!opened.provisional && !opened.read_only);
+        let file = solidcraft_io::read_design_file_once(&path.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
+        assert!(file.model.is_none() && file.stale.is_some(), "the stale cache is never the model: the open evaluates the design");
+        assert!(provisional.provisional && provisional.read_only);
+        assert_eq!(provisional.model.last_recomputed, 0, "showing it evaluated nothing");
+        assert_eq!(provisional.path.as_deref(), Some(path.to_string_lossy().as_ref()));
+        let shown = provisional.world_state().unwrap().bodies.len();
+        assert_eq!(shown, opened.world_state().unwrap().bodies.len());
+        assert!(provisional.execute("doc.info", &json!({})).is_ok(), "reading it is fine");
+        let copy = dir.path().join("copy.sc");
+        let stl = dir.path().join("copy.stl");
+        for (command, params) in [
+            ("solid.box", json!({"length": 1, "width": 1, "height": 1})),
+            ("file.save", json!({})),
+            ("file.save_as", json!({"path": copy})),
+            ("file.export", json!({"path": stl})),
+        ] {
+            let refused = provisional.execute(command, &params).unwrap_err().to_string();
+            assert!(refused.contains(crate::PROVISIONAL_REFUSAL), "{command}: {refused}");
+        }
+        assert!(!copy.exists() && !stl.exists());
+        assert_eq!(provisional.world_state().unwrap().bodies.len(), shown);
     }
 
     #[test]

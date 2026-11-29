@@ -26,6 +26,7 @@ mod gerber;
 mod gerber_area;
 mod gerber_set;
 mod glb;
+pub use design::CacheStanding;
 pub use design::DesignCompression;
 pub use design::DesignContainerReader;
 pub use design::DesignFile;

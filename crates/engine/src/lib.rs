@@ -963,6 +963,17 @@ pub struct Session {
     /// One-shot display-only notification during doc.open, before authoritative evaluation.
     /// Interactive loaders may show it provisionally; it never becomes model state.
     pub open_preview: Option<Box<dyn Fn(solidcraft_io::DesignPreview) + Send + Sync>>,
+    /// One-shot during `doc.open` of a design whose file keeps a model cache another build
+    /// computed ([`solidcraft_io::CacheStanding::Stale`]): it is given the design as that cache
+    /// has it, a [`Session::provisional`] one, before this build evaluates the design. An
+    /// interactive loader shows it until the evaluated design takes its place.
+    pub open_stale: Option<Box<dyn Fn(Session) + Send + Sync>>,
+    /// Shows a model another build computed, while this build evaluates the design
+    /// ([`Session::open_stale`]): view only. Commands that would change the design, save it or
+    /// export from it are refused ([`PROVISIONAL_REFUSAL`]), so a body that build computed is
+    /// never saved or exported as this build's. Not copied by [`Session::scratch`] into a
+    /// session that is not provisional itself.
+    pub provisional: bool,
     saved: Arc<Document>,
     /// Messages for the command line / log.
     pub log: Vec<String>,
@@ -1414,6 +1425,10 @@ impl SurfaceAnalysis {
     }
 }
 
+/// Why a [`Session::provisional`] design refuses a command that would change, save or export it.
+pub const PROVISIONAL_REFUSAL: &str =
+    "this design is still being rebuilt by this version of SolidCraft: it shows the model saved in its file, view only, until the rebuild is done";
+
 const MAX_UNDO: usize = 200;
 /// Checkpoints kept (the oldest go first).
 const MAX_CHECKPOINTS: usize = 16;
@@ -1464,6 +1479,41 @@ impl Session {
             }
         };
         Session { linked_bodies, ..Self::with_model(doc, visibility, model) }
+    }
+
+    /// `doc` as the model cache another build computed for it (`stale`) has it, without
+    /// evaluating anything: a [`Session::provisional`] design, read only, to show while this
+    /// build evaluates `doc`. `None` when the cache does not fit `doc` (a feature's fingerprint
+    /// or a record) or showing it would need an evaluation first.
+    pub fn provisional_from(mut doc: Document, stale: &solidcraft_doc::SavedModel) -> Option<Self> {
+        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
+            return None;
+        }
+        solidcraft_io::vfs::install_checks();
+        let visibility = std::mem::take(&mut doc.visibility);
+        let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
+        let doc = Arc::new(doc);
+        let model = Model::adopt(&doc, stale).map_err(|e| log::info!("the stale model is not shown: {e}")).ok()?;
+        // Settling fold sides evaluates: not for a picture of the saved model.
+        if doc.with_fold_sides(&model).is_some() {
+            return None;
+        }
+        let mut session = Session { linked_bodies, ..Self::with_model(doc, visibility, model) };
+        session.provisional = true;
+        session.read_only = true;
+        Some(session)
+    }
+
+    /// Why a command is refused in a [`Session::provisional`] design, or `None` when it may run:
+    /// anything that changes the design, saves it or exports from it.
+    pub(crate) fn provisional_refusal(&self, spec: &CommandSpec, params: &Value) -> Option<EngineError> {
+        if !self.provisional {
+            return None;
+        }
+        let exports = spec.id.split('.').skip(1).any(|part| part.starts_with("export"));
+        let writes = control_pending::command_effect(spec.id, params) == solidcraft_control::Effect::WritesFile;
+        (spec.undoable || writes || exports || spec.id == "plugin.run")
+            .then(|| EngineError::Refused { cmd: spec.id.to_string(), reason: PROVISIONAL_REFUSAL.into() })
     }
 
     /// The model `doc`'s file kept, when it is `doc`'s evaluation and the cache is not turned off.
@@ -1537,6 +1587,8 @@ impl Session {
             signing_allowed: false,
             user_named: false,
             open_preview: None,
+            open_stale: None,
+            provisional: false,
             log: Vec::new(),
             revision: 1,
             visibility_revision: 0,
@@ -3342,6 +3394,9 @@ impl Session {
     }
 
     fn execute_registered(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
+        if let Some(refusal) = self.provisional_refusal(spec, params) {
+            return Err(refusal);
+        }
         self.check_command(spec, params)?;
         // Before an open edit is finished for it: a refused sheet sketch leaves the model's open.
         cmd::refuse_outside_drawing(self, spec)?;
@@ -3975,6 +4030,8 @@ impl Session {
             signing_allowed: false,
             user_named: self.user_named,
             open_preview: None,
+            open_stale: None,
+            provisional: self.provisional,
             saved: self.saved.clone(),
             log: Vec::new(),
             revision: self.revision,
