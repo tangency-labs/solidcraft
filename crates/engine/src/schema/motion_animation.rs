@@ -34,9 +34,12 @@ use solidcraft_viewport::Camera;
 pub(crate) const MAX_FRAMES: usize = 1000;
 /// The largest frame side, in pixels.
 pub(crate) const MAX_SIDE: u32 = 4096;
-/// The most pixels of a GIF's frames together: they are held in memory (4 bytes each) until the
-/// palette is chosen, so 256 MB at most.
-pub(crate) const MAX_GIF_PIXELS: usize = 1 << 26;
+/// The previous default pixel ceiling for an animated GIF when `samples` is omitted, preserving
+/// historical implicit frame counts.
+pub(crate) const DEFAULT_GIF_PIXELS: usize = 64 * 1024 * 1024;
+/// The most pixels of a GIF's frames together (large exports stream in two passes within a fixed
+/// colour-sampling budget so RAM stays bounded): about 500 frames of 1920 × 1080.
+pub(crate) const MAX_GIF_PIXELS: usize = 1 << 30;
 /// The most pixels of a PNG folder's frames together (each frame is written as it is drawn):
 /// about 500 frames of 1920 × 1080.
 pub(crate) const MAX_PNG_PIXELS: usize = 1 << 30;
@@ -332,9 +335,9 @@ impl JsonSchema for ExportAnimationParams {
                 },
                 "samples": {
                     "description": format!(
-                        "How many frames, 2…{MAX_FRAMES}, with at most 2^26 pixels in all for a GIF and 2^30 for PNG frames, so \
-                         fewer for big frames (4 at 4096 × 4096 for a GIF). Default: the study's steps + 1, 100 for a joint, 41 for \
-                         an exploded view (81 with `back`)."
+                        "How many frames, 2…{MAX_FRAMES}, with at most 2^30 pixels in all for explicit GIF `samples` and PNG frames \
+                         (omitted `samples` on a GIF keeps the 2^26-pixel default cap: 4 at 4096 × 4096). Default: the study's steps + 1, \
+                         100 for a joint, 41 for an exploded view (81 with `back`)."
                     ),
                     "type": "number",
                     "minimum": 2,
