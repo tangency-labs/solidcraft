@@ -158,8 +158,8 @@ commands:
                   on stale lines; prints the listed count per crate. --print writes the sites
                   found, in the list's format
   ui-text-ids [--base REF]
-                  check that new code reads interface text with tr!("id"), not a string key
-                  (tr("id"), app.tr("id")): fails on a file with more string-key calls than at
+                  check that new code reads interface text with tr!(id), not a string key
+                  (tr(id), app.tr(id) with a literal): fails on a file with more string-key calls than at
                   the base (as app-geometry picks it); a branch started before #20255 is warned
   test [CARGO ARGS] [-- TEST ARGS]
                   build the tests with the ci profile, then run every test binary at once
