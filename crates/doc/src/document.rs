@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Continuity;
+pub use solidcraft_kernel::SharedRecords;
 use solidcraft_sketch::Sketch;
 
 use crate::construct::{AxisDef, GeoRef, PointDef};
@@ -253,6 +254,11 @@ pub enum ProfileSel {
     /// shares the most of those curves on the same sides and lies against none of them. A tie is
     /// an error, never a guess.
     SidedCurves { loops: Vec<Vec<SidedCurve>> },
+    /// Every profile inside the faces these face projections (links of the sketch) outline: the
+    /// whole face a face extrude was made from. Found again from the face on every evaluation,
+    /// whatever curves its outline is drawn with after a change gave the face more or fewer
+    /// edges. An outline that bounds no profile is an error, never a guess.
+    LinkedFaces { links: Vec<String> },
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
@@ -2596,10 +2602,27 @@ pub enum FeatureKind {
         corners: Vec<crate::CornerJoinParams>,
         /// How far each bend is moved out past where `position` puts it, away from the panel it
         /// stands on (toward it where negative); the panel grows by the same strip. None is no
-        /// offset. Walked last, so the inputs before it keep their names.
+        /// offset.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Offset")]
         offset: Option<Expr>,
+        /// How far each flange, its bend with it, stops short of its edge's start (met first
+        /// walking along the edge with the sheet on the left) and of its end. None is none.
+        /// Walked last, after the offset, so the inputs before them keep their names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Start set-back")]
+        start_setback: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "End set-back")]
+        end_setback: Option<Expr>,
+        /// How far each flange's flat runs on past its bend's start and end, from the bend's
+        /// tangent line out; the bend stays as long as the edge. None is none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Start extension")]
+        start_extension: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "End extension")]
+        end_extension: Option<Expr>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -3523,7 +3546,7 @@ pub enum FeatureKind {
         /// through cadmpeg's neutral model), `step` then empty; shared like `step`. Designs
         /// from before `format/v60/import-records.rs` have none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        records: Option<std::sync::Arc<solidcraft_kernel::ImportRecords>>,
+        records: Option<SharedRecords>,
     },
     /// Rebuild a closed mesh as a solid with analytic faces where certified and planar facets otherwise.
     MeshConvert {
@@ -5664,6 +5687,11 @@ pub struct Visibility {
     /// once the folder is shown.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_folders: Vec<String>,
+    /// How opaque bodies and placements are drawn in the modelling view (`browser.opacity`),
+    /// apart from their appearances. Shared, so an undo step and a check for a change cost
+    /// nothing.
+    #[serde(skip_serializing_if = "crate::display_opacity::unset")]
+    pub opacity: std::sync::Arc<crate::display_opacity::DisplayOpacity>,
     /// What Isolate changed, as it was before the first Isolate, for Unisolate. Never saved with
     /// the design: it lives in the session and its undo steps only.
     #[serde(skip)]
@@ -5712,6 +5740,7 @@ impl Visibility {
             && self.shown_dimensions.is_empty()
             && self.locked_bodies.is_empty()
             && self.hidden_folders.is_empty()
+            && self.opacity.is_empty()
     }
 }
 
@@ -6247,16 +6276,25 @@ impl Document {
 
     fn painted_with_faces(&self, state: &crate::ModelState, authored_faces: bool) -> crate::ModelState {
         let mut st = state.clone();
-        for b in &mut st.bodies {
-            let c = self.body_color(b);
-            let face_colors = if authored_faces { self.face_colors(b) } else { self.imported_face_colors(b) };
+        let owners = self.model_body_components(state);
+        let face_overrides = authored_faces.then(|| self.face_overrides_by_body());
+        for (b, owner) in st.bodies.iter_mut().zip(owners) {
+            let look = self.model_body_look_in(b, owner);
+            let c = look.as_ref().map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color));
+            let face_colors = match &face_overrides {
+                Some(by_body) => {
+                    let overrides = by_body.get(b.definition_name()).map_or(&[][..], Vec::as_slice);
+                    self.face_colors_with_overrides(b, overrides)
+                }
+                None => self.imported_face_colors(b),
+            };
             let faces: Vec<solidcraft_kernel::FacePaint> = face_colors
                 .into_iter()
                 .map(|(face, l)| solidcraft_kernel::FacePaint { face, color: l.rgb(), opacity: l.opacity as f32, name: l.file_name() })
                 .collect();
-            let opacity = self.model_body_opacity(b) as f32;
+            let opacity = Self::body_opacity_with_look(b, look.as_ref()) as f32;
             // The look's name goes with its colour (a STEP `COLOUR_RGB` name), so it comes back on import.
-            let name = c.and_then(|_| self.model_display_look(b)).and_then(|l| l.file_name());
+            let name = c.and_then(|_| Self::display_look_with_look(b, look)).and_then(|l| l.file_name());
             // The browser folder it sits in goes as its layer (a STEP layer), so it comes back as a folder.
             let layer = self.model_body_folder(b);
             let paint = solidcraft_kernel::Paint { opacity, faces, name, layer };
@@ -7065,6 +7103,7 @@ impl Document {
                 used.extend(joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).flat_map(|e| expr::references(e)));
             }
         }
+        used.extend(self.assembly.exprs().into_iter().flat_map(|(_, _, e)| expr::references(e)));
         for p in &self.params {
             used.extend(expr::references(&p.expr));
         }
@@ -7604,12 +7643,27 @@ impl Document {
     ) -> Result<solidcraft_sketch::SolveReport> {
         // The solve stops with the evaluation it runs for: the app's Cancel, a design that closed.
         match solidcraft_kernel::stop_token() {
-            Some(token) => solidcraft_sketch::cancel::within(&token, || self.solve_sketch_now(vals, sk, stored, moved_from, analysis)),
-            None => self.solve_sketch_now(vals, sk, stored, moved_from, analysis),
+            Some(token) => solidcraft_sketch::cancel::within(&token, || self.solve_sketch_settled(vals, sk, stored, moved_from, analysis)),
+            None => self.solve_sketch_settled(vals, sk, stored, moved_from, analysis),
         }
     }
 
-    fn solve_sketch_now(
+    /// The solve, then again while the sketch's dimensions that use its own driven dimensions
+    /// change what those measure (#11138).
+    fn solve_sketch_settled(
+        &self,
+        vals: &std::collections::BTreeMap<String, expr::Value>,
+        sk: &mut Sketch,
+        stored: &solidcraft_sketch::DrivingValues,
+        moved_from: Option<&Sketch>,
+        analysis: solidcraft_sketch::Analysis,
+    ) -> Result<solidcraft_sketch::SolveReport> {
+        let report = self.solve_sketch_once(vals, sk, stored, moved_from, analysis)?;
+        self.settle_own_driven(vals, sk, report, analysis)
+    }
+
+    /// One solve of [`Self::solve_sketch_with_analysis`], with the values in `vals`.
+    pub(crate) fn solve_sketch_once(
         &self,
         vals: &std::collections::BTreeMap<String, expr::Value>,
         sk: &mut Sketch,
