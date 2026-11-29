@@ -3,6 +3,8 @@
 
 use serde::Serialize;
 
+use crate::error::ProfileError;
+
 /// A limit that stopped a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -11,7 +13,8 @@ pub enum Limit {
     Operations,
     /// Script function calls inside each other.
     CallDepth,
-    /// Expressions inside each other, at the top level and in functions (this also guards the parser).
+    /// Expressions inside each other, at the top level and in functions. The parser enforces it,
+    /// so going over is a [`crate::ScriptError::Compile`] with its position, worded with this limit.
     ExpressionDepth,
     /// The bytes of one string, or of all strings inside one value.
     StringSize,
@@ -128,8 +131,8 @@ impl Limits {
     }
 
     /// Refuse a value of zero (Rhai reads it as "unlimited") or one above [`CEILING`].
-    pub fn check(&self) -> Result<(), String> {
-        let fields: [(&str, u64, u64); 13] = [
+    pub fn check(&self) -> Result<(), ProfileError> {
+        let fields: [(&'static str, u64, u64); 13] = [
             ("operations", self.operations, CEILING.operations),
             ("call_depth", self.call_depth as u64, CEILING.call_depth as u64),
             ("expression_depth", self.expression_depth as u64, CEILING.expression_depth as u64),
@@ -146,10 +149,10 @@ impl Limits {
         ];
         for (name, value, ceiling) in fields {
             if value == 0 {
-                return Err(format!("the script limit {name} is 0; every limit needs a value of 1 or more"));
+                return Err(ProfileError::LimitZero { name });
             }
             if value > ceiling {
-                return Err(format!("the script limit {name} is {value}, above the most the runtime allows ({ceiling})"));
+                return Err(ProfileError::LimitAboveCeiling { name, value, ceiling });
             }
         }
         Ok(())

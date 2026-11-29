@@ -15,7 +15,7 @@ use rhai::packages::{
 use rhai::{AST, CallFnOptions, Dynamic, Engine, EvalAltResult, FLOAT, INT, Map, ParseError, ParseErrorType, Position, Scope};
 use serde_json::Value as Json;
 
-use crate::error::{CancelReason, HostError, ScriptError};
+use crate::error::{CancelReason, HostError, ProfileError, ScriptError};
 use crate::limits::{Limit, Limits};
 use crate::value::{ValueError, from_dynamic, nests_deeper_than, to_dynamic};
 use crate::{Call, HostFn, Profile, maths};
@@ -248,7 +248,7 @@ const DET: &[&str] = &[
 impl Runtime {
     /// Build the engine for `profile`. Fails only on a profile mistake (a limit out of range, a
     /// function name a script can't call).
-    pub fn new(profile: Profile) -> Result<Runtime, String> {
+    pub fn new(profile: Profile) -> Result<Runtime, ProfileError> {
         profile.check()?;
         let state = Arc::new(State::default());
         let limits = profile.limits.clone();
@@ -404,7 +404,7 @@ impl Runtime {
         if source.len() > self.limits.source_bytes {
             return Err(ScriptError::Limit { limit: Limit::SourceSize, value: self.limits.source_bytes as u64, call: None });
         }
-        self.engine.compile(source).map_err(|e| compile_error(&e))
+        self.engine.compile(source).map_err(|e| compile_error(&e, &self.limits))
     }
 
     fn begin(&self, run: &Run) {
@@ -475,7 +475,7 @@ impl Runtime {
             }
             // Terminated with no recorded reason: only Stop ends a run this way.
             EvalAltResult::ErrorTerminated(..) => ScriptError::Cancelled { reason: CancelReason::Stop },
-            EvalAltResult::ErrorParsing(p, _) => ScriptError::Compile { line, column, message: parse_message(&p) },
+            EvalAltResult::ErrorParsing(p, _) => ScriptError::Compile { line, column, message: parse_message(&p, l) },
             EvalAltResult::ErrorRuntime(d, _) => {
                 if let Some(m) = d.read_lock::<Map>()
                     && m.len() == 2
@@ -527,8 +527,14 @@ fn value_error(e: ValueError, what: &str) -> ScriptError {
     }
 }
 
-fn parse_message(e: &ParseErrorType) -> String {
+fn parse_message(e: &ParseErrorType, l: &Limits) -> String {
     match e {
+        ParseErrorType::ExprTooDeep => format!(
+            "an expression nests too deeply: {} levels at the top level, {} in a function (limit {}); split it up with variables",
+            l.expression_depth,
+            l.function_expression_depth,
+            Limit::ExpressionDepth.as_str()
+        ),
         ParseErrorType::Reserved(word) if word == "eval" => "`eval` is not available: a script can't run code from text".into(),
         ParseErrorType::Reserved(word) if word == "import" => {
             "`import` is not available: a script has no modules to load; everything it may use is already there".into()
@@ -541,9 +547,9 @@ fn parse_message(e: &ParseErrorType) -> String {
         other => {
             let text = other.to_string();
             if text.contains("'eval' is disabled") {
-                parse_message(&ParseErrorType::Reserved("eval".into()))
+                parse_message(&ParseErrorType::Reserved("eval".into()), l)
             } else if text.contains("'import' is disabled") {
-                parse_message(&ParseErrorType::Reserved("import".into()))
+                parse_message(&ParseErrorType::Reserved("import".into()), l)
             } else {
                 text
             }
@@ -551,15 +557,16 @@ fn parse_message(e: &ParseErrorType) -> String {
     }
 }
 
-fn compile_error(e: &ParseError) -> ScriptError {
+fn compile_error(e: &ParseError, l: &Limits) -> ScriptError {
     let pos = e.position();
-    ScriptError::Compile { line: pos.line(), column: pos.position(), message: parse_message(e.err_type()) }
+    ScriptError::Compile { line: pos.line(), column: pos.position(), message: parse_message(e.err_type(), l) }
 }
 
 /// The names closest to `name` (edit distance at most 2, or a third of its length).
 fn closest(name: &str, names: &[String]) -> Vec<String> {
     let most = (name.len() / 3).max(2);
-    let mut scored: Vec<(usize, &String)> = names.iter().map(|n| (distance(name, n), n)).filter(|(d, _)| *d <= most && *d > 0).collect();
+    let mut scored: Vec<(usize, &String)> =
+        names.iter().filter(|n| n.len().abs_diff(name.len()) <= most).map(|n| (distance(name, n), n)).filter(|(d, _)| *d <= most && *d > 0).collect();
     scored.sort();
     scored.into_iter().take(3).map(|(_, n)| n.clone()).collect()
 }
@@ -597,7 +604,8 @@ fn register_host(engine: &mut Engine, state: &Arc<State>, limits: &Limits, name:
             }
         }
         let context = lock(&state.control).context.clone();
-        let result = f(&Call { name: &fname, context: &context }, &json);
+        let stopped = || state.controls().is_some();
+        let result = f(&Call { name: &fname, context: &context, stopped: &stopped }, &json);
         // Time spent inside the call counts toward the deadline, and Stop during it ends the run.
         if let Some(why) = state.controls() {
             return Err(state.stop(why));

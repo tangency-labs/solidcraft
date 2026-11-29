@@ -83,3 +83,55 @@ impl HostError {
         HostError::Failed(message.into())
     }
 }
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostError::Failed(m) => f.write_str(m),
+            HostError::Command { command, error } => write!(f, "{command} failed: {error}"),
+            HostError::Refused { kind, message } => write!(f, "refused ({kind}): {message}"),
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// A mistake in a [`crate::Profile`], found when its [`crate::Runtime`] is built: a host bug,
+/// never a script's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileError {
+    /// A limit of 0 (Rhai would read it as "unlimited").
+    LimitZero { name: &'static str },
+    /// A limit above [`crate::CEILING`].
+    LimitAboveCeiling { name: &'static str, value: u64, ceiling: u64 },
+    /// A function name that is not a script identifier.
+    BadName { name: String },
+    /// A function name a script can't call (a Rhai keyword or reserved word) or one of the
+    /// runtime's own.
+    ReservedName { name: String },
+    /// More than [`crate::MAX_HOST_ARITY`] arguments.
+    TooManyArguments { name: String, arity: usize },
+    /// The same name and arity added twice.
+    DuplicateFunction { name: String, arity: usize },
+}
+
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProfileError::LimitZero { name } => write!(f, "the script limit {name} is 0; every limit needs a value of 1 or more"),
+            ProfileError::LimitAboveCeiling { name, value, ceiling } => {
+                write!(f, "the script limit {name} is {value}, above the most the runtime allows ({ceiling})")
+            }
+            ProfileError::BadName { name } => write!(f, "the host function name `{name}` is not a script identifier (letters, digits and _)"),
+            ProfileError::ReservedName { name } => {
+                write!(f, "the host function name `{name}` is a script keyword, a reserved word or the runtime's own")
+            }
+            ProfileError::TooManyArguments { name, arity } => {
+                write!(f, "the host function `{name}` takes {arity} arguments; the most is {} (pass a map instead)", crate::MAX_HOST_ARITY)
+            }
+            ProfileError::DuplicateFunction { name, arity } => write!(f, "the host function `{name}` with {arity} arguments is added twice"),
+        }
+    }
+}
+
+impl std::error::Error for ProfileError {}

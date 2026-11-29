@@ -24,7 +24,7 @@ mod value;
 #[cfg(test)]
 mod tests;
 
-pub use error::{CancelReason, HostError, ScriptError};
+pub use error::{CancelReason, HostError, ProfileError, ScriptError};
 pub use limits::{CEILING, Limit, Limits};
 pub use maths::Maths;
 pub use run::{Compiled, Outcome, Run, Runtime};
@@ -39,6 +39,15 @@ pub struct Call<'a> {
     pub name: &'a str,
     /// The run's context value ([`Run::context`]): generators pass the matched template here.
     pub context: &'a Json,
+    pub(crate) stopped: &'a dyn Fn() -> bool,
+}
+
+impl Call<'_> {
+    /// Whether Stop was pressed or the run's wall time ran out. A host function that can take
+    /// long must ask this as it goes and return early: the runtime can't interrupt it.
+    pub fn stopped(&self) -> bool {
+        (self.stopped)()
+    }
 }
 
 /// One of the caller's functions: JSON arguments in, a JSON result or a [`HostError`] out.
@@ -83,7 +92,38 @@ const RESERVED: &[&str] = &[
     "global",
     "true",
     "false",
+    // Rhai's reserved words: none can name a function a script calls.
+    "var",
+    "static",
+    "shared",
+    "is",
+    "goto",
+    "match",
+    "case",
+    "default",
+    "void",
+    "null",
+    "nil",
+    "public",
+    "protected",
+    "new",
+    "use",
+    "with",
+    "module",
+    "package",
+    "super",
+    "thread",
+    "spawn",
+    "go",
+    "sync",
+    "async",
+    "await",
+    "yield",
+    "as",
 ];
+
+/// The most arguments a host function takes.
+pub const MAX_HOST_ARITY: usize = 16;
 
 /// What a caller's scripts get: limits, maths and the caller's own functions.
 #[derive(Clone)]
@@ -124,24 +164,24 @@ impl Profile {
     }
 
     /// Refuse limits out of range and function names a script can't call or that would replace
-    /// the runtime's own. A host mistake, so a plain message.
-    fn check(&self) -> Result<(), String> {
+    /// the runtime's own.
+    fn check(&self) -> Result<(), ProfileError> {
         self.limits.check()?;
         let mut seen = std::collections::BTreeSet::new();
         for (name, arity, _) in &self.functions {
             let ident = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             if !ident {
-                return Err(format!("the host function name `{name}` is not a script identifier (letters, digits and _)"));
+                return Err(ProfileError::BadName { name: name.clone() });
             }
             if RESERVED.contains(&name.as_str()) {
-                return Err(format!("the host function name `{name}` is the runtime's own"));
+                return Err(ProfileError::ReservedName { name: name.clone() });
             }
-            if *arity > 16 {
-                return Err(format!("the host function `{name}` takes {arity} arguments; the most is 16 (pass a map instead)"));
+            if *arity > MAX_HOST_ARITY {
+                return Err(ProfileError::TooManyArguments { name: name.clone(), arity: *arity });
             }
             if !seen.insert((name.as_str(), *arity)) {
-                return Err(format!("the host function `{name}` with {arity} arguments is added twice"));
+                return Err(ProfileError::DuplicateFunction { name: name.clone(), arity: *arity });
             }
         }
         Ok(())

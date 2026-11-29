@@ -389,7 +389,7 @@ fn script_engine_outside_script(crates: &[Crate]) -> Vec<Violation> {
         .flat_map(|c| {
             c.deps
                 .iter()
-                .filter(|d| !d.workspace && SCRIPT_ENGINES.contains(&d.name.as_str()))
+                .filter(|d| SCRIPT_ENGINES.contains(&d.name.as_str()))
                 .map(|d| Violation::ScriptEngineOutsideScript { krate: c.name.clone(), dep: d.name.clone() })
         })
         .collect()
@@ -934,11 +934,13 @@ mod tests {
         assert!(check(&[c("craft-script", &[("rhai", Normal, false)])]).is_empty());
         for krate in ["solidcraft-engine", "craft-plugin", "solidcraft-ui-egui"] {
             for kind in [Normal, Dev, Build] {
-                let v = check(&[c(krate, &[("rhai", kind, false)])]);
-                assert!(
-                    v.iter().any(|v| matches!(v, Violation::ScriptEngineOutsideScript { krate: k, dep } if k == krate && dep == "rhai")),
-                    "{krate} [{kind:?}]"
-                );
+                for workspace in [false, true] {
+                    let v = check(&[c(krate, &[("rhai", kind, workspace)])]);
+                    assert!(
+                        v.iter().any(|v| matches!(v, Violation::ScriptEngineOutsideScript { krate: k, dep } if k == krate && dep == "rhai")),
+                        "{krate} [{kind:?}]"
+                    );
+                }
             }
         }
         // The script crate is app-agnostic too.

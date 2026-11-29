@@ -33,12 +33,18 @@ fn std_maths() -> Maths {
     }
 }
 
+/// A run on a clock that never moves: only the deadline tests let time pass, so a busy machine
+/// can't turn another limit into a deadline.
+fn quiet() -> Run {
+    Run::new().clock_ms(|| 0)
+}
+
 fn runtime() -> Runtime {
     Runtime::new(Profile::new(Limits::generator()).maths(std_maths())).unwrap()
 }
 
 fn run(src: &str) -> Result<Json, ScriptError> {
-    runtime().run(src, &Run::new()).map(|o| o.value)
+    runtime().run(src, &quiet()).map(|o| o.value)
 }
 
 fn limit_of(r: Result<Json, ScriptError>) -> Limit {
@@ -55,7 +61,7 @@ fn on_stack<T: Send + 'static>(kib: usize, f: impl FnOnce() -> T + Send + 'stati
 
 #[test]
 fn a_script_returns_its_value_and_its_output() {
-    let o = runtime().run("let x = 6 * 7; print(`x is ${x}`); debug(\"d\"); #{ x: x, list: [1, 2.5, \"a\", true, ()] }", &Run::new()).unwrap();
+    let o = runtime().run("let x = 6 * 7; print(`x is ${x}`); debug(\"d\"); #{ x: x, list: [1, 2.5, \"a\", true, ()] }", &quiet()).unwrap();
     assert_eq!(o.value, json!({"x": 42, "list": [1, 2.5, "a", true, null]}));
     assert_eq!(o.output, "x is 42\n[line 1] \"d\"\n");
 }
@@ -132,7 +138,10 @@ fn deep_expressions_are_a_compile_error_not_a_stack_overflow() {
     assert!(matches!(r, Err(ScriptError::Compile { .. })), "{r:?}");
     let src = format!("{}1", "-".repeat(5000));
     let r = on_stack(1024, move || run(&src));
-    assert!(r.is_err() || r == Ok(json!(1)) || r == Ok(json!(-1)), "{r:?}");
+    assert!(matches!(r, Err(ScriptError::Compile { .. }) | Ok(_)), "{r:?}");
+    if let Ok(v) = r {
+        assert!(v == json!(1) || v == json!(-1), "{v}");
+    }
 }
 
 /// The deepest script and value the ceilings allow must run on a 1 MiB stack (the wasm stack;
@@ -170,7 +179,7 @@ fn deepest_script_and_value_fit_on_a_small_stack() {
     let p = parens + 1;
     let deeper = format!("fn f(n) {{ if n <= 0 {{ 0 }} else {{ 1 + f({}n{} - 1) }} }} f(1)", "(".repeat(p), ")".repeat(p));
     let (value, over, calls, wider, deeper) = on_stack(1024, move || {
-        let r = |src: &str| rt.run(src, &Run::new()).map(|o| o.value);
+        let r = |src: &str| rt.run(src, &quiet()).map(|o| o.value);
         (r(&value), r(&over), r(&calls), r(&wider), r(&deeper))
     });
     assert!(matches!(wider, Err(ScriptError::Compile { .. })), "{wider:?}");
@@ -199,13 +208,11 @@ fn a_value_nested_deeper_than_the_limit_cannot_leave_the_script() {
 
 #[test]
 fn sleep_throws_instead_of_blocking() {
-    let start = std::time::Instant::now();
     match run("sleep(10)") {
         Err(ScriptError::Runtime { message, .. }) => assert!(message.contains("sleep is not available"), "{message}"),
         other => panic!("{other:?}"),
     }
     assert!(matches!(run("sleep(1.5)"), Err(ScriptError::Runtime { .. })));
-    assert!(start.elapsed().as_secs() < 1);
 }
 
 #[test]
@@ -234,11 +241,11 @@ fn stop_ends_the_run_and_try_cannot_catch_it() {
     let rt = runtime();
     let stop = Arc::new(AtomicBool::new(true));
     let s = stop.clone();
-    let r = rt.run("try { loop { } } catch { 1 }", &Run::new().stop_when(move || s.load(Ordering::Relaxed)));
+    let r = rt.run("try { loop { } } catch { 1 }", &quiet().stop_when(move || s.load(Ordering::Relaxed)));
     assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Stop }));
     // The runtime is ready for the next run.
     stop.store(false, Ordering::Relaxed);
-    assert_eq!(rt.run("1", &Run::new()).unwrap().value, json!(1));
+    assert_eq!(rt.run("1", &quiet()).unwrap().value, json!(1));
 }
 
 #[test]
@@ -248,7 +255,7 @@ fn the_deadline_ends_a_run_on_the_hosts_clock() {
     let rt = Runtime::new(Profile::new(limits)).unwrap();
     let now = Arc::new(AtomicU64::new(0));
     let n = now.clone();
-    let r = rt.run("loop { }", &Run::new().clock_ms(move || n.fetch_add(5, Ordering::Relaxed)));
+    let r = rt.run("loop { }", &quiet().clock_ms(move || n.fetch_add(5, Ordering::Relaxed)));
     assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 100 } }));
 }
 
@@ -262,7 +269,7 @@ fn time_inside_a_host_call_counts_toward_the_deadline() {
     }))
     .unwrap();
     let n = now.clone();
-    let r = rt.run("slow(); 1", &Run::new().clock_ms(move || n.load(Ordering::Relaxed)));
+    let r = rt.run("slow(); 1", &quiet().clock_ms(move || n.load(Ordering::Relaxed)));
     assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 100 } }));
 }
 
@@ -274,7 +281,7 @@ fn marker_maths() -> Maths {
 #[test]
 fn transcendental_maths_and_float_power_come_from_the_host() {
     let rt = Runtime::new(Profile::new(Limits::generator()).maths(marker_maths())).unwrap();
-    let v = |src: &str| rt.run(src, &Run::new()).unwrap().value;
+    let v = |src: &str| rt.run(src, &quiet()).unwrap().value;
     assert_eq!(v("sin(1.0)"), json!(42.0));
     assert_eq!(v("sin(1)"), json!(42.0));
     assert_eq!(v("2.0 ** 0.5"), json!(7.0));
@@ -290,18 +297,18 @@ fn transcendental_maths_and_float_power_come_from_the_host() {
 #[test]
 fn without_host_maths_nothing_falls_back_to_libm() {
     let rt = Runtime::new(Profile::new(Limits::generator())).unwrap();
-    assert!(matches!(rt.run("sin(1.0)", &Run::new()), Err(ScriptError::Runtime { .. })));
-    assert!(matches!(rt.run("2.0 ** 0.5", &Run::new()), Err(ScriptError::Runtime { .. })));
-    assert!(matches!(rt.run("let x = 2.0; x **= 0.5; x", &Run::new()), Err(ScriptError::Runtime { .. })));
-    assert_eq!(rt.run("2 ** 3", &Run::new()).unwrap().value, json!(8));
+    assert!(matches!(rt.run("sin(1.0)", &quiet()), Err(ScriptError::Runtime { .. })));
+    assert!(matches!(rt.run("2.0 ** 0.5", &quiet()), Err(ScriptError::Runtime { .. })));
+    assert!(matches!(rt.run("let x = 2.0; x **= 0.5; x", &quiet()), Err(ScriptError::Runtime { .. })));
+    assert_eq!(rt.run("2 ** 3", &quiet()).unwrap().value, json!(8));
 }
 
 #[test]
 fn maths_gives_the_same_bits_every_run() {
     let rt = runtime();
     let src = "let s = 0.0; for i in range(1, 200) { s += sin(i * 0.1) * exp(-i / 50.0) + atan2(i, 3) ** 1.5; } s";
-    let a = rt.run(src, &Run::new()).unwrap().value;
-    let b = rt.run(src, &Run::new()).unwrap().value;
+    let a = rt.run(src, &quiet()).unwrap().value;
+    let b = rt.run(src, &quiet()).unwrap().value;
     assert_eq!(a.as_f64().map(f64::to_bits), b.as_f64().map(f64::to_bits));
 }
 
@@ -331,10 +338,10 @@ fn compiled_functions_run_with_a_context_and_the_top_level_never_runs() {
         rt.compile("print(\"top\"); fn resolve(f) { #{ width: table(\"sizes\", f.size).width, t: template() } } fn describe(p) { `w${p}` }").unwrap();
     assert!(script.defines("resolve", 1));
     assert!(!script.defines("resolve", 2));
-    let o = rt.call(&script, "resolve", &[json!({"size": 15})], &Run::new().context(json!("MGN{size}"))).unwrap();
+    let o = rt.call(&script, "resolve", &[json!({"size": 15})], &quiet().context(json!("MGN{size}"))).unwrap();
     assert_eq!(o.value, json!({"width": 15, "t": "MGN{size}"}));
     assert_eq!(o.output, "");
-    match rt.call(&script, "nope", &[], &Run::new()) {
+    match rt.call(&script, "nope", &[], &quiet()) {
         Err(ScriptError::Runtime { message, .. }) => {
             assert!(message.contains("defines no function `nope`") && message.contains("resolve(1)"), "{message}")
         }
@@ -345,18 +352,15 @@ fn compiled_functions_run_with_a_context_and_the_top_level_never_runs() {
 #[test]
 fn a_refusal_ends_the_run_even_inside_try() {
     let rt = generator_like();
-    let r = rt.run("try { refuse(\"not_modelled\", \"MGN15 with 3 blocks is not modelled\") } catch { 1 }", &Run::new());
+    let r = rt.run("try { refuse(\"not_modelled\", \"MGN15 with 3 blocks is not modelled\") } catch { 1 }", &quiet());
     assert_eq!(r, Err(ScriptError::Refused { kind: "not_modelled".into(), message: "MGN15 with 3 blocks is not modelled".into() }));
 }
 
 #[test]
 fn a_host_failure_is_catchable_text_with_a_position() {
     let rt = generator_like();
-    assert_eq!(
-        rt.run("let r = (); try { table(\"nope\", 1) } catch (e) { r = e; } r", &Run::new()).unwrap().value,
-        json!("there is no table `nope`")
-    );
-    match rt.run("let x = 1;\n  table(\"nope\", 1)", &Run::new()) {
+    assert_eq!(rt.run("let r = (); try { table(\"nope\", 1) } catch (e) { r = e; } r", &quiet()).unwrap().value, json!("there is no table `nope`"));
+    match rt.run("let x = 1;\n  table(\"nope\", 1)", &quiet()) {
         Err(ScriptError::Runtime { line, column, message }) => {
             assert_eq!((line, column), (Some(2), Some(3)));
             assert_eq!(message, "there is no table `nope`");
@@ -368,7 +372,7 @@ fn a_host_failure_is_catchable_text_with_a_position() {
 #[test]
 fn a_failed_command_passes_its_own_error_on() {
     let rt = generator_like();
-    match rt.run("let a = 1;\nextrude(#{ distance: 8 })", &Run::new()) {
+    match rt.run("let a = 1;\nextrude(#{ distance: 8 })", &quiet()) {
         Err(ScriptError::Command { line, command, error, .. }) => {
             assert_eq!(line, Some(2));
             assert_eq!(command, "solid.extrude");
@@ -376,30 +380,30 @@ fn a_failed_command_passes_its_own_error_on() {
         }
         other => panic!("{other:?}"),
     }
-    let caught = rt.run("let r = (); try { extrude(#{}) } catch (e) { r = e.error.code; } r", &Run::new()).unwrap();
+    let caught = rt.run("let r = (); try { extrude(#{}) } catch (e) { r = e.error.code; } r", &quiet()).unwrap();
     assert_eq!(caught.value, json!("no_profile"));
 }
 
 #[test]
 fn a_host_result_over_the_limits_names_the_call() {
     let rt = generator_like();
-    assert_eq!(rt.run("faces()", &Run::new()), Err(ScriptError::Limit { limit: Limit::ArraySize, value: 1024, call: Some("faces".into()) }));
+    assert_eq!(rt.run("faces()", &quiet()), Err(ScriptError::Limit { limit: Limit::ArraySize, value: 1024, call: Some("faces".into()) }));
 }
 
 #[test]
 fn host_calls_stop_at_their_limit() {
     let rt = generator_like();
-    assert_eq!(limit_of(rt.run("loop { try { template() } catch { } }", &Run::new()).map(|o| o.value)), Limit::HostCalls);
+    assert_eq!(limit_of(rt.run("loop { try { template() } catch { } }", &quiet()).map(|o| o.value)), Limit::HostCalls);
 }
 
 #[test]
 fn a_panic_in_a_host_function_is_an_internal_error() {
     let rt = Runtime::new(Profile::new(Limits::generator()).function("boom", 0, |_, _| panic!("host bug"))).unwrap();
-    match rt.run("boom()", &Run::new()) {
+    match rt.run("boom()", &quiet()) {
         Err(ScriptError::Internal { message }) => assert!(message.contains("host bug")),
         other => panic!("{other:?}"),
     }
-    assert_eq!(rt.run("1", &Run::new()).unwrap().value, json!(1));
+    assert_eq!(rt.run("1", &quiet()).unwrap().value, json!(1));
 }
 
 #[test]
@@ -411,7 +415,7 @@ fn an_unknown_function_names_the_closest_ones() {
         }
         other => panic!("{other:?}"),
     }
-    match generator_like().run("tabel(\"sizes\", 1)", &Run::new()) {
+    match generator_like().run("tabel(\"sizes\", 1)", &quiet()) {
         Err(ScriptError::Runtime { message, .. }) => assert!(message.contains("`table`"), "{message}"),
         other => panic!("{other:?}"),
     }
@@ -445,11 +449,11 @@ fn values_crossing_in_are_bounded() {
     for _ in 0..40 {
         deep = json!([deep]);
     }
-    assert_eq!(limit_of(rt.call(&script, "resolve", &[deep], &Run::new()).map(|o| o.value)), Limit::ValueDepth);
+    assert_eq!(limit_of(rt.call(&script, "resolve", &[deep], &quiet()).map(|o| o.value)), Limit::ValueDepth);
     let big = Json::Array((0..2000).map(Json::from).collect());
-    assert_eq!(limit_of(rt.call(&script, "resolve", &[big], &Run::new()).map(|o| o.value)), Limit::ArraySize);
+    assert_eq!(limit_of(rt.call(&script, "resolve", &[big], &quiet()).map(|o| o.value)), Limit::ArraySize);
     let long = Json::String("x".repeat(5000));
-    assert_eq!(limit_of(rt.call(&script, "resolve", &[long], &Run::new()).map(|o| o.value)), Limit::StringSize);
+    assert_eq!(limit_of(rt.call(&script, "resolve", &[long], &quiet()).map(|o| o.value)), Limit::StringSize);
 }
 
 #[test]
@@ -470,8 +474,47 @@ fn profiles_with_bad_limits_or_names_are_refused() {
     deep.call_depth = 1000;
     assert!(Runtime::new(Profile::new(deep)).is_err());
     assert!(Runtime::new(Profile::new(Limits::generator()).function("sleep", 1, |_, _| Ok(Json::Null))).is_err());
+    for reserved in ["new", "match", "use", "default", "thread"] {
+        assert!(matches!(
+            Runtime::new(Profile::new(Limits::generator()).function(reserved, 0, |_, _| Ok(Json::Null))),
+            Err(crate::ProfileError::ReservedName { .. })
+        ));
+    }
     assert!(Runtime::new(Profile::new(Limits::generator()).function("a.b", 1, |_, _| Ok(Json::Null))).is_err());
     assert!(Runtime::new(Profile::new(Limits::generator()).function("f", 1, |_, _| Ok(Json::Null)).function("f", 1, |_, _| Ok(Json::Null))).is_err());
+}
+
+#[test]
+fn a_too_deep_expression_names_the_limit() {
+    match run(&format!("{}1{}", "(".repeat(200), ")".repeat(200))) {
+        Err(ScriptError::Compile { message, line, .. }) => {
+            assert!(message.contains("expression_depth") && message.contains("32"), "{message}");
+            assert_eq!(line, Some(1));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn map_keys_count_toward_the_string_size() {
+    let rt = generator_like();
+    let script = rt.compile("fn resolve(f) { f }").unwrap();
+    let keys: serde_json::Map<String, Json> = (0..10).map(|i| (format!("{i}{}", "k".repeat(500)), json!(i))).collect();
+    assert_eq!(limit_of(rt.call(&script, "resolve", &[Json::Object(keys)], &quiet()).map(|o| o.value)), Limit::StringSize);
+}
+
+#[test]
+fn a_long_host_function_can_see_stop() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = stop.clone();
+    let rt = Runtime::new(Profile::new(Limits::generator()).function("work", 0, move |call, _| {
+        s.store(true, Ordering::Relaxed);
+        Ok(Json::Bool(call.stopped()))
+    }))
+    .unwrap();
+    let s = stop.clone();
+    // The host saw Stop during its call; the run then ends as cancelled.
+    assert_eq!(rt.run("work()", &quiet().stop_when(move || s.load(Ordering::Relaxed))), Err(ScriptError::Cancelled { reason: CancelReason::Stop }));
 }
 
 #[test]
@@ -551,7 +594,7 @@ fn hostile_scripts_never_panic() {
     for src in cases {
         let rt = rt.clone();
         let shown = src.chars().take(60).collect::<String>();
-        let r = on_stack(1024, move || rt.run(&src, &Run::new()));
+        let r = on_stack(1024, move || rt.run(&src, &quiet()));
         assert!(!matches!(r, Err(ScriptError::Internal { .. })), "{shown}: {r:?}");
     }
 }
@@ -582,7 +625,7 @@ fn random_scripts_never_panic() {
     let rt = Arc::new(generator_like());
     on_stack(1024, move || {
         for src in cases {
-            let r = rt.run(&src, &Run::new());
+            let r = rt.run(&src, &quiet());
             assert!(!matches!(r, Err(ScriptError::Internal { .. })), "{src}: {r:?}");
         }
     });

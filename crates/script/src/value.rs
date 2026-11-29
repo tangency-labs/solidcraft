@@ -70,6 +70,9 @@ fn to_dynamic_in(v: &Json, limits: &Limits, depth: usize, totals: &mut Totals) -
             let mut out = Map::new();
             for (k, x) in o {
                 totals.strings = totals.strings.saturating_add(k.len());
+                if totals.strings > limits.string_bytes {
+                    return Err(ValueError::Limit(Limit::StringSize, limits.string_bytes as u64));
+                }
                 out.insert(k.as_str().into(), to_dynamic_in(x, limits, depth + 1, totals)?);
             }
             Dynamic::from_map(out)
@@ -128,11 +131,13 @@ fn from_dynamic_in(d: &Dynamic, limits: &Limits, depth: usize) -> Result<Json, V
 /// Whether arrays and maps nest in `d` more than `cap` deep. Recurses at most `cap + 1` deep, so
 /// it is safe on a value of any depth. A shared value another borrow holds is not looked into.
 pub(crate) fn nests_deeper_than(d: &Dynamic, cap: usize) -> bool {
-    if let Ok(a) = d.as_array_ref() {
-        return cap == 0 || a.iter().any(|x| nests_deeper_than(x, cap - 1));
+    // Plain values are skipped on their type tag alone: this runs on every variable read.
+    let nested = |x: &Dynamic| (x.is_array() || x.is_map()) && nests_deeper_than(x, cap.saturating_sub(1));
+    if d.is_array() {
+        return d.as_array_ref().is_ok_and(|a| cap == 0 || a.iter().any(nested));
     }
-    if let Ok(m) = d.as_map_ref() {
-        return cap == 0 || m.values().any(|x| nests_deeper_than(x, cap - 1));
+    if d.is_map() {
+        return d.as_map_ref().is_ok_and(|m| cap == 0 || m.values().any(nested));
     }
     false
 }
