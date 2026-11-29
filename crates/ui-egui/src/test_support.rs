@@ -186,3 +186,19 @@ pub(crate) fn lit_alike_around(h: &Harness, at: egui::Pos2, skip: impl Fn(egui::
         .filter(|p| !skip(*p) && lit(h, *p) == want)
         .collect()
 }
+
+thread_local! {
+    /// How far [`skip_wall_clock`] moved this test's wall clock on.
+    static WALL_CLOCK_SKIPPED_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Move the wall clock ([`crate::now_ms`]) on by `ms` for this test's thread, as a machine so
+/// loaded that `ms` go by between two frames.
+pub(crate) fn skip_wall_clock(ms: f64) {
+    WALL_CLOCK_SKIPPED_MS.with(|s| s.set(s.get() + ms));
+}
+
+/// How far this test's wall clock was moved on ([`crate::now_ms`] adds it).
+pub(crate) fn wall_clock_skipped_ms() -> f64 {
+    WALL_CLOCK_SKIPPED_MS.with(std::cell::Cell::get)
+}
