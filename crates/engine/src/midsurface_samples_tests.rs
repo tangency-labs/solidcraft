@@ -17,7 +17,7 @@ fn reasons(a: &Analysis) -> String {
         match l.reason {
             Reason::NotPlanar => planar += 1,
             Reason::OutOfRange { .. } | Reason::TooThin { .. } | Reason::NoOverlap { .. } | Reason::Steep { .. } => range += 1,
-            Reason::NoFacingFace => none += 1,
+            Reason::NoFacingFace | Reason::Unchecked { .. } => none += 1,
             Reason::Rim { .. } => rim += 1,
         }
     }

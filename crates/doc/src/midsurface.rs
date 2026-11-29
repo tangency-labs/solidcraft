@@ -88,9 +88,9 @@ pub struct Pair {
     /// The thinnest and the thickest the wall is over the area its two faces share (mm): both
     /// `thickness` for a flat or round wall; for a drafted wall, at that area's corners nearest and
     /// farthest from the line the two planes meet in. A curved edge of that area is read as chords
-    /// within 1e-4 × the body's size (its bounding-box diagonal), so on one the two are read within
-    /// that × 2 tan(draft / 2) (under a micrometre for a 40 mm body at 9 degrees). The thickness
-    /// limits take the wall when both lie within them.
+    /// within 1e-4 × the body's size (its bounding-box diagonal), never under 1e-4 mm, so on one
+    /// the two are read within that × 2 tan(draft / 2) (under a micrometre for a 40 mm body at 9
+    /// degrees). The thickness limits take the wall when both lie within them.
     pub thinnest: f64,
     /// See `thinnest`.
     pub thickest: f64,
@@ -162,6 +162,10 @@ pub enum Reason {
     /// overlap, but they are tilted `draft` degrees apart, past [`MAX_DRAFT_DEGREES`]: a taper,
     /// not a drafted wall. `gap` is the wall's thinnest (mm).
     Steep { draft: f64, gap: f64 },
+    /// A planar face tilted toward it (a drafted wall's other side, perhaps) looks back, but what
+    /// the two share could not be computed exactly (`why`): the pair is not proposed, and the
+    /// rest of the body is still analysed.
+    Unchecked { why: String },
     /// Nothing looks back at it.
     NoFacingFace,
     /// The thin end of a wall: it borders the pairs listed (indices into [`Analysis::pairs`]) and
@@ -649,6 +653,9 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
 
     let mut pairs: Vec<Pair> = Vec::new();
     let mut nearest: Vec<Nearest> = vec![Nearest::default(); n];
+    // Why a drafted candidate of each face could not be settled, kept apart from `nearest` (which
+    // `missed` holds while the scan runs).
+    let mut unchecked: Vec<Option<String>> = vec![None; n];
     let mut beyond: Option<f64> = None;
     // Records, for faces `f` and `g`, a face looking back `gap` away that made no pair: tilted
     // `steep` degrees apart, past the largest draft, when that is why.
@@ -692,11 +699,23 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
                 // than a chamfer does.
                 let drafted = drafted_planes(&outward(a), &outward(b)).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
                 if let Some(d) = drafted.filter(|d| d.draft_degrees < STEEP_LOOK_DEGREES) {
-                    match drafted_pair(&look, [f, g], a, b, &d)? {
-                        Drafted::Pair(p) => pairs.push(*p),
-                        Drafted::Missed(gap) => missed(f, g, gap, None),
-                        Drafted::Steep { draft, gap } => missed(f, g, gap, Some(draft)),
-                        Drafted::NoWall => {}
+                    // One candidate the exact test cannot settle (a region boolean refused, say
+                    // past its segment budget on a face with many holes) is recorded against its
+                    // two faces, and the scan goes on: the rest of the body is still analysed.
+                    match drafted_pair(&look, [f, g], a, b, &d) {
+                        Ok(Drafted::Pair(p)) => pairs.push(*p),
+                        Ok(Drafted::Missed(gap)) => missed(f, g, gap, None),
+                        Ok(Drafted::Steep { draft, gap }) => missed(f, g, gap, Some(draft)),
+                        Ok(Drafted::NoWall) => {}
+                        Err(e) => {
+                            for slot in [f, g] {
+                                if let Some(near) = unchecked.get_mut(slot)
+                                    && near.is_none()
+                                {
+                                    *near = Some(e.to_string());
+                                }
+                            }
+                        }
                     }
                 }
                 continue;
@@ -743,13 +762,16 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
         } else if flat.is_none() && round.is_none() {
             Reason::NotPlanar
         } else {
-            // Within the limits but sharing nothing says most; then too steep, too far, too thin.
-            match nearest.get(face).copied().unwrap_or_default() {
-                Nearest { no_overlap: Some(gap), .. } => Reason::NoOverlap { gap },
-                Nearest { steep: Some((draft, gap)), .. } => Reason::Steep { draft, gap },
-                Nearest { too_far: Some(gap), .. } => Reason::OutOfRange { gap },
-                Nearest { too_thin: Some(gap), .. } => Reason::TooThin { gap },
-                Nearest { .. } => Reason::NoFacingFace,
+            // A wall left out for its draft says most (its draft is why), then one that could not be
+            // checked, then within the limits but sharing nothing, then too far, then too thin.
+            let why = unchecked.get(face).cloned().flatten();
+            match (nearest.get(face).copied().unwrap_or_default(), why) {
+                (Nearest { steep: Some((draft, gap)), .. }, _) => Reason::Steep { draft, gap },
+                (_, Some(why)) => Reason::Unchecked { why },
+                (Nearest { no_overlap: Some(gap), .. }, None) => Reason::NoOverlap { gap },
+                (Nearest { too_far: Some(gap), .. }, None) => Reason::OutOfRange { gap },
+                (Nearest { too_thin: Some(gap), .. }, None) => Reason::TooThin { gap },
+                (Nearest { .. }, None) => Reason::NoFacingFace,
             }
         };
         leftovers.push(Leftover { face, reason, held_by });
@@ -1158,7 +1180,9 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let mut notes = Vec::new();
     let outline = boolean(&[filled(&ra)], &[filled(&rb)], BoolOp::Intersect)?;
     if outline.iter().map(Region2::area).sum::<f64>() <= tol * tol {
-        return Ok(Drafted::Missed(least.max(0.0)));
+        // Sharing nothing: a gap without overlap when material lies between them, measured; air
+        // between (no thickness anywhere) is no wall at all.
+        return Ok(if least > tol { Drafted::Missed(least) } else { Drafted::NoWall });
     }
     // The wall's thickness at every corner of what the two share (an arc's points too): linear
     // across the bisector, so its least and greatest are there.
@@ -1187,6 +1211,14 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         return Ok(Drafted::Missed(thickest));
     }
     if d.draft_degrees > MAX_DRAFT_DEGREES {
+        // One wall only when nothing stands between the two faces: two plates apart, one tilted,
+        // have their own faces in between, and air.
+        let biggest = outline.iter().max_by(|x, y| x.area().total_cmp(&y.area()));
+        if let Some(r) = biggest
+            && let Ok(Some(_)) = between(r.interior_point())?
+        {
+            return Ok(Drafted::NoWall);
+        }
         return Ok(Drafted::Steep { draft: d.draft_degrees, gap: thinnest });
     }
     let (holes_a, holes_b) = (openings(&ra), openings(&rb));
@@ -1717,6 +1749,9 @@ pub fn completeness(analysis: &Analysis, built: &[Pair]) -> Completeness {
                 f,
                 format!("its facing face leans past the largest draft a wall pairs across ({draft:.1} degrees, more than {MAX_DRAFT_DEGREES})"),
             )),
+            Some(Reason::Unchecked { why }) => c
+                .reported
+                .push((f, format!("a face tilted toward it could not be checked as a drafted wall (the exact overlap failed: {why}): not covered"))),
             Some(Reason::NoFacingFace) => c.reported.push((f, "nothing faces it across material".to_string())),
             None => c.reported.push((f, "not analysed".to_string())),
         }
@@ -3288,5 +3323,77 @@ mod tests {
         assert_eq!(drafted.len(), 1, "{a:?}");
         assert_eq!(drafted[0].confidence, Confidence::Review, "{:?}", drafted[0]);
         assert!(drafted[0].notes.iter().any(|n| n.starts_with("blocked") || n.starts_with("stepped")), "{:?}", drafted[0]);
+    }
+
+    #[test]
+    fn drafted_faces_across_air_that_share_nothing_are_no_wall() {
+        // A right block whose top y = 0 (facing up) runs x = 0 to 400, and a left block whose
+        // underside, drafted 3 degrees (y = 2 + x tan 3), runs x = -390 to -1 over air: the two face
+        // each other across air and share nothing. Joined by a spine and a base so the part is one
+        // solid. With a thinnest of 1 they are no wall, not a wall too thin.
+        let t = 3.0_f64.to_radians().tan();
+        let y = |x: f64| 2.0 + x * t;
+        let pts = [
+            Vec2::new(-400.0, -40.0),
+            Vec2::new(400.0, -40.0),
+            Vec2::new(400.0, 0.0),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.0, -30.0),
+            Vec2::new(-390.0, -30.0),
+            Vec2::new(-390.0, y(-390.0)),
+            Vec2::new(-1.0, y(-1.0)),
+            Vec2::new(-1.0, 40.0),
+            Vec2::new(-400.0, 40.0),
+        ];
+        let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
+        // Each face also has a partner past the limit, whose `out_of_range` would mask a wrong
+        // `too_thin`: the pair itself is asked.
+        let o = Options { min_thickness: 1.0, ..opts(5.0) };
+        let q = Query::new(body.record());
+        let tol = slack_of(&body, &o);
+        let look = Look { body: &body, q: &q, opts: &o, tol, samples: &[] };
+        let faces = [face_at(&body, [200.0, 0.0, 20.0]).unwrap(), face_at(&body, [-200.0, y(-200.0), 20.0]).unwrap()];
+        let flat = |f: usize| {
+            let (plane, out) = planar_face(&body, &q, f, tol).unwrap();
+            Flat { plane, out, region: face_region(&body, &q, &plane, out, f, tol).unwrap() }
+        };
+        let (fa, fb) = (flat(faces[0]), flat(faces[1]));
+        let d = drafted_planes(&outward(&fa), &outward(&fb)).unwrap().unwrap();
+        assert!(matches!(drafted_pair(&look, faces, &fa, &fb, &d), Ok(Drafted::NoWall)));
+    }
+
+    #[test]
+    fn two_plates_apart_one_tilted_past_the_draft_are_not_one_steep_wall() {
+        // A plate 40 x 40 x 1 on the floor, and a plate 1 thick above it tilted 15 degrees (its
+        // underside z = 3 + x tan 15), air between. The floor plate's underside and the tilted
+        // plate's top lean 15 degrees apart within the limits (2 to 20), but the plates' own faces
+        // and the air lie between them: not one steep wall. Each plate is 1 thick, under the
+        // thinnest asked for.
+        let (t, c) = (15.0_f64.to_radians().tan(), 15.0_f64.to_radians().cos());
+        let low = |x: f64| 3.0 + x * t;
+        let high = |x: f64| low(x) + 1.0 / c;
+        // Plane::XZ reads (u, v) as (x, -z) and extrudes along +y.
+        let profile =
+            Loop2::polygon(&[Vec2::new(0.0, -low(0.0)), Vec2::new(0.0, -high(0.0)), Vec2::new(40.0, -high(40.0)), Vec2::new(40.0, -low(40.0))]).ccw();
+        let tilted = extrude(&Plane::XZ, &[Region2 { outer: profile, holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
+        let body = union(&cuboid([0.0, 0.0, 0.0], [40.0, 40.0, 1.0]), &tilted);
+        let a = analyze(&body, &Options { min_thickness: 2.0, ..opts(20.0) }).unwrap();
+        let steep: Vec<&Leftover> = a.leftovers.iter().filter(|l| matches!(l.reason, Reason::Steep { .. })).collect();
+        assert!(steep.is_empty(), "{steep:?}");
+        let floor_underside = face_at(&body, [20.0, 20.0, 0.0]).unwrap();
+        let reason = a.leftovers.iter().find(|l| l.face == floor_underside).map(|l| l.reason.clone());
+        assert!(matches!(reason, Some(Reason::TooThin { .. })), "{reason:?}");
+    }
+
+    #[test]
+    fn a_steep_partner_is_said_before_a_partner_that_shares_nothing() {
+        // The 15 degree wedge (2 to 7.4 thick), and apart from it a block whose top y = 3 faces its
+        // bottom y = 0 across material, 3 away, but sharing nothing (x = 30 to 40 against 0 to 20).
+        // The bottom face is left out for its draft, and says so.
+        let body = union(&wedge(20.0, 15.0), &cuboid([30.0, -5.0, 0.0], [40.0, 3.0, 40.0]));
+        let a = analyze(&body, &opts(10.0)).unwrap();
+        let bottom = face_at(&body, [10.0, 0.0, 20.0]).unwrap();
+        let reason = a.leftovers.iter().find(|l| l.face == bottom).map(|l| l.reason.clone());
+        assert!(matches!(reason, Some(Reason::Steep { draft, .. }) if (draft - 15.0).abs() < 1e-9), "{reason:?}");
     }
 }

@@ -118,13 +118,18 @@ pub fn drafted_planes(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<Draft
 /// both.
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::Error::Status`]) of a plane or point that is not finite, a
-/// normal of zero length, too many points, or planes that are not drafted.
+/// [`crate::Error::Argument`] for more points than the kernel takes, checked before they are
+/// converted; the kernel's refusal ([`crate::Error::Status`]) of a plane or point that is not
+/// finite, a normal of zero length, or planes that are not drafted.
 pub fn drafted_thickness(
     a: &OutwardPlane,
     b: &OutwardPlane,
     points: &[[f64; 3]],
 ) -> Result<Vec<f64>> {
+    // Refused before the conversion: a batch past the kernel's limit is not copied first.
+    if points.len() > solidcore::surface::mid_sheet::MAX_POINTS {
+        return Err(crate::Error::Argument);
+    }
     let points: Vec<Vec3> = points.iter().copied().map(vec).collect();
     run("face_pair::drafted_thickness", |k| {
         kernel_drafted_thickness(k, &plane(a), &plane(b), &points)
@@ -364,6 +369,12 @@ mod tests {
         let t = drafted_thickness(&top, &bottom, &[[0.0, 0.0, 1.0]]).unwrap();
         assert!(t[0] > 1.99 && t[0] < 2.01, "{t:?}");
         assert!(drafted_thickness(&top, &bottom, &[[f64::NAN, 0.0, 0.0]]).is_err());
+        // Past the kernel's limit, refused before the batch is converted.
+        let over = vec![[0.0, 0.0, 1.0]; solidcore::surface::mid_sheet::MAX_POINTS + 1];
+        assert_eq!(
+            drafted_thickness(&top, &bottom, &over),
+            Err(crate::Error::Argument)
+        );
         // Parallel: no draft, and no thickness to read.
         let flat_top = at([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
         assert_eq!(drafted_planes(&flat_top, &bottom).unwrap(), None);

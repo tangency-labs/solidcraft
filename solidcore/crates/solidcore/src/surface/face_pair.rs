@@ -159,9 +159,17 @@ pub fn drafted_planes(
     let m = (ua - ub).unitize()?;
     let x = cross.unitize()?;
     let y = m.cross(x);
-    // The bisector `da = db`: `p . (ua - ub) = pa . ua - pb . ub`, offset `c` along `m`.
-    let offset = (a.point.dot(ua) - b.point.dot(ub)) / (ua - ub).length();
-    let point = a.point - (m * (a.point.dot(m) - offset));
+    // The bisector `da = db` is `p . (ua - ub) = pa . ua - pb . ub`. Its point nearest `pa`,
+    // `pa + t m`, has `t |ua - ub| = (pa - pb) . ub`: read from `pa`, so neither point's distance
+    // from the origin enters (two planes far out with one point give that point).
+    let along = a.point.distance_along(b.point, ub) / (ua - ub).length();
+    let point = a.point + (m * along);
+    if !finite(point) {
+        return Err(SolidError::InvalidInput {
+            operation: DRAFT_OP,
+            reason: "the bisector's point is past the representable range",
+        });
+    }
     let draft = det::atan2(sine, -ua.dot(ub));
     Ok(Some(DraftedPlanes {
         draft,
@@ -229,10 +237,14 @@ pub fn inset(plane: &OutwardPlane, by: f64) -> Result<OutwardPlane> {
         });
     }
     let n = plane.outward.unitize()?;
-    Ok(OutwardPlane {
-        point: plane.point - (n * by),
-        outward: n,
-    })
+    let point = plane.point - (n * by);
+    if !finite(point) {
+        return Err(SolidError::InvalidInput {
+            operation: "surface::face_pair::inset",
+            reason: "the moved plane's point is past the representable range",
+        });
+    }
+    Ok(OutwardPlane { point, outward: n })
 }
 
 #[cfg(test)]
@@ -462,6 +474,24 @@ mod tests {
         assert!((p.outward - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-12);
         assert!(inset(&plane([0.0; 3], [0.0; 3]), 1.0).is_err());
         assert!(inset(&plane([0.0; 3], [0.0, 0.0, 1.0]), f64::NAN).is_err());
+    }
+
+    #[test]
+    fn planes_far_from_the_origin_keep_their_bisector_and_overflow_is_refused() {
+        let k = kernel();
+        // Both planes through (0, 0, 1e308), the second tilted 3 degrees: the shared point is on
+        // the bisector, read relative to it, with no overflow.
+        let t = 3.0_f64.to_radians();
+        let far = [0.0, 0.0, 1e308];
+        let a = plane(far, [0.0, 0.0, 1.0]);
+        let b = plane(far, [det::sin(t), 0.0, -det::cos(t)]);
+        let d = drafted_planes(&k, &a, &b).unwrap().unwrap();
+        assert_eq!(d.bisector.point, Vec3::new(0.0, 0.0, 1e308), "{d:?}");
+        // An inset that would carry a plane past the representable range is refused; a finite
+        // one either way is not.
+        let top = plane([0.0, 0.0, 1e308], [0.0, 0.0, 1.0]);
+        assert!(inset(&top, -1e308).is_err());
+        assert!(inset(&top, 1e300).is_ok() && inset(&top, -1e300).is_ok());
     }
 
     #[test]

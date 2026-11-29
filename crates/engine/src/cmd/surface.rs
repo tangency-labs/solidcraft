@@ -828,6 +828,7 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                     mid::Reason::TooThin { gap } => ("too_thin", Some(*gap), Vec::new()),
                     mid::Reason::NoOverlap { gap } => ("no_overlap", Some(*gap), Vec::new()),
                     mid::Reason::Steep { gap, .. } => ("too_steep", Some(*gap), Vec::new()),
+                    mid::Reason::Unchecked { .. } => ("unchecked", None, Vec::new()),
                     mid::Reason::NoFacingFace => ("no_facing_face", None, Vec::new()),
                 };
                 let draft = match &l.reason {

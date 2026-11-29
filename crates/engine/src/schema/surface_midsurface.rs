@@ -130,8 +130,9 @@ pub struct MidsurfacePair {
     /// give its range.
     pub thickness: f64,
     /// The wall's thinnest over the area its two faces share, mm: `thickness` for a flat or round
-    /// wall. Where that area has a curved edge it is read on chords, within 1e-4 × the body's size
-    /// (its bounding-box diagonal, mm) × 2 tan(draft / 2): under a micrometre for most parts. The
+    /// wall. Where that area has a curved edge it is read on chords, within s × 2 tan(draft / 2),
+    /// where s is 1e-4 × the body's size (its bounding-box diagonal, mm) but never under 1e-4 mm:
+    /// under a micrometre for most parts. The
     /// thickness limits take a pair when its thinnest and thickest both lie within them.
     pub thinnest: f64,
     /// The wall's thickest over the area its two faces share, mm: `thickness` for a flat or round
@@ -168,8 +169,10 @@ pub struct MidsurfaceLeftover {
     /// looks back nearer than `min_thickness`), `no_overlap` (a face looks back within the limits
     /// but the two do not overlap), `too_steep` (a planar face looks back across material within
     /// the limits, but the two lean `draft` degrees apart, past the 10 degrees a drafted wall may
-    /// have), or `no_facing_face` (also for two planar faces leaning 45 degrees or more apart: a
-    /// chamfer or a slope is not looked at as a wall).
+    /// have), `unchecked` (a planar face tilted toward it looks back, but what the two share could
+    /// not be computed exactly, so the pair is not proposed; the completeness entry says why), or
+    /// `no_facing_face` (also for two planar faces leaning 45 degrees or more apart: a chamfer or
+    /// a slope is not looked at as a wall).
     pub reason: String,
     /// For `out_of_range`, `too_thin` and `no_overlap`: how far away the facing face is, mm. When
     /// the two are drafted (tilted apart), measured across the wall between them: for
