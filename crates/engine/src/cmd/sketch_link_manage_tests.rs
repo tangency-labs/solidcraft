@@ -1287,8 +1287,10 @@ fn a_frozen_projection_after_its_hole_is_resized_is_stale_and_reprojects_cleanly
     // evaluated sketch without opening it, so the sketch is never entered and nothing but the
     // parameter change can move the frozen projection's baseline.
     assert_eq!(run(&mut s, "sketch.inspect", json!({"sketch":sketch}))["dof"], 0);
-    run(&mut s, "parameters.change", json!({"name":"r","expression":"8 mm"}));
-    // The rim of the face is now 16 mm across: the frozen projection is stale, by that curve alone.
+    // 6 mm keeps the hole's change within what a re-read of the face's loops tells apart (a loop
+    // growing by 10 % of the face or more reads as ambiguous and the link as lost).
+    run(&mut s, "parameters.change", json!({"name":"r","expression":"6 mm"}));
+    // The rim of the face is now 12 mm across: the frozen projection is stale, by that curve alone.
     let e = reference(&mut s, sketch, &face);
     assert_eq!(e["status"], "frozen", "{e}");
     assert_eq!(e["stale"], true, "{e}");
@@ -1307,14 +1309,14 @@ fn a_frozen_projection_after_its_hole_is_resized_is_stale_and_reprojects_cleanly
     // link is still frozen and no longer stale.
     let (now, radius) = stored_rim(&s, sketch, &face);
     assert_eq!(now, rim);
-    assert!((radius - 8.0).abs() < 1e-6, "the curve matches the new edge: {radius}");
+    assert!((radius - 6.0).abs() < 1e-6, "the curve matches the new edge: {radius}");
     assert_eq!(stored_line_ids(&s, sketch, &face), lines, "the healthy curves keep their ids");
     assert_eq!(s.doc.sketch(sketch).unwrap().constraints.len(), constraints);
     assert_eq!(run(&mut s, "sketch.inspect", json!({"sketch":sketch}))["dof"], 0);
     let state = s.model.state();
     let evaluated = &state.sketch(sketch).unwrap().sketch;
     let CurveKind::Circle { r, .. } = evaluated.curves[evaluated.curve_index(&own).unwrap()].kind else { panic!("own circle") };
-    assert!((r - 8.0).abs() < 1e-6, "the circle held equal to the rim follows it: {r}");
+    assert!((r - 6.0).abs() < 1e-6, "the circle held equal to the rim follows it: {r}");
     let e = reference(&mut s, sketch, &face);
     assert_eq!((&e["status"], &e["stale"], &e["frozen"]), (&json!("frozen"), &json!(false), &json!(true)), "{e}");
     assert!(strings(&e["stale_curves"]).is_empty(), "{e}");
