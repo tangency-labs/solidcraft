@@ -2253,7 +2253,11 @@ fn join_through_tangent_points(
 /// # Errors
 ///
 /// Those of the knot and control-point queries and of the removal.
-fn remove_joint_copies(curve: &mut BSplineCurve, at: f64, most: usize) -> Result<(usize, f64)> {
+pub(crate) fn remove_joint_copies(
+    curve: &mut BSplineCurve,
+    at: f64,
+    most: usize,
+) -> Result<(usize, f64)> {
     let (knots, multiplicities) = curve.knots(None)?;
     let Some(times) = knots
         .iter()
