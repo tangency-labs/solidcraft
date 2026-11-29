@@ -174,10 +174,12 @@ A sector whose faces coincide is the coincident case of §5.
 
 ### 4.3 Away from the edges: a ray
 
-`classify_remaining` (`merge/p4.rs`) takes a point on an edge of the face (at 0.45678 of the first
-edge's interval for A's faces, 0.456789 of each edge's in turn for B's) and classifies it against the
-other body with `p1::classify_point_editing_disabled`, which is
-`BrepQuery::point_3d_classify` (`query/brep.rs`) without the boundary solve:
+`classify_remaining` (`merge/p4.rs`) takes a point on an edge of the face (at 0.45678 of each edge's
+interval in turn for A's faces, 0.456789 for B's) and classifies it against the other body with
+`p1::classify_point_editing_disabled`, which is `BrepQuery::point_3d_classify` (`query/brep.rs`):
+- the boundary solve runs first: a point on a vertex, edge or face of the other body classifies to
+  that entity, which is no region, and the next edge is tried (#6472). A face set none of whose edge
+  points finds a region gets no class and is kept, as upstream;
 - a body with one region answers without a ray;
 - otherwise a ray is fired along +x, then −x, then ±y, then ±z, until one finds a region
   (`CLASSIFY_RAYS`). `bp2::ray_fire_with_bbox_and_solver` (`topology/brep/p2.rs`) solves the ray
