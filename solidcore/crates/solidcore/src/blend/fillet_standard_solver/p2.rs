@@ -599,6 +599,61 @@ fn within_closed_turn(domain: Extent1d, closed: Extent1d, wraps: bool) -> (Exten
     (domain.intersect(&closed).unwrap_or(domain), false)
 }
 
+/// The first guess of `pnt`'s foot on an edge support (an offset over a base that is singular
+/// across the fan): the pipe's point nearest `pnt` along the edge, at the middle of the fan.
+/// `None` for any other surface, or where the pipe's drop fails.
+fn edge_support_guess(k: &Kernel, base: &Surface, pnt: Point3) -> Result<Option<Point2>> {
+    const SINGULAR_PARTIAL_RATIO: f64 = 10000.0;
+    let crate::surface::surface::SurfaceKind::OffsetSurface(off) = base.kind() else {
+        return Ok(None);
+    };
+    let domain = base.natural_uv_domain_with_nurb(k)?;
+    let mid = Point2::new(
+        0.5 * (domain.min().x + domain.max().x),
+        0.5 * (domain.min().y + domain.max().y),
+    );
+    let flags = EvaluateFlags {
+        u_side: Side::Left,
+        v_side: Side::Left,
+        only_upper_half: true,
+        non_zero_tangents: true,
+    };
+    let mat = base.evaluate(k, mid, 1, 1, flags)?;
+    let du = mat
+        .get(1)
+        .and_then(|r| r.first())
+        .copied()
+        .ok_or_else(|| defect(OP_CR_INIT, FIRST_PARTIALS))?;
+    let dv = mat
+        .first()
+        .and_then(|r| r.get(1))
+        .copied()
+        .ok_or_else(|| defect(OP_CR_INIT, FIRST_PARTIALS))?;
+    // The fan runs along the parameter whose partial vanishes against the other's.
+    let fan_is_v = du.max_dimension() > SINGULAR_PARTIAL_RATIO * dv.max_dimension();
+    let fan_is_u = dv.max_dimension() > SINGULAR_PARTIAL_RATIO * du.max_dimension();
+    if !(fan_is_v || fan_is_u) {
+        return Ok(None);
+    }
+    let pipe = off.base_surface();
+    let dropped = pipe.drop_point::<crate::surface::surface::p4::NoObject>(
+        k,
+        pnt,
+        &domain,
+        &crate::surface::surface::p5::DropPointOptions::default(),
+    )?;
+    if !dropped.success {
+        return Ok(None);
+    }
+    let mut g = dropped.result_uv;
+    if fan_is_v {
+        g.y = mid.y;
+    } else {
+        g.x = mid.x;
+    }
+    Ok(Some(g))
+}
+
 /// [`constant_radius_load_initial_values`] inside the temporary change.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
@@ -770,24 +825,30 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
             }
         }
 
-        // If we didn't get a good enough uv on surface2, try a global solve
+        // If we didn't get a good enough uv on surface2, take an edge support's guess, else
+        // try a global solve (the closed pipe's seam gives it two feet).
         if !found_uv {
-            let sols = surface_global_point_solve(
-                k,
-                base2,
-                face_owner(brep.as_deref_mut(), base2_id),
-                &base2.natural_uv_domain_with_nurb(k)?,
-                pnt,
-                EFF_ZERO_SQ,
-            )?;
-            let [s] = *sols.as_slice() else {
-                return Err(SolidError::blend_trace(
-                    OP,
-                    TraceFailure::NoSingleSurfaceFoot { count: sols.len() },
-                ));
-            };
-            srf2_guess_uv.x = s.x;
-            srf2_guess_uv.y = s.y;
+            if let Some(g) = edge_support_guess(k, base2, pnt)? {
+                srf2_guess_uv.x = g.x;
+                srf2_guess_uv.y = g.y;
+            } else {
+                let sols = surface_global_point_solve(
+                    k,
+                    base2,
+                    face_owner(brep.as_deref_mut(), base2_id),
+                    &base2.natural_uv_domain_with_nurb(k)?,
+                    pnt,
+                    EFF_ZERO_SQ,
+                )?;
+                let [s] = *sols.as_slice() else {
+                    return Err(SolidError::blend_trace(
+                        OP,
+                        TraceFailure::NoSingleSurfaceFoot { count: sols.len() },
+                    ));
+                };
+                srf2_guess_uv.x = s.x;
+                srf2_guess_uv.y = s.y;
+            }
         }
 
         // Before we add the rGuessT values, drop point to other offset surface
@@ -4719,5 +4780,66 @@ mod tests {
         let before = same.copy();
         scale_to_joint(&a, &mut same).expect("scale");
         assert_eq!(same.control_points().ok(), before.control_points().ok());
+    }
+
+    /// An edge support's closed pipe has two feet at its seam (the edge's vertex azimuth); the
+    /// first guess is the edge point at the fan's middle, also off the seam.
+    #[test]
+    fn an_edge_support_s_foot_guess_is_on_the_edge_at_the_fan_s_middle() {
+        use crate::blend::edge_support::edge_support;
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(p(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical_circle(&k, &frame, 7.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = Extent1d::from_min_max(0.0, 360.0);
+        let e = edge_support(&k, &curve, ivl, [Vec3::Z, Vec3::X], 0.0, 10.0)
+            .unwrap()
+            .unwrap();
+        let base = &e.surface;
+        let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
+        let mid_v = 0.5 * (domain.min().y + domain.max().y);
+
+        let seam = p(5.5, 0.0, 10.0);
+        let feet = surface_global_point_solve(&k, base, None, &domain, seam, EFF_ZERO_SQ).unwrap();
+        assert_eq!(feet.len(), 2);
+        for foot in &feet {
+            let on_edge = base.evaluate_point(&k, *foot).unwrap();
+            assert!((on_edge - p(7.0, 0.0, 10.0)).length() < 1e-12);
+        }
+        assert!(((feet[0].x - feet[1].x).abs() - 1.0).abs() < 1e-12);
+        let seam_guess = edge_support_guess(&k, base, seam).unwrap().unwrap();
+        let on_seam = base.evaluate_point(&k, seam_guess).unwrap();
+        assert!((on_seam - p(7.0, 0.0, 10.0)).length() < 1e-12);
+        assert_eq!(seam_guess.y, mid_v);
+
+        let pnt = p(-5.5, 0.0, 10.0);
+        let g = edge_support_guess(&k, base, pnt).unwrap().unwrap();
+        let on_edge = base.evaluate_point(&k, g).unwrap();
+        assert!((on_edge - p(-7.0, 0.0, 10.0)).length() < 1e-12);
+        assert_eq!(g.y, mid_v);
+        let pipe: Surface = crate::surface::offset_surface::OffsetSurface::new(
+            &k,
+            e.offset,
+            base.clone_for_evaluation().unwrap(),
+            false,
+            SS_UNKNOWN,
+        )
+        .unwrap()
+        .into();
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let off_pt = pipe.evaluate_point(&k, g).unwrap();
+        assert!((off_pt - p(-7.0 - 10.0 * c, 0.0, 10.0 + 10.0 * c)).length() < 1e-12);
+    }
+
+    /// A plane has no edge support guess: the guess is only for an offset over a singular base.
+    #[test]
+    fn a_face_has_no_edge_support_guess() {
+        let k = Kernel::default();
+        let g = edge_support_guess(&k, &plane(Vec3::Y), p(0.5, 0.5, 2.0)).unwrap();
+        assert!(g.is_none());
     }
 }
