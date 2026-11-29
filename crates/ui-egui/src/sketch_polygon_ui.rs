@@ -9,7 +9,6 @@ use solidcraft_engine::{
     sketch::{PolygonMode, Shape, SketchPolygon},
 };
 use solidcraft_theme::Tokens;
-use solidcraft_ui_text::tr;
 
 use crate::{
     SolveApp,
@@ -50,7 +49,7 @@ impl Settings {
         let limits = ui_kit::Count { min: SketchPolygon::MIN_SIDES as i64, max: SketchPolygon::MAX_SIDES as i64, eval: &eval };
         let sides = ui_kit::count_row(ui, SIDES, &mut self.sides, &limits);
         let rotation = if placement {
-            ui_kit::hint_row(ui, ROTATION, &mut self.rotation, tr("sketch.polygon.rotation_from_pointer"))
+            ui_kit::hint_row(ui, ROTATION, &mut self.rotation, crate::tr!("sketch.polygon.rotation_from_pointer"))
         } else {
             ui_kit::expr_row(ui, ROTATION, &mut self.rotation)
         };
@@ -58,7 +57,7 @@ impl Settings {
     }
 
     pub(crate) fn sides(&self, doc: &Document) -> Result<usize, String> {
-        doc.eval(&self.sides, ValueKind::Unitless).ok().and_then(side_count).ok_or_else(|| tr("sketch.polygon.invalid_sides").to_owned())
+        doc.eval(&self.sides, ValueKind::Unitless).ok().and_then(side_count).ok_or_else(|| crate::tr!("sketch.polygon.invalid_sides").to_owned())
     }
 
     pub(crate) fn rotation(&self, doc: &Document) -> Result<Option<f64>, String> {
@@ -69,7 +68,7 @@ impl Settings {
             .ok()
             .filter(|a| a.is_finite())
             .map(Some)
-            .ok_or_else(|| tr("sketch.polygon.invalid_rotation").to_owned())
+            .ok_or_else(|| crate::tr!("sketch.polygon.invalid_rotation").to_owned())
     }
 }
 
@@ -90,22 +89,22 @@ impl Editor {
     pub(crate) fn rows(&mut self, ui: &mut egui::Ui, doc: &Document) -> bool {
         ui_kit::choice_row(ui, "sketch.polygon.mode", "polygon_mode", &mut self.mode, &MODES.map(|(_, label)| label));
         let enter = self.settings.rows(ui, doc, false);
-        ui_kit::text(ui, tr("sketch.polygon.edit_warning"), ui_kit::Text::Note("polygon_edit_warning"));
+        ui_kit::text(ui, crate::tr!("sketch.polygon.edit_warning"), ui_kit::Text::Note("polygon_edit_warning"));
         enter
     }
 
     pub(crate) fn params(&self, app: &SolveApp) -> Result<Value, String> {
         if app.session.active_sketch != Some(self.sketch) {
-            return Err(tr("sketch.polygon.open_sketch").to_owned());
+            return Err(crate::tr!("sketch.polygon.open_sketch").to_owned());
         }
         let doc = &app.session.doc;
         let sides = self.settings.sides(doc)?;
         let rotation = if self.settings.rotation == rotation_text(self.rotation) {
             self.rotation
         } else {
-            self.settings.rotation(doc)?.ok_or_else(|| tr("sketch.polygon.invalid_rotation").to_owned())?
+            self.settings.rotation(doc)?.ok_or_else(|| crate::tr!("sketch.polygon.invalid_rotation").to_owned())?
         };
-        let (mode, _) = MODES.get(self.mode).ok_or_else(|| tr("sketch.polygon.invalid_mode").to_owned())?;
+        let (mode, _) = MODES.get(self.mode).ok_or_else(|| crate::tr!("sketch.polygon.invalid_mode").to_owned())?;
         Ok(json!({"polygon": self.id, "sides": sides, "mode": mode, "rotation": rotation}))
     }
 }

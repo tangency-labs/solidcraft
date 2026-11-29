@@ -1024,7 +1024,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             }
         }
         "sketch.polygon.inscribed" | "sketch.polygon.circumscribed" | "sketch.polygon.edge" => {
-            let [(first, _), (second, _)] = p.as_slice() else { return Err(solidcraft_ui_text::tr("sketch.polygon.need_two_points").into()) };
+            let [(first, _), (second, _)] = p.as_slice() else { return Err(crate::tr!("sketch.polygon.need_two_points").into()) };
             let sides = polygon_sides(app, t)?;
             match polygon_placement(app, t, *first, *second, sides)? {
                 PolygonPlacement::Edge { start, end } => json!({"p0": [start.x, start.y], "p1": [end.x, end.y], "sides": sides}),
@@ -1700,7 +1700,7 @@ pub(crate) fn preview_circumcentre(a: Vec2, b: Vec2, c: Vec2) -> Option<Vec2> {
 
 pub(crate) fn polygon_sides(app: &SolveApp, t: &Tool) -> Result<usize, String> {
     match crate::sketch_dims::locked_value(app, t, "Sides") {
-        Some(sides) => crate::sketch_polygon_ui::side_count(sides).ok_or_else(|| solidcraft_ui_text::tr("sketch.polygon.invalid_sides").to_owned()),
+        Some(sides) => crate::sketch_polygon_ui::side_count(sides).ok_or_else(|| crate::tr!("sketch.polygon.invalid_sides").to_owned()),
         None => t.polygon_settings.sides(&app.session.doc),
     }
 }

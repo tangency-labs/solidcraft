@@ -737,7 +737,7 @@ pub fn validate(app: &SolveApp, t: &Tool) -> Result<(), String> {
             "Sweep" if value.abs() > 1e-9 && value.abs() < std::f64::consts::TAU - 1e-9 => {}
             "Sweep" => return Err("Sweep must lie strictly between -360 and 360 degrees, and cannot be zero".into()),
             "Sides" if crate::sketch_polygon_ui::side_count(value).is_some() => {}
-            "Sides" => return Err(solidcraft_ui_text::tr("sketch.polygon.invalid_sides").into()),
+            "Sides" => return Err(crate::tr!("sketch.polygon.invalid_sides").into()),
             "Rho" if value > 1e-6 && value < 1.0 - 1e-6 => {}
             "Rho" => return Err("Rho must lie strictly between 0 and 1 (below 0.5 an ellipse, 0.5 a parabola, above 0.5 a hyperbola)".into()),
             _ if value > 1e-9 => {}
