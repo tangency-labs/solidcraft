@@ -1286,12 +1286,21 @@ fn show_delete(app: &mut SolveApp, ctx: &egui::Context) {
         match app.run(command, params) {
             // The drawing's panels and drafts go with it once it is gone. A delete the engine
             // refuses (a sheet sketch started meanwhile) leaves them as they were.
-            Ok(_) if row == MenuRow::Drawing => match beside {
-                Some(id) => open_drawing(app, id),
-                None => {
-                    close_panel(app);
+            Ok(_) if row == MenuRow::Drawing => {
+                // The delete has already closed the drawing's Sheet view (`sheet_views::drop_deleted`),
+                // and the focus moved on: to another drawing's Sheet view, which opens that drawing,
+                // or with none left to a Model view, which leaves Drawing. So the panels close here
+                // whatever opened, and with no drawing left Drawing comes back on the page that makes one.
+                close_panel(app);
+                match beside {
+                    Some(id) => open_drawing(app, id),
+                    None => {
+                        if let Err(error) = crate::workspace::enter(app, "drawing") {
+                            app.set_status(error, true);
+                        }
+                    }
                 }
-            },
+            }
             Ok(_) => {}
             Err(error) => app.set_status(error, true),
         }
@@ -2835,13 +2844,14 @@ mod tests {
         assert!(!h.app.drawing_workspace.settings_open, "the drawing's panels close with it");
         assert!(crate::scenario::handle_at("drawing:first:standard").is_some(), "the page that starts a drawing shows");
 
-        // With no drawing open, Drawing's own undo does nothing; the model's is Design's.
-        enter(&mut h.app, false).unwrap();
+        // With no drawing open, Drawing's own undo does nothing; the model's is Design's, entered
+        // as the workspace menu does.
+        crate::workspace::enter(&mut h.app, "design").unwrap();
         h.frames(2);
         h.step(&json!({"key":"Z","cmd":true})).unwrap();
         h.frames(3);
         assert_eq!(h.app.session.doc.drawings.len(), 1, "Design's Ctrl+Z undoes the delete");
-        enter(&mut h.app, true).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
         h.frames(3);
         assert!(std::sync::Arc::ptr_eq(&the_drawing(&h), &drawing), "the same drawing is back, and open");
         assert_eq!(h.app.session.undo.len(), steps, "the undo took its one step and opening the drawing added none");
@@ -2866,6 +2876,8 @@ mod tests {
 
     /// A Delete Drawing the engine refuses (a sheet sketch started while the Confirm is up, as over
     /// the control channel) keeps the drawing and its open panels, and the status line says why.
+    /// Both kinds are open: the Drawing Settings window, and the sheet's settings in the right
+    /// panel, which a delete that goes through closes (`close_panel`).
     #[test]
     fn a_refused_delete_drawing_keeps_the_drawing_and_its_panels() {
         use serde_json::json;
@@ -2873,18 +2885,21 @@ mod tests {
         let mut h = drawing_open(json!({"name":"Bracket"}));
         let drawing = the_drawing(&h);
         assert!(start(&mut h.app, "drawing.set"));
+        assert!(start(&mut h.app, "drawing.sheet.set"));
         h.frames(2);
         ask_to_delete_the_drawing(&mut h, drawing.id);
         let sheet = solidcraft_engine::doc::ids::encode(drawing.sheets[0].id);
         h.app.run("drawing.sketch.create", json!({"owner": sheet})).unwrap();
         let open = Some((h.app.session.uid, drawing.id));
         assert_eq!(open_drawing_settings(&h), open, "Drawing Settings is open when the delete is confirmed");
+        assert!(h.app.drawing_workspace.settings_open, "and so is the sheet's settings panel");
 
         h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
         h.frames(3);
         assert_eq!(h.app.session.doc.drawings.len(), 1, "the engine refused the delete");
         assert_eq!(h.app.session.open_drawing, Some(drawing.id));
         assert_eq!(open_drawing_settings(&h), open, "a refused delete closes none of the drawing's panels");
+        assert!(h.app.drawing_workspace.settings_open, "the sheet's settings panel stays open too");
         let (text, _, error) = h.app.status.clone().unwrap();
         assert!(error && text.contains("sheet sketch"), "{text}");
     }
@@ -2973,7 +2988,9 @@ mod tests {
         assert_eq!((left, h.app.session.open_drawing), (vec![ids[0], ids[2]], Some(ids[2])), "Drawing's undo leaves the delete");
 
         // Design's undo takes back the model's step: B is back where it was, and C stays open.
-        enter(&mut h.app, false).unwrap();
+        // Design and Drawing are entered as the workspace menu does: a Sheet view left focused
+        // would keep the drawing's undo.
+        crate::workspace::enter(&mut h.app, "design").unwrap();
         h.frames(2);
         h.step(&json!({"key":"Z","cmd":true})).unwrap();
         h.frames(3);
@@ -2982,7 +2999,7 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&h.app.session.doc.drawings[1], &b), "the same drawing, as it was");
         assert_eq!(h.app.session.undo.len(), steps, "the undo took the delete's one step");
         assert_eq!(h.app.session.open_drawing, Some(ids[2]), "undo opens no drawing: C stays open");
-        enter(&mut h.app, true).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
         h.frames(3);
         assert_eq!(h.app.session.open_drawing, Some(ids[2]), "entering Drawing again keeps C open, not B");
         assert_eq!(active_sheet(&h.app), Some(the_drawing(&h).sheets[0].id));
