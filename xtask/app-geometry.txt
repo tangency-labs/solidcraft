@@ -413,9 +413,6 @@ crates/doc/src/sheet_surface_fold.rs:runs dot
 crates/doc/src/sheet_surface_fold.rs:simple dot
 crates/doc/src/sheet_surface_fold.rs:solid_of normalized
 crates/doc/src/sheet_surface_fold.rs:wall atan2,cross,dot,normalized
-crates/doc/src/sheet_surface_perforation.rs:Zone::bent_hole cross
-crates/doc/src/sheet_surface_perforation.rs:Zone::coords dot
-crates/doc/src/sheet_surface_perforation.rs:Zone::new dot,normalized
 crates/doc/src/sheet_surface_shadow.rs:Reader::fold cross,dot,normalized
 crates/doc/src/sheet_surface_shadow.rs:Reader::into cross,normalized
 crates/doc/src/sheet_surface_shadow.rs:Reader::lean dot
@@ -443,7 +440,7 @@ crates/engine/src/cmd/compare.rs:enclosed_volume cross,dot,triangles
 crates/engine/src/cmd/component.rs:absolute_target normalized
 crates/engine/src/cmd/component.rs:move_occurrence normalized
 crates/engine/src/cmd/component_align.rs:align atan2,cross,dot,normalized
-crates/engine/src/cmd/component_clone.rs:build triangles
+crates/engine/src/cmd/component_clone.rs:build_to triangles
 crates/engine/src/cmd/component_clone.rs:mesh_distance cross,dot,triangles
 crates/engine/src/cmd/component_link.rs:placement_transform normalized
 crates/engine/src/cmd/component_matrix.rs:axis_angle atan2,dot,normalized
@@ -863,7 +860,7 @@ crates/io/src/threemf.rs:flatten triangles
 crates/io/src/threemf.rs:indexed triangles
 crates/io/src/threemf.rs:parse_model triangles
 crates/io/src/threemf.rs:read_3mf triangles
-crates/io/src/threemf.rs:weld_tagged dot
+crates/io/src/threemf.rs:weld_tagged_lines dot
 crates/io/src/urdf.rs:append triangles
 crates/io/src/urdf.rs:inertial dot
 crates/io/src/urdf.rs:metres triangles

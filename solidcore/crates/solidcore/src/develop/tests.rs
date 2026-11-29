@@ -10,9 +10,9 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use super::plane::{from_angle, Box2, Planar, X, Y};
 use super::seg::{area, ccw, polygon, SegMeasure};
 use super::{
-    develop, fold, Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, Joint,
-    JointKind, JointRefusal, Lap, Panel, Refusal, Relief, Rigid2, Rigid3, Rip, RuleRefusal, Sheet,
-    Surface, Tail, ZoneEnds,
+    develop, flat_hole_masses, fold, hole_masses, Anchor, Bend, Corner, CornerRelief, Datum,
+    Development, EdgeFrom, HoleBend, HolePanel, HoleRefusal, Joint, JointKind, JointRefusal, Lap,
+    Panel, Refusal, Relief, Rigid2, Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, ZoneEnds,
 };
 use crate::eval::vec::VecExt;
 use crate::math::Vec2;
@@ -2121,4 +2121,181 @@ fn a_note_beside_a_hole_stands_level_with_its_centre_clear_of_its_rim() {
     assert_eq!((at.x, at.y), (30.0 + 2.125 + 1.5, 40.0 - 1.5));
     let at = note_beside((Vec2::new(-5.0, 0.0), 1.0), 5.0);
     assert_eq!((at.x, at.y), (-5.0 + 1.0 + 2.5, -2.5));
+}
+
+/// A bracket's panels, their material in the flat, its bend's zone as holes reach it, and the
+/// zone itself ([`perforated_bracket`]).
+type PerforatedBracket = (
+    Vec<HolePanel>,
+    Vec<(usize, Region2)>,
+    Vec<HoleBend>,
+    super::Zone,
+);
+
+/// The bracket's base and flange as panels a perforation hole may lie on (each panel's frame in
+/// space and its place in the flat), each panel's material in the flat, and its bend's zone: the
+/// bracket laid out from its base and folded with the base where it is drawn.
+fn perforated_bracket(b: Bend) -> PerforatedBracket {
+    let sheet = bracket(b);
+    let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_else(|e| panic!("{e}"));
+    let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).unwrap_or_else(|e| panic!("{e}"));
+    let panels = (0..2)
+        .map(|i| HolePanel {
+            planar: true,
+            place: folded
+                .places
+                .get(i)
+                .copied()
+                .flatten()
+                .zip(dev.placements.get(i).copied().flatten()),
+        })
+        .collect();
+    let material = dev
+        .panels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.as_ref().map(|p| (i, p.region.clone())))
+        .collect();
+    let (Some(zone), Some(Some(bent))) = (dev.zones.first(), folded.bends.first()) else {
+        panic!("one bend")
+    };
+    let bends = vec![HoleBend {
+        zone: zone.clone(),
+        bent: *bent,
+        tabs: Vec::new(),
+    }];
+    (panels, material, bends, zone.clone())
+}
+
+/// A perforation hole through a flat panel is a cylinder through the thickness: its volume
+/// π r² t, its walls 2π r t less the two disks it opens, its centroid mid-depth over its centre,
+/// and its inertia the cylinder's, V (3r² + t²)/12 across its axis and V r²/2 about it, turned
+/// with the panel. Here the panel's normal is the world's x.
+#[test]
+fn a_perforation_hole_through_a_flat_panel_is_a_cylinder() {
+    let (r, t) = (1.5, T);
+    let Some(frame) = Rigid3::frame(Vec3::new(1.0, 2.0, 3.0), Vec3::Y, Vec3::Z) else {
+        panic!("a frame")
+    };
+    let masses = flat_hole_masses(&frame, &[(Vec2::new(10.0, 20.0), r)], t)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let [hole] = masses.as_slice() else {
+        panic!("one hole")
+    };
+    let v = PI * r * r * t;
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+    assert!(close(hole.volume, v), "{}", hole.volume);
+    assert!(
+        close(hole.area, 2.0 * PI * r * t - 2.0 * PI * r * r),
+        "{}",
+        hole.area
+    );
+    assert!(
+        near3(hole.centroid, Vec3::new(1.0 + t / 2.0, 12.0, 23.0)),
+        "{:?}",
+        hole.centroid
+    );
+    let (across, about) = (v * (3.0 * r * r + t * t) / 12.0, v * r * r / 2.0);
+    let want = [[about, 0.0, 0.0], [0.0, across, 0.0], [0.0, 0.0, across]];
+    for (row, want_row) in hole.inertia.iter().zip(want) {
+        for (got, want) in row.iter().zip(want_row) {
+            assert!(close(*got, want), "{:?}", hole.inertia);
+        }
+    }
+    assert_eq!(
+        flat_hole_masses(&frame, &[(Vec2::ZERO, r)], 0.0),
+        Err(HoleRefusal::Thickness)
+    );
+}
+
+/// A bend that runs through a perforation hole bends it with the sheet, and the hole's volume
+/// stays π r² t when the neutral fiber lies mid-thickness (K = 0.5): the bend stretches the
+/// metal by its distance from the axis over the neutral radius, which averages 1 through the
+/// thickness. A hole wider than the zone has parts on both panels too; a hole beside the bend is
+/// the cylinder through its panel.
+#[test]
+fn a_perforation_hole_a_bend_runs_through_keeps_its_volume() {
+    for toward in [true, false] {
+        let mut b = bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0));
+        b.toward_material = toward;
+        let (panels, material, bends, zone) = perforated_bracket(b);
+        let [n0, n1] = zone.near;
+        let [f0, f1] = zone.far;
+        let middle = (n0 + n1 + f0 + f1) * 0.25;
+        // One inside the zone, one across it onto both panels, one clear of it on the base.
+        let width = f0.dist(n0);
+        let beside = middle + (n0 - f0) * (12.0 / width);
+        let holes = [(middle, 0.4 * width), (middle, 2.0 * width), (beside, 2.0)];
+        let masses =
+            hole_masses(&panels, &material, &bends, &holes, T).unwrap_or_else(|e| panic!("{e:?}"));
+        for ((_, r), hole) in holes.iter().zip(&masses) {
+            let v = PI * r * r * T;
+            assert!(
+                (hole.volume - v).abs() <= 1e-9 * v,
+                "{toward}: {} against {v}",
+                hole.volume
+            );
+        }
+        let Some(cylinder) = masses.get(2) else {
+            panic!("three holes")
+        };
+        let Some(base) = panels.first().and_then(|p| p.place) else {
+            panic!("the base is placed")
+        };
+        let on_base = flat_hole_masses(&base.0, &[(base.1.inverse().point(beside), 2.0)], T)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(on_base.first(), Some(cylinder), "{toward}");
+    }
+}
+
+/// What the holes' masses are not found for: a hole a bend's end runs through, a hole on a panel
+/// that is not on a plane, a hole on no panel's material, a thickness that is no number, and a
+/// hole whose centre or radius is no number or whose radius is not positive.
+#[test]
+fn perforation_holes_the_masses_are_refused_for() {
+    let (mut panels, material, bends, zone) =
+        perforated_bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    let [n0, _] = zone.near;
+    let [f0, _] = zone.far;
+    let end = (n0 + f0) * 0.5;
+    let refused = |panels: &[HolePanel], c: Vec2, t: f64| {
+        hole_masses(panels, &material, &bends, &[(c, 1.0)], t).err()
+    };
+    assert_eq!(refused(&panels, end, T), Some(HoleRefusal::AcrossBendEnd));
+    assert_eq!(
+        refused(&panels, Vec2::new(500.0, 500.0), T),
+        Some(HoleRefusal::NoPanel)
+    );
+    assert_eq!(
+        refused(&panels, Vec2::new(50.0, 40.0), f64::NAN),
+        Some(HoleRefusal::Thickness)
+    );
+    for hole in [
+        (Vec2::new(50.0, 40.0), f64::NAN),
+        (Vec2::new(50.0, 40.0), -1.0),
+        (Vec2::new(50.0, 40.0), 0.0),
+        (Vec2::new(f64::INFINITY, 40.0), 1.0),
+        (Vec2::new(50.0, f64::NAN), 1.0),
+    ] {
+        assert_eq!(
+            hole_masses(&panels, &material, &bends, &[hole], T).err(),
+            Some(HoleRefusal::Hole),
+            "{hole:?}"
+        );
+        let flat = Rigid3::frame(Vec3::ZERO, Vec3::X, Vec3::Y);
+        if let Some(flat) = flat {
+            assert_eq!(
+                flat_hole_masses(&flat, &[hole], T),
+                Err(HoleRefusal::Hole),
+                "{hole:?}"
+            );
+        }
+    }
+    if let Some(base) = panels.first_mut() {
+        base.planar = false;
+    }
+    assert_eq!(
+        refused(&panels, Vec2::new(50.0, 40.0), T),
+        Some(HoleRefusal::OnRoll)
+    );
 }

@@ -5143,6 +5143,37 @@ fn appearances_by_face_body_and_component() {
     assert!(s.execute("appearance.assign", &json!({"faces": [[500, 500, 500]], "color": "#ffffff"})).is_err(), "no face there");
 }
 
+/// A face look on a counterbore's floor does not move to the top face, which lies within pick
+/// distance of its point, while the counterbore is suppressed, rolled back or deleted (#23861).
+#[test]
+fn a_face_look_waits_unattached_while_the_feature_that_made_its_face_is_gone() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Bloc", "body_name": "Bloc"}));
+    run(&mut s, "solid.hole", json!({"face": [20, 15, 10], "position": [20, 15, 10], "diameter": 10, "depth": 1, "name": "Lamage"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 9]], "color": "#ff0000"}));
+    let floor = |s: &mut Session| {
+        let faces = run(s, "appearance.list", json!({"body": "Bloc"}))["body"]["faces"].clone();
+        let faces = faces.as_array().cloned().unwrap_or_default();
+        faces.iter().map(|f| f["face"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    let on_floor = floor(&mut s);
+    assert_eq!(on_floor.len(), 1, "the look is on the counterbore floor");
+    for (gone, back) in [
+        (
+            ("timeline.suppress", json!({"feature": "Lamage", "suppressed": true})),
+            ("timeline.suppress", json!({"feature": "Lamage", "suppressed": false})),
+        ),
+        (("timeline.roll_to", json!({"feature": "Bloc"})), ("timeline.roll_to", json!({}))),
+        (("timeline.delete", json!({"feature": "Lamage"})), ("edit.undo", json!({}))),
+    ] {
+        run(&mut s, gone.0, gone.1.clone());
+        assert_eq!(floor(&mut s), Vec::<u64>::new(), "{}: no face keeps the look, the top face least", gone.0);
+        assert_eq!(s.doc.appearances.faces.len(), 1, "{}: the look is kept for when the face comes back", gone.0);
+        run(&mut s, back.0, back.1);
+        assert_eq!(floor(&mut s), on_floor, "{}: back on the floor", back.0);
+    }
+}
+
 /// The evaluation cache gives exactly what evaluating from scratch gives, through edits,
 /// suppression, roll-back, undo and redo.
 #[test]
@@ -8825,11 +8856,14 @@ fn an_unequal_chamfer_wider_than_a_notch_s_side_edges_builds() {
 
 /// #19691: a 1 mm extrusion of a closed spline with a 0.48 mm notch in its top rim 0.0001 mm
 /// from the spline's seam, its top loop chamfered 0.4 by 0.2 mm, failed with a bare "status
-/// 1007: the chamfer size": the notch's rim was taken to open to a half turn, where an unequal
-/// chamfer folds. Its faces meet square; no scale of the sizes builds beside the sliver the
-/// notch leaves, so it is refused as too large, saying the smaller scales tried do not build.
+/// 1007: the chamfer size", then was refused as too large at every scale tried: the seam cut a
+/// 0.0001 mm piece off the rim between the seam and the notch, whose chamfer could not hold the
+/// mitre at the notch. The side face's seam is moved off the rim into the notch's gap first, so
+/// the rim is one spline edge and the notch's arc, and the chamfer builds. It removes 84.15670
+/// mm^3: the kernel case `fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`
+/// derives it (Pappus along both edges, the two mitres integrated over the chamfers' sections).
 #[test]
-fn an_unequal_chamfer_beside_a_notch_at_a_spline_s_seam_is_refused_by_its_size() {
+fn an_unequal_chamfer_beside_a_notch_at_a_spline_s_seam_builds() {
     let mut s = Session::default();
     let points = [[500.0, 0.0], [379.0, 75.7], [0.0, 90.0], [-379.0, 75.7], [-500.0, 0.0], [-329.0, -65.7], [-0.0, -110.0], [329.0, -65.7]];
     run(&mut s, "sketch.create", json!({"name": "Outline", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
@@ -8838,11 +8872,11 @@ fn an_unequal_chamfer_beside_a_notch_at_a_spline_s_seam_is_refused_by_its_size()
     run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 1.0, "operation": "new", "body_name": "Part"}));
     let notch = json!({"radius": 0.24, "height": 0.5, "base": [499.97443718225014, 0.23873292279060757, 0.5], "axis": "Z", "operation": "cut", "targets": ["Part"]});
     run(&mut s, "solid.cylinder", notch);
+    let before = volume(&mut s);
     let edges = json!([[0.0, -110.0, 1.0], [499.7360050660453, 0.2113444952693031, 1.0]]);
-    let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 0.4, "distance2": 0.2})).unwrap_err().to_string();
-    assert!(!e.contains("1007"), "{e}");
-    assert!(e.contains("larger than the faces beside its edges allow"), "{e}");
-    assert!(e.contains("scales of its sizes tried builds"), "{e}");
+    run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 0.4, "distance2": 0.2}));
+    let removed = before - volume(&mut s);
+    assert!((removed - 84.15670).abs() < 0.002, "{removed}");
 }
 
 /// #18823: a block whose front half slopes at 45 degrees, a groove down the slope (a cylinder of
