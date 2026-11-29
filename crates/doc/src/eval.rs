@@ -22274,6 +22274,7 @@ fn eval_feature_kind(
                     let mut produced = BTreeMap::new();
                     replay_planned(doc, vals, f, st, features, plan, Some((&mut produced, mats.len())), history, warning, sources)?;
                     let mut counts = BTreeMap::<usize, usize>::new();
+                    let mut renamed = BTreeMap::new();
                     for body in &mut st.bodies {
                         let Some(&instance) = produced.get(&body.name) else { continue };
                         let i = u64::try_from(instance - 1)
@@ -22289,7 +22290,22 @@ fn eval_feature_kind(
                         if !taken.insert(name.clone()) {
                             return Err(DocError::Invalid(format!("Body name `{name}` is already in use")));
                         }
+                        renamed.insert(body.name.clone(), name.clone());
+                        // The body's worked-out face names follow it, as `Model::rename_body` keeps them.
+                        body.names = body.names.renamed(&body.name, &name);
                         body.name = name;
+                    }
+                    // Cosmetic threads were attached during replay under the temporary names.
+                    // Remap once, so a final name matching another temporary name cannot cascade.
+                    for thread in &mut st.threads {
+                        if let Some(name) = renamed.get(&thread.body) {
+                            thread.body.clone_from(name);
+                        }
+                    }
+                    for sheet in &mut st.surface_sheets {
+                        if let Some(name) = renamed.get(&sheet.body) {
+                            sheet.body.clone_from(name);
+                        }
                     }
                 } else {
                     replay(doc, vals, f, st, features, &mats, history, warning, sources)?;

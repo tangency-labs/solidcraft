@@ -6267,10 +6267,14 @@ fn feature_template_names_a_block_with_its_tapped_hole_through_count_changes() {
         let mut names = body_names(&s);
         names.sort();
         let expected: Vec<String> = (1..=count).map(|i| format!("Block {i}")).collect();
-        assert_eq!(names, expected, "count {count}");
         let threads = run(&mut s, "model.threads", json!({}))["threads"].as_array().cloned().unwrap_or_default();
+        assert_eq!(names, expected, "count {count}: bodies {names:?}, threads {threads:?}");
         for name in &expected {
-            assert_eq!(threads.iter().filter(|t| t["body"] == json!(name)).count(), 1, "count {count}: {name} {threads:?}");
+            assert_eq!(
+                threads.iter().filter(|t| t["body"] == json!(name)).count(),
+                1,
+                "count {count}: {name}, bodies {names:?}, threads {threads:?}"
+            );
         }
     }
 }
