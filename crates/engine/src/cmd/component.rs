@@ -958,6 +958,7 @@ fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
         group.joints.retain(|id| !gone.contains(id));
     }
     doc.assembly.links.retain(|l| !gone.contains(&l.a) && !gone.contains(&l.b));
+    doc.remove_configuration_joints(&gone);
     s.visibility.hidden_joints.retain(|h| !gone.contains(h));
     reply(UnlockResult { component: id, joints: gone, rigid_group: group, param_warnings: Vec::new() })
 }
@@ -1505,7 +1506,7 @@ fn ground(s: &mut Session, p: &Value) -> Result<Value> {
     // Even a repeated grounded:false request must report existing joint issues. Use the normal
     // refresh loop so features that read a changed placement are evaluated before the reply.
     s.joints_settled = None;
-    let solved = s.refresh_with_joint_report().unwrap_or_default();
+    let solved = s.refresh_with_joint_report(true).unwrap_or_default();
     let moved = super::motion::moved(&before, &super::motion::positions(s)).map(|(name, _)| name.clone()).collect();
     let transform = s.doc.occurrences.iter().find(|o| o.id == id).ok_or_else(|| bad(cmd, "occurrence"))?.transform;
     reply(GroundResult {
