@@ -6086,6 +6086,20 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         // tools' frame, whatever the pattern's own placement (#14271).
         FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
             for src in replayed_sources(doc, features) {
+                if let Some(targets) = eligible_mirror_hole_targets(f, src)
+                    && let Some((start, end)) = doc.feature_index(src.id).zip(doc.feature_index(f.id))
+                    && let Some(steps) = doc.features.get(start.saturating_add(1)..end)
+                {
+                    // Placement hashing only needs the possible targets. Replay checks the hole's
+                    // face history to pick the body that actually carries it.
+                    for step in steps.iter().filter(|step| !step.suppressed) {
+                        if let FeatureKind::BodyTransfer { bodies, .. } = &step.kind {
+                            for body in bodies.iter().filter(|b| targets.first().is_none_or(|target| target == b.as_ref())) {
+                                reads.placed_body(st, body.as_ref());
+                            }
+                        }
+                    }
+                }
                 if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } = &src.kind {
                     match axis {
                         AxisRef::SketchLine { sketch: Some(sketch), .. } => {
@@ -18586,6 +18600,8 @@ fn replay(
             let (carry, landed_in) = {
                 let aimed: &[String] = if !src.participants.is_empty() { &src.participants } else { &f.participants };
                 let aimed: &[String] = if aimed.iter().any(|b| b == "*") { &[] } else { aimed };
+                // A mirrored hole carried by a body transfer is aimed at the body carrying it.
+                let aimed: &[String] = if transferred_mirror_hole(doc, st, f, src).is_some() { targets } else { aimed };
                 crate::body_transfer::carried_between(doc, src.id, f.id, aimed)
             };
             let (spots, dir, carried_to) = if crate::is_identity(&carry) {
@@ -18616,9 +18632,16 @@ fn replay(
                 HoleKind::Simple | HoleKind::Counterbore { tip_angle: None, bridge: None, .. } | HoleKind::Countersink { tip_angle: None, .. }
             );
             let mut built: Option<HoleBuilt> = None;
-            // A hole at a picked spot is kept in the frame of the body it lies on.
-            let picks = PickFrames::new(doc, st, own, src);
-            let scope = hole_drill_scope(src);
+            // A hole at a picked spot is kept in the frame of the body it lies on. A mirrored hole
+            // carried by a body transfer is kept in the frame of the body carrying it and lands
+            // there, not on whichever body its spot is nearest: a root body far away, in another
+            // frame, won that pick and the copy missed the plate.
+            let carried_body = transferred_mirror_hole(doc, st, f, src);
+            let picks = match carried_body {
+                Some(body) => PickFrames::on_body(doc, st, own, &body.name),
+                None => PickFrames::new(doc, st, own, src),
+            };
+            let scope = if carried_body.is_some() { targets } else { hole_drill_scope(src) };
             // The pattern's matrices are in its own component's frame, the carried hole in the
             // frame of the component the body went into: turn the matrices into that frame, as
             // a pattern of the body itself does.
@@ -18819,8 +18842,17 @@ fn replay(
     }
 
     /// Resolve the operation, present targets and scope for `src` against `st`.
-    fn resolve_replay_targets<'a>(st: &ModelState, f: &'a Feature, src: &Feature) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
+    fn resolve_replay_targets<'a>(
+        doc: &Document,
+        st: &ModelState,
+        f: &'a Feature,
+        src: &Feature,
+    ) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
         let (op, targets, scoped) = copy_targets(st, f, src);
+        // A mirrored hole carried into another component by a body transfer cuts that body.
+        if let Some(body) = transferred_mirror_hole(doc, st, f, src) {
+            return (op, vec![body.name.clone()], scoped);
+        }
         // A join that merged its targets left only the first of them (the others now live in
         // it): the copies change the bodies still there (#3378). When none is, the names stay
         // and say which body is missing.
@@ -18850,7 +18882,7 @@ fn replay(
         let (op, targets, scoped, built) = match prebuilt {
             Some(ready) => ready,
             None => {
-                let (op, targets, scoped) = resolve_replay_targets(st, f, src);
+                let (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
                 let built = build_replay_copies(doc, vals, st, inputs, own, &scoped, src, mats, first, &targets, 0.0, false, sources)?;
                 (op, targets, scoped.into_owned(), built)
             }
@@ -19270,7 +19302,7 @@ fn replay(
             continue;
         }
         let tools_comp = tools_component(doc, src);
-        let (mut op, mut targets, mut scoped) = resolve_replay_targets(st, f, src);
+        let (mut op, mut targets, mut scoped) = resolve_replay_targets(doc, st, f, src);
         let mut can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         let matches_pending = pending.as_ref().is_some_and(|b| {
             can_batch && b.copies.len() < batch_limit && b.tools_comp == tools_comp && b.scoped.component == scoped.component && b.targets == targets
@@ -19279,7 +19311,7 @@ fn replay(
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
-            (op, targets, scoped) = resolve_replay_targets(st, f, src);
+            (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
             can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         }
         let target_tol = |st: &ModelState, scoped: &Feature, targets: &[String]| {
@@ -19330,7 +19362,7 @@ fn replay(
                 // Pending batch is full, or this source's probes/tools may interact with it: apply
                 // the pending batch first and rebuild this source against the updated model.
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
-                (op, targets, scoped) = resolve_replay_targets(st, f, src);
+                (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
                 can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
                 extra_tol = if can_batch { target_tol(st, &scoped, &targets) } else { 0.0 };
                 built = build_replay_copies(doc, vals, st, &inputs, own, &scoped, src, mats, *first, &targets, extra_tol, false, sources)?;
@@ -19381,6 +19413,37 @@ fn replay(
         append_warning(warning, format!("{missed} of {total} cut copies remove no material"));
     }
     Ok(())
+}
+
+/// The explicitly named target of a mirror hole, or an empty scope to infer it from face history.
+fn eligible_mirror_hole_targets<'a>(f: &'a Feature, src: &'a Feature) -> Option<&'a [String]> {
+    if !matches!(f.kind, FeatureKind::Mirror { .. }) || !matches!(src.kind, FeatureKind::Hole { .. }) {
+        return None;
+    }
+    let targets = if src.participants.is_empty() { &f.participants } else { &src.participants };
+    (targets.len() <= 1 && targets.first().is_none_or(|name| name != "*")).then_some(targets)
+}
+
+/// The single transferred body carrying the original hole, when it is an eligible target.
+fn transferred_mirror_hole<'a>(doc: &Document, st: &'a ModelState, f: &Feature, src: &Feature) -> Option<&'a ModelBody> {
+    let targets = eligible_mirror_hole_targets(f, src)?;
+    let original = format!("F{}:", src.id);
+    let carries_original = |body: &ModelBody| {
+        let names = crate::naming::names(body);
+        names
+            .faces
+            .iter()
+            .enumerate()
+            .any(|(i, name)| names.verified(i) && name.starts_with(&original) && !crate::naming::strip_piece(name).contains("@F"))
+    };
+    let found = st.bodies.iter().filter(|b| b.transferred && !b.envelope && targets.first().is_none_or(|target| target == &b.name)).find(|b| {
+        let (_, landed_in) = crate::body_transfer::carried_between(doc, src.id, f.id, std::slice::from_ref(&b.name));
+        landed_in == Some(doc.model_body_component(b)) && carries_original(b)
+    })?;
+    // An unnamed hole may have cut more than one body: keep the ordinary target selection when
+    // any other body still carries the original.
+    let shared = targets.is_empty() && st.bodies.iter().any(|b| !b.envelope && !std::ptr::eq(b, found) && carries_original(b));
+    (!shared).then_some(found)
 }
 
 /// What `f`'s copies of `src` do and change: `src`'s operation, its targets, else its participants
