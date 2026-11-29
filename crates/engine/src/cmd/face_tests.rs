@@ -1063,3 +1063,71 @@ fn bench_issue_22808_offset_face_rounded_spline() {
     assert!((v_offset - expected_vol).abs() < expected_vol * 1e-4, "volume {v_offset} vs expected {expected_vol}");
     eprintln!("issue #22808 rounded periodic spline: fillet={fillet_ms:.1} ms, offset_face={offset_ms:.1} ms, vol={v_offset:.3}");
 }
+
+#[test]
+fn a_face_attachment_follows_its_face_into_the_piece_a_join_splits_off() {
+    // A 100 x 100 x 10 slab (x and y −50…50) and a cylinder of diameter d round (70, 0), z −10…20,
+    // joined; both of the cylinder's caps then face-extruded 5 mm outward.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "60 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -50], "p1": [50, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"}));
+    run(&mut s, "sketch.create", json!({"plane": "Mid"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [70, 0], "radius": "d/2"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "operation": "join"}));
+    let top = run(&mut s, "solid.extrude", json!({"face": [70, 0, 20], "distance": 5, "operation": "join", "name": "Top pad"}))["feature"]
+        .as_u64()
+        .unwrap();
+    let bottom = run(&mut s, "solid.extrude", json!({"face": [70, 0, -10], "distance": 5, "operation": "join", "name": "Bottom pad"}))["feature"]
+        .as_u64()
+        .unwrap();
+    let sketch_of = |s: &Session, id: u64| match s.doc.feature(id).unwrap().kind {
+        FeatureKind::Extrude { sketch, .. } => sketch.0,
+        _ => panic!("extrude"),
+    };
+    let sketches = [sketch_of(&s, top), sketch_of(&s, bottom)];
+    let total = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+    // d = 60: the disc (A = 900 pi) overlaps the slab's x ≤ 50 in a segment 20 from its centre,
+    // O = 900 acos(2/3) − 20 sqrt(500). Slab 100000, cylinder 30 A less the 10 O inside the
+    // slab, two pads 5 A each: 100000 + 40 A − 10 O.
+    let a = 900.0 * PI;
+    let o = 900.0 * (2.0f64 / 3.0).acos() - 20.0 * 500.0f64.sqrt();
+    s.refresh();
+    let want = 100_000.0 + 40.0 * a - 10.0 * o;
+    assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));
+    // d = 40: the cylinder touches the slab along the line x = 50 alone, so the join splits it off
+    // into a body of its own with both caps. The pads stay on its caps: 100000 + 40 (400 pi).
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "40 mm"}));
+    s.refresh();
+    for id in sketches {
+        let result = s.model.results.iter().find(|r| r.id == id).unwrap();
+        assert!(result.error.is_none(), "{:?}", result);
+    }
+    // Each pad joins the piece its cap is on, as one made on it afresh would: no stray piece.
+    for id in [top, bottom] {
+        let result = s.model.results.iter().find(|r| r.id == id).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{:?}", result);
+    }
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    // The slab keeps its name; the piece is named after it, as a cut's pieces are.
+    let piece = state.bodies.iter().find(|b| b.name.starts_with("Body1 (")).unwrap_or_else(|| panic!("{names:?}"));
+    // The cylinder and its pads: 40 (400 pi).
+    let v = solidcraft_kernel::measure(&piece.body).unwrap().volume;
+    assert!((v - 16_000.0 * PI).abs() < 16_000.0 * PI * 1e-6, "{v}");
+    let planes: Vec<f64> = sketches.iter().map(|id| state.sketch(*id).unwrap().plane.origin.z).collect();
+    assert!((planes[0] - 20.0).abs() < 1e-9 && (planes[1] + 10.0).abs() < 1e-9, "{planes:?}");
+    let want = 100_000.0 + 40.0 * 400.0 * PI;
+    assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));
+    // Back to 60: the piece is part of the slab's body again, and so are the caps.
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "60 mm"}));
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let want = 100_000.0 + 40.0 * a - 10.0 * o;
+    assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));
+}

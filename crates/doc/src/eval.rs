@@ -20403,6 +20403,34 @@ pub(crate) fn with_retained_notes(doc: &Document, warning: Option<String>, f: &F
     warning
 }
 
+/// The bodies a Join takes part in: its stored `targets`, where the body a face extrude was
+/// made on is the body its face is on now. A join that split the face off with the material
+/// around it into a body of its own (`Body1 (2)`) moves the face's attachment there
+/// ([`Document::anchored_body`]), and the extrude joins the face's material, as one made on it
+/// afresh would.
+fn joined_face_targets(doc: &Document, st: &ModelState, f: &Feature, operation: Operation, targets: Vec<String>) -> Vec<String> {
+    let FeatureKind::Extrude { sketch, .. } = &f.kind else { return targets };
+    if operation != Operation::Join {
+        return targets;
+    }
+    let anchor = doc.feature(sketch.0).and_then(|sketch| match &sketch.kind {
+        FeatureKind::Sketch { plane, sketch } if sketch.links.iter().any(|link| link.auto_face) => crate::face_anchor::plane_face_anchor(plane),
+        _ => None,
+    });
+    let Some(anchor) = anchor else { return targets };
+    let Some(now) = doc.anchored_body(st, &anchor.target).map(|body| body.name.clone()).filter(|now| *now != anchor.target.body) else {
+        return targets;
+    };
+    let mut out: Vec<String> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let target = if target == anchor.target.body { now.clone() } else { target };
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
+}
+
 /// [`eval_feature`] for one kind of feature. `heal` is the tolerance heal preference the
 /// evaluation read once ([`Model::heals`]): Repair heals first as it says, whatever the
 /// preference became since.
@@ -20572,7 +20600,8 @@ fn eval_feature_kind(
         | FeatureKind::Loft { operation, targets, .. }
         | FeatureKind::Coil { operation, targets, .. }
         | FeatureKind::Sweep { operation, targets, .. } => {
-            refuse_ambiguous_targets(doc, st, f, &crate::plain(targets))?;
+            let targets = &joined_face_targets(doc, st, f, *operation, crate::plain(targets));
+            refuse_ambiguous_targets(doc, st, f, targets)?;
             let mut constructor = None;
             let mut to_body = Vec::new();
             let tools = feature_tools_with_constructor(doc, vals, f, st, &mut constructor, &mut to_body, warning)?;
@@ -20599,9 +20628,9 @@ fn eval_feature_kind(
                 && let Some(c) = &constructor
             {
                 let reach: Vec<_> = tools.iter().map(|t| more::exact_box(&t.body)).collect();
-                more::surface_thin_layer_refused(st, &reach, &c.plane, c.interval, &crate::plain(targets))?;
+                more::surface_thin_layer_refused(st, &reach, &c.plane, c.interval, targets)?;
                 if *operation == Operation::Cut {
-                    more::surface_corner_graze_refused(f, st, &crate::plain(targets), c)?;
+                    more::surface_corner_graze_refused(f, st, targets, c)?;
                 }
                 st.cut_extents.insert(f.id, (c.plane, c.interval));
             }
@@ -20613,14 +20642,14 @@ fn eval_feature_kind(
                 && !st.surface_sheets.is_empty()
             {
                 let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
-                more::surface_taper_refused(st, &bodies, constructor.as_ref(), &crate::plain(targets), *operation)?;
+                more::surface_taper_refused(st, &bodies, constructor.as_ref(), targets, *operation)?;
             }
             // A cut square through flat panels of sheets made from surfaces goes into their outlines.
             if *operation == Operation::Cut && matches!(f.kind, FeatureKind::Extrude { .. }) && !st.surface_sheets.is_empty() {
                 let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
-                let handled = more::surface_prism_cut(f, st, &bodies, &crate::plain(targets), constructor.as_ref())?;
+                let handled = more::surface_prism_cut(f, st, &bodies, targets, constructor.as_ref())?;
                 if !handled.is_empty() {
-                    apply_beside_sheet_cut(doc, st, f, tools, *operation, &crate::plain(targets), &handled)?;
+                    apply_beside_sheet_cut(doc, st, f, tools, *operation, targets, &handled)?;
                     unchanged(st, warning);
                     return Ok(());
                 }
@@ -20632,14 +20661,14 @@ fn eval_feature_kind(
                 && to_body.is_empty()
                 && matches!(f.kind, FeatureKind::Extrude { .. })
                 && !st.surface_sheets.is_empty()
-                && !more::surface_sheet_join(f, st, &crate::plain(targets), constructor.as_ref())?.is_empty()
+                && !more::surface_sheet_join(f, st, targets, constructor.as_ref())?.is_empty()
             {
                 return Ok(());
             }
             // A Join extrude to an object joins that object too (#6424): the tool and the body
             // it runs to are one body, not only the body the profile was sketched on.
             let extra: Vec<String> = if *operation == Operation::Join { to_body } else { Vec::new() };
-            apply_traced_with(doc, st, f, tools, *operation, &crate::plain(targets), &extra)?;
+            apply_traced_with(doc, st, f, tools, *operation, targets, &extra)?;
             unchanged(st, warning);
             Ok(())
         }
