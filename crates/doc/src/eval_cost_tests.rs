@@ -10582,7 +10582,8 @@ fn combined_mirror_thread_dedup_preserves_distinct_markings() {
     let mut same = seed.clone();
     same.feature += 1;
     same.axis_point.x += 1e-10;
-    super::extend_unique_threads(&mut state, vec![same]);
+    state.threads.push(same);
+    super::dedup_threads(&mut state);
     assert_eq!(state.threads.len(), 1);
     let mut variants = vec![seed.clone(); 7];
     variants[0].body = "Other".into();
@@ -10592,6 +10593,7 @@ fn combined_mirror_thread_dedup_preserves_distinct_markings() {
     variants[4].end += 0.01;
     variants[5].hand = crate::thread_forms::ThreadHand::Left;
     variants[6].pitch += 0.01;
-    super::extend_unique_threads(&mut state, variants);
+    state.threads.extend(variants);
+    super::dedup_threads(&mut state);
     assert_eq!(state.threads.len(), 8);
 }
