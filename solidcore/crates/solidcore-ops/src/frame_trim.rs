@@ -97,6 +97,16 @@ pub enum Target<'a> {
     },
     /// A plane.
     Plane(&'a Plane),
+    /// A point: the end cut square to the member through it.
+    Point(Vec3),
+    /// A line through `at` along `along`: the end cut in the plane through it nearest square to
+    /// the member (refused as [`Refusal::RunsAlong`] when it runs along the member).
+    Line {
+        /// A point on the line.
+        at: Vec3,
+        /// Its direction (any length).
+        along: Vec3,
+    },
 }
 
 /// Why a trim of one member can't be made.
@@ -193,6 +203,22 @@ pub fn trim(
                 &convert::plane(plane),
                 gap,
             ),
+            Target::Point(at) => km::to_point(
+                &m.0,
+                &axis,
+                convert::frame::end(end),
+                convert::vec3(*at),
+                gap,
+            ),
+            Target::Line { at, along } => km::to_line(
+                &m.0,
+                &axis,
+                convert::frame::end(end),
+                convert::vec3(*at),
+                convert::vec3(*along),
+                gap,
+            )
+            .map_err(refused)?,
         };
         let Some((which, cut)) = cut else { continue };
         if let Some(first) = by.get(which).copied().flatten() {

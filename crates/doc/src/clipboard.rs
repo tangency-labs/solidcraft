@@ -446,8 +446,10 @@ impl crate::Feature {
             }
             K::FrameTrim { to, .. } => {
                 for target in to {
-                    if let crate::frame::TrimTarget::Plane { plane } = target {
-                        checked_plane(plane, 0)?;
+                    match target {
+                        crate::frame::TrimTarget::Plane { plane } => checked_plane(plane, 0)?,
+                        crate::frame::TrimTarget::Point { point: r } | crate::frame::TrimTarget::Line { line: r } => checked_geo(&r.0, 0)?,
+                        crate::frame::TrimTarget::Member { .. } => {}
                     }
                 }
             }
@@ -560,8 +562,12 @@ impl crate::Feature {
             }
             K::FrameTrim { to, .. } => {
                 for target in to {
-                    if let crate::frame::TrimTarget::Plane { plane } = target {
-                        remap_plane(plane, ids, bodies, 0, placements)?;
+                    match target {
+                        crate::frame::TrimTarget::Plane { plane } => remap_plane(plane, ids, bodies, 0, placements)?,
+                        crate::frame::TrimTarget::Point { point: r } | crate::frame::TrimTarget::Line { line: r } => {
+                            remap_geo(&mut r.0, ids, bodies, 0, placements)?
+                        }
+                        crate::frame::TrimTarget::Member { .. } => {}
                     }
                 }
             }

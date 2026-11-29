@@ -212,6 +212,19 @@ fn host_error(error: PluginError) -> HostError {
         PluginError::Unsupported(reason) => HostError::Unsupported { reason },
     }
 }
+/// Where a call's time-limit clock stands still: never in the app. A test host may stop it
+/// (`PluginHost::time_limit_clock_stopped`, feature `test-support`) for that one call, on
+/// whichever thread runs it.
+fn stopped_clock<H: PluginHost>(host: &H) -> Option<Instant> {
+    #[cfg(any(test, feature = "test-support"))]
+    let stopped = host.time_limit_clock_stopped().then(Instant::now);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let stopped = {
+        let _ = host;
+        None
+    };
+    stopped
+}
 /// Accumulates only time spent executing Wasm, including instantiation and post-return.
 /// A duration budget avoids overflowing an Instant for large user-approved deadlines.
 struct GuestDeadline {
@@ -276,6 +289,8 @@ struct State<H> {
     max_calls: u64,
     log_bytes: usize,
     deadline: GuestDeadline,
+    /// `Some` only in a test whose host stopped the time-limit clock: see [`State::now`].
+    stopped_at: Option<Instant>,
     /// The file an importer reads and the design it writes; `None` for a command.
     import: Option<ImportState>,
     panels: Option<craft_plugin::ui::Declarations>,
@@ -297,6 +312,13 @@ struct ImportState {
     evaluating: bool,
 }
 impl<H: PluginHost> State<H> {
+    /// The clock this call's time limit (`deadline_ms`) reads: the wall clock, unless a test host
+    /// stopped it. The time limit is wall-clock time the guest holds the thread, so on a busy
+    /// machine a guest that did little work can overrun it; fuel is the budget that counts the
+    /// guest's own work.
+    fn now(&self) -> Instant {
+        self.stopped_at.unwrap_or_else(Instant::now)
+    }
     fn fail(&mut self, error: HostError) -> PluginError {
         self.failed.get_or_insert_with(|| error.clone());
         wit_error(error)
@@ -308,7 +330,7 @@ impl<H: PluginHost> State<H> {
         if self.host.is_cancelled() {
             return Err(self.fail(HostError::Cancelled));
         }
-        if self.deadline.expired(Instant::now()) {
+        if self.deadline.expired(self.now()) {
             return Err(self.fail(deadline()));
         }
         if self.calls >= self.max_calls {
@@ -1244,6 +1266,7 @@ fn execute<H: PluginHost + 'static>(
     // and a job never has fewer calls than its progress reports need.
     let (deadline_ms, max_calls) =
         if entry.job { (options.job_deadline_ms, limits.host_calls.max(MAX_JOB_CALLS as u64)) } else { (limits.deadline_ms, limits.host_calls) };
+    let stopped_at = stopped_clock(&host);
     let state = State {
         host,
         commands,
@@ -1265,6 +1288,7 @@ fn execute<H: PluginHost + 'static>(
         max_calls,
         log_bytes: 0,
         deadline: GuestDeadline::new(deadline_ms),
+        stopped_at,
         execution_limits: Limits::default(),
         limits: store_limits(limits, 10_000),
         import: None,
@@ -1319,7 +1343,7 @@ fn execute<H: PluginHost + 'static>(
         if store.data().host.is_cancelled() {
             return Err(HostError::Cancelled);
         }
-        if store.data().deadline.expired(Instant::now()) {
+        if store.data().deadline.expired(store.data().now()) {
             return Err(deadline());
         }
         let value = if dialog {
@@ -1341,7 +1365,7 @@ fn execute<H: PluginHost + 'static>(
     })();
     // Fuel can run out between epoch ticks. If a hook has also crossed its deadline, report
     // the typed timeout even when the fuel trap was the first opportunity to stop it.
-    let expired = dialog && store.data().deadline.expired(Instant::now());
+    let expired = dialog && store.data().deadline.expired(store.data().now());
     (store.into_data(), outcome.map_err(|error| with_limits(if expired { deadline() } else { error }, deadline_ms)))
 }
 
@@ -1363,7 +1387,8 @@ fn prepare_store<H: PluginHost + 'static>(store: &mut Store<State<H>>, limits: &
     store.set_fuel(limits.fuel).map_err(|e| trap(e.to_string()))?;
     store.set_epoch_deadline(1);
     store.call_hook(|mut context, hook| {
-        context.data_mut().deadline.transition(hook, Instant::now());
+        let now = context.data().now();
+        context.data_mut().deadline.transition(hook, now);
         Ok(())
     });
     store.epoch_deadline_callback(|mut context| {
@@ -1372,7 +1397,7 @@ fn prepare_store<H: PluginHost + 'static>(store: &mut Store<State<H>>, limits: &
             state.failed.get_or_insert(HostError::Cancelled);
             return Err(wasmtime::Error::msg("plugin cancelled"));
         }
-        if state.deadline.expired(Instant::now()) {
+        if state.deadline.expired(state.now()) {
             state.failed.get_or_insert_with(deadline);
             return Err(wasmtime::Error::msg("plugin deadline exceeded"));
         }
@@ -2093,6 +2118,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         return (host, Err(error));
     }
     let limits = &runtime.limits;
+    let stopped_at = stopped_clock(&host);
     let state = State {
         host,
         commands: BTreeMap::new(),
@@ -2114,6 +2140,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         max_calls: if dialog { limits.host_calls } else { MAX_IMPORT_CALLS },
         log_bytes: 0,
         deadline: dialog_deadline.map_or_else(|| GuestDeadline::new(limits.deadline_ms), GuestDeadline::until),
+        stopped_at,
         // A large converter has a large indirect-call table.
         execution_limits: Limits::default(),
         limits: store_limits(limits, 1_000_000),
@@ -2163,7 +2190,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
             if text.len() > craft_plugin::dialog::MAX_UPDATE_BYTES {
                 return Err(limit("dialog reply exceeds 64 KiB"));
             }
-            if store.data().deadline.expired(Instant::now()) {
+            if store.data().deadline.expired(store.data().now()) {
                 return Err(deadline());
             }
             let fields = serde_json::from_str(&text).map_err(|e| component_error(format!("dialog reply is not JSON: {e}")))?;
@@ -2177,7 +2204,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
             return Err(HostError::InvalidInput { field: "design".into(), reason: "the importer wrote no design".into() });
         }
         // Check guest compute since the last epoch, including guest post-return work.
-        if store.data().deadline.expired(Instant::now()) {
+        if store.data().deadline.expired(store.data().now()) {
             return Err(deadline());
         }
         Ok(ImportOutput::Design(Imported { design, report }))
@@ -2247,6 +2274,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         Err(error) => return (host, Err(error)),
     };
     let limits = &runtime.limits;
+    let stopped_at = stopped_clock(&host);
     let state = State {
         host,
         commands,
@@ -2268,6 +2296,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         max_calls: MAX_IMPORT_CALLS,
         log_bytes: 0,
         deadline: GuestDeadline::new(limits.deadline_ms),
+        stopped_at,
         execution_limits: Limits::default(),
         limits: store_limits(limits, 1_000_000),
         import: None,
@@ -2296,7 +2325,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
             return Err(HostError::Cancelled);
         }
         // A last host call can finish after the deadline, before the next epoch tick sees it.
-        if store.data().deadline.expired(Instant::now()) {
+        if store.data().deadline.expired(store.data().now()) {
             return Err(deadline());
         }
         Ok(file)

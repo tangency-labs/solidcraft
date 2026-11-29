@@ -150,7 +150,7 @@ impl Frames for Solidcore {
         for (k, t) in targets.iter().enumerate() {
             members.push(match t {
                 TrimTarget::Member { member: data, .. } => Some(member(data).map_err(refused(Some(k)))?),
-                TrimTarget::Plane(_) => None,
+                TrimTarget::Plane(_) | TrimTarget::Point(_) | TrimTarget::Line { .. } => None,
             });
         }
         let mut kernel_targets = Vec::with_capacity(targets.len());
@@ -158,6 +158,8 @@ impl Frames for Solidcore {
             kernel_targets.push(match (t, m) {
                 (TrimTarget::Member { ends, side, .. }, Some(member)) => trim::Target::Member { member, ends, side: *side },
                 (TrimTarget::Plane(plane), _) => trim::Target::Plane(plane),
+                (TrimTarget::Point(at), _) => trim::Target::Point(*at),
+                (TrimTarget::Line { at, along }, _) => trim::Target::Line { at: *at, along: *along },
                 // Every member target was rebuilt above, in order.
                 (TrimTarget::Member { .. }, None) => return Err(refused(Some(k))(MemberRefusal::Degenerate)),
             });

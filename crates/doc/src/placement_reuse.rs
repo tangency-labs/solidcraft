@@ -723,6 +723,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                         doc.find_feature(member.feature.as_ref()).is_some_and(|mf| mf.component == f.component)
                     }
                     crate::frame::TrimTarget::Plane { plane } => local_plane(plane, 0),
+                    // A point or line may be any model or sketch object: never reused.
+                    crate::frame::TrimTarget::Point { .. } | crate::frame::TrimTarget::Line { .. } => false,
                 })
         }
         FeatureKind::FrameCope { member, tools, end: _ } => {
@@ -739,6 +741,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
 /// Assembly records do not feed any of the feature kinds accepted by `local_geometry`.
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
+        load_warnings: _,
         newer_file: _,
         render,
         format,

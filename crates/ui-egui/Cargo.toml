@@ -84,7 +84,8 @@ winreg = "0.56"
 egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }
-solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile"] }
+# test-support: the harness stops the clock its plugin calls' time limits read (see scenario::Harness::new).
+solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile", "test-support"] }
 # Parse the source guard structurally, including code after inline test modules.
 syn = { workspace = true, features = ["visit"] }
 # The catalog guard reads every UI source file as Rust tokens; already in the tree through
