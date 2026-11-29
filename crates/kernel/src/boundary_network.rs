@@ -835,11 +835,8 @@ mod tests {
     #[test]
     fn a_strength_that_folds_is_described() {
         let u = [line3("U1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0))];
-        let fold = |strength: f64, largest: f64| NetworkSurfaceRefusal::StrengthFolds {
-            curve: CurveId { family: Family::U, index: 0 },
-            strength,
-            largest,
-        };
+        let fold =
+            |strength: f64, largest: f64| NetworkSurfaceRefusal::StrengthFolds { curve: CurveId { family: Family::U, index: 0 }, strength, largest };
         for (strength, largest, shown) in [(3.0, 1.9998, "1.9"), (3.0, 2.0, "1.9"), (2.1, 2.0074, "2"), (3.0, 3.0, "2.9"), (2.0, 1.3611, "1.3")] {
             let KernelError::Invalid(m) = describe(fold(strength, largest), &u, &[]) else { panic!("not an invalid input") };
             assert_eq!(m, format!("U1: a tangent strength of {strength} would fold the surface; the largest that fits here is {shown}"));

@@ -1553,9 +1553,8 @@ fn placement(
         nodes.iter().map(|n| n.1).collect(),
     );
     let curve = track.id;
-    let out_of_order = move |_: SolidError| {
-        Stop::Refused(NetworkSurfaceRefusal::CrossedOutOfOrder { curve })
-    };
+    let out_of_order =
+        move |_: SolidError| Stop::Refused(NetworkSurfaceRefusal::CrossedOutOfOrder { curve });
     let (map, at_one) = if ends == [1.0, 1.0] {
         (Monotone::new(xs, ys).map_err(out_of_order)?, None)
     } else {
@@ -2308,7 +2307,12 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         }
     }
     for cond in ends_v.iter().flatten() {
-        let fields: Vec<usize> = der_index_v.get(cond.end).copied().flatten().into_iter().collect();
+        let fields: Vec<usize> = der_index_v
+            .get(cond.end)
+            .copied()
+            .flatten()
+            .into_iter()
+            .collect();
         let check = fold_check(
             cond,
             &mut vs,
@@ -3508,13 +3512,7 @@ fn check_folds(su: &Space, sv: &Space, net: &[Vec<Vec3>], checks: &[FoldCheck]) 
 
 /// [`check_folds`] at `x` along the curve: the least upper bound of the strengths that fit
 /// there, when the requested one folds the section and strength 1 does not.
-fn fold_at(
-    su: &Space,
-    sv: &Space,
-    net: &[Vec<Vec3>],
-    ch: &FoldCheck,
-    x: f64,
-) -> Step<Option<f64>> {
+fn fold_at(su: &Space, sv: &Space, net: &[Vec<Vec3>], ch: &FoldCheck, x: f64) -> Step<Option<f64>> {
     let across = if ch.along_u { sv } else { su };
     if across.degree() > 3 || ch.op.degree() > 3 {
         return Err(internal("a section above cubic"));
@@ -3556,7 +3554,10 @@ fn fold_at(
     // [f(l), f'(l), f(r), f'(r)], each side from inside the piece.
     let mut pieces: Vec<[[f64; 4]; 3]> = Vec::new();
     for w in breaks.windows(2) {
-        let [l, rr] = [w.first().copied().unwrap_or(lo), w.last().copied().unwrap_or(hi)];
+        let [l, rr] = [
+            w.first().copied().unwrap_or(lo),
+            w.last().copied().unwrap_or(hi),
+        ];
         let mut terms = [[0.0; 4]; 3];
         for (slot, (t, der, left)) in [(l, 1, false), (l, 2, false), (rr, 1, true), (rr, 2, true)]
             .into_iter()
@@ -4560,7 +4561,10 @@ mod tests {
         let far = || line(v(0.0, 3.0, 12.0), v(10.0, 3.0, 12.0));
         let (_, largest) = folds(refused(vec![edge(2.0), far()], vec![]), u_id(0));
         eprintln!("G2 loft, σ = 2: the largest that fits {largest} (bound {fold})");
-        assert!(largest < fold && largest > fold - 2e-3, "{largest} vs {fold}");
+        assert!(
+            largest < fold && largest > fold - 2e-3,
+            "{largest} vs {fold}"
+        );
         for sigma in [0.5, 1.3, 2.0] {
             let coons = built(
                 vec![
@@ -6014,7 +6018,10 @@ mod tests {
             let (us, vs) = loft(sigma);
             let (strength, largest) = folds(refused(us, vs), u_id(0));
             eprintln!("σ = {sigma}: refused, the largest that fits {largest}");
-            assert!(strength == sigma && largest < 2.0 && largest > 2.0 - 2e-3, "{largest}");
+            assert!(
+                strength == sigma && largest < 2.0 && largest > 2.0 - 2e-3,
+                "{largest}"
+            );
         }
     }
 
@@ -6045,8 +6052,14 @@ mod tests {
         assert!((least - want).abs() < 1e-6, "{least} vs {want}");
         let (us, vs) = loft(2.1);
         let (_, largest) = folds(refused(us, vs), u_id(0));
-        eprintln!("5°, σ = 2.1: the largest that fits {largest} (bound {})", 2.0 / cos);
-        assert!(largest < 2.0 / cos && largest > 2.0 / cos - 2e-3, "{largest}");
+        eprintln!(
+            "5°, σ = 2.1: the largest that fits {largest} (bound {})",
+            2.0 / cos
+        );
+        assert!(
+            largest < 2.0 / cos && largest > 2.0 / cos - 2e-3,
+            "{largest}"
+        );
     }
 
     /// Two conditioned ends and three curves (#24168 review), all in the plane z = 0 with the
@@ -6060,9 +6073,7 @@ mod tests {
     /// with the slope at least 0.5 mm per unit there.
     #[test]
     fn both_ends_and_three_curves_fold_at_three() {
-        let both = |a: f64, b: f64| {
-            vec![plane_edge(0.0, 10.0, a), plane_edge(10.0, 0.0, b)]
-        };
+        let both = |a: f64, b: f64| vec![plane_edge(0.0, 10.0, a), plane_edge(10.0, 0.0, b)];
         let (_, largest) = folds(refused(both(3.0, 3.0), vec![]), u_id(0));
         eprintln!("both ends at 3: the largest that fits {largest}");
         assert!(largest < 3.0 && largest > 3.0 - 3e-3, "{largest}");
@@ -6142,7 +6153,10 @@ mod tests {
         }
         let (_, largest) = folds(refused(loft(3.0), vec![]), u_id(1));
         eprintln!("far curve at 3: the largest that fits {largest}");
-        assert!(largest < 5.0_f64.sqrt() && largest > 5.0_f64.sqrt() - 2e-3, "{largest}");
+        assert!(
+            largest < 5.0_f64.sqrt() && largest > 5.0_f64.sqrt() - 2e-3,
+            "{largest}"
+        );
     }
 
     /// One conditioned curve, crossed at the start of each crossing curve (#24168 review): the
@@ -6199,10 +6213,12 @@ mod tests {
             let (sn, cs) = det::sin_cos(a);
             v(x, r * cs, r * sn)
         };
-        let arc = |x: f64| curve(move |t: f64| {
-            let (sn, cs) = det::sin_cos(1.2 * t);
-            v(x, r * cs, r * sn)
-        });
+        let arc = |x: f64| {
+            curve(move |t: f64| {
+                let (sn, cs) = det::sin_cos(1.2 * t);
+                v(x, r * cs, r * sn)
+            })
+        };
         for sigma in [0.75, 1.25] {
             let edge = strong(
                 NetworkCurve {
