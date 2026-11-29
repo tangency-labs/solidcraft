@@ -343,7 +343,8 @@ pub fn fixup_knot_vector(knots: &mut [f64], tol2d: f64) {
 }
 
 /// [`fixup_knot_vector`] on a curve's knots, then [`drop_empty_basis`] (not upstream), so
-/// that no knot repeats more than `degree + 1` times.
+/// that no knot of a curve with a domain and `m = n + p + 1` repeats more than
+/// `degree + 1` times. The curve can lose control points (`n` shrinks).
 pub fn fixup_curve_knots(c: &mut Curve, tol2d: f64) {
     fixup_knot_vector(c.knots_mut(), tol2d);
     drop_empty_basis(c);
@@ -352,12 +353,13 @@ pub fn fixup_curve_knots(c: &mut Curve, tol2d: f64) {
 /// Drops the control points whose basis function has no support, and says whether it
 /// dropped any (not upstream). Knots [`fixup_knot_vector`] makes one can empty a span: a
 /// last span shorter than the scaled zero (a trim cut a hair past a knot) leaves
-/// `u_j = u_(j+p+1)` for each control point `P_j` that bore only on it, and `N_(j,p)` is
-/// zero wherever `u_j = u_(j+p+1)` (local support, *The NURBS Book* P2.1). Each such
-/// `P_j` goes with `u_j`, one knot of the run: the windows of `p + 2` knots the other
-/// basis functions are built on are the same sequences as before, so the curve is the
-/// same at every parameter of its domain off the run's knot (and its one-sided value
-/// there), and no knot repeats more than `degree + 1` times. A curve of no domain
+/// `u_j = ... = u_(j+p+1)` for each control point `P_j` that bore only on it, and
+/// `N_(j,p)` is zero wherever `u_j = u_(j+p+1)` (local support, *The NURBS Book* P2.1).
+/// Each such `P_j` goes with `u_j`, one knot of the run: the windows of `p + 2` knots the
+/// other basis functions are built on are the same sequences as before, so the curve is
+/// the same at every parameter of its domain off the run's knot (and its one-sided value
+/// there), and no knot repeats more than `degree + 1` times. Its control polygon loses
+/// the dropped points (a hull of it can shrink). A curve of no domain
 /// (`u_p = u_(n+1)`), or with knots that do not fit its points, keeps them all; one with
 /// a domain keeps the `p + 1` points of a span at least, so [`Curve::new`] (which refuses
 /// only empty arrays) takes what is kept.
@@ -368,8 +370,11 @@ pub fn drop_empty_basis(c: &mut Curve) -> bool {
     if pw.len().checked_add(p).and_then(|k| k.checked_add(1)) != Some(u.len()) {
         return false;
     }
-    // below `pw.len()`, `j + p + 1` is below `u.len()`
-    let empty = |j: usize| matches!((u.get(j), u.get(j + p + 1)), (Some(a), Some(b)) if a == b);
+    // below `pw.len()`, `j + p + 1` is below `u.len()`; every knot of the window equal
+    let empty = |j: usize| {
+        u.get(j..=j + p + 1)
+            .is_some_and(|w| w.iter().all(|t| Some(t) == w.first()))
+    };
     let domain = matches!((u.get(p), u.get(pw.len())), (Some(a), Some(b)) if a < b);
     if !(domain && (0..pw.len()).any(empty)) {
         return false;
@@ -2932,6 +2937,39 @@ mod tests {
         let mut kept = c.clone();
         assert!(!drop_empty_basis(&mut kept));
         assert_eq!(kept.knots(), c.knots());
+    }
+
+    /// Runs longer than degree + 1 at the start and inside: at degree 2, knot 0 four times
+    /// leaves `N_0` no support (`u_0 = u_3`) and knot 2 four times `N_5` (`u_5 = u_8`).
+    /// `P_0` and `P_5` go with one knot of each run; the curve is the same on both sides of
+    /// each run's knot.
+    #[test]
+    fn runs_at_the_start_and_inside_lose_their_dead_points() {
+        let pw: Vec<CPoint> = (0..9)
+            .map(|i| {
+                let x = f64::from(i);
+                CPoint::new(x, x * x - 3.0 * x, 1.0 - 0.1 * x, NOW)
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0];
+        let source = Curve::new(pw.clone(), 2, knots).unwrap();
+        let mut c = source.clone();
+        assert!(drop_empty_basis(&mut c));
+        assert_eq!(
+            c.knots(),
+            [0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0]
+        );
+        let want: Vec<CPoint> = [1, 2, 3, 4, 6, 7, 8].iter().map(|&i| pw[i]).collect();
+        assert_eq!(c.cpts(), &want[..]);
+        for t in [0.25, 0.5, 1.0, 1.5, 1.999, 2.0, 2.5, 2.999] {
+            for side in [Side::Left, Side::Right] {
+                assert_eq!(
+                    crv_eval(&c, t, side).unwrap(),
+                    crv_eval(&source, t, side).unwrap(),
+                    "t = {t}"
+                );
+            }
+        }
     }
 
     /// Regression (UB-33, smlib#79 2391302, solidcore#2273): `der == MAX_DERIV` is
