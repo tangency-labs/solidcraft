@@ -510,8 +510,15 @@ impl Connection {
             let Some(o) = &self.outstanding else { return Ok(Waited::Nothing) };
             let what = o.what.clone();
             if self.is_cancelled() {
-                let _ = self.cancel(json!({}));
-                return Ok(Waited::Cancelled);
+                return match self.cancel(json!({})) {
+                    Ok(reply) if reply["done"] == true => Ok(Waited::Done(reply.get("reply").cloned().unwrap_or(Value::Null))),
+                    Ok(reply) if reply["cancelled"].is_null() => Ok(Waited::Nothing),
+                    Ok(_) => Ok(Waited::Cancelled),
+                    // A request already running on the window thread may refuse cancellation.
+                    // Its result is still pending; stop waiting without claiming it was stopped.
+                    Err(CallError::Refused(_)) => Ok(Waited::Running),
+                    Err(error) => Err(error),
+                };
             }
             let r = self.ask_pending()?;
             if r.get("pending").is_none_or(Value::is_null) {
