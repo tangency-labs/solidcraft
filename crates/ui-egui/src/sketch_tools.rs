@@ -3308,6 +3308,33 @@ mod glyph_zoom_tests {
         assert_eq!(crate::icons::markers::glyph_icon(k.name()), Some("c_midpoint"));
     }
 
+    /// A tangent constraint's badge sits on the point where the two curves touch, not on the
+    /// middle of each of them (#18817).
+    #[test]
+    fn a_tangent_constraints_badge_sits_on_its_contact_point() {
+        use solidcraft_engine::sketch::{ConstraintKind, CurveKind, Sketch};
+        let mut sk = Sketch::new();
+        let (Ok(a), Ok(b), Ok(c)) = (
+            sk.add_point(super::Vec2::new(0.0, 0.0), None),
+            sk.add_point(super::Vec2::new(40.0, 0.0), None),
+            sk.add_point(super::Vec2::new(20.0, 10.0), None),
+        ) else {
+            panic!("points");
+        };
+        let Ok(line) = sk.add_curve(CurveKind::Line { a, b }, None) else { panic!("line") };
+        let Ok(circle) = sk.add_curve(CurveKind::Circle { c, r: 10.0 }, None) else { panic!("circle") };
+        // The contact point, on both curves, the way the issue's sketch carries it.
+        let Ok(p) = sk.add_point(super::Vec2::new(20.0, 0.0), None) else { panic!("contact point") };
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: circle }, None).unwrap();
+        let k = ConstraintKind::Tangent { a: circle, b: line };
+        let anchors = super::glyph_anchors(&sk, &k);
+        assert!(!anchors.is_empty(), "the tangent has a badge");
+        for (at, _) in &anchors {
+            assert!((at.x - 20.0).abs() < 1e-9 && at.y.abs() < 1e-9, "the badge is on the contact point (20, 0): {at:?}");
+        }
+    }
+
     /// Opt-in filtering ties visible glyphs to selected curves and points, including a
     /// curve's endpoints. Without a selection the normal glyph list is untouched (#18817).
     #[test]

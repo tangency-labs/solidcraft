@@ -280,6 +280,40 @@ fn glyphs_and_snaps() {
     assert!(sn["snaps"].as_array().unwrap().iter().any(|x| x["type"] == "horizontal"), "{sn}");
 }
 
+/// A tangent constraint's glyph sits on the point where the two curves touch, not on the middle
+/// of one of them (#18817).
+#[test]
+fn a_tangent_glyph_sits_on_its_contact_point() {
+    let mut s = new_sketch();
+    // A line along x, a circle resting on it, and the point where they touch.
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["line"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 10], "radius": 10, "id": "circle"}));
+    run(&mut s, "sketch.point", json!({"point": [20, 0], "id": "contact"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "line", "b": "contact"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "circle", "b": "contact"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "circle", "b": "line"}));
+    // The contact point: the one point both curves hold.
+    let sk = sketch(&s);
+    let tangent = sk.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Tangent { .. })).expect("the tangent");
+    let ConstraintKind::Tangent { a, b } = tangent.kind else { panic!("tangent") };
+    let on_curve = |curve: usize| -> Vec<usize> {
+        sk.constraints
+            .iter()
+            .filter_map(|c| match c.kind {
+                ConstraintKind::PointOnCurve { p, c: cc } if cc == curve => Some(p),
+                _ => None,
+            })
+            .collect()
+    };
+    let contact = on_curve(a).into_iter().find(|p| on_curve(b).contains(p)).expect("the contact point");
+    let expected = sk.point(contact).expect("the contact point's place");
+    let g = run(&mut s, "sketch.glyphs", json!({}));
+    let glyph = g["glyphs"].as_array().unwrap().iter().find(|g| g["id"] == tangent.id).expect("the tangent's glyph");
+    let at = glyph["at"].as_array().expect("the glyph's place");
+    let (x, y) = (at[0].as_f64().unwrap(), at[1].as_f64().unwrap());
+    assert!((x - expected.x).abs() < 1e-6 && (y - expected.y).abs() < 1e-6, "the tangent's glyph is on the contact point {expected:?}: {glyph}");
+}
+
 #[test]
 fn auto_constrain_refuses_parameter_exhaustion_without_changing_the_design() {
     let mut s = new_sketch();
