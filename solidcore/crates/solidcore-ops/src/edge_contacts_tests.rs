@@ -2,7 +2,7 @@
 //! is with its faces, run and gap checked by hand; a gap, an overlap and the reach; the order of
 //! the bodies changing nothing but the order of the fields; a narrow face and a narrow hole on a
 //! long edge; a plate leaning on its edge; faces at two heights not flush; a pair at the edge of
-//! the reach found in neither order.
+//! the reach found in neither order; faces meeting at an angle on one edge not flush.
 
 #![allow(
     clippy::unwrap_used,
@@ -224,8 +224,8 @@ fn faces_at_two_heights_are_not_flush() {
 }
 
 /// A side edge from `ends[0]` to `ends[1]`, its facing face's normal `facing`, its other face's
-/// `+z` in the plane z = 0 (only `flush_edges` reads these).
-fn side(id: u32, ends: [[f64; 3]; 2], facing: [f64; 3]) -> SideEdge {
+/// `flush` (only `flush_edges` reads these).
+fn side(id: u32, ends: [[f64; 3]; 2], facing: [f64; 3], flush: [f64; 3]) -> SideEdge {
     let p = |[x, y, z]: [f64; 3]| Point3::new(x, y, z);
     let plane = |normal: [f64; 3]| FacePlane {
         point: p(ends[0]),
@@ -236,7 +236,7 @@ fn side(id: u32, ends: [[f64; 3]; 2], facing: [f64; 3]) -> SideEdge {
         ends: ends.map(p),
         faces: [
             (FaceId::from_index(2 * id), plane(facing)),
-            (FaceId::from_index(2 * id + 1), plane([0.0, 0.0, 1.0])),
+            (FaceId::from_index(2 * id + 1), plane(flush)),
         ],
         inward: [Vec3::new(0.0, 0.0, 0.0); 2],
     }
@@ -256,11 +256,13 @@ fn a_pair_at_the_edge_of_the_reach_is_kept_in_both_orders_or_in_neither() {
         1,
         [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
         [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
     ));
     let b = one(side(
         2,
         [[0.0, 1.0, 0.0], [10.0, 2.0, 0.0]],
         [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
     ));
     for (reach, want) in [(1.995, 0), (2.5, 1)] {
         let (ab, ba) = (
@@ -273,4 +275,22 @@ fn a_pair_at_the_edge_of_the_reach_is_kept_in_both_orders_or_in_neither() {
             "reach {reach}: {ab:?} {ba:?}"
         );
     }
+}
+
+#[test]
+fn faces_meeting_at_an_angle_on_one_edge_are_not_flush() {
+    // Two edges on one line, the faces beside them both through it: flush when both face +z,
+    // not when one is turned 10 degrees about the edge.
+    let edge = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    let a = one(side(1, edge, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
+    let level = one(side(2, edge, [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]));
+    let turned = one(side(
+        2,
+        edge,
+        [0.0, -1.0, 0.0],
+        [0.0, 0.173_648_177_666_930_3, 0.984_807_753_012_208],
+    ));
+    assert_eq!(flush_edges(&a, &level, REACH, TOL).len(), 1);
+    assert!(flush_edges(&a, &turned, REACH, TOL).is_empty());
+    assert!(flush_edges(&turned, &a, REACH, TOL).is_empty());
 }
