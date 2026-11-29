@@ -53,6 +53,7 @@ use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::Surface;
 use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face_p4;
@@ -497,14 +498,33 @@ impl FilletSession<'_> {
         rollover: Rollover,
     ) -> Result<()> {
         let geoms = self.objects.solver(id)?.base().fillet_geoms();
-        let support = crate::topology::face::p2::surface(self.objects.target, rollover.face)?
-            .ok_or_else(|| {
-                Failure::new(OP, BlendFailure::FaceHasNoSurface)
-                    .with_status(SM_ERR_NULL_POINTER)
-                    .at(EntityRef::Face(rollover.face))
-                    .into_error()
+        // a rail rolled onto an edge takes the support its trial carried, from the same inputs
+        let (support, rollover) = if rollover.onto_edge {
+            let inputs = self.rollover_inputs(id)?.ok_or_else(|| {
+                defect(
+                    "a round rolled onto an edge has no roll-over inputs: its sections were \
+                     solved from them",
+                    SM_ERR,
+                )
+            })?;
+            onto_edge_roll(k, &*self.objects.target, &inputs, rail, rollover)?.ok_or_else(|| {
+                defect(
+                    "a round rolled onto an edge has no support: its trial built one",
+                    SM_ERR,
+                )
             })?
-            .clone_for_evaluation()?;
+        } else {
+            let face_surface =
+                crate::topology::face::p2::surface(self.objects.target, rollover.face)?
+                    .ok_or_else(|| {
+                        Failure::new(OP, BlendFailure::FaceHasNoSurface)
+                            .with_status(SM_ERR_NULL_POINTER)
+                            .at(EntityRef::Face(rollover.face))
+                            .into_error()
+                    })?
+                    .clone_for_evaluation()?;
+            (face_surface, rollover)
+        };
         let solver = self.objects.solver_mut(id)?.base_mut();
         roll_solver_surface(k, solver, rail, &support, rollover)?;
         let sign = if rollover.opposite_normals { -1.0 } else { 1.0 };
@@ -988,6 +1008,34 @@ fn carried(
     Ok(trial?.unwrap_or(false))
 }
 
+/// The support a rail rolls onto an edge on, with the rollover it takes (its sign from the
+/// support's offset), or `None` where the edge's pipe has none ([`edge_pipe_support`]).
+///
+/// # Errors
+/// Those of [`edge_pipe_support`].
+fn onto_edge_roll(
+    k: &Kernel,
+    target: &Brep,
+    inputs: &Inputs,
+    rail: usize,
+    rollover: Rollover,
+) -> Result<Option<(Surface, Rollover)>> {
+    let Some(support) = edge_pipe_support(k, target, inputs, rail, rollover)? else {
+        return Ok(None);
+    };
+    let Some(&offset) = inputs.offsets.get(rail) else {
+        return Ok(None);
+    };
+    let opposite_normals = support.offset * offset < 0.0;
+    Ok(Some((
+        support.surface,
+        Rollover {
+            opposite_normals,
+            ..rollover
+        },
+    )))
+}
+
 /// The pipe about `rollover.edge` as `rail`'s support: its fan runs from the faces' outward
 /// normals at the edge's middle, the rolled-off face `inputs.faces[rail]` and `rollover.face`
 /// (`None` where a face has no surface or the drop fails), with those normals.
@@ -1062,18 +1110,15 @@ fn carried_rolled(
             continue;
         };
         if rollover.onto_edge {
-            let Some(support) = edge_pipe_support(k, target, inputs, rail, *rollover)? else {
+            let Some((surface, rolled)) = onto_edge_roll(k, target, inputs, rail, *rollover)?
+            else {
                 return Ok(false);
             };
-            let Some(&offset) = inputs.offsets.get(rail) else {
-                return Ok(false);
-            };
-            rollover.opposite_normals = support.offset * offset < 0.0;
-            roll_solver_surface(k, solver.base_mut(), rail, &support.surface, *rollover)?;
-            let fan_surface = support.surface.clone_for_evaluation()?;
-            let fan = fan_surface.natural_uv_domain_with_nurb(k)?;
+            *rollover = rolled;
+            roll_solver_surface(k, solver.base_mut(), rail, &surface, *rollover)?;
+            let fan = surface.natural_uv_domain_with_nurb(k)?;
             if let Some(slot) = fans.get_mut(rail) {
-                *slot = Some((fan_surface, fan.min().y, fan.max().y));
+                *slot = Some((surface, fan.min().y, fan.max().y));
             }
             continue;
         }
