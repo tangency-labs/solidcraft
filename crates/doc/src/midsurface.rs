@@ -1405,22 +1405,37 @@ struct Bore {
 /// section; a bore square to the wall opens both faces in its own section, and keeps their
 /// openings). However slight the tilt, the two mouths lie apart and what they share is not the
 /// section: the circle-joint tolerance does not decide this. Found from the faces they border,
-/// whether or not their two mouths share anything. The faces of one cylinder (split in several)
-/// are one bore: the same radius and axis, and so the same section centre. Also the cylinder
-/// faces bordering both whose section could not be placed: a refusal to say, never taken for no
-/// bore.
+/// whether or not their two mouths share anything. The faces of one cylinder (split in several,
+/// as a STEP file often keeps it: two halves along its axis, or two pieces stacked across it,
+/// each bordering one face) are one bore: the same radius and axis, and so the same section
+/// centre. A bore is the faces of one cylinder that together border both faces. Also the
+/// cylinder faces whose section could not be placed and that border both faces, alone or with
+/// a face of a cylinder of the same radius and axis direction: a refusal to say, never taken for
+/// no bore.
 fn slanted_bores(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, mid: &OutwardPlane) -> (Vec<Bore>, Vec<usize>) {
     let Look { body, q, tol, .. } = *look;
     let frame = frame_of(&a.plane);
-    let second = neighbours(q, faces[1]);
-    let mut found: Vec<Bore> = Vec::new();
-    let mut unplaced = Vec::new();
+    let (first, second) = (neighbours(q, faces[0]), neighbours(q, faces[1]));
+    let mut candidates: Vec<usize> = first.iter().chain(&second).copied().filter(|g| !faces.contains(g)).collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    // Each cylinder found, with which of the two faces its faces border.
+    let mut found: Vec<(Bore, [bool; 2])> = Vec::new();
+    // The faces whose section could not be placed, with their cylinder and the faces they border.
+    let mut refused: Vec<(usize, CylinderFace, [bool; 2])> = Vec::new();
+    let same = (body.size() * 1e-9).max(1e-12);
+    // The same radius and axis direction (either way along it): a comparison of the faces' own
+    // numbers.
+    let alike = |x: &CylinderFace, c: &CylinderFace| {
+        (x.radius - c.radius).abs() <= same && (near(x.axis, c.axis, 1e-9) || near(x.axis, c.axis.map(|v| -v), 1e-9))
+    };
     // Where the bore's axis crosses `plane`, in `a`'s frame.
     let centre_in = |plane: &OutwardPlane, c: &CylinderFace| -> Option<Vec2> {
         let Ok(Some(PlaneCylinder::Ellipse { ellipse, .. })) = plane_meets_cylinder(plane, c.axis_point, c.axis, c.radius) else { return None };
         ms::in_frame(&frame, ellipse.centre).ok().map(|[u, v]| Vec2::new(u, v))
     };
-    for g in neighbours(q, faces[0]).into_iter().filter(|g| second.contains(g) && !faces.contains(g)) {
+    for g in candidates {
+        let borders = [first.contains(&g), second.contains(&g)];
         let Some(bore) = round_face(body, q, g, tol) else { continue };
         let c = bore.cylinder;
         // A bore's material lies away from its axis (the kernel decided it): a slanted round
@@ -1431,40 +1446,52 @@ fn slanted_bores(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, mid: &Outwa
         let ellipse = match plane_meets_cylinder(mid, c.axis_point, c.axis, c.radius) {
             Ok(Some(PlaneCylinder::Ellipse { ellipse, tilted: true, .. })) => ellipse,
             Err(_) => {
-                unplaced.push(g);
+                refused.push((g, c, borders));
                 continue;
             }
             Ok(_) => continue,
         };
         let Ok([u, v]) = ms::in_frame(&frame, ellipse.centre) else {
-            unplaced.push(g);
+            refused.push((g, c, borders));
             continue;
         };
         let centre = Vec2::new(u, v);
         // The same cylinder split in faces: the same radius and axis (either way along it), so
-        // the same section, read to rounding (a comparison of the faces' own numbers). Two
-        // cylinders whose sections lie close are two bores, whatever the tolerance asked for.
-        let same = (body.size() * 1e-9).max(1e-12);
-        let neg = c.axis.map(|x| -x);
-        if let Some(x) = found.iter_mut().find(|x| {
-            (x.cylinder.radius - c.radius).abs() <= same
-                && (near(x.cylinder.axis, c.axis, 1e-9) || near(x.cylinder.axis, neg, 1e-9))
-                && near([x.centre.x, x.centre.y, 0.0], [u, v, 0.0], same)
-        }) {
+        // the same section, read to rounding. Two cylinders whose sections lie close are two
+        // bores, whatever the tolerance asked for.
+        if let Some((x, seen)) = found.iter_mut().find(|(x, _)| alike(&x.cylinder, &c) && near([x.centre.x, x.centre.y, 0.0], [u, v, 0.0], same)) {
             x.faces.push(g);
+            seen[0] |= borders[0];
+            seen[1] |= borders[1];
             continue;
         }
         let (Ok(quarters), Some(ma), Some(mb)) = (ellipse_in_frame(&frame, &ellipse), centre_in(&outward(a), &c), centre_in(&outward(b), &c)) else {
-            unplaced.push(g);
+            refused.push((g, c, borders));
             continue;
         };
         let segs = quarters
             .iter()
             .map(|k| Seg2::Conic { a: Vec2::new(k.a[0], k.a[1]), apex: Vec2::new(k.apex[0], k.apex[1]), b: Vec2::new(k.b[0], k.b[1]), w: k.w })
             .collect();
-        found.push(Bore { section: Region2 { outer: Loop2 { segs }, holes: Vec::new() }, centre, faces: vec![g], mouths: [ma, mb], cylinder: c });
+        found.push((
+            Bore { section: Region2 { outer: Loop2 { segs }, holes: Vec::new() }, centre, faces: vec![g], mouths: [ma, mb], cylinder: c },
+            borders,
+        ));
     }
-    (found, unplaced)
+    // A face that could not be placed is said when it borders both faces, or one while another
+    // face of a cylinder like its own borders the other (the same cylinder, perhaps: not known
+    // without its section, so said rather than dropped).
+    let unplaced = refused
+        .iter()
+        .filter(|(g, c, borders)| {
+            let others = found.iter().filter(|(x, _)| alike(&x.cylinder, c)).map(|(_, s)| *s);
+            let more = refused.iter().filter(|(h, d, _)| h != g && alike(d, c)).map(|(_, _, s)| *s);
+            let all = others.chain(more).fold(*borders, |acc, s| [acc[0] || s[0], acc[1] || s[1]]);
+            all[0] && all[1]
+        })
+        .map(|(g, _, _)| *g)
+        .collect();
+    (found.into_iter().filter(|(_, [x, y])| *x && *y).map(|(bore, _)| bore).collect(), unplaced)
 }
 
 /// A mid-sheet: the part of the plane halfway between a pair of faces that the pair shares, as a
@@ -3692,6 +3719,122 @@ mod tests {
         assert_eq!(flat[0].filled_over, 0.0, "{:?}", flat[0]);
         let s = sheets(&part, std::slice::from_ref(flat[0])).unwrap();
         assert_eq!(s.iter().map(|x| x.holes.len()).sum::<usize>(), 2, "{s:?}");
+    }
+
+    /// The plate of `a_slanted_bore_through_a_plate_is_carried_as_the_ellipse_it_cuts_the_halfway_plane_in`
+    /// (40 x 30 x 2, a bore of radius 3 through (20, 15, 1) tilted 30 degrees from z toward x),
+    /// and the bore's axis.
+    fn slanted_bore_plate() -> (Body, Vec3) {
+        let (s30, c30) = (0.5, 3f64.sqrt() / 2.0);
+        let axis = Vec3::new(s30, 0.0, c30);
+        let drill = solidcraft_kernel::cylinder(Vec3::new(20.0, 15.0, 1.0) - axis * 10.0, axis, 3.0, 20.0).unwrap();
+        (cut(&block(40.0, 30.0, 2.0), &drill), axis)
+    }
+
+    /// The faces of `b` that are not flat.
+    fn curved_faces(b: &Body) -> Vec<usize> {
+        b.faces(0.01).unwrap().iter().enumerate().filter(|(_, f)| f.plane_normal.is_none()).map(|(i, _)| i).collect()
+    }
+
+    /// Whether two loops are the same segments, their numbers equal to `tol`.
+    fn same_loop(x: &Loop2, y: &Loop2, tol: f64) -> bool {
+        let p = |v: &Vec2, w: &Vec2| (v.x - w.x).abs() <= tol && (v.y - w.y).abs() <= tol;
+        x.segs.len() == y.segs.len()
+            && x.segs.iter().zip(&y.segs).all(|pair| match pair {
+                (Seg2::Conic { a, apex, b, w }, Seg2::Conic { a: a2, apex: apex2, b: b2, w: w2 }) => {
+                    p(a, a2) && p(apex, apex2) && p(b, b2) && (w - w2).abs() <= tol
+                }
+                (s, t) => s == t,
+            })
+    }
+
+    /// The slanted bore's plate's flat pair and its sheets, checked against the one-face bore's:
+    /// the same overlap (1200 - 9 pi / cos 30), nothing filled over, and the same exact ellipse
+    /// hole.
+    fn same_as_one_face_bore(part: &Body) {
+        let (whole, _) = slanted_bore_plate();
+        let read = |b: &Body| {
+            let a = analyze(b, &opts(5.0)).unwrap();
+            let flat: Vec<Pair> = a.pairs.iter().filter(|p| !p.is_round()).cloned().collect();
+            assert_eq!(flat.len(), 1, "{:?}", a.pairs);
+            let s = sheets(b, &flat).unwrap();
+            (flat, s)
+        };
+        let ((one, s1), (split, s2)) = (read(&whole), read(part));
+        let expected = 1200.0 - 9.0 * PI / (3f64.sqrt() / 2.0);
+        assert!((split[0].overlap_area - expected).abs() < 1e-6, "{} against {expected}: {:?}", split[0].overlap_area, split[0]);
+        assert!((split[0].overlap_area - one[0].overlap_area).abs() < 1e-9, "{:?} against {:?}", split[0], one[0]);
+        assert_eq!(split[0].filled_over, 0.0, "{:?}", split[0]);
+        assert_eq!(split[0].confidence, Confidence::High, "{:?}", split[0]);
+        assert!(split[0].notes.is_empty(), "{:?}", split[0].notes);
+        assert_eq!((s1.len(), s2.len()), (1, 1), "{s2:?}");
+        assert_eq!(s2[0].holes.len(), 1, "{s2:?}");
+        assert!(s2[0].holes[0].segs.iter().all(|x| matches!(x, Seg2::Conic { .. })), "{s2:?}");
+        assert!(same_loop(&s2[0].holes[0], &s1[0].holes[0], 1e-9), "{:?} against {:?}", s2[0].holes, s1[0].holes);
+        let m = solidcraft_kernel::measure(&surface_body(&s2).unwrap()).unwrap();
+        assert!((m.area - expected).abs() < expected * 1e-5, "{} against {expected}", m.area);
+    }
+
+    #[test]
+    fn a_slanted_bore_in_two_halves_along_its_axis_is_cut_as_one_ellipse() {
+        // The slanted bore's cylinder split in two halves by the plane through its axis and y
+        // (the kernel's split gives three pieces here, a half perhaps also cut at the face's own
+        // seam):
+        // each piece borders both faces. One bore, cut as the same ellipse as the one face.
+        let (part, axis) = slanted_bore_plate();
+        let round = curved_faces(&part);
+        assert_eq!(round.len(), 1);
+        let along = Plane { origin: Vec3::new(20.0, 15.0, 1.0), x: axis, y: Vec3::new(0.0, 1.0, 0.0) };
+        let halves = solidcraft_kernel::split_faces(&part, &round, &solidcraft_kernel::SplitTool::Plane(along)).unwrap();
+        assert!(curved_faces(&halves).len() >= 2, "{}", curved_faces(&halves).len());
+        same_as_one_face_bore(&halves);
+    }
+
+    #[test]
+    fn a_slanted_bore_in_two_pieces_stacked_across_its_axis_is_cut_as_one_ellipse() {
+        // The slanted bore's cylinder split by the plane z = 0.5, across its axis: the lower
+        // piece borders only the bottom face, the upper only the top. Together they border both:
+        // one bore, cut as the same ellipse as the one face.
+        let (part, _) = slanted_bore_plate();
+        let round = curved_faces(&part);
+        let across = Plane { origin: Vec3::new(0.0, 0.0, 0.5), ..Plane::XY };
+        let stacked = solidcraft_kernel::split_faces(&part, &round, &solidcraft_kernel::SplitTool::Plane(across)).unwrap();
+        assert_eq!(curved_faces(&stacked).len(), 2);
+        same_as_one_face_bore(&stacked);
+    }
+
+    #[test]
+    fn plates_with_round_and_slanted_holes_read_back_from_step_give_the_same_mid_surface() {
+        // The round-hole plate of `a_hole_through_a_plate_is_carried_to_its_surface_round`
+        // (1200 - 25 pi, a hole of radius 5) and the slanted-bore plate (1200 - 9 pi / cos 30, its
+        // ellipse), each written to STEP and read back (which may keep a bore as several faces):
+        // the same pair, sheet, holes and area as before export.
+        let hole = Loop2::circle(Vec2::new(20.0, 15.0), 5.0);
+        let round = extrude(&Plane::XY, &[Region2 { outer: rect(40.0, 30.0).outer, holes: vec![hole] }], 0.0, 2.0).unwrap().pop().unwrap();
+        let (slanted, _) = slanted_bore_plate();
+        for (solid, expected) in [(round, 1200.0 - 25.0 * PI), (slanted, 1200.0 - 9.0 * PI / (3f64.sqrt() / 2.0))] {
+            let step = solidcraft_kernel::step_export(&[&solid], "SolidCraft").unwrap();
+            let read = solidcraft_kernel::step_import(&step).unwrap();
+            let back = &read.bodies[0].body;
+            assert!(!back.is_mesh());
+            let mid = |b: &Body| {
+                let a = analyze(b, &opts(5.0)).unwrap();
+                let s = sheets(b, &confident(&a)).unwrap();
+                let holes: Vec<f64> = s.iter().flat_map(|x| &x.holes).map(|h| Region2 { outer: h.ccw(), holes: Vec::new() }.area()).collect();
+                let m = solidcraft_kernel::measure(&surface_body(&s).unwrap()).unwrap();
+                (walls(&a), s.len(), holes, m.area)
+            };
+            let ((wa, na, ha, ma), (wb, nb, hb, mb)) = (mid(&solid), mid(back));
+            assert_eq!(wa.len(), 1, "{wa:?}");
+            assert_eq!(wa.len(), wb.len(), "{wa:?} against {wb:?}");
+            for (x, y) in wa.iter().zip(&wb) {
+                assert!((x.0 - y.0).abs() < 1e-6 && (x.1 - y.1).abs() < 1e-6 && x.2 == y.2, "{wa:?} against {wb:?}");
+            }
+            assert_eq!((na, ha.len()), (nb, hb.len()), "{ha:?} against {hb:?}");
+            assert_eq!(ha.len(), 1, "{ha:?}");
+            assert!(ha.iter().zip(&hb).all(|(x, y)| (x - y).abs() < 1e-6), "{ha:?} against {hb:?}");
+            assert!((ma - expected).abs() < 0.05 && (mb - ma).abs() < 1e-6, "{mb} against {ma} and {expected}");
+        }
     }
 
     #[test]
