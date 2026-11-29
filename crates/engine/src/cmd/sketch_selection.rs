@@ -280,25 +280,95 @@ fn line_axis_mode(sk: &Sketch, line: &str) -> Option<&'static str> {
     Some(if d.x.abs() >= d.y.abs() { "horizontal" } else { "vertical" })
 }
 
-/// Symmetry's arguments from three picked sketch ids in any order (#1796): with two points and
-/// a line, the line; with three lines, the only construction line or centerline among them (the
-/// line drawn between the two it mirrors); otherwise the last pick, as before.
-pub fn symmetry_args(picks: &[Value], sketch: Option<&Sketch>) -> Option<Value> {
-    let curve = |v: &Value| match v.as_str() {
-        Some(id) => sketch.and_then(|sk| sk.curve_index(id).and_then(|i| sk.curves.get(i))),
-        None => None,
+/// What one Symmetry pick can be, which decides the roles it can take (#24226).
+#[derive(Clone, Copy, PartialEq)]
+enum SymmetryPick {
+    /// Mirrored, or the centre.
+    Point,
+    /// Mirrored, or the symmetry line.
+    Line,
+    /// A circle or an arc: mirrored only.
+    Round,
+    /// The sketch's own `x` / `y` axis: the symmetry line only.
+    Axis,
+    /// A curve Symmetry doesn't mirror (a spline, an ellipse, a conic): no role.
+    Other,
+    /// Not known here (a model edge or vertex the command projects first, an id that names both a
+    /// point and a curve, no sketch): any role.
+    Unknown,
+}
+
+fn symmetry_pick(pick: &Value, sketch: Option<&Sketch>) -> SymmetryPick {
+    use crate::sketch::CurveKind;
+    let (Some(id), Some(sk)) = (pick.as_str(), sketch) else { return SymmetryPick::Unknown };
+    let curve = sk.curve_index(id).and_then(|i| sk.curves.get(i));
+    match (curve, sk.resolve_point(id)) {
+        (Some(curve), None) => match curve.kind {
+            CurveKind::Line { .. } => SymmetryPick::Line,
+            CurveKind::Circle { .. } | CurveKind::Arc { .. } => SymmetryPick::Round,
+            _ => SymmetryPick::Other,
+        },
+        (None, Some(_)) => SymmetryPick::Point,
+        // The command reads `x` / `y` as the sketch's own axes only when nothing has that id.
+        (None, None) if matches!(id, "x" | "y") => SymmetryPick::Axis,
+        _ => SymmetryPick::Unknown,
+    }
+}
+
+/// Whether the command can mirror `a` and `b` about `about`: two points, two lines or two
+/// circles/arcs, about a line, a sketch axis or a point. An unknown pick fits any role, so this
+/// never rules out a call the command takes.
+fn symmetry_roles_fit(about: SymmetryPick, a: SymmetryPick, b: SymmetryPick) -> bool {
+    use SymmetryPick::{Axis, Line, Other, Point, Round, Unknown};
+    let mirrored = |k: SymmetryPick| matches!(k, Point | Line | Round | Unknown);
+    let pair = match (a, b) {
+        (Unknown, k) | (k, Unknown) => mirrored(k) || k == Other,
+        (a, b) => a == b && mirrored(a),
     };
+    pair && matches!(about, Line | Axis | Point | Unknown)
+}
+
+/// Symmetry's arguments from three picks in any order: which pick the other two mirror about
+/// (#1796, #24226). Each pick's kind decides when only one way of giving the roles suits the
+/// command: two points and a line take the line; two lines and a point, or two circles and a
+/// point, take the point as the centre; two circles and a line take the line. Otherwise (three
+/// lines, three points), as before: the only construction line, centerline or sketch axis among
+/// them (the line drawn between the two it mirrors), else the last pick. The two mirrored picks
+/// keep their order, because the command keeps the first in place and moves the second.
+pub fn symmetry_args(picks: &[Value], sketch: Option<&Sketch>) -> Option<Value> {
+    let [p0, p1, p2] = picks else { return None };
+    let picks = [p0, p1, p2];
+    let kinds = picks.map(|pick| symmetry_pick(pick, sketch));
+    let others = |about: usize| {
+        let mut rest = (0..3).filter(move |i| *i != about);
+        (rest.next().unwrap_or(0), rest.next().unwrap_or(0))
+    };
+    let fits = |about: usize| {
+        let (a, b) = others(about);
+        match (kinds.get(about), kinds.get(a), kinds.get(b)) {
+            (Some(about), Some(a), Some(b)) => symmetry_roles_fit(*about, *a, *b),
+            _ => false,
+        }
+    };
+    let fitting: Vec<usize> = (0..3).filter(|i| fits(*i)).collect();
+    let curve = |v: &Value| v.as_str().and_then(|id| sketch.and_then(|sk| sk.curve_index(id).and_then(|i| sk.curves.get(i))));
     let is_line = |v: &Value| matches!(v.as_str(), Some("x" | "y")) || curve(v).is_some();
     let is_axis = |v: &Value| matches!(v.as_str(), Some("x" | "y")) || curve(v).is_some_and(|c| c.construction || c.centerline);
-    let only = |f: &dyn Fn(&Value) -> bool| {
-        let hits: Vec<usize> = (0..picks.len()).filter(|i| picks.get(*i).is_some_and(f)).collect();
+    // The one pick among `among` that `f` holds for.
+    let only = |among: &[usize], f: &dyn Fn(&Value) -> bool| {
+        let hits: Vec<usize> = among.iter().copied().filter(|i| picks.get(*i).is_some_and(|v| f(v))).collect();
         hits.first().copied().filter(|_| hits.len() == 1)
     };
-    if picks.len() != 3 {
-        return None;
-    }
-    let line = only(&is_line).or_else(|| only(&is_axis)).unwrap_or(2);
-    let mut rest = (0..3).filter(|i| *i != line).filter_map(|i| picks.get(i));
-    let (a, b, line) = (rest.next()?, rest.next()?, picks.get(line)?);
+    // The rule before kinds decided: what a call that works today keeps.
+    let all = [0, 1, 2];
+    let before = only(&all, &is_line).or_else(|| only(&all, &is_axis)).unwrap_or(2);
+    let about = match fitting.as_slice() {
+        [one] => *one,
+        [] => before,
+        _ if fitting.contains(&before) => before,
+        _ => only(&fitting, &is_axis).or_else(|| fitting.last().copied()).unwrap_or(before),
+    };
+    let (a, b) = others(about);
+    let (a, b, line) = (picks.get(a)?, picks.get(b)?, picks.get(about)?);
     (a != b).then(|| json!({"a": a, "b": b, "line": line}))
 }
