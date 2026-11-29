@@ -1,0 +1,26 @@
+{
+  "en": {
+    "section.add_plane": "Add plane"
+  },
+  "ar": {
+    "section.add_plane": "إضافة مستوى"
+  },
+  "de": {
+    "section.add_plane": "Ebene hinzufügen"
+  },
+  "he": {
+    "section.add_plane": "הוספת מישור"
+  },
+  "ja": {
+    "section.add_plane": "平面を追加"
+  },
+  "ko": {
+    "section.add_plane": "평면 추가"
+  },
+  "vi": {
+    "section.add_plane": "Thêm mặt phẳng"
+  },
+  "zh": {
+    "section.add_plane": "添加平面"
+  }
+}

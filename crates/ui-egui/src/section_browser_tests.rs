@@ -913,3 +913,28 @@ fn the_section_dialog_with_saved_sections_fits_the_window_in_german() {
         assert!(parts.iter().any(|(name, _)| name == "dialog:ok"), "{language}: the OK button is drawn ({parts:?})");
     }
 }
+
+/// Add plane in the Section Analysis dialog: the plane picked joins the section and the dialog
+/// stays open, empty, for the next one; OK then leaves both planes, a quarter cut.
+#[test]
+fn add_plane_keeps_the_dialog_open_for_the_next_plane() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into() }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    h.step(&json!({"widget": "Add plane"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.section.len(), 1, "the first plane is in the section");
+    assert!(section_dialog(&h).2.is_empty(), "the dialog stays open with no plane picked");
+    assert!(crate::scenario::handle_at("dialog:hint:section_add").is_some(), "the dialog says the next plane joins");
+
+    if let Some(input) = h.app.dialog.as_mut().and_then(|d| d.inputs.first_mut()) {
+        input.items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into() }];
+    }
+    ok(&mut h);
+    let normals: Vec<_> = h.app.session.section.iter().map(|c| c.normal).collect();
+    assert_eq!(normals.len(), 2, "both planes cut: {normals:?}");
+    assert!(normals[0].y.abs() > 0.99 && normals[1].x.abs() > 0.99, "XZ, then YZ: {normals:?}");
+}

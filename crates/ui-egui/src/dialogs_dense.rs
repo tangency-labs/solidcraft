@@ -1853,6 +1853,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             } else if section_turns_off(&app.session, d.extra.contains_key("plane"), &d.inputs) {
                 ui_kit::text(ui, tr!("section.off_hint"), ui_kit::Text::Hint("section_off"));
             }
+            add_plane_row(app, d, ui);
             saved_section_rows(app, d, ui);
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
@@ -1865,6 +1866,38 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
     // A Cut with bodies in several components lists the ones it may cut (#20647).
     crate::cut_bodies::rows(app, d, ui);
     enter
+}
+
+/// Add plane: the plane picked goes into the section as OK would put it there, and the dialog
+/// stays open, empty, for the next plane, as Section View on a face opens it. Off until a plane
+/// is picked, and once the section would have its most planes.
+fn add_plane_row(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+    let Kind::Section { add, edit, .. } = &d.kind else { return };
+    let now = app.session.section.len() + app.session.section_hidden.len();
+    let after = if *add {
+        now + 1
+    } else if edit.is_some() {
+        now
+    } else {
+        1
+    };
+    let picked = apply_commands(app, d).is_ok_and(|cmds| cmds.first().is_some_and(|(_, p)| p.get("plane").is_some()));
+    let ok = picked && after < solidcraft_engine::view::MAX_SECTION_PLANES;
+    if !ui_kit::button(ui, tr!("section.add_plane"), ui_kit::Button::Enabled(ok)).clicked() || !ok {
+        return;
+    }
+    if let Err(why) = run_dialog(app, d) {
+        app.set_status(why, true);
+        return;
+    }
+    let offset = length_default(&app.session, "0");
+    if let Kind::Section { offset: o, flip, add, edit, .. } = &mut d.kind {
+        (*o, *flip, *add, *edit) = (offset, false, true, None);
+    }
+    if let Some(input) = d.inputs.first_mut() {
+        input.items.clear();
+    }
+    d.extra.remove("plane");
 }
 
 /// What the saved-sections list keeps between frames: the name being typed, the saved section
