@@ -3884,6 +3884,7 @@ M30
             preview: None,
             partial_rx: None,
             built: None,
+            provisional: Default::default(),
             staged: None,
             ready: None,
             sketch: None,
