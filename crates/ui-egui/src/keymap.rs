@@ -134,14 +134,24 @@ impl Recorder {
     }
 
     fn update(&mut self, input: &egui::InputState) -> Recording {
+        self.update_on(input, cfg!(target_os = "windows"))
+    }
+
+    /// `windows`: a held AltGr is Ctrl+Alt ([`with_altgr`]).
+    fn update_on(&mut self, input: &egui::InputState, windows: bool) -> Recording {
         // Cancel on an actual focus loss. The control channel can legitimately open the
         // recorder while the window is already in the background.
         if input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))) {
             return Recording::Cancelled;
         }
+        let mut altgr = altgr_at_start(input);
         for event in &input.events {
+            if let egui::Event::Key { key: egui::Key::AltRight, pressed, .. } = event {
+                altgr = *pressed;
+            }
+            let chord = |modifiers: &egui::Modifiers| with_altgr(*modifiers, altgr, windows);
             match event {
-                egui::Event::ModifiersChanged(modifiers) => self.add_modifiers(*modifiers, input.time),
+                egui::Event::ModifiersChanged(modifiers) => self.add_modifiers(chord(modifiers), input.time),
                 // egui also emits physical left/right modifier key events. They carry
                 // modifier state but must never occupy the chord's ordinary-key slot.
                 egui::Event::Key {
@@ -156,8 +166,9 @@ impl Recorder {
                         | egui::Key::SuperRight,
                     modifiers,
                     ..
-                } => self.add_modifiers(*modifiers, input.time),
+                } => self.add_modifiers(chord(modifiers), input.time),
                 egui::Event::Key { key, pressed, repeat, modifiers, .. } => {
+                    let modifiers = &chord(modifiers);
                     if *pressed && *key == egui::Key::Escape {
                         return Recording::Cancelled;
                     }
@@ -176,7 +187,7 @@ impl Recorder {
                 _ => {}
             }
         }
-        self.add_modifiers(input.modifiers, input.time);
+        self.add_modifiers(with_altgr(input.modifiers, altgr, windows), input.time);
         if let Some(key) = self.key
             && input.keys_down.is_empty()
             && input.modifiers.is_none()
@@ -341,6 +352,62 @@ fn modifier_prefix(mods: egui::Modifiers, modifier: Option<Modifier>) -> String 
         s.push_str("Shift+");
     }
     s
+}
+
+/// A key event as a shortcut sees it ([`chord_keys`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ChordKey {
+    pub key: egui::Key,
+    pub pressed: bool,
+    pub repeat: bool,
+    /// The modifiers egui reported with the key, as `consume_key` matches them.
+    pub raw: egui::Modifiers,
+    /// The shortcut's modifiers: `raw`, with a held AltGr as Ctrl+Alt ([`with_altgr`]).
+    pub modifiers: egui::Modifiers,
+}
+
+/// A shortcut's modifiers with AltGr held: Ctrl+Alt on Windows, which means the same by AltGr
+/// (#23867). For a layout with an AltGr key, winit reports neither Ctrl nor Alt while the right Alt
+/// key is down, so that AltGr+Q types `@`; only the key itself, `AltRight`, says it is held. Text
+/// input keeps those modifiers: only shortcuts see Ctrl+Alt. A right Alt that reports Alt (a
+/// layout without AltGr) changes nothing, nor does any other platform.
+pub(crate) fn with_altgr(mods: egui::Modifiers, altgr: bool, windows: bool) -> egui::Modifiers {
+    if windows && altgr && !mods.alt && !mods.ctrl && !mods.mac_cmd { egui::Modifiers { alt: true, ctrl: true, command: true, ..mods } } else { mods }
+}
+
+/// Whether the right Alt key is down before the frame's first event.
+fn altgr_at_start(input: &egui::InputState) -> bool {
+    input
+        .events
+        .iter()
+        .find_map(|e| match e {
+            egui::Event::Key { key: egui::Key::AltRight, pressed, .. } => Some(!pressed),
+            _ => None,
+        })
+        .unwrap_or_else(|| input.keys_down.contains(&egui::Key::AltRight))
+}
+
+/// The frame's key events in order, each with its shortcut modifiers: AltGr as Ctrl+Alt on
+/// Windows ([`with_altgr`]). A modifier key keeps its own: AltGr alone stays `Alt`.
+pub(crate) fn chord_keys(input: &egui::InputState) -> Vec<ChordKey> {
+    chord_keys_on(input, cfg!(target_os = "windows"))
+}
+
+fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<ChordKey> {
+    let mut altgr = altgr_at_start(input);
+    input
+        .events
+        .iter()
+        .filter_map(|e| {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = e else { return None };
+            if *key == egui::Key::AltRight {
+                altgr = *pressed;
+            }
+            let raw = *modifiers;
+            let modifiers = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
+            Some(ChordKey { key: *key, pressed: *pressed, repeat: *repeat, raw, modifiers })
+        })
+        .collect()
 }
 
 /// The modifier a key is, when it is one.
@@ -1833,6 +1900,129 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The frames' chord keys, as `chord_keys_on` reads them, named as shortcuts.
+    fn chord_names(frames: Vec<Vec<egui::Event>>, windows: bool) -> Vec<Vec<String>> {
+        let ctx = crate::fonts::test_context();
+        frames
+            .into_iter()
+            .map(|events| {
+                let mut names = Vec::new();
+                let raw = egui::RawInput { events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    names = ui.input(|input| {
+                        chord_keys_on(input, windows).into_iter().filter(|c| c.pressed).map(|c| key_name(c.key, c.modifiers)).collect()
+                    });
+                });
+                out.textures_delta.clear();
+                names
+            })
+            .collect()
+    }
+
+    /// #23867: on Windows, with a layout that has AltGr, winit reports neither Ctrl nor Alt while
+    /// the right Alt key is down. Shortcuts take that AltGr as Ctrl+Alt, as Windows does; a right
+    /// Alt that reports Alt, and other platforms, are unchanged.
+    #[test]
+    fn altgr_is_ctrl_alt_in_shortcuts_on_windows() {
+        use egui::{Key, Modifiers};
+        let ctrl_alt = Modifiers { ctrl: true, alt: true, command: true, ..Default::default() };
+        assert_eq!(with_altgr(Modifiers::NONE, true, true), ctrl_alt);
+        assert_eq!(with_altgr(Modifiers::SHIFT, true, true), ctrl_alt | Modifiers::SHIFT);
+        assert_eq!(with_altgr(Modifiers::NONE, false, true), Modifiers::NONE, "AltGr not held");
+        assert_eq!(with_altgr(Modifiers::NONE, true, false), Modifiers::NONE, "not Windows");
+        assert_eq!(with_altgr(Modifiers::ALT, true, true), Modifiers::ALT, "a right Alt that is Alt");
+        let altgr_t = || {
+            vec![
+                event(Key::AltRight, true, Modifiers::NONE),
+                event(Key::T, true, Modifiers::NONE),
+                event(Key::T, false, Modifiers::NONE),
+                event(Key::AltRight, false, Modifiers::NONE),
+                event(Key::T, true, Modifiers::NONE),
+            ]
+        };
+        // AltGr itself stays a bare Alt key; T is Ctrl+Alt+T while it is held, and T after.
+        assert_eq!(chord_names(vec![altgr_t()], true), [["Alt", "Ctrl+Alt+T", "T"]]);
+        assert_eq!(chord_names(vec![altgr_t()], false), [["Alt", "T", "T"]]);
+        // A layout without AltGr: the right Alt key reports Alt.
+        let alt_t = vec![event(Key::AltRight, true, Modifiers::ALT), event(Key::T, true, Modifiers::ALT)];
+        assert_eq!(chord_names(vec![alt_t], true), [["Alt", "Alt+T"]]);
+        // Held from an earlier frame, released in a later one.
+        let frames = vec![
+            vec![event(Key::AltRight, true, Modifiers::NONE)],
+            vec![event(Key::T, true, Modifiers::NONE), event(Key::T, false, Modifiers::NONE)],
+            vec![event(Key::AltRight, false, Modifiers::NONE)],
+            vec![event(Key::T, true, Modifiers::NONE)],
+        ];
+        assert_eq!(chord_names(frames, true), [vec!["Alt"], vec!["Ctrl+Alt+T"], vec![], vec!["T"]]);
+    }
+
+    /// #23867: AltGr+T records as Ctrl+Alt+T on Windows, and AltGr held alone previews Ctrl+Alt.
+    #[test]
+    fn recorder_records_altgr_as_ctrl_alt_on_windows() {
+        use egui::{Key, Modifiers};
+        for (windows, held, expected) in [
+            (true, Modifiers::NONE, "Ctrl+Alt+T"),
+            (false, Modifiers::NONE, "T"),
+            // A layout without AltGr: the right Alt key is Alt.
+            (true, Modifiers::ALT, "Alt+T"),
+        ] {
+            let ctx = crate::fonts::test_context();
+            let mut recorder = Recorder::default();
+            for (time, events, complete) in [
+                (0.0, vec![egui::Event::ModifiersChanged(held), event(Key::AltRight, true, held)], false),
+                (0.5, vec![], false),
+                (0.6, vec![event(Key::T, true, held)], false),
+                (0.7, vec![event(Key::T, false, held)], false),
+                (0.8, vec![event(Key::AltRight, false, Modifiers::NONE), egui::Event::ModifiersChanged(Modifiers::NONE)], false),
+                (1.9, vec![], true),
+            ] {
+                let raw = egui::RawInput { time: Some(time), events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let result = ui.input(|input| recorder.update_on(input, windows));
+                    if complete {
+                        assert!(matches!(result, Recording::Complete(ref binding) if binding == expected), "{expected}");
+                    } else {
+                        assert!(matches!(result, Recording::Waiting), "{expected} at {time}");
+                    }
+                });
+                out.textures_delta.clear();
+                if time == 0.5 && windows && held.is_none() {
+                    let preview = format!("{}…", crate::ui_kit::chord_label("Ctrl+Alt+"));
+                    assert_eq!(recorder.preview(), Some(preview), "AltGr alone previews Ctrl+Alt");
+                }
+            }
+        }
+    }
+
+    /// #23867: a key bound to Ctrl+Alt+Z runs from AltGr+Z on Windows, but not while a text
+    /// field has the keyboard, where AltGr types.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn altgr_runs_a_ctrl_alt_shortcut_on_windows_but_not_in_a_text_field() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10})).unwrap();
+        bind(&mut h.app, "edit.undo", "Ctrl+Alt+Z", true).unwrap();
+        let altgr_z = |h: &mut crate::scenario::Harness| {
+            h.step(&json!({"key": "AltRight", "pressed": true})).unwrap();
+            h.step(&json!({"key": "Z"})).unwrap();
+            h.step(&json!({"key": "AltRight", "pressed": false})).unwrap();
+            h.frames(2);
+        };
+        let done = h.app.session.undo.len();
+        h.call("ui.palette", json!({}));
+        h.frames(3);
+        altgr_z(&mut h);
+        assert_eq!(h.app.session.undo.len(), done, "AltGr types in the palette's field");
+        h.call("ui.palette", json!({"open": false}));
+        h.frames(2);
+        h.step(&json!({"key": "Z"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.undo.len(), done, "Z alone is not Ctrl+Alt+Z");
+        altgr_z(&mut h);
+        assert_eq!(h.app.session.undo.len(), done - 1, "AltGr+Z is Ctrl+Alt+Z");
     }
 
     #[test]
