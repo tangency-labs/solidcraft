@@ -719,7 +719,8 @@ impl Monotone {
     /// # Errors
     ///
     /// [`NurbsFailure::Input`] for fewer than two points, counts that differ, or values that
-    /// are not finite or do not increase strictly.
+    /// are not finite or do not increase strictly; [`NurbsFailure::Numerical`] for points so
+    /// close together that a slope is not a finite number.
     pub fn new(x: Vec<f64>, y: Vec<f64>) -> Result<Monotone> {
         let n = x.len();
         if n < 2 || y.len() != n {
@@ -755,6 +756,11 @@ impl Monotone {
             }
         }
         m.push(d.last().copied().unwrap_or(0.0));
+        // Finite points can still give a secant that overflows (a rise over a width below
+        // the smallest normal number), and then no slope is a number.
+        if !h.iter().chain(&d).chain(&m).all(|c| c.is_finite()) {
+            return refuse(NurbsFailure::Numerical);
+        }
         Ok(Monotone { x, y, m })
     }
 
@@ -1108,5 +1114,13 @@ mod tests {
         assert!(Monotone::new(vec![0.0, 0.0], vec![0.0, 1.0]).is_err());
         assert!(Monotone::new(vec![0.0, 1.0], vec![1.0, 0.0]).is_err());
         assert!(Monotone::new(vec![0.0, f64::NAN], vec![0.0, 1.0]).is_err());
+        // A width below the smallest normal number: each point is finite and increases, but
+        // the secant 1 / 1e-310 overflows. Refused, not a cubic whose value is NaN at its ends.
+        let tiny = Monotone::new(vec![0.0, 1e-310], vec![0.0, 1.0]);
+        assert!(
+            tiny.as_ref()
+                .is_err_and(|e| matches!(e.nurbs_failure(), Some(NurbsFailure::Numerical))),
+            "{tiny:?}"
+        );
     }
 }
