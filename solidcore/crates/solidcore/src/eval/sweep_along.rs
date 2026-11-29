@@ -184,7 +184,7 @@ mod tests {
         let up = plane([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
         let down = plane([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
         assert_eq!(planes_meet_at_angle(&[up.clone(), down]), Some(false));
-        assert_eq!(planes_meet_at_angle(&[up.clone()]), Some(false));
+        assert_eq!(planes_meet_at_angle(std::slice::from_ref(&up)), Some(false));
         assert_eq!(
             planes_meet_at_angle(&[left, cylinder([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])]),
             None
