@@ -424,6 +424,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 | another spine | corner | Turn, Join, Ball, Roll-over or Setback (§3.2) |
 | its face's boundary: the rail reaches a rim | overflow | the blend kept and trimmed at its crease (§3.4) |
 | a face that cannot hold the ball | fold or room | refused, naming the size that fits (§3.3, §3.5) |
+| another blend's rail on a face both roll on, where their bands only meet | touch | where the rails' intersection proves a point: a vertex on each rail there, placed before the faces are made, so the face between them keeps one loop through the touch ([validity-and-tolerances.md](validity-and-tolerances.md) §4; `fillet_executive/session/touching_rails.rs`). A contact the intersection keeps as a range is not split yet, and bands overlapping by close to the tolerance can still fail where the rails are imprinted on the face (a R6 rail against a straight one, tolerance 4e-5: an overlap of 1e-5 builds, one of 3e-5 can fail) |
 
 ### 3.1 The tangent end
 
@@ -555,6 +556,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   meeting this way and picks that share a vertex in one pass: each End of the second pass is
   the single-edge End on the first pass's chamfer (`blend_corner/crossing_ends.rs`, #17026).
   Parallel or converging picks, whose bands overlap along their length, are not split.
+- **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
+  not a feature, and two pieces of a chain joined at a seam's vertex are blended as two
+  solvers joined there. Where the seam of a closed B-spline face (or an extrusion of a closed
+  B-spline curve) cuts off a piece of the chain no longer than the blend reaches (a notch cut
+  just past the seam of an extruded spline outline leaves a sliver of the rim between them),
+  that piece's blend cannot hold the corner at its other end: the corner's mitre lies past the
+  seam, on the next piece's blend. Before the session, the face's seam is moved into the middle
+  of the widest gap the chain leaves on it (`blend/seam_pieces.rs`; the surface split and
+  joined the other way round at that isoline, `surface/spline_seam.rs`), the pieces are one
+  edge again, and the seam is not put back. The unequal chamfer (`chamfer_sides`) takes it so
+  far (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`).
 - **Setback** [44, 43]. Each blend stops at a setback distance from the vertex. The hole has 2n
   sides: n profile curves (the blends' end sections) alternating with n spring curves on the faces.
   Plain trimlines that simply meet give poor shapes for unequal radii, edges far from 90° and

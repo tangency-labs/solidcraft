@@ -5143,6 +5143,37 @@ fn appearances_by_face_body_and_component() {
     assert!(s.execute("appearance.assign", &json!({"faces": [[500, 500, 500]], "color": "#ffffff"})).is_err(), "no face there");
 }
 
+/// A face look on a counterbore's floor does not move to the top face, which lies within pick
+/// distance of its point, while the counterbore is suppressed, rolled back or deleted (#23861).
+#[test]
+fn a_face_look_waits_unattached_while_the_feature_that_made_its_face_is_gone() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Bloc", "body_name": "Bloc"}));
+    run(&mut s, "solid.hole", json!({"face": [20, 15, 10], "position": [20, 15, 10], "diameter": 10, "depth": 1, "name": "Lamage"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 9]], "color": "#ff0000"}));
+    let floor = |s: &mut Session| {
+        let faces = run(s, "appearance.list", json!({"body": "Bloc"}))["body"]["faces"].clone();
+        let faces = faces.as_array().cloned().unwrap_or_default();
+        faces.iter().map(|f| f["face"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    let on_floor = floor(&mut s);
+    assert_eq!(on_floor.len(), 1, "the look is on the counterbore floor");
+    for (gone, back) in [
+        (
+            ("timeline.suppress", json!({"feature": "Lamage", "suppressed": true})),
+            ("timeline.suppress", json!({"feature": "Lamage", "suppressed": false})),
+        ),
+        (("timeline.roll_to", json!({"feature": "Bloc"})), ("timeline.roll_to", json!({}))),
+        (("timeline.delete", json!({"feature": "Lamage"})), ("edit.undo", json!({}))),
+    ] {
+        run(&mut s, gone.0, gone.1.clone());
+        assert_eq!(floor(&mut s), Vec::<u64>::new(), "{}: no face keeps the look, the top face least", gone.0);
+        assert_eq!(s.doc.appearances.faces.len(), 1, "{}: the look is kept for when the face comes back", gone.0);
+        run(&mut s, back.0, back.1);
+        assert_eq!(floor(&mut s), on_floor, "{}: back on the floor", back.0);
+    }
+}
+
 /// The evaluation cache gives exactly what evaluating from scratch gives, through edits,
 /// suppression, roll-back, undo and redo.
 #[test]
@@ -7075,6 +7106,110 @@ fn combine_cut_offset_round_edges() {
     assert_eq!(saved["offset_edges"], "round", "{saved}");
 }
 
+/// A 100 × 60 × 10 plate with a 4 mm pilot hole at (`hx`, 20), and a 10 mm pin 30 tall standing far
+/// off at (200, 200). The pin is kept, so a Combine cut with a placement shows where its copy went.
+fn plate_and_far_pin() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "hx", "expression": "30 mm"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2, "height": 12, "base": ["hx", 20, -1], "operation": "cut", "targets": ["Plate"], "name": "Pilot"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "base": [200, 200, 0], "body_name": "Pin"}));
+    s
+}
+
+/// The placement of a Combine cut against the pilot hole's wall and the plate's top face (#23542).
+fn pin_into_pilot() -> Value {
+    json!([
+        {"type": "concentric", "target": {"circle": [32, 20, 5]}, "tool": {"circle": [205, 200, 15]}},
+        {"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [200, 200, 30]}}
+    ])
+}
+
+/// A Combine's placement moves its tool against the target by assembly constraints (#23542): the
+/// pin, standing 200 mm off, is made concentric with the pilot hole and flush with the plate's top,
+/// so it cuts its 10 mm hole through the plate there, π·5²·10 out of 60000 mm³ in all. The pin
+/// itself stays where it stands, and the cut follows the pilot hole when `hx` moves it.
+#[test]
+fn combine_placement_puts_the_tool_against_the_target() {
+    use solidcore_record::Vec3;
+    use solidcraft_kernel::PointClass;
+    let mut s = plate_and_far_pin();
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": pin_into_pilot()});
+    let reply = run(&mut s, "solid.combine", p);
+    // Concentric and flush leave the pin free only to turn about its axis.
+    assert_eq!(reply["dof"], 1, "{reply}");
+    let vol = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+    let class = |s: &Session, at: Vec3| s.model.state().body("Plate").unwrap().body.classify_point(at).unwrap();
+    let want = 60000.0 - PI * 25.0 * 10.0;
+    assert!(rel(vol(&s, "Plate"), want) < 1e-6, "{} vs {want}", vol(&s, "Plate"));
+    assert!(rel(vol(&s, "Pin"), PI * 25.0 * 30.0) < 1e-9, "the pin is not cut or moved");
+    let pin = solidcraft_kernel::measure(&s.model.state().body("Pin").unwrap().body).unwrap();
+    assert!((pin.centroid - Vec3::new(200.0, 200.0, 15.0)).len() < 1e-6, "the pin stays where it stands: {:?}", pin.centroid);
+    // The 10 mm hole is round the pilot: 4.5 mm off its axis is cut, 5.5 mm is not.
+    assert_eq!(class(&s, Vec3::new(34.5, 20.0, 5.0)), PointClass::Outside);
+    assert_eq!(class(&s, Vec3::new(35.5, 20.0, 5.0)), PointClass::Inside);
+    // The cut follows the pilot hole.
+    run(&mut s, "parameters.change", json!({"name": "hx", "expression": "60 mm"}));
+    assert!(rel(vol(&s, "Plate"), want) < 1e-6, "{} vs {want}", vol(&s, "Plate"));
+    assert_eq!(class(&s, Vec3::new(64.5, 20.0, 5.0)), PointClass::Outside);
+    assert_eq!(class(&s, Vec3::new(34.5, 20.0, 5.0)), PointClass::Inside, "the old place is solid again");
+    // Saved with the feature, and older keys alone read as before.
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(saved["placement"].as_array().map(Vec::len), Some(2), "{saved}");
+    assert_eq!(saved["placement"][1]["type"], "flush", "{saved}");
+}
+
+/// A placement places one tool; rules that disagree are refused, naming the one that can't be met;
+/// a rule whose references don't fit it is refused as `assembly.constraint.create` refuses it.
+#[test]
+fn combine_placement_refusals() {
+    let mut s = plate_and_far_pin();
+    run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Other"}));
+    let refused = |s: &mut Session, p: Value| s.execute("solid.combine", &p).expect_err(&p.to_string()).to_string();
+    let e = refused(&mut s, json!({"target": "Plate", "tools": ["Pin", "Other"], "operation": "cut", "placement": pin_into_pilot()}));
+    assert!(e.contains("places one tool"), "{e}");
+    // The pin's top flush with the plate's top and with its bottom: 10 mm apart.
+    let mut both = pin_into_pilot();
+    if let Some(a) = both.as_array_mut() {
+        a.push(json!({"type": "flush", "target": {"face": [80, 50, 0]}, "tool": {"face": [200, 200, 30]}}));
+    }
+    let e = refused(&mut s, json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "placement": both}));
+    assert!(e.contains("disagree") && e.contains("flush 3"), "{e}");
+    let e = refused(
+        &mut s,
+        json!({"target": "Plate", "tools": ["Pin"], "placement": [{"type": "insert", "target": {"face": [80, 50, 10]}, "tool": {"face": [200, 200, 30]}}]}),
+    );
+    assert!(e.contains("placement 1") && e.contains("insert needs"), "{e}");
+    let e = refused(&mut s, json!({"target": "Plate", "tools": ["Pin"], "placement": []}));
+    assert!(e.contains("placement"), "{e}");
+    // A saved reference on an occurrence the design doesn't have.
+    let ghost = json!({"occurrence": 99, "snap": {"type": "face_center", "pick": [80, 50, 10]}});
+    let e = refused(&mut s, json!({"target": "Plate", "tools": ["Pin"], "placement": [{"type": "mate", "target": ghost, "tool": ghost}]}));
+    assert!(e.contains("not in the design"), "{e}");
+}
+
+/// A placement sent back as the feature saved it (a Redefine) is taken as it is, its facing
+/// included, and the plate comes out the same (#23542).
+#[test]
+fn combine_placement_round_trips_as_saved() {
+    let mut s = plate_and_far_pin();
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": pin_into_pilot()});
+    run(&mut s, "solid.combine", p);
+    let vol = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    let before = vol(&s);
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    run(&mut s, "edit.undo", json!({}));
+    let again = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": saved["placement"]});
+    run(&mut s, "solid.combine", again);
+    assert!(rel(vol(&s), before) < 1e-9, "{} vs {before}", vol(&s));
+    let now = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(now["placement"], saved["placement"]);
+}
+
 /// A 40 × 40 × 20 block, a 10 mm square pin from z 5 to 35 standing in it (its pocket is 15
 /// deep), and the block's volume after `params` (a Combine cut of the pin, kept) from 32000 mm³.
 fn pin_pocket(extra: &[(&str, [f64; 3], [f64; 3])], params: Value) -> (Session, f64) {
@@ -8637,11 +8772,14 @@ fn an_unequal_chamfer_wider_than_a_notch_s_side_edges_builds() {
 
 /// #19691: a 1 mm extrusion of a closed spline with a 0.48 mm notch in its top rim 0.0001 mm
 /// from the spline's seam, its top loop chamfered 0.4 by 0.2 mm, failed with a bare "status
-/// 1007: the chamfer size": the notch's rim was taken to open to a half turn, where an unequal
-/// chamfer folds. Its faces meet square; no scale of the sizes builds beside the sliver the
-/// notch leaves, so it is refused as too large, saying the smaller scales tried do not build.
+/// 1007: the chamfer size", then was refused as too large at every scale tried: the seam cut a
+/// 0.0001 mm piece off the rim between the seam and the notch, whose chamfer could not hold the
+/// mitre at the notch. The side face's seam is moved off the rim into the notch's gap first, so
+/// the rim is one spline edge and the notch's arc, and the chamfer builds. It removes 84.15670
+/// mm^3: the kernel case `fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`
+/// derives it (Pappus along both edges, the two mitres integrated over the chamfers' sections).
 #[test]
-fn an_unequal_chamfer_beside_a_notch_at_a_spline_s_seam_is_refused_by_its_size() {
+fn an_unequal_chamfer_beside_a_notch_at_a_spline_s_seam_builds() {
     let mut s = Session::default();
     let points = [[500.0, 0.0], [379.0, 75.7], [0.0, 90.0], [-379.0, 75.7], [-500.0, 0.0], [-329.0, -65.7], [-0.0, -110.0], [329.0, -65.7]];
     run(&mut s, "sketch.create", json!({"name": "Outline", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
@@ -8650,11 +8788,11 @@ fn an_unequal_chamfer_beside_a_notch_at_a_spline_s_seam_is_refused_by_its_size()
     run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 1.0, "operation": "new", "body_name": "Part"}));
     let notch = json!({"radius": 0.24, "height": 0.5, "base": [499.97443718225014, 0.23873292279060757, 0.5], "axis": "Z", "operation": "cut", "targets": ["Part"]});
     run(&mut s, "solid.cylinder", notch);
+    let before = volume(&mut s);
     let edges = json!([[0.0, -110.0, 1.0], [499.7360050660453, 0.2113444952693031, 1.0]]);
-    let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 0.4, "distance2": 0.2})).unwrap_err().to_string();
-    assert!(!e.contains("1007"), "{e}");
-    assert!(e.contains("larger than the faces beside its edges allow"), "{e}");
-    assert!(e.contains("scales of its sizes tried builds"), "{e}");
+    run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 0.4, "distance2": 0.2}));
+    let removed = before - volume(&mut s);
+    assert!((removed - 84.15670).abs() < 0.002, "{removed}");
 }
 
 /// #18823: a block whose front half slopes at 45 degrees, a groove down the slope (a cylinder of

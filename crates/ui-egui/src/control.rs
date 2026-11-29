@@ -137,7 +137,11 @@ pub(crate) fn post_design_saved(app: &mut SolveApp, document_id: &str, previous:
 
 pub enum Outcome {
     Done(Value),
-    Screenshot { path: Option<String> },
+    Screenshot {
+        path: Option<String>,
+    },
+    /// Reply will be sent on a later frame (`assistant.wait`), without blocking the UI thread.
+    Deferred,
 }
 
 fn ok(v: Value) -> Outcome {
@@ -383,10 +387,10 @@ fn has_plugin_management_steps(steps: &[Value]) -> bool {
 /// to another design (send such steps one by one).
 pub(crate) fn batch_refusal(steps: &[Value]) -> Option<String> {
     if steps.iter().any(|step| batch_step_command(step).is_some_and(|id| id.eq_ignore_ascii_case("plugin.run"))) {
-        return Some(solidcraft_ui_text::tr("ui.plugin_standalone").into());
+        return Some(tr!("ui.plugin_standalone").into());
     }
     if has_plugin_management_steps(steps) {
-        return Some(solidcraft_ui_text::tr("ui.plugin_management_standalone").into());
+        return Some(tr!("ui.plugin_management_standalone").into());
     }
     if let Some((i, c)) = steps.iter().enumerate().find_map(|(i, step)| switches_design(step).map(|c| (i, c))) {
         return Some(format!("engine.batch unavailable: step {i} ({c}) switches to another design"));
@@ -523,10 +527,10 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
 fn script(app: &mut SolveApp, p: &Value) -> Outcome {
     let steps = p.as_array().or_else(|| p.get("commands").and_then(Value::as_array));
     if steps.is_some_and(|steps| steps.iter().any(|step| batch_step_command(step).is_some_and(|id| id.eq_ignore_ascii_case("plugin.run")))) {
-        return err(solidcraft_ui_text::tr("ui.plugin_standalone"));
+        return err(tr!("ui.plugin_standalone"));
     }
     if steps.is_some_and(|steps| has_plugin_management_steps(steps)) {
-        return err(solidcraft_ui_text::tr("ui.plugin_management_standalone"));
+        return err(tr!("ui.plugin_management_standalone"));
     }
     let steps = match solidcraft_engine::script_steps(p) {
         Ok(steps) => steps,
@@ -759,6 +763,32 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         Ok(scope) => scope,
         Err(e) => return err(e),
     };
+    if req.method == "assistant.wait" {
+        let mut p = req.params.clone();
+        if let Some(o) = p.as_object_mut() {
+            o.remove("allow_paths");
+            o.remove("design_folders");
+            o.remove("param_check");
+        }
+        let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
+            let q: params::AssistantWait = match params::parse(&p) {
+                Ok(q) => q,
+                Err(e) => return err(e),
+            };
+            match crate::agent_chat::bridge::wait(app, ctx, req, q, stored) {
+                Ok(Some(v)) => ok(v),
+                Ok(None) => Outcome::Deferred,
+                Err(e) => err(e),
+            }
+        };
+        return match scope {
+            Some(scope) => {
+                let stored = scope.clone();
+                vfs::scoped(Some(scope), || run(app, Some(stored)))
+            }
+            None => run(app, None),
+        };
+    }
     if scope.is_none() && level.is_none() {
         return dispatch(app, ctx, &req.method, &req.params);
     }
@@ -865,6 +895,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
             wrap(result)
         }
         "ui.status_fixture" => wrap(crate::viewport_status_fixture::control(app, p)),
+        "ui.gpu_fixture" => ui_gpu_fixture(app, p),
         "ui.workspace" => with(p, |q| ui_workspace(app, q)),
         "ui.library" => match crate::parts_library::control(app, p) {
             Ok(v) => ok(v),
@@ -986,6 +1017,13 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         },
         "ui.prefs" => wrap(crate::prefs::control(app, p)),
         "ui.agent_chat" => wrap(crate::agent_chat::control(app, ctx, p)),
+        // The Assistant bridge for an external harness (#23624): the app's own methods, which the
+        // chat's gate never lets the Assistant itself call, and no engine command.
+        "assistant.list" => wrap(crate::agent_chat::bridge::list(app)),
+        "assistant.read" => with(p, |q| wrap(crate::agent_chat::bridge::read(app, q))),
+        "assistant.send" => with(p, |q| wrap(crate::agent_chat::bridge::send(app, ctx, q))),
+        "assistant.stop" => with(p, |q| wrap(crate::agent_chat::bridge::stop(app, q))),
+        "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
         "ui.selectOther" => wrap(crate::select_other::control(app, p)),
         "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick(app, &q.item))),
@@ -1086,7 +1124,7 @@ fn ui_blur(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Outcome {
         ctx.request_repaint();
     }
     let availability = crate::prefs::blur_availability(app);
-    let reason = crate::prefs::theme_option_reason(availability).map(|reason| app.tr(reason));
+    let reason = crate::prefs::theme_option_reason(availability).map(|reason| app.tr_by_id(reason));
     ok(
         json!({"radius_px":app.blur.radius(), "max_radius_px":60, "capability":app.blur.capability_for(ctx.viewport_id()), "counters":app.blur.counters(),
             "available": availability == crate::theme_options::Availability::Available, "reason": reason,
@@ -1165,6 +1203,28 @@ fn ui_icon_audit(_app: &mut SolveApp, p: &Value) -> Outcome {
         crate::icon_svg::audit::stop();
     }
     ok(json!({"requested": requested}))
+}
+
+/// `ui.gpu_fixture {action}`, for tests of a lost graphics device: `lose_device` reports the
+/// window's device lost on the next frame, as its lost callback reports a driver reset; `state` says how many lost
+/// devices this session replaced, whether it now draws on the software renderer, and whether the
+/// 3D view's pipelines took the model scene.
+fn ui_gpu_fixture(app: &mut SolveApp, p: &Value) -> Outcome {
+    match p.get("action").and_then(Value::as_str) {
+        Some("lose_device") => {
+            app.graphics.lose_device = true;
+            ok(json!({"asked": true}))
+        }
+        Some("state") => ok(json!({
+            "replaced": app.graphics.replaced,
+            "software": app.graphics.software,
+            "losing": app.graphics.lose_device,
+            "preparing": app.viewport.gpu_preparing,
+            // The view built its model scene and the 3D view's pipelines took it to draw.
+            "drawing": app.viewport.key != 0 && app.viewport.slot.lock().is_ok_and(|slot| slot.is_none()),
+        })),
+        _ => err("ui.gpu_fixture: `action` is `lose_device` or `state`"),
+    }
 }
 
 /// `ui.triad`: screen points of a clicked drawn point's arrows (sketch_move_classic only).
@@ -1352,7 +1412,8 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
             && same_items(&a.hidden_profiles, &b.hidden_profiles)
             && same_items(&a.shown_dimensions, &b.shown_dimensions)
             && same_items(&a.locked_bodies, &b.locked_bodies)
-            && same_items(&a.hidden_folders, &b.hidden_folders))
+            && same_items(&a.hidden_folders, &b.hidden_folders)
+            && a.opacity == b.opacity)
 }
 
 /// `ui.set {...UiState fields}`: UI state and what is hidden.
@@ -2081,6 +2142,7 @@ fn outcome_value(outcome: Outcome) -> Value {
     match outcome {
         Outcome::Done(v) => v,
         Outcome::Screenshot { .. } => background_screenshot_refusal(),
+        Outcome::Deferred => json!({"ok": false, "error": "deferred requests require the window thread"}),
     }
 }
 
@@ -2288,7 +2350,7 @@ fn execute_background(
         Ok(v) => {
             if v.get("continuous").and_then(Value::as_bool) != Some(true) {
                 let label = crate::agent_label::name_in(language, id);
-                session.echo(language.format("ui.command_done", &[("command", label.as_str())]));
+                session.echo(tr!(language, "ui.command_done", command = label.as_str()));
             }
             if id == "sketch.create"
                 && let Some(sketch) = v.get("sketch").and_then(Value::as_u64)
@@ -2453,10 +2515,10 @@ fn script_background(
 ) -> Outcome {
     let steps = p.as_array().or_else(|| p.get("commands").and_then(Value::as_array));
     if steps.is_some_and(|steps| steps.iter().any(|step| batch_step_command(step).is_some_and(|id| id.eq_ignore_ascii_case("plugin.run")))) {
-        return err(solidcraft_ui_text::tr("ui.plugin_standalone"));
+        return err(tr!("ui.plugin_standalone"));
     }
     if steps.is_some_and(|steps| has_plugin_management_steps(steps)) {
-        return err(solidcraft_ui_text::tr("ui.plugin_management_standalone"));
+        return err(tr!("ui.plugin_management_standalone"));
     }
     let steps = match solidcraft_engine::script_steps(p) {
         Ok(steps) => steps,
@@ -3246,7 +3308,7 @@ pub(crate) mod tests {
             assert_eq!(interactive.enabled, enabled);
             assert_eq!(row["enabled"], enabled);
             assert_eq!(row["disabled_reason"], json!(interactive.disabled_reason));
-            assert_eq!(row["disabled_reason"], json!(reason_key.map(|key| app.tr(key))), "each context reports its exact localized refusal");
+            assert_eq!(row["disabled_reason"], json!(reason_key.map(|key| app.tr_by_id(key))), "each context reports its exact localized refusal");
             assert_eq!(crate::panel_runtime::inspect_host_specimen(app).unwrap(), before);
             assert!(std::sync::Arc::ptr_eq(&document, &app.session.doc));
             assert!(std::sync::Arc::ptr_eq(&model, &app.session.model.state()));
@@ -3560,7 +3622,7 @@ pub(crate) mod tests {
         }
         let mut h = crate::scenario::Harness::new();
         h.step(&json!({"panel_fixture":{"preset":"docks"}})).unwrap();
-        let guard = h.app.tr("ui.panel_fixture.guard").to_string();
+        let guard = tr!(h.app, "ui.panel_fixture.guard").to_string();
         click_visible_guard(&mut h, &guard);
         let before = crate::panel_runtime::inspect_host_specimen(&mut h.app).unwrap();
         let editor = &before["runtime"]["probe"]["controllers"][0];
@@ -3887,6 +3949,52 @@ pub(crate) mod tests {
         let (fresh, revision) = now(&mut h);
         assert!(fresh != id && fresh != other, "{fresh}");
         assert!(revision > other_revision, "{revision} after {other_revision}");
+    }
+
+    /// The Assistant bridge (#23624) answers on the control channel, reads as a read where it only
+    /// reads, refuses what it should, and has no method to approve for the person.
+    #[test]
+    fn the_assistant_bridge_is_routed_and_has_no_approval_method() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.ai_features = true;
+        let list = h.call("assistant.list", json!({}));
+        assert_eq!(list["ok"], true, "{list}");
+        assert_eq!(list["result"]["tabs"].as_array().map(Vec::len), Some(1), "{list}");
+        assert_eq!(list["result"]["tabs"][0]["active"], true, "{list}");
+        let read = h.call("assistant.read", json!({}));
+        assert_eq!(read["ok"], true, "{read}");
+        assert_eq!(read["result"]["items"], json!([]), "{read}");
+        let waited = h.call("assistant.wait", json!({}));
+        assert_eq!(waited["ok"], true, "{waited}");
+        assert_eq!(waited["result"]["timed_out"], false, "{waited}");
+        assert_eq!(waited["result"]["items"], json!([]), "{waited}");
+        assert_eq!(h.call("assistant.wait", json!({"timeout_ms": 120_001}))["ok"], false);
+        assert_eq!(h.call("assistant.wait", json!({"document": "a", "documents": ["a"]}))["ok"], false);
+        let reset = h.call("assistant.reset", json!({}));
+        assert_eq!(reset["ok"], true, "{reset}");
+        assert_eq!(reset["result"]["reset"], true, "{reset}");
+        assert_eq!(h.call("assistant.reset", json!({"agent": "no-such-agent"}))["ok"], false);
+        assert_eq!(h.call("assistant.send", json!({"prompt": "  "}))["ok"], false);
+        assert_eq!(h.call("assistant.send", json!({}))["ok"], false, "a prompt is required");
+        assert_eq!(h.call("assistant.read", json!({"limit": -1}))["ok"], false);
+        assert_eq!(h.call("assistant.stop", json!({"document": "nothing"}))["ok"], false);
+        for method in ["assistant.approve", "assistant.permission"] {
+            let reply = h.call(method, json!({}));
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains("unknown method")), "{method}: {reply}");
+        }
+        h.app.preferences.ai_features = false;
+        for (method, params) in [
+            ("assistant.list", json!({})),
+            ("assistant.read", json!({})),
+            ("assistant.send", json!({"prompt": "hello"})),
+            ("assistant.stop", json!({})),
+            ("assistant.reset", json!({})),
+            ("assistant.wait", json!({})),
+        ] {
+            let reply = h.call(method, params);
+            assert_eq!(reply["ok"], false, "{method}: {reply}");
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains("turned off")), "{method}: {reply}");
+        }
     }
 
     /// #6985: while a connection is subscribed, a frame publishes the active design as
@@ -4221,7 +4329,7 @@ pub(crate) mod tests {
         let (req, _rx) = ControlRequest::new("ui.render", json!({"path": path.to_string_lossy(), "width": 200, "height": 140}));
         match handle(app, &crate::fonts::test_context(), &req) {
             Outcome::Done(v) => assert_eq!(v["ok"], true, "{v}"),
-            Outcome::Screenshot { .. } => panic!("ui.render took a screenshot"),
+            Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
         }
         std::fs::read(path).unwrap()
     }
@@ -4325,7 +4433,7 @@ pub(crate) mod tests {
                 assert_eq!(v["ok"], true, "{v}");
                 v["result"]["renderer"].as_str().or(v["renderer"].as_str()).unwrap_or("unknown").to_string()
             }
-            Outcome::Screenshot { .. } => panic!("ui.render took a screenshot"),
+            Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
         };
         (std::fs::read(path).unwrap(), renderer)
     }
@@ -5094,6 +5202,7 @@ pub(crate) mod tests {
             match handle(&mut app, &crate::fonts::test_context(), &req) {
                 Outcome::Done(v) => v,
                 Outcome::Screenshot { path } => json!({"ok": true, "screenshot": path}),
+                Outcome::Deferred => Value::Null,
             }
         };
         let export = |p: String| json!({"command": "file.export", "params": {"path": p}});
@@ -5186,6 +5295,7 @@ pub(crate) mod tests {
             match handle(&mut app, &crate::fonts::test_context(), &req) {
                 Outcome::Done(v) => v,
                 Outcome::Screenshot { path } => json!({"ok": true, "screenshot": path}),
+                Outcome::Deferred => Value::Null,
             }
         };
         let designs = json!([proj.to_string_lossy()]);
@@ -5241,7 +5351,7 @@ pub(crate) mod tests {
             let (req, _rx) = ControlRequest::new(method, params);
             match handle(&mut h.app, &h.ctx, &req) {
                 Outcome::Done(v) => v,
-                Outcome::Screenshot { .. } => Value::Null,
+                Outcome::Screenshot { .. } | Outcome::Deferred => Value::Null,
             }
         }
         raw(&mut h, "ui.view", json!({"view": "top", "animate": true}));
