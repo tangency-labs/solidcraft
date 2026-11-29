@@ -633,17 +633,30 @@ pub fn read_design_geometry(bytes: &[u8]) -> Option<std::sync::Arc<ModelState>> 
     DesignContainerReader::new(Cursor::new(bytes)).ok()?.geometry()?.final_state().ok()
 }
 
-/// Whether `manifest` is a model cache of this build's evaluation source and kernel for `document`.
-/// The application version and commit that wrote it are not asked: another version of the same
-/// evaluation source computed the same model.
-fn current(manifest: &Value, document: &[u8]) -> bool {
+/// How a model cache stands to this build, for its document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheStanding {
+    /// This build's evaluation source and platform computed it: it is this document's model.
+    Current,
+    /// Another evaluation source or platform computed it (an earlier or later version, or the
+    /// same version on another operating system): the same format, producer and kernel, for
+    /// exactly this document, but not this build's result. Only ever shown while this build
+    /// evaluates the design ([`crate::DesignFile::stale`]); never adopted as the model.
+    Stale,
+}
+
+/// How `manifest` stands to this build for `document`: `None` when it is not a model cache of
+/// this format, producer and kernel for exactly `document`. The application version and commit
+/// that wrote it are not asked: another version of the same evaluation source computed the
+/// same model.
+fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    is("format", FORMAT)
-        && is("producer", PRODUCER)
-        && is("evaluation", &evaluation())
-        && is("kernel", KERNEL)
-        && is("document", &digest(document))
-        && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")))
+    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", KERNEL) && is("document", &digest(document))) {
+        return None;
+    }
+    let ours =
+        is("evaluation", &evaluation()) && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")));
+    Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
 }
 
 #[cfg(test)]
@@ -661,25 +674,33 @@ pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
 }
 
 pub(super) fn read_geometry_with<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
-    read_geometry(reader, document, true)
+    current_only(read_geometry(reader, document, true))
+}
+
+fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel> {
+    match read? {
+        (model, CacheStanding::Current) => Ok(model),
+        (_, CacheStanding::Stale) => Err(invalid("model cache key")),
+    }
 }
 
 /// [`read_geometry_with`] for a reader whose document is read next: reading it runs the same
 /// migrations and validation and fails the open when they fail, so validating it here as well
 /// parsed and validated a large design twice (the model is dropped with the failed open).
-pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
+/// It reads a stale cache too ([`CacheStanding::Stale`]), and says which it read.
+pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
     read_geometry(reader, document, false)
 }
 
-fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<SavedModel> {
+/// The model cache and how it stands. A stale cache is decoded with every bound and check a
+/// current one has: it is the same untrusted input.
+fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<(SavedModel, CacheStanding)> {
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
     if container.get("format").and_then(Value::as_str) != Some(VERSION) {
         return Err(invalid("container version"));
     }
     let mut manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
-    if !current(&manifest, document) {
-        return Err(invalid("model cache key"));
-    }
+    let standing = standing(&manifest, document).ok_or_else(|| invalid("model cache key"))?;
     // Validate the small parametric metadata before decoding any geometry.
     if validate {
         #[cfg(test)]
@@ -736,7 +757,7 @@ fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8],
         bodies.push(b);
     }
     let records = manifest.get_mut("model").map(Value::take).ok_or_else(|| invalid("cached model"))?;
-    Ok(SavedModel { records, bodies })
+    Ok((SavedModel { records, bodies }, standing))
 }
 
 /// A 4 x 4 matrix from its 16 numbers in storage order, finite.

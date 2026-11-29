@@ -133,3 +133,58 @@ fn a_loft_returning_to_its_start_plane_has_mass_properties() {
         "{measured}"
     );
 }
+
+/// Six elliptic spline sections on parallel planes, the first a small loop only 0.5 mm before the
+/// next (#15863). With that loop centred on the others the loft builds. Moved 3 mm or more off
+/// their centre line, it used to build a closed body of the wrong shape: its surface swung out
+/// far past every section (to z = -3.2 and y = 21.7 for 4 mm) and its volume fell by a fifth,
+/// to the same 13122.84 mm³ for every such offset. Moved off centre, the loft now either stays
+/// within its sections, near the centred loft's volume, or is refused; it never builds a body
+/// past them.
+#[test]
+fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() {
+    // (x of the plane, half-width along y, half-height along z, centre z)
+    let loft = |first_centre: f64| {
+        let sections = [
+            (-30.0, 2.5, 1.25, first_centre),
+            (-29.5, 7.0, 3.5, 20.0),
+            (-27.8, 12.0, 6.0, 20.0),
+            (-24.5, 16.0, 8.0, 20.0),
+            (-15.0, 19.0, 10.0, 20.0),
+            (0.0, 20.0, 12.0, 20.0),
+        ];
+        let mut s = Session::default();
+        let mut list = Vec::new();
+        for (i, (x, a, b, c)) in sections.into_iter().enumerate() {
+            let name = format!("Sec{i}");
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": x, "name": name}));
+            let points: Vec<[f64; 2]> = (0..12)
+                .map(|k| {
+                    let t = PI * k as f64 / 6.0;
+                    [a * t.sin(), c - b * t.cos()]
+                })
+                .collect();
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            list.push(json!({"sketch": name}));
+        }
+        let built = s.execute("solid.loft", &json!({"sections": list, "operation": "new", "name": "Loft", "body_name": "Body"})).is_ok();
+        (s, built)
+    };
+    let (mut centred, built) = loft(20.0);
+    assert!(built);
+    let want = volume(&mut centred);
+    for first_centre in [17.0, 16.0, 15.0] {
+        let (mut moved, built) = loft(first_centre);
+        if !built {
+            continue;
+        }
+        let (lo, hi) = bounds(&mut moved, "Body");
+        assert!(
+            lo[1] > -20.0 - 0.05 && hi[1] < 20.0 + 0.05 && lo[2] > 8.0 - 0.05 && hi[2] < 32.0 + 0.05,
+            "centre {first_centre}: from {lo:?} to {hi:?}"
+        );
+        let got = volume(&mut moved);
+        assert!(rel(got, want) < 1e-2, "centre {first_centre}: {got} vs {want}");
+    }
+}

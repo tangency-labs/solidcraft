@@ -213,6 +213,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PatternRect { spacing, spacing2, extent, extent2, .. } => vec![spacing, spacing2, extent, extent2],
         D::OffsetPlane { offset } | D::Section { offset, .. } => vec![offset],
         D::OffsetFaces { distance } => vec![distance],
+        D::TransformFace { translate, origin, .. } => translate.iter_mut().chain(origin).collect(),
         D::MeshConvert { tolerance } => vec![tolerance],
         D::MeshSectionStack { from, to, spacing, .. } => vec![spacing, from, to],
         D::Thread { length, options, .. } => {
@@ -230,6 +231,11 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
         D::Stock { margin } => vec![margin],
+        // An empty Tab and Slot row stands for the command's default and stays so.
+        D::TabSlot(t) => [&mut t.spacing, &mut t.tab_width, &mut t.end_distance, &mut t.clearance, &mut t.protrusion]
+            .into_iter()
+            .filter(|v| !v.trim().is_empty())
+            .collect(),
         D::Move { x, y, z, .. } => vec![x, y, z],
         D::CapturePosition(c) => {
             let mut values = Vec::new();
@@ -260,8 +266,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             _ => vec![],
         },
         D::Sheet(k) => match k {
-            Sm::Flange { height, radius, distance, relief_size, own, segments, .. } => {
-                let mut values = vec![height, radius, distance, relief_size];
+            Sm::Flange { height, radius, distance, relief_size, offset, own, segments, .. } => {
+                let mut values = vec![height, radius, distance, relief_size, offset];
                 values.extend(own.iter_mut().map(|(_, _, height)| height));
                 values.extend(segments.iter_mut().flat_map(|(_, list)| list.iter_mut().map(|row| &mut row.height)));
                 values

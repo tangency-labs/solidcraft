@@ -393,9 +393,11 @@ fn detached_panel_host_follows_workspace_and_remembers_its_own_placement() {
     detached.swap(&mut app);
     assert!(app.panel_runtime().is_none());
     let mut remembered = None;
-    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+    ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         assert!(prepare_pop_out_panels(&mut app, ui, rect, Some(&review), "detached.review", &remembered));
-    });
+    })
+    .textures_delta
+    .clear();
     let live = app.panel_runtime().unwrap();
     assert_eq!(live.layout().layout().workspace, review);
     assert_ne!(live.environment().window, root);
@@ -411,9 +413,11 @@ fn detached_panel_host_follows_workspace_and_remembers_its_own_placement() {
     assert_eq!(app.panel_runtime().unwrap().environment().window, root);
     let mut reopened = PopOutPanels::default();
     reopened.swap(&mut app);
-    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+    ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         assert!(prepare_pop_out_panels(&mut app, ui, rect, Some(&review), "detached.review", &remembered));
-    });
+    })
+    .textures_delta
+    .clear();
     let live = app.panel_runtime().unwrap();
     assert_eq!(live.layout().layout().workspace, review);
     assert!(live.layout().layout().section(&browser).unwrap().collapsed);
@@ -14429,6 +14433,102 @@ fn plugin_panel_toolbar_button_receives_selected_table_row() {
 }
 
 #[test]
+fn plugin_panel_table_double_click_on_cell_text_runs_on_edit() {
+    use solidcraft_engine::plugin::ui::*;
+
+    let run_draw = |on_select: Option<String>, target_text: &str| -> Vec<(String, UiEvent)> {
+        let mut panel = plugin_table_snapshot();
+        if let Widget::Table(spec) = &mut panel.panel.layout.nodes[0].widget {
+            spec.on_select = on_select;
+        }
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut frame = |time: f64, events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 220.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0);
+                },
+            )
+        };
+        frame(0.50, Vec::new());
+        let output = frame(0.52, Vec::new());
+        let row_rect = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-0").unwrap();
+        let text_shape = crate::test_support::text_shapes(&output).find(|s| s.galley.job.text == target_text).unwrap();
+        let at = egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()).center();
+        assert!(row_rect.contains(at), "cell text `{target_text}` center {at:?} must lie inside row {row_rect:?}");
+        // Timed double-click matching issue #23396: 40 ms press, 80 ms gap.
+        frame(1.00, crate::test_support::pointer(at, true));
+        frame(1.04, crate::test_support::pointer(at, false));
+        frame(1.12, crate::test_support::pointer(at, true));
+        frame(1.16, crate::test_support::pointer(at, false));
+        actions
+    };
+
+    let edit_event = UiEvent { panel: "tools".into(), event: EventKind::Edit, path: "/tools".into(), row: Some("tool-0".into()), value: None };
+    let select_event = UiEvent { panel: "tools".into(), event: EventKind::Select, path: "/tools".into(), row: Some("tool-0".into()), value: None };
+
+    assert_eq!(
+        run_draw(None, "Cutter 0"),
+        vec![("edit".into(), edit_event.clone())],
+        "double-clicking the first column's label text must fire on_edit when on_select is null (#23396)"
+    );
+    assert_eq!(
+        run_draw(None, "1.000 in"),
+        vec![("edit".into(), edit_event.clone())],
+        "double-clicking another column's label text must also fire on_edit (#23396)"
+    );
+    assert_eq!(
+        run_draw(Some("choose".into()), "Cutter 0"),
+        vec![("choose".into(), select_event), ("edit".into(), edit_event)],
+        "double-clicking cell text with on_select declared fires Select on click 1 and Edit on click 2"
+    );
+
+    // Also verify end-to-end inside the shared WorkspacePanelHost + PluginController with realistic
+    // multi-frame press and gap timing.
+    let mut h = plugin_panel_harness();
+    let mut panel = plugin_table_snapshot();
+    if let Widget::Table(spec) = &mut panel.panel.layout.nodes[0].widget {
+        spec.on_select = None;
+    }
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(3);
+    let text_shape = h
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t),
+            _ => None,
+        })
+        .find(|t| t.galley.job.text == "Cutter 0")
+        .unwrap();
+    let at = egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()).center();
+    h.frame_with(crate::test_support::pointer(at, true));
+    h.frames(2);
+    h.frame_with(crate::test_support::pointer(at, false));
+    assert_eq!(
+        h.ctx.data_mut(|d| d.get_temp::<Option<String>>(egui::Id::unique(("machining", "tools", "active-selection"))).flatten()),
+        Some("tool-0".into()),
+        "single-clicking cell text selects the row in the hosted plugin panel"
+    );
+    h.frames(4);
+    h.frame_with(crate::test_support::pointer(at, true));
+    h.frames(2);
+    h.frame_with(crate::test_support::pointer(at, false));
+    assert_eq!(
+        h.app.panel_runtime.as_ref().unwrap().plugins.queued_entries_for_test(),
+        vec![("edit".into(), EventKind::Edit, Some("tool-0".into()))],
+        "double-clicking cell text in a hosted plugin panel queues the on_edit action (#23396)"
+    );
+}
+
+#[test]
 fn plugin_panels_table_rows_support_optional_indent_level() {
     use solidcraft_engine::plugin::ui::*;
     let mut panel = plugin_table_snapshot();
@@ -14685,6 +14785,59 @@ fn plugin_panels_text_draft_keeps_deletion_while_an_older_ack_is_pending() {
     );
     frame(&panel, vec![egui::Event::Text("b".into())]);
     assert_eq!(actions.last().unwrap().1.value, Some(UiValue::Text("b".into())), "the next edit starts from the newer empty draft");
+}
+
+#[test]
+fn plugin_panels_choice_field_emits_change_when_option_is_picked() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.layout.nodes = vec![Node {
+        widget: Widget::Form(FormSpec {
+            bind: "/edit".into(),
+            fields: vec![Field {
+                key: "kind".into(),
+                label: "Kind".into(),
+                kind: FieldKind::Choice,
+                choices: vec!["A".into(), "B".into()],
+                on_change: Some("set_kind".into()),
+            }],
+        }),
+    }];
+    panel.data.set_data(&[Datum { path: "/edit/kind".into(), value: UiValue::Text("A".into()) }]).unwrap();
+    panel.data.merge_frame();
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let frame = |actions: &mut Vec<(String, UiEvent)>, events| {
+        crate::ui_kit::test_support::frame(&ctx, events, |ui| super::plugin::draw(ui, &panel, 0, actions, "in", 0));
+    };
+    frame(&mut actions, Vec::new());
+    let trigger = crate::scenario::rect_of("dialog:control:Kind").unwrap().center();
+    frame(&mut actions, crate::test_support::pointer(trigger, true));
+    frame(&mut actions, crate::test_support::pointer(trigger, false));
+    frame(&mut actions, Vec::new());
+    assert!(actions.is_empty(), "opening a choice dropdown must not emit a change event");
+
+    let option_a = crate::scenario::rect_of("dialog:Kind:A").unwrap().center();
+    frame(&mut actions, crate::test_support::pointer(option_a, true));
+    frame(&mut actions, crate::test_support::pointer(option_a, false));
+    frame(&mut actions, Vec::new());
+    assert!(actions.is_empty(), "picking the already-selected option must not emit a change event");
+
+    if crate::scenario::rect_of("dialog:Kind:B").is_none() {
+        let trigger = crate::scenario::rect_of("dialog:control:Kind").unwrap().center();
+        frame(&mut actions, crate::test_support::pointer(trigger, true));
+        frame(&mut actions, crate::test_support::pointer(trigger, false));
+        frame(&mut actions, Vec::new());
+    }
+    let option_b = crate::scenario::rect_of("dialog:Kind:B").unwrap().center();
+    frame(&mut actions, crate::test_support::pointer(option_b, true));
+    frame(&mut actions, crate::test_support::pointer(option_b, false));
+    assert_eq!(actions.len(), 1, "picking a different choice must dispatch one on_change action");
+    let (entry, event) = &actions[0];
+    assert_eq!(entry, "set_kind");
+    assert_eq!(event.event, EventKind::Change);
+    assert_eq!(event.path, "/edit/kind");
+    assert_eq!(event.value, Some(UiValue::Text("B".into())));
 }
 
 #[test]
@@ -16437,6 +16590,59 @@ fn a_panel_let_go_on_the_toolbar_band_floats_just_below_it_drawn_every_frame() {
     }
 }
 
+/// A `controls` panel (docs/design/plugin-ui.md) draws a tree of the kit's own controls and sends
+/// presses and changes by node id to the entries the tree names, with the values from its data.
+#[test]
+fn plugin_controls_panel_sends_presses_and_changes_by_node_id() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    let mut data = PanelData::default();
+    data.set_data(&[Datum { path: "/coolant".into(), value: UiValue::Flag(true) }]).unwrap();
+    data.merge_frame();
+    panel.data = data;
+    let root = serde_json::json!({"control": "column", "id": "setup", "children": [
+        {"control": "label", "id": "title", "text": "Setup", "role": "heading"},
+        {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "choose"},
+        {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "show"}
+    ]});
+    panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Controls(ControlsSpec { root }) }] };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    {
+        let mut frame = |events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0);
+                },
+            )
+        };
+        frame(Vec::new());
+        assert!(crate::scenario::rect_of("plugin-panel:machining:tools:title").is_some(), "the label is drawn");
+        let post = crate::scenario::rect_of("plugin-panel:machining:tools:post").unwrap().center();
+        frame(crate::test_support::pointer(post, true));
+        frame(crate::test_support::pointer(post, false));
+        let coolant = crate::scenario::rect_of("plugin-panel:machining:tools:coolant").unwrap().left_center() + egui::vec2(6.0, 0.0);
+        frame(crate::test_support::pointer(coolant, true));
+        frame(crate::test_support::pointer(coolant, false));
+    }
+    assert_eq!(
+        actions,
+        vec![
+            ("show".into(), UiEvent { panel: "tools".into(), event: EventKind::Press, path: "post".into(), row: None, value: None }),
+            (
+                "choose".into(),
+                UiEvent { panel: "tools".into(), event: EventKind::Change, path: "coolant".into(), row: None, value: Some(UiValue::Flag(false)) }
+            ),
+        ]
+    );
+}
+
 /// #23395: an item list with nothing selected leaves a button's event without a row; an empty
 /// row id would have the whole press refused.
 #[test]
@@ -16478,4 +16684,58 @@ fn plugin_panel_button_beside_an_unselected_item_list_sends_no_row() {
         actions,
         vec![("show".into(), UiEvent { panel: "tools".into(), event: EventKind::Press, path: "show".into(), row: None, value: None })]
     );
+}
+
+/// #23397: a button sends the row picked in the selectable table, however many tables that take
+/// no selection are drawn after it.
+#[test]
+fn plugin_panel_button_sends_the_picked_row_beside_tables_without_selection() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    let table = |bind: &str, select| {
+        Widget::Table(TableSpec {
+            bind: bind.into(),
+            row_id: "id".into(),
+            columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+            select,
+            on_select: None,
+            on_edit: None,
+        })
+    };
+    panel.panel.layout = Layout {
+        root: 0,
+        nodes: vec![
+            Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into() }]) },
+            Node { widget: table("/tools", SelectionMode::Single) },
+            Node { widget: table("/notes", SelectionMode::None) },
+            Node { widget: Widget::ItemList(ListSpec { bind: "/warnings".into(), on_select: None }) },
+        ],
+    };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    {
+        let mut frame = |events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0);
+                },
+            )
+        };
+        frame(Vec::new());
+        for name in ["button:edit", "row:tool-0", "button:edit"] {
+            let at = crate::scenario::rect_of(&format!("plugin-panel:machining:tools:{name}")).unwrap().center();
+            frame(crate::test_support::pointer(at, true));
+            frame(crate::test_support::pointer(at, false));
+            frame(Vec::new());
+        }
+    }
+    let rows: Vec<_> = actions.iter().map(|(_, event)| event.row.clone()).collect();
+    assert_eq!(rows, vec![None, Some("tool-0".to_owned())], "no row before a pick, the picked one after it");
 }

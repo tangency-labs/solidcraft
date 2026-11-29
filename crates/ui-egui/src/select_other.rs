@@ -453,6 +453,7 @@ fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
         crate::viewport::dialog_pick(app, &row.hit, row.sel.clone());
     } else {
         crate::viewport::select(app, Some(row.sel.clone()), add, toggle);
+        crate::brush_3d::remember_pick(app, &row.hit);
     }
 }
 
@@ -569,6 +570,15 @@ pub(crate) fn hovered_body(app: &SolveApp) -> Option<&str> {
     let popup = active_popup(app)?;
     match &popup.rows.get(popup.hovered?)?.sel {
         Sel::Body { name } => Some(name),
+        _ => None,
+    }
+}
+
+/// The face to show through the model while the user considers its row.
+pub(crate) fn hovered_face(app: &SolveApp) -> Option<(&str, usize)> {
+    let popup = active_popup(app).filter(|p| p.include_hidden)?;
+    match &popup.rows.get(popup.hovered?)?.sel {
+        Sel::Face { body, index, .. } => Some((body, *index)),
         _ => None,
     }
 }
