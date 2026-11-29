@@ -22,7 +22,7 @@ impl<'a> BodyCurveContext<'a> {
     /// Validate an exact-owner graph's cumulative resource budget and certify
     /// each owner once. Ordinary bodies keep their existing per-edge refusals.
     pub fn new(body: &'a Brep) -> Result<Self, EvalError> {
-        let has_exact = crate::brep::needs_evaluator_budget(body);
+        let has_exact = crate::brep::needs_curve_owner_budget(body);
         if has_exact {
             body.validate()
                 .map_err(|e| EvalError::Invalid(e.to_string()))?;

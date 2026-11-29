@@ -336,11 +336,6 @@ pub(crate) fn needs_curve_owner_budget(record: &r::Brep) -> bool {
     needs_exact_budget(record, false)
 }
 
-/// Whether evaluating this body may materialize a retained-screw surface.
-pub(crate) fn needs_evaluator_budget(record: &r::Brep) -> bool {
-    needs_exact_budget(record, true)
-}
-
 fn needs_exact_budget(record: &r::Brep, include_faces: bool) -> bool {
     fn curve(c: &r::Curve, depth: usize, include_faces: bool) -> bool {
         if depth > r::MAX_DEPTH {

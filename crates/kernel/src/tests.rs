@@ -2392,7 +2392,14 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
         let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() };
         let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
         match boolean(&cut1, &ramp, BoolOp::Cut) {
-            Err(e) => assert!(e.to_string().contains("the intersection loop is left open across the cut"), "wall {wall}: {e}"),
+            Err(e) => {
+                let why = e.to_string();
+                assert!(
+                    why.contains("the intersection loop is left open across the cut")
+                        || why.contains("the traced UV control polygon is not proved inside the surface domain"),
+                    "wall {wall}: {why}"
+                );
+            }
             Ok(r) => {
                 let v = r.map(|b| measure(&b).unwrap().volume);
                 // a built cut: the same 5e-5 nets over about 85 mm^2 of walls, 6.8e-5 relative

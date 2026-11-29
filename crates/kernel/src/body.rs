@@ -632,9 +632,21 @@ pub fn display_tolerance(size: f64) -> MeshTolerance {
 /// control hulls: a rational edge's control points can lie far off it.
 fn span_of(record: &Brep) -> f64 {
     let mut bounds: Aabb3 = record.vertices.iter().map(|v| v3(v.point)).collect();
-    for e in &record.edges {
+    let query = std::cell::OnceCell::new();
+    for (idx, e) in record.edges.iter().enumerate() {
+        let [t0, t1] = e.interval;
+        if matches!(e.parameters(), Curve::OnSurface { .. } | Curve::OnSurfaceRef { .. }) {
+            let q = query.get_or_init(|| solidcore_ops::query::Query::new(record));
+            for i in 1..4 {
+                if let Some((p, _)) = q.edge_at(idx, t0 + (t1 - t0) * f64::from(i) / 4.0)
+                    && p.is_finite()
+                {
+                    bounds.add(p);
+                }
+            }
+            continue;
+        }
         if let Ok(c) = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()) {
-            let [t0, t1] = e.interval;
             for i in 1..4 {
                 if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0)
                     && p.is_finite()

@@ -179,6 +179,31 @@ impl<G: ClassGeometry<O>, O: ClassObject> ClassGeometry<O> for WithTemporaries<'
     fn vertex_face_gap(&self, vertex: O, surface: &Surface, face: Option<O>) -> Option<f64> {
         self.inner.vertex_face_gap(vertex, surface, face)
     }
+    fn topology_entity(&self, object: O) -> Option<(&crate::topology::Brep, crate::EntityRef)> {
+        self.inner.topology_entity(object)
+    }
+    fn topology_handle(&self, entity: crate::EntityRef) -> Option<O> {
+        self.inner.topology_handle(entity)
+    }
+    fn topology_handle_in(
+        &self,
+        brep: &crate::topology::Brep,
+        entity: crate::EntityRef,
+    ) -> Option<O> {
+        self.inner.topology_handle_in(brep, entity)
+    }
+    fn topology_intersector_mate(&self, ti: O, entity: O) -> Option<Option<O>> {
+        self.inner.topology_intersector_mate(ti, entity)
+    }
+    fn brep_id(&self, brep: &crate::topology::Brep) -> Option<crate::topology::BrepId> {
+        self.inner.brep_id(brep)
+    }
+    fn owner_entity(
+        &self,
+        owner: crate::geom::object::ObjectRef,
+    ) -> Option<(&crate::topology::Brep, crate::EntityRef)> {
+        self.inner.owner_entity(owner)
+    }
     fn owner_of(
         &self,
         owner: crate::geom::object::ObjectRef,

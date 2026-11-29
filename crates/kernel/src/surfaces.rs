@@ -489,8 +489,21 @@ fn sketch_loop(parts: &mut Parts, plane: &Plane, segs: &[Seg2]) -> Result<b::Loo
 /// its index in the body's edge order.
 pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
     let r = body.record();
+    let query = std::cell::OnceCell::new();
+    let sag = (body.size() * 0.005).max(1e-4);
     let mut best: Option<(f64, usize)> = None;
     for (i, e) in r.edges.iter().enumerate() {
+        if matches!(e.parameters(), b::Curve::OnSurface { .. } | b::Curve::OnSurfaceRef { .. }) {
+            let q = query.get_or_init(|| solidcore_ops::query::Query::new(r));
+            let Some(pts) = q.edge_points(i, sag) else { continue };
+            for (_, pt) in pts {
+                let d = pt.dist(p);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, i));
+                }
+            }
+            continue;
+        }
         let Ok(c) = CurveEval::new(e.parameters()) else { continue };
         let [t0, t1] = e.interval;
         for k in 0..=32 {

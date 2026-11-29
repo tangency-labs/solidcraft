@@ -15778,7 +15778,13 @@ fn from_profile_on_closed_edge_path(
     let mut best: Option<(usize, f64, Vec3)> = None;
     for (k, (edge, _)) in chain.iter().enumerate() {
         let Some(e) = record.edges.get(*edge) else { continue };
-        let Some((t, q)) = closest_on_curve(e.parameters(), e.interval, start) else { continue };
+        let nearest =
+            if matches!(e.parameters(), solidcore_record::brep::Curve::OnSurface { .. } | solidcore_record::brep::Curve::OnSurfaceRef { .. }) {
+                kernel::closest_on_screw_edge(body, *edge, start)
+            } else {
+                closest_on_curve(e.parameters(), e.interval, start)
+            };
+        let Some((t, q)) = nearest else { continue };
         if best.as_ref().is_none_or(|(_, _, bq)| q.dist(start) < bq.dist(start)) {
             best = Some((k, t, q));
         }
@@ -15799,16 +15805,16 @@ fn from_profile_on_closed_edge_path(
     }
     // The edge split in two at the crossing: the part the chain reaches first, and the part it
     // leaves last.
-    let curve = e.parameters();
+    let edge_idx = chain[k].0;
     let [t0, t1] = e.interval;
     let turned = |s: Vec<kernel::PathSeg>| s.into_iter().rev().map(|seg| seg.reversed()).collect::<Vec<_>>();
     let (before, after) = if chain[k].1 {
-        match (kernel::curve_path(curve, [t0, t]), kernel::curve_path(curve, [t, t1])) {
+        match (kernel::edge_subpath(body, edge_idx, [t0, t]), kernel::edge_subpath(body, edge_idx, [t, t1])) {
             (Ok(a), Ok(b)) => (a, b),
             _ => return flat(&groups),
         }
     } else {
-        match (kernel::curve_path(curve, [t, t1]), kernel::curve_path(curve, [t0, t])) {
+        match (kernel::edge_subpath(body, edge_idx, [t, t1]), kernel::edge_subpath(body, edge_idx, [t0, t])) {
             (Ok(a), Ok(b)) => (turned(a), turned(b)),
             _ => return flat(&groups),
         }

@@ -229,7 +229,55 @@ const MAX_EDGE_SEGS: usize = 1000;
 pub fn edge_path(body: &Body, edge: usize) -> Result<Vec<PathSeg>> {
     let record = crate::native::brep_record(body)?;
     let e = record.edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("the body has no edge {edge}")))?;
-    curve_path(e.parameters(), e.interval)
+    edge_subpath(body, edge, e.interval)
+}
+
+/// A sub-interval of edge `edge` of `body` as path segments, approximating exact on-surface
+/// screw edges to B-spline spans within tolerance.
+pub fn edge_subpath(body: &Body, edge: usize, interval: [f64; 2]) -> Result<Vec<PathSeg>> {
+    let record = crate::native::brep_record(body)?;
+    let e = record.edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("the body has no edge {edge}")))?;
+    if matches!(e.parameters(), brep::Curve::OnSurface { .. } | brep::Curve::OnSurfaceRef { .. }) {
+        let query = solidcore_ops::query::Query::new(&record);
+        let (spline, ivl) =
+            query.edge_spline(edge, interval, 1e-5).ok_or_else(|| KernelError::Failed("cannot approximate screw edge path".into()))?;
+        return curve_path(&spline, ivl);
+    }
+    curve_path(e.parameters(), interval)
+}
+
+/// Nearest point on an exact on-surface edge `edge` of `body` to `p`, with its parameter.
+pub fn closest_on_screw_edge(body: &Body, edge: usize, p: Vec3) -> Option<(f64, Vec3)> {
+    let record = crate::native::brep_record(body).ok()?;
+    let e = record.edges.get(edge)?;
+    let [t0, t1] = e.interval;
+    if !(t0.is_finite() && t1.is_finite() && t1 > t0 && p.is_finite()) {
+        return None;
+    }
+    let query = solidcore_ops::query::Query::new(&record);
+    const SAMPLES: usize = 64;
+    let step = (t1 - t0) / SAMPLES as f64;
+    let mut best = (0usize, f64::INFINITY);
+    for i in 0..=SAMPLES {
+        let Some((q, _)) = query.edge_at(edge, t0 + step * i as f64) else { continue };
+        let d = q.dist(p);
+        if d < best.1 {
+            best = (i, d);
+        }
+    }
+    let (mut lo, mut hi) = (t0 + step * best.0.saturating_sub(1) as f64, t0 + step * (best.0 + 1).min(SAMPLES) as f64);
+    for _ in 0..48 {
+        let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        let (Some((q1, _)), Some((q2, _))) = (query.edge_at(edge, m1), query.edge_at(edge, m2)) else { break };
+        if q1.dist(p) < q2.dist(p) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let t = (lo + hi) * 0.5;
+    let (q, _) = query.edge_at(edge, t)?;
+    Some((t, q))
 }
 
 /// The sketch segments `segs` on `plane` projected along `direction` (pointing from them toward

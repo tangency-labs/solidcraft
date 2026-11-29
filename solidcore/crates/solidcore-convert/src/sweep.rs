@@ -262,7 +262,7 @@ fn record_motion(m: k::ScrewMotionRecord) -> r::ScrewMotionRecord {
 }
 
 /// A portable sweep as the kernel's DTO, copying each stored field.
-pub(crate) fn procedural_sweep(s: &r::ProceduralSweepRecord) -> k::ProceduralSweepRecord {
+pub fn procedural_sweep(s: &r::ProceduralSweepRecord) -> k::ProceduralSweepRecord {
     let definition = match &s.definition {
         r::SweepDefinitionRecord::Screw {
             profile,

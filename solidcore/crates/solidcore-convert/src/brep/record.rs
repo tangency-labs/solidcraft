@@ -279,7 +279,6 @@ mod owner_tests {
             screw_owners: vec![],
         };
         assert!(!super::super::needs_curve_owner_budget(&body));
-        assert!(super::super::needs_evaluator_budget(&body));
     }
 
     #[test]
@@ -318,7 +317,7 @@ mod owner_tests {
             vertices: vec![],
             screw_owners: vec![],
         };
-        assert!(super::super::needs_evaluator_budget(&body));
+        assert!(super::super::needs_curve_owner_budget(&body));
         let mut curve = std::mem::replace(&mut body.edges[0].curve, line());
         while let r::Curve::SurfaceIntersection { leader, .. } = curve {
             curve = *leader;

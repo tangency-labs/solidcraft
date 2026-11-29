@@ -136,6 +136,71 @@ impl<'a> Query<'a> {
             .map(|v| v.into_iter().map(|(t, p)| (t, record_vec3(p))).collect())
     }
 
+    /// A B-spline approximation of an exact on-surface edge `e` over `interval` within `tol` mm,
+    /// together with its parameter interval.
+    #[must_use]
+    pub fn edge_spline(
+        &self,
+        e: usize,
+        interval: [f64; 2],
+        tol: f64,
+    ) -> Option<(solidcore_record::brep::Curve, [f64; 2])> {
+        let edge = self.record.edges.get(e)?;
+        let [t0, t1] = interval;
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0 && tol.is_finite() && tol > 0.0) {
+            return None;
+        }
+        let k = solidcore::Kernel::default();
+        let built = match edge.parameters() {
+            solidcore_record::brep::Curve::OnSurfaceRef {
+                owner,
+                uv_curve,
+                domain,
+            } => {
+                let owner_rec = self.record.screw_owners.get(*owner as usize)?;
+                let surface = solidcore::surface::procedural_sweep::ProceduralSweep::from_record(
+                    &solidcore_convert::sweep::procedural_sweep(owner_rec),
+                )
+                .ok()?;
+                solidcore::curve::from_parameters::on_screw_surface(
+                    &k,
+                    &surface,
+                    &solidcore_convert::curve2(uv_curve),
+                    *domain,
+                    interval,
+                )
+                .ok()?
+            }
+            solidcore_record::brep::Curve::OnSurface { .. } => {
+                let c = solidcore_convert::curve(edge.parameters()).ok()?;
+                solidcore::curve::from_parameters::from_parameters(&k, &c, interval).ok()?
+            }
+            _ => return None,
+        };
+        let opts = solidcore::curve::curve::p1::ApproximateCurveOptions {
+            create_analytics: false,
+            match_parameterization: false,
+            just_copy_bsplines: false,
+        };
+        let approx = built
+            .curve
+            .approximate_curve(
+                &k,
+                &[built.interval.min(), built.interval.max()],
+                tol,
+                &opts,
+            )
+            .ok()?;
+        let rec = solidcore::curve::from_parameters::record_of(
+            &k,
+            &approx.curve,
+            &approx.curve.natural_interval(),
+        )
+        .ok()?;
+        let curve = solidcore_convert::record_curve(rec.curve).ok()?;
+        Some((curve, rec.interval))
+    }
+
     /// The stretches of the body's edges on its outline seen along `view` (a unit vector toward
     /// the viewer), for a body of size `size` (mm): edge by edge, each with its interval on the
     /// edge's parameter, its points at the ends and whether it is the whole edge

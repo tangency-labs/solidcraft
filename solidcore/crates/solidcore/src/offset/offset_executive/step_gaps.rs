@@ -755,12 +755,9 @@ impl OffsetExecutive {
         // starts there.
         let same = eu::orientation(b, u)? == OrientType::Same;
         let at_curve_start = at_start == same;
-        let trimmed = edge::create_trimmed_nurbs_curve(kernel, b, e)?
+        let mut curve = trimmed_edge_bspline(kernel, b, e, self.approximation_tol_3d())?
             .ok_or_else(|| null("edge without NURBS curve"))?;
-        let mut curve = match trimmed.kind() {
-            CurveKind::BSpline(c) => c.clone(),
-            _ => return Err(null("trimmed NURBS curve is not a B-spline")),
-        };
+        let trimmed = Curve::from(curve.clone());
         let ivl = curve.natural_interval();
         let gap_end = curve.evaluate_point(if at_curve_start { ivl.min() } else { ivl.max() })?;
 
@@ -1011,13 +1008,10 @@ impl OffsetExecutive {
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<bool> {
         let e = eu::edge(b, other)?.ok_or_else(|| null("edge use without edge"))?;
-        let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? else {
+        let Some(mut curve) = trimmed_edge_bspline(kernel, b, e, self.approximation_tol_3d())?
+        else {
             return Ok(false);
         };
-        let CurveKind::BSpline(curve) = trimmed.kind() else {
-            return Ok(false);
-        };
-        let mut curve = curve.clone();
         let ivl = curve.natural_interval();
         let Some((at, value)) = closest_on(kernel, &curve, &ivl, gap_end, tol)? else {
             return Ok(false);
@@ -1612,6 +1606,44 @@ fn common_vertex(original: &Brep, e1: EdgeId, e2: EdgeId) -> Result<Option<Verte
     })
 }
 
+/// Trimmed B-spline form of edge `e`: uses `edge::create_trimmed_nurbs_curve` for
+/// B-spline-derived curves and approximates `CrvOnSurf` / `Iso` edges over their interval.
+fn trimmed_edge_bspline(
+    kernel: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    approx_tol: f64,
+) -> Result<Option<BSplineCurve>> {
+    if let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? {
+        return Ok(match trimmed.kind() {
+            CurveKind::BSpline(c) => Some(c.clone()),
+            _ => None,
+        });
+    }
+    let Some(c) = b.edge(e)?.curve.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!(c.kind(), CurveKind::CrvOnSurf(_) | CurveKind::Iso(_)) {
+        return Ok(None);
+    }
+    let ivl = b.edge(e)?.interval;
+    let opts = crate::curve::curve::p1::ApproximateCurveOptions {
+        create_analytics: false,
+        match_parameterization: false,
+        just_copy_bsplines: false,
+    };
+    let approx =
+        c.approximate_curve(kernel, &[ivl.min(), ivl.max()], approx_tol.max(1e-6), &opts)?;
+    Ok(match approx.curve.kind() {
+        CurveKind::BSpline(bs) => Some(bs.clone()),
+        CurveKind::Line(l) => Some(l.base.clone()),
+        CurveKind::Ellipse(el) => Some(el.base().clone()),
+        CurveKind::Hyperbola(h) => Some(h.base().clone()),
+        CurveKind::Parabola(p) => Some(p.base().clone()),
+        _ => None,
+    })
+}
+
 /// The ends of the straight edge `e` (its start and end), `None` where it is not
 /// straight or closed.
 fn straight_edge_ends(
@@ -1623,10 +1655,7 @@ fn straight_edge_ends(
     if edge::start_vertex(b, e)? == edge::end_vertex(b, e)? {
         return Ok(None);
     }
-    let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? else {
-        return Ok(None);
-    };
-    let CurveKind::BSpline(curve) = trimmed.kind() else {
+    let Some(curve) = trimmed_edge_bspline(kernel, b, e, tol)? else {
         return Ok(None);
     };
     if curve.is_line(5, tol)?.is_none() {
@@ -2131,13 +2160,7 @@ impl OffsetExecutive {
             return Ok(false);
         };
         let curve_of = |kernel: &Kernel, b: &mut Brep, e: EdgeId| -> Result<Option<BSplineCurve>> {
-            let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? else {
-                return Ok(None);
-            };
-            Ok(match trimmed.kind() {
-                CurveKind::BSpline(c) => Some(c.clone()),
-                _ => None,
-            })
+            trimmed_edge_bspline(kernel, b, e, tol)
         };
         let (Some(mut joined), Some(mut trimmed_along)) =
             (curve_of(kernel, b, t)?, curve_of(kernel, b, along)?)

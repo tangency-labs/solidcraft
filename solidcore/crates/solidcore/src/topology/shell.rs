@@ -2846,12 +2846,12 @@ mod tests {
         assert!(target.may_contain(Point3::new(10.0 + 0.5 * bound, 5.0, 5.0), 1e-6));
         assert!(!target.may_contain(Point3::new(10.0 + bound + 5.0, 5.0, 5.0), 1e-6));
 
-        // When the fitted surface drops its definition (evaluation copy), culling is disabled.
+        // Evaluation copies keep live screw definitions, so culling stays bounded by `bound`.
         b.face_mut(face_id).unwrap().surface = Some(eval_copy);
         let target_copy =
             ShellRayTarget::new(&mut k, &mut b, BrepId::from_index(0), inner_shell).unwrap();
-        assert!(target_copy.bbox.is_none());
-        assert!(target_copy.may_contain(Point3::new(1000.0, 5.0, 5.0), 1e-6));
+        assert!(target_copy.may_contain(Point3::new(10.0 + 0.5 * bound, 5.0, 5.0), 1e-6));
+        assert!(!target_copy.may_contain(Point3::new(10.0 + bound + 5.0, 5.0, 5.0), 1e-6));
     }
 
     #[test]

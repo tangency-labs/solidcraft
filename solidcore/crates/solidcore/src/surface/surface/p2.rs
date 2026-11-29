@@ -1018,15 +1018,15 @@ impl Surface {
             boundary_memo: BoundaryMemo::new(),
             singularities_memo: SingularitiesMemo::new(),
             continuity_memo: self.continuity_memo.share(),
-            // The definition goes, what it says of the net stays; a screw sweep's goes with the
-            // copy as its label only, which no evaluation reads, so the exact intersections of
-            // a wall (`procedural_sweep::cylinder_section`) still know what it is.
+            // Retain a live screw definition across evaluation copies so face-face
+            // intersections, trims, and checks evaluate the same exact screw surface
+            // as the face's edges and seams. Non-retained sweep labels stay labels.
             definition: self.kept_sweep().map(|sweep| {
-                let mut label = sweep.clone();
-                if !label.is_normal_offset() {
-                    label.make_label();
+                let mut copy = sweep.clone();
+                if !copy.is_normal_offset() && self.retained_screw().is_none() {
+                    copy.make_label();
                 }
-                Box::new(KeptDefinition::Sweep(label))
+                Box::new(KeptDefinition::Sweep(copy))
             }),
             fitted_net: self.net_is_fitted(),
         })
@@ -5487,7 +5487,11 @@ pub const fn base_number_control_points() -> usize {
 /// intersections a wall has in closed form.
 fn screw_wall(s: &Surface) -> Option<(&ProceduralSweep, &BSplineSurface)> {
     match (s.kept_sweep(), s.kind()) {
-        (Some(sweep), SurfaceKind::BSpline(net)) if !sweep.is_normal_offset() => Some((sweep, net)),
+        (Some(sweep), SurfaceKind::BSpline(net))
+            if !sweep.is_normal_offset() && s.retained_screw().is_none() =>
+        {
+            Some((sweep, net))
+        }
         _ => None,
     }
 }
