@@ -247,7 +247,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     // Only an Auto frame builds by Auto's rules; an Auto override elsewhere is the frame's own type (corner_ends).
     // The cut ends each member is built with ([`frame_ends`] gives the same), for the tools of tubes that overlap others.
     let (mut cut, dropped, ends, coped_at) = if let Some(plan) = plan {
-        auto_members(&segments, &regions, (&placed, &unreversed), plan, (sketch_x, &drawn), (coped, f.kernel_face_order), gap)?
+        auto_members(&segments, &regions, (&placed, &unreversed), plan, (sketch_x, &drawn), (coped, !f.section_face_order), gap)?
     } else if corner.is_none() && corners.is_empty() {
         // A frame with no corners to finish is built exactly as it always was.
         (Vec::new(), Vec::new(), Vec::new(), HashSet::new())
@@ -256,7 +256,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         let overrides = (corners.as_slice(), overlap_overrides.as_slice());
         let ((ends, copes), fits) = corner_ends(&segments, &regions, &placed, (*corner, *flip, gap), overrides, tie, crossing.as_ref(), coped)?;
         let coped_at = coped_ends(&copes, &segments);
-        let mut cut = cut_members(&segments, &regions, (&placed, &|_, _| None), &ends, copes, f.kernel_face_order)?;
+        let mut cut = cut_members(&segments, &regions, (&placed, &|_, _| None), &ends, copes, !f.section_face_order)?;
         let mut dropped = vec![false; segments.len()];
         fit_members(&segments, &regions, &placed, &ends, &fits, (&mut cut, &crossed, &mut dropped), (coped, gap))?;
         (cut, dropped, ends, coped_at)
@@ -275,7 +275,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         let (x, y) = axes.get(m).copied().ok_or_else(|| DocError::Invalid(format!("line `{id}` has no length")))?;
         let at = ats.get(m).copied().unwrap_or(at);
         let plane = Plane::new(*a - x * at.x - y * at.y, x, y).ok_or_else(|| DocError::Invalid(format!("line `{id}`: no plane square to it")))?;
-        made.push(Some(member_body(plane, unreversed(m, *a), &regions, *b - *a, (0.0, a.dist(*b)), (id, f.kernel_face_order))?));
+        made.push(Some(member_body(plane, unreversed(m, *a), &regions, *b - *a, (0.0, a.dist(*b)), (id, !f.section_face_order))?));
     }
     // A point in the section's material (a tube's wall, not its bore), half way along member m.
     let inside = regions.first().map(|r| r.interior_point()).ok_or_else(|| DocError::Invalid("the member profile has no area".into()))?;
@@ -296,7 +296,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         let plane = placed(m, *a);
         let length = a.dist(*b);
         let span = if at_start { (-reach, 0.0) } else { (length, length + reach) };
-        let more = member_body(plane, unreversed(m, *a), &regions, *b - *a, span, (id, f.kernel_face_order))?;
+        let more = member_body(plane, unreversed(m, *a), &regions, *b - *a, span, (id, !f.section_face_order))?;
         Ok(match kernel::boolean(&member.body, &more.body, BoolOp::Union)? {
             Some(joined) => Traced::step(joined, &[member, &more]),
             None => member.clone(),
@@ -1516,7 +1516,7 @@ fn member_body(
     let (plane, built) = along(plane, regions, d);
     let body = one_solid(kernel::extrude(&plane, &built, lo, hi)?, id)?;
     let named = |body: kernel::Body, k: Vec<usize>| Traced::made(body, Some(k.into_iter().map(|k| vec![format!("face:{k}")]).collect()));
-    // A frame member of an older design keeps the kernel's numbering (`Feature::kernel_face_order`).
+    // A frame member without `Feature::section_face_order` keeps the kernel's numbering.
     let numbered = |body: &kernel::Body, regions: &[Region2]| if kernel_order { None } else { section_numbers(body, regions) };
     let (Cow::Owned(_), Some(unreversed)) = (&built, unreversed) else {
         return Ok(match numbered(&body, regions) {
@@ -1727,7 +1727,7 @@ fn auto_ends(
 /// the second list says (`true`: no body). The third: each member's cut ends, as it was built with them; the fourth, the
 /// coped ones. `coped`:
 /// the frame copes ([`copes`]); `kernel_order`: its faces keep the kernel's numbering
-/// (`Feature::kernel_face_order`); `gap`: its weld gap.
+/// (no `Feature::section_face_order`); `gap`: its weld gap.
 pub(crate) fn auto_members(
     segments: &[(String, Vec3, Vec3)],
     regions: &[Region2],

@@ -1016,6 +1016,34 @@ fn tube_faces_keep_their_names_when_the_frame_is_resized() {
     assert_eq!(after, before);
 }
 
+/// A frame member given whole to `timeline.add` without `section_face_order` (a replay of a design an older
+/// build made, as in #23812) keeps the kernel's face numbering, which the face names stored with it mean: a sketch
+/// on one of its tubes still finds its face, and the tubes' faces keep their names.
+#[test]
+fn an_older_frame_member_given_to_timeline_add_keeps_its_face_names() {
+    let mut made = Session::default();
+    rectangle_frame(&mut made);
+    run(&mut made, "frame.member", json!({"sketch": "Frame", "profile": tube(), "corner": "mitre"}));
+    let mut older = as_older_design(&made);
+    // A sketch on the bottom tube's outer side, y = -20.
+    run(&mut older, "sketch.create", json!({"plane": {"face": [300, -20, 0]}, "name": "OnTube"}));
+    run(&mut older, "sketch.finish", json!({}));
+    let file: Value = serde_json::from_str(&older.doc.to_json()).unwrap();
+    let features = file["features"].as_array().unwrap();
+    assert!(features.iter().all(|f| f.get("section_face_order").is_none()), "{file}");
+    let on_tube = features.iter().find(|f| f["name"] == "OnTube").unwrap();
+    assert!(on_tube.to_string().contains("F2:face:"), "the sketch keeps its face by name: {on_tube}");
+    let mut replayed = Session::default();
+    for f in features {
+        run(&mut replayed, "timeline.add", json!({"feature": f}));
+    }
+    for f in &replayed.doc.features {
+        assert!(!f.section_face_order, "{}", f.name);
+        assert_eq!(replayed.model.result(f.id).and_then(|r| r.error.clone()), None, "{}", f.name);
+    }
+    assert_eq!(built(&mut replayed).1, built(&mut older).1);
+}
+
 /// The rectangle frame's bottom (600) and left (400) members, by their boxes.
 fn bottom_and_left(s: &mut Session) -> (Measured, Measured) {
     let bs = bodies(s);
@@ -3357,14 +3385,12 @@ fn auto_overrides_at_three_ends() {
     assert!(near3(bs["c"].0, c.0) && near3(bs["c"].1, c.1), "{bs:?}");
 }
 
-/// `s`'s design as a design saved before #23812 opens: each frame member keeps the kernel's face numbering
-/// (`kernel_face_order`), as the format step marks it.
+/// `s`'s design as a design saved before #23812 opens: no frame member has `section_face_order`, so each keeps the
+/// kernel's face numbering.
 fn as_older_design(s: &Session) -> Session {
     let mut doc = solidcraft_doc::Document::clone(&s.doc);
     for f in &mut doc.features {
-        if matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. }) {
-            f.kernel_face_order = true;
-        }
+        f.section_face_order = false;
     }
     Session::new(doc)
 }

@@ -4994,13 +4994,13 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
-    /// A Frame Member's tube faces are named `face:<k>` in the kernel's face order, as builds
-    /// before #23812 named them, instead of by the section segment or cap each was built from.
-    /// The kernel's order can change with a tube's length, so those names can move to another
-    /// face when the frame is resized. Set on the frame members of designs saved before then,
-    /// whose stored face names mean the kernel's order.
+    /// A Frame Member's tube faces are named `face:<k>` by the section segment or cap each was
+    /// built from (#23812), instead of in the kernel's face order, which can change with a tube's
+    /// length and so moved the names to other faces when the frame was resized. Set on a Frame
+    /// Member when it is made; one without it (saved before then, or given as a feature with face
+    /// names stored by an older build) keeps the kernel's order, which its stored names mean.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub kernel_face_order: bool,
+    pub section_face_order: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -6671,7 +6671,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
-            kernel_face_order: false,
+            section_face_order: false,
             pattern_names_in_order: false,
             inserted: false,
             link_faces: Vec::new(),

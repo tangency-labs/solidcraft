@@ -146,8 +146,8 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, boo
         })
     });
     // Each face numbered by what it was built from, as Frame Member numbers it (#23812), where
-    // the history says so; else, and for a member of an older design
-    // (`Feature::kernel_face_order`), by the kernel's order.
+    // the history says so; else, and for a member without `Feature::section_face_order`, by the
+    // kernel's order.
     let segments = std::iter::once(&m.region.outer).chain(&m.region.holes).map(|l| l.segs.len()).sum();
     let numbers = if kernel_order { None } else { crate::lineage::section_numbers(&body, segments) };
     let number = |k: usize| numbers.as_ref().and_then(|n| n.get(k).copied()).unwrap_or(k);
@@ -278,7 +278,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 *e = Some(Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid("the cut plane is degenerate".into()))?);
             }
         }
-        let kernel_order = doc.feature(rec.feature).is_some_and(|f| f.kernel_face_order);
+        let kernel_order = doc.feature(rec.feature).is_none_or(|f| !f.section_face_order);
         let body = build(laid, &ends, (rec.feature, kernel_order))?;
         let i = st.bodies.iter().position(|b| b.name == rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
         let Some(mb) = st.bodies.get(i) else { return Err(DocError::Unknown(format!("body `{}`", rec.body))) };
