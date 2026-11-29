@@ -354,6 +354,7 @@ pub const DOCUMENTED: &[&str] = &[
     "surface.midsurface_analyze",
     "surface.morph",
     "surface.offset",
+    "surface.offset_curve",
     "surface.patch",
     "surface.reverse_normal",
     "surface.revolve",

@@ -554,9 +554,12 @@ fn find_group(app: &SolveApp, id: u64) -> Option<&solidcraft_engine::doc::Browse
 /// World bodies of a component picked in the tree. The root is the whole design; a nested
 /// component is its own placement, including bodies inside it.
 pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
-    let present: Vec<String> = crate::open_meshing::session_world(&app.session).bodies.iter().map(|b| b.name.clone()).collect();
-    let mut names = if id == 0 {
-        present.clone()
+    let world = crate::open_meshing::session_world(&app.session);
+    // Sets, not lists: the root of a design of thousands of bodies otherwise compared every name
+    // with every other, twice, each time a row asked.
+    let present: std::collections::HashSet<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
+    let names: Vec<String> = if id == 0 {
+        world.bodies.iter().map(|b| b.name.clone()).collect()
     } else {
         let mut names = Vec::new();
         let path = app.session.doc.first_path(id);
@@ -568,14 +571,8 @@ pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
         names.extend(crate::context_menu::component_bodies(app, id));
         names
     };
-    names.retain(|n| present.contains(n) && !app.session.body_removed_later(n));
-    let mut kept = Vec::new();
-    for name in names {
-        if !kept.contains(&name) {
-            kept.push(name);
-        }
-    }
-    kept
+    let mut seen = std::collections::HashSet::new();
+    names.into_iter().filter(|n| present.contains(n.as_str()) && !app.session.body_removed_later(n) && seen.insert(n.clone())).collect()
 }
 
 /// A component row's visibility control acts on the whole Browser multi-selection if the
@@ -583,15 +580,8 @@ pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
 pub(crate) fn selected_component_bodies(app: &SolveApp, clicked: u64) -> Vec<String> {
     let selected = &app.tree.picked_components;
     let ids = if clicked != 0 && selected.contains(&clicked) && selected.len() > 1 { selected.clone() } else { vec![clicked] };
-    let mut bodies = Vec::new();
-    for id in ids {
-        for name in bodies_of_component(app, id) {
-            if !bodies.contains(&name) {
-                bodies.push(name);
-            }
-        }
-    }
-    bodies
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter().flat_map(|id| bodies_of_component(app, id)).filter(|name| seen.insert(name.clone())).collect()
 }
 
 /// A placement row's visibility control also acts on the selected occurrences when the
