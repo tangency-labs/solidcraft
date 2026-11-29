@@ -182,11 +182,6 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
     })
 }
 
-/// Emboss (`depth > 0`) or deboss (`depth < 0`) `regions` onto face `face` of `body`, `at` a
-/// point on it. Each region is cut out of a slab between offsets of the face, so the raised or
-/// sunk cap follows the face at `depth`, then joined to or cut from the body. On a cylinder
-/// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
-/// on any other face it is projected along the sketch normal.
 /// Where each region's inner point lies on `plane`: where a dialog looks for the face a sketch's
 /// profiles lie on (#21423).
 pub fn emboss_inner_points(plane: &Plane, regions: &[Region2]) -> Vec<Vec3> {
@@ -205,7 +200,9 @@ pub fn same_point(a: Vec3, b: Vec3) -> bool {
 }
 
 /// Whether `regions` on `plane` lie wholly on the planar face `face` of `body` (picked at `at`),
-/// with the face in the sketch's plane: the projected emboss's own fit test, none past the edge.
+/// with the face parallel to the sketch's plane: the projected emboss's own fit test, none past
+/// the edge. It doesn't check the distance between them; the caller picks the face the sketch's
+/// points lie on.
 pub fn emboss_fits_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2]) -> bool {
     let Some(on) = body.planar_face(face) else { return false };
     let (n, m) = (on.normal(), plane.normal());
@@ -213,6 +210,11 @@ pub fn emboss_fits_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regio
     parallel && emboss_project_face(body, face, at, plane, regions, 0.1).is_ok()
 }
 
+/// Emboss (`depth > 0`) or deboss (`depth < 0`) `regions` onto face `face` of `body`, `at` a
+/// point on it. Each region is cut out of a slab between offsets of the face, so the raised or
+/// sunk cap follows the face at `depth`, then joined to or cut from the body. On a cylinder
+/// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
+/// on any other face it is projected along the sketch normal.
 pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
     body.require_brep("emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
