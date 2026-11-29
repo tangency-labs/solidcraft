@@ -9,7 +9,7 @@ const BLOCK_3DM: &[u8] = include_bytes!("fixtures/block.3dm");
 
 /// A PartDesign body from sketches: a 40 × 20 × 10 mm pad, a 6 mm hole pocketed through it and
 /// its four vertical edges filleted 2 mm (`fixtures/make_bracket_fcstd.py`, FreeCAD 26.3).
-const BRACKET_FCSTD: &[u8] = include_bytes!("fixtures/bracket.FCStd");
+const BRACKET_FCSTD: &[u8] = crate::BRACKET_FCSTD;
 
 /// A PartDesign body placed off the origin and turned: a sketch on its XZ plane revolved 270°, a
 /// groove and a chamfer (`fixtures/make_knob_fcstd.py`, FreeCAD 26.3).

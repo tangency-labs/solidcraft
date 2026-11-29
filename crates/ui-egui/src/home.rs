@@ -36,12 +36,12 @@ fn placed_bodies(s: &Session) -> usize {
     root + placements.iter().map(|(c, _, _)| per_component.get(c).copied().unwrap_or(0)).sum::<usize>()
 }
 const SAMPLE_PICTURES: [&[u8]; 6] = [
-    include_bytes!("../../../assets/samples/exports/0.png"),
-    include_bytes!("../../../assets/samples/exports/1.png"),
-    include_bytes!("../../../assets/samples/exports/2.png"),
-    include_bytes!("../../../assets/samples/exports/3.png"),
-    include_bytes!("../../../assets/samples/exports/4.png"),
-    include_bytes!("../../../assets/samples/exports/5.png"),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/0.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/1.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/2.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/3.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/4.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/5.png")),
 ];
 
 /// What a background job makes: a key ("sample:N" or a path), the picture, and for samples the
@@ -1402,7 +1402,8 @@ mod tests {
     #[test]
     fn shipped_sample_pictures_are_bounded_and_match_the_current_scripts() {
         use sha2::{Digest, Sha256};
-        let hashes: Vec<String> = serde_json::from_str(include_str!("../../../assets/samples/exports/scripts.json")).unwrap();
+        let hashes: Vec<String> =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/scripts.json"))).unwrap();
         let samples = solidcraft_engine::sample::samples();
         assert_eq!(samples.len(), SAMPLE_PICTURES.len());
         assert_eq!(hashes.len(), samples.len());
@@ -1446,6 +1447,8 @@ mod tests {
         assert!(crate::gpu::test_picture_renderer());
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/exports");
         std::fs::create_dir_all(&dir).unwrap();
+        let embedded = std::path::Path::new(env!("OUT_DIR")).join("package-inputs/assets/samples/exports");
+        std::fs::create_dir_all(&embedded).unwrap();
         let mut hashes = Vec::new();
         for (i, sample) in solidcraft_engine::sample::samples().into_iter().enumerate() {
             let began = std::time::Instant::now();
@@ -1453,11 +1456,14 @@ mod tests {
             let mut session = Session::default();
             session.run_script(&script).unwrap();
             let png = solidcraft_engine::thumbnail::encode(&render(&session).unwrap()).unwrap();
-            std::fs::write(dir.join(format!("{i}.png")), png).unwrap();
+            std::fs::write(dir.join(format!("{i}.png")), &png).unwrap();
+            std::fs::write(embedded.join(format!("{i}.png")), &png).unwrap();
             hashes.push(format!("{:x}", Sha256::digest(serde_json::to_vec(&script).unwrap())));
             eprintln!("{}: {:.3} s", sample.name, began.elapsed().as_secs_f64());
         }
-        std::fs::write(dir.join("scripts.json"), serde_json::to_vec_pretty(&hashes).unwrap()).unwrap();
+        let hashes = serde_json::to_vec_pretty(&hashes).unwrap();
+        std::fs::write(dir.join("scripts.json"), &hashes).unwrap();
+        std::fs::write(embedded.join("scripts.json"), &hashes).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]

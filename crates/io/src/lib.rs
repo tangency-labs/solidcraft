@@ -3309,3 +3309,8 @@ mod tests {
         assert!(!xml.contains("ft:"));
     }
 }
+
+/// Shared compile-time input: `crates/io/src/native_cad/fixtures/bracket.FCStd`.
+pub const BRACKET_FCSTD: &[u8] = include_bytes!("native_cad/fixtures/bracket.FCStd");
+/// Path for file-based readers of `crates/io/src/native_cad/fixtures/bracket.FCStd`.
+pub const BRACKET_FCSTD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_cad/fixtures/bracket.FCStd");

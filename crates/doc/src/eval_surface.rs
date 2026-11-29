@@ -158,7 +158,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             for (k, b) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody::new(name, b, f.id));
+                st.bodies.push(ModelBody::traced_new(name, numbered(b), f.id));
             }
             Ok(())
         }
@@ -415,8 +415,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let boundaries = boundary_frames(&ss, curves, orders, *samples)?;
                 kernel::boundary_patch(&boundaries, *crown, *samples)?
             };
-            let name = new_name(st, f, 0);
-            st.bodies.push(ModelBody::new(name, body, f.id));
+            push_sheet(st, f, numbered(body));
             Ok(())
         }
         FeatureKind::SurfaceNetwork { u, v, operation } => {
@@ -1182,6 +1181,15 @@ fn stays_a_surface(st: &mut ModelState, stays_surface: bool) {
     if stays_surface && let Some(made) = st.bodies.last_mut() {
         made.sheet = true;
     }
+}
+
+/// A surface the feature built whose faces have no role of their own (a Patch, a Boundary Surface
+/// through a loop): each face named by its place in it (`face:<k>`), the name geometry gives a
+/// face that lies on no other body, but from exact history, so a sketch on a flat one finds it
+/// again when the surface is rebuilt (#5054).
+fn numbered(body: kernel::Body) -> crate::lineage::Traced {
+    let roles = (0..body.face_count()).map(|k| vec![format!("face:{k}")]).collect();
+    crate::lineage::Traced::made(body, Some(roles))
 }
 
 fn push_sheet(st: &mut ModelState, f: &Feature, traced: crate::lineage::Traced) {
