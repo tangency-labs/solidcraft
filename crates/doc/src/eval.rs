@@ -17977,16 +17977,25 @@ fn replayed_face_owner(st: &ModelState, copies: &[(usize, usize)], at: Vec3) -> 
 
 /// The tools source `src` of a pattern or mirror builds, where it built them, in `st` (an
 /// extrude, a revolve, a primitive: not a hole or a rib, whose tools are built at each spot).
-/// Its face points follow their named faces, to where the feature found them before it ran.
+/// Its face points follow their named faces, to where the feature found them before it ran; a
+/// finite To Object source is built from its seed's inputs, before a later feature consumed its
+/// reference face.
 fn source_tools(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
-    named_from: Option<&ModelState>,
+    inputs: &ReplayInputs<'_>,
     src: &Feature,
     sources: Option<&SourceStates>,
 ) -> Result<Vec<Traced>> {
-    let moved = match st.named_faces.get(&src.id) {
+    // A point alone does not define a curved end. Use the seed's input bodies before
+    // the seed (or a later feature) cut, joined, or removed its reference face.
+    let historical = replays_finite_to_object(src).then(|| inputs.history.seed_inputs(vals, src)).flatten();
+    let (seed_doc, seed_state, resolved) = match &historical {
+        Some((stepper, before, after)) => (stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc), *before, *after),
+        None => (doc, st, st),
+    };
+    let moved = match resolved.named_faces.get(&src.id) {
         Some(points) => {
             let mut g = src.clone();
             for (p, q) in g.kind.face_points_mut().into_iter().zip(points) {
@@ -17994,23 +18003,43 @@ fn source_tools(
             }
             Some(g)
         }
-        None => with_named_face_points(doc, vals, named_from.unwrap_or(st), src)?.map(|(g, _)| g),
-    };
-    match feature_tools_with_constructor(doc, vals, moved.as_ref().unwrap_or(src), st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None) {
-        Ok(tools) => Ok(tools),
-        // The source's own result changed the model the copy is built against: a join of
-        // its own took the face its To Object points at, and the copy cannot be cut back
-        // to a face that is gone. The copy is built where the source was built, against
-        // the model as it was then, so that it is the source's own tool, moved (#14305).
-        Err(e) => {
-            let Some(before) = sources.and_then(|s| s.get(&src.id)) else { return Err(e) };
-            // The retry is built against the model as it was before the source ran, with
-            // that model's frames: a target the source's own result consumed is measured
-            // where it is shown, and not in the frames of the model as it is now (#14305).
-            let _retry_frames = ToolFrames::install(doc, src, before);
-            feature_tools_with_constructor(doc, vals, moved.as_ref().unwrap_or(src), before, &mut None, ModelBody::traced, &mut Vec::new(), &mut None)
+        None => {
+            let picks = if historical.is_some() { seed_state } else { inputs.named_from.unwrap_or(st) };
+            with_named_face_points(seed_doc, vals, picks, src)?.map(|(g, _)| g)
         }
-    }
+    };
+    let source = moved.as_ref().unwrap_or(src);
+    let _seed_frames = historical.as_ref().map(|_| ToolFrames::install(seed_doc, source, seed_state));
+    let trim_operand = if historical.is_some() { ModelBody::historical_operand } else { ModelBody::traced };
+    let tools = if historical.is_some() {
+        feature_tools_with_constructor(seed_doc, vals, source, seed_state, &mut None, trim_operand, &mut Vec::new(), &mut None)?
+    } else {
+        match feature_tools_with_constructor(doc, vals, moved.as_ref().unwrap_or(src), st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None) {
+            Ok(tools) => tools,
+            // The source's own result changed the model the copy is built against: a join of
+            // its own took the face its To Object points at, and the copy cannot be cut back
+            // to a face that is gone. The copy is built where the source was built, against
+            // the model as it was then, so that it is the source's own tool, moved (#14305).
+            Err(e) => {
+                let Some(before) = sources.and_then(|s| s.get(&src.id)) else { return Err(e) };
+                // The retry is built against the model as it was before the source ran, with
+                // that model's frames: a target the source's own result consumed is measured
+                // where it is shown, and not in the frames of the model as it is now (#14305).
+                let _retry_frames = ToolFrames::install(doc, src, before);
+                feature_tools_with_constructor(
+                    doc,
+                    vals,
+                    moved.as_ref().unwrap_or(src),
+                    before,
+                    &mut None,
+                    ModelBody::traced,
+                    &mut Vec::new(),
+                    &mut None,
+                )?
+            }
+        }
+    };
+    Ok(tools)
 }
 
 /// The tools of cut `src` of a pattern or mirror, where it made them and named as its own faces,
@@ -18024,7 +18053,7 @@ fn refilled_cut_tools(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
-    named_from: Option<&ModelState>,
+    inputs: &ReplayInputs<'_>,
     src: &Feature,
     joined: &[Option<solidcraft_geom::Aabb3>],
     sources: Option<&SourceStates>,
@@ -18033,7 +18062,8 @@ fn refilled_cut_tools(
         return Ok(None);
     }
     let _frames = ToolFrames::install(doc, src, st);
-    let tools = source_tools(doc, vals, st, named_from, src, sources)?;
+    // A tool the cut cannot build again here leaves the cut as it was made: the copies still cut.
+    let Ok(tools) = source_tools(doc, vals, st, inputs, src, sources) else { return Ok(None) };
     let meets = |t: &Traced| match tool_cut_box(&t.body, 0.0) {
         Some(b) => joined.iter().any(|j| j.as_ref().is_none_or(|j| j.meets(&b))),
         None => true,
@@ -18420,66 +18450,7 @@ fn replay(
                 };
                 feature_tools_with_constructor(doc, vals, src, before, &mut None, ModelBody::traced, &mut Vec::new(), &mut None)?
             } else {
-                // A point alone does not define a curved end. Use the seed's input bodies before
-                // the seed (or a later feature) cut, joined, or removed its reference face.
-                let historical = replays_finite_to_object(src).then(|| inputs.history.seed_inputs(vals, src)).flatten();
-                let (seed_doc, seed_state, resolved) = match &historical {
-                    Some((stepper, before, after)) => (stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc), *before, *after),
-                    None => (doc, st, st),
-                };
-                let moved = match resolved.named_faces.get(&src.id) {
-                    Some(points) => {
-                        let mut g = (*src).clone();
-                        for (p, q) in g.kind.face_points_mut().into_iter().zip(points) {
-                            *p = *q;
-                        }
-                        Some(g)
-                    }
-                    None => {
-                        let picks = if historical.is_some() { seed_state } else { inputs.named_from.unwrap_or(st) };
-                        with_named_face_points(seed_doc, vals, picks, src)?.map(|(g, _)| g)
-                    }
-                };
-                let source = moved.as_ref().unwrap_or(src);
-                let _seed_frames = historical.as_ref().map(|_| ToolFrames::install(seed_doc, source, seed_state));
-                let trim_operand = if historical.is_some() { ModelBody::historical_operand } else { ModelBody::traced };
-                if historical.is_some() {
-                    feature_tools_with_constructor(seed_doc, vals, source, seed_state, &mut None, trim_operand, &mut Vec::new(), &mut None)?
-                } else {
-                    match feature_tools_with_constructor(
-                        doc,
-                        vals,
-                        moved.as_ref().unwrap_or(src),
-                        st,
-                        &mut None,
-                        ModelBody::traced,
-                        &mut Vec::new(),
-                        &mut None,
-                    ) {
-                        Ok(tools) => tools,
-                        // The source's own result changed the model the copy is built against: a join of
-                        // its own took the face its To Object points at, and the copy cannot be cut back
-                        // to a face that is gone. The copy is built where the source was built, against
-                        // the model as it was then, so that it is the source's own tool, moved (#14305).
-                        Err(e) => {
-                            let Some(before) = sources.and_then(|s| s.get(&src.id)) else { return Err(e) };
-                            // The retry is built against the model as it was before the source ran, with
-                            // that model's frames: a target the source's own result consumed is measured
-                            // where it is shown, and not in the frames of the model as it is now (#14305).
-                            let _retry_frames = ToolFrames::install(doc, src, before);
-                            feature_tools_with_constructor(
-                                doc,
-                                vals,
-                                moved.as_ref().unwrap_or(src),
-                                before,
-                                &mut None,
-                                ModelBody::traced,
-                                &mut Vec::new(),
-                                &mut None,
-                            )?
-                        }
-                    }
-                }
+                source_tools(doc, vals, st, inputs, src, sources)?
             };
             if record_probes {
                 probe_boxes.extend(tools.iter().map(|t| tool_cut_box(&t.body, extra_tol)));
@@ -18952,7 +18923,7 @@ fn replay(
         let tools_comp = tools_component(doc, src);
         let (mut op, mut targets, mut scoped) = resolve_replay_targets(st, f, src);
         if op == Operation::Cut
-            && let Some(tools) = refilled_cut_tools(doc, vals, st, named_from.as_ref(), src, &joined, sources)?
+            && let Some(tools) = refilled_cut_tools(doc, vals, st, &inputs, src, &joined, sources)?
         {
             // The cut is made again before its copies, after the cuts waiting to be made.
             if let Some(batch) = pending.take() {

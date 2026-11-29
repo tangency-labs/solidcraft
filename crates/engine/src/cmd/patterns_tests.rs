@@ -2727,6 +2727,40 @@ fn a_pattern_of_a_join_and_a_later_cut_keeps_the_original_cut() {
     }
 }
 
+/// #23564 with a finite To Object slot whose stop is gone before the pattern: the slot is cut
+/// again before the post's copies from its own inputs, as its copies are, and not refused because
+/// its stop face is no longer in the model. All four slots stay, in the plate and in the post.
+#[test]
+fn a_pattern_of_a_join_and_a_later_to_object_cut_whose_stop_is_removed_keeps_the_original_cut() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 300, "width": 300, "height": 40})),
+        ("solid.cylinder", json!({"radius": 44, "height": 120, "base": [150, 150, 40], "operation": "join"})),
+        // The slot's stop: its bottom face at z = 150 ends the cut.
+        ("solid.box", json!({"corner": [180, 140, 150], "length": 60, "width": 20, "height": 10, "body_name": "Stop"})),
+        ("sketch.create", json!({"plane": "XY", "name": "Profile"})),
+        ("sketch.rectangle.two_point", json!({"p0": [190, 147], "p1": [230, 153]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Profile", "to": [210, 150, 150], "operation": "cut", "targets": ["Body1"], "name": "Slot"})),
+        ("solid.remove", json!({"bodies": ["Stop"]})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let r = run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["Cylinder1", "Slot"], "axis": {"face": [106, 150, 45]}, "count": 4, "angle": "270 deg"}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    // One slot takes 40 x 6 x 40 mm of the plate, and, over its 110 mm in the post, the post's
+    // wall beyond x = 40 mm from the axis: the integral of sqrt(44² - y²) - 40 over y in [-3, 3].
+    let (r0, a) = (44.0f64, 3.0f64);
+    let in_post = 110.0 * (a * (r0 * r0 - a * a).sqrt() + r0 * r0 * (a / r0).asin() - 2.0 * a * 40.0);
+    let want = 300.0 * 300.0 * 40.0 + PI * r0 * r0 * 120.0 - 4.0 * (40.0 * 6.0 * 40.0 + in_post);
+    let v = volume(&mut s);
+    assert!(rel(v, want) < 1e-6, "{v} mm³, expected {want} mm³ (four slots)");
+}
+
 /// #15054: a boss (`Boss`) joined to a bar, and a cut (`Slot`) up to the boss's top that splits
 /// the boss in two. Mirrored or patterned together, each copy of the cut ends at the copy of that
 /// top, as the cut did: the top the cut was made up to is in two pieces once the cut has run, so
