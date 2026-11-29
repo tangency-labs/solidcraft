@@ -107,7 +107,10 @@ impl Lineage {
     /// history or its history cannot be composed with theirs: the result is then named from
     /// geometry, flagged as unverified.
     pub(crate) fn step(result: &Body, inputs: &[&Lineage]) -> Option<Lineage> {
-        let mut history = result.history()?.clone();
+        Self::from_history(result.history()?.clone(), inputs)
+    }
+
+    pub(crate) fn from_history(mut history: History, inputs: &[&Lineage]) -> Option<Lineage> {
         if history.operands != inputs.len() {
             return None;
         }
@@ -549,12 +552,17 @@ pub(crate) fn cylinder_tool(body: Body) -> Traced {
 /// A pipe swept from its circle (and, when hollow, the hole inside it), whose first
 /// `outer_segments` profile segments are the circle: its end faces `start` and `end`, as a
 /// sweep's caps are, its outside wall `side`, as a cylinder's is, and a hollow pipe's inside wall
-/// `inner` (#14897).
-pub(crate) fn pipe_tool(body: Body, outer_segments: usize) -> Traced {
+/// `inner` (#14897). Before that a pipe's faces were named by their place in the body it built
+/// (`face:<k>`), and a design saved then refers to them so: a pipe made as a body of its own
+/// (`own_body`) still answers to those names, as each is the face it named (#12485). A pipe
+/// joined to or cut from a body was named by its faces' places in the result, which its own
+/// faces don't tell: such a name finds nothing, to be picked again.
+pub(crate) fn pipe_tool(body: Body, outer_segments: usize, own_body: bool) -> Traced {
     let roles = body.history().filter(|h| h.operands == 0).map(|h| {
         h.faces
             .iter()
-            .map(|f| {
+            .enumerate()
+            .map(|(k, f)| {
                 let mut roles: Vec<String> = Vec::new();
                 for origin in &f.origins {
                     let role = match *origin {
@@ -573,6 +581,9 @@ pub(crate) fn pipe_tool(body: Body, outer_segments: usize) -> Traced {
                     if !roles.iter().any(|r| r == role) {
                         roles.push(role.to_string());
                     }
+                }
+                if own_body && !roles.is_empty() {
+                    roles.push(format!("face:{k}"));
                 }
                 roles
             })
@@ -916,10 +927,22 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
         }
         kept
     };
-    for g in grown.iter_mut().flatten() {
+    for (i, slot) in grown.iter_mut().enumerate() {
+        let Some(g) = slot else { continue };
         let (on, across) = (found(g.on.as_slice()), found(g.across.as_slice()));
-        // After an edge only where both its sides are found.
+        // After an edge only where both its sides are found. A converted rim with missing
+        // source faces must not become an unqualified, apparently exact generated role.
         let edge = !g.across.is_empty();
+        if edge
+            && (on.is_empty() || across.is_empty())
+            && parts
+                .get(i)
+                .and_then(Option::as_ref)
+                .is_some_and(|p| matches!(&p.part, SheetPart::Rim { edge: crate::sheet_surface_convert::RimEdge::Converted { .. }, .. }))
+        {
+            *slot = None;
+            continue;
+        }
         (g.on, g.across) = if edge && (on.is_empty() || across.is_empty()) { (Vec::new(), Vec::new()) } else { (on, across) };
     }
     history.substitute(0, &first.history).ok()?;
@@ -1005,6 +1028,15 @@ fn sheet_role(
     match part {
         SheetPart::Cap { panel, surface } => made(panel.as_str(), side(*surface).into(), None),
         SheetPart::Rim { panel, edge } => {
+            if let RimEdge::Converted { faces: [x, y], .. } = edge {
+                // Only the first conversion names this generated wall after its source edge.
+                // Later builds find the exact prior SheetFace before asking for a new role.
+                if converting {
+                    let made = recipe(panel)?;
+                    return Some(GrownFace { role: edge.role(), feature: Some(made.feature()), on: vec![*x], across: vec![*y], ordinal: place });
+                }
+                return None;
+            }
             // A rim past a bend's end is made from that bend end.
             let from = match edge {
                 RimEdge::Past { at_origin } => Some(SheetPart::BendEnd { panel: panel.clone(), at_origin: *at_origin }),

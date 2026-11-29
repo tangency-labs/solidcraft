@@ -95,6 +95,37 @@ impl Deferred {
     }
 }
 
+/// Per-tab agent chat control requests and off-thread jobs (used when `agent_shared_session` is
+/// off). Moves with the design's [`DocJobs`] on tab switch so background tabs keep executing tool
+/// calls against their own session without touching the foreground tab.
+#[derive(Default)]
+pub(crate) struct ChatJobs {
+    pub(crate) held: std::collections::VecDeque<crate::control::ControlRequest>,
+    pub(crate) job: Option<crate::control_job::ControlJob>,
+    pub(crate) answering: Vec<crate::control_job::ControlJob>,
+}
+
+impl ChatJobs {
+    /// Whether this tab has any queued or in-flight agent chat tool work.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.job.is_some() || !self.answering.is_empty() || !self.held.is_empty()
+    }
+
+    /// Cancel and refuse every queued or in-flight request (when the tab closes or is replaced).
+    pub(crate) fn cancel_all(&mut self) {
+        for req in self.held.drain(..) {
+            req.ticket.cancel();
+            let _ = req.reply.send(crate::control::cancelled_chat_response());
+        }
+        if let Some(job) = self.job.take() {
+            job.cancel_for_close();
+        }
+        for job in self.answering.drain(..) {
+            job.cancel_for_close();
+        }
+    }
+}
+
 /// What one design has computing off the window thread or waiting its turn. It belongs to that
 /// design: it waits with its tab while another is shown, holds up nothing there, and goes when
 /// the design closes (the worker runs on to its end and its result is dropped).
@@ -105,6 +136,7 @@ pub struct DocJobs {
     start_after_roll: Option<(String, Option<u64>)>,
     delete_check: Option<DeleteCheck>,
     link_parameters_waiting: Option<(u64, crate::link_parameters_dialog::Form)>,
+    pub(crate) chat_jobs: ChatJobs,
 }
 
 /// How a command asked to run off the window thread goes.
@@ -211,6 +243,7 @@ impl SolveApp {
             start_after_roll: std::mem::replace(&mut self.start_after_roll, incoming.start_after_roll),
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
             link_parameters_waiting: std::mem::replace(&mut self.link_parameters_waiting, incoming.link_parameters_waiting),
+            chat_jobs: std::mem::replace(&mut self.chat_jobs, incoming.chat_jobs),
         }
     }
 
@@ -226,6 +259,9 @@ impl SolveApp {
             && check.revision == before
         {
             check.revision = after;
+        }
+        if let Some(job) = &mut self.chat_jobs.job {
+            job.view_changed(before, after);
         }
     }
 

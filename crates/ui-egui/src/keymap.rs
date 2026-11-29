@@ -376,29 +376,42 @@ impl Modifier {
 
 /// The key a command runs from now, the one menus and tooltips show: its first.
 pub fn effective(app: &SolveApp, id: &str) -> Option<String> {
-    keys(app, id).into_iter().next()
+    effective_with(&app.keymap, &app.preferences, id)
+}
+
+/// [`effective`] without borrowing the whole [`SolveApp`] (for background tabs).
+pub(crate) fn effective_with(keymap: &Keymap, preferences: &crate::prefs::Prefs, id: &str) -> Option<String> {
+    keys_with(keymap, preferences, id).into_iter().next()
 }
 
 /// Every key a command runs from now: the user's own, else the keyboard profile's, else its
 /// registered keys.
 pub fn keys(app: &SolveApp, id: &str) -> Vec<String> {
-    match app.keymap.custom.get(id) {
+    keys_with(&app.keymap, &app.preferences, id)
+}
+
+fn keys_with(keymap: &Keymap, preferences: &crate::prefs::Prefs, id: &str) -> Vec<String> {
+    match keymap.custom.get(id) {
         Some(keys) => keys.clone(),
-        None => base_keys(app, id).into_iter().map(str::to_string).collect(),
+        None => base_keys_with(keymap, preferences, id).into_iter().map(str::to_string).collect(),
     }
 }
 
 /// The keys a command has until the user changes them: the chosen keyboard profile's (#15302),
 /// else its registered keys.
-fn base_keys<'a>(app: &'a SolveApp, id: &str) -> Vec<&'a str> {
+fn base_keys_with<'a>(keymap: &'a Keymap, preferences: &'a crate::prefs::Prefs, id: &str) -> Vec<&'a str> {
     let registered = || default_keys(id, solidcraft_engine::find_command(id).and_then(|c| c.shortcut));
-    crate::keyboard_profiles::chosen(app).and_then(|p| p.keys_of(app, id)).unwrap_or_else(registered)
+    crate::keyboard_profiles::find(&preferences.keyboard_profile).and_then(|p| p.keys_of_keymap(keymap, id)).unwrap_or_else(registered)
 }
 
 /// The command whose own key (one the user set) is `key`, when it can't share that key with `id`.
 /// A keyboard profile never takes such a key (#15302).
 pub(crate) fn user_key_holder(app: &SolveApp, id: &str, key: &str) -> Option<&'static str> {
-    app.keymap
+    user_key_holder_in(&app.keymap, id, key)
+}
+
+pub(crate) fn user_key_holder_in(keymap: &Keymap, id: &str, key: &str) -> Option<&'static str> {
+    keymap
         .custom
         .iter()
         .filter(|(other, keys)| other.as_str() != id && clash(other, id) && keys.iter().any(|k| k == key))
@@ -439,6 +452,22 @@ fn keys_for_spec<'a>(app: &'a SolveApp, command: &CommandSpec) -> Vec<&'a str> {
 
 pub fn display_for(app: &SolveApp, id: &str) -> Option<String> {
     effective(app, id).map(|key| crate::ui_kit::chord_label(&key))
+}
+
+/// The key a sketch shape's menu shows beside `id` (#22247): a family's key starts the variant
+/// used last ([`variant_for_key`]), so that variant shows it, and the family's first command,
+/// which the key belongs to, shows none while it starts another. Elsewhere, as [`display_for`].
+pub fn display_starting(app: &SolveApp, id: &'static str) -> Option<String> {
+    if let Some(first) = crate::sketch_families::family(id).and_then(|f| f.commands.first().copied()) {
+        let started = variant_for_key(app, first);
+        if id == first && started != first {
+            return None;
+        }
+        if id != first && started == id && effective(app, id).is_none() {
+            return display_for(app, first);
+        }
+    }
+    display_for(app, id)
 }
 
 /// Commands bound to `key` now.
@@ -1160,7 +1189,8 @@ fn shortcut_row(
     ui.push_id(command.id, |ui| {
         let name =
             egui::Rect::from_min_size(rect.min + egui::vec2(0.0, t.space_4), egui::vec2(if beside { name_width } else { width }, label_height));
-        ui.painter().galley(egui::pos2(name.left(), name.center().y - label_galley.size().y / 2.0), label_galley, t.form_ink);
+        let rise = egui::galley_cap_ink_rise(ui.painter(), &label_galley);
+        ui.painter().galley(egui::pos2(name.left(), name.center().y - label_galley.size().y / 2.0 - rise), label_galley, t.form_ink);
         let response = ui.interact(name, ui.scope_id().with("command"), egui::Sense::hover()).backing_on_hover_text(command.id);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), format!("{label} ({})", command.id)));
         let top = if beside { name.top() } else { name.bottom() + t.space_4 };
@@ -2707,10 +2737,9 @@ mod tests {
         h.step(&json!({"click": {"handle": "prefs:keyboard_profile:nx"}})).unwrap();
         h.frames(3);
         assert_eq!(h.app.preferences.keyboard_profile, "nx");
-        assert!(
-            h.widget("Ctrl+W for Show/Hide Selection is not used: SolidCraft keeps this key for itself.").is_some(),
-            "the left-out key is reported"
-        );
+        // The note names the key as this platform writes it (the Command key on macOS).
+        let note = format!("{} for Show/Hide Selection is not used: SolidCraft keeps this key for itself.", crate::ui_kit::chord_label("Ctrl+W"));
+        assert!(h.widget(&note).is_some(), "the left-out key is reported: {note}");
     }
 }
 
