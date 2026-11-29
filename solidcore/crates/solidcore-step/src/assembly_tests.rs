@@ -1134,6 +1134,189 @@ fn a_face_narrower_than_the_tolerance_that_cannot_be_read_is_left_out_its_sides_
     assert!(both.notes.iter().any(|n| n.contains("1 faces narrower than")), "{:?}", both.notes);
 }
 
+/// The box with its corner 0 cut off by a triangle of side `size` (mm) between the ends of the three
+/// edges there: corner 0 is three vertices, 8 on the edge along x, 9 along y and 10 along z, and
+/// the box's three faces at the corner each meet the triangle along one edge.
+fn box_with_a_corner_cut(size: f64) -> R<Solid> {
+    let mut asm = Assembly::new(1e-6, None);
+    let point = |v: usize| {
+        let mut p = corner(0);
+        match v {
+            0..8 => return corner(v),
+            8 => p[0] += size,
+            9 => p[1] += size,
+            _ => p[2] += size,
+        }
+        p
+    };
+    let mut vertices = Vec::new();
+    for v in 0..11 {
+        vertices.push(asm.add_vertex(point(v))?);
+    }
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut edge = |asm: &mut Assembly<'_>, a: usize, z: usize| -> R<(u32, bool)> {
+        let key = (a.min(z), a.max(z));
+        let e = match edges.get(&key) {
+            Some(e) => *e,
+            None => {
+                let line = BCurve::Line { start: point(key.0), end: point(key.1) };
+                let (e, _) = asm.add_edge(key.0 as u64 * 16 + key.1 as u64, line, [0.0, 1.0], [vertices[key.0], vertices[key.1]])?;
+                edges.insert(key, e);
+                e
+            }
+        };
+        Ok((e, a < z))
+    };
+    // The triangle's plane faces out of the corner: x + y + z = const, its axes at right angles
+    // with their cross product (-1, -1, -1) / sqrt 3.
+    let (s6, s2) = (6f64.sqrt(), 2f64.sqrt());
+    let (u, v) = ([1.0 / s6, 1.0 / s6, -2.0 / s6], [1.0 / s2, -1.0 / s2, 0.0]);
+    // Each face's corners counter-clockwise about its outward normal, and its plane's axes.
+    let faces: Vec<(Vec<usize>, [f64; 3], [f64; 3])> = vec![
+        (vec![8, 9, 2, 3, 1], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        (vec![4, 5, 7, 6], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        (vec![8, 1, 5, 4, 10], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        (vec![2, 6, 7, 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        (vec![10, 4, 6, 2, 9], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        (vec![1, 3, 7, 5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        // The triangle, last: file face #6.
+        (vec![9, 8, 10], u, v),
+    ];
+    let mut shell = Vec::new();
+    for (f, (corners, u_axis, v_axis)) in faces.into_iter().enumerate() {
+        let mut uses = Vec::new();
+        for k in 0..corners.len() {
+            uses.push(edge(&mut asm, corners[k], corners[(k + 1) % corners.len()])?);
+        }
+        let plane = BSurface::Plane { origin: point(corners[0]), u_axis, v_axis };
+        shell.push((asm.add_face(f as u64, plane, vec![Bound::Edges(uses)], Some(0), true)?, true));
+    }
+    asm.finish(0, "box".into(), vec![shell], Kind::Solid)
+}
+
+/// A face of no size between its neighbours (three vertices at one point, three edges of no
+/// length, a triangle of no area in its own parameters: the read refuses it and names it) is left
+/// out, its vertices made one, so the faces beside it meet where it was: the box is the box, and
+/// the note names the face. One a micrometre wide is a face the part has, and stays.
+#[test]
+fn a_face_of_no_size_that_cannot_be_read_is_left_out_and_named() {
+    let solid = box_with_a_corner_cut(0.0).unwrap();
+    let brep = &solid.brep;
+    assert_eq!((brep.faces.len(), brep.edges.len(), brep.vertices.len()), (6, 12, 8), "{:?}", solid.notes);
+    assert!(!solid.sheet);
+    for e in &brep.edges {
+        assert_eq!(e.uses.len(), 2, "every edge bounds two faces");
+    }
+    assert!(!solid.face_origin.contains(&6), "{:?}", solid.face_origin);
+    assert!(solid.notes.iter().any(|n| n.contains("1 faces narrower than") && n.contains("face #6")), "{:?}", solid.notes);
+    assert!((volume(&solid) - 6000.0).abs() < 1e-3, "{}", volume(&solid));
+
+    let kept = box_with_a_corner_cut(1e-3).unwrap();
+    assert_eq!((kept.brep.faces.len(), kept.brep.edges.len(), kept.brep.vertices.len()), (7, 15, 10));
+    assert!(!kept.notes.iter().any(|n| n.contains("narrower than")), "{:?}", kept.notes);
+}
+
+/// The box whose bottom face's edges 0 to 1 and 1 to 3 (an L along y = 0 and x = 10) have a face of
+/// no width beside them: vertices 8 and 9 lie where 0 and 3 do, the y = 0 face and the x = 10 face
+/// run to them, and the face between is the L out and back, two pairs of coincident long edges
+/// ((0, 1) with (1, 8), (1, 3) with (1, 9)) and two edges of no length ((0, 8), (3, 9)).
+fn box_with_an_l_sliver() -> R<Solid> {
+    let mut asm = Assembly::new(1e-6, None);
+    let point = |v: usize| match v {
+        0..8 => corner(v),
+        8 => corner(0),
+        _ => corner(3),
+    };
+    let mut vertices = Vec::new();
+    for v in 0..10 {
+        vertices.push(asm.add_vertex(point(v))?);
+    }
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut edge = |asm: &mut Assembly<'_>, a: usize, z: usize| -> R<(u32, bool)> {
+        let key = (a.min(z), a.max(z));
+        let e = match edges.get(&key) {
+            Some(e) => *e,
+            None => {
+                let line = BCurve::Line { start: point(key.0), end: point(key.1) };
+                let (e, _) = asm.add_edge(key.0 as u64 * 16 + key.1 as u64, line, [0.0, 1.0], [vertices[key.0], vertices[key.1]])?;
+                edges.insert(key, e);
+                e
+            }
+        };
+        Ok((e, a < z))
+    };
+    let faces: Vec<(Vec<usize>, [f64; 3], [f64; 3])> = vec![
+        (vec![0, 2, 3, 1], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        (vec![4, 5, 7, 6], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        (vec![8, 1, 5, 4], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        (vec![2, 6, 7, 9, 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        (vec![8, 4, 6, 2, 0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        (vec![1, 9, 7, 5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        // The face of no width, last: file face #6.
+        (vec![0, 1, 3, 9, 1, 8], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    let mut shell = Vec::new();
+    for (f, (corners, u_axis, v_axis)) in faces.into_iter().enumerate() {
+        let mut uses = Vec::new();
+        for k in 0..corners.len() {
+            uses.push(edge(&mut asm, corners[k], corners[(k + 1) % corners.len()])?);
+        }
+        let plane = BSurface::Plane { origin: point(corners[0]), u_axis, v_axis };
+        shell.push((asm.add_face(f as u64, plane, vec![Bound::Edges(uses)], Some(0), true)?, true));
+    }
+    asm.finish(0, "box".into(), vec![shell], Kind::Solid)
+}
+
+/// A face of two pairs of coincident long edges and no width (an L out and back) that cannot be
+/// read is left out, each pair made one edge, so the faces beside it meet along the L: the box is
+/// the box, and the note names the face.
+#[test]
+fn a_face_of_two_pairs_of_coincident_edges_that_cannot_be_read_is_left_out_and_named() {
+    let solid = box_with_an_l_sliver().unwrap();
+    let brep = &solid.brep;
+    assert_eq!((brep.faces.len(), brep.edges.len(), brep.vertices.len()), (6, 12, 8), "{:?}", solid.notes);
+    assert!(!solid.sheet);
+    for e in &brep.edges {
+        assert_eq!(e.uses.len(), 2, "every edge bounds two faces");
+    }
+    assert!(!solid.face_origin.contains(&6), "{:?}", solid.face_origin);
+    assert!(solid.notes.iter().any(|n| n.contains("1 faces narrower than") && n.contains("face #6")), "{:?}", solid.notes);
+    assert!((volume(&solid) - 6000.0).abs() < 1e-3, "{}", volume(&solid));
+}
+
+/// A face that runs twice the same way round one triangle on twin edges is not a sliver, though
+/// its long edges pair up, are each used by one other face and coincide: the two of a pair run the
+/// same way round its loop, not opposite ways, so it is no line out and back.
+#[test]
+fn a_face_that_runs_twice_the_same_way_round_a_triangle_is_not_a_sliver() {
+    let mut asm = Assembly::new(1e-6, None);
+    let pts = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let mut vertices = Vec::new();
+    for p in pts {
+        vertices.push(asm.add_vertex(p).unwrap());
+    }
+    // Two edges to each side of the triangle (a twin), the side k from corner k to corner k + 1.
+    let mut sides = [[0u32; 3]; 2];
+    for (twin, row) in sides.iter_mut().enumerate() {
+        for (k, slot) in row.iter_mut().enumerate() {
+            let (a, z) = (k, (k + 1) % 3);
+            let line = BCurve::Line { start: pts[a], end: pts[z] };
+            *slot = asm.add_edge((twin * 3 + k) as u64, line, [0.0, 1.0], [vertices[a], vertices[z]]).unwrap().0;
+        }
+    }
+    let up = BSurface::Plane { origin: pts[0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let down = BSurface::Plane { origin: pts[0], u_axis: [0.0, 1.0, 0.0], v_axis: [1.0, 0.0, 0.0] };
+    // The face: the triangle twice round, each time on the other twin's edges.
+    let twice: Vec<(u32, bool)> = sides.iter().flat_map(|row| row.iter().map(|e| (*e, true))).collect();
+    asm.add_face(0, up, vec![Bound::Edges(twice)], Some(0), true).unwrap();
+    // Each twin's triangle once the other way round, each edge so used by one other face.
+    for (twin, row) in sides.iter().enumerate() {
+        let back: Vec<(u32, bool)> = row.iter().rev().map(|e| (*e, false)).collect();
+        asm.add_face(1 + twin as u64, down.clone(), vec![Bound::Edges(back)], Some(0), true).unwrap();
+    }
+    assert!(!asm.has_slivers().unwrap());
+}
+
 /// A degree-1 spline whose control polygon runs out 1 mm and back within the first 1/64 of its
 /// span, and then stays at its start: every one of the 33 evenly spaced points lies at the start,
 /// so a path summed between them is 0 long, but the curve's own length is 1 + 1 = 2 mm. Its
