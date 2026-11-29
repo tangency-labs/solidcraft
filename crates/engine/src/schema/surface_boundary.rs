@@ -265,7 +265,7 @@ network_direction!(
 fn network_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = generator.subschema_for::<Point3>();
     let continuity = json!({"description": "g0 (the default), or on a body's edges g1 (tangent to the face beside a surface's open edge) or g2 (its curvature too).", "type": "string", "pattern": "^[gG][0-2]$"});
-    let strength = json!({"description": "With g1 or g2: the tangent strength, a factor on the length of the surface's tangent across the curve (default 1, the step to the next curve; less turns sooner after the edge, more follows the face further). A number from 0.1 to 3 or an expression.", "anyOf": [{"type": "number", "minimum": MIN_TANGENT_STRENGTH, "maximum": MAX_TANGENT_STRENGTH}, {"type": "string"}]});
+    let strength = json!({"description": format!("With g1 or g2: the tangent strength, a factor on the length of the surface's tangent across the curve (default 1, the step to the next curve; less turns sooner after the edge, more follows the face further). A number from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH} or an expression."), "anyOf": [{"type": "number", "minimum": MIN_TANGENT_STRENGTH, "maximum": MAX_TANGENT_STRENGTH}, {"type": "string"}]});
     json_schema!({
         "type": "array",
         "maxItems": MAX_NETWORK_CURVES,
