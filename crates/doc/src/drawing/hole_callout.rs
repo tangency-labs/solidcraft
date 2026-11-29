@@ -42,8 +42,13 @@
 //!   the feature made and that read as this hole does: each copy is read from the faces of its own
 //!   bore (named after the feature, with the copy's mark), once where copies land on one hole,
 //!   not at all where a copy found no material. A copy of another diameter, or through where this
-//!   is blind, or blind to another depth (below its own start face), is not counted: `unlike`
-//!   says how many. The extent is this hole's. One feature can drill through on one hole and
+//!   is blind, or blind to another depth (below its own start face), or that only cuts the part's
+//!   edge or another bore (a wall that is not a whole cylinder), is not counted: `unlike` says
+//!   how many. Bores that run into each other (centres closer than their radii together) are one
+//!   cut, so the callout reads as failed. Two blind holes on one axis are two where they share no
+//!   stretch of it (drilled from opposite faces). A blind copy's depth is read from its own faces
+//!   and the faces beside them, so the work grows with the copies, not their square. The extent
+//!   is this hole's. One feature can drill through on one hole and
 //!   blind on another (a stepped part), so `6×` does not say the feature's own six share it.
 //! - The text: lengths through the shared length formatter ([`crate::display_units`]) and the
 //!   diameter sign dimensions use, as a dimension's are; a length that would round to 0 takes the
@@ -541,8 +546,7 @@ fn measure(
     // The copies later Patterns and Mirrors made of the feature's holes, each a hole where it
     // found material: counted when it reads as this one, apart when it does not.
     let copies = if copying {
-        let holes: Vec<Vec3> = spots.iter().map(|p| crate::apply_point(&m, *p)).collect();
-        match count_copies(after, f.id, start, direction, r, rim, &holes) {
+        match count_copies(after, f.id, start, direction, r) {
             Ok(copies) => copies,
             Err(why) => {
                 return Ok(Resolution::Failed { reason: format!("the copies a pattern or mirror makes of the hole could not be read: {why}") });
@@ -655,7 +659,9 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, r: f64, depth:
         // One pass over the body's triangles for all its faces, not one per bore face.
         let spots = crate::naming::face_spots(b);
         for (name, spot) in names.iter().zip(spots.iter()) {
-            let Some(spot) = spot.filter(|_| name.starts_with(prefix)) else { continue };
+            // A copy a pattern or mirror made (`…@F<pattern>.<instance>`) is another hole, even
+            // where it lies on this one's axis: it is read by `count_copies`, not as this one's floor.
+            let Some(spot) = spot.filter(|_| name.starts_with(prefix) && !name.contains('@')) else { continue };
             // The wall is a cylinder along the axis. Its radius is checked wherever its spot lies:
             // a wall moved out lies past the radius the spots are looked for in below.
             let cylinder = match spot.surface {
@@ -723,15 +729,27 @@ struct Copies {
     unlike: usize,
 }
 
-/// A hole of one Hole feature as a body of the model has it: its axis, its diameter, and how deep
-/// it is below the face it starts on (none: through).
+/// A hole of one Hole feature as a body of the model has it: its axis, its diameter, whether its wall
+/// goes the whole way round, and how deep it is below the face it starts on (none: through).
 struct Seen {
     on: Vec3,
     dir: Vec3,
     radius: f64,
-    depth: Option<f64>,
+    /// A blind hole's floor (the drill point's shoulder) and where its axis meets the face it
+    /// starts on, and the depth between them; none: through.
+    blind: Option<Blind>,
+    /// The wall is a whole cylinder: no part's end and no other bore cut into it.
+    whole: bool,
     /// A copy a Pattern or Mirror made (its faces' names end in `@F<feature>.<instance>`).
     copy: bool,
+}
+
+/// The two ends of a blind hole on its axis and the depth between them.
+#[derive(Clone, Copy)]
+struct Blind {
+    floor: Vec3,
+    start: Vec3,
+    depth: f64,
 }
 
 /// Whether the axis through `a` along `da` is the one through `b` along `db`.
@@ -743,122 +761,196 @@ fn same_axis(a: Vec3, da: Vec3, b: Vec3, db: Vec3, r: f64) -> bool {
     (v - da * affine::distance_along([0.0; 3], da.into(), v.into())).len() <= 1e-4 * (1.0 + r)
 }
 
+/// How far `p` is along `dir` from `at`.
+fn along(at: Vec3, dir: Vec3, p: Vec3) -> f64 {
+    affine::distance_along(at.into(), dir.into(), p.into())
+}
+
+/// Whether `a` and `b` are one hole: through holes on one axis are (one drilled twice), blind ones
+/// are where their stretches of the axis overlap (two drilled from opposite faces are two).
+fn same_hole(a: &Seen, b: &Seen) -> bool {
+    if !same_axis(a.on, a.dir, b.on, b.dir, a.radius) {
+        return false;
+    }
+    match (a.blind, b.blind) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let span = |h: Blind| {
+                let (p, q) = (along(a.on, a.dir, h.floor), along(a.on, a.dir, h.start));
+                (p.min(q), p.max(q))
+            };
+            let (x, y) = (span(x), span(y));
+            x.1.min(y.1) - x.0.max(y.0) > 1e-6 * (1.0 + a.radius)
+        }
+        _ => false,
+    }
+}
+
 /// The holes feature `id` has in `st`, read from the exact faces of their bores (named
 /// `F<id>:bore:…`, and `…@F<pattern>.<instance>` on a copy): per body, the faces of one hole share
-/// the point they were drilled at and the copy they belong to. `rim` is the radius, from the axis,
-/// that clears the hole's widest part. Fails with what could not be read.
-fn seen_holes(st: &ModelState, id: u64, rim: f64) -> std::result::Result<Vec<Seen>, String> {
+/// the point they were drilled at and the copy they belong to. Each is read from its own faces and
+/// the faces beside them, never from the whole body. Fails with what could not be read.
+fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String> {
     use solidcraft_kernel::FaceSurface;
     let feature = format!("F{id}:");
     let mut out = Vec::new();
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let names = crate::naming::face_names(b);
-        let mut holes: BTreeMap<(String, String), Vec<FaceSurface>> = BTreeMap::new();
+        let mut holes: BTreeMap<(String, String), Vec<(usize, FaceSurface)>> = BTreeMap::new();
         for (i, name) in names.iter().enumerate() {
             let Some(role) = name.strip_prefix(feature.as_str()).filter(|role| is_bore_role(role)) else { continue };
             let (head, copy) = role.split_once('@').unwrap_or((role, ""));
             let point = head.split("bore:").next().unwrap_or_default();
             let surface = solidcraft_kernel::face_surface(&b.body, i).ok_or("a face of a bore lies on no plane, cylinder or cone")?;
-            holes.entry((point.to_string(), copy.to_string())).or_default().push(surface);
+            holes.entry((point.to_string(), copy.to_string())).or_default().push((i, surface));
         }
+        let bores: BTreeSet<usize> = holes.values().flatten().map(|(i, _)| *i).collect();
         for ((_, copy), faces) in holes {
-            let wall = faces.iter().find_map(|s| match s {
-                FaceSurface::Cylinder { origin, axis, radius } => Some((*origin, Vec3::from(*axis), *radius)),
+            let wall = faces.iter().find_map(|(i, s)| match s {
+                FaceSurface::Cylinder { origin, axis, radius } => Some((*i, *origin, Vec3::from(*axis), *radius)),
                 _ => None,
             });
-            let Some((on, dir, radius)) = wall else { return Err("a bore has no wall to read".into()) };
+            let Some((wall_face, on, dir, radius)) = wall else { return Err("a bore has no wall to read".into()) };
             let across = |axis: Vec3| cosine(axis, dir).abs() > 1.0 - 1e-6;
-            let floor = faces.iter().find(|s| match s {
+            let floor = faces.iter().map(|(_, s)| s).find(|s| match s {
                 FaceSurface::Plane { normal, .. } => across(Vec3::from(*normal)),
                 FaceSurface::Cone { axis, .. } => across(Vec3::from(*axis)),
                 _ => false,
             });
-            let depth = match floor {
+            let blind = match floor {
                 None => None,
-                Some(floor) => Some(blind_depth(b, on, dir, radius, rim, floor)?),
+                Some(floor) => {
+                    let group: Vec<usize> = faces.iter().map(|(i, _)| *i).collect();
+                    Some(blind_depth(b, &group, &bores, on, dir, radius, floor)?)
+                }
             };
-            out.push(Seen { on, dir, radius, depth, copy: !copy.is_empty() });
+            let whole = wall_is_whole(&b.body, wall_face, on, dir).ok_or("a bore's wall could not be read")?;
+            out.push(Seen { on, dir, radius, blind, whole, copy: !copy.is_empty() });
         }
     }
     Ok(out)
 }
 
-/// How deep the blind hole of the body `b` with the wall `on`/`dir`/`radius` is below the face it
-/// starts on, to its flat floor or the shoulder of its drill point `floor`: a ray down beside the
-/// hole, from above the body, meets the start face; the floor is where the axis meets the floor.
-/// The start face must be flat round the hole (the four sides agree).
+/// Whether the wall `face` of `b` (a cylinder about the line through `on` along `dir`) goes the whole
+/// way round: some level along the axis has circle edges that together turn a full circle, and no
+/// two straight edges along the axis bound it (the one seam of a cylinder is one edge). A wall that
+/// a part's end or another bore cut into has its ends in arcs and its sides in two lines. Its rim on a
+/// curved face is a curve that is no circle, which is not asked about. `None` where the edges could
+/// not be read.
+fn wall_is_whole(b: &solidcraft_kernel::Body, face: usize, on: Vec3, dir: Vec3) -> Option<bool> {
+    use solidcore_record::brep::Curve;
+    let record = b.record();
+    let (mut levels, mut lines): (Vec<(f64, f64)>, Vec<usize>) = (Vec::new(), Vec::new());
+    for e in solidcraft_kernel::face_edge_indices(b, face) {
+        let edge = record.edges.get(e)?;
+        if let Curve::Line { start, end } = &edge.curve {
+            let unit = affine::directed_unit([end[0] - start[0], end[1] - start[1], end[2] - start[2]])?;
+            if cosine(Vec3::from(unit), dir).abs() > 1.0 - 1e-9 && !lines.contains(&e) {
+                lines.push(e);
+            }
+        } else if let Some(c) = solidcraft_kernel::edge_circle(b, e)
+            && cosine(Vec3::from(c.axis), dir).abs() > 1.0 - 1e-9
+        {
+            let level = along(on, dir, c.center);
+            let scale = 1e-7 * (1.0 + c.radius);
+            match levels.iter_mut().find(|(l, _)| (l - level).abs() <= scale) {
+                Some((_, turned)) => *turned += c.angle,
+                None => levels.push((level, c.angle)),
+            }
+        }
+    }
+    Some(lines.len() <= 1 && levels.iter().any(|(_, turned)| *turned >= std::f64::consts::TAU - 1e-6))
+}
+
+/// How deep the blind hole of the body `b` is below the face it starts on, read from its own faces
+/// `group` (the wall `on`/`dir`/`radius` and the floor `floor`: flat or the drill point, whose
+/// shoulder is where the depth ends): the face it starts on is the one beside them that no bore of
+/// the feature (`bores`) is, and the depth is from where the axis meets that face's surface to the
+/// floor on the axis, a curved start face included.
 fn blind_depth(
     b: &crate::ModelBody,
+    group: &[usize],
+    bores: &BTreeSet<usize>,
     on: Vec3,
     dir: Vec3,
     radius: f64,
-    rim: f64,
     floor: &solidcraft_kernel::FaceSurface,
-) -> std::result::Result<f64, String> {
+) -> std::result::Result<Blind, String> {
     use solidcraft_kernel::FaceSurface;
-    let e = 1e-3 * (1.0 + radius);
-    // The floor on the axis, and which way from it is up the bore (air), then down (material).
+    // The floor on the axis, and which way from it is up the bore (air): a face's normal points
+    // out of the material, a cone's axis into the cone, which widens up the bore.
     let (at, up) = match *floor {
-        FaceSurface::Plane { normal, point } => {
-            let n = Vec3::from(normal);
-            let at = on + dir * affine::distance_along(on.into(), dir.into(), point.into());
-            (at, if b.body.contains(at + n * e) { -n } else { n })
-        }
+        FaceSurface::Plane { normal, point } => (on + dir * along(on, dir, point.into()), Vec3::from(normal)),
         FaceSurface::Cone { apex, axis, half_angle } => {
             let a = Vec3::from(axis);
-            let up = if b.body.contains(apex + a * e) { -a } else { a };
-            let shoulder = apex + up * (radius / half_angle.tan());
-            (on + dir * affine::distance_along(on.into(), dir.into(), shoulder.into()), up)
+            let shoulder = apex + a * (radius / half_angle.tan());
+            (on + dir * along(on, dir, shoulder), a)
         }
         _ => return Err("a bore's floor is not flat or conical".into()),
     };
-    if b.body.contains(at + up * e) || !b.body.contains(at - up * e) {
-        return Err("could not tell the hole's floor from the material under it".into());
-    }
-    let height = b.body.outline_bounds().diagonal() + 1.0;
-    // Two unit directions across the bore, from the kernel's frame whose normal is the bore's axis.
-    let seed = if up.x.abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-    let [uu, vv] = affine::frame_axes(up.into(), seed).map_err(|_| "a bore's direction is degenerate".to_string())?;
-    let (u, v) = (Vec3::from(uu), Vec3::from(vv));
-    let reach = rim + 1e-3 * (1.0 + rim);
-    let mut levels = Vec::new();
-    for side in [u, -u, v, -v] {
-        if let Some((hit, _)) = b.body.raycast_face(at + up * height + side * reach, -up) {
-            levels.push(height - hit);
+    let sign = if cosine(up, dir) >= 0.0 { 1.0 } else { -1.0 };
+    let floor_t = along(on, dir, at);
+    // Where the axis meets each surface beside the hole, the nearest above the floor; the faces
+    // must agree.
+    let axis_plane = solidcore_record::Plane::from_normal(on, dir).ok_or("a bore's direction is degenerate")?;
+    let mut start_t: Option<f64> = None;
+    for g in group {
+        for n in solidcraft_kernel::face_neighbours(&b.body, *g).into_iter().filter(|n| !bores.contains(n)) {
+            let surface =
+                solidcraft_kernel::face_surface(&b.body, n).ok_or("the face a hole starts on lies on no plane, cylinder, sphere or cone")?;
+            let hit = solidcraft_kernel::extended_levels(&surface, &axis_plane, &[on])
+                .into_iter()
+                .filter(|t| (t - floor_t) * sign > 1e-6 * (1.0 + radius))
+                .min_by(|p, q| ((p - floor_t) * sign).total_cmp(&((q - floor_t) * sign)));
+            let Some(hit) = hit else { continue };
+            match start_t {
+                Some(t) if (t - hit).abs() > 1e-6 * (1.0 + t.abs()) => return Err("could not tell which face the hole starts on".into()),
+                _ => start_t = Some(hit),
+            }
         }
     }
-    let (Some(lo), Some(hi)) = (levels.iter().copied().reduce(f64::min), levels.iter().copied().reduce(f64::max)) else {
-        return Err("no face starts the hole beside it".into());
-    };
-    if hi - lo > 1e-5 * (1.0 + height) {
-        return Err("the face a copy starts on is not flat round it".into());
-    }
-    Ok(lo)
+    let Some(start_t) = start_t else { return Err("no face starts the hole beside it".into()) };
+    Ok(Blind { floor: at, start: on + dir * start_t, depth: (start_t - floor_t).abs() })
 }
 
 /// The copies of the hole at `at` along `dir` (radius `r`) that later Patterns and Mirrors made of
-/// feature `id`, in `st`, where `holes` are the feature's own holes. A copy on one of those or on
-/// another copy is no new hole; a copy over no material left no faces. Each copy is then read as
-/// the hole is: the same diameter, through or blind to the same depth below its own start face.
-fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64, rim: f64, holes: &[Vec3]) -> std::result::Result<Copies, String> {
-    let seen = seen_holes(st, id, rim)?;
+/// feature `id`, in `st`. A copy on the hole or on another copy is no new hole (two through holes
+/// on one axis are one, two blind ones are where they share a stretch of it); a copy over no
+/// material left no faces, and one that cuts only the part's edge or another bore is not a whole
+/// hole (`unlike`). Each copy is read as the hole is: the same diameter, through or blind to the
+/// same depth below its own start face. Holes whose bores run into each other are refused: one cut
+/// is left, not the holes they were.
+fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64) -> std::result::Result<Copies, String> {
+    let seen = seen_holes(st, id)?;
     let own = seen.iter().find(|s| !s.copy && same_axis(s.on, s.dir, at, dir, r)).ok_or("the hole itself is not among its bores")?;
-    let mut counted: Vec<(Vec3, Vec3)> = Vec::new();
+    // Bores of one diameter or another that run into each other (their axes closer than their radii
+    // together) are one cut, so no count of holes is told.
+    for (i, a) in seen.iter().enumerate() {
+        for c in seen.iter().skip(i + 1) {
+            if cosine(a.dir, c.dir).abs() < 1.0 - 1e-7 || same_axis(a.on, a.dir, c.on, c.dir, a.radius) {
+                continue;
+            }
+            let v = c.on - a.on;
+            let apart = (v - a.dir * along(Vec3::new(0.0, 0.0, 0.0), a.dir, v)).len();
+            if apart < (a.radius + c.radius) * (1.0 - 1e-6) {
+                return Err("two of the feature's bores run into each other, so they are no longer separate holes".into());
+            }
+        }
+    }
+    let mut counted: Vec<&Seen> = Vec::new();
     let mut copies = Copies::default();
     for s in seen.iter().filter(|s| s.copy) {
-        let known = same_axis(s.on, s.dir, at, dir, r)
-            || holes.iter().any(|h| same_axis(s.on, s.dir, *h, dir, r))
-            || counted.iter().any(|(on, d)| same_axis(s.on, s.dir, *on, *d, r));
+        let known = seen.iter().any(|h| !h.copy && same_hole(s, h)) || counted.iter().any(|c| same_hole(s, c));
         if known {
             continue;
         }
-        counted.push((s.on, s.dir));
-        let depth = match (s.depth, own.depth) {
+        counted.push(s);
+        let depth = match (s.blind, own.blind) {
             (None, None) => true,
-            (Some(a), Some(b)) => (a - b).abs() <= 1e-4 * (1.0 + b),
+            (Some(a), Some(b)) => (a.depth - b.depth).abs() <= 1e-4 * (1.0 + b.depth),
             _ => false,
         };
-        if depth && (s.radius - own.radius).abs() <= 1e-4 * (1.0 + r) {
+        if s.whole && depth && (s.radius - own.radius).abs() <= 1e-4 * (1.0 + r) {
             copies.alike += 1;
         } else {
             copies.unlike += 1;

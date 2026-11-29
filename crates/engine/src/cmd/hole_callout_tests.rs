@@ -1046,12 +1046,31 @@ fn a_copy_that_only_notches_the_part_or_merges_with_the_hole_is_not_a_hole() {
     let c = callout(&mut s, "H");
     assert_eq!(c["status"], "resolved", "{c}");
     assert_eq!(lines(&c), ["Ø6.00 THRU"]);
+    assert_eq!(c["callout"]["unlike"], 1, "{c}");
     // Centres 3 apart, less than the diameter 6: the bores merge into one slot. No two Ø6 holes.
     let mut s = Session::default();
     plate_with_hole(&mut s);
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 3}));
     let c = callout(&mut s, "H");
-    assert!(lines(&c).first().is_none_or(|l| !l.starts_with("2×")), "{c}");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.contains("run into each other")), "{c}");
+}
+
+#[test]
+fn blind_copies_with_a_counterbore_or_a_countersink_count() {
+    // A Ø6.6 hole 15 deep with a Ø11 x 6.8 counterbore from the top of a 40 mm block, patterned
+    // 3 times 30 apart from x = 15: x = 15, 45, 75, all inside the 100 mm block and its margin.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 40, "name": "Block"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 30, 40], "diameter": 6.6, "depth": 15, "type": "counterbore", "cb_diameter": 11, "cb_depth": 6.8, "name": "CB"}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["CB"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+    let c = callout(&mut s, "CB");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["3× Ø6.60 ↧ 15.00", "⌴ Ø11.00 ↧ 6.80"]);
 }
 
 #[test]

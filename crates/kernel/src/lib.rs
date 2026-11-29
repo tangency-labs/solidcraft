@@ -678,6 +678,7 @@ pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
 pub use surface_kind::face_edge_indices;
+pub use surface_kind::face_neighbours;
 pub use surface_kind::face_surface;
 pub use surface_kind::revolved_face_section;
 pub use surface_kind::same_face_record_surface;
