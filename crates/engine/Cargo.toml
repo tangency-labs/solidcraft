@@ -23,6 +23,9 @@ param-audit = []
 # (docs/privacy.md, `src/usage.rs`). Off: nothing is counted.
 usage-stats = []
 solver-profiling = ["solidcraft-sketch/solver-profiling"]
+# Lets a test stop the clock its plugin calls' time limits read (`plugin::AppState::set_time_limit_clock_stopped`).
+# Enable it only as a dev-dependency.
+test-support = ["craft-plugin/test-support", "craft-plugin-wasm?/test-support"]
 # Compile the profiler in (solidcraft-profile/enabled): every app turns it on by default, so any
 # build can be profiled; it records only once switched on (SOLIDCRAFT_PROFILE=1, the CLI's
 # --profile, the app's preference, diagnostics.profile).
@@ -82,6 +85,8 @@ log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+# The engine's own tests may stop a plugin call's time-limit clock.
+craft-plugin = { workspace = true, features = ["test-support"] }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
 # Model-cache tests also run in a source tarball build (no git commit).
 solidcraft-io = { workspace = true, features = ["dxf-legacy-baseline-tests", "trust-unknown-source"] }
@@ -122,6 +127,9 @@ rustc-demangle = "0.1"
 # Shared GitHub fetches for plugin installation and desktop updates.
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
+craft-plugin-wasm = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 wat = "1"

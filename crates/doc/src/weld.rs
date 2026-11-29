@@ -149,6 +149,10 @@ pub struct WeldSettings {
     /// Filler metal designation, e.g. `ISO 14341-A G 3Si1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filler: Option<String>,
+    /// This weld's process texture switched off (Q266); otherwise its process's look shows
+    /// ([`crate::weld_process::look_of`]). Left out of the file when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plain_texture: bool,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -193,6 +197,7 @@ impl Default for WeldSettings {
             ndt: None,
             tail_text: None,
             filler: None,
+            plain_texture: false,
         }
     }
 }

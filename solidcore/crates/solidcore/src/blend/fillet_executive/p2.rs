@@ -150,9 +150,10 @@ pub trait EdgeMapAccess<O: ClassObject + SolutionObject + Ord> {
         candidates: &[O],
         multiple: bool,
     ) -> Result<()>;
-    /// (Not upstream; #19502) Split rail `rail` of geometry `geom` where the candidate
-    /// edges split it end to end and none matches it whole, the pieces after the first
-    /// joining the geometry's other rails on that side; nothing otherwise.
+    /// (Not upstream; #19502) Split rail `rail` of geometry `geom` (a main rail or one of
+    /// its other rails) where the candidate edges split it end to end and none matches it
+    /// whole, the pieces after the first joining the geometry's other rails on that side
+    /// right after it; nothing otherwise.
     /// # Errors
     /// Invalid or missing object; those of the lookup and the split.
     fn mapping_split_rail(
@@ -1273,13 +1274,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             for geom in access.mapping_solver_geoms(solver)? {
                 // (not upstream; #19502) a rail the stitch split, where another round's
                 // rail meets it along part of it, is split there too, each piece mapping
-                // to its own edge
-                for rail in access
-                    .mapping_geom_rails(geom)?
-                    .into_iter()
-                    .take(2)
-                    .flatten()
-                {
+                // to its own edge; every rail, the main ones and the pieces of one split
+                // before (at a cliff, or where another blend's rail touches it, #23835)
+                for rail in access.mapping_geom_rails(geom)?.into_iter().flatten() {
                     access.mapping_split_rail(k, geom, rail, &edges)?;
                 }
 
