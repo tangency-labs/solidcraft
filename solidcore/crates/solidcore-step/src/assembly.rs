@@ -28,7 +28,7 @@ use crate::vec::Vec3Geom as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 
-use crate::kernel::{CurveEval, SurfaceEval, face_flux};
+use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::pcurve::{self, EdgeUse, TrimEdge, TrimFace, TrimUse, Trims};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{
@@ -1075,42 +1075,6 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
-        // A void's faces face into the cavity, out of the material: it encloses volume of the
-        // opposite sign to the outer shell's. The ORIENTED_CLOSED_SHELL flag alone doesn't say
-        // so: some exporters write .F. over a shell already facing into the cavity (#3730),
-        // SolidCraft .T.; read by the flag, such a void added its cavity's volume to the solid's.
-        // A void enclosing volume of the outer shell's sign is turned inside out, the signs the
-        // faces' own surfaces and pcurves give (`face_flux` of p / 3, the divergence theorem).
-        let shells = if !reoriented && kind == Kind::Voids && closed.iter().all(|c| *c) {
-            let volume = |s: &[(u32, bool)]| -> Option<f64> {
-                let mut sum = 0.0;
-                for &(f, forward) in s {
-                    let face = self.faces.get(f as usize)?;
-                    let on = face_forms.get(f as usize)?.as_ref().unwrap_or(&face.surface);
-                    let eval = SurfaceEval::new(on).ok()?;
-                    let edge_loops = face.loops.iter().filter_map(|l| match l {
-                        Bound::Edges(es) => Some(es),
-                        Bound::Vertex(_) => None,
-                    });
-                    let uses: Vec<Vec<(&Curve2, bool)>> =
-                        edge_loops.zip(pcs.get(f as usize)?).map(|(es, pc)| pc.iter().zip(es).map(|(c, (_, fwd))| (c, *fwd)).collect()).collect();
-                    let flux = face_flux(&eval, domains.get(f as usize)?[1][0], &uses, &|p| p * (1.0 / 3.0))?;
-                    sum += if forward { flux } else { -flux };
-                }
-                sum.is_finite().then_some(sum)
-            };
-            let outside = shells.first().and_then(|s| volume(s));
-            shells
-                .into_iter()
-                .enumerate()
-                .map(|(k, s)| match (outside, k > 0) {
-                    (Some(o), true) if volume(&s).is_some_and(|v| v * o > 0.0) => s.into_iter().map(|(f, fwd)| (f, !fwd)).collect(),
-                    _ => s,
-                })
-                .collect()
-        } else {
-            shells
-        };
         let mut regions = vec![Region { shells: Vec::new(), void: false }];
         match kind {
             Kind::Solid | Kind::Voids => {
@@ -1342,6 +1306,7 @@ impl<'t> Assembly<'t> {
             edge.uses = order.into_iter().map(|i| edge.uses.get(i).copied().ok_or("radial edge use reference")).collect::<Result<Vec<_>, &str>>()?;
         }
         let mut brep = Brep { version: brep::VERSION, tolerance: self.tol, regions, shells: out_shells, faces, edges, vertices };
+        let mut flipped_shells = false;
         if reoriented {
             // Parity fixes relative sides only. Certify every shell's absolute side,
             // including cavities: the traversal's starting face may itself be reversed.
@@ -1353,8 +1318,29 @@ impl<'t> Assembly<'t> {
                     for side in faces {
                         side.forward = !side.forward;
                     }
+                    flipped_shells = true;
                 }
             }
+        } else if kind == Kind::Voids && brep.shells.len() > 1 {
+            // A void's faces face into the cavity, out of the material: it encloses volume of the
+            // opposite sign to the outer shell's. The ORIENTED_CLOSED_SHELL flag alone doesn't say
+            // so: some exporters write .F. over a shell already facing into the cavity (#3730),
+            // SolidCraft .T.; read by the flag, such a void added its cavity's volume to the solid's.
+            // Certify each shell's volume sign via the kernel's translation-invariant interval
+            // enclosure instead of world-origin `face_flux` quadrature (#23913).
+            if let Ok(outer_positive) = crate::kernel::shell_volume_positive(&brep, 0) {
+                for shell in 1..brep.shells.len() {
+                    if crate::kernel::shell_volume_positive(&brep, shell).ok() == Some(outer_positive) {
+                        let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };
+                        for side in faces {
+                            side.forward = !side.forward;
+                        }
+                        flipped_shells = true;
+                    }
+                }
+            }
+        }
+        if reoriented || flipped_shells {
             // Face order is unchanged; shell sides also determine the edge/vertex walk.
             let part = brep.canonical().map_err(|e| e.to_string())?;
             edge_origin = part.edges.iter().map(|&e| edge_origin.get(e as usize).copied().ok_or("edge reference")).collect::<Result<_, _>>()?;

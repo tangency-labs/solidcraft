@@ -1141,6 +1141,45 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         )
     }
 
+    fn report_constructed_edge_dependency(&mut self, target: H, opposite: H) {
+        // Only the explicitly observed planar operation pays for/maps metadata.
+        // Do not borrow an edit env: that would invalidate caches for no edit.
+        let reserve = match self.other_context.as_deref() {
+            Some(other) if target.b == 1 => other.reserve_relay_boundary_edit(32),
+            _ => self.primary_context.reserve_relay_boundary_edit(32),
+        };
+        if !reserve
+            || target.kind != K_EDGE
+            || opposite.kind != K_EDGE
+            || target.b == opposite.b
+            || !self
+                .brep_r(target)
+                .is_ok_and(|b| b.edge(eid(target)).is_ok())
+            || !self
+                .brep_r(opposite)
+                .is_ok_and(|b| b.edge(eid(opposite)).is_ok())
+        {
+            return;
+        }
+        let target_ref = self
+            .keys
+            .object(target.b == 1, EntityRef::Edge(eid(target)));
+        let opposite_ref = self
+            .keys
+            .object(opposite.b == 1, EntityRef::Edge(eid(opposite)));
+        let context = match self.other_context.as_deref_mut() {
+            Some(other) if target.b == 1 => other,
+            _ => &mut *self.primary_context,
+        };
+        crate::geom::object::report_boundary_edit(
+            Some(context),
+            crate::geom::object::BoundaryEdit::FreshDependency {
+                target: target_ref,
+                opposite: opposite_ref,
+            },
+        );
+    }
+
     /// `SmBrep::SqueezeEdge(edge, survivor)` of `brep`'s B-rep
     /// ([`crate::topology::brep::p3::squeeze_edge`]), notifying as the glue does.
     fn brep_squeeze_edge(

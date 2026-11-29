@@ -1478,6 +1478,34 @@ pub fn boolean_2d(
     brep2: Brep,
     operation: Boolean2d,
 ) -> Result<Boolean2dOutcome> {
+    boolean_2d_observed(k, brep1, brep2, operation, None)
+}
+
+/// The same planar boolean with complete input-edge source sets carried through
+/// its existing split, copy, coincidence, merge and cleanup notifications.
+/// Unknown or incompletely observed history stays unknown.
+///
+/// # Errors
+/// Those of the geometric boolean.
+pub fn boolean_2d_with_edge_history(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: Boolean2d,
+    first: &super::edge_history::EdgeSources,
+    second: &super::edge_history::EdgeSources,
+    history: &mut super::edge_history::BoundaryHistory,
+) -> Result<(Boolean2dOutcome, super::edge_history::EdgeSources)> {
+    super::edge_history::run(k, brep1, brep2, operation, first, second, history)
+}
+
+pub(super) fn boolean_2d_observed(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: Boolean2d,
+    context: Option<&mut crate::geom::context::Context>,
+) -> Result<Boolean2dOutcome> {
     use crate::topology::topology_traverser::Marks;
     let mut primary = brep1;
     let mut other = brep2;
@@ -1494,7 +1522,7 @@ pub fn boolean_2d(
             operation,
             &mut result,
             (&mut primary_marks, &mut other_marks),
-            &mut state.env(None),
+            &mut state.env(context),
             Some(&crate::topology::brep::p2::copy_source_ref),
         );
         let restored =

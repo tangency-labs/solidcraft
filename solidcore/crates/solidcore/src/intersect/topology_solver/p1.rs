@@ -891,6 +891,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
         let GlobalSolver {
             fixes,
             cancel,
+            proof_work,
             operation,
             category,
             projected_operation,
@@ -910,6 +911,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
         self.base = GlobalSolver {
             fixes,
             cancel,
+            proof_work,
             operation,
             category,
             projected_operation,
