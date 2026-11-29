@@ -31,6 +31,7 @@ mod rustfmt;
 mod shared;
 mod skills;
 mod solidcore_paths;
+mod symbols;
 mod test;
 mod test_nextest;
 mod typescript;
@@ -61,6 +62,8 @@ commands:
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide
                   and build them for wasm32-unknown-unknown; --run also wraps each as a component
                   and runs solidcraft-cli plugin test --require-cases on its package
+  plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema, author types, panel! macro
+                  and reference page) from the UI kit's plugin controls
   features        list SolidCraft's commands by area in docs/features.md (from the registry)
   python          the Python client's generated bindings in python/src/solidcraft/_generated/ [--cli PATH] [--out DIR]
   typescript      the TypeScript client's generated bindings in typescript/src/generated/ [--cli PATH] [--out DIR]
@@ -125,6 +128,10 @@ commands:
                   write THIRD-PARTY-LICENSES.txt (the licences of every shipped crate, embedded
                   in the programs); --check only reports when it is out of date: pull requests
                   leave it to the Generated files workflow on main
+  symbols BIN --out FILE
+                  write the gzip symbol index the macOS app bundle carries for crash reports
+                  (docs/crash-reports.md): the stripped app's text symbols, by offset from its
+                  image base; BIN is one architecture's binary, not the universal one
   fold-pending    fold assets/locales/pending/*.json into the catalogs and attribution/pending/*.md
                   into ATTRIBUTION.md, and delete them (the Generated files workflow runs this on
                   main; pull requests add the pending files instead of editing the shared ones)
@@ -159,6 +166,12 @@ commands:
   web-offline [DIR]
                   write the web build's service worker (sw.js: offline use, updates); run by
                   Trunk after release builds of apps/solidcraft-web, or on a built site in DIR
+  perf-big [-- TEST ARGS]
+                  the big-design benchmark: a generated robot of about 2,500 bodies opened in
+                  the headless app, each common interaction timed frame by frame (stalls over
+                  50 ms counted), with nothing active, a component active and one isolated;
+                  a table on stdout (crates/ui-egui/src/perf_big_tests.rs; SOLIDCRAFT_PERF_BIG_SCALE,
+                  _ONLY and _JSON). Not part of ci
   web-api-test [--site DIR] [--smoke]  Test the real browser build (default: dist/web); --smoke checks startup, frames and opening a design
   web-offline-test [--site DIR]
                   check in headless Chrome that the web app works offline and updates to a new
@@ -212,6 +225,7 @@ fn main() -> ExitCode {
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),
+        Some("symbols") => symbols::run(&root(), &rest),
         Some("fold-pending") => pending::run(&root()),
         Some("skills") => skills::run(&root()),
         Some("mesh-decisions") => mesh_decisions::run(&root()),
@@ -230,12 +244,14 @@ fn main() -> ExitCode {
         Some("ci") => ci::run(&root(), &rest),
         Some("fast") => fast::run(&root(), &rest),
         Some("plugin-examples") => plugin_examples::run(&root(), rest.contains(&"--run")),
+        Some("plugin-ui") => cmd_plugin_ui(),
         Some("wasm") => cmd_wasm(),
         Some("web-offline") => web_offline::run(&root(), rest.first().copied()),
         Some("web-offline-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied();
             web_offline_test::run(&root(), site, true)
         }
+        Some("perf-big") => cmd_perf_big(&rest),
         Some("web-api-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied().unwrap_or("dist/web");
             web_offline_test::run_api(site, rest.contains(&"--smoke"))
@@ -253,6 +269,31 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `cargo xtask perf-big`: the big-design benchmark (`perf_big` in ui-egui), built with the
+/// `profiling` profile (release optimisation, incremental) and run alone so frames are timed
+/// without other tests beside them.
+fn cmd_perf_big(rest: &[&str]) -> Result<(), String> {
+    let status = cargo()
+        .args([
+            "test",
+            "--profile",
+            "profiling",
+            "-p",
+            "solidcraft-ui-egui",
+            "--lib",
+            "perf_big_tests::perf_big",
+            "--",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .args(rest.iter().filter(|a| **a != "--"))
+        .status()
+        .map_err(|e| format!("cargo: {e}"))?;
+    if status.success() { Ok(()) } else { Err("perf-big failed".into()) }
 }
 
 /// Workspace root (parent of the xtask crate).
@@ -273,6 +314,15 @@ fn root_from(runtime: Option<OsString>, compiled: &Path) -> PathBuf {
         None => compiled.to_path_buf(),
     };
     here.parent().map(Path::to_path_buf).unwrap_or(here)
+}
+
+/// The plugin UI files come from the kit's `plugin_ui::CONTROLS`; its staleness test writes them
+/// when `SOLIDCRAFT_WRITE_PLUGIN_UI` is set, so the generator and the check are one piece of code.
+fn cmd_plugin_ui() -> Result<(), String> {
+    let mut c = cargo();
+    c.args(["test", "-p", "solidcraft-ui-kit", "--lib", "plugin_ui::tests::generated_plugin_ui_files_are_current", "--", "--exact"])
+        .env("SOLIDCRAFT_WRITE_PLUGIN_UI", "1");
+    run(c, "cargo test -p solidcraft-ui-kit (writes crates/ui-kit/plugin-ui)")
 }
 
 pub fn cargo() -> Command {

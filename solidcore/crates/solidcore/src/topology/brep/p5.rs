@@ -1029,6 +1029,15 @@ fn apply_vertex_join(
         curve,
         interval,
     } = join;
+    let survivor_ref = (env.key_of)(crate::error::EntityRef::Edge(survivor));
+    let removed_ref = (env.key_of)(crate::error::EntityRef::Edge(deleted));
+    crate::geom::object::report_boundary_edit(
+        env.context.as_deref_mut(),
+        crate::geom::object::BoundaryEdit::BeginJoin {
+            survivor: survivor_ref,
+            removed: removed_ref,
+        },
+    );
     if let Some(curve) = curve {
         set_joined_edge_curve(k, b, survivor, None, true, Some(env))?;
         set_joined_edge_curve(k, b, survivor, Some(curve), true, Some(env))?;
@@ -1052,6 +1061,13 @@ fn apply_vertex_join(
             get_or_create_uv_trim_curve(k, b, eu)?;
         }
     }
+    crate::geom::object::report_boundary_edit(
+        env.context.as_deref_mut(),
+        crate::geom::object::BoundaryEdit::CommitJoin {
+            survivor: survivor_ref,
+            removed: removed_ref,
+        },
+    );
     Ok(survivor)
 }
 
@@ -3250,6 +3266,32 @@ pub(crate) fn stitch_and_orient_open(
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
 ) -> Result<()> {
     stitch_and_orient_searching(k, b, options, identity, None, false)
+}
+
+/// Stitches a linear sweep whose walls and caps are built from identical profile curves: matches
+/// vertices and edges strictly within `b.tolerance()` without squeezing profile edges or splitting
+/// edges at nearby vertices.
+pub(crate) fn stitch_and_orient_exact_sweep(
+    k: &mut Kernel,
+    b: &mut Brep,
+    identity: Option<crate::query::brep::BrepIdentity<'_>>,
+) -> Result<()> {
+    k.check_cancelled(OP)?;
+    let raises = StitchRaises::before(b);
+    let tol = if b.tolerance() > 0.0 {
+        b.tolerance().min(100.0 * ZONE_TOL_3D)
+    } else {
+        initial_stitch_tolerance(b.tolerance(), -0.1)
+    };
+    let outcome = super::p4::stitch_faces_exact_sweep(k, b, tol, identity)?;
+    let lamina = outcome.lamina_edges as usize;
+    let covered = raises.covered(k, b)?;
+    let joined = raises.joined(b);
+    plain_edit(k, b, |k, b, env| {
+        orient_trimmed_surfaces(k, b, Some(env), true, lamina > 0, None)?;
+        Ok(())
+    })?;
+    keep_stitch_raises(k, b, &covered, &joined)
 }
 
 /// The stitch passes and the orientation; with `second_pass`, a second pass at the larger
