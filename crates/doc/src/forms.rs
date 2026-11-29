@@ -3501,7 +3501,7 @@ mod tests {
         // Crease the three cage edges along one edge of the box: their seams are creases, sharp
         // by design and not flagged; the two of them that end at a corner leave the 24 and the
         // middle one the 36.
-        let low = |axis: fn(&solidcore_record::Vec3) -> f64| cage.points.iter().map(axis).fold(f64::INFINITY, f64::min);
+        let low = |axis: fn(&_) -> f64| cage.points.iter().map(axis).fold(f64::INFINITY, f64::min);
         let (x, y) = (low(|p| p.x), low(|p| p.y));
         let on_edge = |i: usize| (cage.points[i].x - x).abs() < 1e-9 && (cage.points[i].y - y).abs() < 1e-9;
         let mut creased = cage.clone();

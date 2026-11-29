@@ -9,7 +9,6 @@
 //! keep the kind their vertices give.
 use super::Definition;
 use crate::{DocError, Result};
-use solidcore_record::brep::Brep;
 use std::collections::BTreeSet;
 
 /// Stations along each seam, its ends included, so a seam's star-point end is one of them.
@@ -61,7 +60,7 @@ pub fn thresholds() -> (f64, f64) {
 /// that has any, in [`SeamKind`] order. `patch_roots` names each face's cage face, in record
 /// order; without it no seam is a crease.
 pub fn seam_continuity(definition: &Definition, body: &crate::kernel::Body, patch_roots: Option<&[usize]>) -> Result<Vec<SeamKindContinuity>> {
-    let kinds = seam_kinds(definition, body.record(), patch_roots)?;
+    let kinds = seam_kinds(definition, body, patch_roots)?;
     let measured = body.seam_extremes(STATIONS)?;
     let mut rows: Vec<SeamKindContinuity> = SeamKind::ALL
         .into_iter()
@@ -95,7 +94,8 @@ pub fn seam_continuity(definition: &Definition, body: &crate::kernel::Body, patc
 }
 
 /// Each record edge's kind; `None` for an edge that is not a seam between two faces.
-fn seam_kinds(definition: &Definition, record: &Brep, patch_roots: Option<&[usize]>) -> Result<Vec<Option<SeamKind>>> {
+fn seam_kinds(definition: &Definition, body: &crate::kernel::Body, patch_roots: Option<&[usize]>) -> Result<Vec<Option<SeamKind>>> {
+    let record = body.record();
     let faces: Vec<Vec<u32>> = record
         .edges
         .iter()
