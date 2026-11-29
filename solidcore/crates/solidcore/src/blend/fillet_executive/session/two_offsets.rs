@@ -2753,6 +2753,82 @@ mod tests {
             assert_eq!(found, Some(([0.8, 0.6], [0.8, 0.8])), "{err:?}");
         }
 
+        /// A plate 10 long, 1 thick and 5 tall (x, y, z from the origin), its two long top
+        /// edges (y = 0 and y = 1 at z = 5) chamfered by setbacks `top` along the top face and
+        /// 0.3 down each side, every corner bevelled: each chamfer's band on the top is the
+        /// strip `top` wide beside its edge, so the two bands overlap by `2 top - 1` where that
+        /// is positive. The session's result and its error info's no-room reason.
+        fn plate_top_chamfered(
+            top: f64,
+        ) -> (
+            Result<()>,
+            Option<crate::blend::fillet_executive::NoRoomReason>,
+            Kernel,
+            Brep,
+        ) {
+            let mut k = fixed_kernel();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                10.0,
+                1.0,
+                5.0,
+            )
+            .unwrap();
+            let rims: Vec<EdgeId> = crate::topology::brep::p1::edges(&b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&e| {
+                    let at = along_edge(&k, &b, e);
+                    at.iter().all(|q| (q.z - 5.0).abs() < 1e-9)
+                        && (at.iter().all(|q| q.y.abs() < 1e-9)
+                            || at.iter().all(|q| (q.y - 1.0).abs() < 1e-9))
+                })
+                .collect();
+            assert_eq!(rims.len(), 2);
+            let top_face = face_holding(&k, &b, |x| x.min().z > 5.0 - 1e-9);
+            assert_eq!(top_face.len(), 1);
+            let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+            s.prepare_setback_chamfers(&k, &rims, &[[top, 0.3]; 2], &[top_face[0]; 2])
+                .unwrap();
+            s.create_corners(&k, None).unwrap();
+            for corner in s.fillet_corners().unwrap() {
+                s.set_corner_bevel(corner, true).unwrap();
+            }
+            let done = s.do_filleting(&mut k, None);
+            let why = s.error_info().no_room_reason();
+            drop(s);
+            (done, why, k, b)
+        }
+
+        /// The plate's chamfers of setbacks 0.6 along the top: the bands overlap on it by
+        /// 2 (0.6) - 1 = 0.2, refused as today's chamfers whose bands overlap are (no room:
+        /// `BandsOverlap`), not built.
+        #[test]
+        fn setback_bands_overlapping_on_a_shared_face_are_refused() {
+            let (done, why, _, _) = plate_top_chamfered(0.6);
+            assert!(done.is_err(), "the bands overlap by 0.2");
+            assert_eq!(
+                why,
+                Some(crate::blend::fillet_executive::NoRoomReason::BandsOverlap)
+            );
+        }
+
+        /// The plate's chamfers of setbacks 0.45 along the top: the bands are 1 - 2 (0.45) = 0.1
+        /// apart, and the plate is built: closed, two chamfers of setbacks, each cutting off a
+        /// right triangle of legs 0.45 and 0.3 along the 10 of the plate, so its volume is
+        /// 10 · 1 · 5 - 2 · (0.45 · 0.3 / 2) · 10 = 48.65.
+        #[test]
+        fn setback_bands_apart_on_a_shared_face_are_built() {
+            let (done, why, k, mut b) = plate_top_chamfered(0.45);
+            done.unwrap();
+            assert_eq!(why, None);
+            assert!(closed(&b));
+            assert_eq!(setback_faces(&k, &b).len(), 2);
+            let v = volume(&k, &mut b);
+            assert!((v - 48.65).abs() < 1e-6, "{v}");
+        }
+
         /// The chain with rounds of 6 (about (+-44, 34)) chamfered by 0.8: the sag at the side
         /// vertices is h² / 12 with h = 0.8 · 0.8 / sqrt(1.64) = 0.49976, 0.0208, deferred as
         /// for rounds of 10; seven chamfers of setbacks (five edges, a piece on each round).
