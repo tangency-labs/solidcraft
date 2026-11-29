@@ -142,7 +142,7 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
     // command would refuse with its parameter names (#13502). Say it in the dialog's words.
     if p.get("axes").is_some() && (faces_a_way(&p, "from") || faces_a_way(&p, "to")) {
         return Err(
-            "X, Y and Z limit a move between points: tick all three for a face, a face or circle centre, a round edge, a plane or a frame; or pick vertices or straight edges"
+            "X, Y and Z limit a move between points: tick all three for a face, a face or circle center, a round edge, a plane or a frame; or pick vertices or straight edges"
                 .into(),
         );
     }
@@ -189,7 +189,7 @@ pub(crate) fn flip_row(ui: &mut egui::Ui, flip: &mut bool, blocked: Option<&'sta
     let mut items = [("Flip", if blocked.is_some() { &mut off } else { flip })];
     let cells = ui_kit::checkbox_grid_enabled(ui, &mut items, 1, |_| blocked.is_none());
     if let (Some(why), Some(cell)) = (blocked, cells.into_iter().next()) {
-        cell.backing_on_disabled_hover_text(solidcraft_ui_text::tr(why));
+        cell.backing_on_disabled_hover_text(solidcraft_ui_text::tr_by_id(why));
     }
 }
 

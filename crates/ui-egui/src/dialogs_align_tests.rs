@@ -202,7 +202,7 @@ fn flip_is_disabled_with_the_reason_only_where_neither_side_faces_a_way() {
     d.inputs[1].items = vec![peg_rim.clone()];
     d.inputs[2].items = vec![plate_corner.clone()];
     let why = flip_why(&h);
-    assert!(why.is_some_and(|id| solidcraft_ui_text::tr(id).contains("two points")), "two vertices face no way: {why:?}");
+    assert!(why.is_some_and(|id| solidcraft_ui_text::tr_by_id(id).contains("two points")), "two vertices face no way: {why:?}");
     h.frames(2);
     assert!(flip_disabled(&h), "drawn disabled");
     pick_edge(&mut h, 2, Vec3::new(30.0, 0.0, 10.0));
@@ -279,10 +279,10 @@ fn components_mode_says_component_and_auto_takes_a_flat_face_as_picked() {
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     let second = h.app.run("occurrence.copy", json!({"component": comp, "translate": [40, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
     let bodies = crate::dialogs::Dialog::for_command(&h.app, "solid.align").unwrap();
-    assert!(solidcraft_ui_text::tr(bodies.inputs[0].tip.unwrap()).contains("the body"));
+    assert!(solidcraft_ui_text::tr_by_id(bodies.inputs[0].tip.unwrap()).contains("the body"));
     h.app.session.selection = vec![Sel::Occurrence { path: vec![second] }];
     let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.align").unwrap();
-    let tip = solidcraft_ui_text::tr(d.inputs[0].tip.unwrap());
+    let tip = solidcraft_ui_text::tr_by_id(d.inputs[0].tip.unwrap());
     assert!(tip.contains("the component") && !tip.contains("body"), "{tip}");
     d.inputs[1].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(45.0, 5.0, 0.0)).unwrap()];
     d.inputs[2].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(10.0, 5.0, 30.0)).unwrap()];
