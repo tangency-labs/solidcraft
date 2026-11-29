@@ -203,9 +203,14 @@ fn g1_and_g2_networks_meet_a_body_across_its_edge() {
 /// and follows the parameter.
 ///
 /// Along the step the section's slope is `a (α + 2 (1 − α) v)` with `α = 12 σ / a` (the tangent's
-/// part along the step, in steps), 0 at the line when `σ = a / 6 = 2.315`: at 3 the surface would
-/// run back toward the edge before the line (#24168 review), so 3 is refused naming the curve
-/// and 2.3, and the parameter set to 3 leaves the feature with that error.
+/// part along the step, in steps), 0 at the line when `σ = a / 6 = 2.315`. Past it the section
+/// rises above the line and comes back down to it, an overhang (#24168 review): its derivative
+/// `σ a ẑ (1 − 2v) + 2 D v` has the y part `−14 v`, 0 only at the edge, where its z part is
+/// `σ a`, so it never vanishes and the surface does not fold. 3 builds, its top at 14.63 mm, and
+/// so does the parameter set to 3. A line straight above the edge, at (y, z) = (10, 12), puts the
+/// step along the tangent: the section `z = 12 (σ v + (1 − σ) v²)` stops at the line at strength
+/// 2 and turns back over itself past it. There 3 is refused naming the curve and about 1.9, and
+/// the strength `k − 0.5` leaves its feature with that error when `k` is set to 3.
 #[test]
 fn a_tangent_strength_is_built_saved_and_reloaded() {
     let a = 193.0_f64.sqrt();
@@ -240,10 +245,19 @@ fn a_tangent_strength_is_built_saved_and_reloaded() {
         let json = serde_json::to_string(&u[0]).unwrap_or_default();
         assert_eq!(json.contains("\"strength\""), saved.is_some(), "{name}: {json}");
     }
-    let folds = "U1: a tangent strength of 3 would fold the surface; the largest that fits here is 2.3";
     let full = json!({"body": sheet, "edges": [[5.0, 10.0, 0.0]], "continuity": "g1", "strength": 3});
-    let e = s.execute("surface.boundary", &json!({"u": [full, {"sketch": "Top", "curves": [top]}], "name": "Full"}));
+    run(&mut s, "surface.boundary", json!({"u": [full.clone(), {"sketch": "Top", "curves": [top]}], "name": "Full", "body_name": "Full"}));
+    let z = height(&mut s, "Full");
+    assert!((z - want(3.0)).abs() < 0.01, "Full: top {z}, want {}", want(3.0));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let wall = line3d(&mut s, [0.0, 10.0, 12.0], [10.0, 10.0, 12.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    let folds = "U1: a tangent strength of 3 would fold the surface; try a lower strength, about 1.9";
+    let e = s.execute("surface.boundary", &json!({"u": [full, {"sketch": "Wall", "curves": [wall]}], "name": "Over"}));
     assert!(e.as_ref().is_err_and(|e| e.to_string().contains(folds)), "{e:?}");
+    let steep = json!({"body": sheet, "edges": [[5.0, 10.0, 0.0]], "continuity": "g1", "strength": "k - 0.5"});
+    run(&mut s, "surface.boundary", json!({"u": [steep, {"sketch": "Wall", "curves": [wall]}], "name": "Steep", "body_name": "Steep"}));
     let mut loaded = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
     loaded.refresh();
     assert!(loaded.model.results.iter().all(|f| f.error.is_none()), "{:?}", loaded.model.results);
@@ -256,9 +270,12 @@ fn a_tangent_strength_is_built_saved_and_reloaded() {
     let z = height(&mut loaded, "Follows");
     assert!((z - want(2.2)).abs() < 0.01, "k = 2.2: top {z}, want {}", want(2.2));
     let _ = loaded.execute("parameters.change", &json!({"name": "k", "expression": "3"}));
-    let id = loaded.doc.find_feature("Follows").map(|f| f.id);
+    let z = height(&mut loaded, "Follows");
+    assert!((z - want(3.0)).abs() < 0.01, "k = 3: top {z}, want {}", want(3.0));
+    let id = loaded.doc.find_feature("Steep").map(|f| f.id);
     let error = loaded.model.results.iter().find(|r| Some(r.id) == id).and_then(|r| r.error.clone()).unwrap_or_default();
-    assert!(error.contains(folds), "k = 3: {error}");
+    let steep_folds = "U1: a tangent strength of 2.5 would fold the surface; try a lower strength, about 1.9";
+    assert!(error.contains(steep_folds), "k = 3: {error}");
 }
 
 /// The range of a tangent strength the command's parameter documentation states is the

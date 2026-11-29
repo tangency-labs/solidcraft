@@ -257,7 +257,7 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         )),
         R::TangentTurnsBack { curve } => invalid(format!("the surface's tangent across {} would turn back over its face", label(curve))),
         R::StrengthFolds { curve, strength, largest } => invalid(format!(
-            "{}: a tangent strength of {strength} would fold the surface; the largest that fits here is {}",
+            "{}: a tangent strength of {strength} would fold the surface; try a lower strength, about {}",
             label(curve),
             below_in_tenths(largest)
         )),
@@ -830,8 +830,8 @@ mod tests {
         );
     }
 
-    /// A strength that would fold the surface is named with the largest strength in tenths that
-    /// fits: strictly below the kernel's least upper bound (#24168 review).
+    /// A strength that would fold the surface is named with a lower strength to try: the kernel's
+    /// estimate of the largest that fits, in tenths strictly below it (#24168 review).
     #[test]
     fn a_strength_that_folds_is_described() {
         let u = [line3("U1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0))];
@@ -839,7 +839,7 @@ mod tests {
             |strength: f64, largest: f64| NetworkSurfaceRefusal::StrengthFolds { curve: CurveId { family: Family::U, index: 0 }, strength, largest };
         for (strength, largest, shown) in [(3.0, 1.9998, "1.9"), (3.0, 2.0, "1.9"), (2.1, 2.0074, "2"), (3.0, 3.0, "2.9"), (2.0, 1.3611, "1.3")] {
             let KernelError::Invalid(m) = describe(fold(strength, largest), &u, &[]) else { panic!("not an invalid input") };
-            assert_eq!(m, format!("U1: a tangent strength of {strength} would fold the surface; the largest that fits here is {shown}"));
+            assert_eq!(m, format!("U1: a tangent strength of {strength} would fold the surface; try a lower strength, about {shown}"));
         }
     }
 
@@ -1219,13 +1219,13 @@ mod tests {
         let e = boundary_surface(&[edge(Continuity::G0, 0.5), far()], &[]).unwrap_err();
         assert_eq!(e.to_string(), KernelError::Invalid("edge: a tangent strength applies only to a curve with G1 or G2".into()).to_string());
         // To a line in the sheet's plane the step runs along the tangent: the section stops at
-        // the line at strength 2 (`y' = 10 (σ + 2 (1 − σ) v)`), so 3 folds and 1.9 is the
-        // largest in tenths that fits.
+        // the line at strength 2 (`y' = 10 (σ + 2 (1 − σ) v)`) and turns back over itself past
+        // it, so 3 folds and 1.9 is the largest in tenths that fits.
         let flat = || line3("flat", Vec3::new(0.0, 10.0, 0.0), Vec3::new(10.0, 10.0, 0.0));
         let e = boundary_surface(&[edge(Continuity::G1, 3.0), flat()], &[]).unwrap_err();
         assert_eq!(
             e.to_string(),
-            KernelError::Invalid("edge: a tangent strength of 3 would fold the surface; the largest that fits here is 1.9".into()).to_string()
+            KernelError::Invalid("edge: a tangent strength of 3 would fold the surface; try a lower strength, about 1.9".into()).to_string()
         );
         assert!(boundary_surface(&[edge(Continuity::G1, 1.9), flat()], &[]).is_ok());
     }
