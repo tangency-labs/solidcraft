@@ -13508,14 +13508,14 @@ enum CapRoles {
 }
 
 /// The names of an extrude's caps, the low one's then the high one's (`lo` and `hi`: their levels
-/// along the sketch normal), and the second name each answers to. A two-sided extrude and a
+/// along the sketch normal), and the other names each answers to. A two-sided extrude and a
 /// symmetric one, straight or tapered, name their caps here, so a taper renames no cap.
 fn extrude_cap_names(
     cap_roles: CapRoles,
     lo: f64,
     hi: f64,
     one_sided_direction: Option<crate::Direction>,
-) -> ([Option<String>; 2], [Option<String>; 2]) {
+) -> ([Option<String>; 2], [Vec<String>; 2]) {
     // A two-sided extrude has no cap on its sketch plane: its two caps close the two ends of
     // the tool, the low one downwards and the high one upwards, so they are named by the end
     // they close. Their height cannot tell them apart: both sides may lie on the same side of
@@ -13533,20 +13533,24 @@ fn extrude_cap_names(
     // other. Without that record no cap answers to `start`. It spans the plane when its caps
     // lie on both sides of it, as their roles already say.
     let spans = caps[0].as_deref() == Some("bottom") && caps[1].as_deref() == Some("top") && !matches!(cap_roles, CapRoles::TwoSided);
-    let start_name = || Some("start".to_string());
-    // An extrude whose start is offset off its sketch plane, with both caps on one side of it,
-    // gives both caps one role by their height (`top`, numbered `top#1` and `top#2` by where
-    // they lie). A piece of either cap that a later feature split off is named after that shared
-    // role, which stands for both caps, so it could not keep a sketch's attachment (T-1986). Each
-    // cap also answers to the end it closes, `cap:low` or `cap:high`, which no other face of the
-    // feature claims: a sketch on it attaches by that name. Its own name stays as it was.
-    let same_side = matches!(cap_roles, CapRoles::ByHeight) && caps[0] == caps[1];
-    let cap_synonyms = match one_sided_direction.filter(|_| spans) {
-        Some(crate::Direction::Positive) => [start_name(), None],
-        Some(crate::Direction::Negative) => [None, start_name()],
-        Some(crate::Direction::Symmetric) | None if same_side => [Some("cap:low".to_string()), Some("cap:high".to_string())],
-        Some(crate::Direction::Symmetric) | None => [None, None],
+    let mut cap_synonyms: [Vec<String>; 2] = match one_sided_direction.filter(|_| spans) {
+        Some(crate::Direction::Positive) => [vec!["start".to_string()], Vec::new()],
+        Some(crate::Direction::Negative) => [Vec::new(), vec!["start".to_string()]],
+        Some(crate::Direction::Symmetric) | None => Default::default(),
     };
+    // A cap named by its height also answers to the end it closes, `cap:low` or `cap:high`, which
+    // no other face of the feature claims. An extrude whose start is offset off its sketch plane
+    // has both caps on one side of it, so their height gives both one role (`top`, numbered
+    // `top#1` and `top#2` by where they lie), and a piece of either cap a later feature split off
+    // is named after that shared role, which stands for both caps: a sketch on it attaches by the
+    // end it closes instead (T-1986). Every such cap answers to it, wherever its start lies, so
+    // the attachment still finds the cap when an edit moves the offset across the sketch plane.
+    // The caps' own names stay as they were.
+    if matches!(cap_roles, CapRoles::ByHeight) {
+        for (names, end) in cap_synonyms.iter_mut().zip(["cap:low", "cap:high"]) {
+            names.push(end.to_string());
+        }
+    }
     (caps, cap_synonyms)
 }
 
@@ -14142,9 +14146,9 @@ fn feature_tools_with_constructor(
                 // a taper renames no cap. The start plane lies inside the tool and has no cap.
                 let cap_roles = if extent.distance2.is_some() { CapRoles::TwoSided } else { CapRoles::ByHeight };
                 let (names, synonyms) = extrude_cap_names(cap_roles, lo, hi, extent.one_sided_direction.filter(|_| extent.distance2.is_none()));
-                let at = |level: f64| -> (Option<String>, Option<String>) {
+                let at = |level: f64| -> (Option<String>, Vec<String>) {
                     let k = usize::from(level >= hi);
-                    (names.get(k).cloned().flatten(), synonyms.get(k).cloned().flatten())
+                    (names.get(k).cloned().flatten(), synonyms.get(k).cloned().unwrap_or_default())
                 };
                 let mut notes = Vec::new();
                 let start_plane = ss.plane.offset(base);
@@ -14174,7 +14178,7 @@ fn feature_tools_with_constructor(
                             return Ok(Vec::new());
                         }
                         // The start cap is a cap only when the other side is empty.
-                        let start = if other == 0.0 { at(base) } else { (None, None) };
+                        let start = if other == 0.0 { at(base) } else { (None, Vec::new()) };
                         let far = at(base + reach);
                         let mut out = Vec::new();
                         for r in &regions {
@@ -14271,6 +14275,10 @@ fn feature_tools_with_constructor(
                     Some(crate::lineage::extrude_cap_role(base)),
                     Some(crate::lineage::extrude_cap_role(if sign < 0.0 { base - len } else { base + len })),
                 ];
+                // Each cap also answers to the end it closes, as a straight extrude's do
+                // (`centered_extrude`): the start cap lies at `base`, the other one `len` along `sign`.
+                let ends = if sign < 0.0 { ["cap:high", "cap:low"] } else { ["cap:low", "cap:high"] };
+                let cap_synonyms = ends.map(|end| vec![end.to_string()]);
                 // How far a tool grows past its profile, at most: its sides' run over its length.
                 let growth = len * taper.tan().abs();
                 let mut notes = Vec::new();
@@ -14281,7 +14289,7 @@ fn feature_tools_with_constructor(
                             sketch: Some(&ss),
                             region: Some(r),
                             caps: caps.clone(),
-                            cap_synonyms: [None, None],
+                            cap_synonyms: cap_synonyms.clone(),
                             thin: thin_roles.as_ref(),
                         };
                         drafted_tool(&ss, r, &start_plane, (0.0, len), sign, taper, extent.corner, roles, &mut notes)
@@ -20153,7 +20161,7 @@ fn half_space_traced(input: &Traced, plane: &Plane, positive: bool, cap: &str) -
     // The box's cap in the plane: its start cap on the positive side, its end cap on the other.
     let cap = Some(cap.to_string());
     let caps = if positive { [cap, None] } else { [None, cap] };
-    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, caps, cap_synonyms: [None, None], thin: None }.tool(tool, None);
+    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, caps, cap_synonyms: Default::default(), thin: None }.tool(tool, None);
     Ok(Some(Traced::step(part, &[input, &tool])))
 }
 
@@ -24936,7 +24944,7 @@ fn half_traced(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<T
     // The box's cap in the plane: its start cap on the positive side, its end cap on the other.
     let section = Some("section".to_string());
     let caps = if positive { [section, None] } else { [None, section] };
-    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, caps, cap_synonyms: [None, None], thin: None }.tool(tool, None);
+    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, caps, cap_synonyms: Default::default(), thin: None }.tool(tool, None);
     Ok(Some(Traced::step(part, &[input, &tool])))
 }
 
