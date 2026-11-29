@@ -799,6 +799,16 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Placements of component `id` still named after it (`Old:2`) follow its rename to `new` (#1665); others keep their name.
+pub(super) fn rename_placements(d: &mut Document, id: u64, old: &str, new: &str) {
+    for o in d.occurrences.iter_mut().filter(|o| o.component == id) {
+        let k = o.name.strip_prefix(old).and_then(|r| r.strip_prefix(':'));
+        if let Some(k) = k.filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
+            o.name = format!("{new}:{k}");
+        }
+    }
+}
+
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.rename";
     let id = component(s, p, "component", cmd)?;
@@ -813,13 +823,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         d.name = name.to_string();
     } else if let Some(c) = d.components.iter_mut().find(|c| c.id == id) {
         let old = std::mem::replace(&mut c.name, name.to_string());
-        // Placements still named after the component ("Old:2") follow it (#1665); others keep theirs.
-        for o in d.occurrences.iter_mut().filter(|o| o.component == id) {
-            let k = o.name.strip_prefix(old.as_str()).and_then(|r| r.strip_prefix(':'));
-            if let Some(k) = k.filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
-                o.name = format!("{name}:{k}");
-            }
-        }
+        rename_placements(d, id, &old, name);
         // A sketch projecting a body of one of those placements keeps it.
         super::sketch_project::follow_placed_renames(d, &st, &placed, None);
     }

@@ -1927,6 +1927,29 @@ fn resize_atomic(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
+/// A placement renamed to `{name}:{k}` that meets another component's placement of that name takes the
+/// first free number, as `add_occurrence` does (a name lookup takes the first match).
+fn free_placement_names(d: &mut solidcraft_doc::Document, comp: u64, name: &str) {
+    let mut taken: std::collections::HashSet<String> = d.occurrences.iter().filter(|o| o.component != comp).map(|o| o.name.clone()).collect();
+    for i in 0..d.occurrences.len() {
+        if d.occurrences[i].component != comp {
+            continue;
+        }
+        let Some(k) = d.occurrences[i].name.strip_prefix(name).and_then(|r| r.strip_prefix(':')).map(str::to_string) else { continue };
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let mut candidate = d.occurrences[i].name.clone();
+        let mut n = 0u64;
+        while taken.contains(&candidate) {
+            n += 1;
+            candidate = format!("{name}:{n}");
+        }
+        taken.insert(candidate.clone());
+        d.occurrences[i].name = candidate;
+    }
+}
+
 fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.resize";
     let key = match p.get("component") {
@@ -1944,6 +1967,16 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
     // Later features can use the body by name. Build its replacement at the original slot
     // and give the new producer that name before evaluating the rest of the timeline.
+    // The component's name before the resize: it follows the size only while it is still the library default (#24143).
+    let old_name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
+    let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| part_name(&part.family, &part.size, &old));
+    let follows = old_name.is_some() && old_name == old_default;
+    // The placed bodies as they are named now, to keep links to them (sketches, combine tools) through the rename.
+    let before = follows.then(|| {
+        let st = s.model.state();
+        let placed = s.doc.body_frames_with_source(&st);
+        (st, placed)
+    });
     let features: Vec<_> = s.doc.features.iter().enumerate().filter(|(_, f)| f.component == comp).collect();
     let position = features.first().map(|(index, _)| *index);
     let body_name = features.iter().flat_map(|(_, f)| &f.body_names).find(|name| !name.trim().is_empty()).cloned();
@@ -1970,14 +2003,25 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         let active = if marker > position || before_marker == count { added } else { before_marker.min(added) };
         marker.saturating_add(active)
     });
-    let name = part_name(&part.family, &size, &sh);
+    let default_name = part_name(&part.family, &size, &sh);
     let was = shape(&part.family, &part.size, part.length).ok().map(|old| identity(&part.family, &part.size, &old, ThreadMode::of(&part)));
     set_identity(s, comp, identity(&part.family, &size, &sh, mode), was);
     s.doc_mut()
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: part.family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
-    if let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp) {
-        c.name = name.clone();
+    let mut name = old_name.clone().unwrap_or_else(|| default_name.clone());
+    if let (true, Some(old)) = (follows, old_name.as_deref()) {
+        name = default_name.clone();
+        let d = s.doc_mut();
+        if let Some(c) = d.components.iter_mut().find(|c| c.id == comp) {
+            c.name = name.clone();
+        }
+        super::component::rename_placements(d, comp, old, &name);
+        free_placement_names(d, comp, &name);
+        // Sketch links and combine tools naming a renamed placement follow it, before anything is rebuilt.
+        if let Some((st, placed)) = &before {
+            super::sketch_project::follow_placed_renames(d, st, placed, None);
+        }
     }
     run(s, "component.activate", json!({"component": active}))?;
     s.refresh();
@@ -3374,5 +3418,111 @@ mod tests {
             let r = run(&mut s, "parts.insert", screw);
             assert!(warnings(&r).is_empty(), "{washer} {r}");
         }
+    fn names_of(s: &Session, comp: u64) -> (String, Vec<String>) {
+        let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
+        (name, s.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.name.clone()).collect())
+    }
+
+    fn screw(s: &mut Session, extra: Value) -> u64 {
+        let mut p = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(s, "parts.insert", p)["component"].as_u64().unwrap()
+    }
+
+    /// #24143: a name the user chose survives Change Part Size, and the placements keep following it.
+    #[test]
+    fn resize_keeps_a_renamed_component_name() {
+        let mut s = Session::default();
+        let comp = screw(&mut s, json!({"name": "SCREW_M6x20"}));
+        run(&mut s, "component.rename", json!({"component": comp, "name": "SCREW_M8x20"}));
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        assert_eq!(r["name"], "SCREW_M8x20", "{r}");
+        assert_eq!(names_of(&s, comp), ("SCREW_M8x20".to_string(), vec!["SCREW_M8x20:1".to_string()]));
+    }
+
+    #[test]
+    fn resize_keeps_a_custom_name_and_a_later_rename_still_reaches_the_placement() {
+        let mut s = Session::default();
+        let comp = screw(&mut s, json!({"name": "SCREW_M6x20"}));
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        assert_eq!(r["name"], "SCREW_M6x20", "{r}");
+        assert_eq!(names_of(&s, comp), ("SCREW_M6x20".to_string(), vec!["SCREW_M6x20:1".to_string()]));
+        run(&mut s, "component.rename", json!({"component": comp, "name": "SCREW_M8x20"}));
+        assert_eq!(names_of(&s, comp), ("SCREW_M8x20".to_string(), vec!["SCREW_M8x20:1".to_string()]));
+    }
+
+    /// #24143: a default-named part renames its `<name>:<k>` placements with it, and a later rename follows.
+    #[test]
+    fn resize_renames_the_placements_of_a_default_named_part() {
+        let mut s = Session::default();
+        let comp = screw(&mut s, json!({}));
+        run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [40, 0, 0]}));
+        let (old, before) = names_of(&s, comp);
+        assert_eq!(before, vec![format!("{old}:1"), format!("{old}:2")]);
+        let undo = s.undo.len();
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        assert_eq!(s.undo.len(), undo + 1);
+        let new = r["name"].as_str().unwrap().to_string();
+        assert_ne!(new, old);
+        assert_eq!(names_of(&s, comp), (new.clone(), vec![format!("{new}:1"), format!("{new}:2")]));
+        run(&mut s, "component.rename", json!({"component": comp, "name": "MY_BOLT"}));
+        assert_eq!(names_of(&s, comp), ("MY_BOLT".to_string(), vec!["MY_BOLT:1".to_string(), "MY_BOLT:2".to_string()]));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(names_of(&s, comp), (old.clone(), vec![format!("{old}:1"), format!("{old}:2")]));
+    }
+
+    #[test]
+    fn resize_leaves_a_hand_named_placement_alone() {
+        let mut s = Session::default();
+        let comp = screw(&mut s, json!({}));
+        run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [40, 0, 0]}));
+        let (old, _) = names_of(&s, comp);
+        let kept = s.doc.occurrences.iter().position(|o| o.component == comp).unwrap();
+        s.doc_mut().occurrences[kept].name = "Left screw".to_string();
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        let new = r["name"].as_str().unwrap().to_string();
+        assert_ne!(new, old);
+        assert_eq!(names_of(&s, comp), (new.clone(), vec!["Left screw".to_string(), format!("{new}:2")]));
+    }
+
+    /// #24143: a combine tool naming a placement (`Body2 (Old:2)`) follows the placement's rename, so the
+    /// resize still rebuilds.
+    #[test]
+    fn resize_keeps_a_combine_tool_naming_a_renamed_placement() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0]}));
+        let comp = screw(&mut s, json!({"point": [0, 0, 10]}));
+        run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [100, 0, 0]}));
+        let (old, _) = names_of(&s, comp);
+        let r =
+            run(&mut s, "solid.combine", json!({"target": "Body1", "tools": [format!("Body2 ({old}:2)")], "operation": "cut", "keep_tools": true}));
+        let combine = r["feature"].as_u64().unwrap();
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        let new = r["name"].as_str().unwrap().to_string();
+        assert_ne!(new, old);
+        assert!(s.model.result(combine).unwrap().error.is_none());
+        let tools = s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Combine { tools, .. } => Some(tools.iter().map(|t| t.0.clone()).collect::<Vec<_>>()),
+            _ => None,
+        });
+        assert_eq!(tools, Some(vec![format!("Body2 ({new}:2)")]));
+    }
+
+    /// A renamed placement never takes the name of another component's placement.
+    #[test]
+    fn resize_does_not_rename_a_placement_onto_another_components_name() {
+        let mut s = Session::default();
+        let a = screw(&mut s, json!({}));
+        let b = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M8", "length": 20}))["component"].as_u64().unwrap();
+        let (b_name, b_occ) = names_of(&s, b);
+        assert_eq!(b_occ, vec![format!("{b_name}:1")]);
+        let r = run(&mut s, "parts.resize", json!({"component": a, "size": "M8"}));
+        assert_eq!(r["name"].as_str().unwrap(), b_name);
+        let (_, a_occ) = names_of(&s, a);
+        assert_eq!(a_occ.len(), 1);
+        assert_ne!(a_occ[0], format!("{b_name}:1"));
+        assert!(a_occ[0].starts_with(&format!("{b_name}:")));
+        assert_eq!(names_of(&s, b).1, b_occ);
     }
 }
