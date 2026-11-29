@@ -979,7 +979,7 @@ fn blind_depth(
 /// through or blind to the same depth. A copy whose depth could not be read is not like it.
 fn is_alike(s: &Seen, own: &Seen) -> bool {
     let same_walls = s.walls.iter().map(|w| w.radius).zip(own.walls.iter().map(|w| w.radius)).all(|(p, q)| (p - q).abs() <= 1e-4 * (1.0 + q))
-        && s.walls.iter().count() == own.walls.iter().count();
+        && s.walls.len() == own.walls.len();
     let depth = match (&s.reach, &own.reach) {
         (Reach::Through, Reach::Through) => true,
         (Reach::Blind(a), Reach::Blind(b)) => (a.depth - b.depth).abs() <= 1e-4 * (1.0 + b.depth),
