@@ -1,0 +1,56 @@
+{
+ "area": "booleans",
+ "case": "24194-hull-cut-weld",
+ "sources": [
+  "tangency-labs/solidcraft#24194"
+ ],
+ "what": "The hull of tangency-labs/solidcraft#24194 (a prism 5146 x 1970 x 280 mm: x 0..5100 at its top z 1593, its front face tilted back 46.2046 in 280, y -985..985, z 1313..1593) and its weld (a cylinder of radius 7 and length 307.0977, its axis 3 mm behind the front face's edge with the side face y = 985 and 2 mm inside that side face, its top cap's centre at z 1593, its axis slope 50/303 against the face's 46.2046/280: 7.114e-8 rad off parallel), both read back from the issue's STEP files. The front face meets the weld in a section a hair off two lines; upstream built it as an ellipse of half axes 9.84e7 and 7 whose ends were read 1e-2 mm along it, and every boolean of the pair failed. hull − weld = hull − I.",
+ "bodies": {
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "records": "24194-hull-cut-weld.bodies.json.gz",
+ "calls": [
+  {
+   "op": "boolean_tagged",
+   "inputs": [
+    "b2",
+    "b5"
+   ],
+   "params": {
+    "op": "subtract"
+   },
+   "outputs": [
+    "b100"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "body": "Result",
+   "made": "b100"
+  }
+ ],
+ "expected": {
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#24194"
+  ],
+  "body_count": 1,
+  "volume_mm3": 2825881036.026927,
+  "tolerance": {
+   "rel": 2e-09
+  },
+  "method": "The weld inside the hull, in closed form: in the weld's frame (u across the axis in the xz plane, w along y, t along the axis) the hull's faces near the weld are half-spaces linear in u and t (top, bottom, front) and in w (the side), so V = int W(u) L(u) du, W the disc's chord cut by the side plane and L the t interval, piecewise linear in u; each piece integrates with the antiderivatives of sqrt(R^2 - u^2) and u sqrt(R^2 - u^2), evaluated at 50 digits from the STEP files' numbers. I = 22192.653072897284; the hull is 1970 (5100 x 280 + 46.2046 x 280 / 2) = 2825903228.68; the weld pi 49 x 307.0977043222564 = 47274.018699821469. Cross-checked by a midpoint rule over 16M rows of u with the half-spaces tested in world coordinates (22192.6530741, converging). Tolerance: the volume is measured to 1e-9 relative, and the edges lie within 2e-11 of the exact surfaces over about 1e4 mm^2 of the weld's wall (2e-7 mm^3)."
+ },
+ "operation_expressible": true,
+ "expressible": true,
+ "why_not": [],
+ "ungraded": []
+}
