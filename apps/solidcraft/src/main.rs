@@ -49,6 +49,7 @@ mod nav_bridge;
 mod open_documents;
 mod open_with;
 mod own_runner;
+mod plugin_compute;
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod space_mouse;
@@ -1683,6 +1684,9 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     objc2_foundation::NSProcessInfo::processInfo().setProcessName(objc2_foundation::ns_string!("SolidCraft"));
     mark("main");
+    if let Err(error) = plugin_compute::install() {
+        solidcraft_engine::note!("plugin GPU compute setup: {error}");
+    }
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
     // A large importer plugin compiles once per version, not at the first file of every session.

@@ -77,6 +77,7 @@ impl std::fmt::Display for DesignToken {
     }
 }
 
+pub mod compute;
 pub mod conditions;
 pub mod dialog;
 pub mod images;
@@ -225,6 +226,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("folders", (0, 1)),
     ("formats", (0, 2)),
     ("forms", (0, 1)),
+    ("gpu-compute", (0, 1)),
     ("host", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
@@ -404,6 +406,16 @@ impl FileGrant {
 /// An importer with user storage leaves its transaction pending after conversion; the app
 /// commits only when it accepts the validated design, or discards it on failure.
 pub trait PluginHost {
+    /// Access to the invocation's compute buffers and current approval.
+    /// Each host must isolate and tear down its scope at the end of the invocation.
+    fn compute_buffers(&mut self) -> Result<compute::Access<'_>> {
+        Err(HostError::UnsupportedCapability { capability: compute::CAPABILITY.into(), reason: "compute service unavailable".into() })
+    }
+
+    /// End this invocation's compute scope, including on guest errors and cancellation.
+    /// A backend must retain in-flight allocations until it can reclaim them safely.
+    fn finish_compute(&mut self) {}
+
     /// Host-side notification of importer preparation and conversion. Not a guest capability.
     fn importer_stage(&mut self, _plugin: &str, _preparing: bool) {}
 

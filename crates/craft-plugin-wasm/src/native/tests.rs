@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 
 #[derive(Default)]
 struct App {
+    compute_scope: Option<craft_plugin::compute::BufferScope<MockComputeBuffers>>,
+    compute_approved: bool,
     user_data: BTreeMap<String, Value>,
     saved_user_data: Option<BTreeMap<String, Value>>,
     cancel_after_set: bool,
@@ -31,6 +33,24 @@ struct App {
     messages: Vec<(craft_plugin::LogLevel, String)>,
 }
 impl PluginHost for App {
+    fn compute_buffers(&mut self) -> Result<craft_plugin::compute::Access<'_>> {
+        let buffers = self.compute_scope.as_mut().ok_or_else(|| HostError::UnsupportedCapability {
+            capability: craft_plugin::compute::CAPABILITY.into(),
+            reason: "mock service unavailable".into(),
+        })?;
+        Ok(craft_plugin::compute::Access {
+            buffers,
+            authorization: craft_plugin::compute::Authorization {
+                declared: true,
+                approved_package: self.compute_approved.then_some("fixture-package"),
+            },
+        })
+    }
+
+    fn finish_compute(&mut self) {
+        self.compute_scope = None;
+    }
+
     fn open_form(&mut self, entry: &str, params: &Value) -> Result<()> {
         if !self.interactive {
             return Err(HostError::InteractiveRequired { entry: entry.into() });
@@ -3149,4 +3169,96 @@ fn precompile_writes_marker_and_fresh_compile_uses_cached_cranelift() {
     assert!(disk.cache_hits() > 0);
     assert!(precompile(&manifest, &component, RuntimeOptions::default()).unwrap());
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+struct MockComputeBuffers;
+
+impl craft_plugin::compute::BufferBackend for MockComputeBuffers {
+    type Buffer = Vec<u8>;
+
+    fn allocate(&mut self, bytes: u64) -> Result<Self::Buffer> {
+        Ok(vec![0; bytes as usize])
+    }
+
+    fn upload(&mut self, buffer: &mut Self::Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        let offset = offset as usize;
+        buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn download(&mut self, buffer: &Self::Buffer, offset: u64, bytes: u64) -> Result<Vec<u8>> {
+        Ok(buffer[offset as usize..(offset + bytes) as usize].to_vec())
+    }
+}
+
+#[test]
+fn compute_import_links_only_when_declared_and_reports_invocation_access() {
+    use craft_plugin::compute::{Authorization, BufferScope, CAPABILITY, Limits};
+
+    let probe = r#"
+  (import "craft:compute/buffers@0.1.0" (instance $compute
+    (export "available" (func (result bool)))))
+  (alias export $compute "available" (func $available))
+  (core func $available-lowered (canon lower (func $available)))
+  (core module $compute-probe
+    (import "compute" "available" (func $available (result i32)))
+    (func $check
+      call $available i32.const __EXPECTED__ i32.ne if unreachable end)
+    (start $check))
+  (core instance $compute-imports
+    (export "available" (func $available-lowered)))
+  (core instance $compute-probe (instantiate $compute-probe
+    (with "compute" (instance $compute-imports))))
+"#;
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+    let end = source.rfind(')').unwrap();
+    let guest = |available: bool| {
+        let probe = probe.replace("__EXPECTED__", if available { "1" } else { "0" });
+        wat::parse_str(format!("{}{probe}\n)", &source[..end])).unwrap()
+    };
+    let mut manifest = manifest();
+    assert!(crate::check_component(&manifest, &guest(false)).is_err());
+    manifest.optional_capabilities.push(CAPABILITY.into());
+    crate::check_component(&manifest, &guest(false)).unwrap();
+
+    let mut host = App::default();
+    run(&mut host, &manifest, &guest(false), "make", &json!({})).unwrap();
+    let authorization = Authorization { declared: true, approved_package: Some("fixture-package") };
+    let limits =
+        Limits { live_bytes: 16, buffers: 2, bytes_per_transfer: 8, total_transfer_bytes: 16, operations_per_batch: 4, total_work_items: 16 };
+    for approved in [false, true, false] {
+        host.compute_scope = Some(BufferScope::new(MockComputeBuffers, "fixture-package".into(), limits, authorization).unwrap());
+        host.compute_approved = approved;
+        run(&mut host, &manifest, &guest(approved), "make", &json!({})).unwrap();
+        assert!(host.compute_scope.is_none());
+    }
+    host.compute_scope = Some(BufferScope::new(MockComputeBuffers, "fixture-package".into(), limits, authorization).unwrap());
+    host.compute_approved = true;
+    assert!(run(&mut host, &manifest, &guest(false), "make", &json!({})).is_err());
+    assert!(host.compute_scope.is_none());
+}
+
+#[test]
+fn panel_plugins_link_compute_during_validation_description_and_execution() {
+    let mut manifest = panel_manifest();
+    manifest.capabilities.push(craft_plugin::compute::CAPABILITY.into());
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    let position = source.find("(component").unwrap() + "(component".len();
+    let import = r#"(import "craft:compute/buffers@0.1.0" (instance
+        (export "available" (func (result bool)))))"#;
+    let component = wat::parse_str(format!("{}{import}{}", &source[..position], &source[position..])).unwrap();
+    crate::check_component(&manifest, &component).unwrap();
+    let (_, described) = crate::describe_ui(App::default(), &manifest, &component);
+    described.unwrap();
+    let mut app = App::default();
+    run(&mut app, &manifest, &component, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits), (1, 1));
 }

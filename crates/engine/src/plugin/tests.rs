@@ -167,6 +167,8 @@ fn edit_form_accepts_approximate_pick_coordinates_without_substituting_indices()
 #[test]
 fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
     let mut host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         user_data: None,
         session: Session::default(),
         input_folders: Vec::new(),
@@ -548,6 +550,8 @@ fn panel_host() -> SolidCraftHost {
     panels::register_package(&mut session, &package).unwrap();
     session.plugin_state.ui_caller = Some("sample".into());
     SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         user_data: None,
         session,
         input_folders: Vec::new(),
@@ -694,6 +698,8 @@ fn capability_refusals_are_plain_and_name_solidcraft() {
 #[test]
 fn an_importer_checks_its_own_design_apart_from_the_open_one() {
     let mut host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         input_folders: Vec::new(),
         session: Session::default(),
         transaction: None,
@@ -729,6 +735,8 @@ fn an_importer_checks_its_own_design_apart_from_the_open_one() {
 #[test]
 fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
     let host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         input_folders: Vec::new(),
         session: Session::default(),
         transaction: None,
@@ -783,6 +791,8 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
 #[test]
 fn plugin_log_messages_accumulate_with_levels_and_appear_in_run_result() {
     let mut host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -867,6 +877,8 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     assert!(source_path.is_file());
 
     let mut host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         input_folders: Vec::new(),
         session: Session::default(),
         transaction: None,
@@ -905,6 +917,8 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
     std::fs::create_dir_all(&outbox).unwrap();
     std::fs::create_dir_all(&input).unwrap();
     let mut host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -969,6 +983,8 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
     save_box(&lib.join("plate.sc"), 5);
     save_box(&root.join("outside.sc"), 30);
     let mut host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         session: Session::default(),
         transaction: None,
         sketch_exits: Vec::new(),
@@ -1021,6 +1037,8 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
     let granted = root.join("granted");
     std::fs::create_dir_all(&granted).unwrap();
     let mut host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         input_folders: Vec::new(),
         session: Session::default(),
         transaction: None,
@@ -1057,6 +1075,8 @@ fn nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance(
     let folder = crate::tests::Folder::new("nested-plugin-save-token");
     let path = folder.path("edited.sc");
     let mut host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         forms: Vec::new(),
         form_source: None,
         input_folders: Vec::new(),
@@ -1101,6 +1121,8 @@ fn nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance(
 #[test]
 fn a_command_in_another_spelling_is_never_granted() {
     let mut host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         input_folders: Vec::new(),
         session: Session::default(),
         transaction: None,
@@ -2967,6 +2989,8 @@ mod native {
         let mut session = Session::default();
         session.plugin_state.listener_design = Some(Some(session.design_token()));
         let mut host = SolidCraftHost {
+            compute: None,
+            compute_identity: None,
             forms: Vec::new(),
             form_source: None,
             input_folders: Vec::new(),
@@ -3141,6 +3165,8 @@ mod native {
                     assert_eq!(std::fs::read(&target).unwrap(), b"private contents");
                 }
                 let host = SolidCraftHost {
+                    compute: None,
+                    compute_identity: None,
                     input_folders: Vec::new(),
                     session: s,
                     transaction: None,
@@ -4180,6 +4206,8 @@ fn host_resource_policy_is_exact_user_state_and_never_design_data() {
 #[test]
 fn command_effects_are_explicit_and_independent_of_undo() {
     let mut host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         input_folders: Vec::new(),
         session: Session::default(),
         transaction: None,
@@ -4250,6 +4278,8 @@ fn granted_roots_allow_hidden_ancestors_but_exclude_hidden_descendants() {
         FileGrant { name: "hidden".into(), folder: root.join(".hidden"), read: true, write: false },
     ];
     let host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         input_folders: Vec::new(),
         session,
         transaction: None,
@@ -4288,6 +4318,8 @@ fn a_write_may_reach_a_missing_folder_exactly_when_its_nearest_existing_folder_i
     let mut session = Session::default();
     session.plugin_state.file_grants = vec![FileGrant { name: "project".into(), folder: root.clone(), read: true, write: true }];
     let host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         session,
         transaction: None,
         sketch_exits: Vec::new(),
@@ -6627,6 +6659,8 @@ fn user_storage_host(root: &Path, id: &str) -> SolidCraftHost {
     session.plugin_state.user.user_settings_dir = Some(root.to_path_buf());
     session.plugin_state.user.user_storage_caller = Some(id.into());
     SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         input_folders: Vec::new(),
         forms: Vec::new(),
         form_source: None,
@@ -7076,6 +7110,8 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
     let grant = FileGrant { name: "library".into(), folder: library.clone(), read: true, write: false };
     let consent = folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![grant.clone()] };
     let host = SolidCraftHost {
+        compute: None,
+        compute_identity: None,
         messages: Vec::new(),
         user_data: None,
         session: Session::default(),

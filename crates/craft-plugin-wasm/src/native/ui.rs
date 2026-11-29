@@ -235,8 +235,10 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
 ) -> wasmtime::Result<Result<String>> {
     let mut linker = Linker::new(engine);
     panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    super::compute::link_compute(&mut linker, &store.data().granted_capabilities)?;
     // Instantiation and static approval declarations run without command, file or clock
     // authority, even when the eventual entry is an edit. A swallowed refusal fails the call.
+    let capabilities = std::mem::take(&mut store.data_mut().granted_capabilities);
     let commands = std::mem::take(&mut store.data_mut().commands);
     let folders = std::mem::take(&mut store.data_mut().folders);
     let clock = std::mem::replace(&mut store.data_mut().clock, false);
@@ -246,6 +248,7 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
         let described = panel_provider!(guest).call_describe(&mut *store)?;
         Ok((guest, described))
     })();
+    store.data_mut().granted_capabilities = capabilities;
     store.data_mut().commands = commands;
     store.data_mut().folders = folders;
     store.data_mut().clock = clock;
@@ -350,6 +353,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         let response = with_interrupts(&engine, || -> wasmtime::Result<_> {
             let mut linker = Linker::new(&engine);
             panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+            super::compute::link_compute(&mut linker, &manifest.granted_capabilities())?;
             let guest = panel_bindings::PanelPlugin::instantiate(&mut store, &component, &linker)?;
             panel_provider!(guest).call_describe(&mut store)
         })?;

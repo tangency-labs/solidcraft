@@ -1376,6 +1376,24 @@ plugin's card (`choose`). See [plugin shaders](plugin-shaders.md#tints) and
 It also adds panel shaders, which draw every see-through panel's background from what is behind
 it. See [plugin panels](plugin-panels.md).
 
+## Experimental GPU compute
+
+A command plugin can declare `gpu-compute@0.1` and request the `gpu-compute` command group.
+Installation asks the user to approve that group for the reviewed package. The desktop host
+provides the `craft:compute/buffers@0.1.0` interface in `crates/craft-plugin/wit-compute/compute.wit`.
+A plugin checks `available` before allocating buffers. Hosts without a provider report that
+compute is unavailable. Buffers belong to one invocation and their handles expire when it ends.
+
+The initial interface allocates zero-initialized buffers, uploads and downloads byte ranges,
+releases buffers and submits ordered batches of `destination[i] += alpha * source[i]`. Buffer
+sizes and transfers must be multiples of four bytes. The host validates ownership, permission,
+ranges and cumulative work before submission. The desktop provider caps one invocation at
+16 MiB of allocation, eight buffers, 4 MiB per transfer, 24 MiB total transfer, sixteen updates
+per batch and 67,108,864 element updates. It admits one active GPU scope at a time.
+
+The host supplies the shader; plugins cannot upload arbitrary GPU programs through this interface.
+The interface is an experimental foundation for iterative algorithms, rather than an FEA solver.
+
 ## Docked panels
 
 Add `"ui@0.1"` alongside `"commands@0.2"`, declare `runtime.ui`, and target `panel-plugin` in

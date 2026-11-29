@@ -1,0 +1,38 @@
+package craft:compute@0.1.0;
+
+interface buffers {
+    record buffer-handle {
+        scope: u64,
+        index: u64,
+    }
+
+    // Applies destination[i] += alpha * source[i] for the selected f32 prefix.
+    record axpy {
+        source: buffer-handle,
+        destination: buffer-handle,
+        elements: u32,
+        alpha: f32,
+    }
+
+    enum compute-error {
+        denied,
+        unavailable,
+        invalid-input,
+        limit-exceeded,
+        cancelled,
+        backend-failure,
+    }
+
+    // Reports whether this invocation can access a compute service.
+    available: func() -> bool;
+    allocate: func(bytes: u64) -> result<buffer-handle, compute-error>;
+    upload: func(handle: buffer-handle, offset: u64, data: list<u8>) -> result<_, compute-error>;
+    download: func(handle: buffer-handle, offset: u64, bytes: u64) -> result<list<u8>, compute-error>;
+    // Batches execute in order on the same resident buffers. Readback is explicit.
+    submit-axpy: func(batch: list<axpy>) -> result<_, compute-error>;
+    release: func(handle: buffer-handle) -> result<_, compute-error>;
+}
+
+world compute-buffers {
+    import buffers;
+}
