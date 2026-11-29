@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.51.2"
+version = "0.52.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -18,6 +18,8 @@ robust = "1.2"
 # internal
 craft-plugin = { path = "crates/craft-plugin" }
 craft-plugin-wasm = { path = "crates/craft-plugin-wasm" }
+# the one embedded script runtime: Rhai in a sandbox (docs/design/scripting.md)
+craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
 solidcraft-profile = { path = "crates/profile" }
 solidcraft-develop = { path = "crates/develop" }
@@ -175,6 +177,11 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 resvg = { version = "0.50", default-features = false }
 # build scripts: reads the icon palette (MIT OR Apache-2.0)
 toml = "1"
+# the one embedded script language, used only by crates/script (docs/design/scripting.md; MIT OR
+# Apache-2.0, pure Rust, builds for wasm). No clock (it panics on wasm) and no custom syntax.
+# Modules stay on for command namespaces (the engine installs no module resolver and disables
+# `import`), closures for `list.filter(|x| ...)`. Never `unchecked`: the limits need it off.
+rhai = { version = "1.27", default-features = false, features = ["std", "sync", "no_time", "no_custom_syntax"] }
 
 # ui
 # default_fonts: the built-in Hack is the UI's symbol fallback (#2955); 0.37 no longer turns it on.
