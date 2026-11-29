@@ -427,6 +427,8 @@ struct Part {
     masses: Vec<BodyMass>,
     decals: Vec<String>,
     physical_override: Option<PhysicalOverride>,
+    /// Mass values that come on top of the bodies' (`physical_note.addition`).
+    addition: Option<PhysicalOverride>,
 }
 
 /// The decals of component `c` (named `label` in file names) as COLLADA meshes, each with its
@@ -545,7 +547,15 @@ fn parts(
         if physical_override.is_some_and(|o| o.inertia.is_none()) && masses.is_empty() {
             out.warnings.push(format!("the physical override of `{label}` has no inertia and no closed body to work one out from: ignored"));
         }
-        let mut part = Part { visual: None, collision: Vec::new(), color, masses, decals, physical_override };
+        // Mass values that come on top of the bodies' (mode `add`), kept apart from the replacing ones.
+        let addition = doc
+            .components
+            .iter()
+            .find(|x| x.id == c)
+            .and_then(|x| x.physical_note.as_ref())
+            .and_then(|n| n.addition)
+            .filter(PhysicalOverride::is_sane);
+        let mut part = Part { visual: None, collision: Vec::new(), color, masses, decals, physical_override, addition };
         if !visual.triangles.is_empty() {
             let file = names.file(&format!("{stem}-{label}"));
             out.meshes.push((file.clone(), stl_binary(&[metres(&visual)], &label)));
@@ -1129,8 +1139,37 @@ pub(crate) fn inertial(masses: &[BodyMass], to_link: &Mat) -> Option<Inertial> {
     finite.then_some(Inertial { mass, com, inertia })
 }
 
-/// What a part's link weighs: its bodies' values, or the override in their place.
+/// What a part's link weighs: its bodies' values, or the override in their place, with an
+/// addition (mode `add`) combined on top by the parallel-axis rule. URDF, SDF and MJCF all take
+/// their link inertials from here.
 fn link_inertial(part: &Part, to_link: &Mat) -> Option<Inertial> {
+    let base = replaced_inertial(part, to_link);
+    let Some(a) = part.addition else { return base };
+    // The addition's centre: the saved one, else the bodies', else the component's origin.
+    let at = match (a.com, base) {
+        (Some([x, y, z]), _) => apply_point(to_link, Vec3::new(x, y, z)),
+        (None, Some(b)) => b.com,
+        (None, None) => apply_point(to_link, Vec3::ZERO),
+    };
+    // Its own tensor (kg m²) turned into the link, or a point mass.
+    let own = match a.inertia {
+        Some([xx, yy, zz, xy, xz, yz]) => turned([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]], to_link),
+        None => [[0.0; 3]; 3],
+    };
+    let Some(b) = base else { return Some(Inertial { mass: a.mass, com: at, inertia: own }) };
+    let mass = b.mass + a.mass;
+    let com = (b.com * b.mass + at * a.mass) * (1.0 / mass);
+    // Each part's tensor about the common centre (parallel-axis theorem, the geometry crate's
+    // `inertia::shifted`): d in mm, so the mass is scaled by 1e-6 to add kg m².
+    let shifted = |inertia: [[f64; 3]; 3], m: f64, from: Vec3| solidcraft_geom::inertia::shifted(&inertia, m * 1e-6, from - com);
+    let (x, y) = (shifted(b.inertia, b.mass, b.com), shifted(own, a.mass, at));
+    let inertia = [0, 1, 2].map(|i| [0, 1, 2].map(|j| x[i][j] + y[i][j]));
+    let finite = mass.is_finite() && [com.x, com.y, com.z].iter().all(|v| v.is_finite()) && inertia.iter().flatten().all(|v| v.is_finite());
+    finite.then_some(Inertial { mass, com, inertia })
+}
+
+/// What a part's link weighs without an addition: its bodies' values, or the override in their place.
+fn replaced_inertial(part: &Part, to_link: &Mat) -> Option<Inertial> {
     let computed = inertial(&part.masses, to_link);
     let Some(o) = part.physical_override else { return computed };
     let com = match (o.com, computed) {

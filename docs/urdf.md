@@ -93,7 +93,13 @@ set. In a chain, each step uses the values of the joint value it follows.
   values of a component's own bodies, for a bought motor modelled as a solid block. With only `mass`,
   the centre of mass stays and the inertia is scaled. Nested components are links of their own and keep
   theirs. The root design can't take one: move those bodies into a component. Properties and the bill
-  of materials keep showing the mass worked out from the bodies.
+  of materials keep showing the mass worked out from the bodies, unless the call asks for
+  `apply_overrides: true` (`assembly.mass_properties`, `component.properties`,
+  `occurrence.properties`, `assembly.bom` with `mass`, `motion.simulate`), which counts the saved
+  values at every placement. `mode: "add"` saves values that come on top of the bodies' instead;
+  an exported robot adds its mass to the link's, by the parallel-axis rule. `source` (catalogue, weighed, computed) and
+  `reference` record where the values come from, and `fit_density` / `fit_material` work out the
+  density one material would need to weigh `mass`.
 - **Open surfaces** are drawn but add no mass or collision, with a warning naming them.
 - **A link with no mass** (only surfaces, no bodies, or a chain's in-between link) gets a token
   mass of 1e-6 kg and inertia of 1e-12 kg m², because Gazebo drops massless links and breaks

@@ -858,6 +858,7 @@ fn same_eval_component(a: &crate::Component, b: &crate::Component) -> bool {
         name_split: _,
         history_hidden: _,
         physical_override: _,
+        physical_note: _,
     } = a;
     *id == b.id && *name == b.name && *parent == b.parent
 }

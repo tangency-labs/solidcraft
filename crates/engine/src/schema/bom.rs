@@ -394,6 +394,13 @@ pub struct BomParams {
     /// Measure each part: `mass_g` on its row, and `total_mass_g` (default false).
     #[serde(default, deserialize_with = "mass")]
     pub mass: Option<bool>,
+    /// With `mass`: weigh a component that has mass values saved with
+    /// `component.physical_override` by them (replacing, or added to, those worked out from its
+    /// own bodies), and add `mass_source` and `mass_reference` to the rows (and columns to a CSV)
+    /// where they are saved. Also gives `mass_complete: false` with `incomplete_mass_bodies` when
+    /// a body adds 0 kg or uses the default material. Default false: the bodies' mass alone.
+    #[serde(default, deserialize_with = "apply_overrides")]
+    pub apply_overrides: Option<bool>,
     /// Also write the bill of materials to this `.csv` or `.json` file (children as items 1.1,
     /// 1.2…).
     #[serde(default)]
@@ -447,6 +454,10 @@ fn group_children<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Er
 
 fn mass<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     flag(d, "mass")
+}
+
+fn apply_overrides<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    flag(d, "apply_overrides")
 }
 
 fn show_purchased_contents<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
@@ -524,6 +535,14 @@ pub struct Bom {
     /// With `mass`: what the assembly weighs, in grams; null when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_mass_g: Option<Option<f64>>,
+    /// With `mass` and `apply_overrides`, present (false) only when a body in the listed assembly
+    /// adds 0 kg (open, with no replacing mass override) or uses the default material;
+    /// `incomplete_mass_bodies` lists them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mass_complete: Option<bool>,
+    /// The bodies behind `mass_complete: false`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_mass_bodies: Vec<super::mass_properties::IncompleteMassBody>,
     /// Whether the view's item numbers are saved.
     pub numbered: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -563,6 +582,13 @@ pub struct BomRow {
     /// With `mass`: what one of the row's parts weighs, in grams; null when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mass_g: Option<Option<f64>>,
+    /// With `apply_overrides`: where the mass saved for the row's component comes from
+    /// (`catalogue`, `weighed` or `computed`), when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mass_source: Option<String>,
+    /// With `apply_overrides`: the reference text saved with that mass, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mass_reference: Option<String>,
     /// When its definitions have a `bom_quantity`: what its placements add up to; null with
     /// `quantity_unknown`.
     #[serde(skip_serializing_if = "Option::is_none")]

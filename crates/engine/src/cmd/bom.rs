@@ -11,7 +11,7 @@
 //! them (bill of materials types, folding, materials, mass, item numbers) are
 //! `solidcraft_doc::bom`'s.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 use solidcraft_doc::bom::{self, Bom, Group, ItemNumbers, MAX_ITEM, Mass, Numbering, Order, Quantity, Request, Row, Tree, Uncounted, View};
@@ -26,6 +26,7 @@ use crate::schema::bom::{
     BomParams, ComponentMetadataParams, ComponentMetadataResult, ComponentMetadataSetParams, ComponentMetadataSetResult, OccurrenceBomTypeParams,
     OccurrenceBomTypeResult,
 };
+use crate::schema::mass_properties::IncompleteMassBody;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -111,7 +112,12 @@ pub static COMMANDS: &[CommandSpec] = &[
          what the assembly weighs, measured from the design rather than added up from rows; null when unknown), numbered \
          (the view's item numbers are saved: assembly.bom.renumber). In a numbered view each level is listed by item number \
          and a row says provisional (its number not saved yet: a row added since shows the next number at its level, saved \
-         by the next change), locked and duplicate when true",
+         by the next change), locked and duplicate when true. apply_overrides?: true (with mass; default false: the bodies' \
+         mass alone, as before): a part with mass values saved by component.physical_override weighs by them (replace: they \
+         stand for its own bodies; add: they come on top), rows show mass_source and mass_reference where the part has them \
+         (the CSV gains those two columns after mass_g), and mass_complete: false with incomplete_mass_bodies: [{component, \
+         body, reason}] appear, only then, when an open body without a replacing override adds 0 kg or a body uses the default \
+         material",
         ),
     CommandSpec::new("assembly.bom.renumber", "Renumber Items", renumber).icon("bom").params(
         "component?, levels?, group_by?, group_children?, show_purchased_contents?, show_suppressed_parts?: the view, as assembly.bom takes them; \
@@ -410,19 +416,39 @@ fn grams(mass: Mass) -> Value {
 /// by the rows under it (items 1, 1.1, 1.1.1), as the CSV lists them: nested, 64 levels would be
 /// two containers a level, deeper than JSON readers take (serde_json stops at 128). Otherwise a
 /// row's children (a folded part's contents, one level) are listed in it.
-fn rows_json(list: &Bom, view: View, mass: bool) -> Vec<Value> {
+fn rows_json(list: &Bom, view: View, mass: bool, notes: Option<&MassNotes>) -> Vec<Value> {
     if view == View::AllLevels {
-        list.rows_deep().iter().map(|(item, row)| row_json(row, item, mass, list.numbered, false)).collect()
+        list.rows_deep().iter().map(|(item, row)| row_json(row, item, mass, list.numbered, false, notes)).collect()
     } else {
-        list.rows.iter().map(|row| row_json(row, &[row.item], mass, list.numbered, true)).collect()
+        list.rows.iter().map(|row| row_json(row, &[row.item], mass, list.numbered, true, notes)).collect()
     }
+}
+
+/// Where the mass saved for a component comes from, and its reference text, by component id: the
+/// components that have mass values and say either (`assembly.bom` with `apply_overrides`).
+type MassNotes = HashMap<u64, (Option<String>, Option<String>)>;
+
+fn mass_notes(doc: &solidcraft_doc::Document) -> MassNotes {
+    doc.components
+        .iter()
+        .filter(|c| c.mass_values().is_some())
+        .filter_map(|c| {
+            let (source, reference) = c.mass_provenance();
+            (source.is_some() || reference.is_some()).then(|| (c.id, (source.map(|s| s.as_str().to_string()), reference.map(str::to_string))))
+        })
+        .collect()
+}
+
+/// What a row says of where its mass comes from: its first component that has something saved.
+fn row_note<'a>(row: &Row, notes: &'a MassNotes) -> Option<&'a (Option<String>, Option<String>)> {
+    row.components.iter().find_map(|c| notes.get(c))
 }
 
 /// One row, `item` its item numbers from the top (`[2, 1]` reads 2.1), with its children in it when
 /// `nested`. A row listed under another reads its item as "2.1" and gives `each`, and leaves out
 /// its components and properties (the output #1888 set). Its numbering flags are given when true;
 /// provisional only in a `numbered` view (in one never numbered every number is).
-fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -> Value {
+fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool, notes: Option<&MassNotes>) -> Value {
     let mut v = json!({"part_number": row.part_number, "description": row.description, "revision": row.revision,
         "bom_type": row.bom_type.as_str(), "count": row.count, "definition": row.names.join("; "), "material": row.materials.join("; "),
         "finish": row.finish});
@@ -436,6 +462,14 @@ fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -
     }
     if mass {
         v["mass_g"] = grams(row.mass);
+        if let Some((source, reference)) = notes.and_then(|n| row_note(row, n)) {
+            if let Some(source) = source {
+                v["mass_source"] = json!(source);
+            }
+            if let Some(reference) = reference {
+                v["mass_reference"] = json!(reference);
+            }
+        }
     }
     match row.quantity {
         Quantity::Count => {}
@@ -467,7 +501,7 @@ fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -
                 if let Some(last) = under.last_mut() {
                     *last = c.item;
                 }
-                row_json(c, &under, mass, numbered, true)
+                row_json(c, &under, mass, numbered, true, notes)
             })
             .collect();
     }
@@ -478,12 +512,19 @@ fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -
 /// would run as a formula written as text; each row followed by the rows listed under it. A column
 /// added later goes at the end, so the others keep their places. With `mass`, `mass_g` ends each
 /// row: the row's mass in grams in the text JSON writes, empty where JSON has null.
-fn csv(list: &Bom, mass: bool) -> String {
+fn csv(list: &Bom, mass: bool, notes: Option<&MassNotes>) -> String {
     let quote = solidcraft_doc::csv::quoted;
     let mut out = ["item", "part_number", "description", "revision", "count", "definition", "material", "quantity", "finish"].map(quote).join(",");
     if mass {
         out.push(',');
         out.push_str(&quote("mass_g"));
+        // With `apply_overrides` (the notes are given), two columns after the mass.
+        if notes.is_some() {
+            out.push(',');
+            out.push_str(&quote("mass_source"));
+            out.push(',');
+            out.push_str(&quote("mass_reference"));
+        }
     }
     out.push('\n');
     for (item, r) in list.rows_deep() {
@@ -503,6 +544,14 @@ fn csv(list: &Bom, mass: bool) -> String {
             };
             out.push(',');
             out.push_str(&quote(&text));
+            if let Some(notes) = notes {
+                let (source, reference) = row_note(r, notes)
+                    .map_or((String::new(), String::new()), |(s, t)| (s.clone().unwrap_or_default(), t.clone().unwrap_or_default()));
+                out.push(',');
+                out.push_str(&quote(&source));
+                out.push(',');
+                out.push_str(&quote(&reference));
+            }
         }
         out.push('\n');
     }
@@ -512,9 +561,13 @@ fn csv(list: &Bom, mass: bool) -> String {
 fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.bom";
     let request = request(s, p, cmd)?;
+    let apply = crate::params::apply_overrides(cmd, p)?;
     let state = s.model.state();
-    let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
-    let rows = rows_json(&list, request.view, request.mass);
+    let list = bom::list(&mut Tree::new(&s.doc, &state).with_overrides(apply), &request).map_err(|e| bad(cmd, e.to_string()))?;
+    // Only a list that weighs and applies the saved masses says where they come from.
+    let notes = (apply && request.mass).then(|| mass_notes(&s.doc));
+    let gaps = if apply && request.mass { mass_gaps(s, &request, &state, cmd)? } else { Vec::new() };
+    let rows = rows_json(&list, request.view, request.mass, notes.as_ref());
     let mut out = Map::new();
     out.insert("component".into(), json!(request.source));
     out.insert("levels".into(), json!(request.view.as_str()));
@@ -531,11 +584,15 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
             None => return Err(bad(cmd, "`path` must end in .csv or .json, or give `format`")),
         };
         let text = match format.as_str() {
-            "csv" => csv(&list, request.mass),
+            "csv" => csv(&list, request.mass, notes.as_ref()),
             "json" => {
                 let mut file = json!({"rows": rows, "total_occurrences": list.total.occurrences});
                 if request.mass {
                     file["total_mass_g"] = grams(list.total.mass);
+                }
+                if !gaps.is_empty() {
+                    file["mass_complete"] = json!(false);
+                    file["incomplete_mass_bodies"] = json!(gaps);
                 }
                 serde_json::to_string_pretty(&file).map_err(|e| bad(cmd, e.to_string()))?
             }
@@ -550,8 +607,32 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     if request.mass {
         out.insert("total_mass_g".into(), grams(list.total.mass));
     }
+    if !gaps.is_empty() {
+        out.insert("mass_complete".into(), json!(false));
+        out.insert("incomplete_mass_bodies".into(), json!(gaps));
+    }
     out.insert("numbered".into(), json!(list.numbered));
     Ok(Value::Object(out))
+}
+
+/// The bodies in the assembly a list weighs that its total cannot weigh properly: an open body
+/// without a replacing mass override, which adds 0 kg, and a body of the default material. The
+/// assembly is the listed component and what is placed in it, but for a reference placement
+/// and what is inside it, which count nowhere.
+fn mass_gaps(s: &Session, request: &Request, state: &solidcraft_doc::ModelState, cmd: &str) -> Result<Vec<IncompleteMassBody>> {
+    let reference: HashSet<u64> =
+        s.doc.occurrences.iter().zip(s.doc.occurrence_bom_types()).filter(|(_, t)| *t == BomType::Reference).map(|(o, _)| o.id).collect();
+    let placements = s.doc.placements_below(request.source, &[], solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))?;
+    let counted: HashSet<u64> = placements.iter().filter(|(_, path, _)| !path.iter().any(|id| reference.contains(id))).map(|(c, _, _)| *c).collect();
+    Ok(s.doc
+        .mass_gaps(state, |component| counted.contains(&component))
+        .into_iter()
+        .map(|gap| IncompleteMassBody {
+            component: gap.component,
+            body: gap.body,
+            reason: super::mass_properties::gap_reason(gap.reason).to_string(),
+        })
+        .collect())
 }
 
 /// A whole number from 1 to [`MAX_ITEM`] (`default` when not given).
@@ -600,7 +681,7 @@ fn renumbered(s: &mut Session, p: &Value, how: Numbering, cmd: &str) -> Result<(
     }
     let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
     let reply = json!({"component": request.source, "levels": request.view.as_str(), "numbered": list.numbered,
-        "rows": rows_json(&list, request.view, false), "total_occurrences": list.total.occurrences});
+        "rows": rows_json(&list, request.view, false, None), "total_occurrences": list.total.occurrences});
     Ok((reply, list))
 }
 

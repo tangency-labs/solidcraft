@@ -110,6 +110,24 @@ fn matrix_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ExprMatrixParam>
     Ok(Some(ExprMatrixParam(value)))
 }
 
+/// What `catalogue_mass_kg` says when it is not a usable mass.
+pub(crate) const CATALOGUE_MASS_MESSAGE: &str =
+    "`catalogue_mass_kg` must be a mass in kg above 0 and below 1e9 (a supplier's published mass for the part)";
+
+/// `catalogue_mass_kg`: a usable mass in kg, `null` as left out, with the handler's message for
+/// anything else.
+fn catalogue_mass_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Number(n) => n
+            .as_f64()
+            .filter(|mass| mass.is_finite() && *mass > 0.0 && *mass < 1e9)
+            .map(Some)
+            .ok_or_else(|| D::Error::custom(whole(CATALOGUE_MASS_MESSAGE))),
+        _ => Err(D::Error::custom(whole(CATALOGUE_MASS_MESSAGE))),
+    }
+}
+
 /// What `envelope` says when it is not `"box"`, as `insert_step` has it.
 pub(crate) const ENVELOPE_MESSAGE: &str = "`envelope` must be \"box\" (a box around the import, kept in its component and hidden) or null (none)";
 
@@ -221,6 +239,16 @@ pub struct InsertStepKeys {
     #[serde(default, deserialize_with = "overwrite_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub overwrite: Option<bool>,
+    /// The part's catalogue mass in kg (a supplier's published value): the import's component gets
+    /// a mass override that replaces its bodies' mass (`component.physical_override`, source
+    /// `catalogue`), which `apply_overrides` on `assembly.mass_properties`, `component.properties`,
+    /// `occurrence.properties`, `assembly.bom` and `motion.simulate` then counts. Above 0 and below
+    /// 1e9. Default: none (the mass is worked out from the bodies). It is a part's mass: an
+    /// assembly import whose bodies sit in sub-components is refused (insert it with `flatten`, or
+    /// set masses per part with `component.physical_override`).
+    #[serde(default, deserialize_with = "catalogue_mass_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<f64>")]
+    pub catalogue_mass_kg: Option<f64>,
 }
 
 /// Leaves out the keys the handler does not read for this call, in the order it looks at them.
@@ -247,6 +275,7 @@ fn leave_unread(value: &mut Value) {
             "split_to_files",
             "split_folder",
             "overwrite",
+            "catalogue_mass_kg",
         ] {
             keys.remove(key);
         }
@@ -375,6 +404,9 @@ pub struct StepInserted {
     /// With `envelope`: the envelope body's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<String>,
+    /// With `catalogue_mass_kg`: the mass saved on the new component, in kg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogue_mass_kg: Option<f64>,
     /// While the profiler records: the import's share of what it recorded, as `diagnostics.profile`
     /// reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

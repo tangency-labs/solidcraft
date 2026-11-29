@@ -42,6 +42,11 @@ pub struct SimulateParams {
     pub summary_only: Option<bool>,
     /// Also write the whole result, samples included, to this JSON file.
     pub output_path: Option<String>,
+    /// Use the mass values saved with `component.physical_override` (replacing or added to those
+    /// worked out from a component's bodies, with their centre of mass and inertia when given),
+    /// as `assembly.mass_properties` does. Default false: every body at its material's density.
+    #[serde(default)]
+    pub apply_overrides: Option<bool>,
 }
 
 /// A fixed-step integrator's name.
@@ -355,6 +360,12 @@ pub struct SimulateResult {
     pub redundant_equations: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// With `apply_overrides`, present (false) only when a body adds 0 kg or uses the default
+    /// material; `incomplete_mass_bodies` lists them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_mass_bodies: Vec<super::mass_properties::IncompleteMassBody>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
     /// Peaks and RMS values (with drives, forces, `include_reactions` or `summary_only`).

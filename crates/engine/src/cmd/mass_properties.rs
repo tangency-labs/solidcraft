@@ -28,13 +28,17 @@ use serde_json::Value;
 use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, JointKind, MAX_JOINTS};
 use solidcraft_doc::{
-    Document, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat, ModelState, Occurrence, WorldNames, apply_point, mat_inverse, mat_mul,
+    Component, Document, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, MassGapReason, Mat, ModelState, Occurrence, OverrideMode, PhysicalOverride,
+    WorldNames, apply_point, mat_inverse, mat_mul,
 };
 use solidcraft_geom::inertia::{self, Tensor3};
 
 use super::CommandSpec;
 use crate::params::bad;
-use crate::schema::mass_properties::{AssemblyMassParams, AssemblyMassResult, BodyMassEntry, MassFrame, OccurrenceMass, RigidGroupMass, RigidMass};
+use crate::schema::mass_properties::{
+    AssemblyMassParams, AssemblyMassResult, BodyMassEntry, IncompleteMassBody, MassFrame, MassOverrideApplied, OccurrenceMass, RigidGroupMass,
+    RigidMass,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -49,15 +53,22 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
     .params(
         "every_placement?: bool (default false: an occurrence inside a subassembly placed more than once is listed at the \
          subassembly's first placement only, with a warning; true: at each of its placements, by its path, in the \
-         groups as at the first; refused for a design of 100000 placements or more) → occurrences: \
+         groups as at the first; refused for a design of 100000 placements or more); apply_overrides?: bool (default false: the \
+         bodies' mass alone, as before; true: a component with mass values saved by component.physical_override (replace: they \
+         stand for its own bodies; add: they come on top) counts by them at every depth, with its centre of mass and inertia when \
+         given) → occurrences: \
          [{occurrence (0: the design's own bodies), name, component, path, group, fixed, frame \
-         {origin, x, y, z}, bodies: [{name, material, density_g_cm3, closed, volume_mm3, mass_kg}], open_bodies_skipped, mass}], \
+         {origin, x, y, z}, bodies: [{name, material, density_g_cm3, closed, volume_mm3, mass_kg}], open_bodies_skipped, mass, \
+         mass_override? (with apply_overrides: {mode, source?, reference?})}], \
          groups: [{group, occurrences, fixed, frame_occurrence, frame, mass}] (occurrences an unsuppressed rigid joint ties \
          together, and a nested occurrence no joint places with its parent; fixed: holds the design or a grounded occurrence), \
-         warnings. mass: {mass_kg, center_of_mass_mm (world), center_of_mass_local_mm, inertia_world_kg_mm2, \
-         inertia_local_kg_mm2 (about the centre of mass, in world and frame axes; null when a closed body's mesh does not close, \
-         then partial_inertia_world_kg_mm2 and partial_inertia_local_kg_mm2 hold the tensor of the other bodies about the same \
-         centre, and the occurrence or group lists inertia_omitted_bodies)} or null when massless. Read-only; pending \
+         warnings, mass_complete?: false and incomplete_mass_bodies?: [{component, body, reason}] (with apply_overrides, only when an \
+         open body without a replacing override adds 0 kg or a body is made of the default material). mass: {mass_kg, \
+         center_of_mass_mm (world), center_of_mass_local_mm, inertia_world_kg_mm2, \
+         inertia_local_kg_mm2 (about the centre of mass, in world and frame axes; null when a closed body's mesh does not close \
+         and no replacing override gives the inertia, then the occurrence or group lists inertia_omitted_bodies and, unless a \
+         saved mass of it leaves its inertia unknown, partial_inertia_world_kg_mm2 and partial_inertia_local_kg_mm2 hold the \
+         tensor of the other bodies about the same centre)} or null when massless. Read-only; pending \
          moves count; each body at its material's density (the default material's when none is assigned)",
     )];
 
@@ -206,16 +217,40 @@ fn out_of_range() -> EngineError {
     bad(CMD, "mass properties exceed supported numeric range")
 }
 
+/// What a mass report may do beyond weighing the bodies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MassOptions {
+    /// Count a component with saved mass values (`component.physical_override`) by them, and
+    /// list the bodies a total cannot weigh. Off: the bodies' mass alone, as every reply before.
+    pub apply_overrides: bool,
+    /// List an occurrence inside a subassembly placed more than once at each of its placements
+    /// (`every_placement`), not at the first one only.
+    pub every_placement: bool,
+}
+
+/// How a [`MassGapReason`] reads in a reply.
+pub(crate) fn gap_reason(reason: MassGapReason) -> &'static str {
+    match reason {
+        MassGapReason::Open => "open body: adds 0 kg",
+        MassGapReason::DefaultMaterial => "default material: its density is a placeholder",
+    }
+}
+
 impl Session {
     /// Mass, centre of mass and inertia of every occurrence and rigid group of the design, as
     /// `assembly.mass_properties` returns them (kg, mm, kg·mm²), pending moves included.
     pub fn mass_properties(&self) -> Result<AssemblyMassResult> {
-        self.mass_properties_listing(false)
+        self.mass_properties_with(MassOptions::default())
     }
 
     /// [`Self::mass_properties`]. With `every_placement`, an occurrence inside a subassembly
     /// placed more than once is listed at each of its placements, not at the first one only.
     pub fn mass_properties_listing(&self, every_placement: bool) -> Result<AssemblyMassResult> {
+        self.mass_properties_with(MassOptions { every_placement, ..MassOptions::default() })
+    }
+
+    /// [`Self::mass_properties`] with `options`.
+    pub fn mass_properties_with(&self, options: MassOptions) -> Result<AssemblyMassResult> {
         let mut doc = self.doc.active_assembly().into_owned();
         for occurrence in &mut doc.occurrences {
             if let Some(transform) = self.pending_moves.get(&occurrence.id) {
@@ -223,8 +258,48 @@ impl Session {
             }
         }
         let state = self.model.state();
-        assembly(&doc, &state, every_placement)
+        assembly_with(&doc, &state, options)
     }
+}
+
+/// What mass values saved for a component make of the mass its own bodies give, in the world
+/// frame `world` (kg, mm, kg·mm²). Replace: the saved mass at the saved centre (else the bodies',
+/// else the component's origin), with the saved inertia (kg m², along the component's axes) or the
+/// bodies' scaled to the saved mass; unknown when it has neither. Add: the saved mass as one more
+/// body, a point mass unless it has an inertia, centred as above. `None` when a value is not finite.
+/// `mass_scale` is the mass unit asked for in kg (1 for kg and kg·mm², 1000 for the g and g·mm² of
+/// `component.properties`); `computed` is in that unit too.
+pub(super) fn overridden(o: &PhysicalOverride, mode: OverrideMode, computed: Option<MassBody>, world: &Mat, mass_scale: f64) -> Option<MassBody> {
+    let center = match (o.com, computed) {
+        (Some([x, y, z]), _) => apply_point(world, Vec3::new(x, y, z)),
+        (None, Some(c)) => c.center,
+        (None, None) => apply_point(world, Vec3::ZERO),
+    };
+    let mass = o.mass * mass_scale;
+    // kg m² to kg mm² (and g mm²), from the component's axes to the world's (a scaled frame has
+    // no tensor).
+    let given: Option<Tensor3> = o.inertia.and_then(|[xx, yy, zz, xy, xz, yz]| {
+        let local = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]].map(|row| row.map(|x| x * 1e6 * mass_scale));
+        rotation(world).map(|r| inertia::transformed(&local, &r))
+    });
+    let out = match mode {
+        OverrideMode::Replace => {
+            let spread = match (o.inertia, computed) {
+                (Some(_), _) => given,
+                (None, Some(c)) if c.mass > 0.0 => c.inertia.map(|i| i.map(|row| row.map(|x| x * mass / c.mass))),
+                (None, _) => None,
+            };
+            MassBody { mass, center, inertia: spread }
+        }
+        OverrideMode::Add => {
+            let added = MassBody { mass, center, inertia: if o.inertia.is_some() { given } else { Some([[0.0; 3]; 3]) } };
+            match computed {
+                Some(c) => MassBody::combine(&[c, added])?,
+                None => added,
+            }
+        }
+    };
+    out.is_finite().then_some(out)
 }
 
 /// A body measured once: closed, and if so its volume (mm³), centre (mm) and spread, all in its
@@ -262,6 +337,14 @@ fn all_placements(doc: &Document) -> Result<Vec<(u64, Vec<u64>, Mat)>> {
 
 /// [`Session::mass_properties_listing`] of a document and its evaluated state.
 pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Result<AssemblyMassResult> {
+    assembly_with(doc, state, MassOptions { every_placement, ..MassOptions::default() })
+}
+
+/// [`assembly`] with `options`. A component's saved mass values apply at every placement of it,
+/// whatever its depth in the assembly: each occurrence is weighed by its own component, so a
+/// linked part's override counts in every subassembly that places it.
+pub fn assembly_with(doc: &Document, state: &ModelState, options: MassOptions) -> Result<AssemblyMassResult> {
+    let every_placement = options.every_placement;
     if doc.occurrences.len() >= MAX_PLACEMENTS {
         return Err(bad(CMD, format!("assembly exceeds {MAX_PLACEMENTS} occurrences")));
     }
@@ -490,6 +573,9 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
         );
     }
 
+    // Only a call that applies overrides looks at the components' saved mass values.
+    let component_by_id: HashMap<u64, &Component> =
+        if options.apply_overrides { doc.components.iter().map(|c| (c.id, c)).collect() } else { HashMap::new() };
     let mut occurrences = Vec::with_capacity(ids.len());
     let mut totals: Vec<Option<MassBody>> = Vec::with_capacity(ids.len());
     // Per occurrence, its bodies whose inertia is known taken as one (all of them when none is
@@ -507,6 +593,11 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
         if world.iter().flatten().any(|x| !x.is_finite()) {
             return Err(out_of_range());
         }
+        let record = component_by_id.get(&component).copied();
+        let values = record.and_then(Component::mass_values);
+        // Values that replace the bodies' mass make what the bodies lack (an open body, an
+        // unknown inertia) beside the point.
+        let replaced = matches!(values, Some((_, OverrideMode::Replace)));
         let (mut bodies, mut parts, mut skipped) = (Vec::new(), Vec::new(), 0);
         // Closed bodies whose inertia is unknown (they still count in the mass and the centre).
         let mut omitted: Vec<String> = Vec::new();
@@ -532,7 +623,9 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
                 if !(part.is_finite() && volume.is_finite()) {
                     return Err(out_of_range());
                 }
-                if inertia.is_none() {
+                // Only a saved inertia makes the bodies' unknown one beside the point: the body is
+                // then neither warned about nor omitted.
+                if inertia.is_none() && !(replaced && values.is_some_and(|(o, _)| o.inertia.is_some())) {
                     omitted.push(entry.name.clone());
                     if let Some(err) = &s.inertia_error {
                         warnings.push(format!("body `{}`: could not compute inertia ({err})", entry.name));
@@ -545,7 +638,9 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
                 entry.mass_kg = Some(mass);
             } else {
                 skipped += 1;
-                if let Some(err) = &s.measure_error {
+                if replaced {
+                    // Its component's saved mass stands for it.
+                } else if let Some(err) = &s.measure_error {
                     warnings.push(format!("body `{}` could not be measured ({err}): it adds no mass", entry.name));
                 } else {
                     warnings.push(format!("body `{}` is not a closed solid: it adds no mass", entry.name));
@@ -553,17 +648,34 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
             }
             bodies.push(entry);
         }
-        let total = MassBody::combine(&parts);
-        if total.is_none() && parts.iter().map(|p| p.mass).sum::<f64>() > 0.0 {
+        let computed = MassBody::combine(&parts);
+        if computed.is_none() && parts.iter().map(|p| p.mass).sum::<f64>() > 0.0 {
             return Err(out_of_range());
         }
+        let (total, mass_override) = match values {
+            Some((o, mode)) => {
+                let total = overridden(&o, mode, computed, &world, 1.0).ok_or_else(out_of_range)?;
+                let (source, reference) = record.map_or((None, None), Component::mass_provenance);
+                let applied = MassOverrideApplied {
+                    mode: mode.as_str().to_string(),
+                    source: source.map(|s| s.as_str().to_string()),
+                    reference: reference.map(str::to_string),
+                };
+                (Some(total), Some(applied))
+            }
+            None => (computed, None),
+        };
         if total.is_some() && rotation(&world).is_none() {
             warnings.push(format!("`{name}` is scaled: its inertia in its own axes is left out"));
         }
         // The bodies whose inertia is known, as one body (its tensor about its own centre), and
-        // their tensor about the whole occurrence's centre of mass: the `partial_inertia`.
-        let known: Vec<MassBody> = if omitted.is_empty() { Vec::new() } else { parts.iter().filter(|p| p.inertia.is_some()).copied().collect() };
-        let partial = total.filter(|_| !omitted.is_empty()).and_then(|t| known_inertia_about(&known, t.center));
+        // their tensor about the whole occurrence's centre of mass: the `partial_inertia`. Saved
+        // mass values that leave the inertia unknown (a replacing mass without an inertia, or an
+        // addition) are not the bodies' own terms, so no tensor of its bodies completes the total:
+        // such an occurrence has no partial tensor.
+        let known: Vec<MassBody> =
+            if omitted.is_empty() || values.is_some() { Vec::new() } else { parts.iter().filter(|p| p.inertia.is_some()).copied().collect() };
+        let partial = total.filter(|_| !omitted.is_empty() && values.is_none()).and_then(|t| known_inertia_about(&known, t.center));
         known_totals.push(if omitted.is_empty() { total } else { MassBody::combine(&known) });
         totals.push(total);
         occurrences.push(OccurrenceMass {
@@ -578,8 +690,22 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
             open_bodies_skipped: skipped,
             inertia_omitted_bodies: omitted,
             mass: total.map(|t| rigid_mass(&t, &world, partial)),
+            mass_override,
         });
     }
+
+    // What a total leaves out or guesses, only for a call that asked to apply overrides: the
+    // reply of a design that is complete, or of a call that did not ask, gains no key.
+    let mut incomplete_mass_bodies = Vec::new();
+    if options.apply_overrides {
+        let listed: HashSet<u64> = occurrences.iter().map(|o| o.component).collect();
+        incomplete_mass_bodies = doc
+            .mass_gaps(state, |c| listed.contains(&c))
+            .into_iter()
+            .map(|g| IncompleteMassBody { component: g.component, body: g.body, reason: gap_reason(g.reason).to_string() })
+            .collect();
+    }
+    let mass_complete = (!incomplete_mass_bodies.is_empty()).then_some(false);
 
     // Groups in order of their lowest occurrence id (their union-find root).
     let mut by_root: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -605,7 +731,10 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
         // group's centre of mass, is the partial inertia.
         let omitted: Vec<String> =
             members.iter().filter_map(|&m| occurrences.get(m)).flat_map(|o| o.inertia_omitted_bodies.iter().cloned()).collect();
-        let partial = total.filter(|_| !omitted.is_empty()).and_then(|t| {
+        // Nor has a group holding an occurrence whose saved mass values leave its inertia unknown.
+        let completable =
+            members.iter().filter_map(|&m| occurrences.get(m)).all(|o| o.mass_override.is_none() || o.inertia_omitted_bodies.is_empty());
+        let partial = total.filter(|_| !omitted.is_empty() && completable).and_then(|t| {
             let known: Vec<MassBody> = members.iter().filter_map(|&m| known_totals.get(m).copied().flatten()).collect();
             known_inertia_about(&known, t.center)
         });
@@ -619,18 +748,19 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
             inertia_omitted_bodies: omitted,
         });
     }
-    Ok(AssemblyMassResult { occurrences, groups: out_groups, warnings, param_warnings: Vec::new() })
+    Ok(AssemblyMassResult { occurrences, groups: out_groups, warnings, mass_complete, incomplete_mass_bodies, param_warnings: Vec::new() })
 }
 
-/// `assembly.mass_properties`: reads `every_placement` and replies with what
-/// `Session::mass_properties_listing` works out.
+/// `assembly.mass_properties`: reads `every_placement` and `apply_overrides` and replies with what
+/// `Session::mass_properties_with` works out.
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let every_placement = match p.get("every_placement") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(every)) => *every,
         Some(_) => return Err(bad(CMD, "`every_placement` must be true or false")),
     };
-    let r = s.mass_properties_listing(every_placement)?;
+    let apply_overrides = crate::params::apply_overrides(CMD, p)?;
+    let r = s.mass_properties_with(MassOptions { apply_overrides, every_placement })?;
     serde_json::to_value(r).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -638,3 +768,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 #[path = "mass_properties_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
+
+#[cfg(test)]
+#[path = "mass_override_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod override_tests;

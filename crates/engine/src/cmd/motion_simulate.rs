@@ -21,8 +21,9 @@ use solidcraft_dynamics as dyn_;
 use solidcraft_dynamics::{Body, Coord, Link, Marker, Mat3, Model, Quat, STANDARD_GRAVITY, Settings, Stop};
 
 use super::CommandSpec;
-use super::mass_properties::assembly;
+use super::mass_properties::{MassOptions, assembly_with};
 use crate::params::bad;
+use crate::schema::mass_properties::IncompleteMassBody;
 use crate::schema::motion_simulate::{
     GroupPose, IntegratorParam, JointValues, SimulateParams, SimulateResult, SimulatedGroup, SimulationEnergy, SimulationSample,
 };
@@ -61,7 +62,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          use_joint_dynamics?: bool (default false: apply the damping of joint.dynamics; its friction is not simulated); \
          include_reactions?: bool (default false: per sample reactions: [{joint, force: [N], torque: [N·m]}], what the joint puts on its B side, world, about the joint frame's origin; the torque leaves out what drives, motors and joint springs apply about the joint's free axis); \
          summary_only?: bool (default false: no samples, only the summary); \
-         output_path?: file path (also writes the whole result, samples included, as JSON; the files an agent may write only) \
+         output_path?: file path (also writes the whole result, samples included, as JSON; the files an agent may write only); \
+         apply_overrides?: bool (default false: every body at its material's density; true: a component with mass values saved by component.physical_override counts by them, replace or add, with its centre of mass and inertia when given, as assembly.mass_properties applies them; mass_complete: false and incomplete_mass_bodies: [{component, body, reason}] then appear when a body adds 0 kg or uses the default material) \
          → groups: [{group, occurrences, mass_kg}] (the moving rigid groups, as \
          assembly.mass_properties finds them), joints: [ids] and links: [indices] simulated, samples: [{time, groups: [{group, \
          origin, x, y, z}] (each moving group's frame, world mm), joints: [{joint, values, at_stop?}] (deg and mm; at_stop: which of the \
@@ -118,14 +120,24 @@ pub(crate) struct Mapping {
     names: BTreeMap<u64, String>,
     /// The simulated joints' `joint.dynamics`, by id and value index.
     dynamics: BTreeMap<u64, Vec<Option<JointDynamics>>>,
+    /// The bodies the masses leave out or guess (only with `apply_overrides`).
+    incomplete: Vec<IncompleteMassBody>,
 }
 
 fn arr(v: [f64; 3]) -> Vec3 {
     Vec3::new(v[0], v[1], v[2])
 }
 
-/// The design (pending moves applied) as a dynamics model with the given gravity (mm/s²).
+/// The design (pending moves applied) as a dynamics model with the given gravity (mm/s²), every
+/// body weighed as its bodies are (no saved mass values).
+#[cfg(test)]
 pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
+    model_of_with(s, gravity, MassOptions::default())
+}
+
+/// [`model_of`] with the mass options `assembly.mass_properties` takes: with `apply_overrides`
+/// each body is the mass, centre of mass and inertia a component's saved mass values give.
+pub(crate) fn model_of_with(s: &Session, gravity: Vec3, options: MassOptions) -> Result<(Model, Mapping)> {
     let mut doc = s.doc.active_assembly().into_owned();
     for occurrence in &mut doc.occurrences {
         if let Some(transform) = s.pending_moves.get(&occurrence.id) {
@@ -133,7 +145,7 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         }
     }
     let state = s.model.state();
-    let mass = assembly(&doc, &state, false)?;
+    let mass = assembly_with(&doc, &state, options)?;
     let group_of: BTreeMap<u64, usize> = mass.occurrences.iter().map(|o| (o.occurrence, o.group)).collect();
     let mut model = Model { gravity, ..Model::default() };
     let mut map = Mapping {
@@ -147,6 +159,7 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         group_of: group_of.clone(),
         names: BTreeMap::new(),
         dynamics: BTreeMap::new(),
+        incomplete: mass.incomplete_mass_bodies.clone(),
     };
     for g in &mass.groups {
         if g.fixed {
@@ -159,6 +172,15 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         let Some(inertia) = m.inertia_local_kg_mm2 else {
             return Err(bad(CMD, format!("the rigid group of occurrences {} has no inertia (an open mesh or a scaled frame)", names())));
         };
+        if inertia.iter().flatten().all(|x| *x == 0.0) {
+            return Err(bad(
+                CMD,
+                format!(
+                    "the rigid group of occurrences {} is a point mass with no inertia (an added mass with no body to spread it): give `inertia` in component.physical_override",
+                    names()
+                ),
+            ));
+        }
         let axes = Mat3::from_cols(arr(g.frame.x), arr(g.frame.y), arr(g.frame.z));
         let orientation =
             Quat::from_mat3(&axes).ok_or_else(|| bad(CMD, format!("the rigid group of occurrences {} is not placed by a rotation", names())))?;
@@ -316,7 +338,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let summary_only = params.summary_only.unwrap_or(false);
     let reactions = params.include_reactions.unwrap_or(false);
-    let (mut model, map) = model_of(s, gravity)?;
+    let (mut model, map) =
+        model_of_with(s, gravity, MassOptions { apply_overrides: params.apply_overrides.unwrap_or(false), ..MassOptions::default() })?;
     let inputs = inputs::apply(s, &params, &map, duration, &mut model)?;
     // The samples are built when they are returned or written.
     let keep = !summary_only || output_path.is_some();
@@ -359,6 +382,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         max_constraint_error: traj.stats.max_constraint_error,
         redundant_equations: traj.stats.redundant_equations,
         warnings,
+        mass_complete: (!map.incomplete.is_empty()).then_some(false),
+        incomplete_mass_bodies: map.incomplete.clone(),
         param_warnings: Vec::new(),
         summary,
         output_path: None,

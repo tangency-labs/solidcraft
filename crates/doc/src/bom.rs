@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BomType, Component, DocError, Document, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, Result};
+use crate::{BomType, Component, DocError, Document, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, OverrideMode, Result};
 
 mod numbers;
 mod quantity;
@@ -404,6 +404,8 @@ pub struct Tree<'a> {
     /// What one placement of each definition with a quantity counts: `None` when it doesn't
     /// evaluate.
     amounts: HashMap<u64, Option<Amount>>,
+    /// Weigh a component with saved mass values by them ([`Tree::with_overrides`]).
+    overrides: bool,
 }
 
 /// One occurrence: its id, and the component it places with the type it counts as there.
@@ -439,7 +441,17 @@ impl<'a> Tree<'a> {
         let suppressing = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component).collect();
         let values = std::cell::OnceCell::new();
         let amounts = components.values().filter_map(|c| Some((c.id, quantity::amount_in(doc, &values, c.metadata.bom_quantity()?).ok()))).collect();
-        Tree { doc, children, components, bodies, suppressing, weighed: BTreeMap::new(), made_of: BTreeMap::new(), amounts }
+        Tree { doc, children, components, bodies, suppressing, weighed: BTreeMap::new(), made_of: BTreeMap::new(), amounts, overrides: false }
+    }
+
+    /// The tree weighing a component that has saved mass values (`component.physical_override`)
+    /// by them: replacing its own bodies' mass, or added to it. Without this, as in every list
+    /// made before, they are left out and the mass is the bodies'. What the tree has weighed
+    /// already is weighed again.
+    pub fn with_overrides(mut self, on: bool) -> Tree<'a> {
+        self.overrides = on;
+        self.weighed.clear();
+        self
     }
 
     /// Component `id` is a part a configuration switches off: it places nothing and has no bodies,
@@ -794,8 +806,17 @@ impl<'a> Tree<'a> {
         }
         let mut total: Weighed = Some((0.0, 0));
         if holds == Holds::Own {
-            for body in self.own_bodies(id) {
-                add(&mut total, self.measure(body));
+            // Mass values saved for the component replace its bodies' mass, or come on top of it;
+            // only a list asked to apply them looks.
+            let values = if self.overrides { self.components.get(&id).and_then(|c| c.mass_values()) } else { None };
+            if !matches!(values, Some((_, OverrideMode::Replace))) {
+                for body in self.own_bodies(id) {
+                    add(&mut total, self.measure(body));
+                }
+            }
+            if let Some((o, _)) = values {
+                // kg to g; one more thing to weigh, so a part with only its catalogue mass is weighed.
+                add(&mut total, Some((o.mass * 1000.0, 1)));
             }
         } else {
             add(&mut total, self.weigh(id, Holds::Own, depth)?);

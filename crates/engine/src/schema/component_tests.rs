@@ -45,7 +45,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<FromBodiesParams>(), &["bodies"]);
     assert_keys(input_schema_for::<ActivateParams>(), &["component", "occurrence", "path"]);
     assert_keys(input_schema_for::<ListParams>(), &["bodies", "compact"]);
-    assert_keys(input_schema_for::<PropertiesParams>(), &["about", "component", "descendants"]);
+    assert_keys(input_schema_for::<PropertiesParams>(), &["about", "apply_overrides", "component", "descendants"]);
     assert_keys(input_schema_for::<RenameParams>(), &["component", "name"]);
     assert_keys(input_schema_for::<DeleteParams>(), &["component"]);
     assert_keys(input_schema_for::<UnlockParams>(), &["component"]);
@@ -77,7 +77,7 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<DragParams>(), &["at", "continuous", "occurrence", "path", "point"]);
-    assert_keys(input_schema_for::<OccurrencePropertiesParams>(), &["about", "descendants", "occurrence", "path"]);
+    assert_keys(input_schema_for::<OccurrencePropertiesParams>(), &["about", "apply_overrides", "descendants", "occurrence", "path"]);
     assert_keys(input_schema_for::<MoveBodiesParams>(), &["bodies", "component", "component_path", "from_path"]);
     assert_keys(input_schema_for::<MoveSketchesParams>(), &["component", "sketches"]);
 }

@@ -1476,6 +1476,7 @@ fn step_and_component_link_schema_keys_and_replies() {
         input_schema_for::<InsertStepParams>(),
         &[
             "body_index",
+            "catalogue_mass_kg",
             "envelope",
             "flatten",
             "folder",

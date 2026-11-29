@@ -15,6 +15,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<InsertStepParams>(),
         &[
             "body_index",
+            "catalogue_mass_kg",
             "envelope",
             "flatten",
             "folder",
@@ -392,6 +393,22 @@ fn strict_runs_the_calls_that_work() {
     }
     let e = s.execute("file.insert_step", &json!({"path": block, "uints": 1})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("unknown key `uints`"), "{e}");
+}
+
+/// A catalogue mass is a part's: an assembly import (bodies in sub-components) is refused whole,
+/// and the same file flattened, or a single part, takes it.
+#[test]
+fn a_catalogue_mass_is_refused_for_an_assembly_import() {
+    let dir = folder("catalogue-assembly");
+    let block = block_file(&dir);
+    let frame = frame_file(&dir);
+    let mut s = Session::default();
+    let e = s.execute("file.insert_step", &json!({"path": frame, "catalogue_mass_kg": 3.0})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("catalogue_mass_kg is a part's mass"), "{e}");
+    let flat = s.execute("file.insert_step", &json!({"path": frame, "flatten": true, "catalogue_mass_kg": 3.0})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(flat["catalogue_mass_kg"], 3.0);
+    let single = s.execute("file.insert_step", &json!({"path": block, "catalogue_mass_kg": 1.0})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(single["catalogue_mass_kg"], 1.0);
 }
 
 /// A STEP file holding a unit cube written as a closed shell of five faces (the top is missing):

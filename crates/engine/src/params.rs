@@ -40,6 +40,17 @@ pub fn bool_(p: &Value, k: &str) -> Option<bool> {
     p.get(k).and_then(Value::as_bool)
 }
 
+/// `apply_overrides`: whether a mass or properties reply uses the mass values saved with
+/// `component.physical_override` (default false: the mass is the bodies'). Left out or null is
+/// false; anything but a boolean is refused.
+pub fn apply_overrides(cmd: &str, p: &Value) -> Result<bool> {
+    match p.get("apply_overrides") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad(cmd, "`apply_overrides` must be true or false")),
+    }
+}
+
 // Three kinds of value are written as two or three numbers in brackets, and each has its own
 // reader so that each can follow its own rules (#23215):
 // - a place: where something is, in mm ([`vec2`], [`vec3`], [`req_vec2`], [`req_vec3`]);

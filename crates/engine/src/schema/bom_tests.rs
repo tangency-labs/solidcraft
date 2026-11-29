@@ -13,7 +13,18 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<OccurrenceBomTypeParams>(), &["bom_type", "occurrence", "path"]);
     assert_keys(
         input_schema_for::<BomParams>(),
-        &["component", "format", "group_by", "group_children", "levels", "mass", "path", "show_purchased_contents", "show_suppressed_parts"],
+        &[
+            "apply_overrides",
+            "component",
+            "format",
+            "group_by",
+            "group_children",
+            "levels",
+            "mass",
+            "path",
+            "show_purchased_contents",
+            "show_suppressed_parts",
+        ],
     );
     assert_keys(input_schema_for::<ComponentMetadataParams>(), &["component"]);
     assert_keys(

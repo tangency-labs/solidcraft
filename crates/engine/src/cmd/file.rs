@@ -130,6 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "matrix?: [12 or 16 numbers] (where the new component's occurrence sits in the active component, after `up`: a rigid row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, as occurrence.move takes it, its translation column (entries 4, 8 and 12) numbers or length expressions: one that names a parameter is kept, and the import follows the parameter when it changes (a grounded one stays); a scale, shear or mirror is refused before the file is read); ",
             "tolerance? (see occurrence.move; envelope?: \"box\" (also add the import's envelope, a hidden box around every body it placed, in its component, as solid.bounding_solid with `component` makes it → envelope: the body; inspect.clearance and inspect.interference check it instead of the parts with `envelopes: true`)",
             "link?: bool (default true: keep a STEP source link for Update Links; false keeps an independent copy; without a disk path the web app keeps a copy); ",
+            "catalogue_mass_kg?: kg, above 0 (the part's published mass: the new component gets a mass override that replaces its bodies' mass, source catalogue, as component.physical_override saves it, which apply_overrides: true counts in assembly.mass_properties, component.properties, occurrence.properties, assembly.bom and motion.simulate; refused for an assembly import whose bodies sit in sub-components: use flatten: true, or component.physical_override per part → catalogue_mass_kg). ",
         )),
     CommandSpec::new("file.insert_mesh", "Insert Mesh", crate::checked!("file.insert_mesh", insert_mesh)).begins_edit()
         .at("SOLID", "INSERT")
@@ -843,6 +844,7 @@ fn add_read_step(
         group: folder,
         transform: None,
         envelope: None,
+        catalogue_mass_kg: None,
         profile: profiled.map(|mark| crate::schema::diagnostics::ProfileReport::new(&mark.report(), 20)),
         param_warnings: Vec::new(),
         split_root: None,
@@ -1016,6 +1018,7 @@ fn add_rebuilt(
         group: None,
         transform: None,
         envelope: None,
+        catalogue_mass_kg: None,
         profile: None,
         param_warnings: Vec::new(),
         split_root: None,
@@ -1380,6 +1383,15 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(link)) => *link,
         Some(_) => return Err(bad(cmd, "`link` must be a boolean")),
     };
+    // Read before the file is: a mass that can't be used refuses the call whole.
+    let catalogue_mass = match p.get("catalogue_mass_kg") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|m| m.is_finite() && *m > 0.0 && *m < 1e9)
+                .ok_or_else(|| bad(cmd, crate::schema::insert_step::CATALOGUE_MASS_MESSAGE))?,
+        ),
+    };
     if split {
         let folder = split_step::split_folder_of(path, &options)?;
         let overwrite = split_step::read_overwrite(p, cmd)?;
@@ -1388,6 +1400,11 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(out) => out,
             Err(e) => return Err(split_step::rollback_after(&written, e)),
         };
+        if let Some(mass) = catalogue_mass
+            && let Err(e) = set_catalogue_mass(s, &mut out, mass, cmd)
+        {
+            return Err(split_step::rollback_after(&written, e));
+        }
         if envelope {
             // Linked insert: envelope around the placed link, when the reply names a component.
             if out.get("component").and_then(Value::as_u64).is_some() {
@@ -1414,6 +1431,9 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(out);
     }
     let mut out = add_step(s, path, str_(p, "name"), &options, keep_link)?;
+    if let Some(mass) = catalogue_mass {
+        set_catalogue_mass(s, &mut out, mass, cmd)?;
+    }
     if envelope {
         out["envelope"] = json!(import_envelope(s, &out)?);
     }
@@ -1443,6 +1463,30 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         s.refresh();
     }
     Ok(out)
+}
+
+/// The catalogue mass of an inserted part (`catalogue_mass_kg`, kg): a mass override that replaces
+/// what its own bodies weigh (`component.physical_override`), saved on the import's component with
+/// the source `catalogue`, and told in the reply `out`. A replacement stands in for the component's
+/// own bodies only, so an import whose bodies sit in sub-components (an assembly), or that holds no
+/// closed body of its own, is refused.
+fn set_catalogue_mass(s: &mut Session, out: &mut Value, mass: f64, cmd: &str) -> Result<()> {
+    let component = out["component"].as_u64().ok_or_else(|| bad(cmd, "the import made no component to give a catalogue mass"))?;
+    let holds_bodies = solidcraft_io::urdf::has_mass(&s.doc, &s.model.state(), component).map_err(|e| bad(cmd, e.to_string()))?;
+    let has_subcomponents = out.get("subcomponents").and_then(Value::as_u64).is_some_and(|n| n > 0);
+    if has_subcomponents || !holds_bodies {
+        return Err(bad(
+            cmd,
+            "catalogue_mass_kg is a part's mass: this import is an assembly whose bodies sit in its sub-components; insert it with flatten: true, or set masses per part with component.physical_override",
+        ));
+    }
+    let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == component) else {
+        return Err(bad(cmd, format!("no component `{component}`")));
+    };
+    c.physical_override = Some(solidcraft_doc::PhysicalOverride { mass, com: None, inertia: None });
+    c.physical_note = Some(solidcraft_doc::PhysicalNote { addition: None, source: Some(solidcraft_doc::OverrideSource::Catalogue), reference: None });
+    out["catalogue_mass_kg"] = json!(mass);
+    Ok(())
 }
 
 /// Add the envelope of an import that answered `out`: a box around every body it placed, in its
@@ -4848,6 +4892,10 @@ mod mjcf_tests;
 #[cfg(test)]
 #[path = "urdf_tests.rs"]
 mod urdf_tests;
+
+#[cfg(test)]
+#[path = "urdf_addition_tests.rs"]
+mod urdf_addition_tests;
 
 #[cfg(test)]
 mod tests {
