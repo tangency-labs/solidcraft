@@ -3793,6 +3793,7 @@ fn plate_cut_by_cylinders(centres: &[(f64, f64)], limit: Option<usize>) -> (f64,
         offset_edges: OffsetEdges::Sharp,
         offset_faces: Vec::new(),
         offset_radius: None,
+        placement: Vec::new(),
     };
     doc.add_feature(combine, Some("Drill")).unwrap();
     let work = counted(|| model.evaluate(&doc));
