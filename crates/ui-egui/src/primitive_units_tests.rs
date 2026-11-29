@@ -46,7 +46,7 @@ fn fields(h: &Harness) -> Vec<(&'static str, String)> {
 /// ("Section size"), not the command's parameter name.
 fn assert_shown(h: &Harness, fields: &[(&str, String)]) {
     for (key, text) in fields {
-        let label = solidcraft_ui_text::tr(crate::dialogs::primitive_label(key));
+        let label = solidcraft_ui_text::tr_by_id(crate::dialogs::primitive_label(key));
         assert!(label.starts_with(char::is_uppercase) && !label.contains('_'), "the {key} row is labelled {label:?}");
         let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
         assert!(
@@ -640,7 +640,7 @@ fn editing_a_coil_can_replace_a_deleted_sketch_axis() {
 #[test]
 fn operation_length_defaults_follow_every_design_unit() {
     const CASES: &[(&str, &[&str])] = &[
-        ("solid.extrude", &["10", "10", "", "", "2", "1"]),
+        ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
         ("solid.hole", &["5", "10", "9", "3", "10", ""]),
@@ -661,7 +661,7 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("surface.thicken", &["2"]),
         ("surface.extend", &["10"]),
         ("surface.stitch", &[""]),
-        ("sheet.flange", &["10", "", "20", ""]),
+        ("sheet.flange", &["10", "", "20", "", "", "", "", "", ""]),
         ("sheet.hem", &["5", ""]),
         ("sheet.fold", &[""]),
         ("plastic.boss", &["6", "10", "3", "", "", "1", "3", "1"]),
@@ -1332,7 +1332,7 @@ fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
 /// Whether the open dialog's Body Name row can be typed in (#20776): it is always there for a
 /// feature that can make a body, greyed out unless the operation is New Body.
 fn shows_body_name(h: &Harness) -> bool {
-    let label = solidcraft_ui_text::tr("ui.body_name");
+    let label = tr!("ui.body_name");
     h.output
         .accesskit_update
         .as_ref()
@@ -1398,7 +1398,8 @@ fn editing_a_primitive_shows_the_name_its_body_was_given() {
 }
 
 /// #20674: the Coil dialog sizes the coil by revolutions and pitch (as before), height and pitch,
-/// or height and revolutions; the command gets exactly the chosen pair.
+/// or height and revolutions; the command gets exactly the chosen pair. A height is the centre
+/// line's or, chosen beside it, the coil's end to end (#20736).
 #[test]
 fn coil_dialog_sizes_by_any_two_of_height_pitch_and_revolutions() {
     let mut h = design("mm");
@@ -1409,7 +1410,7 @@ fn coil_dialog_sizes_by_any_two_of_height_pitch_and_revolutions() {
         cmds.into_iter().find(|(id, _)| id == "solid.coil").map(|(_, p)| p).unwrap()
     };
     let shows = |h: &Harness, label: &str| {
-        let label = solidcraft_ui_text::tr(label);
+        let label = solidcraft_ui_text::tr_by_id(label);
         h.output
             .accesskit_update
             .as_ref()
@@ -1457,6 +1458,20 @@ fn coil_dialog_sizes_by_any_two_of_height_pitch_and_revolutions() {
     reference.app.run("solid.coil", json!({"diameter": 40, "revolutions": 4, "pitch": 5, "section_size": 3, "operation": "new"})).unwrap();
     let (got, expected) = (volume(&mut h.app.session), volume(&mut reference.app.session));
     assert!((got - expected).abs() <= expected * 1e-6, "{got} vs {expected}");
+    // #20736: the height measured end to end. The choice is sent only when it is Overall, and the
+    // coil then reaches 20 from end to end: its centre line is 17, a 3 mm section short.
+    let mut h = design("mm");
+    h.app.dialog = Some(crate::dialogs::Dialog::for_command(&h.app, "solid.coil").unwrap());
+    h.frames(3);
+    choose(&mut h, "ui.coil_size_by", "ui.coil_by_height_pitch");
+    assert!(sent(&h).get("height_measure").is_none(), "the centre line is the default");
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_overall");
+    assert_eq!(sent(&h)["height_measure"], "overall");
+    assert!(shows(&h, "ui.coil_overall_height") && !shows(&h, "ui.coil_path_height"));
+    ok(&mut h);
+    let m = h.app.run("inspect.measure", json!({})).unwrap();
+    let span = m["bodies"][0]["bbox"]["max"][2].as_f64().unwrap_or(f64::NAN) - m["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(f64::NAN);
+    assert!((span - 20.0).abs() < 0.02, "{span}");
 }
 
 /// Combine's offset and rounding radius are lengths in the design's unit, as every other

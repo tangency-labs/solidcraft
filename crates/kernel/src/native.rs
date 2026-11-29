@@ -121,7 +121,20 @@ pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep,
 /// consumes (solidcore#3359). An export or a failed-boolean check can edit its argument:
 /// run either on a disposable copy, including the numbering fallback for an incomplete import.
 pub(crate) fn smlib_operand_ordered(body: &Body) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
-    let brep = body.smlib()?;
+    operand_ordered(body, body.smlib()?)
+}
+
+/// [`smlib_operand_ordered`] for a boolean that consumes its operands: where the body keeps no
+/// SMLib form yet, the one made for the operation is not kept, so the boolean takes it over
+/// rather than copying it ([`Body::smlib_to_consume`]).
+pub(crate) fn smlib_operand_to_consume(body: &Body) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
+    operand_ordered(body, body.smlib_to_consume()?)
+}
+
+fn operand_ordered(
+    body: &Body,
+    brep: std::sync::Arc<solidcraft_smlib::Brep>,
+) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "smlib_body");
     let record = body.record();
     if complete_record_import(record, &brep) {
@@ -234,27 +247,45 @@ fn in_smlib_order(back: &solidcore_record::brep::Brep, order: &solidcraft_smlib:
     Some(out)
 }
 
-/// Whether two records of one body number its faces, edges and vertices alike: the same loops of
-/// the same edges, the same edge ends, and each vertex where the other's is.
+/// Whether two records number faces and edges alike: the same loops and a
+/// consistent vertex bijection, with each corresponding vertex in place.
 fn same_numbering(a: &solidcore_record::brep::Brep, b: &solidcore_record::brep::Brep) -> bool {
     use solidcore_record::brep::Loop;
     if a.faces.len() != b.faces.len() || a.edges.len() != b.edges.len() || a.vertices.len() != b.vertices.len() {
+        return false;
+    }
+    // Face/edge history does not number vertices. Canonical export may visit
+    // their ends in a different order even when the native face/edge order is
+    // unchanged. Infer a vertex bijection solely from the paired topology;
+    // positions verify that correspondence, never choose it.
+    let mut vertices = vec![None; a.vertices.len()];
+    let mut reverse = vec![None; b.vertices.len()];
+    let mut bind = |x: u32, y: u32| {
+        let (Some(to), Some(from)) = (vertices.get_mut(x as usize), reverse.get_mut(y as usize)) else { return false };
+        if to.is_some_and(|v| v != y) || from.is_some_and(|v| v != x) {
+            return false;
+        }
+        *to = Some(y);
+        *from = Some(x);
+        true
+    };
+    if !a.edges.iter().zip(&b.edges).all(|(x, y)| x.vertices.into_iter().zip(y.vertices).all(|(x, y)| bind(x, y))) {
         return false;
     }
     let loops_alike = a.faces.iter().zip(&b.faces).all(|(fa, fb)| {
         fa.loops.len() == fb.loops.len()
             && fa.loops.iter().zip(&fb.loops).all(|pair| match pair {
                 (Loop::Edges { edges: x }, Loop::Edges { edges: y }) => same_cycle(x, y),
-                (Loop::Vertex { vertex: x }, Loop::Vertex { vertex: y }) => x == y,
+                (Loop::Vertex { vertex: x }, Loop::Vertex { vertex: y }) => bind(*x, *y),
                 _ => false,
             })
     });
-    let ends_alike = a.edges.iter().zip(&b.edges).all(|(x, y)| x.vertices == y.vertices);
-    let at_same_place = a.vertices.iter().zip(&b.vertices).all(|(x, y)| {
+    let at_same_place = a.vertices.iter().zip(vertices).all(|(x, y)| {
+        let Some(y) = y.and_then(|i| b.vertices.get(i as usize)) else { return false };
         let d = (0..3).map(|k| (x.point[k] - y.point[k]).powi(2)).sum::<f64>().sqrt();
         d <= x.tolerance + y.tolerance + a.tolerance + b.tolerance
     });
-    loops_alike && ends_alike && at_same_place
+    loops_alike && at_same_place
 }
 
 /// Whether two loops walk the same edges: in the same order from some edge on, or in the
@@ -301,6 +332,28 @@ mod tests {
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
     use std::sync::Arc;
+
+    #[test]
+    fn face_edge_numbering_verifies_vertex_permutations_without_geometric_matching() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(4.0, 3.0, 2.0)).unwrap();
+        let original = body.record();
+        let mut permuted = original.clone();
+        let count = permuted.vertices.len();
+        permuted.vertices.rotate_right(1);
+        for edge in &mut permuted.edges {
+            for vertex in &mut edge.vertices {
+                *vertex = ((*vertex as usize + 1) % count) as u32;
+            }
+        }
+        assert!(same_numbering(original, &permuted));
+        // A coordinate match cannot rescue inconsistent endpoint topology.
+        let mut inconsistent = permuted.clone();
+        inconsistent.edges[0].vertices[0] = inconsistent.edges[0].vertices[1];
+        assert!(!same_numbering(original, &inconsistent));
+        permuted.vertices[0].point[0] += 1.0;
+        assert!(!same_numbering(original, &permuted));
+    }
+
     fn equal(a: &Body, b: &Body) {
         assert_eq!(a.face_count(), b.face_count());
         assert_eq!(a.face_sources, b.face_sources);
@@ -383,8 +436,12 @@ mod tests {
         let extruded = crate::extrude(&Plane::XY, &[region], 0., 5.).unwrap().remove(0);
         assert!(extruded.face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "an extrusion carries its face sources");
         assert!(cut.history().is_some(), "a cut carries its history");
-        let paint =
-            crate::Paint { opacity: 0.5, faces: vec![crate::FacePaint { face: 1, color: [0.9, 0.1, 0.2], opacity: 0.75, name: None }], name: None };
+        let paint = crate::Paint {
+            opacity: 0.5,
+            faces: vec![crate::FacePaint { face: 1, color: [0.9, 0.1, 0.2], opacity: 0.75, name: None }],
+            name: None,
+            layer: None,
+        };
         let painted = cube.clone().with_color(Some([0.1, 0.5, 0.9])).with_paint(Some(paint));
         let top = (0..cube.face_count()).find(|f| cube.planar_face(*f).is_some_and(|p| p.normal().z > 0.5 && p.origin.z > 9.)).unwrap();
         let split =
@@ -514,6 +571,7 @@ mod tests {
             opacity: 0.7,
             faces: vec![crate::FacePaint { face: 2, color: [0.25, 0.5, 0.75], opacity: 0.6, name: None }],
             name: None,
+            layer: None,
         }));
         body.splits = Some(Arc::new(vec![vec![Vec3::new(1., 2., 3.), Vec3::new(11., 2., 3.)]]));
         body.regularization_protected = true;

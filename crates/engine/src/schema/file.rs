@@ -292,7 +292,7 @@ pub struct ExportMjcfParams {
 pub struct ExportParams {
     // `path` is optional in the type and required in the schema: left out, the handler refuses it
     // with its own message.
-    /// The file to write.
+    /// The file to write. A multi-file plugin writes a zip for a .zip ending, otherwise a folder.
     #[serde(default)]
     pub path: Option<String>,
     /// The format: stl, stla, obj, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
@@ -305,6 +305,9 @@ pub struct ExportParams {
     /// formats. Default: the slot's defaults.
     #[serde(default)]
     pub options: Option<serde_json::Map<String, Value>>,
+    /// Multi-file plugin folder output only: allow replacement of existing files (default false).
+    #[serde(default)]
+    pub overwrite: Option<bool>,
     /// The bodies to export, by name. Default: every body. Design JSON, URDF and MJCF export the
     /// complete design, so they refuse a list.
     #[serde(default)]
@@ -489,6 +492,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             path: None,
             format: None,
             options: None,
+            overwrite: None,
             bodies: None,
             quality: None,
             chord: None,
@@ -519,6 +523,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(_) => return Err(refuse::<D::Error>("`path` is required")),
         };
         out.format = text::<D::Error>(&m, "format")?;
+        out.overwrite = flag::<D::Error>(&m, "overwrite")?;
         out.options = match m.get("options") {
             None | Some(Value::Null) => None,
             Some(Value::Object(options)) => Some(options.clone()),
@@ -915,7 +920,7 @@ fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// The names of the KiCad board options `doc.open` takes (for a `.kicad_pcb` or `.kicad_pro`
 /// file), in the order [`kicad_open_properties`] lists them.
-pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "color", "representation"];
+pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation"];
 
 /// The KiCad board options of `doc.open` as JSON Schema properties. `OpenParams` publishes these
 /// and the MCP `open` tool lists the same ones, so the two cannot name or describe them apart.
@@ -928,6 +933,11 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             "description": "KiCad board only: overlay (default: flat copper just above the board), none (leave the traces out) or mesh (modelled with thickness; true also means mesh, false none). Pads are included whenever copper is enabled",
         },
         "silkscreen": {"type": "boolean", "description": "KiCad board only: the silkscreen shapes and text (default true)"},
+        "holes": {
+            "type": "string",
+            "enum": ["none", "mounting", "pads", "all"],
+            "description": "KiCad board only: which drilled holes come in: mounting (default: unplated holes and MountingHole footprints), pads (adds through-hole pads), all (adds vias) or none. A hole that reaches the board's edge or a cutout is always kept",
+        },
         "color": {
             "anyOf": [
                 {"type": "string", "description": "#rrggbb"},
@@ -957,6 +967,9 @@ fn kicad_copper_schema(_: &mut SchemaGenerator) -> Schema {
 }
 fn kicad_silkscreen_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("silkscreen")
+}
+fn kicad_holes_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("holes")
 }
 fn kicad_color_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("color")
@@ -1029,6 +1042,16 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "linked_bodies_schema")]
     pub linked_bodies: Option<String>,
+    /// For a STEP file (`.step` / `.stp`): write each leaf product and assembly node as its
+    /// own `.sc` under `split_folder`, then open the top assembly. Default: false.
+    #[serde(default)]
+    pub split_to_files: Option<bool>,
+    /// With `split_to_files`: folder for the written `.sc` files. Default: the STEP file's directory.
+    #[serde(default)]
+    pub split_folder: Option<String>,
+    /// With `split_to_files`: replace an existing `.sc` at the same path. Default: false.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
     /// saved-model cache. Default: true.
     #[serde(default)]
@@ -1071,6 +1094,11 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_silkscreen_schema")]
     pub silkscreen: Option<bool>,
+    /// For a KiCad board only (ignored for other files): which drilled holes come in. Default:
+    /// mounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_holes_schema")]
+    pub holes: Option<String>,
     /// For a KiCad board only (ignored for other files): the substrate colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_color_schema")]

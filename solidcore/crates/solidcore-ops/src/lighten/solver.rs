@@ -10,6 +10,7 @@
 
 use std::f64::consts::TAU;
 
+use solidcore::math::det;
 use solidcore_record::brep::{Brep, Loop, Shell, Surface};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
@@ -133,8 +134,8 @@ impl Seg2Ext for Seg2 {
                 start,
                 ..
             } => Vec2::new(
-                center.x + radius * start.cos(),
-                center.y + radius * start.sin(),
+                center.x + radius * det::cos(start),
+                center.y + radius * det::sin(start),
             ),
             Seg2::Cubic { p0, .. } => p0,
             Seg2::Bezier { ref p, .. } => p.first().copied().unwrap_or(Vec2::ZERO),
@@ -150,7 +151,10 @@ impl Seg2Ext for Seg2 {
                 sweep,
             } => {
                 let ang = start + sweep;
-                Vec2::new(center.x + radius * ang.cos(), center.y + radius * ang.sin())
+                Vec2::new(
+                    center.x + radius * det::cos(ang),
+                    center.y + radius * det::sin(ang),
+                )
             }
             Seg2::Cubic { p3, .. } => p3,
             Seg2::Bezier { ref p, .. } => p.last().copied().unwrap_or(Vec2::ZERO),
@@ -161,7 +165,7 @@ impl Seg2Ext for Seg2 {
             Seg2::Line { a, b } => (b - a).normalized().unwrap_or(Vec2::X),
             Seg2::Arc { start, sweep, .. } => {
                 let s = sweep.signum();
-                Vec2::new(-start.sin() * s, start.cos() * s)
+                Vec2::new(-det::sin(start) * s, det::cos(start) * s)
             }
             _ => Vec2::X,
         }
@@ -172,7 +176,7 @@ impl Seg2Ext for Seg2 {
             Seg2::Arc { start, sweep, .. } => {
                 let ang = start + sweep;
                 let s = sweep.signum();
-                Vec2::new(-ang.sin() * s, ang.cos() * s)
+                Vec2::new(-det::sin(ang) * s, det::cos(ang) * s)
             }
             _ => Vec2::X,
         }
@@ -227,7 +231,10 @@ impl Seg2Ext for Seg2 {
                 sweep,
             } => {
                 let ang = start + sweep * t;
-                Vec2::new(center.x + radius * ang.cos(), center.y + radius * ang.sin())
+                Vec2::new(
+                    center.x + radius * det::cos(ang),
+                    center.y + radius * det::sin(ang),
+                )
             }
             _ => self.start(),
         }
@@ -252,7 +259,7 @@ impl Seg2Ext for Seg2 {
                 if sweep.abs() < 1e-12 {
                     return 0.0;
                 }
-                let ang = (p.y - center.y).atan2(p.x - center.x);
+                let ang = det::atan2(p.y - center.y, p.x - center.x);
                 let mut rel = ang - start;
                 if sweep > 0.0 {
                     rel = rel.rem_euclid(TAU);
@@ -449,15 +456,17 @@ impl Loop2Ext for Loop2 {
                     sweep,
                 } => {
                     let steps = if radius > 1e-6 && tol > 1e-9 {
-                        let dtheta = 2.0 * (1.0 - (tol / radius).min(0.5)).acos().max(0.05);
+                        let dtheta = 2.0 * det::acos(1.0 - (tol / radius).min(0.5)).max(0.05);
                         ((sweep.abs() / dtheta).ceil() as usize).clamp(4, 128)
                     } else {
                         16
                     };
                     for k in 0..=steps {
                         let ang = start + sweep * (k as f64 / steps as f64);
-                        let p =
-                            Vec2::new(center.x + radius * ang.cos(), center.y + radius * ang.sin());
+                        let p = Vec2::new(
+                            center.x + radius * det::cos(ang),
+                            center.y + radius * det::sin(ang),
+                        );
                         if pts.last().is_none_or(|q: &Vec2| q.dist(p) > 1e-6) {
                             pts.push(p);
                         }
@@ -815,8 +824,8 @@ fn offset_ccw_polygon(pts: &[Vec2], dist: f64) -> Option<Vec<Vec2>> {
             let r = dist.abs();
             let dir0 = prev_norm * sign;
             let dir1 = curr_norm * sign;
-            let theta0 = dir0.y.atan2(dir0.x);
-            let theta1 = dir1.y.atan2(dir1.x);
+            let theta0 = det::atan2(dir0.y, dir0.x);
+            let theta1 = det::atan2(dir1.y, dir1.x);
             let sweep = if dist < 0.0 {
                 (theta1 - theta0).rem_euclid(TAU)
             } else {
@@ -825,7 +834,7 @@ fn offset_ccw_polygon(pts: &[Vec2], dist: f64) -> Option<Vec<Vec2>> {
             let steps = ((sweep.abs() / 0.15).ceil() as usize).clamp(2, 16);
             for s in 0..=steps {
                 let ang = theta0 + sweep * (s as f64 / steps as f64);
-                let pt = v + Vec2::new(ang.cos(), ang.sin()) * r;
+                let pt = v + Vec2::new(det::cos(ang), det::sin(ang)) * r;
                 if out.last().is_none_or(|last| last.dist(pt) > 1e-6) {
                     out.push(pt);
                 }
@@ -1283,12 +1292,12 @@ pub(super) fn dilate_ccw_loop(lp: &Loop2, r: f64) -> Option<Loop2> {
         let n2 = Vec2::new(u2.y, -u2.x);
 
         if cross > 1e-4 {
-            let sweep = n1.cross(n2).atan2(n1.dot(n2)).rem_euclid(TAU);
+            let sweep = det::atan2(n1.cross(n2), n1.dot(n2)).rem_euclid(TAU);
             if sweep > 1e-4 && sweep < std::f64::consts::PI + 1e-3 {
                 corner_arcs[i] = Some(Seg2::Arc {
                     center: v,
                     radius: r,
-                    start: n1.y.atan2(n1.x),
+                    start: det::atan2(n1.y, n1.x),
                     sweep,
                 });
             }
@@ -1387,8 +1396,8 @@ fn solve_fillet_between(
         {
             continue;
         }
-        let a_start = (p1 - center).y.atan2((p1 - center).x);
-        let a_end = (p2 - center).y.atan2((p2 - center).x);
+        let a_start = det::atan2((p1 - center).y, (p1 - center).x);
+        let a_end = det::atan2((p2 - center).y, (p2 - center).x);
         let mut sweep = (a_end - a_start).rem_euclid(TAU);
         if side > 0.0 {
             if sweep > std::f64::consts::PI + 0.45 {
@@ -1920,7 +1929,7 @@ pub(super) fn collect_tracked_pocket_edges(
     is_through: bool,
 ) -> TrackedPocketEdges {
     let n = plane.normal();
-    let draft_shift = cut_depth * draft_angle.to_radians().tan();
+    let draft_shift = cut_depth * det::tan(draft_angle.to_radians());
     let mut tracked = TrackedPocketEdges::default();
     let q = crate::query::Query::new(record);
     for (ei, _) in record.edges.iter().enumerate() {
@@ -2092,7 +2101,7 @@ pub(super) fn bottom_bevel_params(
     }
     let taper_rad = draft_angle.to_radians();
     let draft_shrink = if draft_angle.abs() > 1e-6 {
-        (cut_depth - s) * taper_rad.tan()
+        (cut_depth - s) * det::tan(taper_rad)
     } else {
         0.0
     };

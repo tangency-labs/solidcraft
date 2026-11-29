@@ -235,7 +235,7 @@ pub(crate) fn saved_keys(id: &str, v: &Value) -> Option<Vec<String>> {
 
 /// Panel bindings own arrows only while shared chrome has actual keyboard focus.
 /// Every other application-reserved key remains protected for every command.
-fn reserved_for(id: &str, key: &str) -> bool {
+pub(crate) fn reserved_for(id: &str, key: &str) -> bool {
     // Undo and Redo own the undo keys: they are ordinary bindings that can be moved or removed.
     RESERVED.contains(&key)
         && !(matches!(id, "edit.undo" | "edit.redo") && matches!(key, "Ctrl+Z" | "Ctrl+Y" | "Ctrl+Shift+Z"))
@@ -265,7 +265,7 @@ pub(crate) fn panel_shortcuts(app: &SolveApp) -> Vec<(solidcraft_engine::panels:
 /// Read the same chord that recording a key produces, independent of case and modifier order.
 /// The last token is the key; the preceding tokens are modifiers. Keep the historical primary
 /// Ctrl/Cmd alias, explicit Control+Command chords and old physical modifier-key names.
-fn canonical_key(text: &str) -> Option<String> {
+pub(crate) fn canonical_key(text: &str) -> Option<String> {
     chord(text).map(|shortcut| key_name(shortcut.logical_key, shortcut.modifiers))
 }
 
@@ -376,20 +376,52 @@ impl Modifier {
 
 /// The key a command runs from now, the one menus and tooltips show: its first.
 pub fn effective(app: &SolveApp, id: &str) -> Option<String> {
-    keys(app, id).into_iter().next()
+    effective_with(&app.keymap, &app.preferences, id)
 }
 
-/// Every key a command runs from now.
+/// [`effective`] without borrowing the whole [`SolveApp`] (for background tabs).
+pub(crate) fn effective_with(keymap: &Keymap, preferences: &crate::prefs::Prefs, id: &str) -> Option<String> {
+    keys_with(keymap, preferences, id).into_iter().next()
+}
+
+/// Every key a command runs from now: the user's own, else the keyboard profile's, else its
+/// registered keys.
 pub fn keys(app: &SolveApp, id: &str) -> Vec<String> {
-    match app.keymap.custom.get(id) {
+    keys_with(&app.keymap, &app.preferences, id)
+}
+
+fn keys_with(keymap: &Keymap, preferences: &crate::prefs::Prefs, id: &str) -> Vec<String> {
+    match keymap.custom.get(id) {
         Some(keys) => keys.clone(),
-        None => default_keys(id, solidcraft_engine::find_command(id).and_then(|c| c.shortcut)).into_iter().map(str::to_string).collect(),
+        None => base_keys_with(keymap, preferences, id).into_iter().map(str::to_string).collect(),
     }
 }
 
-/// The keys a command has until the user changes them: its registered shortcut, and for Redo
-/// also Ctrl+Shift+Z (#12902).
-fn default_keys(id: &str, shortcut: Option<&'static str>) -> Vec<&'static str> {
+/// The keys a command has until the user changes them: the chosen keyboard profile's (#15302),
+/// else its registered keys.
+fn base_keys_with<'a>(keymap: &'a Keymap, preferences: &'a crate::prefs::Prefs, id: &str) -> Vec<&'a str> {
+    let registered = || default_keys(id, solidcraft_engine::find_command(id).and_then(|c| c.shortcut));
+    crate::keyboard_profiles::find(&preferences.keyboard_profile).and_then(|p| p.keys_of_keymap(keymap, id)).unwrap_or_else(registered)
+}
+
+/// The command whose own key (one the user set) is `key`, when it can't share that key with `id`.
+/// A keyboard profile never takes such a key (#15302).
+pub(crate) fn user_key_holder(app: &SolveApp, id: &str, key: &str) -> Option<&'static str> {
+    user_key_holder_in(&app.keymap, id, key)
+}
+
+pub(crate) fn user_key_holder_in(keymap: &Keymap, id: &str, key: &str) -> Option<&'static str> {
+    keymap
+        .custom
+        .iter()
+        .filter(|(other, keys)| other.as_str() != id && clash(other, id) && keys.iter().any(|k| k == key))
+        // A saved key can name a command that no longer exists; it holds nothing.
+        .find_map(|(other, _)| solidcraft_engine::find_command(other).map(|c| c.id))
+}
+
+/// The keys a command has with no keyboard profile: its registered shortcut, and for Redo also
+/// Ctrl+Shift+Z (#12902).
+pub(crate) fn default_keys(id: &str, shortcut: Option<&'static str>) -> Vec<&'static str> {
     let mut keys: Vec<&'static str> = shortcut.filter(|k| !k.is_empty()).into_iter().collect();
     if id == "edit.redo" {
         keys.push("Ctrl+Shift+Z");
@@ -411,12 +443,31 @@ pub(crate) fn drag_zoom_held(app: &SolveApp, input: &egui::InputState) -> bool {
 fn keys_for_spec<'a>(app: &'a SolveApp, command: &CommandSpec) -> Vec<&'a str> {
     match app.keymap.custom.get(command.id) {
         Some(keys) => keys.iter().map(String::as_str).collect(),
-        None => default_keys(command.id, command.shortcut),
+        None => match crate::keyboard_profiles::chosen(app).and_then(|p| p.keys_of(app, command.id)) {
+            Some(keys) => keys,
+            None => default_keys(command.id, command.shortcut),
+        },
     }
 }
 
 pub fn display_for(app: &SolveApp, id: &str) -> Option<String> {
     effective(app, id).map(|key| crate::ui_kit::chord_label(&key))
+}
+
+/// The key a sketch shape's menu shows beside `id` (#22247): a family's key starts the variant
+/// used last ([`variant_for_key`]), so that variant shows it, and the family's first command,
+/// which the key belongs to, shows none while it starts another. Elsewhere, as [`display_for`].
+pub fn display_starting(app: &SolveApp, id: &'static str) -> Option<String> {
+    if let Some(first) = crate::sketch_families::family(id).and_then(|f| f.commands.first().copied()) {
+        let started = variant_for_key(app, first);
+        if id == first && started != first {
+            return None;
+        }
+        if id != first && started == id && effective(app, id).is_none() {
+            return display_for(app, first);
+        }
+    }
+    display_for(app, id)
 }
 
 /// Commands bound to `key` now.
@@ -435,6 +486,9 @@ pub(crate) enum Scope {
 }
 
 pub(crate) fn scope(id: &str) -> Scope {
+    if id == crate::brush_3d::ERASE {
+        return Scope::Sketch;
+    }
     if id.starts_with("render.") || matches!(id, "appearance.paint" | "appearance.pick_up") {
         return Scope::Render;
     }
@@ -448,7 +502,7 @@ pub(crate) fn scope(id: &str) -> Scope {
 
 /// Whether two commands can't share a key: a sketch tool and a model command can (#4163), each
 /// running where it belongs; anything else can't.
-fn clash(a: &str, b: &str) -> bool {
+pub(crate) fn clash(a: &str, b: &str) -> bool {
     let (x, y) = (scope(a), scope(b));
     x == y || x == Scope::Everywhere || y == Scope::Everywhere
 }
@@ -472,26 +526,39 @@ pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
     } else {
         Scope::Model
     };
+    let model_view = here != Scope::Render && !crate::drawing_workspace::active(app);
     let enabled: Vec<&'static str> = commands_for(app, key)
         .into_iter()
         .filter(|id| {
+            let available = match *id {
+                crate::brush_3d::COMMAND => model_view,
+                crate::brush_3d::ERASE => model_view && here == Scope::Sketch && crate::brush_3d::active(app),
+                _ => match scope(id) {
+                    Scope::Render => here == Scope::Render,
+                    Scope::Sketch => here != Scope::Render,
+                    _ => true,
+                },
+            };
             // Shared panel bindings run only in the host's late input path.
-            solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_none()
-                && (scope(id) != Scope::Render || here == Scope::Render)
-                && (here != Scope::Render || scope(id) != Scope::Sketch)
+            available
+                && solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_none()
                 && solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
         })
         .collect();
-    // Saved custom keys must take precedence over a newly introduced default in the
-    // same mode. Existing preferences may already bind M to a different sketch tool.
+    let brush_shortcut = enabled.iter().any(|&id| matches!(id, crate::brush_3d::COMMAND | crate::brush_3d::ERASE));
+    // An existing global custom binding can also hold a new brush shortcut.
     let mine = enabled
         .iter()
-        .find(|id| scope(id) == here && app.keymap.custom.get(**id).is_some_and(|keys| keys.iter().any(|binding| binding == key)))
-        .or_else(|| enabled.iter().find(|id| scope(id) == here));
+        .copied()
+        .find(|id| {
+            (scope(id) == here || (brush_shortcut && runs_everywhere(id)))
+                && app.keymap.custom.get(*id).is_some_and(|keys| keys.iter().any(|binding| binding == key))
+        })
+        .or_else(|| enabled.iter().copied().find(|id| scope(id) == here));
     if app.preferences.sketch_keys_only && here != Scope::Render {
-        mine.or_else(|| enabled.iter().find(|id| runs_everywhere(id))).copied()
+        mine.or_else(|| enabled.iter().copied().find(|id| runs_everywhere(id)))
     } else {
-        mine.or(enabled.first()).copied()
+        mine.or_else(|| enabled.first().copied())
     }
 }
 
@@ -502,6 +569,12 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
     if keeps_old_show_hide(app, key) {
         app.start("ui.toggle_visibility");
     } else if let Some(id) = command_for(app, key) {
+        if matches!(id, crate::brush_3d::COMMAND | crate::brush_3d::ERASE) {
+            if !repeat {
+                app.start(id);
+            }
+            return;
+        }
         if repeat && matches!(id, "tab.view.pop_out" | "tab.view.move_to_window") {
             return;
         }
@@ -561,22 +634,29 @@ fn keeps_old_show_hide(app: &SolveApp, key: &str) -> bool {
 
 /// What a family's key starts: the variant used last (#4308), unless that variant has a key of
 /// its own; then the family's key starts the command it is bound to, and the other key the
-/// variant.
+/// variant. With the shape tools' Sketch Palette option on, the key starts the command the menu
+/// lists it next to, whichever variant was used last (#22247).
 fn variant_for_key(app: &SolveApp, id: &'static str) -> &'static str {
+    if app.preferences.shortcut_starts_listed_tool {
+        return id;
+    }
     let chosen = app.preferences.sketch_variants.resolve(id);
     if chosen != id && effective(app, chosen).is_some() { id } else { chosen }
 }
 
 /// Outside a sketch: the SKETCH-tab command bound to `key` that a new sketch would start. Not
-/// Normal/Construction (a mode of the drawing in progress), the Finish Sketch panel, nor a Modify
-/// tool other than Offset, which offsets a face sketch's projected edges.
+/// Normal/Construction (a mode of the drawing in progress), the Finish Sketch panel, a Modify
+/// tool other than Offset, or 3D Brush, which starts directly from Model.
 fn sketch_tool_for(app: &SolveApp, key: &str) -> Option<&'static str> {
     if app.session.active_sketch.is_some() || crate::render_workspace::active(app) {
         return None;
     }
     commands_for(app, key).into_iter().find(|id| {
         solidcraft_engine::find_command(id).is_some_and(|c| {
-            c.tab == "SKETCH" && c.panel != "FINISH SKETCH" && (c.panel != "MODIFY" || c.id == "sketch.offset") && c.id != "sketch.construction"
+            c.tab == "SKETCH"
+                && c.panel != "FINISH SKETCH"
+                && (c.panel != "MODIFY" || c.id == "sketch.offset")
+                && !matches!(c.id, "sketch.construction" | crate::brush_3d::COMMAND)
         })
     })
 }
@@ -631,10 +711,17 @@ pub fn bind_at(app: &mut SolveApp, id: &str, slot: Option<usize>, key: &str, rep
     Ok(())
 }
 
-/// Keep a command's keys, as a change only when they aren't its default.
+/// Keep a command's keys, as a change only when they aren't the ones it has without the user's
+/// (the keyboard profile's, or its registered keys).
 fn set_keys(app: &mut SolveApp, id: &str, keys: Vec<String>) {
-    let default = default_keys(id, solidcraft_engine::find_command(id).and_then(|c| c.shortcut));
-    if keys.iter().map(String::as_str).eq(default) {
+    // Against the profile's whole list, not `base_keys`: that one leaves out keys other commands'
+    // own keys hold now, and a key chosen to match it would be lost when they change.
+    let registered = || default_keys(id, solidcraft_engine::find_command(id).and_then(|c| c.shortcut));
+    let stable: Vec<&str> = match crate::keyboard_profiles::chosen(app).and_then(|p| p.base.get(id)) {
+        Some(list) => list.iter().map(String::as_str).collect(),
+        None => registered(),
+    };
+    if keys.iter().map(String::as_str).eq(stable) {
         app.keymap.custom.remove(id);
     } else {
         app.keymap.custom.insert(id.to_string(), keys);
@@ -651,10 +738,66 @@ pub fn reset(app: &mut SolveApp, id: Option<&str>) {
     }
 }
 
+/// The Keyboard profile drop-down (#15302), and the profile's keys that are not applied: keys the
+/// app keeps for itself, and keys one of the user's own keys already holds.
+fn profile_picker(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use crate::keyboard_profiles::{DEFAULT, all, chosen};
+    let standard = tr!(app, "prefs.keyboard_profile_default");
+    let current = chosen(app).map_or(standard, |p| p.label.as_str());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr!(app, "prefs.keyboard_profile")).backing_on_hover_text(tr!(app, "prefs.keyboard_profile_tip"));
+        if app.keymap.read_only {
+            ui.label(egui::RichText::new(current).strong());
+            return;
+        }
+        let combo = ui.allocate_ui(egui::vec2(200.0, ui_kit::row_height()), |ui| {
+            ui_kit::dropdown_menu(ui, "keyboard_profile", current, |ui| {
+                for (id, label) in std::iter::once((DEFAULT, standard)).chain(all().iter().map(|p| (p.id, p.label.as_str()))) {
+                    let handle = format!("prefs:keyboard_profile:{id}");
+                    let picked = chosen(app).map_or(DEFAULT, |p| p.id) == id;
+                    let response = ui_kit::list_picker(ui, &handle, label, picked);
+                    if response.clicked() {
+                        app.preferences.keyboard_profile = id.to_string();
+                        ui.close();
+                    }
+                    crate::scenario::publish_handle(&handle, response.rect.center());
+                }
+            })
+        });
+        crate::scenario::publish_handle("prefs:keyboard_profile", combo.inner.rect.center());
+    });
+    let Some(profile) = chosen(app) else { return };
+    let command = |id: &'static str| -> &'static str { solidcraft_engine::find_command(id).map_or(id, |c| app.tr_command(c.id, c.label)) };
+    let lines: Vec<String> = profile
+        .left_out(app)
+        .iter()
+        .map(|left| {
+            let key = crate::ui_kit::chord_label(&left.key);
+            match left.taken_by {
+                None => tr!("prefs.keyboard_profile_reserved", key = &key, command = command(left.command)),
+                Some(other) => tr!("prefs.keyboard_profile_taken", key = &key, command = command(left.command), other = command(other)),
+            }
+        })
+        .collect();
+    if !lines.is_empty() {
+        ui_kit::text(ui, &lines.join("\n"), ui_kit::Text::Note("keyboard_profile_left_out"));
+    }
+}
+
+/// Where a shortcut row's keys come from, when not from SolidCraft's registered keys: the user, or
+/// the keyboard profile (#15302).
+fn key_source(app: &SolveApp, id: &str) -> Option<String> {
+    if app.keymap.custom.contains_key(id) {
+        return Some(tr!(app, "keymap.changed_by_you").to_string());
+    }
+    let profile = crate::keyboard_profiles::chosen(app).filter(|p| p.base.contains_key(id))?;
+    Some(tr!("keymap.from_profile", profile = &profile.label))
+}
+
 fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
     use crate::tool_modifiers::{Platform, PreviewModifier};
     let platform = Platform::of(ui.ctx());
-    let label = app.tr("prefs.preview_reselect_modifier");
+    let label = tr!(app, "prefs.preview_reselect_modifier");
     let binding = app.preferences.preview_reselect_modifier;
     let key = binding.shown_label(platform, app);
     if !query.is_empty() && ![label, "preview_reselect", key, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
@@ -727,7 +870,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             Recording::MultipleKeys => {
                 app.keymap.capturing = None;
-                app.keymap.message = Some(app.tr("ui.shortcut_multiple_keys").to_string());
+                app.keymap.message = Some(tr!(app, "ui.shortcut_multiple_keys").to_string());
             }
             Recording::Complete(name) => {
                 app.keymap.capturing = None;
@@ -753,13 +896,13 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::scope(ui, |ui| {
         if !filtering {
             let t = solidcraft_theme::Tokens::get();
-            let edit_label = if app.keymap.read_only { app.tr_label("Edit shortcuts") } else { app.tr("install.done") };
+            let edit_label = if app.keymap.read_only { app.tr_label("Edit shortcuts") } else { tr!(app, "install.done") };
             let actions_width = ui_kit::ContentWidth::button(ui, edit_label)
-                + ui_kit::icon_label_width(ui, app.tr("prefs.profile_export"), Some("export_tray"), false)
+                + ui_kit::icon_label_width(ui, tr!(app, "prefs.profile_export"), Some("export_tray"), false)
                 + if app.keymap.read_only {
                     0.0
                 } else {
-                    ui_kit::icon_label_width(ui, app.tr("prefs.shortcuts_import"), Some("import_tray"), false) + t.space_8
+                    ui_kit::icon_label_width(ui, tr!(app, "prefs.shortcuts_import"), Some("import_tray"), false) + t.space_8
                 }
                 + t.space_8 * 2.0;
             ui.horizontal_wrapped(|ui| {
@@ -787,20 +930,20 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                         app.keymap.read_only = false;
                     }
                 } else {
-                    let done = ui_kit::button(ui, app.tr("install.done"), ui_kit::Button::Primary);
+                    let done = ui_kit::button(ui, tr!(app, "install.done"), ui_kit::Button::Primary);
                     crate::scenario::publish_target("keymap:done", done.rect);
                     if done.clicked() {
                         action = Some((String::new(), "done"));
                     }
                 }
-                let export = ui_kit::icon_label_button(ui, app.tr("prefs.profile_export"), "export_tray", true, false)
+                let export = ui_kit::icon_label_button(ui, tr!(app, "prefs.profile_export"), "export_tray", true, false)
                     .backing_on_hover_text(app.tr_label("Keys, S box favorites and the toolbar, as a file"));
                 crate::scenario::publish_target("keymap:export", export.rect);
                 if export.clicked() {
                     action = Some((String::new(), "export"));
                 }
                 if !app.keymap.read_only {
-                    let import = ui_kit::icon_label_button(ui, app.tr("prefs.shortcuts_import"), "import_tray", true, false);
+                    let import = ui_kit::icon_label_button(ui, tr!(app, "prefs.shortcuts_import"), "import_tray", true, false);
                     crate::scenario::publish_target("keymap:import", import.rect);
                     if import.clicked() {
                         action = Some((String::new(), "import"));
@@ -810,14 +953,15 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
             if app.keymap.read_only {
                 ui_kit::text(ui, app.tr_label("Read-only list: shortcuts can't be changed here."), ui_kit::Text::Note("shortcut_read_only"));
             }
-            ui_kit::checkbox(ui, app.tr("ui.sketch_keys_only"), &mut app.preferences.sketch_keys_only)
-                .backing_on_hover_text(app.tr("ui.sketch_keys_only_tip"));
+            profile_picker(app, ui);
+            ui_kit::checkbox(ui, tr!(app, "ui.sketch_keys_only"), &mut app.preferences.sketch_keys_only)
+                .backing_on_hover_text(tr!(app, "ui.sketch_keys_only_tip"));
             if let Some(chosen) = outcome(app, ui) {
                 action = Some((String::new(), chosen));
             }
             if app.keymap.capturing.is_some() {
                 let hint = ctx.input(|input| app.keymap.recorder.hint(input));
-                ui_kit::text(ui, app.tr(hint), ui_kit::Text::Hint("shortcut_capture_state"));
+                ui_kit::text(ui, app.tr_by_id(hint), ui_kit::Text::Hint("shortcut_capture_state"));
             }
         }
         let q = if filtering { app.prefs_window.shell.filter.trim().to_lowercase() } else { app.keymap.filter.to_lowercase() };
@@ -865,7 +1009,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 groups.push((group, vec![(c, keys, label)]));
             }
         }
-        let shortcut_title = app.tr("prefs.shortcuts").to_string();
+        let shortcut_title = tr!(app, "prefs.shortcuts").to_string();
         let mut paint = |ui: &mut egui::Ui| {
             if filtering {
                 if let Some(chosen) = outcome(app, ui) {
@@ -873,11 +1017,11 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
                 if app.keymap.capturing.is_some() {
                     let hint = ctx.input(|input| app.keymap.recorder.hint(input));
-                    ui_kit::text(ui, app.tr(hint), ui_kit::Text::Hint("shortcut_capture_state"));
+                    ui_kit::text(ui, app.tr_by_id(hint), ui_kit::Text::Hint("shortcut_capture_state"));
                 }
             }
             if count == 0 {
-                ui_kit::text(ui, app.tr("keymap.empty"), ui_kit::Text::Hint("shortcuts_empty"));
+                ui_kit::text(ui, tr!(app, "keymap.empty"), ui_kit::Text::Hint("shortcuts_empty"));
             }
             for (group, rows) in &groups {
                 ui_kit::section_heading(ui, group);
@@ -994,10 +1138,10 @@ fn shortcut_row(
     }
     for (slot, text, _) in &mut slots {
         if capturing && *slot == app.keymap.slot {
-            *text = app.keymap.recorder.preview().unwrap_or_else(|| app.tr("prefs.shortcuts_press").to_owned());
+            *text = app.keymap.recorder.preview().unwrap_or_else(|| tr!(app, "prefs.shortcuts_press").to_owned());
         }
     }
-    let unassigned = solidcraft_ui_text::tr("prefs.shortcuts_not_assigned");
+    let unassigned = tr!("prefs.shortcuts_not_assigned");
     let widths: Vec<f32> = slots
         .iter()
         .map(|(slot, text, assigned)| {
@@ -1014,7 +1158,12 @@ fn shortcut_row(
         .collect();
     let width = ui.available_width().max(0.0);
     let actions_width = if editing { t.control_height * 2.0 + t.space_4 } else { 0.0 };
-    let name_width = ui_kit::ContentWidth::label(ui, label).min(width * 0.45);
+    // Where the keys come from, drawn under the name when that isn't SolidCraft's own keys. The
+    // name column fits it too, so a short name ("Fit") doesn't wrap the note letter by letter.
+    let source = key_source(app, command.id);
+    let source_width =
+        source.as_ref().map_or(0.0, |s| ui.painter().layout_no_wrap(s.clone(), egui::FontId::proportional(t.font_caption), t.text_dim).size().x);
+    let name_width = ui_kit::ContentWidth::label(ui, label).max(source_width).min(width * 0.45);
     let widest = widths.iter().copied().fold(0.0, f32::max);
     let beside = width - name_width - t.space_14 - actions_width - t.space_8 >= widest;
     let controls_width = (width - actions_width - t.space_8 - if beside { name_width + t.space_14 } else { 0.0 }).max(0.0);
@@ -1027,12 +1176,12 @@ fn shortcut_row(
         }
         line_width += if line_width > 0.0 { t.space_8 + next } else { *next };
     }
-    let label_galley = ui.painter().layout(
-        label.to_owned(),
-        egui::FontId::proportional(t.font_label),
-        t.form_ink,
-        if beside { name_width.max(1.0) } else { width.max(1.0) },
-    );
+    let mut name_text = egui::text::LayoutJob::simple(label.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink, 0.0);
+    if let Some(source) = source {
+        name_text.append(&format!("\n{source}"), 0.0, egui::TextFormat::simple(egui::FontId::proportional(t.font_caption), t.text_dim));
+    }
+    name_text.wrap.max_width = if beside { name_width.max(1.0) } else { width.max(1.0) };
+    let label_galley = ui.painter().layout_job(name_text);
     let label_height = label_galley.size().y.max(t.control_height);
     let control_height = lines as f32 * t.control_height + lines.saturating_sub(1) as f32 * t.space_4;
     let height = if beside { label_height.max(control_height) } else { label_height + control_height + t.space_4 } + t.space_8;
@@ -1062,7 +1211,8 @@ fn shortcut_row(
     ui.push_id(command.id, |ui| {
         let name =
             egui::Rect::from_min_size(rect.min + egui::vec2(0.0, t.space_4), egui::vec2(if beside { name_width } else { width }, label_height));
-        ui.painter().galley(egui::pos2(name.left(), name.center().y - label_galley.size().y / 2.0), label_galley, t.form_ink);
+        let rise = egui::galley_cap_ink_rise(ui.painter(), &label_galley);
+        ui.painter().galley(egui::pos2(name.left(), name.center().y - label_galley.size().y / 2.0 - rise), label_galley, t.form_ink);
         let response = ui.interact(name, ui.scope_id().with("command"), egui::Sense::hover()).backing_on_hover_text(command.id);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), format!("{label} ({})", command.id)));
         let top = if beside { name.top() } else { name.bottom() + t.space_4 };
@@ -1151,11 +1301,7 @@ fn outcome(app: &SolveApp, ui: &mut egui::Ui) -> Option<&'static str> {
     }
     if let Some((_, key, _, _)) = app.keymap.conflict.clone() {
         ui.horizontal_wrapped(|ui| {
-            let replace = ui_kit::button(
-                ui,
-                solidcraft_ui_text::format("keymap.use_anyway", &[("key", &crate::ui_kit::chord_label(&key))]),
-                ui_kit::Button::Normal,
-            );
+            let replace = ui_kit::button(ui, tr!("keymap.use_anyway", key = &crate::ui_kit::chord_label(&key)), ui_kit::Button::Normal);
             crate::scenario::publish_target("keymap:replace", replace.rect);
             if replace.clicked() {
                 chosen = Some("replace");
@@ -1633,7 +1779,7 @@ mod tests {
         h.call("ui.key", json!({"key":"SuperLeft","pressed":false,"shift":true}));
         assert!(h.widget("Shift+…").is_some(), "remove released modifiers before an ordinary key");
         h.call("ui.key", json!({"key":"ShiftLeft","pressed":false}));
-        assert!(h.widget(h.app.tr("prefs.shortcuts_press")).is_some(), "the empty recorder explains the next step");
+        assert!(h.widget(h.app.tr_by_id("prefs.shortcuts_press")).is_some(), "the empty recorder explains the next step");
         assert_eq!(effective(&h.app, "solid.chamfer"), None);
         h.call("ui.key", json!({"key":"ShiftRight","pressed":true,"shift":true}));
         h.call("ui.key", json!({"key":"C","pressed":true,"shift":true}));
@@ -2066,8 +2212,8 @@ mod tests {
         assert!(bind(&mut a, "sketch.point", "Shift+Q", false).is_err(), "{}", everywhere.id);
         assert!(bind(&mut a, "solid.revolve", "Shift+Q", false).is_err(), "{}", everywhere.id);
         // And the other way round.
-        bind(&mut a, "sketch.point", "Shift+W", false).unwrap();
-        assert!(bind(&mut a, everywhere.id, "Shift+W", false).is_err(), "{}", everywhere.id);
+        bind(&mut a, "sketch.point", "Shift+Y", false).unwrap();
+        assert!(bind(&mut a, everywhere.id, "Shift+Y", false).is_err(), "{}", everywhere.id);
     }
 
     /// #4582: the Keyboard Shortcuts page named a bound Shift key "Shift+ShiftLeft": the modifier
@@ -2136,7 +2282,7 @@ mod tests {
         // Nothing was started yet: Repeat says so and starts nothing.
         h.step(&json!({"key": "R", "shift": true})).unwrap();
         assert!(h.app.dialog.is_none() && h.app.tool.is_none());
-        assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(h.app.tr("ui.repeat_nothing")));
+        assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(h.app.tr_by_id("ui.repeat_nothing")));
         h.step(&json!({"start": "solid.box"})).unwrap();
         h.frames(2);
         assert!(h.app.dialog.is_some(), "Box opens its dialog");
@@ -2354,6 +2500,264 @@ mod tests {
         );
         assert_eq!(crate::toolbar_custom::export(&restored), before);
         assert_eq!(restored.preferences.preview_reselect_modifier, PreviewModifier::Alt);
+    }
+
+    #[test]
+    fn every_keyboard_profile_reads_names_real_commands_and_shares_no_key() {
+        use crate::keyboard_profiles::{self, BUILTIN};
+        assert_eq!(keyboard_profiles::all().len(), BUILTIN.len(), "every shipped profile reads");
+        for (id, text) in BUILTIN {
+            let file: Value = serde_json::from_str(text).unwrap();
+            let profile = keyboard_profiles::find(id).unwrap();
+            for (command, keys) in file["keys"].as_object().unwrap() {
+                assert!(solidcraft_engine::find_command(command).is_some(), "{id}: `{command}` is a command");
+                let names: Vec<&str> =
+                    keys.as_str().map(|k| vec![k]).unwrap_or_else(|| keys.as_array().unwrap().iter().filter_map(Value::as_str).collect());
+                for name in names {
+                    let key = canonical_key(name).unwrap_or_else(|| panic!("{id}: `{name}` is a key"));
+                    let applied = profile.mapped[command.as_str()].contains(&key);
+                    let kept = profile.reserved.iter().any(|left| left.command == command && left.key == key && left.taken_by.is_none());
+                    assert!(applied != kept, "{id}: {key} for {command} is either applied or reported");
+                    assert_eq!(kept, reserved_for(command, &key), "{id}: only the app's own keys are left out");
+                }
+            }
+            // With the profile chosen, each mapped key is its command's first, and no command that
+            // can't share a key with it holds it too.
+            let mut a = app();
+            a.preferences.keyboard_profile = id.to_string();
+            for (command, keys) in &profile.mapped {
+                for key in keys {
+                    let holders: Vec<_> = commands_for(&a, key).into_iter().filter(|other| other != command && clash(other, command)).collect();
+                    assert!(holders.is_empty(), "{id}: {key} for {command} is also on {holders:?}");
+                }
+                if let Some(first) = keys.first() {
+                    assert_eq!(
+                        keys_for_spec(&a, solidcraft_engine::find_command(command).unwrap()).first(),
+                        Some(&first.as_str()),
+                        "{id}: {command}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_saved_key_of_a_command_that_no_longer_exists_does_not_hide_the_real_holder() {
+        let mut a = app();
+        // Sorts before Home View, and clashes with every command.
+        a.keymap.custom.insert("no.such.command".into(), vec!["F8".into()]);
+        bind(&mut a, "view.home", "F8", false).unwrap();
+        a.preferences.keyboard_profile = "nx".into();
+        assert_eq!(user_key_holder(&a, "view.normal_to", "F8"), Some("view.home"));
+        assert!(!keys(&a, "view.normal_to").contains(&"F8".to_string()));
+        let left = crate::keyboard_profiles::chosen(&a).unwrap().left_out(&a);
+        assert!(left.iter().any(|l| l.command == "view.normal_to" && l.key == "F8" && l.taken_by == Some("view.home")));
+    }
+
+    #[test]
+    fn a_keyboard_profile_sits_under_the_users_own_keys_and_survives_save_and_switching() {
+        let mut a = app();
+        assert_eq!(a.preferences.keyboard_profile, "solidcraft", "SolidCraft's keys by default");
+        // Before choosing NX, the user put F8 on Home View.
+        bind(&mut a, "view.home", "F8", false).unwrap();
+        a.preferences.keyboard_profile = "nx".into();
+        assert_eq!(keys(&a, "view.fit"), ["Ctrl+F"], "End went to Isometric View");
+        assert_eq!(keys(&a, "view.isometric"), ["End", "Ctrl+7"], "the profile's key first, SolidCraft's kept");
+        assert_eq!(command_for(&a, "End"), Some("view.isometric"));
+        assert_eq!(keys(&a, "file.save_as"), ["Ctrl+Shift+A", "Ctrl+Shift+S"]);
+        assert!(keys(&a, "ui.assistant").is_empty(), "Save As took Ctrl+Shift+A from Assistant");
+        a.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+        assert_eq!(command_for(&a, "R"), Some("sketch.rectangle.two_point"), "a sketch tool keeps R in a sketch");
+        assert_eq!(command_for(&a, "A"), Some("sketch.arc.three_point"));
+        a.run("sketch.finish", json!({})).unwrap();
+        assert_eq!(command_for(&a, "R"), Some("solid.revolve"), "and the model gets Revolve");
+        // The app's own key and the user's own key are reported, not applied.
+        let left = crate::keyboard_profiles::chosen(&a).unwrap().left_out(&a);
+        let left: Vec<_> = left.iter().map(|l| (l.command, l.key.as_str(), l.taken_by)).collect();
+        assert_eq!(left, [("ui.toggle_visibility", "Ctrl+W", None), ("view.normal_to", "F8", Some("view.home"))]);
+        assert_eq!(keys(&a, "ui.toggle_visibility"), ["V"]);
+        assert!(!keys(&a, "view.normal_to").contains(&"F8".to_string()));
+        assert_eq!(command_for(&a, "F8"), Some("view.home"), "the user's own key wins");
+        // A change is a change from the profile: the profile's key isn't one, and Reset goes back to it.
+        bind(&mut a, "view.fit", "Ctrl+F", false).unwrap();
+        assert!(!a.keymap.custom.contains_key("view.fit"));
+        bind(&mut a, "view.fit", "F9", false).unwrap();
+        reset(&mut a, Some("view.fit"));
+        assert_eq!(keys(&a, "view.fit"), ["Ctrl+F"]);
+        bind(&mut a, "view.fit", "F9", false).unwrap();
+        // Saved and read back, and through Export and Import.
+        let saved = a.keymap.prefs();
+        let mut restored = app();
+        restored.keymap.load(&saved);
+        restored.preferences = serde_json::from_value(serde_json::to_value(&a.preferences).unwrap()).unwrap();
+        for name in ["view.fit", "view.home", "view.isometric", "view.normal_to", "ui.assistant"] {
+            assert_eq!(keys(&restored, name), keys(&a, name), "{name} after a restart");
+        }
+        let exported = crate::toolbar_custom::export(&a);
+        let mut imported = app();
+        crate::toolbar_custom::import(&mut imported, &exported).unwrap();
+        assert_eq!(imported.preferences.keyboard_profile, "nx");
+        assert_eq!(keys(&imported, "view.fit"), ["F9"]);
+        // Back to SolidCraft: the standard keys, and the user's own keys stay.
+        a.preferences.keyboard_profile = "solidcraft".into();
+        assert_eq!(keys(&a, "view.isometric"), ["Ctrl+7"]);
+        assert_eq!(keys(&a, "file.save_as"), ["Ctrl+Shift+S"]);
+        assert_eq!(keys(&a, "ui.assistant"), ["Ctrl+Shift+A"]);
+        assert_eq!(keys(&a, "view.fit"), ["F9"]);
+        assert_eq!(keys(&a, "view.home"), ["F8"]);
+    }
+
+    #[test]
+    fn onshape_keys_split_between_a_sketch_and_the_model() {
+        let mut a = app();
+        a.preferences.keyboard_profile = "onshape".into();
+        // In the model: Shift+letters build features, F fits, Y shows and hides.
+        assert_eq!(command_for(&a, "Shift+E"), Some("solid.extrude"));
+        assert_eq!(command_for(&a, "Shift+F"), Some("solid.fillet"));
+        assert_eq!(command_for(&a, "Shift+W"), Some("solid.revolve"));
+        assert_eq!(command_for(&a, "F"), Some("view.fit"));
+        assert_eq!(command_for(&a, "Y"), Some("ui.toggle_visibility"));
+        assert_eq!(keys(&a, "view.front"), ["Shift+1", "Ctrl+1"]);
+        assert_eq!(keys(&a, "solid.fillet"), ["Shift+F"], "Fit took F");
+        // In a sketch: single letters are tools and constraints.
+        a.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+        for (key, id) in [
+            ("V", "sketch.constraint.vertical"),
+            ("H", "sketch.constraint.horizontal"),
+            ("E", "sketch.constraint.equal"),
+            ("T", "sketch.constraint.tangent"),
+            ("M", "sketch.trim"),
+            ("Q", "sketch.construction"),
+            ("X", "sketch.extend"),
+            ("R", "sketch.rectangle.center"),
+            ("G", "sketch.rectangle.two_point"),
+            ("U", "sketch.project"),
+            ("Shift+F", "sketch.fillet"),
+            ("Shift+S", "sketch.point"),
+        ] {
+            assert_eq!(command_for(&a, key), Some(id), "{key} in a sketch");
+        }
+        assert_eq!(keys(&a, "ui.toggle_visibility"), ["Y"], "Vertical took V");
+        assert!(crate::keyboard_profiles::chosen(&a).unwrap().left_out(&a).is_empty(), "Onshape's keys are all used");
+    }
+
+    #[test]
+    fn older_preferences_and_unknown_profiles_keep_solidcrafts_keys() {
+        let older: crate::prefs::Prefs = serde_json::from_value(json!({"nav": "nx", "sketch_keys_only": true})).unwrap();
+        assert_eq!(older.keyboard_profile, "solidcraft", "a saved NX mouse preset applies no keys");
+        let mut a = app();
+        a.preferences = older;
+        assert_eq!(keys(&a, "view.fit"), ["End"]);
+        a.preferences.keyboard_profile = "a-profile-from-a-newer-version".into();
+        assert!(crate::keyboard_profiles::chosen(&a).is_none());
+        assert_eq!(keys(&a, "view.fit"), ["End"]);
+        assert_eq!(keys(&a, "solid.fillet"), ["F"]);
+        // An older shortcuts file has no profile: importing it keeps the one chosen.
+        a.preferences.keyboard_profile = "solidworks".into();
+        crate::toolbar_custom::import(&mut a, &json!({"format": "solidcraft-shortcuts/1", "shortcuts": {}})).unwrap();
+        assert_eq!(a.preferences.keyboard_profile, "solidworks");
+        assert_eq!(keys(&a, "view.fit"), ["F", "End"]);
+        assert!(keys(&a, "solid.fillet").is_empty(), "Fit took F from Fillet");
+        // A key chosen while another command's own key thins the profile's list is still the
+        // user's: here Fillet's F leaves Fit only End, and Fit's End must outlive a switch.
+        bind(&mut a, "view.fit", "F9", false).unwrap();
+        bind(&mut a, "solid.fillet", "F", false).unwrap();
+        bind(&mut a, "view.fit", "End", false).unwrap();
+        assert_eq!(a.keymap.custom.get("view.fit").map(Vec::as_slice), Some(&["End".to_string()][..]));
+        a.preferences.keyboard_profile = "nx".into();
+        assert_eq!(keys(&a, "view.fit"), ["End"], "the user's End, not NX's Ctrl+F");
+        a.preferences.keyboard_profile = "solidworks".into();
+        reset(&mut a, None);
+        assert!(crate::toolbar_custom::import(&mut a, &json!({"format": "solidcraft-shortcuts/1", "keyboard_profile": 7})).is_err());
+        let long = "x".repeat(65);
+        assert!(crate::toolbar_custom::import(&mut a, &json!({"format": "solidcraft-shortcuts/1", "keyboard_profile": long})).is_err());
+        assert_eq!(a.preferences.keyboard_profile, "solidworks", "a refused file changes nothing");
+    }
+
+    #[test]
+    fn a_hostile_profile_file_never_applies_a_reserved_or_unknown_key() {
+        let many: Vec<&str> = vec!["X"; 20];
+        let file = json!({"label": " Test ", "provenance": "test", "keys": {
+            "view.fit": ["Ctrl+S", "Escape", "Shift+F9", "Shift+F9", "Hyper+Q", ""],
+            "no.such.command": "Q",
+            "solid.shell": many,
+        }});
+        let profile = crate::keyboard_profiles::parse("test", &file).unwrap();
+        assert_eq!(profile.label, "Test");
+        assert_eq!(profile.mapped["view.fit"], ["Shift+F9"]);
+        assert_eq!(profile.base["view.fit"], ["Shift+F9", "End"]);
+        assert_eq!(profile.mapped["solid.shell"], ["X"]);
+        assert!(!profile.mapped.contains_key("no.such.command"));
+        assert_eq!(profile.reserved.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(), ["Ctrl+S", "Escape"]);
+        assert!(!profile.base.contains_key("sketch.construction"), "a sketch tool and a model command share X");
+        for bad in [json!({}), json!({"label": "", "keys": {}}), json!({"label": "L", "keys": {"view.fit": 3}}), json!({"label": "L", "keys": []})] {
+            assert!(crate::keyboard_profiles::parse("test", &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_shortcut_row_says_under_its_name_where_its_keys_come_from() {
+        let ctx = crate::fonts::test_context();
+        let row_of = |a: &SolveApp, id: &str, label: &str| {
+            let command = command_specs().into_iter().find(|c| c.id == id).unwrap();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(500.0, 100.0))),
+                    |ui| {
+                        ui_kit::scope(ui, |ui| {
+                            shortcut_row(a, ui, command, &["End"], label, false);
+                        });
+                    },
+                );
+            });
+            output.textures_delta.clear();
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.job.text.starts_with(label) => {
+                    let rows = &text.galley.rows;
+                    let last = rows.last().map(|r| text.pos.y + r.min_y()).unwrap_or_default();
+                    Some((text.galley.job.text.clone(), text.pos.x, rows.len(), last))
+                }
+                _ => None,
+            })
+        };
+        let source_of = |a: &SolveApp| row_of(a, "view.isometric", "Isometric View");
+        let mut a = app();
+        let (plain, _, rows, _) = source_of(&a).unwrap();
+        assert_eq!((plain.as_str(), rows), ("Isometric View", 1), "SolidCraft's own keys say nothing");
+        a.preferences.keyboard_profile = "nx".into();
+        let (text, x, rows, last) = source_of(&a).unwrap();
+        assert_eq!(text, "Isometric View\nFrom NX");
+        assert_eq!(rows, 2, "on its own line");
+        assert!((x - 20.0).abs() < 0.5, "at the row's left edge, under the name: {x}");
+        assert!(last > 20.0 + solidcraft_theme::Tokens::get().font_label, "below the name: {last}");
+        // A name shorter than its note: the note still keeps to one line.
+        let (text, _, rows, _) = row_of(&a, "view.fit", "Fit").unwrap();
+        assert_eq!((text.as_str(), rows), ("Fit\nFrom NX", 2), "a short name doesn't wrap its note");
+        bind(&mut a, "view.isometric", "F9", false).unwrap();
+        assert_eq!(source_of(&a).unwrap().0, "Isometric View\nChanged by you");
+    }
+
+    #[test]
+    fn the_shortcuts_page_chooses_a_keyboard_profile_from_its_drop_down() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_SHORTCUTS);
+        h.app.keymap.read_only = false;
+        h.frames(3);
+        let picker = crate::scenario::handle_at("prefs:keyboard_profile").expect("the drop-down is on the page");
+        h.step(&json!({"click": {"handle": "prefs:keyboard_profile"}})).unwrap();
+        h.frames(2);
+        let nx = crate::scenario::handle_at("prefs:keyboard_profile:nx").expect("NX is offered");
+        assert!(nx.y > picker.y, "the list opens below the drop-down");
+        for id in ["solidcraft", "fusion", "inventor", "onshape", "solidworks"] {
+            assert!(crate::scenario::handle_at(&format!("prefs:keyboard_profile:{id}")).is_some(), "{id} is offered");
+        }
+        h.step(&json!({"click": {"handle": "prefs:keyboard_profile:nx"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.preferences.keyboard_profile, "nx");
+        // The note names the key as this platform writes it (the Command key on macOS).
+        let note = format!("{} for Show/Hide Selection is not used: SolidCraft keeps this key for itself.", crate::ui_kit::chord_label("Ctrl+W"));
+        assert!(h.widget(&note).is_some(), "the left-out key is reported: {note}");
     }
 }
 

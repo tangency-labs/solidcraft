@@ -26,7 +26,7 @@ pub(crate) fn start_selected(app: &mut SolveApp) {
     {
         start(app, *component, None);
     } else {
-        app.set_status(app.tr("ui.relink_select_one").to_string(), true);
+        app.set_status(tr!(app, "ui.relink_select_one").to_string(), true);
     }
 }
 
@@ -416,7 +416,7 @@ pub fn show_copies(app: &mut SolveApp, ctx: &egui::Context) {
         crate::ui_kit::Confirm::new(egui::Id::unique("sc_link_copies"), "help", solidcraft_ui_text::tr_label("Link Identical Copies"))
             .actions("Link", "Keep", None)
             .show(ctx, true, |ui| {
-                let text = solidcraft_ui_text::format("ui.link_copies_text", &[("name", &name)]);
+                let text = tr!("ui.link_copies_text", name = &name);
                 crate::ui_kit::text(ui, &text, crate::ui_kit::Text::Report("copies", false));
                 for (id, copy) in &c.copies {
                     crate::ui_kit::text(ui, &format!("  • {copy}"), crate::ui_kit::Text::Report(&format!("copy:{id}"), false));
@@ -586,9 +586,15 @@ mod tests {
         let find =
             |app: &SolveApp, id: u64| context_menu::entries(app, &Target::Component { id }).into_iter().find(|i| i.id == "ui.extractComponent");
         assert!(find(&app, 0).is_none());
-        // Not offered while the component can't go: here, moved without Capture Position
+        assert!(find(&app, component).is_some_and(|i| i.enabled && i.tip.is_none()));
+        // Shown but off while the component can't go, saying why (#18623): here, moved without
+        // Capture Position
         app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [5, 0, 0], "capture": false})).unwrap();
-        assert!(find(&app, component).is_none());
+        let off = find(&app, component).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.tip.as_deref(), Some("Capture or revert the moved components first"));
+        context_menu::run_item(&mut app, &off, egui::Pos2::ZERO);
+        assert!(!app.file_picker_busy(), "a disabled entry asks for no file");
         app.run("component.revert_position", json!({})).unwrap();
         // In Relink Source's place in the Component flyout, right below New Component
         let rows = context_menu::items(&app, &Target::Component { id: component });
@@ -1428,7 +1434,10 @@ mod tests {
         export(30);
         crate::documents::switch(&mut app, 0);
         let prompt = app.link_folders_prompt.first().cloned().expect("asked about the folder on tab return");
-        assert_eq!(prompt.folders, std::slice::from_ref(&folder));
+        // The prompt names the folder as the link spells it. On macOS the temporary folder is
+        // reached through a link (`/var` is `/private/var`), so the same folder is compared.
+        let asked: Vec<String> = prompt.folders.iter().map(|f| engine_folder(std::path::Path::new(f))).collect();
+        assert_eq!(asked, std::slice::from_ref(&folder));
         assert!(app.file_load.idle(), "the file is not read while the question is open");
         assert!((volume(&app) - 1000.0).abs() < 1e-6, "nothing is read before the answer: {}", volume(&app));
         assert_eq!(app.session.execute("component.links", &json!({})).unwrap()["links"][0]["changed"], true);
