@@ -2219,8 +2219,8 @@ mod tests {
         assert!(bind(&mut a, "sketch.point", "Shift+Q", false).is_err(), "{}", everywhere.id);
         assert!(bind(&mut a, "solid.revolve", "Shift+Q", false).is_err(), "{}", everywhere.id);
         // And the other way round.
-        bind(&mut a, "sketch.point", "Shift+W", false).unwrap();
-        assert!(bind(&mut a, everywhere.id, "Shift+W", false).is_err(), "{}", everywhere.id);
+        bind(&mut a, "sketch.point", "Shift+Y", false).unwrap();
+        assert!(bind(&mut a, everywhere.id, "Shift+Y", false).is_err(), "{}", everywhere.id);
     }
 
     /// #4582: the Keyboard Shortcuts page named a bound Shift key "Shift+ShiftLeft": the modifier
