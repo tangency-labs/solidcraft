@@ -709,8 +709,9 @@ pub struct SeamExtreme {
     pub normal_angle_deg: f64,
     /// G2: the largest jump of the normal sections' curvature across the seam, 1/mm.
     pub curvature_jump_per_mm: f64,
-    /// Whether every station is within the gap, angle and curvature tolerances (G2 there).
-    pub g2_at_stations: bool,
+    /// Whether every station is within the angle and curvature tolerances. The gap is not
+    /// judged: a fit sewn within its own tolerance may leave one past Inspect Continuity's.
+    pub smooth_at_stations: bool,
     /// Whether the kernel proves the normals part by more than the angle tolerance somewhere.
     pub kink_proved: bool,
 }
@@ -722,6 +723,21 @@ pub struct SeamExtremes {
     pub seams: Vec<SeamExtreme>,
     /// Seams between two faces of which no station measured, in record indices.
     pub unmeasured: Vec<usize>,
+}
+
+/// One seam's extremes from solidcore's report, judged at `tolerances` as solidcore judges the
+/// stations (each largest value at most its tolerance), for the angle and the curvature only;
+/// `None` when no station measured them.
+pub(crate) fn seam_extreme(seam: &solidcore_ops::continuity::SeamReport, tolerances: &solidcore_ops::continuity::ContinuityTolerances) -> Option<SeamExtreme> {
+    let worst = |order: usize| seam.worst.get(order).and_then(|&i| seam.stations.get(i));
+    let (angle, jump) = (worst(1)?, worst(2)?);
+    Some(SeamExtreme {
+        edge: seam.edge,
+        normal_angle_deg: angle.normal_angle_deg,
+        curvature_jump_per_mm: jump.curvature_jump_per_mm,
+        smooth_at_stations: seam.order_at_stations.is_some_and(|order| order >= 2) && tolerances.angle_rad.is_finite(),
+        kink_proved: seam.g1_all_along == solidcore_ops::continuity::G1AllAlong::NotTangent,
+    })
 }
 
 /// Where a ray first meets a body ([`Body::fire_ray`]).
@@ -2951,8 +2967,8 @@ impl Body {
     /// `stations` even steps of its curve's parameter, its ends included, as solidcore measures
     /// them ([`solidcore_ops::Body::continuity_report`] on every such edge, between the faces'
     /// outward uses), with its verdicts at [`crate::ContinuityTolerances::default`]: whether the
-    /// stations meet G2, and whether the kernel proves the normals part by more than the angle
-    /// somewhere along the seam. Seams with no station measured are listed apart, in record
+    /// stations are within the angle and curvature ([`SeamExtreme::smooth_at_stations`]), and
+    /// whether the kernel proves the normals part by more than the angle somewhere along the seam. Seams with no station measured are listed apart, in record
     /// indices.
     ///
     /// # Errors
@@ -2976,20 +2992,12 @@ impl Body {
             curvature_change_rate_per_mm3: defaults.curvature_change_rate_per_mm3,
         };
         let report = body.continuity_report(order, &[], stations, tolerances).map_err(|e| ops_failure(WHAT, e))?;
-        let worst = |seam: &solidcore_ops::continuity::SeamReport, order: usize| seam.worst.get(order).and_then(|&i| seam.stations.get(i)).copied();
         let mut out = SeamExtremes { seams: Vec::with_capacity(report.seams.len()), unmeasured: report.unmeasured };
         for seam in &report.seams {
-            let (Some(angle), Some(jump)) = (worst(seam, 1), worst(seam, 2)) else {
-                out.unmeasured.push(seam.edge);
-                continue;
-            };
-            out.seams.push(SeamExtreme {
-                edge: seam.edge,
-                normal_angle_deg: angle.normal_angle_deg,
-                curvature_jump_per_mm: jump.curvature_jump_per_mm,
-                g2_at_stations: seam.order_at_stations.is_some_and(|order| order >= 2),
-                kink_proved: seam.g1_all_along == solidcore_ops::continuity::G1AllAlong::NotTangent,
-            });
+            match seam_extreme(seam, &tolerances) {
+                Some(extreme) => out.seams.push(extreme),
+                None => out.unmeasured.push(seam.edge),
+            }
         }
         Ok(out)
     }

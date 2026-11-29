@@ -80,7 +80,7 @@ pub fn seam_continuity(definition: &Definition, body: &crate::kernel::Body, patc
         row.max_normal_angle_deg = row.max_normal_angle_deg.max(seam.normal_angle_deg);
         row.max_curvature_jump_per_mm = row.max_curvature_jump_per_mm.max(seam.curvature_jump_per_mm);
         // solidcore's verdicts at the thresholds: a value that is not a number fails them too.
-        if row.kind != SeamKind::Crease && (!seam.g2_at_stations || seam.kink_proved) {
+        if row.kind != SeamKind::Crease && (!seam.smooth_at_stations || seam.kink_proved) {
             row.over_threshold += 1;
         }
     }
@@ -187,4 +187,46 @@ fn creased_face_pairs(definition: &Definition, patch_roots: Option<&[usize]>) ->
         }
     }
     Ok(pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_geom::subdivision::{EdgeCrease, primitives::Parameters};
+
+    /// A Form of the 2×2 flat sheet's points with `faces` and these cage edges creased.
+    fn sheet(faces: Vec<Vec<usize>>, creased: &[[usize; 2]]) -> Definition {
+        let parameters = Parameters { kind: "plane".into(), dimensions: [40.0; 3], segments: [2, 2, 1], ..Default::default() };
+        let mut cage = parameters.build().unwrap();
+        assert_eq!(cage.points.len(), 9);
+        cage.faces = faces;
+        cage.edge_creases = creased.iter().map(|&edge| EdgeCrease { edge, sharpness: 10.0 }).collect();
+        Definition {
+            placement: Default::default(),
+            cage,
+            parameters,
+            symmetry: None,
+            hierarchy: None,
+            imported: None,
+            pipe: None,
+            profile: None,
+            matching: None,
+        }
+    }
+
+    #[test]
+    fn two_cage_faces_are_a_crease_only_where_every_edge_they_share_is_creased() {
+        // The 2×2 grid's four quads: a crease on edge 4–5 is the one between quads 1 and 3.
+        let grid = vec![vec![0, 1, 4, 3], vec![1, 2, 5, 4], vec![3, 4, 7, 6], vec![4, 5, 8, 7]];
+        let pairs = creased_face_pairs(&sheet(grid, &[[4, 5]]), Some(&[0, 1, 2, 3])).unwrap();
+        assert_eq!(pairs.into_iter().collect::<Vec<_>>(), [(1, 3)]);
+        // Dissolve Edge on 1–4 and then 3–4 leaves an 8-gon and quad 4-5-8-7, which share edges
+        // 4–5 and 4–7 (CodeRabbit on #24047). Their seams cannot be told apart by the faces, so
+        // with only 4–5 creased the pair is not a crease and its seams are judged: a kink on 4–7
+        // is reported rather than hidden.
+        let dissolved = vec![vec![0, 1, 2, 5, 4, 7, 6, 3], vec![4, 5, 8, 7]];
+        assert!(creased_face_pairs(&sheet(dissolved.clone(), &[[4, 5]]), Some(&[0, 1])).unwrap().is_empty());
+        let both = creased_face_pairs(&sheet(dissolved, &[[4, 5], [7, 4]]), Some(&[0, 1])).unwrap();
+        assert_eq!(both.into_iter().collect::<Vec<_>>(), [(0, 1)]);
+    }
 }

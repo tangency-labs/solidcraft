@@ -538,9 +538,51 @@ mod tests {
         for seam in &extremes.seams {
             assert!((seam.normal_angle_deg - 90.0).abs() < 1e-9, "{seam:?}");
             assert!(seam.curvature_jump_per_mm < 1e-9, "{seam:?}");
-            assert!(!seam.g2_at_stations && seam.kink_proved, "{seam:?}");
+            assert!(!seam.smooth_at_stations && seam.kink_proved, "{seam:?}");
         }
         assert!(box_body().seam_extremes(2).is_err(), "fewer stations than the two ends and the middle");
+    }
+
+    #[test]
+    fn a_seams_gap_alone_does_not_make_it_rough_at_its_stations() {
+        // Check Form CAD counts the seams past the angle or the curvature jump (#24047): a seam
+        // whose faces meet tangent and curvature continuous but 0.01 mm apart, past the 0.001 mm
+        // gap, fails solidcore's order at the stations through G0 and still counts as smooth.
+        use solidcore_ops::continuity::{ContinuityTolerances as Tolerances, G1AllAlong, SeamReport, SeamStation};
+        let defaults = tolerances();
+        let tolerances = Tolerances {
+            gap_mm: defaults.gap_mm,
+            angle_rad: defaults.angle_deg.to_radians(),
+            curvature_per_mm: defaults.curvature_per_mm,
+            curvature_change_per_mm2: defaults.curvature_change_per_mm2,
+            curvature_change_rate_per_mm3: defaults.curvature_change_rate_per_mm3,
+        };
+        let station = |gap_mm: f64, angle_deg: f64, jump: f64| SeamStation {
+            edge_fraction: 0.0,
+            point: [0.0; 3],
+            gap_mm,
+            normal_angle_rad: angle_deg.to_radians(),
+            normal_angle_deg: angle_deg,
+            curvature_jump_per_mm: jump,
+            curvature_change_jump_per_mm2: 0.0,
+            curvature_change_rate_jump_per_mm3: 0.0,
+        };
+        let seam = |station: SeamStation| SeamReport {
+            edge: 7,
+            stations: vec![station],
+            worst: [0; 5],
+            order_at_stations: None,
+            g1_all_along: G1AllAlong::Tangent,
+        };
+        assert!(0.01 > defaults.gap_mm, "the station's gap is past the tolerance");
+        let gap_only = crate::body::seam_extreme(&seam(station(0.01, 0.0, 0.0)), &tolerances).unwrap();
+        assert!(gap_only.smooth_at_stations && !gap_only.kink_proved, "{gap_only:?}");
+        assert_eq!(gap_only.edge, 7);
+        // the angle and the curvature still judge, a value that is not a number fails
+        for rough in [station(0.0, 2.0, 0.0), station(0.0, 0.0, 0.02), station(0.0, f64::NAN, 0.0)] {
+            let extreme = crate::body::seam_extreme(&seam(rough), &tolerances).unwrap();
+            assert!(!extreme.smooth_at_stations, "{extreme:?}");
+        }
     }
 
     #[test]
