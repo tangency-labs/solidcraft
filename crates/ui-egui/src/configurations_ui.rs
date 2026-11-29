@@ -4,6 +4,14 @@ use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::DEFAULT_MATERIAL;
+fn folder_name_counts(app: &SolveApp) -> std::collections::BTreeMap<&str, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for group in &app.session.doc.timeline_groups {
+        *counts.entry(group.name.as_str()).or_default() += 1;
+    }
+    counts
+}
+
 /// The Configurations table, its rules and errors.
 pub(super) fn configurations_rows(
     app: &mut SolveApp,
@@ -27,6 +35,7 @@ pub(super) fn configurations_rows(
     let run = |app: &mut SolveApp, error: &mut Option<String>, id: &str, p: Value| {
         *error = app.run(id, p).err();
     };
+    let folder_counts = folder_name_counts(app);
     let labels: Vec<_> = std::iter::once(solidcraft_ui_text::tr_label("Configuration").to_owned())
         .chain(tb.columns.iter().map(|c| {
             let (kind, name) = column_parts(c);
@@ -40,8 +49,17 @@ pub(super) fn configurations_rows(
                     "material" => format!("{}: {name}", solidcraft_ui_text::tr_label("Material")),
                     "appearance" => format!("{}: {name}", solidcraft_ui_text::tr_label("Appearance")),
                     "suppress" => format!("{}: {name}", solidcraft_ui_text::tr_label("Suppress")),
+                    "suppress_joint" => {
+                        let joint_name = v["targets"]
+                            .as_array()
+                            .and_then(|targets| targets.iter().find(|target| target["key"].as_str() == Some(c)))
+                            .and_then(|target| target["target"]["suppress_joint"].as_u64())
+                            .and_then(|id| app.session.doc.joint(id))
+                            .map_or(name, |joint| joint.name.as_str());
+                        format!("{}: {joint_name}", solidcraft_ui_text::tr("config.suppress_joint"))
+                    }
                     "suppress_folder" => {
-                        let folder_name = app
+                        let folder_label = app
                             .session
                             .doc
                             .configs
@@ -52,19 +70,24 @@ pub(super) fn configurations_rows(
                                     && app.session.doc.config_key(column) == *c
                             })
                             .and_then(|column| match column {
-                                solidcraft_engine::doc::config::Column::SuppressFolder(id) => {
-                                    app.session.doc.timeline_group(*id).map(|g| g.name.as_str())
-                                }
+                                solidcraft_engine::doc::config::Column::SuppressFolder(id) => app.session.doc.timeline_group(*id).map(|g| {
+                                    if folder_counts.get(g.name.as_str()).copied().unwrap_or(0) > 1 {
+                                        format!("{} (#{id})", g.name)
+                                    } else {
+                                        g.name.clone()
+                                    }
+                                }),
                                 _ => None,
                             })
-                            .unwrap_or(name);
-                        solidcraft_ui_text::format("config.suppress_folder", &[("name", folder_name)])
+                            .unwrap_or_else(|| name.to_owned());
+                        solidcraft_ui_text::format("config.suppress_folder", &[("name", &folder_label)])
                     }
                     _ => name.to_owned(),
                 })
         }))
         .chain(std::iter::once(solidcraft_ui_text::tr_label("Actions").to_owned()))
         .collect();
+    drop(folder_counts);
     let gap = ui.spacing().item_spacing.x;
     let name_width = tb.rows.iter().map(|(name, _)| ui_kit::ContentWidth::name(ui, name)).fold(0.0, f32::max);
     let status_width = (ui_kit::ContentWidth::label(ui, "Active")
@@ -99,7 +122,7 @@ pub(super) fn configurations_rows(
                 } else {
                     match tb.columns.get(index - 1).map(|column| column_parts(column).0) {
                         Some("param") => 0.9,
-                        Some("suppress" | "suppress_folder") => 1.1,
+                        Some("suppress" | "suppress_joint" | "suppress_folder") => 1.1,
                         Some("material") => 1.2,
                         _ => 1.3,
                     }
@@ -269,7 +292,7 @@ pub(super) fn configurations_rows(
                                             .unwrap_or_default()
                                     });
                                     let (kind, _) = column_parts(column);
-                                    if matches!(kind, "suppress" | "suppress_folder") {
+                                    if matches!(kind, "suppress" | "suppress_joint" | "suppress_folder") {
                                         let (response, toggled) = suppress_box(ui, column, &value);
                                         crate::scenario::publish_handle(&format!("config:new:cell:{column}"), response.rect.center());
                                         if let Some(on) = toggled {
@@ -346,6 +369,7 @@ pub(super) fn configurations_rows(
             .iter()
             .map(|key| match column_parts(key) {
                 ("suppress", name) => format!("{} {name}", solidcraft_ui_text::tr_label("Suppress")),
+                ("suppress_joint", name) => format!("{} {name}", solidcraft_ui_text::tr("config.suppress_joint")),
                 ("suppress_folder", name) => solidcraft_ui_text::format("config.suppress_folder", &[("name", name)]),
                 (_, name) => name.to_owned(),
             })
@@ -434,8 +458,13 @@ fn remove_column(app: &mut SolveApp, error: &mut Option<String>, column: &str) {
         *error = app.run("config.column", json!({"folder": id, "delete": true})).err();
         return;
     }
-    let key = if kind == "suppress" { "feature" } else { kind };
-    *error = app.run("config.column", json!({key:if kind == "face_appearance" {column} else {name},"delete":true})).err();
+    let (key, value) = match kind {
+        "suppress" => ("feature", name),
+        "suppress_joint" => ("joint", column),
+        "face_appearance" => (kind, column),
+        _ => (kind, name),
+    };
+    *error = app.run("config.column", json!({key:value,"delete":true})).err();
 }
 
 /// The key the Configuration (name) column's width is kept under.
@@ -508,15 +537,23 @@ fn column_menu(
             options.push((format!("Suppress {}", f.name), json!({ "feature": f.name })));
         }
     }
+    for j in &app.session.doc.assembly.joints {
+        let key = app.session.doc.config_key(&solidcraft_engine::doc::config::Column::SuppressJoint(j.id));
+        if !columns.contains(&key) {
+            options.push((solidcraft_ui_text::format("config.add_suppress_joint", &[("name", &j.name)]), json!({ "joint": j.id })));
+        }
+    }
+    let folder_counts = folder_name_counts(app);
     for group in &app.session.doc.timeline_groups {
         let key = app.session.doc.config_key(&solidcraft_engine::doc::config::Column::SuppressFolder(group.id));
         if !columns.contains(&key) {
             let base = solidcraft_ui_text::format("config.add_suppress_folder", &[("name", &group.name)]);
-            let duplicate = app.session.doc.timeline_groups.iter().filter(|other| other.name == group.name).count() > 1;
+            let duplicate = folder_counts.get(group.name.as_str()).copied().unwrap_or(0) > 1;
             let label = if duplicate { format!("{base} (#{})", group.id) } else { base };
             options.push((label, json!({ "folder": group.id })));
         }
     }
+    drop(folder_counts);
     for body in &app.session.model.state().bodies {
         for kind in ["material", "appearance"] {
             if !columns.contains(&format!("{kind}:{}", body.name)) {
@@ -649,6 +686,8 @@ fn column_menu(
                     json!({ "params": [n] })
                 } else if let Some(n) = p.get("feature") {
                     json!({ "features": [n] })
+                } else if let Some(n) = p.get("joint") {
+                    json!({ "joints": [n] })
                 } else if let Some(n) = p.get("folder") {
                     json!({ "folders": [n] })
                 } else if let Some(n) = p.get("material") {
@@ -809,7 +848,7 @@ fn value_cell(
     };
     let tab_target = [ui_kit::CellKey::Next, ui_kit::CellKey::Previous].into_iter().any(|key| goes(key).is_some());
     let (kind, _) = column_parts(column);
-    if matches!(kind, "suppress" | "suppress_folder") {
+    if matches!(kind, "suppress" | "suppress_joint" | "suppress_folder") {
         let (response, toggled) = suppress_box(ui, column, value);
         crate::scenario::publish_handle(&format!("config:cell:{name}:{column}"), response.rect.center());
         if let Some(on) = toggled {

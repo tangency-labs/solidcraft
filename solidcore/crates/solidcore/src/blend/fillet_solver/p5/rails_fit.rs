@@ -1177,12 +1177,18 @@ impl FilletSolver {
                         // the next edge of the loop is, and is judged.
                         if back.is_some() {
                             let fil_edge = filleted_edge(solver.solver(), target)?;
-                            let both_ends = |at: &PointClassification<FilletClassObject>| {
-                                side_edge_ends(target, fil_edge, face, at).map(|e| e.len() == 2)
-                            };
+                            let left = side_edge_ends(target, fil_edge, face, leave)?;
+                            let came = side_edge_ends(target, fil_edge, face, &last.end)?;
+                            // the side edges it crosses leaving and coming back stand at the two
+                            // ends between them: the side edge joining both (a loop of the edge
+                            // and one other), or the side edges of the gap between the ends (a
+                            // wall a notch cuts, its edges at either end of the gap: SolidCraft
+                            // #19691, the chamfer of a rim one edge and a notch's arc)
+                            let across_the_gap = !left.is_empty()
+                                && !came.is_empty()
+                                && [0, 1].iter().all(|i| left.contains(i) || came.contains(i));
                             let run = [Extent1d::from_min_max(d_leave, d_back)];
-                            if both_ends(leave)?
-                                && both_ends(&last.end)?
+                            if across_the_gap
                                 && in_span_stretches(solver.solver(), k, target, &curve, &run)?
                                     .is_empty()
                             {

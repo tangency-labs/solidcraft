@@ -140,11 +140,16 @@ that triggered the notification. Each invocation uses a fresh guest instance.
 Handler results use the existing 1 MiB JSON reply limit; retained panel data is
 limited to 16 MiB in total. Exceeding either limit reports a typed limit error.
 
-A handler cannot refresh its plugin's docked panel yet. It runs on a scratch copy of the
-session, so a `ui.set-data` call it makes does not reach the open panel; only the handler's JSON
-reply is kept (up to the limits above), and no panel reads it. Until the panel contract lands
-(#19516, phase 3 of RFC 0015), give the panel a Refresh button whose entry reads the design and
-calls `ui.set-data`, as the entries a panel runs do (see Docked panels below).
+A listener can refresh its own plugin's docked panel with `ui.set-data`. The host
+adopts successful panel updates from the handler's scratch session and merges them
+into the open panel once per frame. The handler cannot update another plugin's
+panel, edit the design, write files, or change panel visibility. Listeners run only
+while their plugin's panel or workspace is open. Closing both stops delivery.
+
+If changes finish during a handler call, the host folds them into one more call
+for the latest design; it never queues one call per edit. A failed handler leaves
+the triggering edit successful and shows its error in its own panel. Retained panel
+data stays within the 16 MiB total limit above.
 
 ## Classifying points and reading surface normals
 
@@ -177,6 +182,14 @@ leaves the design and undo history unchanged.
 ## Installing
 
 **Install plugin…** in **Preferences > Plugins** (desktop only) picks a plugin `.zip`.
+**Install from URL…** beside it takes a repository on GitHub. Paste it and choose
+**Review package** to download its release package, then review it on the same confirmation screen.
+Accepted forms are `owner/repo` or `owner/repo@<tag>`, and `https://github.com/owner/repo`,
+optionally followed by `/releases/latest`, `/releases/tag/<tag>` or `/tree/<tag>`. A tag must be one
+safe URL path segment. Other hosts, protocols and URL forms are refused. The repository must have
+exactly one plugin `.zip` among the release's files, in a stable, versioned release, served from the
+repository's own release downloads. Missing or ambiguous packages are refused; source archives are not installed.
+GitHub lists a SHA256 digest for each file and the download must match it, as for plugin updates.
 One confirmation screen shows its name, version, summary, requested permissions and entry placements.
 Each command group explains its access in plain words: files, designs, application settings or other plugins.
 Use **Browse…** to choose each requested folder, or type or paste its absolute local path.
@@ -228,7 +241,8 @@ files or grants. The response includes an `approval` hash of the exact manifest 
 It also includes `archive`, a hash of the whole `.zip`, which covers the plugin's other files too.
 Send both as `approval` and `archive` when installing the reviewed package. A changed package returns
 a typed `invalid_input` error for `approval` or `archive` before any files or grants are written. The dialog always
-sends both hashes; programmatic callers may omit it to install directly without a prior review.
+sends both hashes; programmatic callers installing a local `path` may omit them to install directly
+without a prior review.
 Replacing an installed plugin with the same id requires `"replace": true`.
 The response includes name, version, description, required `capabilities`, `min_host_version`,
 `optional_capabilities`, `granted_capabilities`, `extensions`, permissions, requested `limits`, the app's
@@ -241,10 +255,36 @@ with `granted_capabilities` to see which optional features this host supports. C
 describe host API availability; the separate `approve` object still controls command groups,
 folders and memory. `extensions` contains inert plugin metadata.
 
+For a URL install, give exactly one of `path` or `url`. First call `plugin.install` with the URL and
+`"dry_run": true`, review the returned package and permissions, then install with the same URL,
+both returned hashes and the selected approvals:
+
+```json
+{"url": "https://github.com/maker/gears", "dry_run": true}
+```
+
+```json
+{
+  "url": "https://github.com/maker/gears",
+  "approval": "COPY_THE_APPROVAL_FROM_THE_REVIEWED_DRY_RUN",
+  "archive": "COPY_THE_ARCHIVE_FROM_THE_REVIEWED_DRY_RUN",
+  "approve": {"command_groups": []}
+}
+```
+
+URL installation requires both hashes. The reply's `source` names the repository (`github.com/owner/repo`). It fetches the package again and refuses to install if either
+hash has changed since review. The same zip checks, limits and permission review apply. The host
+stores the selected `owner/repo` for later updates even if the manifest has no `updates.github`.
+Later updates retain that repository; a package naming a different repository is refused.
+For a downloaded update installed from a local `path`, `repository` can name the reviewed
+`owner/repo` to retain; the returned approval covers that metadata too. URL installs infer it from `url`.
+These calls never open a dialog, and neither review nor installation runs plugin code.
+
 A zip holds one plugin, with `plugin.json` and its component at the top or inside one top-level folder.
 The existing `solidcraft_io::safe_zip` reader refuses absolute paths, `..`, symlinks and device entries.
 The installer limits the archive to 256 entries, each file to 16 MiB (an importer component may be up to 64 MiB), and input and unpacked content to
-64 MiB. The manifest has a separate 64 KiB cap. Before publication, the host checks
+64 MiB. The manifest has a separate 64 KiB cap. Panel layout files have their own limits:
+256 KiB per file and 1 MiB across distinct layout files in one plugin. Before publication, the host checks
 `min_host_version`, then parses and validates the manifest. It refuses unknown or incompatible
 required capabilities; unsupported optional capabilities are left ungranted. It unpacks into a
 hidden `.install-…` folder beside the installed plugins, then renames it to `plugins/<id>/`.
@@ -253,7 +293,7 @@ The entries resolve immediately, with no restart.
 ## Updates
 
 A plugin can name the GitHub repository it is released from, and SolidCraft 0.49 and later offer its
-new versions on its card. Older versions refuse a manifest with this field.
+new versions on its card. Installing from a URL also records that repository for updates. Older versions refuse a manifest with this field.
 
 ```json
 {"id": "gears", "name": "Gears", "version": "1.0.0", "updates": {"github": "maker/gears"}}
@@ -289,7 +329,7 @@ The command surface exposes management without opening dialogs:
 | Command | Parameters | Result |
 |---|---|---|
 | `plugin.check` | `{path}`: a package folder or `.zip` | `{ok, id, name, version, kind, approval, entries, problems: [{severity, field, problem, fix}]}`; installs nothing |
-| `plugin.install` | `{path, approval?, archive?, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}], fuel?, memory_mib?, input_folder?}}` | Package description and installation status, including declared `entry_points` |
+| `plugin.install` | `{path?, url?, approval?, archive?, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}], fuel?, memory_mib?, input_folder?}}`; exactly one of `path` or `url`; URL installation requires both reviewed hashes | Package description and installation status, including declared `entry_points` |
 | `plugin.list` | `{}` | `{plugins: [{manifest, commands, disabled}]}` |
 | `plugin.remove` | `{id, remove_user_data?: bool}` (default: false) | `{id, removed: true}` |
 | `plugin.grants` | `{}` | `{grants: [{id, status, package_hash, command_groups, folders, fuel?, memory_mib?, input_folder?}]}` |
@@ -598,7 +638,8 @@ listeners and viewport overlays remain follow-up work.
 ## Integration APIs
 
 Preferences and the Plugins menu share `plugin_install::start(app)` in
-`crates/ui-egui/src/plugin_install.rs`. It selects a zip, calls `plugin.install` with `dry_run: true`,
+`crates/ui-egui/src/plugin_install.rs`. The local path selects a zip, and the URL form supplies a
+repository (`owner/repo[@ref]` or a GitHub URL). Both call `plugin.install` with `dry_run: true`,
 draws the confirmation screen and submits `plugin.install` with the reviewed `approval` and `archive` hashes and selected `approve` object.
 Successful installation persists grants in desktop preferences and the shared grant store; successful
 removal and `plugin.revoke` delete them. `SolveApp::share_plugin_grants`, called once after the
@@ -1041,8 +1082,7 @@ key is the argument the plugin receives. The design follows the
   is only `{"type": "object"}`.
 - **Reserved lists.** Without the annotation, `bodies` and `body_ids` take bodies and send their
   names (`items` may be `{"type": "string"}`), and `selection`, `target` and `targets` take edges,
-  faces and bodies as references. A list of options to tick (`items` a string `oneOf`, see
-  "Icons and pictures") is not a selection field. Any other array still leaves Run off.
+  faces and bodies as references. Any other array still leaves Run off.
 - **Picking.** The first selection field takes the viewport's picks when the dialog opens, and
   starts with what is selected that it takes. The other fields start empty, so one selection never
   fills two fields. Clicking a field makes it the one that picks; its clear button, its list of
@@ -1082,30 +1122,6 @@ relative path to an `.svg` file inside the package:
   entry has the generic plugin icon. Importers use the same image checks and fallback as commands.
 - On a `oneOf` option it is that option's picture in the dropdown. Pictures show when every option
   of the choice names one that passed the check below; otherwise the dropdown shows the titles alone.
-- **Icon buttons.** `"x-solidcraft-choice": {"version": 1, "style": "buttons"}` on the choice
-  draws its options as a row of icon buttons instead of the dropdown. Each button's tooltip is the
-  option's title. The selected button has the dialog's accent fill, and its icon is drawn with the
-  lighter lines the app uses on a dark surface, so it follows the theme, the accent and the
-  colour-vision setting. The dialog draws the dropdown instead when an option has no picture that
-  passed the check, or when the row is wider than the dialog.
-- **Toggle buttons.** On an `array` with `uniqueItems: true` whose `items` is exactly
-  `{"type": "string", "oneOf": [...]}`, the same annotation draws one toggle button per option.
-  The value is the list of the selected consts, in the order of the options; `minItems` and
-  `maxItems` are the counts Run checks, and `default` is a list of consts. Without the annotation,
-  or when the buttons cannot be drawn, the list shows one checkbox per option. Options of such a
-  list take no `x-solidcraft-when`.
-
-  ```json
-  "sides": {"type": "array", "title": "Edge banding", "uniqueItems": true, "default": ["front"],
-    "x-solidcraft-choice": {"version": 1, "style": "buttons"},
-    "items": {"type": "string", "oneOf": [
-      {"const": "front", "title": "Front", "x-solidcraft-icon": "icons/front.svg"},
-      {"const": "back", "title": "Back", "x-solidcraft-icon": "icons/back.svg"}
-    ]}}
-  ```
-
-  The annotation changes only how the dialog draws the field. The manifest check refuses any other
-  `version` or `style`, and the annotation on a property that is not one of these two.
 - The image is drawn like the app's own icons, and must be one: SolidCraft's icon SVG subset
   (the check the built-in icons pass, see `crates/look/icons/design/tools/lint_icons.py`).
   `viewBox="0 0 64 64"`; absolute `M L C Q A Z` paths, circles, groups with a clip or opacity,
@@ -1313,6 +1329,20 @@ for `host@0.1` optionally when its component does not import the query. The boun
 at most 32 strings and reports API availability only; it does not approve file access, command
 groups, input folders or increased memory, run commands, or open dialogs.
 
+Plugins can read their effective sandbox budgets through the separate additive import
+`craft:host/limits@0.1.0`, declared in `crates/craft-plugin/wit-host/plugin.wit`.
+Declare required `host@0.1` when importing this interface. Its read-only `get()` returns
+`execution-limits`: `fuel` (total allowed fuel), `memory-bytes` (allowed linear memory),
+`fuel-left` (remaining fuel), and `deadline-ms` (remaining guest execution time in milliseconds).
+The values reflect the effective manifest budgets after host ceilings and installation approval,
+including smaller hook budgets and the fixed deadline for long jobs. Host calls do not consume
+guest execution time. The query uses one host call and does not raise any limit.
+
+This interface is linked alongside both plugin WIT versions; existing imports and worlds stay
+unchanged. Older guests need no rebuild. A guest importing limits requires a host release that
+provides it; use `min_host_version` to declare that minimum. Listing `host@0.1` as optional does
+not make a static limits import optional.
+
 An optional manifest capability cannot make a static WIT import optional. A component that
 unconditionally imports an interface absent from a host cannot load there, even if that
 capability is listed as optional. Keep unavailable interfaces out of such a component's imports,
@@ -1385,6 +1415,10 @@ An MCP caller uses `execute` with the same `<plugin>.<entry>` command and an env
 and `event`, remain entry data and do not invoke `ui-provider.on-event`. Programmatic calls open
 no forms.
 
+A button's event carries in `row` the selection of the table or item list the user picked in last;
+tables with `select: "none"` leave it alone, and with nothing picked there is no `row`. A
+multi-select table sends its picked row ids joined with commas.
+
 The component updates cells with `ui.set-data`, for example `/jobs/0/id` = `text("op1")` and
 `/jobs/0/name` = `text("Pocket")`. Values are typed scalars, with lengths in mm and angles in
 degrees. Slash paths identify cells; no JSON arrays cross the UI WIT interface. A table row may
@@ -1398,12 +1432,49 @@ workspaces' placements and does not cancel a command already running.
 
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
+A panel can keep its layout in a separate JSON file in the package:
+`"layout": {"file": "layouts/operations.json"}`. The file contains the same
+`{"root": 0, "nodes": [...]}` object as an inline layout. Inline layouts keep working.
+Workspace panels use these same declarations, so they can use layout files too.
+Paths follow the icon package rules: relative paths with forward slashes, plain names,
+no `.` or `..` components, no links, at most 128 characters, ending in `.json`.
+The host reads and validates files when it loads the manifest, before install review,
+dialogs or the runtime `describe` comparison. Missing, unreadable, oversized or invalid
+files refuse the manifest with a message naming the file. Each file is at most 256 KiB;
+all distinct layout files together are at most 1 MiB, separate from plugin.json's 64 KiB cap.
+
 Panels are transient view state, cleared when a design closes or the plugin is disabled.
 The host remembers placement by plugin id, panel id and dock zones. Code and data updates keep
 that placement. Changing the allowed zones or initial zone opens a new section in a legal dock.
 Limits are eight panels per plugin, 512 widgets per layout, 1 MiB of data per panel and 100,000
 rows. The widget count includes every layout node, toolbar button, form field and table column.
 Lists and tables scroll virtually.
+
+### Panels from the UI kit's own controls (preview)
+
+With `"ui_version": 2`, a layout node may be a `controls` widget: a tree of the app's own UI kit
+controls, drawn by the same functions as the built-in panels. The design is in
+[design/plugin-ui.md](design/plugin-ui.md), and every control with its props is listed in
+[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md), generated from the kit.
+
+```json
+{"widget": {"controls": {"root":
+  {"control": "column", "id": "setup", "children": [
+    {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set-coolant"},
+    {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "post"}
+  ]}
+}}}
+```
+
+For now a `controls` layout is declared in `plugin.json` only: the WIT `ui` records have no
+`controls` case yet, so a component's `ui-provider.describe` can't return one. Each node has a
+`control` and an `id` that is unique in the panel. A prop is a flag, a number,
+text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` name entries in
+`runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
+naming a control or prop the app doesn't have draws the "needs a newer SolidCraft" placeholder.
+Rust plugins can build the tree with the generated `panel!` macro in
+[crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
+16 levels.
 
 ## Commands and permissions
 
@@ -1663,6 +1734,22 @@ are listed in `runtime.commands`:
   (subject to the caller's file scope), in one step through a temporary file beside it, and only
   when the whole export succeeded. An export that fails, traps, runs out of fuel or is cancelled
   leaves the folder as it was.
+- **Several files.** An export slot may declare `"output": "files"`; the default is `"file"`,
+  which keeps the single-file behaviour above. With `files`, `export-file` returns the bytes of a
+  zip archive the plugin builds (stored or deflated entries), containing files with relative,
+  `/`-separated paths. The WIT signature stays the same. File › Export offers **Folder…** and **.zip…** after the options.
+  For a programmatic call, name the slot with `format`: a `path` ending in `.zip` (ignoring case)
+  receives the original zip; any other path is the destination folder. For example,
+  `{"path":"/exports/sheets","format":"cabinet.sheets","options":{}}` writes into that folder.
+  Before writing either target, the app checks the entire archive: at most 10,000 entries,
+  at most 256 MiB uncompressed in total and per entry, no absolute paths, `..`, drive letters,
+  backslashes, links, devices, duplicate paths or case-colliding names. Malformed archives and
+  file/folder name conflicts are refused too. Folder output uses temporary files in a staging
+  folder beside the destination, then moves the completed folder into place. Existing files
+  are preserved unless `overwrite: true` permits replacement; unrelated files are kept. A failed
+  write leaves the destination unchanged and removes staging files. Zip targets use the existing
+  atomic file writer and replacement behaviour. The reply's `files` array lists the paths written
+  (the zip path for a zip target); `bytes` is the returned zip's size.
 - **Plugin data.** `"needs_plugin_data": true` marks a slot that will also read the design's own
   data of its plugin (RFC 0015 §5). The flag is accepted, but exporters do not yet receive plugin
   data. The export runs without it and its reply carries a warning saying so. The `storage@0.1`
@@ -1809,3 +1896,16 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   than the data). The data is saved back byte for byte. Nothing is downloaded, installed or run.
   `storage.list` lists every plugin that keeps data in the open design, with its `status`
   (`ready`, `migrate`, `missing`, `disabled` or `older`) and size.
+
+
+## Precompile for repeated CLI imports
+
+Run `solidcraft-cli plugin precompile <plugin>` with an installed plugin's name or id
+before repeated CLI or headless calls. We compile its component with Cranelift into
+the per-user plugin cache and wait until the cache is written, without running plugin
+code. Later calls load that code. The command reports whether it wrote code or found
+it already cached, and refuses if no writable cache folder is configured.
+The desktop app fills this cache in the background by itself; existing call behavior
+does not change. Scripts and control clients can use `plugin.precompile` with
+`{"plugin":"id"}`, returning `plugin`, `version`, `cached` (`already` or
+`written`) and elapsed `seconds`.

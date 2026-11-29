@@ -605,6 +605,7 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     let what = match kind {
         Some("command_panic") => "An internal error stopped a command (the design was left unchanged)",
         Some("kernel_panic_recovered") => "The geometry kernel hit an internal error (caught; the operation failed)",
+        Some("device_lost_recovered") => "The graphics device was lost and SolidCraft made a new one (nothing closed)",
         Some("unclean_exit") => "An earlier SolidCraft session ended without recording a clean exit",
         _ => "SolidCraft hit an internal error",
     };
@@ -1109,6 +1110,7 @@ mod tests {
             round_edges: false,
             picked_faces: false,
             radius: String::new(),
+            placement: Default::default(),
         };
         dialog.inputs.get_mut(0).unwrap().items = vec![Sel::Body { name: "Stock".into() }];
         dialog.inputs.get_mut(1).unwrap().items = vec![Sel::Body { name: "Cutter".into() }];
