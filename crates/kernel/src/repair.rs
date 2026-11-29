@@ -292,19 +292,22 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     Ok((current, report))
 }
 
-/// `body` with every shell's faces turned over, when it is a closed solid whose volume is proved
-/// negative (`solidcore_ops::Body::check_solid`: [`solidcore_ops::SolidTest::VolumeNegative`]) and
-/// the turned body passes that check; `None` for anything else (an open part, a mesh, a solid
-/// facing out, or one that fails another test), which is left as it is, and for any failure to
-/// turn it: that never stops the repair. Known limit: a body of exactly one shell only; a solid
-/// with voids (several shells) is left as it is.
+/// `body` with its one shell's faces turned over, when it is a closed solid inside out; `None` for
+/// anything else (an open part, a mesh, several shells, a solid facing out, one failing another
+/// test) and for any failure to turn it: that never stops the repair. A record whose closed shell
+/// faces inward converts with the material on the outer side of every face, so `check_solid` stops
+/// at `SolidTest::Invalid` (`SmBrep::AssertValid` #8: the region a ray from outside finds is the
+/// bounded one) before its volume's sign. The turned body is the same geometry with every side
+/// reversed, its volume the body's negated: it is kept only when it passes `check_solid` (valid,
+/// its volume proved positive), which proves the body's volume negative. Known limit: a solid with
+/// voids (several shells) is left as it is.
 fn turned_outward(body: &Body) -> Option<Body> {
     let r = body.record();
     if body.is_mesh() || body.is_surface() || r.shells.len() != 1 || r.faces.is_empty() || !r.edges.iter().all(|e| e.uses.len() >= 2) {
         return None;
     }
-    let inside_out = |b: &Body| b.ops_body().and_then(|form| form.0.check_solid().err()).and_then(|e| e.not_solid_test());
-    if inside_out(body) != Some(solidcore_ops::SolidTest::VolumeNegative) {
+    let failed = body.ops_body()?.0.check_solid().err()?.not_solid_test()?;
+    if !matches!(failed, solidcore_ops::SolidTest::Invalid | solidcore_ops::SolidTest::VolumeNegative) {
         return None;
     }
     let mut record = r.clone();
@@ -318,8 +321,8 @@ fn turned_outward(body: &Body) -> Option<Body> {
     // The edges' uses follow the faces' sides: canonical order walks them again.
     let record = record.canonical().ok()?.brep;
     let turned = Body::from_record(record).ok()?.with_color(body.color());
-    let outward = turned.ops_body().is_some_and(|form| form.0.check_solid().is_ok());
-    outward.then_some(turned)
+    turned.ops_body()?.0.check_solid().ok()?;
+    Some(turned)
 }
 
 fn largest_tolerance(r: &Brep) -> f64 {
@@ -757,7 +760,9 @@ mod tests {
         let all_turned: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, true)).collect();
         let inside_out = crate::surfaces::taken(&good, r, &all_turned).unwrap();
         let form = inside_out.ops_body().unwrap();
-        assert_eq!(form.0.check_solid().err().and_then(|e| e.not_solid_test()), Some(solidcore_ops::SolidTest::VolumeNegative));
+        // Built from a record, an inward shell fails SmBrep::AssertValid #8 (the region a ray from
+        // outside finds is the bounded one) before its volume's sign is reached.
+        assert_eq!(form.0.check_solid().err().and_then(|e| e.not_solid_test()), Some(solidcore_ops::SolidTest::Invalid));
         let opts = RepairOptions { gap: 0.2, patch_holes: false, heal_first: true };
         let (fixed, report) = repair(&inside_out, &opts).unwrap();
         assert!(report.reoriented && report.changed(), "{report:?}");
