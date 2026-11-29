@@ -9706,7 +9706,8 @@ pub(crate) fn prefill_emboss_face(s: &Session, d: &mut Dialog) {
         let p = profile.region.interior_point();
         let world = plane.origin + plane.x * p.x + plane.y * p.y;
         let Some(Sel::Face { body, index, point }) = face_sel_on(s, None, world) else { return };
-        let coplanar = planar_face(s, &body, index).is_some_and(|(_, n)| n.dot(plane.normal()).abs() > 1.0 - 1e-9);
+        let normal = plane.normal();
+        let coplanar = planar_face(s, &body, index).is_some_and(|(_, n)| (n - normal).len().min((n + normal).len()) < 1e-6);
         if !coplanar || !s.body_visible(&body) {
             return;
         }
