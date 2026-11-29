@@ -1123,6 +1123,21 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             .map(str::to_string)
             .collect();
         let keys: Vec<String> = faces.iter().map(crate::dialogs::stretch_face_key).collect();
+        // A new Stretch opens with X at its default 10 mm. The first face picked on Y or Z says
+        // which way to stretch: that default goes to the face's axis, not alongside it, so a Y
+        // face does not stretch X first. An X the user changed in any way stays.
+        if d.editing.is_none()
+            && seen.is_empty()
+            && let Some((first, ..)) = faces.first()
+            && *first != 0
+            && !faces.iter().any(|(a, ..)| *a == 0)
+            && let Some((s, distance, at)) = d.kind.stretch_row_mut(0)
+            && *s == 0
+            && at.trim().is_empty()
+            && crate::dialogs::is_default_stretch_distance(&app.session.doc, distance)
+        {
+            distance.clear();
+        }
         for ((axis, sign, _), key) in faces.iter().zip(&keys) {
             if seen.contains(key) {
                 continue;

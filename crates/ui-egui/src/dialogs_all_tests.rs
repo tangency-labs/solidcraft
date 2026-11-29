@@ -4617,3 +4617,40 @@ fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
         assert!(error.contains("unknown tapped thread `unknown_size`"), "{error}");
     }
 }
+
+/// A new Stretch opens with X at its default 10 mm. A face picked first on Y says which way to
+/// stretch: the default goes to Y instead of stretching X first and Y after (#20512). An X the
+/// user typed stays, alongside the Y.
+#[test]
+fn a_stretch_face_picked_first_on_y_takes_the_default_from_x() {
+    let start = |x_distance: Option<&str>| -> Vec<String> {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let st = h.app.session.model.state();
+        let body = st.bodies[0].name.clone();
+        let b = &st.bodies[0].body;
+        let side = b.faces((b.size() * 2e-3).max(1e-3)).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.y > 0.99)).unwrap();
+        let mut d = Dialog::for_command(&h.app, "solid.stretch").unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: body.clone() }];
+        d.inputs[1].items = vec![Sel::Face { body, index: side.index, point: Vec3::new(20.0, 30.0, 10.0) }];
+        if let Some(x) = x_distance
+            && let Some((_, distance, _)) = d.kind.stretch_row_mut(0)
+        {
+            *distance = x.into();
+        }
+        h.app.dialog = Some(d);
+        h.frame();
+        let d = h.app.dialog.as_ref().unwrap();
+        let commands = apply_commands(&h.app, d).unwrap();
+        let p = commands
+            .iter()
+            .map(|(_, p)| if p.get("params").is_some() { p["params"].clone() } else { p.clone() })
+            .find(|p| p.get("stretches").is_some())
+            .unwrap_or_else(|| panic!("no stretch in {commands:?}"));
+        p["stretches"].as_array().unwrap().iter().map(|s| s["direction"].as_str().unwrap().to_string()).collect()
+    };
+    // No X typed: only Y, toward the picked face.
+    assert_eq!(start(None), ["+y"]);
+    // X typed: X stays, then Y.
+    assert_eq!(start(Some("15 mm")), ["+x", "+y"]);
+}

@@ -241,6 +241,13 @@ pub(crate) fn stretch_face(app: &SolveApp, pick: &Sel) -> Option<(usize, usize, 
     Some((axis, usize::from(c[axis] < 0.0), *point))
 }
 
+/// Whether a Stretch row's distance is still the window's default for a new Stretch (10 mm, as
+/// written by default or in the design's unit), not one the user typed.
+pub(crate) fn is_default_stretch_distance(doc: &solidcraft_engine::doc::Document, distance: &str) -> bool {
+    let d = distance.trim();
+    d == "10 mm" || d == crate::length_input::model(doc, 10.0)
+}
+
 /// What a face picked for a Stretch's cut is remembered by, once it has set its axis.
 pub(crate) fn stretch_face_key((axis, sign, p): &(usize, usize, Vec3)) -> String {
     format!("{axis}:{sign}:{:.6}:{:.6}:{:.6}", p.x, p.y, p.z)
