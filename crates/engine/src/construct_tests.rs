@@ -1939,3 +1939,11 @@ fn spherical_cap_face_centre_snaps_to_sphere_centre_not_circular_rim_edge() {
     assert!(near(pt, Vec3::new(0.0, 0.0, 0.0)), "expected sphere centre (0, 0, 0), got {:?}", pt);
     assert!((pt.z - 6.0).abs() > 1.0, "incorrectly snapped to rim circle centre (0, 0, 6)");
 }
+
+#[test]
+fn an_axis_of_planes_a_hair_from_parallel_refuses_as_parallel() {
+    let mut s = part();
+    let b = json!({"plane": {"origin": [0, 0, 10], "normal": [0, 2e-9, 1]}});
+    let error = s.execute("construct.axis.two_planes", &json!({"a": "XY", "b": b})).unwrap_err().to_string();
+    assert!(error.contains("the planes are parallel"), "{error}");
+}
