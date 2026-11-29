@@ -56,6 +56,7 @@ pub(super) fn read_for_command(s: &Session, p: &Value, cmd: &str) -> Result<Sket
 
 /// Keep `sk` as sketch `id`.
 pub(super) fn write(doc: &mut Document, id: u64, sk: Sketch) -> Result<()> {
+    sk.validate_spline_handles()?;
     *doc.sketch_mut(id)? = sk;
     Ok(())
 }
@@ -74,6 +75,7 @@ pub(super) fn update<T>(s: &mut Session, id: u64, f: impl FnOnce(&Session, &Docu
 /// The checks an edited sketch passes before it is kept.
 pub(super) fn checked(sk: &Sketch) -> Result<()> {
     sk.validate_periodic_splines()?;
+    sk.validate_spline_handles()?;
     Ok(())
 }
 
@@ -130,6 +132,7 @@ pub(super) fn edit_sheet<T>(
     if source != *design {
         return Err(bad(cmd, "a sheet sketch cannot change the source design or its parameters"));
     }
+    checked(&candidate)?;
     let solved = s.edit_drawing(cmd, |drawing| {
         let (_, solved) = drawing.edit_sheet_sketch(&design, entry.sketch, |sketch| {
             *sketch = candidate;

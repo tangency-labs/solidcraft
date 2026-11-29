@@ -655,3 +655,26 @@ fn external_equal_is_dropped_when_pasting_to_another_sketch_or_design() {
     assert!(strs(&out_other["constraints"]).is_empty());
     assert!(!sketch(&b, sb2).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { .. })));
 }
+
+#[test]
+fn copied_spline_keeps_its_guides_and_can_delete_one_after_paste() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let out = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [8, 6], [17, 2], [25, 10], [20, 18], [3, 15]]}));
+    let spline = out["curves"][0].as_str().unwrap().to_owned();
+    let sid = s.active_sketch.unwrap();
+    run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+    run(&mut s, "sketch.copy", json!({"entities": [spline]}));
+    run(&mut s, "sketch.paste", json!({"at": [100, 50]}));
+    let sk = sketch(&s, sid);
+    sk.validate_spline_handles().unwrap();
+    let pasted = sk.curves.iter().find(|c| c.id != spline && matches!(c.kind, CurveKind::Spline { .. })).unwrap();
+    let guides: Vec<_> = sk.curves.iter().filter(|c| c.spline_handle_of.as_deref() == Some(pasted.id.as_str())).collect();
+    assert_eq!(guides.len(), 6);
+    let third = guides[2].id.clone();
+    run(&mut s, "sketch.delete", json!({"entities": [third]}));
+    let sk = sketch(&s, sid);
+    sk.validate_spline_handles().unwrap();
+    let back: Sketch = serde_json::from_str(&serde_json::to_string(sk).unwrap()).unwrap();
+    back.validate_spline_handles().unwrap();
+}
