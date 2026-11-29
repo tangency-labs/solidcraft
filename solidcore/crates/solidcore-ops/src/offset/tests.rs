@@ -5128,6 +5128,7 @@ fn a_napkin_ring_grows_by_its_rims_ring_tori() {
     let (grown, [faces, edges, vertices], made) = grown_napkin_ring(1.0);
     made.unwrap();
     assert!(grown.is_manifold_solid().unwrap());
+    assert_eq!(grown.solid_count().unwrap(), 1);
     grown.check_solid().unwrap();
     let report = grown.check(crate::CheckLevel::All).unwrap();
     assert_eq!(report.failures, 0, "{}", report.text);
@@ -5148,5 +5149,9 @@ fn a_napkin_ring_grows_by_its_rims_ring_tori() {
         "area {measured_area} vs {want_area} within {bound} (tolerance {tolerance})"
     );
     let [f, _, _] = grown.counts().unwrap();
-    assert_eq!(f, faces + 2, "the ring's {faces} faces, {edges} edges, {vertices} vertices");
+    assert_eq!(
+        f,
+        faces + 2,
+        "the ring's {faces} faces, {edges} edges, {vertices} vertices"
+    );
 }
