@@ -440,7 +440,7 @@ crates/engine/src/cmd/compare.rs:enclosed_volume cross,dot,triangles
 crates/engine/src/cmd/component.rs:absolute_target normalized
 crates/engine/src/cmd/component.rs:move_occurrence normalized
 crates/engine/src/cmd/component_align.rs:align atan2,cross,dot,normalized
-crates/engine/src/cmd/component_clone.rs:build triangles
+crates/engine/src/cmd/component_clone.rs:build_to triangles
 crates/engine/src/cmd/component_clone.rs:mesh_distance cross,dot,triangles
 crates/engine/src/cmd/component_link.rs:placement_transform normalized
 crates/engine/src/cmd/component_matrix.rs:axis_angle atan2,dot,normalized
