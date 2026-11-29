@@ -21,13 +21,10 @@ crates/doc/src/config_styles.rs:Document::configuration_face_indices dot,normali
 crates/doc/src/construct.rs:closest_point_on_polyline dot
 crates/doc/src/construct.rs:edge_point_at_pick dot,normalized
 crates/doc/src/construct.rs:face_axis_ends cross,dot
-crates/doc/src/construct.rs:facing cross,dot,normalized
 crates/doc/src/construct.rs:lies_on_mesh closest_on_triangle
 crates/doc/src/construct.rs:plane dot
-crates/doc/src/construct.rs:plane_plane cross,dot,normalized
 crates/doc/src/construct.rs:resolve_geo_plane cross,dot,normalized
 crates/doc/src/construct.rs:straight_direction normalized
-crates/doc/src/construct.rs:surface_normal dot,normalized
 crates/doc/src/document.rs:AlignFrame::resolve normalized
 crates/doc/src/document.rs:Document::resolve_plane_in cross,dot,normalized
 crates/doc/src/document.rs:MeshData::eq triangles

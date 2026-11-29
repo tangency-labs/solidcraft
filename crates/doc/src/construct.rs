@@ -1239,79 +1239,6 @@ fn along(ctx: &Ctx, g: &GeoRef, t: f64) -> Result<(Vec3, Vec3)> {
     }
 }
 
-/// The surface's unit normal at (the point of the surface nearest) `p`, and that point.
-fn surface_normal(s: FaceSurface, p: Vec3) -> Option<(Vec3, Vec3)> {
-    match s {
-        FaceSurface::Plane { normal, point } => Some((p - normal * (p - point).dot(normal), *normal)),
-        FaceSurface::Cylinder { origin, axis, radius } => {
-            let w = p - origin;
-            let r = (w - axis * w.dot(axis)).normalized()?;
-            Some((origin + axis * w.dot(axis) + r * radius, r))
-        }
-        FaceSurface::Sphere { center, radius } => {
-            let r = (p - center).normalized()?;
-            Some((center + r * radius, r))
-        }
-        FaceSurface::Cone { apex, axis, half_angle } => {
-            let w = p - apex;
-            let radial = (w - axis * w.dot(axis)).normalized()?;
-            // The generator through p's side, and the normal square to it in the axial plane.
-            let line = axis * half_angle.cos() + radial * half_angle.sin();
-            let n = (radial * half_angle.cos() - axis * half_angle.sin()).normalized()?;
-            Some((apex + line * w.dot(line), n))
-        }
-        FaceSurface::Torus { center, axis, major, minor } => {
-            let w = p - center;
-            let radial = (w - axis * w.dot(axis)).normalized()?;
-            let tube = center + radial * major;
-            let n = (p - tube).normalized()?;
-            Some((tube + n * minor, n))
-        }
-    }
-}
-
-/// A point over `s` where the face turns towards `towards` (a reference plane's normal): around
-/// the axis of a cylinder, cone or torus, turned `angle` about it; straight at it on a sphere. Of
-/// the two sides, the one `at` is on (#8822).
-fn facing(s: FaceSurface, at: Vec3, towards: Vec3, angle: f64) -> Result<Vec3> {
-    let side = |d: Vec3, w: Vec3| if d.dot(w) < 0.0 { d * -1.0 } else { d };
-    let around = |axis: Vec3, w: Vec3| -> Result<(Vec3, f64)> {
-        let d = (towards - axis * towards.dot(axis))
-            .normalized()
-            .ok_or_else(|| bad("the reference is square to the face's axis: every plane tangent to the face meets it at a right angle"))?;
-        let d = d * angle.cos() + axis.cross(d) * angle.sin();
-        let r = w - axis * w.dot(axis);
-        Ok((side(d, r), r.len()))
-    };
-    if !angle.is_finite() {
-        return Err(bad("the angle is not a number"));
-    }
-    Ok(match s {
-        FaceSurface::Plane { .. } => at,
-        FaceSurface::Cylinder { origin, axis, radius } => {
-            let w = at - origin;
-            let (d, _) = around(axis.into(), w)?;
-            origin + axis * w.dot(axis) + d * radius
-        }
-        FaceSurface::Cone { apex, axis, .. } => {
-            let w = at - apex;
-            let (d, r) = around(axis.into(), w)?;
-            apex + axis * w.dot(axis) + d * r.max(1e-6)
-        }
-        // On the outer equator, where the tube faces away from the axis.
-        FaceSurface::Torus { center, axis, major, minor } => {
-            let (d, _) = around(axis.into(), at - center)?;
-            center + d * (major + minor)
-        }
-        FaceSurface::Sphere { center, radius } => {
-            if angle.abs() > 1e-12 {
-                return Err(bad("a sphere has no axis to turn the plane about: leave the angle out"));
-            }
-            center + side(towards, at - center) * radius
-        }
-    })
-}
-
 /// What a tangent plane touches: a surface of one of the analytic kinds, or a face of any other
 /// kind (a spline face, such as a loft's), kept as its body and its index there.
 enum Touched<'a> {
@@ -1352,20 +1279,6 @@ fn face_normal_near(b: &ModelBody, face: usize, at: Vec3) -> Result<(Vec3, Vec3)
     Ok((on, n))
 }
 
-/// Where two planes meet.
-fn plane_plane(a: &Plane, b: &Plane) -> Option<(Vec3, Vec3)> {
-    let (n1, n2) = (a.normal(), b.normal());
-    let d = n1.cross(n2);
-    let l2 = d.len2();
-    if l2 < 1e-18 {
-        return None;
-    }
-    let (h1, h2) = (n1.dot(a.origin), n2.dot(b.origin));
-    let o = (n2.cross(d) * h1 + d.cross(n1) * h2) * (1.0 / l2);
-    Some((o, d.normalized()?))
-}
-
-/// Closest points of two lines: their midpoint (where they meet, if they do).
 /// The bodies a construction built from `refs` lies on: each face, edge and vertex pick's body,
 /// and the bodies of the constructions it is built from. Empty when any pick is not on a body
 /// (a fixed point, the origin, a plane, a world axis, a sketch) or is not found: such a
@@ -1457,7 +1370,7 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
 }
 
 /// Drop `at` onto the plane midway between two parallel planes. `None` when they are not
-/// parallel; the bisector of planes that meet is the midplane constructor's, below.
+/// parallel; the bisector of planes that meet is `kernel::datum::midplane`'s.
 pub(crate) fn midway(a: (Vec3, Vec3), b: (Vec3, Vec3), at: Vec3) -> Option<Vec3> {
     let (pa, na) = a;
     let (pb, nb) = b;
@@ -1474,86 +1387,50 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
     match p {
         PlaneRef::Midplane { a, b, old_frame } => {
             let (pa, pb) = (plane(ctx, a)?, plane(ctx, b)?);
-            let (na, nb) = (pa.normal(), pb.normal());
-            if let Some(center) = midway((pa.origin, na), (pb.origin, nb), pa.origin) {
-                // A design saved before the midplane took a world plane's frame keeps the
-                // frame it was saved with: the first plane's own origin and axes (#18260).
-                if *old_frame {
-                    return Plane::new(center, pa.x, pa.y).ok_or_else(degenerate);
-                }
-                // Two planes that are parallel to a world plane give a midplane in that world
-                // plane's frame: its origin on the world axis and not at the point the planes
-                // were picked, and its axes the world's. A sketch on it then keeps its world
-                // place when it is moved onto the midplane (#18260).
-                let frame = if na.z.abs() > 1.0 - 1e-6 {
-                    Some(Plane::XY)
-                } else if na.x.abs() > 1.0 - 1e-6 {
-                    Some(Plane::YZ)
-                } else if na.y.abs() > 1.0 - 1e-6 {
-                    Some(Plane::XZ)
-                } else {
-                    None
-                };
-                return match frame {
-                    Some(frame) => Ok(frame.offset(center.dot(frame.normal()))),
-                    // Not parallel to a world plane: the midplane keeps the first plane's axes.
-                    None => Plane::new(center, pa.x, pa.y).ok_or_else(degenerate),
-                };
+            let m = kernel::datum::midplane(&pa, &pb)?;
+            let parallel = matches!(kernel::datum::planes_meet(&pa, &pb), Err(kernel::KernelError::Datum(DatumRefusal::ParallelPlanes)));
+            // Planes that meet take the kernel's bisector; parallel planes keep the frame they were saved with (#18260).
+            if !parallel || *old_frame {
+                return Ok(m);
             }
-            // Meeting at an angle: the plane through their line that halves the angle.
-            let (o, dir) = plane_plane(&pa, &pb).ok_or_else(degenerate)?;
-            let n = (na - nb).normalized().ok_or_else(degenerate)?;
-            Plane::new(o, dir, n.cross(dir)).ok_or_else(degenerate)
-        }
-        PlaneRef::TwoEdges { a, b } => {
-            let ((o1, d1), (o2, d2)) = (line(ctx, a)?, line(ctx, b)?);
-            let n = match d1.cross(d2).normalized() {
-                Some(n) if (o2 - o1).dot(n).abs() <= 1e-6 * (1.0 + (o2 - o1).len()) => n,
-                Some(_) => return Err(bad("the edges are not in one plane")),
-                None => d1.cross(o2 - o1).normalized().ok_or_else(|| bad("the edges are on one line"))?,
+            // Parallel planes parallel to a world plane give a midplane in that world plane's frame: its origin on the world axis
+            // and not at the point the planes were picked, and its axes the world's. A sketch on it then keeps its world place (#18260).
+            let na = pa.normal();
+            let frame = if na.z.abs() > 1.0 - 1e-6 {
+                Some(Plane::XY)
+            } else if na.x.abs() > 1.0 - 1e-6 {
+                Some(Plane::YZ)
+            } else if na.y.abs() > 1.0 - 1e-6 {
+                Some(Plane::XZ)
+            } else {
+                None
             };
-            Plane::new(o1, d1, n.cross(d1)).ok_or_else(degenerate)
+            Ok(match frame {
+                Some(frame) => frame.offset(m.origin.dot(frame.normal())),
+                None => m,
+            })
         }
+        PlaneRef::TwoEdges { a, b } => kernel::datum::plane_through_lines(line(ctx, a)?, line(ctx, b)?).map_err(|e| worded(Asked::PlaneTwoEdges, e)),
         PlaneRef::AxisPoint { axis, point: at } => {
-            let (origin, dir) = line(ctx, axis)?;
-            let dir = dir.normalized().ok_or_else(|| bad("the axis has no direction"))?;
-            let p = match point(ctx, at) {
-                Ok(p) => {
-                    let delta = p - origin;
-                    let across = delta - dir * delta.dot(dir);
-                    if across.len().is_finite() && across.len() >= 1e-9 {
-                        p
-                    } else if let GeoRef::Edge { at: pick, name } = at.as_ref() {
-                        // When the centre of a circular edge lies on the axis, resolve to the picked point on the edge.
-                        edge_point_at_pick(ctx.st, *pick, name).unwrap_or(p)
-                    } else {
-                        p
-                    }
-                }
-                Err(e) => {
-                    // Non-circular edges are not converted to centres by `point`; resolve to the picked edge point.
-                    if let GeoRef::Edge { at: pick, name } = at.as_ref() {
-                        edge_point_at_pick(ctx.st, *pick, name).ok_or(e)?
-                    } else {
-                        return Err(e);
-                    }
-                }
+            let l = line(ctx, axis)?;
+            let on_edge = match at.as_ref() {
+                GeoRef::Edge { at: pick, name } => edge_point_at_pick(ctx.st, *pick, name),
+                _ => None,
             };
-            let delta = p - origin;
-            let across = delta - dir * delta.dot(dir);
-            if !across.len().is_finite() || across.len() < 1e-9 {
-                return Err(bad(
-                    "the point is on the axis: pick a point off the axis to define a unique plane. For a plane square to the axis through this point, use Plane Through Point, Square To Line",
-                ));
-            }
-            Plane::new(origin, dir, across).ok_or_else(degenerate)
+            let p = match point(ctx, at) {
+                Ok(p) => p,
+                Err(e) => on_edge.ok_or(e)?,
+            };
+            // A circular edge's centre on the axis: the plane goes through the point picked on the edge.
+            let plane = match (kernel::datum::plane_through_line_and_point(l, p), on_edge) {
+                (Err(kernel::KernelError::Datum(DatumRefusal::PointOnAxis)), Some(q)) => kernel::datum::plane_through_line_and_point(l, q),
+                (through, _) => through,
+            };
+            plane.map_err(|e| worded(Asked::AxisPoint, e))
         }
         PlaneRef::ThreePoints { a, b, c } => {
             let (pa, pb, pc) = (point(ctx, a)?, point(ctx, b)?, point(ctx, c)?);
-            if (pb - pa).cross(pc - pa).len() < 1e-9 {
-                return Err(bad("the three points are on one line"));
-            }
-            Plane::new(pa, pb - pa, pc - pa).ok_or_else(degenerate)
+            kernel::datum::plane_through_points(pa, pb, pc).map_err(|e| worded(Asked::ThreePoints, e))
         }
         PlaneRef::Tangent { face, at, reference, angle } => {
             let s = match touched(ctx, face)? {
@@ -1571,28 +1448,25 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             };
             let at = match reference {
                 Some(r) => {
-                    let towards = plane(ctx, r)?.normal().normalized().ok_or_else(degenerate)?;
+                    let towards = plane(ctx, r)?.normal();
                     let angle = angle.as_ref().map(|a| Document::eval_in(ctx.vals, a, Kind::Angle)).transpose()?.unwrap_or(0.0);
-                    facing(s, *at, towards, angle)?
+                    if !angle.is_finite() {
+                        return Err(bad("the angle is not a number"));
+                    }
+                    kernel::datum::facing_point(s, *at, towards, angle).map_err(|e| worded(Asked::Tangent, e))?
                 }
                 None => *at,
             };
-            let (on, n) = surface_normal(s, at).ok_or_else(|| bad("the point is on the face's axis"))?;
+            let (on, n) = kernel::datum::surface_foot_and_normal(s, at).map_err(|e| worded(Asked::Tangent, e))?;
             Plane::from_normal(on, n).ok_or_else(degenerate)
         }
         PlaneRef::Perpendicular { plane: base, line: l } => {
             let pl = plane(ctx, base)?;
-            let (o, d) = line(ctx, l)?;
-            let n = d
-                .cross(pl.normal())
-                .normalized()
-                .ok_or_else(|| bad("the line is square to the plane: every plane through it is perpendicular; pick a line in or along the plane"))?;
-            Plane::new(o, d, n.cross(d)).ok_or_else(degenerate)
+            kernel::datum::plane_perpendicular_through_line(&pl, line(ctx, l)?).map_err(|e| worded(Asked::Perpendicular, e))
         }
         PlaneRef::SquareToLine { line: l, point: at } => {
             let (_, d) = line(ctx, l)?;
-            let d = d.normalized().ok_or_else(|| bad("the line has no direction"))?;
-            Plane::from_normal(point(ctx, at)?, d).ok_or_else(degenerate)
+            Plane::from_normal(point(ctx, at)?, d).ok_or_else(|| bad("the line has no direction"))
         }
         PlaneRef::AlongPath { path, t } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
@@ -1601,8 +1475,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
         }
         PlaneRef::ThroughPoint { base, point: at } => {
             let b = ctx.doc.resolve_plane_in(ctx.vals, base, ctx.depth + 1, ctx.component, Some(ctx.st))?;
-            let n = b.normal().normalized().ok_or_else(degenerate)?;
-            Ok(Plane { origin: b.origin + n * (point(ctx, at)? - b.origin).dot(n), ..b })
+            Ok(kernel::datum::plane_through_point(&b, point(ctx, at)?)?)
         }
         _ => ctx.doc.resolve_plane_in(ctx.vals, p, ctx.depth + 1, ctx.component, Some(ctx.st)),
     }
