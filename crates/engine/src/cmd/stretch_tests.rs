@@ -390,3 +390,21 @@ fn features_after_a_stretch_build_on_the_stretched_body_and_follow_it() {
     let (_, max, _) = size(&s);
     assert!((max.x - 52.0).abs() < 1e-6, "{max:?}");
 }
+
+#[test]
+fn a_body_in_a_moved_component_stretches_by_its_own_size() {
+    // A 40 x 30 x 20 box in a component shown 50 mm along x: the stretch works in the
+    // component's frame, so the box grows by the distance wherever the component is shown.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0]}));
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+x", "distance": 15}));
+    let (min, max, volume) = size(&s);
+    assert!((max.x - min.x - 55.0).abs() < 1e-6, "{min:?} {max:?}");
+    assert!((volume - 55.0 * 30.0 * 20.0).abs() < 1e-6, "{volume}");
+    // A cut measured from the face at y = 30 (in the component), 10 back: y = 20.
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+y", "from": [20, 30, 10], "at": -10, "distance": 5}));
+    let (min, max, _) = size(&s);
+    assert!((max.y - min.y - 35.0).abs() < 1e-6, "{min:?} {max:?}");
+}

@@ -72,7 +72,7 @@ pub fn stretch(
     }
 }
 
-/// The lengthening: the deepest band behind the cut that is a prism, then its passes.
+/// The lengthening: the deepest band behind the cut that is a prism, doubled and scaled.
 fn lengthen(body: &Body, s: &Stretch) -> Result<std::result::Result<Body, Refused>> {
     let cut = s.cut();
     let mut found = None;
@@ -89,30 +89,28 @@ fn lengthen(body: &Body, s: &Stretch) -> Result<std::result::Result<Body, Refuse
     let Some(depth) = found else {
         return Ok(Err(Refused::Stretch(why)));
     };
-    // The body is split once and every pass lengthens its own copy of the original band, laid
-    // end to end: lengthening the last pass's result instead compounds what each scale does to
-    // the band's edges, and a long stretch (800 mm on a 40 mm block) then fails to join.
-    let passes = s.passes(depth);
-    let Some(first) = passes.first() else {
+    // The body is split once; the band is doubled by joining it to a moved copy of itself, then
+    // scaled once. Lengthening a pass's result again instead compounds what each scale does to
+    // the band's edges (800 mm on a 40 mm block failed to join), and a thin band near the side
+    // that stays took thousands of passes.
+    let Some(plan) = s.lengthen(depth) else {
         return Ok(Ok(body.copy()?));
     };
-    let band = slab(body, &first.base, &first.cut)?.ok_or(Error::Empty)?;
-    let behind = halves(body, &first.base)?.map(|(behind, _)| behind);
-    let ahead = halves(body, &first.cut)?
+    let mut band = slab(body, &plan.base, &plan.cut)?.ok_or(Error::Empty)?;
+    let behind = halves(body, &plan.base)?.map(|(behind, _)| behind);
+    let ahead = halves(body, &plan.cut)?
         .map(|(_, ahead)| ahead)
         .ok_or(Error::Empty)?;
-    let mut pieces: Vec<Body> = behind.into_iter().collect();
-    for (k, pass) in passes.iter().enumerate() {
-        let piece = band.copy()?;
-        piece.transform(&pass.scale)?;
-        for earlier in passes.iter().take(k) {
-            piece.transform(&earlier.shift)?;
-        }
-        pieces.push(piece);
-        ahead.transform(&pass.shift)?;
+    for doubling in &plan.doublings {
+        let copy = band.copy()?;
+        copy.transform(doubling)?;
+        band = union_all(vec![band, copy])?;
     }
-    pieces.push(ahead);
-    Ok(Ok(union_all(pieces)?))
+    band.transform(&plan.scale)?;
+    ahead.transform(&plan.shift)?;
+    Ok(Ok(union_all(
+        behind.into_iter().chain([band, ahead]).collect(),
+    )?))
 }
 
 /// The shrink: the slab in front of the cut taken out, the part ahead moved back.
@@ -121,7 +119,12 @@ fn shrink(body: &Body, s: &Stretch) -> Result<std::result::Result<Body, Refused>
         Ok(plan) => plan,
         Err(why) => return Ok(Err(Refused::Stretch(why))),
     };
-    if let Err(why) = prism(body, s, &plan.cut, &plan.far)? {
+    let checked = if s.is_thin_shrink() {
+        Ok(())
+    } else {
+        prism(body, s, &plan.cut, &plan.far)?
+    };
+    if let Err(why) = checked {
         let mut search = s.shrink_search();
         while let Some((_, far)) = search.next(s) {
             let fits = prism(body, s, &plan.cut, &far)?.is_ok();
@@ -255,7 +258,7 @@ mod tests {
         let (lo, _) = out.bounds().unwrap();
         assert!((size(&out)[0] - 55.0).abs() < 1e-6 && lo[0].abs() < 1e-6);
         assert!((out.volume(1e-9).unwrap() - 55.0 * 20.0 * 10.0).abs() < 1e-6);
-        // A long stretch takes several passes and is still one solid of the right size.
+        // A long stretch doubles the band and is still one solid of the right size.
         let out = stretch(&block, [20.0, 0.0, 0.0], X, 500.0)
             .unwrap()
             .unwrap();

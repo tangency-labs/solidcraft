@@ -11,7 +11,7 @@
 //!
 //! This module holds the geometry: the classification of a band's faces ([`band`]), and every
 //! number the operation needs, worked out by [`Stretch`]: the cut planes, how deep a band to try,
-//! the passes that lengthen it with their maps, the shrink's slab and move, and the search for
+//! the lengthening (the band doubled, then scaled once), the shrink's slab and move, and the search for
 //! the longest shrink that builds. `solidcore-ops` sequences the cuts, maps and unions.
 //!
 //! Not upstream: SolidCraft's Stretch (its issue 20512), moved here from SolidCraft's kernel
@@ -34,8 +34,11 @@ pub const SQUARE: f64 = 1e-9;
 /// Halvings of the search for the longest shrink that builds, when a shrink is refused.
 pub const SHRINK_SEARCH_STEPS: usize = 12;
 /// The most one pass lengthens the band behind the cut by (its new length over its old one):
-/// scaling a band scales its edges' tolerances with it, so a long stretch takes several passes.
+/// scaling a band scales its edges' tolerances with it, so a long stretch doubles the band first.
 pub const MAX_LENGTHEN: f64 = 8.0;
+/// The thinnest slab a stretch cuts out to check or lengthen, in mm (a micron): the kernel cannot
+/// cut one much thinner, and none thinner hides a detail the stretch would change.
+pub const THINNEST: f64 = 1e-3;
 
 /// An affine map in the row-vector convention: rows 0 to 2 the images of x, y and z, row 3 the
 /// translation (`p' = p·A + t`), the fourth column `(0, 0, 0, 1)`.
@@ -96,15 +99,18 @@ pub struct CutPlane {
     pub level: f64,
 }
 
-/// One pass of a lengthening: the band from `base` to `cut` scaled by `scale`, the part ahead
-/// of `cut` moved by `shift`, the part behind `base` kept.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Pass {
+/// A lengthening: the band from `base` to `cut` doubled by joining it to a copy of itself moved
+/// by each of `doublings` in turn, then scaled by `scale` (at most [`MAX_LENGTHEN`]) to reach the
+/// cut plus the distance; the part ahead of `cut` moved by `shift`, the part behind `base` kept.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lengthen {
     /// The band's far side.
     pub base: CutPlane,
     /// The cut plane.
     pub cut: CutPlane,
-    /// The band's map: a scale along the direction about `base`.
+    /// The moves of the band's copy at each doubling, its length so far along the direction.
+    pub doublings: Vec<Matrix>,
+    /// The doubled band's map: a scale along the direction about `base`.
     pub scale: Matrix,
     /// The map of the part ahead of the cut.
     pub shift: Matrix,
@@ -278,12 +284,16 @@ impl Stretch {
     }
 
     /// The depths of band to try behind the cut, deepest first: half the body behind the cut,
-    /// halved each time down to a thousandth of the body's size (at least 10⁻³ mm), whichever is
-    /// deeper; each with the band's far side.
+    /// halved each time down to a thousandth of the body's size (at least [`THINNEST`]), whichever is
+    /// deeper; each with the band's far side. None when the cut is within twice [`THINNEST`] of the
+    /// side that stays.
     #[must_use]
     pub fn band_depths(&self) -> Vec<(f64, CutPlane)> {
         let behind = self.level - self.lo;
-        let thinnest = ((self.hi - self.lo) * 1e-3).max(1e-3).min(behind / 2.0);
+        if !(behind / 2.0 >= THINNEST) {
+            return Vec::new();
+        }
+        let thinnest = ((self.hi - self.lo) * 1e-3).max(THINNEST).min(behind / 2.0);
         let mut depth = behind / 2.0;
         let mut out = Vec::new();
         loop {
@@ -295,27 +305,29 @@ impl Stretch {
         }
     }
 
-    /// The passes that lengthen a band `depth` deep behind the cut by the distance, each at
-    /// most [`MAX_LENGTHEN`] times the band's length. Empty for a shrink.
+    /// The lengthening of a band `depth` deep behind the cut by the distance: the band doubled
+    /// until it is within [`MAX_LENGTHEN`] of its new length, then scaled once, so however thin
+    /// the band and long the stretch, it takes a few joins and one scale. `None` for a shrink.
     #[must_use]
-    pub fn passes(&self, depth: f64) -> Vec<Pass> {
+    pub fn lengthen(&self, depth: f64) -> Option<Lengthen> {
         if !self.grows() || !(depth > 0.0) {
-            return Vec::new();
+            return None;
         }
         let base = self.level - depth;
-        let mut left = self.distance;
-        let mut out = Vec::new();
-        while left > self.eps && out.len() < 4096 {
-            let step = left.min(depth * (MAX_LENGTHEN - 1.0));
-            out.push(Pass {
-                base: self.plane(base),
-                cut: self.cut(),
-                scale: scale_along(self.n, base, (depth + step) / depth),
-                shift: translation(self.n * step),
-            });
-            left -= step;
+        let total = depth + self.distance;
+        let mut length = depth;
+        let mut doublings = Vec::new();
+        while length * MAX_LENGTHEN < total && doublings.len() < 64 {
+            doublings.push(translation(self.n * length));
+            length *= 2.0;
         }
-        out
+        Some(Lengthen {
+            base: self.plane(base),
+            cut: self.cut(),
+            doublings,
+            scale: scale_along(self.n, base, total / length),
+            shift: translation(self.n * self.distance),
+        })
     }
 
     /// A shrink's slab and move.
@@ -324,7 +336,7 @@ impl Stretch {
     /// [`Refusal::TooDeep`] when the shrink takes out everything in front of the cut plane.
     pub fn shrink(&self) -> Result<Shrink, Refusal> {
         let shrink = -self.distance;
-        if !(self.level + shrink < self.hi - self.eps) {
+        if !(self.level + shrink < self.hi - THINNEST.max(self.eps)) {
             return Err(Refusal::TooDeep {
                 shrink,
                 room: self.hi - self.level,
@@ -335,6 +347,13 @@ impl Stretch {
             far: self.plane(self.level + shrink),
             shift: translation(self.n * -shrink),
         })
+    }
+
+    /// Whether a shrink is thinner than [`THINNEST`]: its slab is too thin to cut out and check,
+    /// and too thin to hide a detail it would change, so it is made unchecked.
+    #[must_use]
+    pub fn is_thin_shrink(&self) -> bool {
+        !self.grows() && -self.distance < THINNEST
     }
 
     /// The search for the longest shrink that builds, as the shrink is refused.

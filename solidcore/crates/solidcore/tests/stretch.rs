@@ -55,25 +55,33 @@ fn the_cut_planes_face_the_direction_and_cover_the_body() {
 }
 
 #[test]
-fn a_long_stretch_takes_passes_of_at_most_eight_times_the_band() {
+fn a_long_stretch_doubles_the_band_then_scales_it_at_most_eight_times() {
     let (lo, hi) = block();
     let s = Stretch::of_box(lo, hi, [20.0, 0.0, 0.0], X, 500.0).unwrap();
     // Half the body behind the cut first: 10 mm.
     let (depth, base) = s.band_depths()[0];
     assert_eq!((depth, base.level), (10.0, 10.0));
-    let passes = s.passes(depth);
-    // 70 mm a pass (8 x 10 less the 10 the band is), 500 mm in all: 8 passes.
-    assert_eq!(passes.len(), 8);
-    let mut grown = 0.0;
-    for p in &passes {
-        // The band's far side stays, its cut side goes to the cut plus the step.
-        assert!((apply(&p.scale, [10.0, 5.0, 5.0])[0] - 10.0).abs() < 1e-12);
-        let step = apply(&p.shift, [0.0; 3])[0];
-        assert!((apply(&p.scale, [20.0, 5.0, 5.0])[0] - (20.0 + step)).abs() < 1e-9);
-        assert!(step <= 70.0 + 1e-12);
-        grown += step;
-    }
-    assert!((grown - 500.0).abs() < 1e-9);
+    let plan = s.lengthen(depth).unwrap();
+    // 510 mm of band from 10: doubled to 20, 40, 80 (80 x 8 = 640 >= 510), then scaled 510 / 80.
+    let moves: Vec<f64> = plan
+        .doublings
+        .iter()
+        .map(|m| apply(m, [0.0; 3])[0])
+        .collect();
+    assert_eq!(moves, [10.0, 20.0, 40.0]);
+    assert!((apply(&plan.scale, [10.0, 5.0, 5.0])[0] - 10.0).abs() < 1e-12);
+    assert!((apply(&plan.scale, [90.0, 5.0, 5.0])[0] - 520.0).abs() < 1e-9);
+    assert!((apply(&plan.shift, [0.0; 3])[0] - 500.0).abs() < 1e-12);
+    // A short stretch scales the band alone; a thin band and a long stretch take a few doublings.
+    assert!(s.lengthen(depth).is_some());
+    let short = Stretch::of_box(lo, hi, [20.0, 0.0, 0.0], X, 15.0).unwrap();
+    assert!(short.lengthen(10.0).unwrap().doublings.is_empty());
+    let thin = Stretch::of_box(lo, hi, [1e-4, 0.0, 0.0], X, 5.0).unwrap();
+    assert!(thin.lengthen(5e-5).unwrap().doublings.len() <= 14);
+    assert!(Stretch::of_box(lo, hi, [20.0, 0.0, 0.0], X, -5.0)
+        .unwrap()
+        .lengthen(10.0)
+        .is_none());
 }
 
 #[test]
@@ -84,6 +92,29 @@ fn the_band_halves_down_to_a_thousandth_of_the_body() {
     assert_eq!(depths.first(), Some(&10.0));
     assert_eq!(depths.last(), Some(&0.04));
     assert!(depths.windows(2).all(|w| w[1] < w[0]));
+    // A cut within two microns of the side that stays leaves no band to lengthen.
+    let near = Stretch::of_box(lo, hi, [1.5e-3, 0.0, 0.0], X, 5.0).unwrap();
+    assert!(near.band_depths().is_empty());
+    let just = Stretch::of_box(lo, hi, [2e-3, 0.0, 0.0], X, 5.0).unwrap();
+    assert_eq!(
+        just.band_depths().iter().map(|d| d.0).collect::<Vec<_>>(),
+        [1e-3]
+    );
+}
+
+#[test]
+fn a_shrink_under_a_micron_is_thin_and_one_leaving_under_a_micron_is_too_deep() {
+    let (lo, hi) = block();
+    let thin = Stretch::of_box(lo, hi, [20.0, 0.0, 0.0], X, -5e-4).unwrap();
+    assert!(thin.is_thin_shrink() && thin.shrink().is_ok());
+    assert!(!Stretch::of_box(lo, hi, [20.0, 0.0, 0.0], X, -2e-3)
+        .unwrap()
+        .is_thin_shrink());
+    assert!(!Stretch::of_box(lo, hi, [20.0, 0.0, 0.0], X, 5e-4)
+        .unwrap()
+        .is_thin_shrink());
+    let deep = Stretch::of_box(lo, hi, [20.0, 0.0, 0.0], X, -(20.0 - 1e-6)).unwrap();
+    assert!(matches!(deep.shrink(), Err(Refusal::TooDeep { .. })));
 }
 
 #[test]

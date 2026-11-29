@@ -4,7 +4,7 @@
 use std::f64::consts::PI;
 
 use super::*;
-use crate::body::{make_box, make_cone, make_cylinder};
+use crate::body::{make_box, make_cone, make_cylinder, make_sphere};
 use crate::boolean::{boolean, union_all};
 use crate::BooleanOp;
 
@@ -282,4 +282,106 @@ fn a_long_stretch_with_a_hole_along_it_keeps_the_hole_whole() {
         volume(&out)
     );
     assert!(out.check(crate::CheckLevel::All).unwrap().is_valid());
+}
+
+#[test]
+fn a_cut_near_the_side_that_stays_builds_or_is_refused_and_never_hangs() {
+    // Once a cut 0.1 µm from the face hung (thousands of passes on a thin band) and one 0.1 µm
+    // off failed with NotSolid; now two microns is the nearest that lengthens.
+    let block = make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap();
+    for at in [1e-6, 1e-4, 1.5e-3] {
+        assert_eq!(
+            stretch(&block, [at, 0.0, 0.0], X, 5.0).unwrap().err(),
+            Some(Refused::Stretch(Refusal::Misses)),
+            "{at}"
+        );
+    }
+    for at in [2e-3, 1e-2] {
+        let out = stretch(&block, [at, 0.0, 0.0], X, 5.0).unwrap().unwrap();
+        assert!(
+            close(bounds(&out).1[0], 45.0, 1e-6) && close(volume(&out), 9000.0, 1e-6),
+            "{at}"
+        );
+    }
+    // A thin band and a long stretch: a few doublings, one scale.
+    let out = stretch(&block, [2e-3, 0.0, 0.0], X, 300.0)
+        .unwrap()
+        .unwrap();
+    assert!(close(bounds(&out).1[0], 340.0, 1e-6) && close(volume(&out), 68000.0, 1e-4));
+    assert!(out.check(crate::CheckLevel::All).unwrap().is_valid());
+}
+
+#[test]
+fn a_shrink_under_a_micron_is_made_and_one_leaving_under_a_micron_is_too_deep() {
+    let block = make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap();
+    for d in [1e-7, 1e-5, 5e-4, 2e-3] {
+        let out = stretch(&block, [20.0, 0.0, 0.0], X, -d).unwrap().unwrap();
+        assert!(close(bounds(&out).1[0], 40.0 - d, 1e-9), "{d}");
+    }
+    let r = stretch(&block, [20.0, 0.0, 0.0], X, -(20.0 - 1e-6)).unwrap();
+    assert!(
+        matches!(r, Err(Refused::Stretch(Refusal::TooDeep { .. }))),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn far_tiny_huge_and_slanted_bodies_stretch_true() {
+    let far = make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap();
+    far.transform(&crate::affine::translation([1.0e5, -2.0e5, 3.0e4]).unwrap())
+        .unwrap();
+    let out = stretch(&far, [1.0e5 + 20.0, 0.0, 0.0], X, 15.0)
+        .unwrap()
+        .unwrap();
+    assert!(close(bounds(&out).1[0], 1.0e5 + 55.0, 1e-6) && close(volume(&out), 11000.0, 1e-4));
+    let tiny = make_box([0.0; 3], [0.04, 0.02, 0.01]).unwrap();
+    let out = stretch(&tiny, [0.02, 0.0, 0.0], X, 0.015).unwrap().unwrap();
+    assert!(close(bounds(&out).1[0], 0.055, 1e-12));
+    let huge = make_box([0.0; 3], [40000.0, 20000.0, 10000.0]).unwrap();
+    let out = stretch(&huge, [20000.0, 0.0, 0.0], X, 15000.0)
+        .unwrap()
+        .unwrap();
+    assert!(close(bounds(&out).1[0], 55000.0, 1e-6));
+    // A block turned 45° about z, stretched along its own length.
+    let turned = make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap();
+    turned
+        .transform(&crate::affine::rotation([0.0; 3], Z, PI / 4.0).unwrap())
+        .unwrap();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let out = stretch(&turned, [20.0 * h, 20.0 * h, 0.0], [h, h, 0.0], 10.0)
+        .unwrap()
+        .unwrap();
+    assert!(close(volume(&out), 10000.0, 1e-6), "{}", volume(&out));
+    let out = stretch(&turned, [20.0 * h, 20.0 * h, 0.0], [h, h, 0.0], -10.0)
+        .unwrap()
+        .unwrap();
+    assert!(close(volume(&out), 6000.0, 1e-6), "{}", volume(&out));
+}
+
+#[test]
+fn a_hollow_and_a_two_piece_body_stretch_and_a_ball_is_refused() {
+    // A 40 x 20 x 20 block with a closed 20 x 10 x 10 void at x 10…30: the cut at 20 crosses it,
+    // so 10 more adds 10 x (400 - 100).
+    let hollow = minus(
+        make_box([0.0; 3], [40.0, 20.0, 20.0]).unwrap(),
+        make_box([10.0, 5.0, 5.0], [20.0, 10.0, 10.0]).unwrap(),
+    );
+    let out = stretch(&hollow, [20.0, 0.0, 0.0], X, 10.0)
+        .unwrap()
+        .unwrap();
+    assert!(
+        close(volume(&out), 14000.0 + 3000.0, 1e-4),
+        "{}",
+        volume(&out)
+    );
+    // Two blocks side by side in one body, both crossed by the cut.
+    let two = union_all(vec![
+        make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap(),
+        make_box([0.0, 40.0, 0.0], [40.0, 20.0, 10.0]).unwrap(),
+    ])
+    .unwrap();
+    let out = stretch(&two, [20.0, 0.0, 0.0], X, 10.0).unwrap().unwrap();
+    assert!(close(volume(&out), 20000.0, 1e-4) && close(bounds(&out).1[0], 50.0, 1e-6));
+    let r = stretch(&make_sphere([0.0; 3], 10.0).unwrap(), [0.0; 3], X, 5.0).unwrap();
+    assert_eq!(crossing(&r), Some(Crossing::CurvedFace), "{r:?}");
 }
