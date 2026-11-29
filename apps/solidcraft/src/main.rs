@@ -850,7 +850,7 @@ impl App {
         self.recovery.lost = None;
         self.solve.device_replaced();
         let inputs = self.recovery.inputs;
-        let saved_samples = recovery_msaa(self.solve.services.graphics_path.as_deref(), inputs.safe);
+        let saved_samples = recovery_msaa(self.solve.services.graphics_path.as_deref(), inputs.safe_mode);
         let setup = gpu_setup(&mut self.solve, rs, saved_samples, inputs.safe, inputs.cpu_renderer || software);
         self.recovery.setup = Some(setup);
         self.solve.graphics.replaced = self.recovery.losses;
@@ -1652,9 +1652,9 @@ fn msaa_in(graphics: &serde_json::Value) -> Option<u16> {
 }
 
 /// The anti-aliasing a new device is set up with after a lost one: the choice saved now, which
-/// Graphics may have changed since the start. None in safe graphics, as at the start.
-fn recovery_msaa(graphics_path: Option<&str>, safe: bool) -> Option<u16> {
-    let text = std::fs::read_to_string(graphics_path.filter(|_| !safe)?).ok()?;
+/// Graphics may have changed since the start. None in safe mode, as at the start.
+fn recovery_msaa(graphics_path: Option<&str>, safe_mode: bool) -> Option<u16> {
+    let text = std::fs::read_to_string(graphics_path.filter(|_| !safe_mode)?).ok()?;
     serde_json::from_str(&text).ok().as_ref().and_then(msaa_in)
 }
 
@@ -2452,7 +2452,7 @@ fn main() -> eframe::Result {
             gpu_job: None,
             recovery: device_recovery::Recovery {
                 software: Some(software_wgpu_options),
-                inputs: device_recovery::Inputs { safe, cpu_renderer },
+                inputs: device_recovery::Inputs { safe, safe_mode, cpu_renderer },
                 on_software: cpu_renderer,
                 ..Default::default()
             },
@@ -3637,7 +3637,7 @@ mod msaa_tests {
 
         assert_eq!(h.call("ui.prefs", json!({"msaa": 1}))["ok"], true);
         assert_eq!(super::recovery_msaa(Some(&file), false), Some(1));
-        assert_eq!(super::recovery_msaa(Some(&file), true), None, "safe graphics ignores the saved choice");
+        assert_eq!(super::recovery_msaa(Some(&file), true), None, "safe mode ignores the saved choice, as at the start");
         assert_eq!(super::recovery_msaa(None, false), None);
     }
 

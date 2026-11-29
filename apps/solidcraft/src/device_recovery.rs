@@ -16,6 +16,9 @@ use solidcraft_window_gpu::recovery::{AfterLoss, DeviceReset, after_loss};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Inputs {
     pub safe: bool,
+    /// Safe mode was asked for (or follows failed starts): the saved anti-aliasing choice is not
+    /// read. Automatic safe graphics (`safe` alone) keeps it.
+    pub safe_mode: bool,
     pub cpu_renderer: bool,
 }
 
