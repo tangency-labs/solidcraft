@@ -2811,6 +2811,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        measure_from: Default::default(),
         hardware: None,
     }
 }
@@ -3360,6 +3361,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        measure_from: Default::default(),
         auto_thread_diameter: false,
         hardware: None,
     };
@@ -3506,6 +3508,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        measure_from: Default::default(),
         auto_thread_diameter: false,
         hardware: None,
     };
@@ -9263,6 +9266,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 to: None,
                 references: Vec::new(),
                 old_surface_start: false,
+                measure_from: Default::default(),
                 hardware: None,
             },
             Some("ArmHole"),

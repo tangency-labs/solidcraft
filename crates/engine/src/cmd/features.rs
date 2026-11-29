@@ -331,11 +331,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "diameter | thread (a tapped hole, drilled with the tap maker's tabulated drill: ISO metric (a custom metric size: major minus pitch), UNC/UNF, G, Rp, Rc 1/16 to 4, NPT 1/16 to 3; a `diameter` given with it chooses another drill, from the thread's minor diameter to 5% over the tap maker's) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
-            "depth? (default through all; from where the hole starts, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane) | to?: [x,y,z] (To Object: drill to that face or point); ",
+            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point); ",
+            "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
             "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only); ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
-            "cb_diameter?, cb_depth? (from where the hole starts, as depth), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
+            "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
             "cs_diameter?, cs_angle?; ",
             "thread?: \"M6\", \"1/4-20 UNC\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\" or \"1/4-18 NPT\" (cosmetic unless modeled); ",
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
@@ -5460,6 +5461,12 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         Some(_) => Some(req_expr(cmd, p, "thread_depth")?),
     };
     let old_surface_start = p.get("old_surface_start").and_then(Value::as_bool).unwrap_or(false);
+    let measure_from = match p.get("measure_from") {
+        None | Some(Value::Null) => solidcraft_doc::HoleMeasure::EntryFace,
+        Some(Value::String(m)) if m == "entry_face" => solidcraft_doc::HoleMeasure::EntryFace,
+        Some(Value::String(m)) if m == "position" => solidcraft_doc::HoleMeasure::Position,
+        Some(_) => return Err(bad(cmd, "`measure_from` must be \"entry_face\" or \"position\"")),
+    };
     let modeled = p.get("modeled").and_then(Value::as_bool).unwrap_or(false);
     if modeled && thread.is_none() {
         return Err(bad(cmd, "`modeled` needs `thread` (a tapped hole)"));
@@ -5508,14 +5515,19 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if !references.is_empty() && (points.is_some() || at.is_some()) {
         return Err(bad(cmd, "`references` place a hole by its `position` given as numbers, not at sketch points or length expressions"));
     }
+    if !references.is_empty() && measure_from == solidcraft_doc::HoleMeasure::Position {
+        return Err(bad(cmd, "`references` put the hole's centre on its face's plane, so they can't go with `measure_from: \"position\"`"));
+    }
     let position = match (&points, at_value.or_else(|| p.get("position").and_then(vec3))) {
         (Some((_, first, _)), None) => *first,
         (_, Some(x)) => x,
         (None, None) => return Err(bad(cmd, "`position` must be [x, y, z], numbers or length expressions (or give `sketch` and `points`)")),
     };
     // A hole starts on a face: a point off every face (past a body's edge) would drill a hole
-    // nobody picked, and cutting across an edge that way is slow.
-    if points.is_none() && !super::face::on_a_face(s, position) {
+    // nobody picked, and cutting across an edge that way is slow. Measuring from the position
+    // (#21556) lets it lie off the face, above it or inside the body: the hole still starts at the
+    // face its axis meets, `direction` saying which way it points.
+    if points.is_none() && measure_from == solidcraft_doc::HoleMeasure::EntryFace && !super::face::on_a_face(s, position) {
         return Err(bad(
             cmd,
             format!("`position` [{}, {}, {}] is not on a face of a body; pick a point on the face to drill", position.x, position.y, position.z),
@@ -5723,6 +5735,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             to: to.map(FacePick),
             references,
             old_surface_start,
+            measure_from,
             auto_thread_diameter,
             hardware,
         },

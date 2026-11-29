@@ -3511,6 +3511,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("old_surface_start").or_insert_with(|| json!(true));
     }
+    // The Hole window has no depth origin yet: an edit that gives none keeps a hole measured from
+    // its position (#21556).
+    if let FeatureKind::Hole { measure_from: solidcraft_doc::HoleMeasure::Position, .. } = &old.kind
+        && cid == "solid.hole"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("measure_from").or_insert_with(|| json!("position"));
+    }
     // The Hole window sends no tolerance class: an edit that gives none keeps the hole's while its
     // new thread takes it, and drops it with a size that doesn't (#16336).
     if let FeatureKind::Hole { thread_class: Some(class), .. } = &old.kind
@@ -3636,6 +3644,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     trial.doc_mut().marker = Some(idx + 1);
     trial.refresh();
+    // The model the edited feature drills into: where a hole's entry is found again below.
+    let model_before = trial.model.state();
     // The edited feature keeps its name. Its temporary replacement needs a fresh one while
     // the original remains in the trial as a placeholder (including construction planes).
     if let Some(parameters) = params.as_object_mut() {
@@ -3674,6 +3684,33 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
+    }
+    // The Hole window's Face pick is the entry a hole was snapped to, and OK sends it back as the
+    // position. A hole measured from its position (#21556) would then be measured from its entry
+    // and change depth: a position that is the entry of the old one, in the model now or the one
+    // before the hole, stays the old position (and its expressions).
+    if let (
+        FeatureKind::Hole {
+            position: was, at: was_at, direction: was_dir, measure_from: solidcraft_doc::HoleMeasure::Position, points: None, ..
+        },
+        FeatureKind::Hole { position, at, measure_from: solidcraft_doc::HoleMeasure::Position, points: None, references, .. },
+    ) = (&old.kind, &mut new.kind)
+        && references.is_empty()
+        && let Some(dir) = solidcraft_doc::literal_dir(was_dir)
+    {
+        let same =
+            |a: solidcore_record::Vec3, b: solidcore_record::Vec3| (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4 && (a.z - b.z).abs() < 1e-4;
+        let now = s.model.state();
+        let is_entry = [&model_before, &now].into_iter().any(|st| same(solidcraft_doc::hole_start(st, &old, was.0, dir), position.0));
+        if is_entry {
+            *position = was.clone();
+            *at = was_at.clone();
+            // The entry face's name the snapped point took would move the position back onto
+            // the face at every rebuild: the position keeps the name it had (its slot is first).
+            if let Some(name) = new.face_names.get_mut(0) {
+                *name = old.face_names.first().cloned().unwrap_or_default();
+            }
+        }
     }
     if matches!(new.kind, FeatureKind::CapturePosition { .. }) {
         trial.last_capture_state = trial.doc.replay_occurrence_transforms().ok();

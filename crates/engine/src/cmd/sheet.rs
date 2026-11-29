@@ -868,6 +868,7 @@ const LONGEST_HARDWARE: f64 = 1000.0;
 /// head, a tip, a thread, a clearance fit, reference edges. `sheet.hardware` takes none of them.
 const HOLE_SHAPE_KEYS: &[&str] = &[
     "depth",
+    "measure_from",
     "type",
     "to",
     "all",
