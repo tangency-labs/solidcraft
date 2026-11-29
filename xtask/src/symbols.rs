@@ -113,7 +113,7 @@ fn index_from_object(bytes: &[u8], require_anchor: bool) -> Result<Index, String
             return Err("the binary has more text symbols than this tool indexes".into());
         }
     }
-    symbols.sort_by(|a, b| a.address.cmp(&b.address));
+    symbols.sort_by_key(|symbol| symbol.address);
     symbols.dedup_by_key(|symbol| symbol.address);
     if symbols.is_empty() {
         return Err("the binary has no text symbols to index".into());

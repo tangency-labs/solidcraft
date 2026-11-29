@@ -207,8 +207,6 @@
       <!-- A new GUID with the rename: the key file changed name. The UpgradeCode above is
            unchanged, so this MSI major-upgrades a pre-rename install. -->
       <Component Id="SolidcraftApp" Guid="A379D509-D776-4B34-A3A4-71FBF5724971">
-        <!-- The crash symbol index the app names its crash-report frames with (docs/crash-reports.md). -->
-        <File Id="SolidcraftSymbols" Source="$(var.BinDir)\SolidCraft.sym.gz" />
         <File Id="SolidcraftExe" Source="$(var.BinDir)\solidcraft.exe" KeyPath="yes">
           <!-- The shortcut is "SolidCraft.lnk" again. Releases 0.30.1 and earlier advertised their
                shortcut, and an advertised shortcut is removed with its feature, by file name: when
