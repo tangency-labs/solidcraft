@@ -543,6 +543,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 picked_faces: bool,
                 /// With round edges: the rounds' radius (an expression); empty: the offset's.
                 radius: String,
+                /// The one tool placed against the target by assembly constraints (#23542).
+                placement: Box<crate::dialogs_combine::PlacementForm>,
             },
             FingerJoint {
                 count: String,
@@ -1509,6 +1511,7 @@ impl Dialog {
                     round_edges: false,
                     picked_faces: false,
                     radius: String::new(),
+                    placement: Default::default(),
                 },
                 vec![SelInput::new("Target Body", BODIES, false), SelInput::new("Tool Bodies", BODIES, true)],
             ),
@@ -5441,7 +5444,7 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
 /// says what it does.
 pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
     match kind {
-        Kind::Measure { .. } => ("", "Close"),
+        Kind::Measure { .. } => ("", "ui.close"),
         Kind::ConfirmDelete { .. } => ("Delete", "Cancel"),
         Kind::SaveMesh(k) => (crate::dialogs_save_mesh::button(k), "Cancel"),
         Kind::UrdfExport(_) => ("Export URDF…", "Cancel"),
@@ -5725,7 +5728,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         });
         if let Some(size) = &sized {
-            size.apply(ctx, resize, response.as_ref().map(|r| r.response.rect), panel.last_body_height(ctx), vp);
+            size.apply(ctx, resize, panel.width, panel.last_body_height(ctx), vp);
         }
         app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
         // OK and Cancel in the view's corner do what the dialog's own do (#6709).
@@ -8818,7 +8821,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 json!({"tools": sels(d, 0).body_names(), "planes": fill_plane_names(sels(d, 0)), "cells": picked, "operation": OPS.get(*operation).copied().unwrap_or("new")}),
             )
         }
-        Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius } => {
+        Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {
             need(0, "the target body")?;
             need(1, "tool bodies")?;
             let target = sels(d, 0).body_names().into_iter().next().unwrap_or_default();
@@ -8843,6 +8846,10 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     }
                     p["offset_faces"] = json!(faces.iter().map(|f| [f.x, f.y, f.z]).collect::<Vec<_>>());
                 }
+            }
+            // The one tool placed against the target (#23542).
+            if let Some(rules) = crate::dialogs_combine::placement(app, placement, &d.inputs, tools.len()) {
+                p["placement"] = rules?;
             }
             ("solid.combine", p)
         }
@@ -10697,7 +10704,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Combine { target, tools, operation, keep_tools, offset, offset_edges, offset_faces, offset_radius } => {
+        FeatureKind::Combine { target, tools, operation, keep_tools, offset, offset_edges, offset_faces, offset_radius, placement } => {
             let mut d = start("solid.combine")?;
             d.kind = Kind::Combine {
                 operation: op_index(operation).max(1),
@@ -10706,6 +10713,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 round_edges: *offset_edges == solidcraft_engine::doc::OffsetEdges::Round,
                 picked_faces: !offset_faces.is_empty(),
                 radius: offset_radius.as_ref().map(|e| e.as_str().to_string()).unwrap_or_default(),
+                // The tool's placement (#23542), sent back as it was saved.
+                placement: Box::new(crate::dialogs_combine::PlacementForm::loaded(placement)),
             };
             if !offset_faces.is_empty() {
                 let mut input = SelInput::new(COMBINE_OFFSET_FACES, FACES, true);

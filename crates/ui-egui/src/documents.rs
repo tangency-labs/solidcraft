@@ -3446,7 +3446,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
             }),
             menu: &menu,
             close_name: solidcraft_ui_text::tr("ui.close_tab"),
-            close_tip: "Close",
+            close_tip: solidcraft_ui_text::tr("ui.close"),
             more_tip: solidcraft_ui_text::tr_label("All open designs"),
             new_tip: &new_tip,
             id: tab_strip_id(ui.ctx().viewport_id()),
