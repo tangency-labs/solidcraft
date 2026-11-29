@@ -131,17 +131,23 @@ fn check_planes(op: &'static str, a: &OutwardPlane, b: &OutwardPlane) -> Result<
             reason: "a plane's point and normal must be finite",
         });
     }
-    // Scaled before it is measured: a finite normal far from unit length (its squared length
-    // past the representable range, or below it) still gives its direction.
-    let unit = |n: Vec3| {
-        n.length_and_unit()
-            .map(|(_, u)| u)
-            .ok_or(SolidError::InvalidInput {
-                operation: op,
-                reason: "a plane's normal must not be of zero length",
-            })
-    };
-    Ok((unit(a.outward)?, unit(b.outward)?))
+    Ok((unit_normal(op, a.outward)?, unit_normal(op, b.outward)?))
+}
+
+/// `n`'s unit direction: as [`Vec3::unitize`] gives it for a normal of ordinary length, and
+/// scaled before it is measured otherwise, so a finite normal whose squared length is past the
+/// representable range (or below it) still gives its direction; one of zero length is refused.
+pub(crate) fn unit_normal(op: &'static str, n: Vec3) -> Result<Vec3> {
+    let squared = n.length_squared();
+    if squared.is_finite() && squared >= crate::math::EFF_ZERO_SQ {
+        return n.unitize();
+    }
+    n.length_and_unit()
+        .map(|(_, u)| u)
+        .ok_or(SolidError::InvalidInput {
+            operation: op,
+            reason: "a normal must not be of zero length",
+        })
 }
 
 /// The bisector of `a` and `b` when their outward normals point apart (the angle between the
@@ -257,7 +263,7 @@ pub fn inset(plane: &OutwardPlane, by: f64) -> Result<OutwardPlane> {
             reason: "the plane and the distance must be finite",
         });
     }
-    let n = plane.outward.unitize()?;
+    let n = unit_normal("surface::face_pair::inset", plane.outward)?;
     let point = plane.point - (n * by);
     if !finite(point) {
         return Err(SolidError::InvalidInput {
@@ -494,6 +500,16 @@ mod tests {
         assert!((p.point - Vec3::new(1.0, 2.0, 2.75)).length() < 1e-12);
         assert!((p.outward - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-12);
         assert!(inset(&plane([0.0; 3], [0.0; 3]), 1.0).is_err());
+        // A normal whose squared length overflows still gives its direction.
+        let far = inset(&plane([1.0, 2.0, 3.0], [0.0, 0.0, 1e200]), 0.25).unwrap();
+        assert!(
+            (far.point - Vec3::new(1.0, 2.0, 2.75)).length() < 1e-12,
+            "{far:?}"
+        );
+        assert!(
+            (far.outward - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-12,
+            "{far:?}"
+        );
         assert!(inset(&plane([0.0; 3], [0.0, 0.0, 1.0]), f64::NAN).is_err());
     }
 

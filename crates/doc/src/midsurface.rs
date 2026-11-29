@@ -81,16 +81,21 @@ pub struct Pair {
     /// rebuild finds the same faces without pairing again.
     pub points: [[f64; 3]; 2],
     /// Distance between the faces (mm): the shell's thickness. For a drafted wall, its mean over
-    /// the area its two faces share (the thickness at that area's centroid: it varies linearly
-    /// across it). A joint that moves the sheet's edge onto a neighbouring wall's mid-plane reaches
-    /// into that wall's material, so the mean is not taken over it.
+    /// the sheet the pair gives (the thickness at the sheet's centroid: it varies linearly across
+    /// it): what the two faces' outlines share, less the openings through both. An opening in one
+    /// face only (a blind pocket, a boss's foot) is filled over, as the sheet covers it, and so is
+    /// in the mean as the wall the two planes bound there; `filled_over` says how much. A joint
+    /// that moves the sheet's edge onto a neighbouring wall's mid-plane reaches into that wall's
+    /// material, so the mean is not taken over it.
     pub thickness: f64,
-    /// The thinnest and the thickest the wall is over the area its two faces share (mm): both
-    /// `thickness` for a flat or round wall; for a drafted wall, at that area's corners nearest and
-    /// farthest from the line the two planes meet in. A curved edge of that area is read as chords
-    /// within 1e-4 × the body's size (its bounding-box diagonal), never under 1e-4 mm, so on one
-    /// the two are read within that × 2 tan(draft / 2) (under a micrometre for a 40 mm body at 9
-    /// degrees). The thickness limits take the wall when both lie within them.
+    /// The thinnest and the thickest the wall is over the sheet the pair gives (mm, the area
+    /// `thickness` is taken over): both `thickness` for a flat or round wall; for a drafted wall,
+    /// at that area's corners nearest and farthest from the line the two planes meet in. A curved edge of that area is read through
+    /// the kernel's points on it at a sag of 1e-4 × the body's size (its bounding-box diagonal),
+    /// never under 1e-4 mm: on an arc the two are read within that × 2 tan(draft / 2) (under a
+    /// micrometre for a 40 mm body at 9 degrees). The points are a sample, not a bound: an S-bend
+    /// in a spline edge can stand off them by more, and the two are then off by that × 2
+    /// tan(draft / 2). The thickness limits take the wall when both lie within them.
     pub thinnest: f64,
     /// See `thinnest`.
     pub thickest: f64,
@@ -162,9 +167,10 @@ pub enum Reason {
     /// overlap, but they are tilted `draft` degrees apart, past [`MAX_DRAFT_DEGREES`]: a taper,
     /// not a drafted wall. `gap` is the wall's thinnest (mm).
     Steep { draft: f64, gap: f64 },
-    /// A planar face tilted toward it (a drafted wall's other side, perhaps) looks back, but what
-    /// the two share could not be computed exactly (`why`): the pair is not proposed, and the
-    /// rest of the body is still analysed.
+    /// A planar face tilted toward it (a drafted wall's other side, perhaps) looks back, but the
+    /// candidate could not be checked exactly (`why` says which test: the overlap of the two, or
+    /// a ray between them meeting a face it cannot test): the pair is not proposed, and the rest
+    /// of the body is still analysed.
     Unchecked { why: String },
     /// Nothing looks back at it.
     NoFacingFace,
@@ -828,15 +834,13 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
     for (i, j) in checks {
         let (Some(p), Some(r)) = (pairs.get(i), pairs.get(j)) else { continue };
         // A sliver no wider than how far the two regions' readings can stand apart is where the
-        // walls meet, not a wall both cover: its width is about twice its area over the length
-        // round it. Each piece of the overlap is judged on its own, so a sliver along one side
-        // never hides a wall both cover elsewhere.
+        // walls meet, not a wall both cover ([`competing_area`]): a piece of the overlap counts
+        // when any part of it is wider, so a sliver never hides a wall both cover, beside it or
+        // joined to it.
         let contact = touching_slack(p, r, sag);
-        let touching = |area: f64, round: f64| area <= tol * tol || (round > 0.0 && 2.0 * area / round <= contact);
         let other = r.faces;
-        let note = match shared_overlap(p, r, slack, sag) {
-            Ok(Some(pieces)) => {
-                let area: f64 = pieces.iter().filter(|(a, round)| !touching(*a, *round)).map(|(a, _)| a).sum();
+        let note = match shared_overlap(p, r, slack, sag).and_then(|pieces| pieces.map(|v| competing_area(&v, contact, tol, slack)).transpose()) {
+            Ok(Some(area)) => {
                 if area <= 0.0 {
                     continue;
                 }
@@ -942,14 +946,38 @@ fn in_frame(q: &Pair, to: &Plane, sag: f64) -> Option<Vec<Region2>> {
         .collect()
 }
 
-/// What two pairs' shared regions have in common, piece by piece: each piece's area and the
-/// length round it (its holes' too). `None` when they cannot be compared; the boolean's refusal,
-/// as its message, when it refuses. Curved edges are read within `sag`.
-fn shared_overlap(p: &Pair, q: &Pair, slack: f64, sag: f64) -> std::result::Result<Option<Vec<(f64, f64)>>, String> {
+/// What two pairs' shared regions have in common, piece by piece. `None` when they cannot be
+/// compared; the boolean's refusal, as its message, when it refuses. Curved edges are read within
+/// `sag`.
+fn shared_overlap(p: &Pair, q: &Pair, slack: f64, sag: f64) -> std::result::Result<Option<Vec<Region2>>, String> {
     let Some(theirs) = in_frame(q, &p.frame, sag) else { return Ok(None) };
     let Some(ours) = in_frame(p, &p.frame, sag) else { return Ok(None) };
-    let cut = planar_regions_boolean(&ours, &theirs, BoolOp::Intersect, slack).map_err(|e| e.to_string())?;
-    Ok(Some(cut.iter().map(|r| (r.area(), r.loops().flat_map(|l| l.segs.iter()).map(|s| s.length()).sum())).collect()))
+    planar_regions_boolean(&ours, &theirs, BoolOp::Intersect, slack).map(Some).map_err(|e| e.to_string())
+}
+
+/// The area of the pieces of an overlap (`pieces`) that are a wall both pairs cover, not where
+/// they only touch: a piece counts when some part of it is wider than `contact`, how far apart the
+/// two regions' readings can stand where they touch. A piece wider than that on average (twice
+/// its area over the length round it) has such a part; any other is worn down by `contact` (the
+/// kernel's [`ms::eroded`]) and counts if anything is left. A piece no larger than `tol` squared
+/// never counts; with no contact slack (two flat, straight-edged pairs) every other piece does.
+/// The kernel's refusal, as its message.
+fn competing_area(pieces: &[Region2], contact: f64, tol: f64, slack: f64) -> std::result::Result<f64, String> {
+    let mut area = 0.0;
+    for r in pieces {
+        let (a, round) = (r.area(), r.loops().flat_map(|l| l.segs.iter()).map(|s| s.length()).sum::<f64>());
+        if a <= tol * tol {
+            continue;
+        }
+        let wide = contact <= 0.0
+            || round <= 0.0
+            || 2.0 * a / round > contact
+            || ms::eroded(std::slice::from_ref(r), contact, slack).map_err(|e| e.to_string())?.iter().map(Region2::area).sum::<f64>() > tol * tol;
+        if wide {
+            area += a;
+        }
+    }
+    Ok(area)
 }
 
 /// Whether a pair's shared region has a curved edge (read as chords when compared).
@@ -1036,9 +1064,12 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     // frame) meets before the partner: its depth and index, or the face it could not test.
     let between = |p: Vec2| -> std::result::Result<Option<(f64, usize)>, usize> {
         let Ok(on_a) = ms::from_frame(&frame_of(&a.plane), [p.x, p.y]) else { return Ok(None) };
-        // Only as far as the partner: a face past it (or a freeform one only past it) is not asked.
-        let hits = q.ray(vec3(on_a), -a.out, tol.max(1e-6), gap)?;
-        Ok(hits.iter().find(|(s, f, _)| *s > tol && *s < gap - tol && *f != faces[0] && *f != faces[1]).map(|(s, f, _)| (*s, *f)))
+        // Only as far as the partner: a face past it (or a freeform one only past it) is not
+        // asked. The partner stands where the kernel measures it from this point: faces parallel
+        // within the angular tolerance stand off by more than `gap` far along the wall.
+        let here = facing_planes(&OutwardPlane { point: on_a, outward: array(a.out) }, &outward(b)).ok().flatten().map_or(gap, |f| f.thickness);
+        let hits = q.ray(vec3(on_a), -a.out, tol.max(1e-6), here)?;
+        Ok(hits.iter().find(|(s, f, _)| *s > tol && *s < here - tol && *f != faces[0] && *f != faces[1]).map(|(s, f, _)| (*s, *f)))
     };
     let mut notes = Vec::new();
     let outline = boolean(&[filled(&a.region)], &[filled(&b_in_a)], BoolOp::Intersect)?;
@@ -1809,9 +1840,9 @@ pub fn completeness(analysis: &Analysis, built: &[Pair]) -> Completeness {
                 f,
                 format!("its facing face leans past the largest draft a wall pairs across ({draft:.1} degrees, more than {MAX_DRAFT_DEGREES})"),
             )),
-            Some(Reason::Unchecked { why }) => c
-                .reported
-                .push((f, format!("a face tilted toward it could not be checked as a drafted wall (the exact overlap failed: {why}): not covered"))),
+            Some(Reason::Unchecked { why }) => {
+                c.reported.push((f, format!("a face tilted toward it could not be checked as a drafted wall (unchecked: {why}): not covered")))
+            }
             Some(Reason::NoFacingFace) => c.reported.push((f, "nothing faces it across material".to_string())),
             None => c.reported.push((f, "not analysed".to_string())),
         }
@@ -2617,6 +2648,14 @@ mod tests {
         rivalries(&mut pairs, 1e-6).unwrap();
         assert!(pairs.iter().all(|p| p.confidence == Confidence::Review), "{pairs:?}");
         assert!(pairs[0].notes.iter().any(|n| n.contains("competes") && n.contains("1.0 mm²")), "{:?}", pairs[0].notes);
+        // The square joined to the strip (one piece, as wide on average as 2 x 2 / 202 = 0.02):
+        // the square is still a wall both cover.
+        let joined = planar_regions_boolean(&[at(-1.0, -1.0, 1.0, 1.0)], &[at(0.5, 0.5, 150.0, 0.51)], BoolOp::Union, 1e-6).unwrap();
+        assert_eq!(joined.len(), 1, "{joined:?}");
+        let mut pairs = vec![first.clone(), stand_in(other, joined)];
+        rivalries(&mut pairs, 1e-6).unwrap();
+        assert!(pairs.iter().all(|p| p.confidence == Confidence::Review), "{pairs:?}");
+        assert!(pairs[0].notes.iter().any(|n| n.contains("competes")), "{:?}", pairs[0].notes);
         // The strip alone is where they touch: no decision.
         let mut pairs = vec![first.clone(), stand_in(other, vec![at(50.0, 9.99, 150.0, 15.0)])];
         rivalries(&mut pairs, 1e-6).unwrap();
@@ -3485,6 +3524,24 @@ mod tests {
         let floor_underside = face_at(&body, [20.0, 20.0, 0.0]).unwrap();
         let reason = a.leftovers.iter().find(|l| l.face == floor_underside).map(|l| l.reason.clone());
         assert!(matches!(reason, Some(Reason::TooThin { .. })), "{reason:?}");
+    }
+
+    #[test]
+    fn a_probe_far_along_a_nearly_parallel_wall_reaches_the_partner_where_it_stands() {
+        // Faces 0.4 degrees apart (inside the half-degree tolerance: a flat wall), 500 long: 2
+        // thick at x = 0 and 2 + 500 tan 0.4 = 5.49 at x = 500, so 3.75 at the probe in the middle
+        // (x = 250, z = 20). A ring-shaped void there (a torus, which the kernel cannot meet
+        // exactly), more than 2 from one face: past the wall's thickness where it was measured,
+        // inside it where the probe is. Near the bottom, then near the top, so one of the two lies
+        // that far from whichever face is the first: the probe reaches it, and says so.
+        for ring_y in [0.8, 2.95] {
+            let ring = solidcraft_kernel::torus(Vec3::new(250.0, ring_y, 20.0), 0.4, 0.1).unwrap();
+            let body = solidcraft_kernel::boolean(&wedge(500.0, 0.4), &ring, BoolOp::Cut).unwrap().unwrap();
+            let a = analyze(&body, &opts(10.0)).unwrap();
+            let wall = a.pairs.iter().find(|p| p.faces.contains(&face_at(&body, [250.0, 0.0, 10.0]).unwrap())).unwrap();
+            assert!(wall.draft == 0.0 && wall.thickness < 3.0, "{wall:?}");
+            assert!(wall.notes.iter().any(|n| n.starts_with("unchecked") || n.starts_with("blocked")), "{ring_y}: {:?}", wall.notes);
+        }
     }
 
     #[test]

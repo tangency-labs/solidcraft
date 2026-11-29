@@ -1,17 +1,24 @@
 //! A mid-sheet's plane geometry for an application ([`solidcore::surface::mid_sheet`]): whether
 //! points lie inside a thin wall (a face no wider than the wall is its rim), a planar polygon's
-//! area, a point dropped onto a plane, and a point's coordinates in a plane frame and back. Ops
-//! converts the arrays; the kernel computes.
+//! area, a point dropped onto a plane, a point's coordinates in a plane frame and back, and what
+//! is left of planar regions with their narrow parts worn away. Ops converts the arrays and
+//! sequences the region booleans; the kernel computes.
 
 use solidcore::surface::face_pair::OutwardPlane as KernelPlane;
 use solidcore::surface::mid_sheet::{
-    from_frame as kernel_from_frame, in_frame as kernel_in_frame, onto_plane as kernel_onto_plane,
+    eroding_copies as kernel_eroding_copies, from_frame as kernel_from_frame,
+    in_frame as kernel_in_frame, onto_plane as kernel_onto_plane,
     polygon_area as kernel_polygon_area, wall_holds as kernel_wall_holds, Frame as KernelFrame,
     Wall as KernelWall,
 };
 use solidcore::Vec3;
 
+use solidcore_convert as convert;
+use solidcore_record::Region2;
+
+use crate::boolean::BooleanOp;
 use crate::face_pair::OutwardPlane;
+use crate::prism::planar_regions_boolean;
 use crate::session::{run, Answer};
 use crate::Result;
 
@@ -116,6 +123,47 @@ pub fn wall_holds(wall: &Wall, points: &[[f64; 3]], slack: f64) -> Result<bool> 
     })
 }
 
+/// What is left of `regions` with every part no wider than `width` (mm) worn away: what eight
+/// copies of them share, each moved by about half the width in one of eight directions
+/// ([`solidcore::surface::mid_sheet::eroding_copies`]), by exact region booleans at `tolerance`
+/// ([`planar_regions_boolean`]). Empty when no part is wider than `width`; not empty when a part
+/// is wider than about 1.08 × `width` (between the two, either). Empty for no regions.
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of a `width` that is not finite or not positive;
+/// as [`planar_regions_boolean`] for the regions and `tolerance`.
+pub fn eroded(regions: &[Region2], width: f64, tolerance: f64) -> Result<Vec<Region2>> {
+    if regions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kernel: Vec<_> = regions.iter().map(convert::region2).collect();
+    let copies = run("mid_sheet::eroded", |_| {
+        Ok(Copies(
+            kernel_eroding_copies(&kernel, width)?
+                .iter()
+                .map(|c| c.iter().map(convert::record_region2).collect())
+                .collect(),
+        ))
+    })?
+    .0;
+    let mut common: Option<Vec<Region2>> = None;
+    for copy in copies {
+        let next = match common {
+            None => copy,
+            Some(c) => planar_regions_boolean(&c, &copy, BooleanOp::Intersect, tolerance)?,
+        };
+        if next.is_empty() {
+            return Ok(next);
+        }
+        common = Some(next);
+    }
+    Ok(common.unwrap_or_default())
+}
+
+/// The moved copies, as the kernel gives them.
+struct Copies(Vec<Vec<Region2>>);
+impl Answer for Copies {}
+
 /// The area of the planar polygon through `corners` in order; zero for fewer than three.
 ///
 /// # Errors
@@ -159,6 +207,81 @@ pub fn from_frame(f: &Frame, uv: [f64; 2]) -> Result<[f64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Region2 {
+        let p = |x: f64, y: f64| solidcore_record::Vec2::new(x, y);
+        Region2 {
+            outer: solidcore_record::Loop2::polygon(&[p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]),
+            holes: Vec::new(),
+        }
+    }
+
+    /// The box round regions' line ends: (x0, y0, x1, y1).
+    fn extent(regions: &[Region2]) -> [f64; 4] {
+        let mut b = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for r in regions {
+            for seg in std::iter::once(&r.outer)
+                .chain(&r.holes)
+                .flat_map(|l| &l.segs)
+            {
+                if let solidcore_record::Seg2::Line { a, .. } = seg {
+                    b = [b[0].min(a.x), b[1].min(a.y), b[2].max(a.x), b[3].max(a.y)];
+                }
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn a_strip_wears_away_and_a_square_beside_or_joined_to_it_does_not() {
+        let (w, tol) = (0.087, 1e-6);
+        // Each copy moves 0.087 / 2 / cos 22.5 = 0.047085 (a literal: ops computes no geometry).
+        let step = 0.047_084_6;
+        let near =
+            |b: [f64; 4], want: [f64; 4]| b.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-5);
+        // A strip 100 x 0.01: narrower than 0.087 everywhere, nothing is left.
+        let strip = rect(50.0, 9.99, 150.0, 10.0);
+        assert!(eroded(std::slice::from_ref(&strip), w, tol)
+            .unwrap()
+            .is_empty());
+        // A strip 0.087 wide, as wide as the width: nothing either.
+        assert!(eroded(&[rect(0.0, 0.0, 100.0, 0.087)], w, tol)
+            .unwrap()
+            .is_empty());
+        // A 1 x 1 square: the square less the move all round.
+        let square = rect(0.0, 0.0, 1.0, 1.0);
+        let inner = [step, step, 1.0 - step, 1.0 - step];
+        let left = eroded(std::slice::from_ref(&square), w, tol).unwrap();
+        assert!(left.len() == 1 && near(extent(&left), inner), "{left:?}");
+        // The square apart from the strip, and joined to it (one region): the square still
+        // shows, and the strip adds nothing.
+        let apart = eroded(&[square.clone(), strip.clone()], w, tol).unwrap();
+        assert!(apart.len() == 1 && near(extent(&apart), inner), "{apart:?}");
+        let one = planar_regions_boolean(
+            &[square],
+            &[rect(1.0, 0.5, 100.0, 0.51)],
+            BooleanOp::Union,
+            tol,
+        )
+        .unwrap();
+        assert_eq!(one.len(), 1, "{one:?}");
+        let kept = eroded(&one, w, tol).unwrap();
+        // Where the strip meets it, a stub as long as the moves leave (under 0.02) stays on.
+        let b = extent(&kept);
+        assert!(
+            kept.len() == 1 && near([b[0], b[1], inner[2], b[3]], inner) && b[2] < inner[2] + 0.02,
+            "{kept:?}"
+        );
+        // No regions: nothing; a bad width is refused.
+        assert!(eroded(&[], w, tol).unwrap().is_empty());
+        assert!(eroded(std::slice::from_ref(&strip), f64::NAN, tol).is_err());
+        assert!(eroded(std::slice::from_ref(&strip), 0.0, tol).is_err());
+    }
 
     #[test]
     fn a_plates_end_face_is_in_its_wall_through_ops() {

@@ -125,17 +125,20 @@ pub struct MidsurfacePair {
     pub faces: [usize; 2],
     /// A point inside each face: what `pairs` takes to build this pair.
     pub points: [[f64; 3]; 2],
-    /// The wall's thickness, mm. For a drafted wall, its mean over the area its two faces share
-    /// (what the sheet carries), measured along the sheet's normal; `thinnest` and `thickest`
-    /// give its range.
+    /// The wall's thickness, mm. For a drafted wall, its mean over the sheet (what the sheet
+    /// carries), measured along the sheet's normal: over what the two faces' outlines share less
+    /// the openings through both, an opening in one face only (filled over, see
+    /// `filled_over`) counted as the wall the two planes bound there. `thinnest` and
+    /// `thickest` give its range over the same area.
     pub thickness: f64,
-    /// The wall's thinnest over the area its two faces share, mm: `thickness` for a flat or round
-    /// wall. Where that area has a curved edge it is read on chords, within s × 2 tan(draft / 2),
-    /// where s is 1e-4 × the body's size (its bounding-box diagonal, mm) but never under 1e-4 mm:
-    /// under a micrometre for most parts. The
-    /// thickness limits take a pair when its thinnest and thickest both lie within them.
+    /// The wall's thinnest over the sheet (the area `thickness` is taken over), mm: `thickness` for a flat or round
+    /// wall. Where that area has a curved edge it is read through points on the edge at a sag s
+    /// of 1e-4 × the body's size (its bounding-box diagonal, mm), never under 1e-4 mm: on an arc
+    /// within s × 2 tan(draft / 2), under a micrometre for most parts. The points are a sample,
+    /// not a bound: on a spline edge with an S-bend the value can be off by more. The thickness
+    /// limits take a pair when its thinnest and thickest both lie within them.
     pub thinnest: f64,
-    /// The wall's thickest over the area its two faces share, mm: `thickness` for a flat or round
+    /// The wall's thickest over the sheet (the area `thickness` is taken over), mm: `thickness` for a flat or round
     /// wall. Read as `thinnest` is. `aspect` is read against it.
     pub thickest: f64,
     /// The angle between the two faces, degrees: 0 for a flat or round wall; more than 0.5 and at
@@ -169,8 +172,9 @@ pub struct MidsurfaceLeftover {
     /// looks back nearer than `min_thickness`), `no_overlap` (a face looks back within the limits
     /// but the two do not overlap), `too_steep` (a planar face looks back across material within
     /// the limits, but the two lean `draft` degrees apart, past the 10 degrees a drafted wall may
-    /// have), `unchecked` (a planar face tilted toward it looks back, but what the two share could
-    /// not be computed exactly, so the pair is not proposed; the completeness entry says why), or
+    /// have), `unchecked` (a planar face tilted toward it looks back, but the candidate could not be
+    /// checked exactly: what the two share, or a ray between them meeting a face the kernel cannot
+    /// test; the pair is not proposed, and the completeness entry says which), or
     /// `no_facing_face` (also for two planar faces leaning 45 degrees or more apart: a chamfer or
     /// a slope is not looked at as a wall).
     pub reason: String,

@@ -14,7 +14,9 @@
 
 use crate::error::{Result, SolidError};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::surface::face_pair::OutwardPlane;
+use crate::math::{det, Vec2, PI};
+use crate::prism::profile::Region2;
+use crate::surface::face_pair::{unit_normal, OutwardPlane};
 
 const HOLDS: &str = "surface::mid_sheet::wall_holds";
 const AREA: &str = "surface::mid_sheet::polygon_area";
@@ -22,6 +24,36 @@ const FRAME: &str = "surface::mid_sheet::frame";
 
 /// The most points one call takes.
 pub const MAX_POINTS: usize = 1_000_000;
+
+/// The eight copies of `regions` whose common part is `regions` with every part no wider than
+/// `width` worn away: each copy moved `width / (2 cos 22.5°)` along one of eight directions 45°
+/// apart (the first along `x`). A strip no wider than `width`, in any direction, keeps no area in
+/// all eight: of the two opposite directions nearest its normal, each within 22.5° of it, the
+/// copies stand at least `width` apart across it. A disc wider than `width / cos 22.5°` (about
+/// 1.08 × `width`) keeps its centre in all eight. So a region whose copies share some area has a
+/// part wider than `width`; one whose copies share none is no wider than 1.08 × `width` anywhere.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a `width` that is not finite or not positive (a finite width
+/// moves by less than the largest number). A copy past the representable range is the region
+/// boolean's to refuse.
+pub fn eroding_copies(regions: &[Region2], width: f64) -> Result<Vec<Vec<Region2>>> {
+    const OP: &str = "surface::mid_sheet::eroding_copies";
+    if !(width.is_finite() && width > 0.0) {
+        return Err(SolidError::InvalidInput {
+            operation: OP,
+            reason: "the width must be finite and positive",
+        });
+    }
+    let step = width * 0.5 / det::cos(PI / 8.0);
+    let mut copies = Vec::with_capacity(8);
+    for k in 0..8_u8 {
+        let angle = f64::from(k) * PI / 4.0;
+        let shift = Vec2::new(det::cos(angle) * step, det::sin(angle) * step);
+        copies.push(regions.iter().map(|r| r.translated(shift)).collect());
+    }
+    Ok(copies)
+}
 
 /// A thin wall, as two faces that face each other bound it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,7 +133,7 @@ pub fn wall_holds(wall: &Wall, points: &[Point3], slack: f64) -> Result<bool> {
             if thickness <= 0.0 {
                 return Err(bad("a flat wall's thickness must be positive"));
             }
-            let n = face.outward.unitize()?;
+            let n = unit_normal(HOLDS, face.outward)?;
             // How deep behind the first face: 0 on it, the thickness on the other face.
             Ok(points.iter().all(|p| {
                 let depth = face.point.distance_along(*p, n);
@@ -116,7 +148,10 @@ pub fn wall_holds(wall: &Wall, points: &[Point3], slack: f64) -> Result<bool> {
             {
                 return Err(bad("a drafted wall's faces must be finite"));
             }
-            let (na, nb) = (first.outward.unitize()?, second.outward.unitize()?);
+            let (na, nb) = (
+                unit_normal(HOLDS, first.outward)?,
+                unit_normal(HOLDS, second.outward)?,
+            );
             // How far in front of each face: negative behind it, in the wall.
             Ok(points.iter().all(|p| {
                 p.distance_along(first.point, na) <= slack
@@ -252,6 +287,93 @@ mod tests {
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
+    }
+
+    #[test]
+    fn a_wall_read_through_huge_normals_holds_what_it_did() {
+        // A plate 2 thick, z = 0 to 2, and the 3 degree wedge behind z = 2 and z = 0, their
+        // normals scaled so far up that their squared length overflows: a point outside each is
+        // still outside, one inside still inside.
+        let t = 3.0_f64.to_radians();
+        let plate = |s: f64| Wall::Flat {
+            face: OutwardPlane {
+                point: v(0.0, 0.0, 2.0),
+                outward: v(0.0, 0.0, s),
+            },
+            thickness: 2.0,
+        };
+        let wedge = |s: f64| Wall::Drafted {
+            first: OutwardPlane {
+                point: v(0.0, 0.0, 2.0),
+                outward: v(-det::sin(t) * s, 0.0, det::cos(t) * s),
+            },
+            second: OutwardPlane {
+                point: v(0.0, 0.0, 0.0),
+                outward: v(0.0, 0.0, -s),
+            },
+        };
+        for s in [1.0, 1e200] {
+            assert!(
+                wall_holds(&plate(s), &[v(5.0, 0.0, 1.0)], 0.0).unwrap(),
+                "{s:e}"
+            );
+            assert!(
+                !wall_holds(&plate(s), &[v(5.0, 0.0, 3.0)], 0.0).unwrap(),
+                "{s:e}"
+            );
+            assert!(
+                wall_holds(&wedge(s), &[v(5.0, 0.0, 1.0)], 0.0).unwrap(),
+                "{s:e}"
+            );
+            assert!(
+                !wall_holds(&wedge(s), &[v(5.0, 0.0, 5.0)], 0.0).unwrap(),
+                "{s:e}"
+            );
+        }
+        assert!(wall_holds(&plate(0.0), &[v(5.0, 0.0, 1.0)], 0.0).is_err());
+    }
+
+    #[test]
+    fn eroding_copies_are_the_region_moved_eight_ways_and_refuse_a_bad_width() {
+        use crate::prism::profile::{Loop2, Seg2};
+        let c = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        let segs = (0..4)
+            .map(|k| Seg2::Line {
+                a: c[k],
+                b: c[(k + 1) % 4],
+            })
+            .collect();
+        let square = Region2 {
+            outer: Loop2 { segs },
+            holes: Vec::new(),
+        };
+        let copies = eroding_copies(std::slice::from_ref(&square), 0.2).unwrap();
+        assert_eq!(copies.len(), 8);
+        // Each corner moved 0.1 / cos 22.5 = 0.10824 one way, the first along x.
+        let step = 0.1 / det::cos(PI / 8.0);
+        let first = copies[0][0].outer.segs[0].start();
+        assert!(
+            (first.x - step).abs() < 1e-12 && first.y.abs() < 1e-12,
+            "{first:?}"
+        );
+        for c in &copies {
+            let p = c[0].outer.segs[0].start();
+            assert!(
+                ((p.x * p.x + p.y * p.y).sqrt() - step).abs() < 1e-12,
+                "{p:?}"
+            );
+        }
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                eroding_copies(std::slice::from_ref(&square), bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
