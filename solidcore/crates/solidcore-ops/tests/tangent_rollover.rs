@@ -31,8 +31,8 @@ use common::edge_at;
 use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{
-    blend_with, make_box, session, BlendOptions, Body, BooleanOp, CheckLevel, Contract, Error,
-    RoomReason,
+    blend_with, make_box, make_cylinder, session, BlendOptions, Body, BooleanOp, CheckLevel,
+    Contract, Error, RoomReason,
 };
 
 const LENGTH: f64 = 10.0;
@@ -4390,5 +4390,61 @@ fn a_lone_curved_round_rolls_over_a_narrow_face_onto_the_smooth_face_beyond() {
     assert!(
         after < before,
         "expected material removal: {after} < {before}"
+    );
+}
+
+/// A concave round (r 10) wider than the step's narrow cylinder face rolls on the step's sharp
+/// far rim: the stepped cylinder's volume is the closed form (Pappus over the fill region).
+#[test]
+fn a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim() {
+    fixes();
+    let b = boolean(
+        make_cylinder([0.0, 0.0, 0.0], 7.0, 10.0).unwrap(),
+        make_cylinder([0.0, 0.0, 10.0], 5.5, 20.0).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let e = edge_at(&b, [5.5, 0.0, 10.0]);
+    blend(&b, Blend::Round, &[e], &[10.0], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+
+    // The fill's section: the wall r = 5.5 for z 10..zc, the ball's arc (centre (15.5, zc),
+    // radius 10, zc = 10 + s, s = sqrt(27.75)) down to the rim (7, 10), the step's top back to
+    // the wall. Its first moment about the axis is 84.5 s - 387.5 pi + 775 asin(0.85), and the
+    // volume is 2 pi times it.
+    let s = 27.75_f64.sqrt();
+    let fill = 2.0 * PI * (84.5 * s - 387.5 * PI + 775.0 * 0.85_f64.asin());
+    let closed = PI * 49.0 * 10.0 + PI * 30.25 * 20.0 + fill;
+    assert!((closed - 3535.251934799158).abs() < 1e-9, "closed form {closed}");
+    assert!(
+        (b.volume(1e-10).unwrap() - 3535.251934799158).abs() < 1e-9,
+        "volume {}",
+        b.volume(1e-10).unwrap()
+    );
+}
+
+/// A concave round (r 3) wider than the strip beside its wall rolls on the strip's sharp rim
+/// (w 1.5) onto the cliff: the volume is the L step's plus the closed-form fill.
+#[test]
+fn a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim() {
+    fixes();
+    let w = 1.5;
+    let r = 3.0;
+    let b = step(w);
+    let e = edge_at(&b, [0.0, 0.0, LENGTH / 2.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+
+    // The fill's section: x in 0..w under the ball's lower arc, centre (r, c), c^2 = r^2 - (r - w)^2.
+    let c = (r * r - (r - w) * (r - w)).sqrt();
+    let area = w * c - (4.5 * PI / 3.0 - 0.75 * c);
+    let expected = 1575.0 + LENGTH * area;
+    assert!(
+        (b.volume(1e-10).unwrap() - expected).abs() < 1e-9,
+        "volume {}, expected {expected}",
+        b.volume(1e-10).unwrap()
     );
 }
