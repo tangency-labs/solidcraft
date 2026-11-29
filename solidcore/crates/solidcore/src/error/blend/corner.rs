@@ -297,6 +297,12 @@ pub enum CornerStep {
     /// The chamfer facet's plane does not hold a side's line within rounding. Not within
     /// tolerance.
     ChamferFacetOffPlane,
+    /// Two blends whose rails meet their side edge at two points, the smaller a chamfer of
+    /// setbacks: its plane runs on past its rail, so the mitre ends on the larger blend's
+    /// rail on that blend's face, a corner the side edge's adjustment does not build (it fills
+    /// the gap on the other face's continuation, which would leave a step there).
+    /// Unsupported.
+    ChamferMitreEndsOnSideFace,
     /// A chamfer's surface does not hold a corner edge's exact line within the corner's
     /// tolerance (no foot of an end on it, or the surface is not affine in its parameters
     /// along the line). Unsupported.
@@ -448,6 +454,7 @@ impl CornerStep {
             Self::BallPlaneOffCentre => ErrorKind::NotWithinTolerance,
             Self::ChamferCrossingOffExact => ErrorKind::NotWithinTolerance,
             Self::ChamferFacetOffPlane => ErrorKind::NotWithinTolerance,
+            Self::ChamferMitreEndsOnSideFace => ErrorKind::Unsupported,
             Self::ChamferSurfaceOffEdgeLine => ErrorKind::Unsupported,
             Self::CommonFaceNotPlanar => ErrorKind::NotWithinTolerance,
             Self::EndCentreOffOtherFace => ErrorKind::NotFound,
@@ -508,6 +515,7 @@ impl CornerStep {
             Self::BallPlaneOffCentre => "a ring plane past the third has its offset farther than the tolerance from the ball's centre",
             Self::ChamferCrossingOffExact => "a solved rail crossing is farther than the chamfer corner's tolerance from its exact point",
             Self::ChamferFacetOffPlane => "the chamfer facet's plane does not hold a side's line within rounding",
+            Self::ChamferMitreEndsOnSideFace => "the smaller chamfer of setbacks at a side edge its rails meet apart runs on past its rail, so the mitre ends on the larger blend's face, which the corner does not build",
             Self::ChamferSurfaceOffEdgeLine => "a chamfer's surface does not hold a corner edge's exact line within the corner's tolerance",
             Self::CommonFaceNotPlanar => "the Mixed corner's common face is not planar to the corner's tolerance",
             Self::EndCentreOffOtherFace => "a centre of the End's sizing ball does not drop onto the fillet's other face",

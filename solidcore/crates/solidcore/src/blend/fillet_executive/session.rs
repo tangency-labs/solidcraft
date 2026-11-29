@@ -1480,12 +1480,19 @@ impl Nx2AdjustContext for SessionNx2Adjust<'_> {
         )
     }
     fn adjust_concave_corner_topology(&mut self, corner: &mut FilletCorner) -> Result<()> {
+        let solvers = &*self.solvers;
         corner.adjust_concave_corner_topology_with(
             self.k,
             self.target,
             self.pseudo,
             Some(self.corner),
             self.extended_surfaces,
+            &|id| {
+                solvers
+                    .get(id.0 as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|s| crate::blend::fillet_corner::p2::chamfer_of_setbacks(s.base()))
+            },
         )
     }
 }

@@ -1582,18 +1582,41 @@ mod tests {
         /// (z > 10) between the rays from V = (30, 10) at 0 and 60 degrees, so its top is round
         /// V by 300 degrees. Edge A runs along y = 10 and is chamfered by setbacks 1 and 1.
         /// Edge B runs along u = (1/2, sqrt 3/2) and is chamfered by 3 and 3. With `δ_A` = 10 - y
-        /// and `δ_B` = (p - V) · (-sqrt 3/2, 1/2), each chamfer is the plane z = 30 - d + δ, and
-        /// beyond both walls (`δ_A`, `δ_B` >= 0) the mitre keeps z <= the larger of the two, and
-        /// beyond one wall only, that wall's chamfer cuts. The rails cross on the top where `δ_A` = 1 and
-        /// `δ_B` = 3, at (30 - 7/sqrt 3, 9, 30). That is behind V along both edges, so no
-        /// crossing ahead of the vertex exists. The midpoint guess of the rails' points at V,
-        /// (28.70, 10.25), lies on rail A's mirror side (y > 10), as `d_B cos 300° > d_A`. The
-        /// solid loses 1 - `δ_A` over A's side, 3 - `δ_B` over B's and the smaller of the two
-        /// beyond both, where positive. Integrated exactly over the linear pieces, that is
-        /// 35 + 2717 sqrt 3/18. The block less the pocket holds 110000 + 25000 sqrt 3/3, which
-        /// leaves (1979370 + 147283 sqrt 3)/18.
+        /// and `δ_B` = (p - V) · (-sqrt 3/2, 1/2), each chamfer is the plane z = 30 - d + δ:
+        /// A's z = 29 + `δ_A`, B's z = 27 + `δ_B`. The rails cross on the top where `δ_A` = 1 and
+        /// `δ_B` = 3, at (30 - 7/sqrt 3, 9, 30), behind V along both edges. The midpoint guess
+        /// of the rails' points at V, (28.70, 10.25), lies on rail A's mirror side (y > 10), as
+        /// `d_B cos 300° > d_A`; the guess is the feet's lines' crossing.
+        ///
+        /// The mitre. Each chamfer plane runs on until it meets the other (the mitre corner,
+        /// no corner face), so they meet on their line `δ_B` = `δ_A` + 2, z = 29 + `δ_A`. At a
+        /// reflex corner the material left is under either plane, z <= max(29 + `δ_A`, 27 +
+        /// `δ_B`), as round the 270 degree corner above. The mitre runs from the rails'
+        /// crossing down to B's wall rail (`δ_B` = 0, z = 27) on B's wall, at (30 + 2/sqrt 3,
+        /// 12, 27), ahead of V along B; A's plane cuts B's wall back from there up to (30, 10,
+        /// 29) on the side edge, and the side edge keeps z in [10, 29]. Every face of that
+        /// body is an input face cut back or one of the two chamfer planes. Built instead by
+        /// upstream's adjustment of a concave side edge whose rails meet it apart, the gap is
+        /// filled on wall A's continuation past the side edge: A's wall rail ran on along y =
+        /// 10, z = 29 behind V to (30 - 4/sqrt 3, 10, 29), and the body kept a step face on
+        /// the plane y = 10 behind V, corners (30, 10, 27), (30, 10, 29) and (30 - 4/sqrt 3,
+        /// 10, 29), inside what was material and on neither chamfer plane, so not a chamfer's
+        /// result. (For rounds that continuation is right: a round is tangent to its wall at
+        /// the rail, so its continuation is the wall's plane; a chamfer's is its own plane.)
+        /// The stepped body differs from the mitred one by the wedge between the planes over
+        /// the plan triangle V, (30 - 4/sqrt 3, 10), (30 + 2/sqrt 3, 12): area 4/sqrt 3, mean
+        /// height 2/3 (2 at V, 0 at the others), 8 sqrt 3/9.
+        ///
+        /// The mitred body loses max(0, min(1 - `δ_A`, 3 - `δ_B`)) over the top. Integrated
+        /// exactly over the linear pieces, that is 35 + 2701 sqrt 3/18. The block less the
+        /// pocket holds 110000 + 25000 sqrt 3/3, which leaves (1979370 + 147299 sqrt 3)/18.
+        /// That corner is not built yet: its mitre ending on B's face needs A's plane continued
+        /// past its own wall rail, which the side edge's adjustment does not make. It is refused
+        /// (`ChamferMitreEndsOnSideFace`) and the body is left as it came. Before the feet's
+        /// lines' crossing was the guess it was refused `SetbackFootMirrored`. Built stepped, A's
+        /// net did not recertify either: see the issue for the sliver span.
         #[test]
-        fn a_pocket_rim_round_a_300_degree_corner_chamfered_1_and_3_crosses_behind_the_vertex() {
+        fn a_pocket_rim_round_a_300_degree_corner_chamfered_1_and_3_is_refused_not_stepped() {
             use crate::geom::axis2_placement::Axis2Placement;
             let s3 = 3.0_f64.sqrt();
             let mut k = fixed_kernel();
@@ -1656,45 +1679,33 @@ mod tests {
                 (bx.min().z - 30.0).abs() < 1e-9 && (bx.max().z - 30.0).abs() < 1e-9
             });
             assert_eq!(top.len(), 1);
-            chamfer_setbacks(
+            let err = chamfer_setbacks(
                 &mut k,
                 &mut b,
                 &[a, e_b],
                 &[[1.0, 1.0], [3.0, 3.0]],
                 &[top[0]; 2],
             )
-            .unwrap();
+            .expect_err("refused until the mitre on B's face is built");
+            let mut at = Some(&err);
+            let mut found = false;
+            while let Some(e) = at {
+                found |= matches!(
+                    e.blend_failure(),
+                    Some(crate::error::blend::BlendFailure::CornerUnbuildable(
+                        crate::error::blend::CornerStep::ChamferMitreEndsOnSideFace
+                    ))
+                );
+                at = e.cause();
+            }
+            assert!(found, "{err:?}");
             assert!(closed(&b));
-            // (the chamfers by their definition; A's net does not recertify yet, the open
-            // follow-up this test records by not asking it: `setback_faces` would)
-            let setback_count = crate::topology::brep::p1::faces(&b, None)
-                .unwrap()
-                .into_iter()
-                .filter(|&f| {
-                    b.face(f).unwrap().surface.as_ref().is_some_and(|surface| {
-                        matches!(surface.kind(), SurfaceKind::ProceduralBlend(pb)
-                            if pb.definition().chamfer.is_some_and(|c| c.is_setbacks()))
-                    })
-                })
-                .count();
-            assert_eq!(setback_count, 2, "a chamfer of setbacks per edge");
-            let crossing = Point3::new(30.0 - 7.0 / s3, 9.0, 30.0);
-            let nearest = crate::topology::brep::p1::vertices(&b, None)
-                .unwrap()
-                .into_iter()
-                .map(|w| {
-                    crate::topology::vertex::point(&b, w)
-                        .unwrap()
-                        .distance(crossing)
-                })
-                .fold(f64::INFINITY, f64::min);
-            assert!(
-                nearest < 1e-9,
-                "no vertex at the rails' crossing: nearest {nearest}"
-            );
-            let want = (1_979_370.0 + 147_283.0 * s3) / 18.0;
+            let want = 110_000.0 + 25_000.0 * s3 / 3.0;
             let got = volume(&k, &mut b);
-            assert!((got - want).abs() <= 1e-7 * want, "{got} vs {want}");
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "{got} vs {want}: the body changed"
+            );
         }
 
         /// #2893's rim: a cylinder of radius 5 along (1, 0, 2)/sqrt 5 through (0, 0, -10), cut
