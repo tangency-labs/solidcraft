@@ -4680,7 +4680,22 @@ fn a_joint_between_two_grounded_parts_says_it_moves_neither() {
         "joint.create",
         json!({"type": "rigid", "name": "Seat", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, 10]}}),
     );
-    assert_eq!(r["conflicts"], json!([{"joint": r["joint"], "name": "Seat", "why": why}]), "{r}");
+    let c = r["conflicts"].as_array().cloned().unwrap_or_default();
+    assert_eq!(c.len(), 1, "{r}");
+    assert_eq!((&c[0]["joint"], &c[0]["name"], &c[0]["why"]), (&r["joint"], &json!("Seat"), &json!(why)), "{r}");
+    // The conflict says which parts are held and where the joint's origins are.
+    assert_eq!(c[0]["kind"], "both_parts_held", "{r}");
+    let held: Vec<&str> = c[0]["occurrences"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str()).collect();
+    assert_eq!(held, ["A:1", "B:1"], "{r}");
+    assert_eq!(c[0]["message"], format!("joint Seat joins held parts A:1 and B:1: {why}"), "{r}");
+    let refs: Vec<&str> = c[0]["origins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|o| o["references"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!refs.is_empty() && refs.iter().all(|n| n.contains(" (F") && n.ends_with(')')), "{r}");
     assert_eq!(r["warnings"], json!([format!("Seat: {why}; unground one to let the joint place it")]), "{r}");
     assert!(near(corner(&s), before), "neither part moves");
     let solved = run(&mut s, "joint.solve", json!({}));
@@ -6405,4 +6420,63 @@ fn joint_values_given_as_expressions_are_bounded_like_numbers() {
     assert!(s.execute("joint.drive", &json!({"joint": joint, "value": "1e12 mm"})).is_err());
     assert!(s.execute("joint.edit", &json!({"joint": joint, "offset": "1e12 mm"})).is_err());
     solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+}
+
+/// A loop of three parts held by three rigid joints that don't agree: the conflict names the
+/// joints and the occurrences of the loop (joint.solve, joint.list, joint.inspect), and a loop
+/// that agrees reports none.
+#[test]
+fn an_over_constrained_loop_of_three_parts_names_its_joints_and_occurrences() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "A", "b": "B", "name": "AB"}));
+    let consistent = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "B", "b": "C", "name": "BC"}));
+    assert_eq!(consistent["conflicts"], json!([]), "{consistent}");
+    assert_eq!(run(&mut s, "joint.solve", json!({}))["conflicts"], json!([]));
+    // C closes the loop A-B-C again where it is not.
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "a": {"occurrence": "A", "point": [0, 0, 0]}, "b": {"occurrence": "C", "point": [40, 0, 0]}, "name": "CA"}),
+    );
+    let names = |c: &Value, key: &str| -> Vec<String> {
+        let mut v: Vec<String> = c[key].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str().map(str::to_string)).collect();
+        v.sort();
+        v
+    };
+    let check = |r: &Value| {
+        let c = r["conflicts"].as_array().cloned().unwrap_or_default();
+        assert_eq!(c.len(), 1, "{r}");
+        // The reply keeps its keys and its text; the loop comes with it.
+        // Whichever joint of the loop the solver closes it with.
+        assert!(["AB", "BC", "CA"].iter().any(|n| c[0]["name"] == *n) && c[0]["why"].as_str().is_some_and(|w| w.contains("off by")), "{r}");
+        assert_eq!(c[0]["joints"].as_array().and_then(|j| j.last()).map(|j| &j["name"]), Some(&c[0]["name"]), "the closing joint comes last: {r}");
+        assert_eq!(c[0]["kind"], "over_constrained_loop", "{r}");
+        assert_eq!(names(&c[0], "occurrences"), ["A:1", "B:1", "C:1"], "{r}");
+        assert_eq!(names(&c[0], "joints"), ["AB", "BC", "CA"], "{r}");
+        assert!(c[0]["joints"].as_array().is_some_and(|j| j.iter().all(|j| j["id"].is_u64())), "{r}");
+        // The loop is named in the message, in whatever order the solver walked it.
+        let message = c[0]["message"].as_str().unwrap_or_default();
+        assert!(["AB", "BC", "CA", "A:1", "B:1", "C:1"].iter().all(|n| message.contains(n)) && message.contains("off by"), "{r}");
+    };
+    check(&r);
+    check(&run(&mut s, "joint.solve", json!({})));
+    check(&run(&mut s, "joint.list", json!({})));
+    let closing = r["conflicts"][0]["joint"].clone();
+    let inspected = run(&mut s, "joint.inspect", json!({"joint": closing}));
+    let joint = &inspected["joints"][0];
+    assert!(joint["conflicts"].as_array().is_some_and(|c| c.len() == 1), "{inspected}");
+    assert_eq!(joint["conflict_details"][0]["kind"], "over_constrained_loop", "{inspected}");
+    assert_eq!(names(&joint["conflict_details"][0], "occurrences"), ["A:1", "B:1", "C:1"], "{inspected}");
+    // Only the joint that closes the loop carries the detail.
+    let all = run(&mut s, "joint.inspect", json!({}));
+    let with: Vec<&Value> = all["joints"].as_array().into_iter().flatten().filter(|j| j.get("conflict_details").is_some()).collect();
+    assert!(with.len() == 1 && with[0]["id"] == closing, "{all}");
+    // Suppressing a joint of the loop clears the conflict, and the detail with it.
+    let r = run(&mut s, "joint.edit", json!({"joint": "CA", "suppressed": true}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    assert!(run(&mut s, "joint.inspect", json!({}))["joints"].as_array().is_some_and(|j| j.iter().all(|j| j.get("conflict_details").is_none())));
 }

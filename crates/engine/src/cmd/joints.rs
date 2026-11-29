@@ -17,12 +17,12 @@ use solidcraft_geom::Aabb3;
 use super::CommandSpec;
 use crate::params::{bad, bool_, num, str_, unique_reference, vec3};
 use crate::schema::joints::{
-    AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ContactStop, CouplingResult, CreateJointParams, DeleteJointParams,
-    DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, FloatingChain, GearParams, HeldValue, InspectJointParams,
-    InspectJointResult, JointAddedResult, JointDeleted, JointFrame, JointLimitsParams, JointProblem, LimitSide, LimitStop, LinkInfo,
-    ListJointsParams, ListJointsResult, ListedJoint, ListedOrigin, ListedRigidGroup, LoopStop, MakeJointOriginParams, MakeJointOriginResult,
-    MotionLinkParams, MotionLinkResult, NamedValue, OccurrenceDof, Omitted, RackPinionParams, ReachLoopStop, ReachParams, ReachResult, ReachedJoint,
-    RigidGroupParams, RigidGroupResult, ScrewParams, SolveJointsParams, SolveReport, SolveResult, ValueUnit,
+    AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ConflictJoint, ConflictOccurrence, ConflictOrigin, ContactStop, CouplingResult,
+    CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, FloatingChain, GearParams,
+    HeldValue, InspectJointParams, InspectJointResult, JointAddedResult, JointDeleted, JointFrame, JointLimitsParams, JointProblem, LimitSide,
+    LimitStop, LinkInfo, ListJointsParams, ListJointsResult, ListedJoint, ListedOrigin, ListedRigidGroup, LoopStop, MakeJointOriginParams,
+    MakeJointOriginResult, MotionLinkParams, MotionLinkResult, NamedValue, OccurrenceDof, Omitted, RackPinionParams, ReachLoopStop, ReachParams,
+    ReachResult, ReachedJoint, RigidGroupParams, RigidGroupResult, ScrewParams, SolveJointsParams, SolveReport, SolveResult, ValueUnit,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -224,7 +224,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          coordinates), references: [{role: face|end|x|edge|corner, name, role_in_feature?: (top, side:c1…), feature?: {id, name, type} (the feature that made the face; \
          error when it is gone), sketch?: {id, name, curve, curve_type} (a face swept from a sketch curve), faces?: [an edge's two faces], \
          unverified?: a name saved before exact names}], resolves, frame?: {origin, z, x} in the world, error?: why the origin is lost}, \
-         links: [{index, role: driver|driven, …as joint.list}], errors, conflicts}] (reads only: nothing changes)",
+         links: [{index, role: driver|driven, …as joint.list}], errors, conflicts, conflict_details?: [{joint, name, why, kind, message, joints: [{id, name}], occurrences: [{id, name}], origins: [{joint, side, occurrence, occurrence_name, references}]}] (the loop behind a conflict)}] (reads only: nothing changes)",
     ),
     CommandSpec::new("joint.solve", "Solve Joints", crate::checked!("joint.solve", solve_cmd))
         .icon("compute")
@@ -437,15 +437,49 @@ fn response_analysis(p: &Value) -> joints::Analysis {
 /// A solve's answer; `quiet: true` in the command's params leaves out the per-occurrence lists.
 pub(super) fn solve_report(sol: &joints::Solution, p: &Value) -> SolveReport {
     let problems = |list: &[(u64, String, String)]| -> Vec<JointProblem> {
-        list.iter().map(|(joint, name, why)| JointProblem { joint: *joint, name: name.clone(), why: why.clone() }).collect()
+        list.iter().map(|(joint, name, why)| JointProblem::plain(*joint, name.clone(), why.clone())).collect()
     };
     let quiet = bool_(p, "quiet").unwrap_or(false);
     SolveReport {
-        conflicts: problems(&sol.conflicts),
+        conflicts: conflict_problems(sol),
         errors: problems(&sol.errors),
         dof: (!quiet).then(|| sol.dof.iter().map(|(o, d)| OccurrenceDof { occurrence: *o, dof: *d }).collect()),
         fixed: (!quiet).then(|| sol.fixed.clone()),
     }
+}
+
+/// The solve's conflicts, each with the loop behind it (its joints, occurrences and origins by
+/// name) when the solver kept it.
+pub(super) fn conflict_problems(sol: &joints::Solution) -> Vec<JointProblem> {
+    sol.conflicts.iter().map(|(joint, name, why)| conflict_problem(sol, *joint, name, why)).collect()
+}
+
+/// The conflicts of joint `id` that come with their loop (none for a placement-only solve).
+pub(super) fn conflict_problems_of(sol: &joints::Solution, id: u64) -> Vec<JointProblem> {
+    let found = sol.conflicts.iter().filter(|(joint, ..)| *joint == id);
+    found.map(|(joint, name, why)| conflict_problem(sol, *joint, name, why)).filter(|p| p.kind.is_some()).collect()
+}
+
+fn conflict_problem(sol: &joints::Solution, joint: u64, name: &str, why: &str) -> JointProblem {
+    let mut problem = JointProblem::plain(joint, name.to_string(), why.to_string());
+    if let Some(d) = sol.conflict_details.iter().find(|d| d.joint == joint) {
+        problem.kind = Some(d.kind.into());
+        problem.message = Some(d.message.clone());
+        problem.joints = d.joints.iter().map(|(id, name)| ConflictJoint { id: *id, name: name.clone() }).collect();
+        problem.occurrences = d.occurrences.iter().map(|(id, name)| ConflictOccurrence { id: *id, name: name.clone() }).collect();
+        problem.origins = d
+            .origins
+            .iter()
+            .map(|o| ConflictOrigin {
+                joint: o.joint,
+                side: o.side.to_string(),
+                occurrence: o.occurrence,
+                occurrence_name: o.occurrence_name.clone(),
+                references: o.references.clone(),
+            })
+            .collect();
+    }
+    problem
 }
 
 /// [`solve_report`] as JSON, for the commands that add to it.

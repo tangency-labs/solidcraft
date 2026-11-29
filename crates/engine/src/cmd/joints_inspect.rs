@@ -83,6 +83,7 @@ fn joint_json(s: &Session, st: &ModelState, sol: &joints::Solution, j: &Joint, q
         links,
         errors: why(&sol.errors),
         conflicts: why(&sol.conflicts),
+        conflict_details: super::conflict_problems_of(sol, j.id),
         expressions: (!j.exprs.is_empty()).then(|| j.exprs.clone()),
         constraint: j.constraint,
     }
