@@ -14888,6 +14888,7 @@ fn install_plugin_panel(app: &mut crate::SolveApp, panel: solidcraft_engine::plu
         data: Default::default(),
         visible: Default::default(),
         visibility_revision: Default::default(),
+        pages: Default::default(),
     });
     package.data.insert(panel.panel.id.clone(), panel.data);
     package.visible.insert(panel.panel.id.clone(), panel.visible);

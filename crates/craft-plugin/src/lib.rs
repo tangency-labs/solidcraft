@@ -80,6 +80,7 @@ pub mod dialog;
 pub mod images;
 mod input;
 pub mod layout;
+pub mod page;
 mod schema_order;
 mod schema_refs;
 pub mod swatches;
@@ -226,6 +227,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("page", (0, 1)),
     ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
@@ -1024,6 +1026,10 @@ pub struct RuntimeManifest {
     /// runtime declares no entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<screen::ScreenSpec>,
+    /// 2D pages that workspaces of `ui` show, under capability `page@0.1`. Read from `plugin.json`
+    /// only, never from the component's own description of its workspaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<page::PageSpec>,
 }
 
 /// A plugin's opt-in ribbon button and the entries its menu lists, in order.

@@ -259,6 +259,7 @@ mod parts;
 mod plugin;
 #[cfg(test)]
 pub(crate) use plugin::shared_corners as plugin_shared_corners;
+mod plugin_page;
 mod plugin_storage;
 mod point_cloud;
 mod point_cloud_deviation;
@@ -758,6 +759,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
+    v.extend(plugin_page::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());
     v.extend(sheet::COMMANDS.iter());
     v.extend(plastic::COMMANDS.iter());
