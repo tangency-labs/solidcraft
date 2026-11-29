@@ -6328,6 +6328,114 @@ fn extrude_to_and_from_objects() {
     assert!(s.execute("solid.extrude", &json!({"sketch": "P", "to": "nope"})).is_err());
 }
 
+/// Extrude From a cylinder's side (#24031): the start follows the surface, z(y) = 18 - sqrt(49 - y²),
+/// and so does the end, 5 higher. Each end has area 3 * 14 * asin(2/7); translation by 5 leaves
+/// volume 3 * 4 * 5 and mean z = mean(z(y)) + 2.5.
+#[test]
+fn extrude_from_a_cylinder_sweeps_the_surface_at_both_ends() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0,0,18], "axis": [1,0,0], "radius": 7, "height": 25, "body_name": "Target"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3,-2], "p1": [6,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "operation": "new", "body_name": "Probe"}));
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6, "{lo}");
+    assert!((hi - (23.0 - 45.0_f64.sqrt())).abs() < 1e-6, "{hi}");
+    assert!((volume - 60.0).abs() < 1e-5, "{volume}");
+    let angle = (2.0_f64 / 7.0).asin();
+    let expected_area = 42.0 * angle;
+    let faces = run(&mut s, "model.faces", json!({"body": "Probe"}));
+    let curved = faces["faces"].as_array().unwrap().iter().filter(|f| f["area"].as_f64().is_some_and(|a| (a - expected_area).abs() < 1e-5)).count();
+    assert_eq!(curved, 2, "{faces}");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Probe"]}));
+    let body = &measured["bodies"][0];
+    assert_eq!(body["face_types"]["plane"], json!(4), "{body}");
+    let c = &body["center_of_mass"];
+    let expected_z = 20.5 - (2.0 * 45.0_f64.sqrt() + 49.0 * angle) / 4.0;
+    for (axis, expected) in [4.5, 0.0, expected_z].iter().enumerate() {
+        assert!((c[axis].as_f64().unwrap() - expected).abs() < 1e-5, "{body}");
+    }
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "taper": 3, "operation": "new", "body_name": "Tapered"}),
+    );
+    let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(warning.contains("From Object starts on a plane parallel to the sketch") && warning.contains("tapered"), "{warning}");
+    let (lo, hi, _) = z_span_and_volume(&mut s, "Tapered");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 16.0).abs() < 1e-6, "{lo} {hi}");
+}
+
+/// A profile that doesn't land wholly on the cylinder's side keeps the level start at z = 18 - 7 = 11,
+/// as 0.52.0 builds it: one wider than the cylinder (3 by 16, volume 240) and one hanging past the
+/// cylinder's end at x = 0 (9 by 4, volume 180), each swept by 5.
+#[test]
+fn extrude_from_a_cylinder_with_an_overhanging_profile_keeps_the_level_start() {
+    for (p0, p1, expected) in [([3, -8], [6, 8], 240.0), ([-3, -2], [6, 2], 180.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0,0,18], "axis": [1,0,0], "radius": 7, "height": 25, "body_name": "Target"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "operation": "new", "body_name": "Probe"}));
+        let result = s.model.results.last().unwrap();
+        assert!(result.error.is_none(), "{p0:?} {p1:?}: {:?}", result.error);
+        let warning = result.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("From Object starts on a plane parallel to the sketch"), "{warning}");
+        assert!(warning.contains("does not lie fully on the curved face"), "{warning}");
+        let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+        assert!((lo - 11.0).abs() < 1e-6, "{p0:?} {p1:?}: {lo}");
+        assert!((hi - 16.0).abs() < 1e-6, "{p0:?} {p1:?}: {hi}");
+        assert!((volume - expected).abs() < 1e-5, "{p0:?} {p1:?}: {volume}");
+    }
+}
+
+/// Until picked-side sphere sections are supported, the upper pick retains its level
+/// start at z=7 with an explicit warning. The 3 by 4 profile swept by 5 has volume 60.
+#[test]
+fn extrude_from_a_sphere_warns_and_keeps_the_picked_level() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 7, "center": [0,0,0], "body_name": "Target"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1.5,-2], "p1": [1.5,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [0,0,7], "distance": 5, "operation": "new", "body_name": "Probe"}));
+    let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(warning.contains("From Object starts on a plane parallel to the sketch") && warning.contains("picked-side"), "{warning}");
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!(lo > 6.0 && (lo - 7.0).abs() < 1e-6 && (hi - 12.0).abs() < 1e-6, "{lo} {hi}");
+    assert!((volume - 60.0).abs() < 1e-5, "{volume}");
+}
+
+/// The legacy level start is z = 18 - 7 = 11 across the rectangle, with
+/// volume 3 * 4 * 5 = 60 and a flat far end at z = 16.
+#[test]
+fn extrude_from_a_cylinder_keeps_its_saved_level_start() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0,0,18], "axis": [1,0,0], "radius": 7, "height": 25, "body_name": "Target"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3,-2], "p1": [6,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "operation": "new", "body_name": "Probe"}));
+    let feature = s.doc.features.last().unwrap().name.to_string();
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"extent": {"from_curved_level": true}}}));
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 16.0).abs() < 1e-6 && (volume - 60.0).abs() < 1e-5, "{lo} {hi} {volume}");
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"extent": {"distance": "6"}}}));
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 17.0).abs() < 1e-6 && (volume - 72.0).abs() < 1e-5, "{lo} {hi} {volume}");
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": feature, "command": "solid.extrude", "params": {
+            "sketch": "Profile", "from": [5,0,11], "distance": 6, "operation": "new", "body_name": "Probe"
+        }}),
+    );
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 17.0).abs() < 1e-6 && (volume - 72.0).abs() < 1e-5, "{lo} {hi} {volume}");
+}
+
 /// A wedge 40 long and 20 deep whose top slopes from z 30 at x 0 to z 10 at x 40: z = 30 - x / 2.
 fn slanted_wedge(s: &mut Session) {
     run(s, "sketch.create", json!({"plane": "XZ", "name": "Side"}));

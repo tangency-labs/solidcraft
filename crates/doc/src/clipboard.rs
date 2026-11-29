@@ -448,8 +448,10 @@ impl crate::Feature {
                 for target in to {
                     match target {
                         crate::frame::TrimTarget::Plane { plane } => checked_plane(plane, 0)?,
-                        crate::frame::TrimTarget::Point { point: r } | crate::frame::TrimTarget::Line { line: r } => checked_geo(&r.0, 0)?,
-                        crate::frame::TrimTarget::Member { .. } => {}
+                        crate::frame::TrimTarget::Point { point: r }
+                        | crate::frame::TrimTarget::Line { line: r }
+                        | crate::frame::TrimTarget::Surface { surface: r } => checked_geo(&r.0, 0)?,
+                        crate::frame::TrimTarget::Member { .. } | crate::frame::TrimTarget::Body { .. } => {}
                     }
                 }
             }
@@ -564,10 +566,10 @@ impl crate::Feature {
                 for target in to {
                     match target {
                         crate::frame::TrimTarget::Plane { plane } => remap_plane(plane, ids, bodies, 0, placements)?,
-                        crate::frame::TrimTarget::Point { point: r } | crate::frame::TrimTarget::Line { line: r } => {
-                            remap_geo(&mut r.0, ids, bodies, 0, placements)?
-                        }
-                        crate::frame::TrimTarget::Member { .. } => {}
+                        crate::frame::TrimTarget::Point { point: r }
+                        | crate::frame::TrimTarget::Line { line: r }
+                        | crate::frame::TrimTarget::Surface { surface: r } => remap_geo(&mut r.0, ids, bodies, 0, placements)?,
+                        crate::frame::TrimTarget::Member { .. } | crate::frame::TrimTarget::Body { .. } => {}
                     }
                 }
             }
