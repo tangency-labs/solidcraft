@@ -610,6 +610,8 @@ impl Default for UiState {
 pub struct Services {
     /// HTTP for the agent chat's API agents (OpenAI-compatible and Anthropic-compatible endpoints); None: no API agents.
     pub agent_http: Option<agent_chat::backend::HttpFn>,
+    /// Optional streaming (SSE) HTTP for API agents; when `None`, falls back to `agent_http`.
+    pub agent_http_stream: Option<agent_chat::backend::HttpStreamFn>,
     /// Show the designs the browser keeps for itself; None: the host has no such store.
     pub browser_files: Option<Box<dyn Fn()>>,
     /// The page runs in Safari, the one browser that reports a two-finger twist (Preferences
@@ -700,6 +702,15 @@ pub struct Services {
     /// HTTPS GET to workshop.solidcraft.io with the signature headers, for Workshop links
     /// (`workshop`); None: links are not opened (browser, tests).
     pub workshop_get: Option<workshop::HttpGet>,
+}
+
+impl Services {
+    /// Streaming HTTP transport for API agents: uses `agent_http_stream` when provided, otherwise
+    /// wraps `agent_http` in a non-streaming fallback so WASM, test stubs, and mocks need no
+    /// changes.
+    pub fn agent_http_stream_or_fallback(&self) -> Option<agent_chat::backend::HttpStreamFn> {
+        self.agent_http_stream.clone().or_else(|| self.agent_http.clone().map(agent_chat::backend::http_stream_fallback))
+    }
 }
 
 /// The view before a sketch opened and the view that faced the sketch then (#7038).
@@ -1535,9 +1546,11 @@ impl SolveApp {
         app
     }
 
-    /// Translate text using the active language preference.
-    pub fn tr(&self, msg: solidcraft_ui_text::Msg) -> &'static str {
-        solidcraft_ui_text::Locale::for_language(&self.preferences.language).tr(msg)
+    /// Translate text using the active language preference: a checked message, `tr!(app, "id")`.
+    /// A string id (`app.tr("ui.x")`, from before `tr!`) still reads as [`Self::tr_by_id`] does,
+    /// so older branches keep compiling; new code writes `tr!` (see `solidcraft_ui_text::Key`).
+    pub fn tr<'a>(&self, msg: impl solidcraft_ui_text::Key<'a>) -> &'a str {
+        msg.read(solidcraft_ui_text::Locale::for_language(&self.preferences.language))
     }
 
     /// The message with the id `id` in the active language, for an id built at run time. An id

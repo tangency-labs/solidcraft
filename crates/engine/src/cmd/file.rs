@@ -2304,7 +2304,7 @@ fn opened_design(
             not_understood: file.not_understood.clone(),
             notice: file.notice(),
         }),
-        warnings: opened_warnings(s.doc.newer_file.as_ref().map(|file| file.warnings()), linked),
+        warnings: opened_warnings(s.doc.newer_file.as_ref().map(|file| file.warnings()), s.doc.load_warnings.iter().cloned().chain(linked).collect()),
         signature: s.provenance.as_ref().map(signature_report),
         param_warnings: Vec::new(),
     }))
@@ -2621,9 +2621,24 @@ fn missing_save_cache(
 /// Note when a partial model cache was saved around failing features: valid features are kept in
 /// the cache, and only the failing features were left out so reopening re-evaluates them (#18815).
 fn partial_save_cache_note(s: &Session, cache: bool, reader: Option<&DesignContainerReader<Cursor<&[u8]>>>) -> Option<String> {
+    // Also taken when no note is due, so one never outlives its save.
+    let unstorable = solidcraft_io::take_last_cache_partial();
     if !cache || !reader.is_some_and(DesignContainerReader::has_model_cache) {
         return None;
     }
+    // Bodies that did not survive the cache's round-trip: named with their feature and the reason,
+    // not a size budget (#21610).
+    let unstorable = unstorable.map(|note| format!("Model cache saved partially: {note}."));
+    match (errored_cache_note(s), unstorable) {
+        (Some(errored), Some(unstorable)) => {
+            Some(format!("{unstorable} {}", errored.strip_prefix("Model cache saved partially: ").unwrap_or(&errored)))
+        }
+        (note, other) => note.or(other),
+    }
+}
+
+/// The part of [`partial_save_cache_note`] for features with errors, left out of the cache.
+fn errored_cache_note(s: &Session) -> Option<String> {
     let mut errored = s.model.results.iter().filter(|r| r.error.is_some());
     let first = errored.next()?;
     let count = 1 + errored.count();
@@ -2962,12 +2977,31 @@ impl Session {
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
     ) -> Self {
+        Self::opened_at_validating_with_repairs(doc, saved, path, validation).0
+    }
+
+    /// Open while returning only linked source repairs; other warnings remain logged.
+    pub(crate) fn opened_at_validating_with_repairs(
+        mut doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
         // A design saved without linked bodies: what could not be read is said by its feature.
-        let (opened, warnings) = Self::opened_at_reading(doc, saved, path, validation, super::component_link::LinkedRead::All);
+        super::component_link::resolve_design_links(&mut doc, path);
+        let mut repairs = Vec::new();
+        let warnings = super::component_link::read_left_out_bodies_with_repairs(
+            &mut doc,
+            path,
+            validation,
+            super::component_link::LinkedRead::All,
+            &mut repairs,
+        );
+        let opened = Self::opened_validating(doc, saved, validation).located(path);
         for warning in warnings {
             log::warn!("{}: {warning}", path.unwrap_or("design"));
         }
-        opened
+        (opened, repairs)
     }
 
     /// [`Self::opened_at_validating`] for a caller that chooses which linked design files a
@@ -6289,6 +6323,55 @@ mod tests {
         assert!(notice.contains("body 'GraphicsCore' in feature 'PCIe Board Import' could not be stored exactly"), "{notice}");
         assert!(!notice.contains("design file budget"), "must not mention budget: {notice}");
         assert!(!notice.contains("still running"), "must not report stale check reason: {notice}");
+        Ok(())
+    }
+
+    /// One body that fails the cache's round-trip leaves out only the states that hold it: the save
+    /// says which body, in which feature and why (not the design file budget), and the rest of the
+    /// cache is there on reopening (#21610).
+    #[test]
+    fn a_body_failing_the_round_trip_is_named_in_a_partial_cache_note() -> Result<()> {
+        let mut s = Session::default();
+        for _ in 0..3 {
+            s.execute("solid.box", &json!({"length":10,"width":20,"height":5}))?;
+        }
+        let healthy = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 10., 10.))?;
+        let broken = healthy.clone().with_paint(Some(solidcraft_kernel::Paint {
+            opacity: 1.0,
+            faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
+            name: None,
+            layer: None,
+        }));
+        // Feature 1 makes a healthy body, feature 2 one that cannot be stored, feature 3 merges it away.
+        let state = |n: usize| json!({"bodies": [[0, n]], "sketches": [], "body_counter": 1, "sheets": [], "construct": [], "threads": [], "sketch_key_set": 0, "blend_edges": {}, "fitted": {}, "tapered": {}, "named_faces": []});
+        let feature = |id: u64, state: usize| json!({"id": id, "fingerprint": "0000000000000000", "ms": 0.0, "skipped": false, "state": state});
+        let model = solidcraft_doc::SavedModel {
+            records: json!({
+                "features": [feature(1, 0), feature(2, 1), feature(3, 2)],
+                "states": [state(1), state(2), state(1)],
+                "model_bodies": [
+                    json!({"name": "Base", "feature": 1, "component": 0, "key": "0000000000000001", "names": 0, "body": 0}),
+                    json!({"name": "CoolingFin", "feature": 2, "component": 0, "key": "0000000000000002", "names": 0, "body": 1}),
+                ],
+                "names": [{"faces": [], "info": []}], "sketches": [], "sheets": [], "threads": [], "rounds": [], "sketch_key_sets": [{"set": [], "drop": []}], "named_faces": [],
+            }),
+            bodies: vec![healthy, broken],
+        };
+        let mut doc = (*s.doc).clone();
+        for ((f, id), name) in doc.features.iter_mut().zip(1..).zip(["Base", "Fin Import", "Merge"]) {
+            f.id = id;
+            f.name = name.into();
+        }
+        let bytes = solidcraft_io::write_design_container_with_cache(&doc, solidcraft_io::DesignCompression::Fast, None, Some(&model))?;
+        let reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(bytes.as_slice()))?;
+        assert!(reader.has_model_cache(), "the healthy states keep the cache");
+        assert!(missing_save_cache(&s, true, None, Some(&reader)).is_none());
+        let note = partial_save_cache_note(&s, true, Some(&reader)).ok_or_else(|| EngineError::Other("expected a partial cache note".into()))?;
+        assert!(note.starts_with("Model cache saved partially: "), "{note}");
+        assert!(note.contains("body 'CoolingFin' in feature 'Fin Import' could not be stored exactly"), "{note}");
+        assert!(!note.contains("design file budget"), "{note}");
+        // Taken once: a later save does not repeat it.
+        assert!(partial_save_cache_note(&s, true, Some(&reader)).is_none());
         Ok(())
     }
 

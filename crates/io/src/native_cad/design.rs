@@ -426,6 +426,7 @@ impl Builder {
                 to_offset2: None,
                 from_level: false,
                 pick_clamped: false,
+                from_curved_level: false,
                 picked_placements: Vec::new(),
                 one_sided_direction: None,
                 to_ref: None,

@@ -15,7 +15,8 @@
 //! those that still disagree are reported.
 
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::{Plane, Vec3};
@@ -255,7 +256,7 @@ pub type SecondaryAxisRef = AlignmentRef;
 impl<'de> Deserialize<'de> for XRef {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         use serde::de::Error;
-        let value = serde_json::Value::deserialize(d)?;
+        let value = crate::json_budget::deserialize_bounded_value(d, crate::json_budget::MAX_SMALL_VALUE_BYTES)?;
         if value.get("reference").is_some() {
             let typed: SecondaryAlignmentX = serde_json::from_value(value).map_err(D::Error::custom)?;
             return Ok(Self::Reference { reference: typed.reference, reverse: typed.reverse });
@@ -602,6 +603,40 @@ impl JointOrigin {
     /// Every occurrence the origin needs: it is lost when any of them goes.
     pub fn occurrences(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.occurrence).chain(self.inside.iter().copied())
+    }
+}
+
+impl Snap {
+    /// The persistent names of the faces the snap itself is on (a face's, a hole's, an edge's
+    /// face, a between-faces pick's two walls), not those that only turn it.
+    fn own_faces(&self) -> Vec<&String> {
+        match self {
+            Snap::FaceCenter { face, .. } | Snap::CircleCenter { face, .. } | Snap::Edge { face, .. } => face.iter().collect(),
+            Snap::BetweenFaces { a, b, snap } => {
+                let mut out = vec![&a.face, &b.face];
+                out.extend(snap.iter().flat_map(|inner| inner.own_faces()));
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl ModelState {
+    /// The bodies of this state a joint origin's own faces are on, by name (#23542): what a
+    /// Combine's placement checks its references against. A face whose name no one body has (a
+    /// name several share, or one saved before format 14) adds none; nor does an origin on no
+    /// body's face (a plane, an axis, a sketch point, a frame).
+    pub fn origin_bodies(&self, o: &JointOrigin) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for name in o.snap.own_faces() {
+            if let Some(b) = crate::name_lookup::face_body(self, name)
+                && !out.contains(&b.name.as_str())
+            {
+                out.push(b.name.as_str());
+            }
+        }
+        out
     }
 }
 
@@ -1648,14 +1683,23 @@ pub fn resolve_axis_ref(doc: &Document, st: &ModelState, occurrence: u64, axis: 
 /// Resolve a joint origin to a frame in its component's coordinates (its `occurrence`'s: an
 /// origin with occurrences `inside` is resolved on its part and carried up through them).
 pub fn resolve_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat> {
+    resolve_origin_with(doc, st, o, &|comp| component_bodies(doc, st, comp))
+}
+
+fn resolve_origin_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    o: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Result<Mat> {
     if !o.inside.is_empty() {
-        let on_part = resolve_origin(doc, st, &JointOrigin::new(o.part(), o.snap.clone()))?;
+        let on_part = resolve_origin_with(doc, st, &JointOrigin::new(o.part(), o.snap.clone()), bodies_for)?;
         return Ok(mat_mul(&inside_transform(doc, o)?, &on_part));
     }
     // Geometry snaps search the component's bodies, but their frames do not depend on the
     // joint's values: kept for as long as the component's bodies are the same.
     if o.snap.uses_body_only_cache() {
-        let kept = origin_key(doc, st, o);
+        let kept = origin_key(doc, o, bodies_for);
         if let Some((key, bodies)) = &kept
             && let Some(found) = st.origin_frames.get(key, bodies)
         {
@@ -1674,14 +1718,18 @@ pub fn resolve_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Resul
 /// What [`ModelState::origin_frames`] keys an origin by: its definition, its component, and each
 /// body of the component's identity and offset, with the bodies themselves to check a hit
 /// against. `None` when a body has no identity to key by.
-fn origin_key(doc: &Document, st: &ModelState, o: &JointOrigin) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
+fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    o: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
     use std::hash::{Hash, Hasher};
     if o.snap.helper_alignment() {
         return None;
     }
     let comp = component_of(doc, o.part()).ok()?;
     let (mut bodies, mut kept) = (Vec::new(), Vec::new());
-    for b in component_bodies(doc, st, comp) {
+    for b in bodies_for(comp) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         b.name.hash(&mut h);
         doc.model_body_offset(b).iter().flat_map(|m| m.iter().flatten()).for_each(|v| v.to_bits().hash(&mut h));
@@ -3637,8 +3685,18 @@ fn build<'a>(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint], 
     // share (a panel face every part sits on) is found once.
     let mut frames: BTreeMap<u64, JointFrames> = BTreeMap::new();
     let mut found: BTreeMap<(u64, String), std::result::Result<Mat, String>> = BTreeMap::new();
+    // Only geometry snaps need body identities. Group bodies once per solve, in model order,
+    // so checking one joint side does not search the timeline for every unrelated body.
+    let by_component = LazyCell::new(|| {
+        let mut groups: HashMap<u64, Vec<&crate::ModelBody>> = HashMap::new();
+        for (body, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
+            groups.entry(owner).or_default().push(body);
+        }
+        groups
+    });
+    let bodies_for = |comp| by_component.get(&comp).into_iter().flatten().copied();
     let mut resolve = |o: &JointOrigin| -> Result<Mat> {
-        let Ok(comp) = component_of(doc, o.occurrence) else { return resolve_origin(doc, st, o) };
+        let Ok(comp) = component_of(doc, o.occurrence) else { return resolve_origin_with(doc, st, o, &bodies_for) };
         // A plane or axis side resolves in the world and is mapped into the side's exact
         // occurrence's frame (`in_occurrence`), so its frame depends on the occurrence, not just
         // on the component: two placements of one component whose sides name the same datum must
@@ -3650,7 +3708,7 @@ fn build<'a>(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint], 
         };
         found
             .entry((keyed, format!("{:?}", (&o.inside, &o.snap))))
-            .or_insert_with(|| resolve_origin(doc, st, o).map_err(|e| e.to_string()))
+            .or_insert_with(|| resolve_origin_with(doc, st, o, &bodies_for).map_err(|e| e.to_string()))
             .clone()
             .map_err(DocError::Invalid)
     };
@@ -4035,12 +4093,20 @@ pub use relations::relation_values;
 mod rigid_groups;
 pub use rigid_groups::RigidGroup;
 
-/// The rest angle that turns B least as joint `j` is made, as B sits now: none or a half turn
-/// about the joint's z. Origins whose x is chosen for them (a face, a circle, a point without
-/// x) get opposite x when their z are opposite, so two faces that already meet would, at angle
-/// 0, spin B a half turn about their shared normal.
+/// The rest angle that turns B least as joint `j` is made, as B sits now: `j`'s own angle within
+/// a half turn, or that half turn more, about the joint's z. Origins whose x is chosen for them
+/// (a face, a circle, a point without x) get opposite x when their z are opposite, so two faces
+/// that already meet would, at angle 0, spin B a half turn about their shared normal. A new joint
+/// with no angle given (0) gets none or a half turn; a joint given another side keeps the turn
+/// it was given, a half turn round only where its new origin's x would spin B (#22215).
 pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
-    let (Ok(fa), Ok(fb)) = (resolve_origin(doc, st, &j.a), resolve_origin(doc, st, &j.b)) else { return 0.0 };
+    let pi = std::f64::consts::PI;
+    // The given turn within a half turn; one a hair under it counts as none.
+    let base = match j.angle.rem_euclid(pi) {
+        b if b.is_finite() && pi - b > 1e-9 => b,
+        _ => 0.0,
+    };
+    let (Ok(fa), Ok(fb)) = (resolve_origin(doc, st, &j.a), resolve_origin(doc, st, &j.b)) else { return base };
     let fa = j.offset_frame_a(fa);
     let (ta, tb) = (occurrence_world(doc, j.a.occurrence), occurrence_world(doc, j.b.occurrence));
     let mut q = j.values.clone();
@@ -4050,9 +4116,9 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
         let k = Joint { angle, ..j.clone() };
         through(&k, &(fa, fb), &q, true, &ta).map(|m| mismatch(&m, &tb).1)
     };
-    match (turn(0.0), turn(std::f64::consts::PI)) {
-        (Some(none), Some(half)) if half + 1e-9 < none => std::f64::consts::PI,
-        _ => 0.0,
+    match (turn(base), turn(base + pi)) {
+        (Some(none), Some(half)) if half + 1e-9 < none => base + pi,
+        _ => base,
     }
 }
 
@@ -4534,7 +4600,7 @@ mod tests {
                 },
             },
         );
-        assert!(origin_key(&doc, &st, &face).is_none());
+        assert!(origin_key(&doc, &face, &|comp| component_bodies(&doc, &st, comp)).is_none());
         st.construct[0].geom = ConstructGeom::Axis { origin: Vec3::ZERO, dir: Vec3::Z };
         assert!(resolve_origin(&doc, &st, &o).is_err(), "collinear projected X is refused");
         st.construct[0].geom = ConstructGeom::Point(Vec3::ZERO);
