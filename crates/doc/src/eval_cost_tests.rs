@@ -9338,6 +9338,7 @@ fn cross_component_thin_extrude_recomputes_and_matches_fresh() {
 /// A hole drilled at a position reads only the bodies near its axis line: an edit of a body far
 /// from it does not drill it again, while moving that body onto the axis does, and both give what
 /// a cold evaluation gives. With its position's face name stored (as the command stores it) too.
+/// (The plate is the largest body: the hole's tolerances follow the largest body's size.)
 #[test]
 fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
     for named in [false, true] {
@@ -9348,8 +9349,8 @@ fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
             .add_feature(
                 FeatureKind::Box {
                     corner: point_expr(Vec3::ZERO),
-                    length: "20".into(),
-                    width: "20".into(),
+                    length: "40".into(),
+                    width: "40".into(),
                     height: "6".into(),
                     operation: Operation::NewBody,
                     centred: false,
