@@ -523,6 +523,10 @@ pub struct AgentChat {
     /// creating/opening a design may carry the conversation, but a person's tab switch may not.
     pub(crate) following_document: bool,
     pub items: Vec<Item>,
+    /// Transcript items evicted from the front of [`Self::items`] when it passed [`MAX_ITEMS`], so
+    /// external cursors (`assistant.read` / `assistant.wait`) keep monotonic indices and detect
+    /// dropped items.
+    pub(crate) evicted_items: u64,
     /// When each item came in, beside it (`times[n]` is `items[n]`'s); shorter when items were
     /// added without one, which then show no time.
     pub(crate) times: Vec<times::Stamp>,
@@ -949,9 +953,11 @@ impl AgentChat {
     }
     fn push(&mut self, item: Item) {
         if self.items.len() >= MAX_ITEMS {
-            self.items.drain(..MAX_ITEMS / 10);
+            let drop = MAX_ITEMS / 10;
+            self.items.drain(..drop);
+            self.evicted_items = self.evicted_items.saturating_add(drop as u64);
             self.chips_version += 1;
-            self.times.drain(..self.times.len().min(MAX_ITEMS / 10));
+            self.times.drain(..self.times.len().min(drop));
         }
         // Items added without a time (none are, outside tests) keep their places unknown.
         self.times.resize(self.items.len(), times::Stamp::default());
@@ -1252,14 +1258,21 @@ impl AgentChat {
             Event::Error(e) => {
                 self.notice(e, true);
                 match self.state() {
-                    State::Starting | State::Failed => self.state = Some(State::Failed),
-                    s if !s.running() => self.state = Some(State::Exited),
+                    State::Starting | State::Failed => {
+                        self.state = Some(State::Failed);
+                        self.queued = None;
+                    }
+                    s if !s.running() => {
+                        self.state = Some(State::Exited);
+                        self.queued = None;
+                    }
                     _ => {}
                 }
             }
             Event::Exited { tail } => {
                 self.clear_config();
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
+                self.queued = None;
                 self.steering = false;
                 for item in &mut self.items {
                     if let Item::Tool { status, .. } = item
@@ -2320,6 +2333,7 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.export_tools = None;
     }
     chat.items.clear();
+    chat.evicted_items = 0;
     chat.model_changes_shown = None;
     chat.all_selected = false;
     chat.times.clear();
@@ -3412,6 +3426,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             disconnect(app);
             app.agent_chat.open = false;
         }
+        bridge::poll_waits(app, ctx);
         return;
     }
     take_loaded(app, ctx);
@@ -3493,6 +3508,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.agent_chat.held.is_empty() || app.agent_chat.state() == State::Busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
+    bridge::poll_waits(app, ctx);
 }
 
 /// Look for installed agents in the background (cached; Refresh looks again).

@@ -2597,8 +2597,17 @@ fn read_surfaces(
         .collect();
     if let [rest @ .., last] = gone.as_slice() {
         let list = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
+        // A body that is sheet metal already, as a plate (#22938), is Recognize's: said first,
+        // with the thickness Recognize reads.
+        let advice = match (!recognizing).then(|| measure_sheet_body(mb, None, &[], to_world)) {
+            Some(Ok(m)) => format!(
+                "The body is sheet metal {:.3} mm thick already: Recognize it instead, or skip those faces, or use a thinner rule",
+                m.thickness
+            ),
+            _ => "Skip those faces, or use a thinner rule".to_owned(),
+        };
         return err(format!(
-            "{list}: the rips round each leave it no material, the rule's {t:.3} mm mitred in from its edges past each other. Skip those faces, or use a thinner rule"
+            "{list}: the rips round each leave it no material, the rule's {t:.3} mm mitred in from its edges past each other. {advice}"
         ));
     }
     let mut conversion = SurfaceConversion {

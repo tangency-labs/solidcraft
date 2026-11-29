@@ -3754,3 +3754,54 @@ fn polygon_corners_reduce_a_rotation_of_many_turns() {
     assert_eq!(SketchPolygon::wrapped_rotation(turns), 0.0);
     assert_eq!(SketchPolygon::wrapped_rotation_degrees(720.0 + 90.0), 90f64.to_radians());
 }
+
+// Every editor spline representation must keep the loader's handle invariant, including
+// deleting the third of six tangent lines from the reported layout (#24089).
+#[test]
+fn spline_variants_round_trip_after_deleting_guides_and_points() {
+    for (control, periodic, with_handles) in [(false, false, false), (false, false, true), (false, true, true), (true, false, false)] {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> = [v(0.0, 0.0), v(8.0, 6.0), v(17.0, 2.0), v(25.0, 10.0), v(20.0, 18.0), v(3.0, 15.0)]
+            .into_iter()
+            .map(|p| sk.add_point(p, None).unwrap())
+            .collect();
+        if periodic {
+            pts.push(pts[0]);
+        }
+        let spline = sk.add_curve(CurveKind::Spline { pts, control, degree: 3, periodic, nurbs: None, handles: Vec::new() }, Some("s1")).unwrap();
+        if with_handles {
+            sk.add_spline_handles(spline).unwrap();
+        } else if control {
+            sk.add_spline_control_polygon(spline).unwrap();
+        }
+        let round_trip = |sk: &Sketch| {
+            sk.validate_spline_handles().unwrap();
+            let back: Sketch = serde_json::from_str(&serde_json::to_string(sk).unwrap()).unwrap();
+            back.validate_spline_handles().unwrap();
+            assert_eq!(back.curves.len(), sk.curves.len());
+        };
+        round_trip(&sk);
+        if with_handles || control {
+            let guides: Vec<_> = sk.curves.iter().enumerate().filter(|(_, c)| c.spline_guide_owner() == Some("s1")).map(|(i, _)| i).collect();
+            let mut deleted = sk.clone();
+            deleted.remove_curves(&[guides[2]]);
+            round_trip(&deleted);
+            let parent = &deleted.curves[deleted.curve_index("s1").unwrap()];
+            assert!(matches!(&parent.kind, CurveKind::Spline { handles, .. } if handles.is_empty()));
+            assert!(deleted.curves.iter().all(|c| c.spline_guide_owner().is_none()));
+        }
+        for handle in [false, true] {
+            let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("spline") };
+            let point = if handle {
+                let Some(point) = handles.get(2) else { continue };
+                *point
+            } else {
+                pts[2]
+            };
+            let mut deleted = sk.clone();
+            deleted.remove_points(&[point]);
+            round_trip(&deleted);
+            assert!(deleted.curve_index("s1").is_none());
+        }
+    }
+}
