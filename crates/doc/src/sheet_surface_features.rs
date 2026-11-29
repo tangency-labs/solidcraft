@@ -5618,8 +5618,17 @@ mod tests {
         // must not trim the flange on x=100.
         let (mut partial, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, plate.clone(), &[], 1).unwrap();
         let e1 = partial.free_edge_at(Vec3::new(50.0, 0.0, 2.0)).unwrap().unwrap();
-        let (js, sqs) =
-            partial.flanges_on(e1, &[(0.0, 0.85, 60.0, std::f64::consts::FRAC_PI_2, false)], 2.0, "inside", 0.0, FlangeEnds::default(), super::HeightFrom::Outer).unwrap();
+        let (js, sqs) = partial
+            .flanges_on(
+                e1,
+                &[(0.0, 0.85, 60.0, std::f64::consts::FRAC_PI_2, false)],
+                2.0,
+                "inside",
+                0.0,
+                FlangeEnds::default(),
+                super::HeightFrom::Outer,
+            )
+            .unwrap();
         partial.close_flange_corners(&js).unwrap();
         partial.slant_open_sides(&sqs).unwrap();
         partial.clear_of_neighbours(&js).unwrap();
