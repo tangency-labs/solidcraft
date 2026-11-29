@@ -6086,6 +6086,20 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         // tools' frame, whatever the pattern's own placement (#14271).
         FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
             for src in replayed_sources(doc, features) {
+                if let Some(targets) = eligible_mirror_hole_targets(f, src)
+                    && let Some((start, end)) = doc.feature_index(src.id).zip(doc.feature_index(f.id))
+                    && let Some(steps) = doc.features.get(start.saturating_add(1)..end)
+                {
+                    // Placement hashing only needs the possible targets. Replay checks the hole's
+                    // face history to pick the body that actually carries it.
+                    for step in steps.iter().filter(|step| !step.suppressed) {
+                        if let FeatureKind::BodyTransfer { bodies, .. } = &step.kind {
+                            for body in bodies.iter().filter(|b| targets.first().is_none_or(|target| target == b.as_ref())) {
+                                reads.placed_body(st, body.as_ref());
+                            }
+                        }
+                    }
+                }
                 if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } = &src.kind {
                     match axis {
                         AxisRef::SketchLine { sketch: Some(sketch), .. } => {
@@ -6276,7 +6290,11 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         FeatureKind::FrameTrim { to, .. } => {
             let planes = to.iter().filter_map(|t| match t {
                 crate::frame::TrimTarget::Plane { plane } => Some(plane),
-                crate::frame::TrimTarget::Member { .. } => None,
+                crate::frame::TrimTarget::Member { .. }
+                | crate::frame::TrimTarget::Point { .. }
+                | crate::frame::TrimTarget::Line { .. }
+                | crate::frame::TrimTarget::Surface { .. }
+                | crate::frame::TrimTarget::Body { .. } => None,
             });
             for plane in planes {
                 let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) else { continue };
@@ -6373,6 +6391,20 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
     // ponytail: read as everything, so any placement change rebuilds it; collect the bodies and
     // sketches its pairs name if that shows in a large assembly.
     if matches!(&f.kind, FeatureKind::FrameMember { pairs, .. } if !pairs.is_empty()) {
+        reads.all = true;
+    }
+    // A trim's points and lines are found the same way, so they are read the same way.
+    if let FeatureKind::FrameTrim { to, .. } = &f.kind
+        && to.iter().any(|t| {
+            matches!(
+                t,
+                crate::frame::TrimTarget::Point { .. }
+                    | crate::frame::TrimTarget::Line { .. }
+                    | crate::frame::TrimTarget::Surface { .. }
+                    | crate::frame::TrimTarget::Body { .. }
+            )
+        })
+    {
         reads.all = true;
     }
     reads.paths.extend(datums);
@@ -6929,8 +6961,33 @@ impl Model {
         // A tool of a further placement is not in the model: the size only scales the solver's
         // start values, so the target's does as well.
         let size = tools.first().and_then(|t| st.body(t)).unwrap_or(target_body).body.size();
-        let vals = evaluation_values(doc).0;
+        // The values the Combine itself is evaluated with: a driven dimension of a sketch at or
+        // after it, or of one that did not solve, is refused as the feature refuses it.
+        let driven = doc.driven_params();
+        let (vals, perr) = match doc.features.iter().position(|g| g.id == id) {
+            Some(i) if !driven.is_empty() => evaluation_values_for_state(doc, i, &st, &doc.param_defs(), &driven),
+            _ => evaluation_values(doc),
+        };
+        if let Some(e) = param_names(f).into_iter().find_map(|n| perr.get(&n).map(|e| format!("parameter `{n}`: {e}"))) {
+            return Some(Err(DocError::Invalid(e)));
+        }
         Some(combine_tool_placement(doc, &vals, &st, &body_world(doc, target_body), size, placement))
+    }
+
+    /// Where Combine `id`'s placement moves its first tool's copy, as a transform of that tool
+    /// body's own coordinates (the frame its mesh is in): for a preview to show the copy where it
+    /// cuts. `None` without a placement, or when it can't be met.
+    pub fn combine_tool_move(&self, doc: &Document, id: u64) -> Option<Mat> {
+        let f = doc.features.iter().find(|f| f.id == id)?;
+        let FeatureKind::Combine { target, tools, .. } = &f.kind else { return None };
+        let placed = self.combine_placement(doc, id)?.ok()?;
+        let st = self.state_before(id);
+        let target_world = body_world(doc, st.body(target)?);
+        let tool_world = body_world(doc, st.body(tools.first()?)?);
+        // The tool's coordinates into the target's, where the placement moves it, and back.
+        let into_target = crate::mat_mul(&crate::mat_inverse(&target_world)?, &tool_world);
+        let back = crate::mat_inverse(&into_target)?;
+        Some(crate::mat_mul(&back, &crate::mat_mul(&placed.world, &into_target)))
     }
 
     /// Show a sketch's new solution before the model is evaluated again (the frames of an
@@ -10815,6 +10872,13 @@ pub fn through_all_side(reach: f64, kept_distance: Option<f64>) -> f64 {
     if kept_distance.is_some_and(|d| d < 0.0) { -reach } else { reach }
 }
 
+/// The saved Distance whose sign picks Through All's side: `saved` for every extrude but one that
+/// carries `through_all_by_direction` (a design before 0.40.0-rc.4), which takes the side from
+/// Direction alone (#13198). The extrude and the arrow in its window both ask here.
+pub fn through_all_kept_distance(extent: &crate::Extent, saved: Option<f64>) -> Option<f64> {
+    saved.filter(|_| !extent.through_all_by_direction)
+}
+
 /// Two Sides: the side of the sketch Distance 2 goes to, 1 along the normal or -1 against it.
 /// After an entered first distance the sides are the ones Direction gives (`negative`), whatever
 /// its sign; after a first side reached from the model (`follows_first`: To Object, Through All)
@@ -13946,8 +14010,10 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
     }
 }
 
-/// The most shells one tool of profiles apart holds: a body's record takes no more, so a sketch
-/// of 1369 separate squares, joined into one tool, failed with "shell count" (#20398).
+/// The most shells one tool of profiles apart holds: a sketch of 1369 separate squares, joined
+/// into one tool, failed with "shell count" (#20398). That cap now guards records that come from
+/// outside the kernel, not one the kernel builds (#23997); this limit stays, so one boolean never
+/// carries more than that many shells.
 const MAX_JOINED_SHELLS: usize = solidcore_record::brep::MAX_SHELLS;
 
 #[cfg(test)]
@@ -14127,6 +14193,43 @@ fn feature_tools_with_constructor(
                 tapered,
                 two_sided: extent.distance2.is_some(),
             };
+            let curved_from = from_face.filter(|&(bi, fi)| {
+                tst.bodies.get(bi).is_some_and(|target| {
+                    matches!(
+                        kernel::face_surface(&target.body, fi),
+                        Some(
+                            kernel::FaceSurface::Cylinder { .. }
+                                | kernel::FaceSurface::Cone { .. }
+                                | kernel::FaceSurface::Sphere { .. }
+                                | kernel::FaceSurface::Torus { .. }
+                        )
+                    )
+                })
+            });
+            // Only the cylinder section helper selects the picked side. Other analytic
+            // surfaces can intersect a profile ray twice; keep their level start and warn
+            // until the section helper can distinguish those intersections.
+            let curved_level_because = if curved_from.is_none() {
+                None
+            } else if extent.from_curved_level {
+                Some("the design was saved before the start followed the curved face")
+            } else if curved_from.is_some_and(|(bi, fi)| {
+                tst.bodies.get(bi).is_some_and(|target| !matches!(kernel::face_surface(&target.body, fi), Some(kernel::FaceSurface::Cylinder { .. })))
+            }) {
+                Some("picked-side sections are not supported for this curved surface")
+            } else if tapered {
+                Some("the extrude is tapered")
+            } else if extent.to.is_some() || extent.to2.is_some() {
+                Some("To Object is set")
+            } else if extent.through_all || extent.through_all2 {
+                Some("Through All is set")
+            } else if extent.distance2.is_some() {
+                Some("a second side is set")
+            } else if extent.direction == crate::Direction::Symmetric {
+                Some("the extrude is symmetric")
+            } else {
+                None
+            };
             let level_because = match (&slanted_from, &kept_slope) {
                 // The second side's own end keeps the start at the face's level too.
                 (Some(_), _) if extent.to2.is_some() => Some("To Object is set"),
@@ -14135,13 +14238,14 @@ fn feature_tools_with_constructor(
                 (None, Some(slope)) => {
                     Some(level_start_reason(slope, n, &ends).unwrap_or("the design was saved before the start followed the slanted face"))
                 }
-                (None, None) => None,
+                (None, None) => curved_level_because,
             };
             if let Some(why) = level_because {
                 append_warning(
                     warning,
                     format!(
-                        "From Object starts on a plane parallel to the sketch, where the slanted face meets the middle of the profiles, not on the face itself, because {why}"
+                        "From Object starts on a plane parallel to the sketch, where the {} face meets the middle of the profiles, not on the face itself, because {why}",
+                        if curved_from.is_some() { "curved" } else { "slanted" }
                     ),
                 );
             }
@@ -14201,9 +14305,11 @@ fn feature_tools_with_constructor(
                     // The reach is a length; a negative saved distance keeps its side (#10415).
                     // Measured from where the extrude starts, so an offset leaves no side short (#16556).
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                    // Designs saved before that took the side from Direction alone (#13198).
+                    let kept = through_all_kept_distance(extent, val(vals, &extent.distance, Kind::Length).ok());
                     if *operation == Operation::Join && extent.through_all_to_corner {
                         // A join stops on the exact corner height: a margin would leave material past the model.
-                        let saved_neg = val(vals, &extent.distance, Kind::Length).is_ok_and(|saved| saved < 0.0);
+                        let saved_neg = kept.is_some_and(|saved| saved < 0.0);
                         let (neg, pos) = through_all_side_reaches(st, &ss.plane, start, &crate::plain(targets))?;
                         let pure_symmetric = extent.direction == crate::Direction::Symmetric && extent.distance2.is_none();
                         let travel_negative = match extent.direction {
@@ -14225,10 +14331,10 @@ fn feature_tools_with_constructor(
                         } else {
                             magnitude
                         };
-                        through_all_side(magnitude, val(vals, &extent.distance, Kind::Length).ok())
+                        through_all_side(magnitude, kept)
                     } else {
                         let reach = through_all_distance(st, &ss.plane, start, &crate::plain(targets))?;
-                        through_all_side(reach, val(vals, &extent.distance, Kind::Length).ok())
+                        through_all_side(reach, kept)
                     }
                 }
                 (None, _) => val(vals, &extent.distance, Kind::Length)?,
@@ -14278,6 +14384,83 @@ fn feature_tools_with_constructor(
                 (Some(_), Some(e)) => val(vals, e, Kind::Length)?,
                 _ => 0.0,
             };
+            // Reuse To Object's exact on-face section test at both translated ends.
+            // Subtracting the two sections leaves the swept surface, with no planar cap.
+            if let Some((bi, fi)) = curved_from.filter(|_| curved_level_because.is_none())
+                && let Some(target) = tst.bodies.get(bi)
+            {
+                // A section is an improvement over the level start only when the whole
+                // attempt succeeds. Discard partial tools on ordinary geometry failures;
+                // an internal kernel failure must still reach the caller.
+                let attempt = (|| -> Result<Vec<Traced>> {
+                    let face_label = from_name.unwrap_or(&target.name);
+                    let refusal = |why: &str| DocError::Invalid(format!("From face {face_label}: {why}"));
+                    let shift = extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                    let distance = if extent.direction == crate::Direction::Negative { -d } else { d };
+                    if distance.abs() < 1e-9 {
+                        return Err(refusal("extrude distance is zero"));
+                    }
+                    let low = shift.min(shift + distance);
+                    let high = shift.max(shift + distance);
+                    let moved = |h: f64| kernel::transform(&target.body, n * h, Vec3::ZERO, Vec3::Z, 0.0);
+                    let lower = moved(low)?;
+                    let upper = moved(high)?;
+                    let bb = target.body.exact_bounds()?;
+                    let [bottom, top] = solidcraft_kernel::affine::span_along(bb.min.into(), bb.max.into(), ss.plane.origin.into(), n.into())
+                        .map_err(|e| refusal(&e.to_string()))?;
+                    let margin = target.body.size() * 0.05 + 1.0;
+                    let start = bottom + low - margin;
+                    let far = top + high + margin;
+                    extrude_within_reach([start, far])?;
+                    let pick = extent.from.ok_or_else(|| refusal("missing surface point"))?.0;
+                    let mut out = Vec::new();
+                    for region in &regions {
+                        for tool in centered_extrude(&ss.plane, region, start, far, Some(&ss), thin_roles.as_ref(), CapRoles::ByHeight, None)? {
+                            let section = |body: &Body, h: f64| -> Result<Vec<Traced>> {
+                                kernel::face_split_if_on_face(&tool.body, body, fi, pick + n * h, &ss.plane, start, far)
+                                    .map_err(|e| match e {
+                                        kernel::KernelError::Internal(_) => DocError::from(e),
+                                        _ => refusal(&e.to_string()),
+                                    })?
+                                    .filter(|parts| !parts.is_empty())
+                                    .map(|parts| parts.into_iter().map(|part| Traced::step(part, &[&tool])).collect())
+                                    .ok_or_else(|| refusal("the whole profile must project onto the picked face exactly"))
+                            };
+                            let below = section(&lower, low)?;
+                            for mut part in section(&upper, high)? {
+                                for cut in &below {
+                                    let made = kernel::boolean(&part.body, &cut.body, BoolOp::Cut)?
+                                        .ok_or_else(|| refusal("the surface sections leave no solid"))?;
+                                    part = Traced::step(made, &[&part, cut]);
+                                }
+                                out.push(part);
+                            }
+                        }
+                    }
+                    if out.is_empty() {
+                        return Err(refusal("the surface sections leave no solid"));
+                    }
+                    Ok(out)
+                })();
+                match attempt {
+                    Ok(out) => return Ok(out),
+                    Err(e @ DocError::Kernel(kernel::KernelError::Internal(_))) => return Err(e),
+                    Err(e) => {
+                        let why = match &e {
+                            DocError::Invalid(message) if message.ends_with("the surface sections leave no solid") => {
+                                "the surface sections leave no solid"
+                            }
+                            _ => "the profile does not lie fully on the curved face",
+                        };
+                        append_warning(
+                            warning,
+                            format!(
+                                "From Object starts on a plane parallel to the sketch, where the curved face meets the middle of the profiles, not on the face itself, because {why}"
+                            ),
+                        );
+                    }
+                }
+            }
             // A taper of 0 is a straight extrusion (the dialog stores one, and designs carry it);
             // the tapered path refuses a profile with holes without a draft (#13188). A second
             // side's taper (`taper2`, Two Sides only) is the first's when absent, as the two
@@ -18417,6 +18600,8 @@ fn replay(
             let (carry, landed_in) = {
                 let aimed: &[String] = if !src.participants.is_empty() { &src.participants } else { &f.participants };
                 let aimed: &[String] = if aimed.iter().any(|b| b == "*") { &[] } else { aimed };
+                // A mirrored hole carried by a body transfer is aimed at the body carrying it.
+                let aimed: &[String] = if transferred_mirror_hole(doc, st, f, src).is_some() { targets } else { aimed };
                 crate::body_transfer::carried_between(doc, src.id, f.id, aimed)
             };
             let (spots, dir, carried_to) = if crate::is_identity(&carry) {
@@ -18447,9 +18632,16 @@ fn replay(
                 HoleKind::Simple | HoleKind::Counterbore { tip_angle: None, bridge: None, .. } | HoleKind::Countersink { tip_angle: None, .. }
             );
             let mut built: Option<HoleBuilt> = None;
-            // A hole at a picked spot is kept in the frame of the body it lies on.
-            let picks = PickFrames::new(doc, st, own, src);
-            let scope = hole_drill_scope(src);
+            // A hole at a picked spot is kept in the frame of the body it lies on. A mirrored hole
+            // carried by a body transfer is kept in the frame of the body carrying it and lands
+            // there, not on whichever body its spot is nearest: a root body far away, in another
+            // frame, won that pick and the copy missed the plate.
+            let carried_body = transferred_mirror_hole(doc, st, f, src);
+            let picks = match carried_body {
+                Some(body) => PickFrames::on_body(doc, st, own, &body.name),
+                None => PickFrames::new(doc, st, own, src),
+            };
+            let scope = if carried_body.is_some() { targets } else { hole_drill_scope(src) };
             // The pattern's matrices are in its own component's frame, the carried hole in the
             // frame of the component the body went into: turn the matrices into that frame, as
             // a pattern of the body itself does.
@@ -18650,8 +18842,17 @@ fn replay(
     }
 
     /// Resolve the operation, present targets and scope for `src` against `st`.
-    fn resolve_replay_targets<'a>(st: &ModelState, f: &'a Feature, src: &Feature) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
+    fn resolve_replay_targets<'a>(
+        doc: &Document,
+        st: &ModelState,
+        f: &'a Feature,
+        src: &Feature,
+    ) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
         let (op, targets, scoped) = copy_targets(st, f, src);
+        // A mirrored hole carried into another component by a body transfer cuts that body.
+        if let Some(body) = transferred_mirror_hole(doc, st, f, src) {
+            return (op, vec![body.name.clone()], scoped);
+        }
         // A join that merged its targets left only the first of them (the others now live in
         // it): the copies change the bodies still there (#3378). When none is, the names stay
         // and say which body is missing.
@@ -18681,7 +18882,7 @@ fn replay(
         let (op, targets, scoped, built) = match prebuilt {
             Some(ready) => ready,
             None => {
-                let (op, targets, scoped) = resolve_replay_targets(st, f, src);
+                let (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
                 let built = build_replay_copies(doc, vals, st, inputs, own, &scoped, src, mats, first, &targets, 0.0, false, sources)?;
                 (op, targets, scoped.into_owned(), built)
             }
@@ -19101,7 +19302,7 @@ fn replay(
             continue;
         }
         let tools_comp = tools_component(doc, src);
-        let (mut op, mut targets, mut scoped) = resolve_replay_targets(st, f, src);
+        let (mut op, mut targets, mut scoped) = resolve_replay_targets(doc, st, f, src);
         let mut can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         let matches_pending = pending.as_ref().is_some_and(|b| {
             can_batch && b.copies.len() < batch_limit && b.tools_comp == tools_comp && b.scoped.component == scoped.component && b.targets == targets
@@ -19110,7 +19311,7 @@ fn replay(
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
-            (op, targets, scoped) = resolve_replay_targets(st, f, src);
+            (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
             can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         }
         let target_tol = |st: &ModelState, scoped: &Feature, targets: &[String]| {
@@ -19161,7 +19362,7 @@ fn replay(
                 // Pending batch is full, or this source's probes/tools may interact with it: apply
                 // the pending batch first and rebuild this source against the updated model.
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
-                (op, targets, scoped) = resolve_replay_targets(st, f, src);
+                (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
                 can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
                 extra_tol = if can_batch { target_tol(st, &scoped, &targets) } else { 0.0 };
                 built = build_replay_copies(doc, vals, st, &inputs, own, &scoped, src, mats, *first, &targets, extra_tol, false, sources)?;
@@ -19212,6 +19413,37 @@ fn replay(
         append_warning(warning, format!("{missed} of {total} cut copies remove no material"));
     }
     Ok(())
+}
+
+/// The explicitly named target of a mirror hole, or an empty scope to infer it from face history.
+fn eligible_mirror_hole_targets<'a>(f: &'a Feature, src: &'a Feature) -> Option<&'a [String]> {
+    if !matches!(f.kind, FeatureKind::Mirror { .. }) || !matches!(src.kind, FeatureKind::Hole { .. }) {
+        return None;
+    }
+    let targets = if src.participants.is_empty() { &f.participants } else { &src.participants };
+    (targets.len() <= 1 && targets.first().is_none_or(|name| name != "*")).then_some(targets)
+}
+
+/// The single transferred body carrying the original hole, when it is an eligible target.
+fn transferred_mirror_hole<'a>(doc: &Document, st: &'a ModelState, f: &Feature, src: &Feature) -> Option<&'a ModelBody> {
+    let targets = eligible_mirror_hole_targets(f, src)?;
+    let original = format!("F{}:", src.id);
+    let carries_original = |body: &ModelBody| {
+        let names = crate::naming::names(body);
+        names
+            .faces
+            .iter()
+            .enumerate()
+            .any(|(i, name)| names.verified(i) && name.starts_with(&original) && !crate::naming::strip_piece(name).contains("@F"))
+    };
+    let found = st.bodies.iter().filter(|b| b.transferred && !b.envelope && targets.first().is_none_or(|target| target == &b.name)).find(|b| {
+        let (_, landed_in) = crate::body_transfer::carried_between(doc, src.id, f.id, std::slice::from_ref(&b.name));
+        landed_in == Some(doc.model_body_component(b)) && carries_original(b)
+    })?;
+    // An unnamed hole may have cut more than one body: keep the ordinary target selection when
+    // any other body still carries the original.
+    let shared = targets.is_empty() && st.bodies.iter().any(|b| !b.envelope && !std::ptr::eq(b, found) && carries_original(b));
+    (!shared).then_some(found)
 }
 
 /// What `f`'s copies of `src` do and change: `src`'s operation, its targets, else its participants
@@ -20242,7 +20474,7 @@ pub fn keep_one_sided_direction(model: &Model, old: &Feature, new: &mut Feature)
 /// feature: by its face name or, failing that, at its pick point, with the component placements
 /// its pick measures against. An edit that keeps the From face on its plane leaves where a
 /// design saved before From Object followed a slanted face starts (`from_level`). Faces that are
-/// not flat, or not found, don't count.
+/// not supported analytically, or not found, don't count.
 pub fn same_extrude_from_face(doc: &Document, st: &ModelState, a: &Feature, b: &Feature) -> bool {
     let pick = |f: &Feature| match &f.kind {
         FeatureKind::Extrude { extent, .. } => extent.from,
@@ -20251,6 +20483,29 @@ pub fn same_extrude_from_face(doc: &Document, st: &ModelState, a: &Feature, b: &
     let (Some(pa), Some(pb)) = (pick(a), pick(b)) else { return false };
     if pa.dist(pb.0) < 1e-8 {
         return true;
+    }
+    // Different points on the same curved face still keep its saved start. Resolve both
+    // picks in their pinned frames rather than comparing their display geometry.
+    let curved_face = |f: &Feature| -> Option<(usize, usize)> {
+        let FeatureKind::Extrude { extent, .. } = &f.kind else { return None };
+        let p = extent.from?;
+        let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements).ok()?;
+        let name = f.face_names.get(usize::from(extent.to.is_some())).map(String::as_str);
+        let (bi, fi) = object_face(&tst, name, p.0, None)?;
+        let body = tst.bodies.get(bi)?;
+        matches!(
+            kernel::face_surface(&body.body, fi),
+            Some(
+                kernel::FaceSurface::Cylinder { .. }
+                    | kernel::FaceSurface::Cone { .. }
+                    | kernel::FaceSurface::Sphere { .. }
+                    | kernel::FaceSurface::Torus { .. }
+            )
+        )
+        .then_some((bi, fi))
+    };
+    if let (Some(fa), Some(fb)) = (curved_face(a), curved_face(b)) {
+        return fa == fb;
     }
     // Each face's plane, its unit normal, and the tolerance its body is modelled to.
     let plane = |f: &Feature| -> Option<(Vec3, Vec3, f64)> {

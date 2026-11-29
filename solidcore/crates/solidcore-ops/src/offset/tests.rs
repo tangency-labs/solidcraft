@@ -437,6 +437,96 @@ fn a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form
     );
 }
 
+/// A Ø20 x 50 cylinder about +Z with a Ø2.4 x 10 notch cut into its top rim, the notch's axis
+/// on the rim `at` degrees round from +X (#18285), each cylinder's seam turned `seam` radians
+/// about its axis (SolidCraft's cylinders have it at 0.6131).
+#[allow(clippy::disallowed_methods)] // the seams' turn and the notch's place, not ops geometry
+fn notched_cylinder(at: f64, seam: f64) -> Body {
+    let (s, c) = det::sin_cos(seam);
+    let turned = |x: f64, y: f64, z: f64| {
+        [
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, y, z, 1.0],
+        ]
+    };
+    let (sa, ca) = det::sin_cos(at.to_radians());
+    let base = make_cylinder([0.0; 3], 10.0, 50.0).unwrap();
+    base.transform(&turned(0.0, 0.0, 0.0)).unwrap();
+    let notch = make_cylinder([0.0; 3], 1.2, 10.0).unwrap();
+    notch
+        .transform(&turned(10.0 * ca, 10.0 * sa, 40.0))
+        .unwrap();
+    crate::boolean::boolean(base, notch, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The notched cylinder shelled 1 in, open at its top, is the same part wherever the notch
+/// is round the axis (stress corpus S0440, #18285). Before, two seam events refused it:
+/// - The outer side's seam 6.9° to 11.9° round from the notch's middle (the notch's corner on
+///   the rim, 2 asin 0.06, and on the offset rim, acos(176.16 / 180)): the seam's top end moves
+///   off the rim onto the notch's offset floor, and the rim's piece between the seam and the
+///   notch closes to nothing (`LoopGapUncertified`; the notch at 25° and 45° with the seam at
+///   35.13°, at 10° and 350° with it at 0°).
+/// - The notch wall's seam 93.4° to 122.8° round from the notch's outward line (the wall's end
+///   on the rim, acos -0.06, and its offset's, acos(-23.84 / 44)): the wall is split at the seam
+///   into two faces, and the sliver's offset is empty (`EdgeVanishes`; the notch at 135°, 150°
+///   and 280° with the seam at 35.13°, at 120° and 240° with it at 0°).
+///
+/// The shell is the body less the cavity: the r 9 cylinder from z = 1 up to the top less the
+/// notch grown by 1 (r 2.2, from z = 39 up), each section's lens two discs' overlap, so
+/// π·100·50 − 10·L(10, 1.2) − [π·81·49 − 11·L(9, 2.2)] = 3251.0557752506 at every angle.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
+    crate::test_corpus::rig_fixes();
+    let want = PI * 100.0 * 50.0
+        - 10.0 * discs_overlap(10.0, 1.2, 10.0)
+        - (PI * 81.0 * 49.0 - 11.0 * discs_overlap(9.0, 2.2, 10.0));
+    assert!(
+        rel(want, 3_251.055_775_250_6) < 1e-12,
+        "the closed form {want}"
+    );
+    for (seam, at) in [
+        (0.6131, 0.0),
+        (0.6131, 25.0),
+        (0.6131, 45.0),
+        (0.6131, 90.0),
+        (0.6131, 135.0),
+        (0.6131, 150.0),
+        (0.6131, 280.0),
+        (0.0, 10.0),
+        (0.0, 120.0),
+        (0.0, 240.0),
+        (0.0, 350.0),
+    ] {
+        let body = notched_cylinder(at, seam);
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -1.0)
+            .unwrap_or_else(|e| panic!("seam {seam}, notch at {at}: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "seam {seam}, notch at {at}: {}",
+            report.text
+        );
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "seam {seam}, notch at {at}"
+        );
+        let got = volume(&body);
+        assert!(
+            rel(got, want) < 1e-9,
+            "seam {seam}, notch at {at}: {got:.13} want {want:.13}"
+        );
+    }
+}
+
 /// A frustum on the z axis, r 10 at z = 0 to r 4 at z = 20 (its side falls 0.3 per mm), with
 /// everything at y > 6.8 cut away from below up to z = 10: a slot whose wall, the plane
 /// y = 6.8, runs along the frustum's side. The slot's ceiling, z = 10, is a lens of two edges
@@ -858,6 +948,121 @@ fn a_dome_inset_by_its_radius_or_more_stays_solid() {
     assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
     assert!(b.is_manifold_solid().unwrap());
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}
+
+/// A neck lofted (degree 1) from a 4 x 4 square to a circle r 2, 16 above it, each square side
+/// ruled to a quarter of the circle, standing on the top of a cylinder r 20, 60 high (its seam
+/// turned 0.6131 rad, as SolidCraft's are) and of a 60 x 40 x 25 block, shelled closed with a
+/// 2.4 wall (#22790). The neck lies between the planes x = -2 and x = 2, 4 apart, so it holds
+/// no cavity and stays solid. On the block the neck is 5 of 11 faces and came off as a
+/// feature; on the cylinder it is 5 of 8, more than half, so it was never tried and the
+/// shell was refused for its folding offset.
+///
+/// The neck: a section at height t is (1 - t) L + t A, so its area is (1 - t)^2 16 +
+/// t^2 4 pi + t (1 - t) times the loop integral of L x A'. Over one side, L = (2, 4s - 2) and A
+/// the rational quarter circle (weight cos 45 degrees on its middle point), that integral is
+/// 4 times the integral of A's x, (sqrt2 + 1) pi / 2 - 2. So the neck is 64 pi (2 + sqrt2) / 3.
+/// The voids: pi 17.6^2 55.2 and 55.2 x 35.2 x 20.2.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and the seam's turn, not ops geometry
+fn a_thin_lofted_neck_stays_solid_on_a_cylinder_as_on_a_block() {
+    all_fixes();
+    let corner = |i: usize, z: f64| {
+        let [x, y] = [[2.0, -2.0], [2.0, 2.0], [-2.0, 2.0], [-2.0, -2.0]][i % 4];
+        [x, y, z]
+    };
+    let neck = |z: f64| {
+        let square = (0..4)
+            .map(|i| crate::sweep::Curve::Line {
+                start: corner(i, z),
+                end: corner(i + 1, z),
+            })
+            .collect::<Vec<_>>();
+        let circle = (0..4u8)
+            .map(|i| crate::sweep::Curve::Arc {
+                center: [0.0, 0.0, z + 16.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 2.0,
+                start: f64::from(i) * PI / 2.0 - PI / 4.0,
+                end: f64::from(i + 1) * PI / 2.0 - PI / 4.0,
+            })
+            .collect::<Vec<_>>();
+        crate::sweep::loft(&[square, circle], 1, true).unwrap()
+    };
+    let neck_volume = 64.0 * PI * (2.0 + 2f64.sqrt()) / 3.0;
+    assert!(rel(volume(&neck(60.0)), neck_volume) < 1e-9);
+    let (s, c) = det::sin_cos(0.6131_f64);
+    let cylinder = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    cylinder
+        .transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+    for (base, z, whole, void) in [
+        (
+            cylinder,
+            60.0,
+            PI * 400.0 * 60.0,
+            PI * det::powi(17.6_f64, 2) * 55.2,
+        ),
+        (block, 25.0, 60_000.0, 55.2 * 35.2 * 20.2),
+    ] {
+        let b = crate::boolean::boolean(base, neck(z), crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        assert!(rel(volume(&b), whole + neck_volume) < 1e-9, "{z}");
+        shell(&b, &order(&b), &[], -2.4).unwrap_or_else(|e| panic!("{z}: {e:?}"));
+        let want = whole + neck_volume - void;
+        assert!(rel(volume(&b), want) < 1e-9, "{z}: {} {want}", volume(&b));
+        assert!(b.is_manifold_solid().unwrap(), "{z}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{z}");
+    }
+}
+
+/// The neck of the test above flaring out again, past its circle r 2 at 10 high, to a 12 x 12
+/// square 16 high, on the same cylinder (#22790). Its 9 faces are more than half the body's
+/// 12, and no two planes square to the cylinder's top and 4.8 apart hold it, so it is no
+/// feature the wall fills: the shell is refused for the neck's folding offset, as before, and
+/// the body is left as it was.
+#[test]
+fn a_lofted_neck_flaring_wider_than_twice_the_wall_on_a_cylinder_is_refused() {
+    all_fixes();
+    let square = |h: f64, z: f64| {
+        let p = [[h, -h, z], [h, h, z], [-h, h, z], [-h, -h, z]];
+        (0..4)
+            .map(|i| crate::sweep::Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect::<Vec<_>>()
+    };
+    let circle = (0..4u8)
+        .map(|i| crate::sweep::Curve::Arc {
+            center: [0.0, 0.0, 70.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 2.0,
+            start: f64::from(i) * PI / 2.0 - PI / 4.0,
+            end: f64::from(i + 1) * PI / 2.0 - PI / 4.0,
+        })
+        .collect::<Vec<_>>();
+    let neck =
+        crate::sweep::loft(&[square(2.0, 60.0), circle, square(6.0, 76.0)], 1, true).unwrap();
+    let base = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let b = crate::boolean::boolean(base, neck, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let before = volume(&b);
+    match shell(&b, &order(&b), &[], -2.4) {
+        Err(Error::WallFolds { .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&b), before) < 1e-12);
 }
 
 /// A 1200 x 2400 cylinder (r 600) with a 140 x 140 boss (r 70) on its top whose side touches
