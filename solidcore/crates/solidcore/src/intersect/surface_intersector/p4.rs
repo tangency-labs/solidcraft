@@ -1596,6 +1596,8 @@ fn seam_stations<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         };
         let mut q = match station {
             Ok(Some(q)) if !twice || together(feet(&q), feet(&p)) => q,
+            // a stop, or an unported call, is no answer on the stations: it passes
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
             // the one station given twice is not found a period on: the stations as given,
             // left to the monotone check, as before
             _ if twice => return Ok(()),
