@@ -1211,6 +1211,8 @@ fn a_recorded_edge_that_the_face_no_longer_has_does_not_overrule_the_place() {
     let (kept, broken) = super::omit_removed(&mut sk, &pieces, &[left], &[], "sketch.delete").unwrap();
     assert!(broken.is_empty() && kept.contains(&link), "{broken:?}");
     assert_eq!(sk.link(&link).unwrap().omit_edges, vec![solidcraft_doc::project::omit_name("F1:right|F1:top")]);
+}
+
 /// A 40 x 40 x 10 plate with a hole of radius `r` (a parameter, 5 mm) through (20, 20), and a
 /// sketch on its top plane with the top face projected. The sketch is open. Returns
 /// (session, sketch, face link).
