@@ -12717,11 +12717,13 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
             Some(kernel::FaceSurface::Plane { .. }) => d <= tol,
             Some(kernel::FaceSurface::Cylinder { radius, .. } | kernel::FaceSurface::Sphere { radius, .. }) => d <= radius.min(sag),
             Some(kernel::FaceSurface::Torus { major, minor, .. }) => d <= (major + minor).min(sag),
-            // The radius round the axis at the point, over the cosine of the half-angle.
-            Some(kernel::FaceSurface::Cone { apex, axis, half_angle }) => {
-                let off = p - apex;
-                let round = (off - axis.vec() * off.dot(axis.vec())).len() + d;
-                d <= (round / half_angle.cos().max(1e-9)).min(sag)
+            // The radius of curvature at the face's nearest point: its radius round the axis
+            // (its slant distance from the apex times the sine of the half-angle) over the cosine
+            // of the half-angle, at the exact foot solidcore finds on the face.
+            Some(kernel::FaceSurface::Cone { apex, half_angle, .. }) => {
+                let Ok(Some(foot)) = b.body.point_lies_on_face(face, p, d + tol) else { return d <= tol };
+                let round = (foot - apex).len() * half_angle.sin().abs();
+                d <= (round / half_angle.cos().abs().max(1e-9)).min(sag)
             }
             None if b.body.planar_face(face).is_some() => d <= tol,
             None => d <= sag,
@@ -12735,12 +12737,12 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
 fn in_a_planar_face_outline(body: &Body, p: Vec3, tol: f64) -> bool {
     (0..body.face_count()).any(|face| {
         let Some(plane) = body.planar_face(face) else { return false };
-        if plane.normal().dot(p - plane.origin).abs() > tol {
+        if plane.height(p).abs() > tol {
             return false;
         }
         let flat = |q: Vec3| {
-            let v = q - plane.origin;
-            (v.dot(plane.x), v.dot(plane.y))
+            let local = plane.to_local(q);
+            (local.x, local.y)
         };
         let mut corners: Vec<(f64, f64)> = body.face_edge_polylines(face).into_iter().flatten().map(flat).collect();
         corners.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
