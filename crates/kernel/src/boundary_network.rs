@@ -140,6 +140,18 @@ fn describe_source(curve: CurveId, problem: SourceRefusal, u: &[BoundaryCurve], 
     })
 }
 
+/// The error of the ops boundary surface as the kernel's: a refusal in the boundary surface's
+/// words, a panic the ops session caught as internal, anything else as a failure.
+fn ops_error(e: solidcore_ops::Error, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
+    match e {
+        solidcore_ops::Error::Boundary(r) => describe(r, u, v),
+        solidcore_ops::Error::BoundarySource { curve, problem } => describe_source(curve, problem, u, v),
+        solidcore_ops::Error::Argument => KernelError::Invalid("boundary surface: a curve or face the kernel refuses".into()),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("boundary surface: {m}")),
+        other => KernelError::Failed(format!("boundary surface: {other}")),
+    }
+}
+
 /// The refusal in the words the boundary surface has always used, naming the curves by label.
 fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
     use NetworkSurfaceRefusal as R;
@@ -318,12 +330,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         };
         let nu: Vec<OpsCurve> = u.iter().map(&mut to_net).collect::<Result<_>>()?;
         let nv: Vec<OpsCurve> = v.iter().map(&mut to_net).collect::<Result<_>>()?;
-        let record = ops_net::boundary_surface(&nu, &nv, CROSS_TOLERANCE, FIT_TOLERANCE).map_err(|e| match e {
-            solidcore_ops::Error::Boundary(r) => describe(r, u, v),
-            solidcore_ops::Error::BoundarySource { curve, problem } => describe_source(curve, problem, u, v),
-            solidcore_ops::Error::Argument => KernelError::Invalid("boundary surface: a curve or face the kernel refuses".into()),
-            other => KernelError::Failed(format!("boundary surface: {other}")),
-        })?;
+        let record = ops_net::boundary_surface(&nu, &nv, CROSS_TOLERANCE, FIT_TOLERANCE).map_err(|e| ops_error(e, u, v))?;
         let surface = nurbs_of(&record)?;
         // The surface is fitted to its curves (a non-rational surface cannot hold an arc
         // exactly), so each side's edges carry the proved distance of its input curve from the
@@ -1352,6 +1359,9 @@ mod tests {
         assert_eq!(text(2, SourceRefusal::NotFollowed("why")), invalid("p can't be followed smoothly: why"));
         let (is_invalid, face) = text(1, SourceRefusal::FaceRefused("why"));
         assert!(!is_invalid && face.contains("e") && face.contains("why"), "{face}");
+        // A panic the ops session caught stays internal, as in the other kernel wrappers.
+        let e = ops_error(solidcore_ops::Error::Internal("network::boundary_surface: boom".into()), &u, &[]);
+        assert!(matches!(&e, KernelError::Internal(m) if m == "boundary surface: network::boundary_surface: boom"), "{e:?}");
     }
 
     /// Sketch arcs past a quarter turn are rational quadratics of two (180°) and three (270°)
