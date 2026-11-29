@@ -19,6 +19,7 @@ struct Snapshot {
     actions: VecDeque<QueuedAction>,
     visibility: BTreeMap<(u64, String, String), u64>,
     document: String,
+    listener_failures: BTreeMap<String, String>,
 }
 struct QueuedAction {
     document: String,
@@ -65,6 +66,10 @@ impl PluginState {
             ownership: Ownership::Document,
             create: Box::new(move |_, _| Ok(Box::new(PluginController { id: id.clone(), state: state.clone() }))),
         }
+    }
+    #[cfg(test)]
+    pub(super) fn queued_entries_for_test(&self) -> Vec<(String, model::EventKind, Option<String>)> {
+        self.0.borrow().actions.iter().map(|a| (a.entry.clone(), a.event.event, a.event.row.clone())).collect()
     }
 }
 
@@ -165,6 +170,7 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
     let actions = {
         let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
         snapshot.document = app.session.document_id.clone();
+        snapshot.listener_failures.clone_from(&app.session.plugin_state.listener_failures);
         snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
         std::mem::take(&mut snapshot.actions)
     };
@@ -332,6 +338,7 @@ impl PanelController for PluginController {
             status: Some(solidcraft_ui_text::tr("ui.plugin_panel_badge").into()),
             attention: false,
             actions: Vec::new(),
+            menu_heading: None,
         }
     }
     fn prepare_lifecycle(&self, _event: &LifecycleEvent) -> PanelResult<()> {
@@ -348,6 +355,9 @@ impl PanelController for PluginController {
             return Ok(());
         }
         self.availability(&context.owner, services.models).require()?;
+        if let Some(failure) = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.listener_failures.get(&panel.plugin).cloned()) {
+            ui.label(solidcraft_ui_text::format("prefs.plugin_listener_failed", &[("error", &failure)]));
+        }
         let units = panel.units.as_str();
         let mut events = Vec::new();
         ui.push_id((&context.workspace.0, &self.id), |ui| {
@@ -552,7 +562,9 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
                                     if column_index == 0 && indent > 0 {
                                         ui.add_space(indent as f32 * TABLE_ROW_INDENT);
                                     }
-                                    ui.label(value_text(fields.get(&column.key), column.unit.as_deref(), units));
+                                    // Keep cell text non-selectable so clicks and double-clicks over
+                                    // cell labels reach `table.row`'s row interaction (#23396).
+                                    ui.add(egui::Label::new(value_text(fields.get(&column.key), column.unit.as_deref(), units)).selectable(false));
                                 });
                             }
                         });

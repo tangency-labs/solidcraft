@@ -107,7 +107,7 @@ fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
     let mouth = match kind {
         1 => len(app, cb_diameter),
         2 => len(app, cs_diameter),
-        _ => crate::dialogs_hole::bore_diameter(diameter, opts, &|e, k| app.session.doc.eval(e, k).ok()).unwrap_or(0.0),
+        _ => crate::dialogs_hole::bore_diameter(&app.session.doc, diameter, opts, &|e, k| app.session.doc.eval(e, k).ok()).unwrap_or(0.0),
     };
     circle(base, n, mouth * 0.5)
 }
