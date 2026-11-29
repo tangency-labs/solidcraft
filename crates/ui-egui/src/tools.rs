@@ -1220,26 +1220,8 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
 /// `x` or `y` when the origin axis `name` is the active sketch's own x or y axis: along it, and
 /// through the sketch's origin.
 pub(crate) fn sketch_axis_of(app: &SolveApp, name: &str) -> Option<&'static str> {
-    use solidcore_record::Vec3;
-    let dir = match name {
-        "X" => Vec3::X,
-        "Y" => Vec3::Y,
-        "Z" => Vec3::Z,
-        _ => return None,
-    };
     let st = crate::open_meshing::session_world(&app.session);
-    let plane = st.sketch(app.session.active_sketch?)?.plane;
-    let o = plane.origin;
-    if (o - dir * o.dot(dir)).len() > 1e-6 {
-        return None;
-    }
-    if plane.x.dot(dir).abs() > 1.0 - 1e-9 {
-        Some("x")
-    } else if plane.y.dot(dir).abs() > 1.0 - 1e-9 {
-        Some("y")
-    } else {
-        None
-    }
+    solidcraft_engine::sketch_selection::sketch_axis(st.sketch(app.session.active_sketch?)?, name)
 }
 
 fn symmetry_args(picks: &[Value], sketch: Option<&solidcraft_engine::sketch::Sketch>) -> Option<Value> {
@@ -1279,13 +1261,8 @@ pub(crate) fn axis_operand(app: &SolveApp, name: &str) -> Option<Value> {
 /// The sketch's own `x` / `y` that origin axis `name` lies along, unless a curve or point of the
 /// active sketch has that id.
 fn own_axis(app: &SolveApp, name: &str) -> Option<&'static str> {
-    sketch_axis_of(app, name).filter(|id| {
-        let Ok(st) = app.session.world_state() else { return true };
-        !app.session
-            .active_sketch
-            .and_then(|s| st.sketch(s))
-            .is_some_and(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.point_index(id).is_some())
-    })
+    let st = crate::open_meshing::session_world(&app.session);
+    solidcraft_engine::sketch_selection::own_axis(st.sketch(app.session.active_sketch?)?, name)
 }
 
 /// An origin axis picked in the browser while a pick tool that takes it runs: the same as
