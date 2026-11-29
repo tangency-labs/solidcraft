@@ -608,7 +608,7 @@ pub struct Extent {
     /// keep the bodies they were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_level: bool,
-    /// A To or From Object pick on a face named by the design moves clear of the face's edges (by a few
+    /// A To, From or To2 Object pick on a face named by the design moves clear of the face's edges (by a few
     /// pick tolerances, a share of the body's size) when the face is found again, so it ends where the
     /// pick was moved to, not where it was made. Designs saved before the pick was kept exactly open with
     /// it set, so they keep the bodies they were built with.

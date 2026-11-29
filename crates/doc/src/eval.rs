@@ -14136,13 +14136,18 @@ fn feature_tools_with_constructor(
             // The plain To does as well: a pick on the edge between a wall the extrusion runs along and a
             // face that can end it takes that face, by the pick's own reach ([`pick_reach`]), unless the
             // design was built when the pick was moved off the edge.
+            // The face is then the one the edge stands for, not one the pick lies on: where the profile does
+            // not lie wholly over it, the cut is refused in words (`edge_end`), never ended on some other face
+            // of the target the tool meets first.
             let mut to_end_face = to_end_face;
+            let mut edge_end = false;
             if let (Some(face), Some(p)) = (to_end_face, extent.to)
                 && !extent.pick_clamped
                 && runs_along(&tst, face, n)
                 && let EdgePick::Face(end) = edge_pick(&tst, face, p.0, n, Some(pick_reach(&tst, face)))?
             {
                 to_end_face = Some((face.0, end));
+                edge_end = true;
             }
             // The body the extent runs to: a Join to it joins that body too (#6424), unless the
             // design was built before it did (#8151).
@@ -14608,7 +14613,19 @@ fn feature_tools_with_constructor(
                     if let Some(((tb, (_, fi)), p)) = target
                         && !first.is_empty()
                     {
-                        first = trim_to_curved_face(first, tb, fi, p.0, to_offset, &ss.plane, base, base + b, extent.extend_to_face, trim_operand)?;
+                        first = trim_to_curved_face(
+                            first,
+                            tb,
+                            fi,
+                            p.0,
+                            to_offset,
+                            &ss.plane,
+                            base,
+                            base + b,
+                            extent.extend_to_face,
+                            edge_end,
+                            trim_operand,
+                        )?;
                     }
                     let second = side(a, b, taper2, &mut notes)?;
                     // Two caps named alike (both ends on one side of the sketch plane) are pieces
@@ -14710,8 +14727,19 @@ fn feature_tools_with_constructor(
                     tools = join_apart_tools(tools)?;
                 }
                 if let Some(((tb, (_, fi)), p)) = target {
-                    tools =
-                        trim_to_curved_face(tools, tb, fi, p.0, to_offset, &ss.plane, base, base + sign * len, extent.extend_to_face, trim_operand)?;
+                    tools = trim_to_curved_face(
+                        tools,
+                        tb,
+                        fi,
+                        p.0,
+                        to_offset,
+                        &ss.plane,
+                        base,
+                        base + sign * len,
+                        extent.extend_to_face,
+                        edge_end,
+                        trim_operand,
+                    )?;
                 }
                 return Ok(tools);
             }
@@ -14888,7 +14916,7 @@ fn feature_tools_with_constructor(
             {
                 let start = if hi > 0.0 { lo + off } else { hi + off };
                 let far = if hi > 0.0 { hi + off } else { lo + off };
-                tools = trim_to_curved_face(tools, tb, fi, p.0, to_offset, &ss.plane, start, far, extent.extend_to_face, trim_operand)?;
+                tools = trim_to_curved_face(tools, tb, fi, p.0, to_offset, &ss.plane, start, far, extent.extend_to_face, edge_end, trim_operand)?;
             }
             if let Some((s_lo, s_hi)) = side_two {
                 let mut second = Vec::new();
@@ -18134,9 +18162,19 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             // wall. A point named after a face square to the extrusion follows that face.
             Some(hit)
                 if normal.is_some_and(|d| plane_along(&fst, (hit.body, hit.face), d) && on_edge_without_cap(&fst, (hit.body, hit.face), *p, d)) => {}
-            // An extrude's To or From pick that lies on its face stays where it was made, not moved clear of
-            // the face's edges, unless the design was built when it was.
-            Some(hit) if hit.on_point && matches!(&f.kind, FeatureKind::Extrude { extent, .. } if !extent.pick_clamped) => {}
+            // An extrude's To, From or To2 pick stays where it was made on its face, not moved clear of the
+            // face's edges, unless the design was built when it was. A face that moved, by any amount, takes
+            // the pick with it to the face's exact nearest point: no share of the body's size is "unmoved".
+            Some(hit)
+                if let FeatureKind::Extrude { extent, .. } = &f.kind
+                    && !extent.pick_clamped
+                    && let Some(q) = hit.exact_pick(input, *p) =>
+            {
+                if let Some(note) = hit.note(n) {
+                    notes.push(note);
+                }
+                *p = q;
+            }
             Some(hit) => {
                 if let Some(note) = hit.note(n) {
                     notes.push(note);
@@ -20103,32 +20141,6 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
     near.len() > 1 && normals.iter().any(|fnrm| fnrm.dot(n).abs() < 1e-6) && !normals.iter().any(|fnrm| fnrm.cross(n).len() < 1e-6)
 }
 
-/// The unit normal of `surface` at the point of it nearest `p`, up to its sign (which side of the solid it
-/// faces is not read): `None` for a point on its axis or centre, where it has none.
-fn surface_normal_at(surface: &kernel::FaceSurface, p: Vec3) -> Option<Vec3> {
-    use kernel::FaceSurface as S;
-    let radial = |origin: Vec3, axis: Vec3| {
-        let a = axis.normalized()?;
-        let w = p - origin;
-        (w - a * w.dot(a)).normalized()
-    };
-    match surface {
-        S::Plane { normal, .. } => normal.vec().normalized(),
-        S::Cylinder { origin, axis, .. } => radial(*origin, axis.vec()),
-        S::Cone { apex, axis, half_angle } => {
-            let a = axis.vec().normalized()?;
-            let (s, c) = half_angle.sin_cos();
-            (radial(*apex, a)? * c - a * s).normalized()
-        }
-        S::Sphere { center, .. } => (p - *center).normalized(),
-        S::Torus { center, axis, major, .. } => {
-            let a = axis.vec().normalized()?;
-            let ring = *center + radial(*center, a)? * *major;
-            (p - ring).normalized()
-        }
-    }
-}
-
 /// How near an edge a pick lies for it to be on it: the body's own tolerance, ten times. A pick is exact
 /// (it is kept where it was made, `Extent::pick_clamped`), so near is not on.
 fn pick_reach(st: &ModelState, face: (usize, usize)) -> f64 {
@@ -20166,6 +20178,7 @@ fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3, reach: Opt
         return Ok(EdgePick::NotEdge);
     }
     let mut at = faces_of(e);
+    let mut picked = vec![e];
     // Edges as near as that one, to the body's tolerance, are the same pick (a vertex: all its edges): their
     // faces together. An edge between other faces clearly farther does not count; one not clearly farther
     // (within four times) says the pick is none of them.
@@ -20177,6 +20190,7 @@ fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3, reach: Opt
         let Some(dist) = kernel::edge_distance(&b.body, other, p)? else { continue };
         if dist <= d + tol {
             at.extend(faces_of(other));
+            picked.push(other);
         } else if dist < 4.0 * d && !faces_of(other).is_subset(&at) {
             return Ok(EdgePick::NotEdge);
         }
@@ -20186,16 +20200,13 @@ fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3, reach: Opt
         [only] => Ok(EdgePick::Face(*only)),
         [] => Ok(EdgePick::NotEdge),
         many => {
-            // Faces that meet smoothly at the pick (their normals there parallel) are one surface; any two
-            // that do not, a ridge, a valley or two cones of different slope, leave no face to choose.
-            let normals: Vec<Option<Vec3>> =
-                many.iter().map(|f| kernel::face_surface(&b.body, *f).and_then(|surface| surface_normal_at(&surface, p))).collect();
-            let smooth = normals.iter().enumerate().all(|(i, a)| {
-                normals.iter().skip(i + 1).all(|c| match (a, c) {
-                    (Some(a), Some(c)) => a.cross(*c).len() < 1e-3,
-                    _ => false,
-                })
-            });
+            // Faces that meet smoothly at the picked edges (tangent all along them, the kernel's exact test,
+            // [`kernel::edges_smooth`]) are one surface; any two that do not, a ridge, a valley or two cones
+            // of different slope, leave no face to choose, and so do faces that meet at no picked edge.
+            let ends: std::collections::BTreeSet<usize> = many.iter().copied().collect();
+            let between: Vec<usize> = picked.into_iter().filter(|e| faces_of(*e).is_subset(&ends)).collect();
+            let joined: std::collections::BTreeSet<usize> = between.iter().flat_map(|e| faces_of(*e)).collect();
+            let smooth = joined == ends && kernel::edges_smooth(&b.body, &between)?.into_iter().all(|s| s);
             Ok(if smooth { EdgePick::NotEdge } else { EdgePick::Both })
         }
     }
@@ -20294,7 +20305,9 @@ fn trim_to_body(
 /// ([`trim_to_body`], as a profile only partly over the face always was). Where a piece still
 /// has its end cap at `far`, part of the profile lies beyond the face's edges: the tools then end
 /// at the face's surface extended past them ([`trim_to_offset_face`] with no offset), refused
-/// when a piece still runs out to `far`. `near` is a point on the face (the To pick).
+/// when a piece still runs out to `far`. `near` is a point on the face (the To pick). With `exact` (the
+/// face an edge pick stands for, not one the pick lies on) a section not wholly on the face is refused:
+/// the target's other faces were not picked.
 #[allow(clippy::too_many_arguments)]
 fn trim_to_face(
     tools: Vec<Traced>,
@@ -20305,6 +20318,7 @@ fn trim_to_face(
     start: f64,
     far: f64,
     extend: bool,
+    exact: bool,
     operand: fn(&ModelBody) -> Traced,
 ) -> Result<Vec<Traced>> {
     if extend {
@@ -20318,6 +20332,11 @@ fn trim_to_face(
             break;
         };
         out.extend(parts.into_iter().map(|part| Traced::step(part, &[t])));
+    }
+    if !on_face && exact {
+        return Err(DocError::Invalid(
+            "the face the picked edge stands for (the one there that can end the cut) does not lie over the whole profile: pick a face the profile lies over, or turn on Extend the To face".into(),
+        ));
     }
     if !on_face {
         let n = plane.normal();
@@ -20452,10 +20471,11 @@ fn trim_to_curved_face(
     start: f64,
     far: f64,
     extend: bool,
+    exact: bool,
     operand: fn(&ModelBody) -> Traced,
 ) -> Result<Vec<Traced>> {
     if to_offset.abs() <= 1e-9 {
-        return trim_to_face(tools, target, face, to, plane, start, far, extend, operand);
+        return trim_to_face(tools, target, face, to, plane, start, far, extend, exact, operand);
     }
     let n = plane.normal();
     let travel = if far > start { n } else { n * -1.0 };
@@ -20519,10 +20539,11 @@ fn tapered_reach(
             envelopes.extend(centered_extrude(&ss.plane, &outer, lo, hi, None, None, CapRoles::ByHeight, None)?);
         }
     }
-    let cut = match trim_to_curved_face(envelopes, target, face, to, to_offset, &ss.plane, base, base + sign * through, false, ModelBody::traced) {
-        Err(_) if taper < 0.0 => return Ok(target_far + target.body.size() * 1e-3),
-        cut => cut?,
-    };
+    let cut =
+        match trim_to_curved_face(envelopes, target, face, to, to_offset, &ss.plane, base, base + sign * through, false, false, ModelBody::traced) {
+            Err(_) if taper < 0.0 => return Ok(target_far + target.body.size() * 1e-3),
+            cut => cut?,
+        };
     let reach = cut.iter().map(|t| far_side(&t.body)).collect::<Result<Vec<_>>>()?.into_iter().fold(len, f64::max);
     Ok(reach + target.body.size() * 1e-3)
 }
