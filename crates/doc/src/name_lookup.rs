@@ -468,11 +468,18 @@ fn recover_numbered_edge_of_split_face(b: &ModelBody, name: &str, near: Vec3) ->
     let level = |f: u32, n: &str| crate::history_names::matches(&faces, f as usize, n).filter(|l| exactly(*l));
     // A piece named after the faces around it. A numbered piece (`F4:top#2`) also answers to a
     // saved sibling (`F4:top#1`) as a piece, but nothing split it: like-named faces told apart only
-    // by where they lie, whose edges the saved number still tells apart (#22418).
-    let split = |f: u32| faces.faces.get(f as usize).and_then(|n| crate::piece_names::piece_parts(n)).is_some_and(|(_, around)| !around.is_empty());
+    // by where they lie, whose edges the saved number still tells apart (#22418). A numbered piece
+    // that answers to the saved name as another name of its own is that face, and the saved number
+    // counted its edges under that other name: a pipe's middle wall `F4:side#2` is the `F4:face:3`
+    // builds before #14897 named it (#12485).
+    let split = |f: u32, n: &str| {
+        faces.faces.get(f as usize).and_then(|own| crate::piece_names::piece_parts(own)).is_some_and(|(_, around)| !around.is_empty())
+            || faces.info.get(f as usize).is_some_and(|info| info.synonyms.iter().any(|s| s == n))
+    };
     // Both faces answer exactly, and at least one is a piece of the saved face, split since.
-    let between =
-        |p: u32, q: u32| level(p, x).zip(level(q, y)).is_some_and(|(lp, lq)| (lp == Match::Piece && split(p)) || (lq == Match::Piece && split(q)));
+    let between = |p: u32, q: u32| {
+        level(p, x).zip(level(q, y)).is_some_and(|(lp, lq)| (lp == Match::Piece && split(p, x)) || (lq == Match::Piece && split(q, y)))
+    };
     let reach = pick_reach(b);
     let mut on = b.body.record().edges.iter().enumerate().filter(|(i, e)| {
         let [p, q] = e.uses.as_slice() else { return false };
@@ -1860,18 +1867,36 @@ fn resuffixed_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec
 
 /// The one piece of a split face that point `p` lies on (exactly, as [`on_face`] decides), when
 /// the stored name `name` is the whole face's (not a piece told apart by its neighbours, nor a name
-/// saved before format 14), and all the faces answering to it are on one body. `None` when the
-/// point lies on none of them or on several (an edge they share), or the pieces are on several
-/// bodies.
+/// saved before format 14), and all the faces answering to it are on one body. When the point lies
+/// on none of them and the pieces are flat and on one plane, the piece nearest it ([`nearest_split_face_piece`]): the
+/// cut that split the face now also covers the point (it was picked between two letters, and new
+/// words put a letter there), and every piece lies on the face's plane, which is all a level
+/// reference stands for. The point is moved onto that piece, as onto a whole face that moved. `None`
+/// when the point lies on several (an edge they share), on none of the pieces when they are not flat
+/// or not on one plane (each piece of a curved face is at another level), or the pieces are on
+/// several bodies.
 fn split_face_piece(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
     if !p.is_finite() {
         return None;
     }
     let (bi, pieces) = split_face_pieces(st, name)?;
     let b = st.bodies.get(bi)?;
+    // Flat, all on one plane (the kernel decides): pieces at several levels stand for none of them.
+    let planes: Option<Vec<_>> = pieces.iter().map(|&f| b.body.planar_face(f)).collect();
+    let flat = planes
+        .as_deref()
+        .is_some_and(|planes| planes.iter().all(|plane| planes.first().is_some_and(|first| solidcraft_kernel::planar::same_plane(first, plane))));
     let mut on = pieces.into_iter().filter_map(|f| on_face(b, f, p));
-    let (face, point) = on.next().filter(|_| on.next().is_none())?;
-    Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true })
+    match (on.next(), on.next()) {
+        (Some((face, point)), None) => Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true }),
+        (Some(_), Some(_)) => None,
+        (None, _) if flat => {
+            let (_, face) = nearest_split_face_piece(st, name, p)?;
+            let point = b.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?.to.into();
+            Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: false })
+        }
+        (None, _) => None,
+    }
 }
 
 /// The body and the faces of the pieces the face named `name` is split into, when it is the whole
