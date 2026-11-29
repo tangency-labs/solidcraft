@@ -9580,9 +9580,13 @@ fn apply_traced_with(
         }
         for (k, t) in tools.into_iter().enumerate() {
             let name = new_name(state, f, k);
-            // A pipe that is a body of its own still answers to the numbered names it was saved
-            // under (#12485).
-            let t = if matches!(f.kind, FeatureKind::Pipe { .. }) { t.with_numbered_names() } else { t };
+            // A pipe that is a body of its own, and a pattern's or mirror's copy of one, still
+            // answers to the numbered names it was saved under (#12485).
+            let pipe = |id: u64| {
+                let g = if id == f.id { Some(f) } else { doc.feature(id) };
+                g.is_some_and(|g| matches!(g.kind, FeatureKind::Pipe { .. }))
+            };
+            let t = t.with_numbered_names(f.id, pipe);
             state.bodies.push(ModelBody::traced_new(name, t, f.id));
         }
         return Ok(());

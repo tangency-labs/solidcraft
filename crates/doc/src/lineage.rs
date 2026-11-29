@@ -242,28 +242,38 @@ impl Traced {
         self
     }
 
-    /// This tool, its named faces also answering to their place in its body (`face:<k>`), as a
-    /// linked tool's do ([`linked_tool_from`]): a design saved before the faces had roles refers
-    /// to them so (#12485). For a tool that is a body of its own; one joined to or cut from a body
-    /// was numbered by its faces' places in the result, which its own faces don't tell.
-    pub fn with_numbered_names(mut self) -> Traced {
+    /// This tool, the named faces a pipe made also answering to their place in its body
+    /// (`face:<k>`), as a linked tool's do ([`linked_tool_from`]): a design saved before the faces
+    /// had roles refers to them so (#12485). The faces `feature` made, and those of a copy of what
+    /// another feature made, get them when `pipe` says that feature (by id) is a pipe. For a tool
+    /// that is a body of its own; one joined to or cut from a body was numbered by its faces'
+    /// places in the result, which its own faces don't tell.
+    pub fn with_numbered_names(mut self, feature: u64, pipe: impl Fn(u64) -> bool) -> Traced {
+        let numbered = |roles: &[Vec<String>]| -> Vec<Vec<String>> {
+            roles
+                .iter()
+                .enumerate()
+                .map(|(k, names)| {
+                    let mut names = names.clone();
+                    // A face without a role stays named from geometry: never a partial guess.
+                    if !names.is_empty() {
+                        names.push(format!("face:{k}"));
+                    }
+                    names
+                })
+                .collect()
+        };
         if let Some(lineage) = self.lineage.as_mut() {
             for operand in &mut lineage.operands {
-                if let Operand::Made(roles) = operand.as_ref() {
-                    let roles = roles
-                        .iter()
-                        .enumerate()
-                        .map(|(k, names)| {
-                            let mut names = names.clone();
-                            // A face without a role stays named from geometry: never a partial guess.
-                            if !names.is_empty() {
-                                names.push(format!("face:{k}"));
-                            }
-                            names
-                        })
-                        .collect();
-                    *operand = Arc::new(Operand::Made(roles));
-                }
+                let renamed = match operand.as_ref() {
+                    Operand::Made(roles) if pipe(feature) => Operand::Made(numbered(roles)),
+                    // A copy's faces were numbered as its source's, after the copy (`@F<pattern>.<k>`).
+                    Operand::CopiedTool { roles, feature, instance } if pipe(*feature) => {
+                        Operand::CopiedTool { roles: numbered(roles), feature: *feature, instance: *instance }
+                    }
+                    _ => continue,
+                };
+                *operand = Arc::new(renamed);
             }
         }
         self
