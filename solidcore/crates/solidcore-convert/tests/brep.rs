@@ -17,8 +17,9 @@ use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+use solidcore::topology::integrity;
 use solidcore::{Brep, Vec3};
-use solidcore_convert::brep::{to_kernel, to_record, Order, Unsupported};
+use solidcore_convert::brep::{to_kernel, to_kernel_body, to_record, Order, Unsupported};
 use solidcore_record::brep::{
     Brep as Record, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace,
     Region, Shell, Surface, Vertex, VERSION,
@@ -41,7 +42,11 @@ fn volume(k: &Kernel, b: &mut Brep) -> f64 {
 
 fn valid(k: &mut Kernel, b: &mut Brep) {
     let c = check_brep(k, b, CheckLevel::Level2).unwrap();
-    assert_eq!(c.pointers_status, 1000, "pointers");
+    assert_eq!(
+        c.pointers,
+        solidcore::topology::brep::validation::PointerCheck::Passed,
+        "pointers"
+    );
     assert_eq!(
         c.assert_valid,
         Some(true),
@@ -314,7 +319,7 @@ fn exact_curve_owner_records_cannot_bypass_the_input_budget() {
             weights: None,
         },
         stations: vec![0.0, 1.0],
-        half: 0.5,
+        half: solidcore_record::brep::sweep::SpanHalfAngles::Uniform(0.375),
         bound: 0.1,
         map_a: [0.0, 0.0],
         map_b: [1.0, 1.0],
@@ -582,6 +587,20 @@ fn an_untrusted_record_is_healed_into_the_same_body() {
     assert!(is_manifold_solid(&b).unwrap());
     assert!((volume(&k, &mut b) - 8.0).abs() < 1e-9);
     valid(&mut k, &mut b);
+}
+
+/// A body built from a record has its cached topology current (each face's shell, each loop's
+/// edges), so the integrity check passes with no refresh by the caller, from either entry point
+/// and whether or not the record is healed (solidcore#3257: every STEP import failed it).
+#[test]
+fn a_built_body_passes_the_integrity_check_as_it_comes() {
+    for trusted in [true, false] {
+        let mut k = kernel();
+        let b = to_kernel_body(&mut k, &cube(10.0), trusted).unwrap();
+        integrity::check(&b).unwrap_or_else(|e| panic!("to_kernel_body, trusted {trusted}: {e:?}"));
+        let (b, _) = to_kernel(&mut k, &cube(10.0), trusted).unwrap();
+        integrity::check(&b).unwrap_or_else(|e| panic!("to_kernel, trusted {trusted}: {e:?}"));
+    }
 }
 
 /// A closed polyhedron record whose faces lie on axis planes: each a cycle of `corners`
@@ -887,7 +906,7 @@ fn round_trip(k: &mut Kernel, name: &str, b: &mut Brep) -> (Record, Brep) {
 #[allow(clippy::disallowed_methods)] // Independent test-only geometry oracle; conversion copies fields.
 fn a_path_pipe_goes_round_as_its_certified_spline() {
     use solidcore::curve::curve::Curve as KernelCurve;
-    use solidcore::math::Point2;
+    use solidcore::math::{det, Point2};
     use solidcore::primitive::api_curves::create_arc;
     use solidcore::sweep::api_brep::create_pipe_sweep;
     use std::f64::consts::PI;
@@ -913,7 +932,7 @@ fn a_path_pipe_goes_round_as_its_certified_spline() {
         let domain = sweep.net().natural_uv_domain();
         let uv = domain.evaluate(0.37, 0.61);
         let point = sweep.definition().evaluate_definition_point(uv).unwrap();
-        let radius = (point.x.hypot(point.y) - 10.0).hypot(point.z);
+        let radius = det::hypot(det::hypot(point.x, point.y) - 10.0, point.z);
         assert!((radius - 1.0).abs() < 1e-10);
         samples.push((id, Point2::new(uv.x, uv.y), point, sweep.bound()));
     }
@@ -980,7 +999,7 @@ fn an_offset_m20_body_round_trips_its_screw_definitions() {
     use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use solidcore::offset::offset_faces::OffsetFacesExecutive;
     use solidcore::primitive::api_curves::create_line_segment;
-    use solidcore::sweep::screw::screw_sweep;
+    use solidcore::sweep::screw::{screw_sweep_with, Walls};
     use solidcore_record::brep::sweep::SweepDefinitionRecord as RecordSweep;
 
     let mut k = kernel();
@@ -1003,7 +1022,18 @@ fn an_offset_m20_body_round_trips_its_screw_definitions() {
         .collect();
     let stock = primitives::create_cylinder(&mut k, base, 10.0, 20.0).unwrap();
     let tolerance = brep_approx_tol_3d(&k, &stock, SmallTopoType::NormalSize);
-    let groove = screw_sweep(&mut k, &profile, base, Vec3::Z, pitch, 10.0, tolerance).unwrap();
+    let groove = screw_sweep_with(
+        &mut k,
+        &profile,
+        base,
+        Vec3::Z,
+        pitch,
+        10.0,
+        None,
+        tolerance,
+        Walls::Joined,
+    )
+    .unwrap();
     let mut body = boolean_difference(&mut k, stock, groove).unwrap();
     let strict = |k: &mut Kernel, b: &mut Brep| {
         assert!(is_manifold_solid(b).unwrap());
@@ -1206,8 +1236,8 @@ fn an_offset_m20_body_round_trips_its_screw_definitions() {
     for (a, b) in again.screw_owners.iter().zip(&original_record.screw_owners) {
         assert_eq!(a.net, b.net);
         assert_eq!(
-            (&a.stations, a.half, a.map_a, a.map_b, a.swapped),
-            (&b.stations, b.half, b.map_a, b.map_b, b.swapped)
+            (&a.stations, &a.half, a.map_a, a.map_b, a.swapped),
+            (&b.stations, &b.half, b.map_a, b.map_b, b.swapped)
         );
         let (
             RecordSweep::Screw {
@@ -1238,8 +1268,8 @@ fn an_offset_m20_body_round_trips_its_screw_definitions() {
         {
             assert_eq!(a.stations, b.stations);
             assert_eq!(
-                (a.half, a.map_a, a.map_b, a.swapped),
-                (b.half, b.map_a, b.map_b, b.swapped)
+                (&a.half, a.map_a, a.map_b, a.swapped),
+                (&b.half, b.map_a, b.map_b, b.swapped)
             );
             assert_eq!(a.net, b.net);
             let (
@@ -1290,7 +1320,7 @@ fn matrix_m20_body(k: &mut Kernel, shape: MatrixShape) -> Brep {
     use solidcore::geom::tol::{brep_approx_tol_3d, SmallTopoType};
     use solidcore::math::Point3;
     use solidcore::primitive::api_curves::create_line_segment;
-    use solidcore::sweep::screw::{screw_sweep, screw_sweep_radial};
+    use solidcore::sweep::screw::{screw_sweep_radial, screw_sweep_with, Walls};
 
     let base = Point3::new(-1.0, -64.0, 0.0);
     let pitch = 2.5;
@@ -1345,7 +1375,18 @@ fn matrix_m20_body(k: &mut Kernel, shape: MatrixShape) -> Brep {
         let law: Vec<_> = (0..=5).map(|i| (2.0 * f64::from(i), 0.0)).collect();
         screw_sweep_radial(k, &profile, base, Vec3::Z, pitch, 10.0, &law, tolerance).unwrap()
     } else {
-        screw_sweep(k, &profile, base, Vec3::Z, pitch, 10.0, tolerance).unwrap()
+        screw_sweep_with(
+            k,
+            &profile,
+            base,
+            Vec3::Z,
+            pitch,
+            10.0,
+            None,
+            tolerance,
+            Walls::Joined,
+        )
+        .unwrap()
     };
     boolean_difference(k, stock, groove).unwrap()
 }
@@ -1356,7 +1397,7 @@ fn matrix_m20_selections(k: &Kernel, b: &Brep) -> (Vec<solidcore::FaceId>, Vec<s
     let mut lateral = Vec::new();
     for (id, face) in b.faces().iter() {
         let surface = face.surface.as_ref().unwrap();
-        if surface.procedural_sweep().is_some() {
+        if surface.kept_sweep().is_some() {
             flanks.push(id);
             lateral.push(id);
         } else if matches!(surface.kind_with_nurb(k).unwrap(), SurfaceKind::Cone(c) if c.is_cylinder_class())
@@ -1449,20 +1490,13 @@ fn exercise_m20(shape: MatrixShape, all_lateral: bool, one_flank: bool, distance
     }
     let (flanks, lateral) = matrix_m20_selections(&k, &body);
     assert!(!flanks.is_empty() && (!all_lateral || lateral.len() > flanks.len()));
-    let profile_of = |id: solidcore::FaceId| {
-        let sweep = body
-            .face(id)
-            .unwrap()
-            .surface
-            .as_ref()
-            .unwrap()
-            .procedural_sweep()
-            .unwrap();
-        let SweepDefinitionRecord::Screw { profile, .. } = sweep
-            .definition()
-            .to_record(sweep.net())
-            .unwrap()
-            .definition;
+    let profile_of = |id| {
+        let surface = body.face(id).unwrap().surface.as_ref().unwrap();
+        let SurfaceKind::BSpline(net) = surface.kind() else {
+            panic!("the wall's spline form");
+        };
+        let sweep = surface.kept_sweep().unwrap();
+        let SweepDefinitionRecord::Screw { profile, .. } = sweep.to_record(net).unwrap().definition;
         profile
     };
     let one: Vec<_> = flanks
@@ -1565,15 +1599,17 @@ fn exercise_m20(shape: MatrixShape, all_lateral: bool, one_flank: bool, distance
         assert!((offset.signed_distance.abs() - distance.abs()).abs() < 1e-14);
         output_flanks += 1;
         for (index, (original, outward)) in originals.iter().enumerate() {
-            let input = original.procedural_sweep().unwrap();
-            let input_record = input.definition().to_record(input.net()).unwrap();
+            let input = original.kept_sweep().unwrap();
+            let SurfaceKind::BSpline(net) = original.kind() else {
+                panic!("the wall's spline form");
+            };
+            let input_record = input.to_record(net).unwrap();
             let SweepDefinitionRecord::Screw { profile, .. } = input_record.definition;
             if profile != offset.source {
                 continue;
             }
-            let a = input.definition().stations()[0].max(output.definition().stations()[0]);
+            let a = input.stations()[0].max(output.definition().stations()[0]);
             let b = input
-                .definition()
                 .stations()
                 .last()
                 .unwrap()
@@ -1581,16 +1617,12 @@ fn exercise_m20(shape: MatrixShape, all_lateral: bool, one_flank: bool, distance
             if b <= a {
                 continue;
             }
-            let profile = input.definition().profile().natural_interval();
+            let profile = input.profile().natural_interval();
             for fraction in [0.211_324_865_405_187, 0.618_033_988_749_895] {
                 let angle = a + fraction * (b - a);
                 let w = profile.min() + fraction * (profile.max() - profile.min());
                 let before_uv = input
-                    .definition()
-                    .face_parameters(Point2::new(
-                        w,
-                        input.definition().parameter_at_angle(angle).unwrap(),
-                    ))
+                    .face_parameters(Point2::new(w, input.parameter_at_angle(angle).unwrap()))
                     .unwrap();
                 let after_uv = output
                     .definition()
@@ -1599,10 +1631,7 @@ fn exercise_m20(shape: MatrixShape, all_lateral: bool, one_flank: bool, distance
                         output.definition().parameter_at_angle(angle).unwrap(),
                     ))
                     .unwrap();
-                let before = input
-                    .definition()
-                    .evaluate_definition(before_uv, 1, 1)
-                    .unwrap();
+                let before = input.evaluate_definition(before_uv, 1, 1).unwrap();
                 let normal = before[1][0].cross(before[0][1]);
                 let normal = normal * (*outward / normal.length());
                 let after = output

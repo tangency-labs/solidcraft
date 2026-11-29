@@ -36,7 +36,7 @@ use std::f64::consts::TAU;
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{Result, SolidError};
-use crate::math::{Point2, Point3, Vec3};
+use crate::math::{det, Point2, Point3, Vec3};
 use crate::surface::procedural_sweep::ScrewMotion;
 
 const OP: &str = "surface::procedural_sweep::screw_offset";
@@ -408,11 +408,11 @@ impl ScrewOffsetSection {
         let y = p.dot(f);
         let dx = tangent.dot(e);
         let dy = tangent.dot(f);
-        let radius = x.hypot(y);
+        let radius = det::hypot(x, y);
         if !radius.is_finite() || x <= 0.0 || radius <= 0.0 {
             return Err(bad("the offset leaves the chosen open axial half-plane"));
         }
-        let phase = y.atan2(x);
+        let phase = det::atan2(y, x);
         let phase_rate = (x * dy - y * dx) / (radius * radius);
         let result = MeridianPoint {
             point: Point2::new(radius, p.dot(axis) - self.rise * phase),
@@ -1297,8 +1297,8 @@ mod tests {
         for t in [0.0, 0.231, 0.719, 1.0] {
             let m = section.meridian(t, Vec3::new(1.0, 0.0, 0.0)).unwrap();
             let reconstructed = Vec3::new(
-                m.point.x * m.phase.cos(),
-                m.point.x * m.phase.sin(),
+                m.point.x * det::cos(m.phase),
+                m.point.x * det::sin(m.phase),
                 m.point.y + (2.5 / TAU) * m.phase,
             );
             assert!((reconstructed - section.evaluate(t).unwrap().0).length() < 1e-13);
@@ -1373,7 +1373,7 @@ mod tests {
                 for fraction in [0.113, 0.379, 0.713, 0.937] {
                     let t = interval.lo + fraction * (interval.hi - interval.lo);
                     let meridian = section.meridian(t, Vec3::X).unwrap();
-                    let value = (-0.5 * meridian.phase).tan();
+                    let value = det::tan(-0.5 * meridian.phase);
                     let rate = -0.5 * (1.0 + value * value) * meridian.phase_rate;
                     assert!(q.at(0).lo <= value && value <= q.at(0).hi);
                     assert!(q.at(1).lo <= rate && rate <= q.at(1).hi);
@@ -1456,8 +1456,8 @@ mod tests {
             for angle in [-1.73_f64, 0.417, 2.81] {
                 let stored = motion.turn(p, angle) + motion.axis() * motion.lift(angle);
                 let ideal = Vec3::new(
-                    p.x * angle.cos() - p.y * angle.sin(),
-                    p.x * angle.sin() + p.y * angle.cos(),
+                    p.x * det::cos(angle) - p.y * det::sin(angle),
+                    p.x * det::sin(angle) + p.y * det::cos(angle),
                     p.z + motion.lift(angle),
                 );
                 assert!((stored - ideal).length() <= bound);

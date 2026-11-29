@@ -29,7 +29,7 @@ impl<'a> BodyCurveContext<'a> {
         }
         let mut owners = Vec::new();
         for owner in &body.screw_owners {
-            let surface = ProceduralSweep::from_record(&crate::sweep::sweep(owner))
+            let surface = ProceduralSweep::from_record(&crate::sweep::procedural_sweep(owner))
                 .map_err(|e| EvalError::Invalid(e.to_string()))?;
             owners.push(Arc::new(surface));
         }

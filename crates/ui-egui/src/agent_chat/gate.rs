@@ -30,8 +30,17 @@ pub enum Verdict {
 
 /// Methods the bridged MCP server uses; nothing else (clicks, preferences, quitting, the chat
 /// itself) is the agent's.
-const METHODS: &[&str] =
-    &["engine.commands", "document.inspect", "engine.execute", "engine.batch", "ui.view", "ui.render", "ui.screenshot", "mcp.options"];
+const METHODS: &[&str] = &[
+    "engine.commands",
+    "document.inspect",
+    "document.selection",
+    "engine.execute",
+    "engine.batch",
+    "ui.view",
+    "ui.render",
+    "ui.screenshot",
+    "mcp.options",
+];
 
 /// Commands the window answers itself, with no engine entry (`control.rs`, `execute`).
 const WINDOW_COMMANDS: &[&str] = &["view.pick"];
@@ -120,6 +129,8 @@ const FILE_EXTENSIONS: &[&str] = &[
     "jpeg",
     "urdf",
     "sdf",
+    "mjcf",
+    "xml",
     "txt",
     "py",
     "toml",
@@ -131,7 +142,7 @@ fn reads_only(id: &str) -> bool {
     // The engine finds a command ignoring case, so the plugin readers are matched the same way.
     id.eq_ignore_ascii_case("plugin.inspect")
         || id.eq_ignore_ascii_case("plugin.check")
-        || (id.starts_with("inspect.") && id != "inspect.section")
+        || (id.starts_with("inspect.") && !id.starts_with("inspect.section"))
         || id.starts_with("model.")
         || id.ends_with(".inspect")
         || id.ends_with(".list")
@@ -146,6 +157,7 @@ fn reads_only(id: &str) -> bool {
                 | "engine.describe"
                 | "plugin.check"
                 | "plugin.tools"
+                | "doc.info"
         )
 }
 
@@ -213,8 +225,8 @@ pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
         let entry = shown("entry");
         return Verdict::Ask(solidcraft_ui_text::format("ui.plugin_run_consent", &[("entry", &entry), ("path", &path)]));
     }
-    // Files, and commands that replace or reload the whole design.
-    let file_command = id.starts_with("file.") || id.starts_with("doc.") || matches!(id, "render.export" | "render.start");
+    // Files, and commands that replace, reload, or close the active design.
+    let file_command = id.starts_with("file.") || id.starts_with("doc.") || matches!(id, "render.export" | "render.start" | "document.close");
     // The question says which program a send to a slicer would start.
     let with_slicer =
         |question: String| match params.get("slicer").and_then(Value::as_str).filter(|_| id.ends_with("save_mesh") || id.ends_with("send_to_slicer"))
@@ -379,6 +391,7 @@ mod tests {
         assert_eq!(exec("selection.get", json!({})), Verdict::Run { change: false });
         assert_eq!(request("document.inspect", &json!({}), 0), Verdict::Run { change: false });
         assert_eq!(exec("engine.describe", json!({"command": "solid.box"})), Verdict::Run { change: false });
+        assert_eq!(exec("doc.info", json!({})), Verdict::Run { change: false });
     }
 
     #[test]
@@ -387,6 +400,11 @@ mod tests {
         assert!(matches!(exec("file.new", json!({})), Verdict::Ask(_)));
         assert!(matches!(exec("doc.open", json!({"path": "x.step"})), Verdict::Ask(_)));
         assert!(matches!(exec("file.export", json!({"path": "x.stl"})), Verdict::Ask(_)));
+        assert!(matches!(exec("document.close", json!({})), Verdict::Ask(a) if a == "document.close"));
+        assert!(matches!(exec("document.close", json!({"document_id": "abc"})), Verdict::Ask(a) if a == "document.close"));
+        assert_eq!(tool_key("engine.execute", &json!({"command": "document.close", "params": {}})), "document.close");
+        let close_batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": "document.close", "params": {}}]});
+        assert!(matches!(request("engine.batch", &close_batch, 0), Verdict::Ask(a) if a.contains("document.close")));
         // Any command given a file, whatever its area.
         assert!(matches!(exec("sketch.create", json!({"file": "a.dxf"})), Verdict::Ask(_)));
         let batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": "file.save", "params": {"path": "/etc/x"}}]});

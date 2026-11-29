@@ -7,10 +7,9 @@
 //! tolerance 2e-5, and their separation changes sides: the flag's former per-span
 //! crossing rule took such a span pair for a crossing, and the Booleans then gave the
 //! wrong bodies (A − B empty, A ∩ B = A). A crossing is now decided on the merged range,
-//! which ends where one of the coincident curves stops (WR-647). With
-//! `simple_coincidence_crossing_is_point` on, its remaining nearest-point half still takes
-//! the one-sided span pairs for points and A − B is still empty; these tests use the
-//! default kernel.
+//! which ends where one of the coincident curves stops (WR-647). The flag's remaining
+//! nearest-point half, which still took the one-sided span pairs for points and left
+//! A − B empty, is retired (WR-647 part D).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,6 +25,7 @@ use solidcore::curve::curve::Curve;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, face_area, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_fit::p1::ParamMethod;
@@ -40,7 +40,7 @@ fn section(i: usize) -> solidcore::Result<Curve> {
     let mut pts: Vec<Point3> = (0..12)
         .map(|j| {
             let t = 2.0 * std::f64::consts::PI * f64::from(j) / 12.0;
-            Point3::new(a * t.cos(), b * t.sin(), z)
+            Point3::new(a * det::cos(t), b * det::sin(t), z)
         })
         .collect();
     pts.extend(pts.first().copied());

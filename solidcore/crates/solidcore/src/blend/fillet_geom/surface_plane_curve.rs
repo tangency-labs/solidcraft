@@ -14,7 +14,9 @@
 //! net's bound is within the tenth of `tol` the curve is held to (#2510). An end goes onto
 //! the crossing by the least 3D step, not `OntoPlane`'s least uv step, and the curve ends
 //! there, not at the given point (#2907): a point within `tol` of both surfaces is what the
-//! vertices are, and the curve is held to the crossing itself. Not the fork's: the march's
+//! vertices are, and the curve is held to the crossing itself. Not the fork's (#15767): a start
+//! tangent the heading orients out through an open side of the domain is reversed into it.
+//! Not the fork's: the march's
 //! last step, onto the end, takes no turn test, so one turning past a right angle leaves the
 //! end's tangent reversed, and a span ending on it can't be fitted however often it is split
 //! (the goldens' generated `blend.fillet_geom_p2` case `gen0177`, at `ang_tol` 1.2, was fitted
@@ -55,6 +57,7 @@ use crate::error::blend::BlendFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -402,20 +405,54 @@ pub fn surface_plane_curve(
     }
     let [start_uv, stop_uv] = end_uv;
     let [start_x, stop_x] = end_x;
-    // the curve stays on the surface: within its domain, but across a seam it is closed over
+    // the curve stays on the surface: within its domain (widened to the accepted end
+    // parameters, which `onto_plane_nearest` may place within `tol` of an open side), but
+    // across a seam it is closed over
     let closed =
         |param| -> Result<bool> { Ok(surf.is_closed(k, &dom, param, Some(tol), false)?.0) };
     let (closed_u, closed_v) = (closed(SurfParamType::U)?, closed(SurfParamType::V)?);
+    let trace_lo = Point2::new(
+        dom.min().x.min(start_uv.x).min(stop_uv.x),
+        dom.min().y.min(start_uv.y).min(stop_uv.y),
+    );
+    let trace_hi = Point2::new(
+        dom.max().x.max(start_uv.x).max(stop_uv.x),
+        dom.max().y.max(start_uv.y).max(stop_uv.y),
+    );
+    let pad = |a: f64, b: f64| 1.0e-12 * (1.0 + a.abs() + b.abs());
+    let (pu, pv) = (pad(trace_lo.x, trace_hi.x), pad(trace_lo.y, trace_hi.y));
     let on_domain = |uv: Point2| {
-        let (lo, hi) = (dom.min(), dom.max());
-        let pad = |a: f64, b: f64| 1.0e-12 * (1.0 + a.abs() + b.abs());
-        let (pu, pv) = (pad(lo.x, hi.x), pad(lo.y, hi.y));
-        (closed_u || (uv.x >= lo.x - pu && uv.x <= hi.x + pu))
-            && (closed_v || (uv.y >= lo.y - pv && uv.y <= hi.y + pv))
+        (closed_u || (uv.x >= trace_lo.x - pu && uv.x <= trace_hi.x + pu))
+            && (closed_v || (uv.y >= trace_lo.y - pv && uv.y <= trace_hi.y + pv))
     };
 
     // the stations: from the start, along the level line, to the end
-    let (t0, r0) = tr.tangent(start_uv, start_dir.unwrap_or(end - start))?;
+    let (mut t0, mut r0) = tr.tangent(start_uv, start_dir.unwrap_or(end - start))?;
+    // Not the fork's (#15767): a curve on the surface between two points cannot start by
+    // leaving its domain. From a start on an open side of the domain, a tangent oriented by
+    // the heading (the chord to the end, where none is given) that leaves through that side
+    // by more than `ang_tol` is the level line's other branch: the curve takes the one into
+    // the domain. The chord heads the wrong way where the curve turns through more than a
+    // half turn, as a round's end rib does where the round nearly fills the end face.
+    let leaves = |rate: Point2| {
+        let out = |at: f64, lo: f64, hi: f64, pad: f64, rate: f64| {
+            (at <= lo + pad && rate < 0.0) || (at >= hi - pad && rate > 0.0)
+        };
+        (
+            !closed_u && out(start_uv.x, trace_lo.x, trace_hi.x, pu, rate.x),
+            !closed_v && out(start_uv.y, trace_lo.y, trace_hi.y, pv, rate.y),
+        )
+    };
+    let (_, su0, sv0, _) = tr.eval(start_uv)?;
+    let steep = |rate: Point2, (out_u, out_v): (bool, bool)| {
+        (out_u && (rate.x * su0.length()).abs() > det::sin(ang_tol))
+            || (out_v && (rate.y * sv0.length()).abs() > det::sin(ang_tol))
+    };
+    let flipped = Point2::new(-r0.x, -r0.y);
+    if steep(r0, leaves(r0)) && leaves(flipped) == (false, false) {
+        t0 = -t0;
+        r0 = flipped;
+    }
     let mut last = Station {
         uv: start_uv,
         x: start_x,
@@ -866,6 +903,64 @@ mod tests {
         assert!(first.distance(start) <= 3.0e-6, "{}", first.distance(start));
     }
 
+    /// #15767: a curve turning through more than a half turn between its ends. The unit
+    /// cylinder about z over 0 to 270 degrees, cut by the plane z = 10 from the arc's start
+    /// (1, 0, 10) to its end (0, -1, 10). The chord to the end, (-1, -1, 0), heads against the
+    /// arc's start tangent (0, 1, 0), so the heading alone starts the trace out of the domain,
+    /// through the 0-degree side. The curve on the surface is the 270-degree arc: every point
+    /// lies at distance 1 from the axis on z = 10, and it passes (0, 1, 10) and (-1, 0, 10).
+    /// The trace holds the curve to a tenth of `tol` (1e-7) of the exact one, so each sampled
+    /// point is within that of the circle; the arc's extreme points are within it too.
+    #[test]
+    fn a_curve_turning_more_than_a_half_turn_starts_into_the_domain() {
+        let k = Kernel::new(&KernelOptions::default());
+        let mut cyl = crate::surface::cone::Cone::new_cylinder_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            0.0,
+            270.0,
+            20.0,
+            false,
+            false,
+            false,
+        );
+        cyl.make_nurb(&k).unwrap();
+        let surf = Surface::from(cyl);
+        let domain = Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0);
+        let cutter = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let (start, end) = (Point3::new(1.0, 0.0, 10.0), Point3::new(0.0, -1.0, 10.0));
+        let tol = 1.0e-6;
+        let c = surface_plane_curve(&k, &surf, &cutter, start, end, None, tol, 0.1).unwrap();
+        let ivl = c.curve_3d.natural_interval();
+        let (mut max_y, mut min_x) = (f64::MIN, f64::MAX);
+        for i in 0..=400 {
+            let p = c
+                .curve_3d
+                .evaluate_point(
+                    &k,
+                    ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 400.0,
+                )
+                .unwrap();
+            let radial = (p.x * p.x + p.y * p.y).sqrt();
+            assert!((radial - 1.0).abs() <= 0.1 * tol, "{i}: {p:?}");
+            assert!((p.z - 10.0).abs() <= 0.1 * tol, "{i}: {p:?}");
+            max_y = max_y.max(p.y);
+            min_x = min_x.min(p.x);
+        }
+        // the 401 samples of a 270-degree arc are 0.0118 rad apart: the nearest lies within
+        // 1 - cos(0.0059) = 1.8e-5 of an extreme point's coordinate
+        assert!(max_y >= 1.0 - 2.0e-5, "{max_y}");
+        assert!(min_x <= -1.0 + 2.0e-5, "{min_x}");
+    }
+
     /// A plane goes on past the face it was made for: an end on the plane `z = 0` but past its
     /// domain (made for a face 2 wide) is on it, by its distance to the plane. Upstream
     /// dropped the end onto the domain, whose edge
@@ -926,5 +1021,52 @@ mod tests {
         ));
         assert_eq!(e.operation(), OP);
         assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
+    }
+
+    /// When an accepted endpoint lands slightly past an open side of the surface's natural
+    /// domain (within `tol`, as `onto_plane_nearest` produces at a shallow concave mitre
+    /// between a planar chamfer and a curved chamfer), the march keeps that endpoint inside
+    /// its allowed parameter range instead of reversing away from it or failing with
+    /// `PlaneCurveLeavesDomain`.
+    #[test]
+    fn an_endpoint_slightly_past_an_open_boundary_traces_without_leaving_domain() {
+        let k = Kernel::new(&KernelOptions::default());
+        // Curved patch (u, v, 0.1 u^2) over [0, 1] x [0, 1] with out-of-bounds evaluation
+        // enabled, matching a ProceduralBlend's certified net.
+        let mut surf = graph(2, 1, [0.0, 1.0, 0.0, 1.0], &[(0.1, 2, 0)]);
+        crate::surface::surface::p3::set_out_of_bounds_enabled(&mut surf, true);
+
+        // Cutting plane x + 1e-5 y = 0: crosses the patch along u = -1e-5 v, starting on the
+        // open boundary at (0, 0, 0) and ending slightly behind u_min = 0 at (-1e-5, 1, 1e-11),
+        // well within tol = 4e-5 of the domain boundary (0, 1, 0).
+        let domain = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let pu = Vec3::new(-1.0e-5, 1.0, 0.0).unitize().unwrap();
+        let pv = Vec3::new(0.0, 0.0, 1.0);
+        let cutter = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            pu,
+            pv,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let start = Point3::new(0.0, 0.0, 0.0);
+        let end = Point3::new(-1.0e-5, 1.0, 1.0e-11);
+        let tol = 4.0e-5;
+        let c = surface_plane_curve(&k, &surf, &cutter, start, end, None, tol, 0.1).unwrap();
+        let ivl = c.curve_3d.natural_interval();
+        let p0 = c.curve_3d.evaluate_point(&k, ivl.min()).unwrap();
+        let p1 = c.curve_3d.evaluate_point(&k, ivl.max()).unwrap();
+        assert!(p0.distance(start) <= 1.0e-10, "{p0:?}");
+        // `onto_plane_nearest` projects the boundary drop `(0, 1, 0)` orthogonally onto
+        // `x + 1e-5 y = 0`, shifting `v` by `-1e-10 / (1 + 1e-10)` (which rounds slightly
+        // above `1e-10` in f64 at `y = 1`).
+        assert!(p1.distance(end) <= 1.0e-9, "{p1:?}");
+        assert!((p1.x + 1.0e-5 * p1.y).abs() <= 1.0e-12, "{p1:?}");
+        for i in 0..=20 {
+            let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 20.0;
+            let p = c.curve_3d.evaluate_point(&k, t).unwrap();
+            assert!((p.x + 1.0e-5 * p.y).abs() <= 0.1 * tol, "{i}: {p:?}");
+            assert!((p.z - 0.1 * p.x * p.x).abs() <= 0.1 * tol, "{i}: {p:?}");
+        }
     }
 }

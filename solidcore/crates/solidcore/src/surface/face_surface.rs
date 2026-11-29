@@ -31,9 +31,8 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_surface::BSplineSurface;
-use crate::nurbs::math::gamma;
 use crate::surface::ball_patch::BallPatch;
-use crate::surface::from_parameters::from_parameters;
+use crate::surface::from_parameters::{from_parameters, square_plane_axis};
 use crate::surface::implicit::{AnalyticSupport, SupportKind};
 use crate::surface::surface::{Surface, SurfaceKind};
 
@@ -151,9 +150,11 @@ pub fn face_surface(
             });
             match loop_on.then(|| BallPatch::create_certified(&net, centre, *radius)) {
                 Some(Ok(b)) => Surface::from(b),
-                Some(Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. }))) => {
-                    return Err(e);
-                }
+                Some(Err(
+                    e @ (SolidError::Unported { .. }
+                    | SolidError::Cancelled { .. }
+                    | SolidError::OutOfFuel { .. }),
+                )) => return Err(e),
                 // owner 22254: a label its form or its loop does not prove is dropped; the
                 // face is its exact NURBS
                 Some(Err(_)) | None => Surface::from(net),
@@ -244,12 +245,20 @@ fn extruded(s: &BSplineSurface) -> bool {
 /// that is; otherwise the NURBS itself.
 fn recognised(k: &Kernel, net: BSplineSurface, kinds: &[SupportKind]) -> Result<Surface> {
     for &kind in kinds {
-        let Ok(support) = AnalyticSupport::derive(k, kind, &net) else {
-            continue;
+        // a derivation stopped by its caller (cancelled, or out of fuel) is no non-match: it
+        // goes up, so the NURBS is never returned in place of an answer nobody waited for
+        let support = match AnalyticSupport::derive(k, kind, &net) {
+            Ok(support) => support,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => continue,
         };
         match support.build(k, net.copy()) {
             Ok(s) => return Ok(s),
-            Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => return Err(e),
+            Err(
+                e @ (SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }),
+            ) => return Err(e),
             Err(_) => {}
         }
     }
@@ -273,7 +282,11 @@ fn labelled(k: &Kernel, label: &Record, net: BSplineSurface) -> Result<Surface> 
     };
     match support.build(k, net.copy()) {
         Ok(s) => Ok(s),
-        Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => Err(e),
+        Err(
+            e @ (SolidError::Unported { .. }
+            | SolidError::Cancelled { .. }
+            | SolidError::OutOfFuel { .. }),
+        ) => Err(e),
         Err(_) => Ok(Surface::from(net)),
     }
 }
@@ -342,36 +355,11 @@ pub struct RecordFace {
     pub agrees: bool,
 }
 
-/// A plane's `y` axis as its record holds it: as it is when it is square to `x` to the rounding
-/// of their dot product (the bound [`from_parameters`] reads a plane's axes to), else with its
-/// component along `x` taken off (twice at most, Gram-Schmidt). The kernel's placement keeps
-/// axes it holds perpendicular to within `EFF_ZERO` as they are (`set_canonical`), so a plane
-/// built from rounded corners (a cap of a sweep) can hold a `y` a few units in the last place
-/// off square: taking that off moves the plane's points by no more than that rounding times
-/// their `v`. `None` when it is still not square after that.
-fn square_to(x: Vec3, y: Vec3) -> Option<Vec3> {
-    let square = |y: Vec3| x.dot(y).abs() <= gamma(3) * x.length() * y.length();
-    if square(y) {
-        return Some(y);
-    }
-    let xx = x.dot(x);
-    if !(xx > 0.0 && x.dot(y).abs() <= crate::math::EFF_ZERO * x.length() * y.length()) {
-        return None;
-    }
-    let mut y = y;
-    for _ in 0..2 {
-        y = y - x * (x.dot(y) / xx);
-        if square(y) {
-            return Some(y);
-        }
-    }
-    None
-}
-
 /// The record of the kernel's face surface `s` over `uv_domain` (the face's box in the
 /// kernel's parameters), the inverse of [`face_surface`]:
 ///
-/// - **Plane:** its placement's origin and unit axes, copied (no cross product), its box
+/// - **Plane:** its placement's origin and unit axes, copied (no cross product), its y axis
+///   made square to its x to the record's rounding ([`square_plane_axis`]), its box
 ///   and pcurves its kernel parameters times its scales: the kernel's plane is
 ///   `origin + su u x + sv v y` in its NURBS parameters, so the record's parameters are an
 ///   exact image of the kernel's, and their normals agree when `su sv > 0`.
@@ -423,7 +411,7 @@ pub fn record_face(k: &Kernel, s: &Surface, uv_domain: &Extent2d) -> Result<Reco
     if let SurfaceKind::Plane(p) = s.kind_with_nurb(k)? {
         A::check(k, s)?;
         let (o, x, y) = p.position().canonical();
-        let y = square_to(x, y).ok_or_else(|| bad("a plane's axes are not square"))?;
+        let y = square_plane_axis(x, y).ok_or_else(|| bad("a plane's axes are not square"))?;
         let sc = p.uv_scale();
         if !(sc.x.is_finite() && sc.y.is_finite() && sc.x != 0.0 && sc.y != 0.0) {
             return Err(bad("a plane's scale is zero or not finite"));
@@ -457,9 +445,11 @@ pub fn record_face(k: &Kernel, s: &Surface, uv_domain: &Extent2d) -> Result<Reco
             let form = as_b_spline(k, s)?.ok_or_else(|| bad("the surface has no NURBS form"))?;
             let proved = match own.build(k, form.into_owned()) {
                 Ok(_) => Some(own),
-                Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => {
-                    return Err(e);
-                }
+                Err(
+                    e @ (SolidError::Unported { .. }
+                    | SolidError::Cancelled { .. }
+                    | SolidError::OutOfFuel { .. }),
+                ) => return Err(e),
                 Err(_) => None,
             };
             proved.map(support_record).transpose()?
@@ -471,9 +461,11 @@ pub fn record_face(k: &Kernel, s: &Surface, uv_domain: &Extent2d) -> Result<Reco
                     center: [c.x, c.y, c.z],
                     radius: bp.radius(),
                 }),
-                Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => {
-                    return Err(e);
-                }
+                Err(
+                    e @ (SolidError::Unported { .. }
+                    | SolidError::Cancelled { .. }
+                    | SolidError::OutOfFuel { .. }),
+                ) => return Err(e),
                 Err(_) => None,
             }
         }
@@ -590,12 +582,20 @@ pub fn analytic_label(k: &Kernel, nurbs: &Record, domain: [[f64; 2]; 2]) -> Resu
     ] {
         let support = match AnalyticSupport::derive(k, kind, &net) {
             Ok(support) => support,
-            Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => return Err(e),
+            Err(
+                e @ (SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }),
+            ) => return Err(e),
             Err(_) => continue,
         };
         match support.build(k, net.copy()) {
             Ok(_) => return support_record(support).map(Some),
-            Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => return Err(e),
+            Err(
+                e @ (SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }),
+            ) => return Err(e),
             Err(_) => {}
         }
     }

@@ -42,11 +42,13 @@ use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
 };
 use crate::curve::curve::Curve;
-use crate::error::{Result, SolidError};
+use crate::error::blend::{BlendFailure, SolverFailure};
+use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
@@ -58,6 +60,33 @@ use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep};
 
 const OP: &str = "blend::fillet_executive::session::ball_regular";
+
+/// The caller's solver without an offset surface it reads
+/// ([`SolverFailure::OffsetSurfaceMissing`]): the solver is the caller's, passed in through
+/// the public entry points, so its state is the caller's input. Status
+/// `SM_ERR_NULL_POINTER`, the fork's `NER`, as the phrase cause it replaces had.
+fn offset_surface_missing() -> SolidError {
+    Failure::new(
+        OP,
+        BlendFailure::Solver(SolverFailure::OffsetSurfaceMissing),
+    )
+    .with_status(SM_ERR_NULL_POINTER)
+    .into_error()
+}
+
+/// A reviewed defect: [`judge_ball_at`] reads an offset surface of the solver after checking
+/// both are there, and nothing between removes one (status `SM_ERR_NULL_POINTER`, the fork's
+/// `NER`, as the phrase cause it replaces had).
+fn surfaces_checked() -> SolidError {
+    Failure::new(
+        OP,
+        BlendFailure::Defect {
+            why: "both offset surfaces of the solver are checked present before the station reads one, and setting its offsets removes none",
+        },
+    )
+    .with_status(SM_ERR_NULL_POINTER)
+    .into_error()
+}
 
 /// `lSteps`: the sections along the edge.
 const STEPS: usize = 32;
@@ -228,7 +257,8 @@ pub fn ball_law(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> Result
 ///
 /// # Errors
 ///
-/// A missing offset surface (`BlendFailure::Missing`; the fork dereferences it).
+/// A missing offset surface ([`SolverFailure::OffsetSurfaceMissing`], status
+/// `SM_ERR_NULL_POINTER`; the fork dereferences it).
 pub fn set_ball_radius(solver: &mut SolverObject, radius: f64) -> Result<bool> {
     let (radii, base): (&mut [f64; 2], &mut FilletSolver) = match solver {
         SolverObject::ConstantRadius(s) => (&mut s.fillet_radii, &mut s.solver),
@@ -238,9 +268,7 @@ pub fn set_ball_radius(solver: &mut SolverObject, radius: f64) -> Result<bool> {
     *radii = [radius, radius];
     let orientations = base.orientations;
     for (rail, orientation) in orientations.into_iter().enumerate() {
-        let slot = base
-            .surface_mut(rail)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+        let slot = base.surface_mut(rail)?.ok_or_else(offset_surface_missing)?;
         slot.surface.set_offset_distance(radius * orientation);
     }
     Ok(true)
@@ -430,7 +458,7 @@ fn solve4(a: &[[f64; 4]; 4], b: &[f64; 4]) -> Option<[f64; 4]> {
 /// # Errors
 ///
 /// Those of the law's, the offsets' and the surfaces' evaluations; a missing offset
-/// surface (a `BlendFailure::Missing`).
+/// surface ([`SolverFailure::OffsetSurfaceMissing`], status `SM_ERR_NULL_POINTER`).
 pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> Result<BallStation> {
     let mut station = BallStation::default();
     let law = ball_law(k, solver, pnt)?;
@@ -442,7 +470,7 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let approx_tol = solver.base().this_approx_tol_3d();
     let ops = ops_of(solver);
     if ops.solver().surface(0)?.is_none() || ops.solver().surface(1)?.is_none() {
-        return Err(SolidError::blend_missing(OP, "the solver's offset surface"));
+        return Err(offset_surface_missing());
     }
     station.law = on_edge;
     station.ball = ball;
@@ -460,7 +488,7 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
             let slot = ops
                 .solver_mut()
                 .surface_mut(rail)?
-                .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+                .ok_or_else(surfaces_checked)?;
             *dst = slot.surface.surface.evaluate_point_extending(k, uv)?;
         }
         Ok(on)
@@ -476,10 +504,7 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let mut jets: [Option<FaceJet>; 2] = [None, None];
     let mut offsets = [0.0_f64; 2];
     for rail in 0..2 {
-        let slot = ops
-            .solver()
-            .surface(rail)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+        let slot = ops.solver().surface(rail)?.ok_or_else(surfaces_checked)?;
         let offset: &OffsetSurface = &slot.surface.surface;
         let uv = uvs.get(rail).copied().unwrap_or(Point2::UNDEF);
         let base = offset.base_surface();
@@ -642,16 +667,16 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
             } else {
                 cp.cross(e1).unitize()?
             };
-            let phi = f64::atan2(q.dot(e2), q.dot(e1));
+            let phi = det::atan2(q.dot(e2), q.dot(e1));
             // the most of a cos(phi) + b sin(phi) over [0, phi]
             let da = e1.dot(cpp);
             let db = e2.dot(cpp);
             let mut most = da;
-            let at_end = da * phi.cos() + db * phi.sin();
+            let at_end = da * det::cos(phi) + db * det::sin(phi);
             if at_end > most {
                 most = at_end;
             }
-            let star = f64::atan2(db, da);
+            let star = det::atan2(db, da);
             if star > 0.0 && star < phi {
                 most = f64::sqrt(da * da + db * db);
             }
@@ -703,11 +728,11 @@ pub(crate) fn ball_section_at(
         let s0 = ops
             .solver()
             .surface(0)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+            .ok_or_else(offset_surface_missing)?;
         let s1 = ops
             .solver()
             .surface(1)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+            .ok_or_else(offset_surface_missing)?;
         [
             s0.surface.base_surface().clone(),
             s1.surface.base_surface().clone(),
@@ -916,10 +941,17 @@ pub fn ball_is_regular(
     let Some(edgeuse) = base.edgeuse(0)? else {
         return Ok(first);
     };
-    let edge_id = eu::edge(target, edgeuse)?
-        .ok_or_else(|| SolidError::blend_missing(OP, "the edge use's edge"))?;
+    let edge_id = eu::edge(target, edgeuse)?.ok_or_else(|| {
+        SolidError::blend_at(
+            OP,
+            BlendFailure::EdgeUseWithoutEdge,
+            EntityRef::Edgeuse(edgeuse),
+        )
+    })?;
     let curve = edge::evaluation_curve(target, edge_id)?
-        .ok_or_else(|| SolidError::blend_missing(OP, "the edge's curve"))?
+        .ok_or_else(|| {
+            SolidError::blend_at(OP, BlendFailure::EdgeWithoutCurve, EntityRef::Edge(edge_id))
+        })?
         .clone();
     let ivl = edge::interval(target, edge_id)?;
     let closed = edge::is_closed(target, edge_id)?;
@@ -1409,7 +1441,7 @@ mod tests {
         };
         // the premise: the ø60 contact lies past that wall's seam
         let small = contact(lobes[0]);
-        let angle = (small.y - 15.0).atan2(small.x + 20.0).to_degrees();
+        let angle = det::atan2(small.y - 15.0, small.x + 20.0).to_degrees();
         assert!(angle > seam + 5.0 && angle < seam + 7.0, "{angle}");
         let edge = Curve::from(
             crate::primitive::api_curves::create_line_segment(

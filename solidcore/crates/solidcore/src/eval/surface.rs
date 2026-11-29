@@ -15,6 +15,7 @@ use super::spline::{
 use super::uv::{self, Domain};
 use super::vec::{v3, VecExt};
 use super::{Collapse, CurveEval, EvalError};
+use crate::math::det;
 use crate::math::Vec3;
 use crate::surface::procedural_sweep::ProceduralSweep;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -55,7 +56,7 @@ impl Axes {
     }
     /// The radial direction at angle `u` and its derivative.
     fn radial(&self, u: f64) -> (Vec3, Vec3) {
-        let (s, c) = u.sin_cos();
+        let (s, c) = det::sin_cos(u);
         (self.x * c + self.y * s, self.y * c - self.x * s)
     }
 }
@@ -193,7 +194,7 @@ fn angle(a: f64, b: f64, near: Option<f64>) -> f64 {
     if a == 0.0 && b == 0.0 {
         return near.unwrap_or(0.0);
     }
-    let u = b.atan2(a);
+    let u = det::atan2(b, a);
     if u < 0.0 {
         u + TAU
     } else {
@@ -288,7 +289,7 @@ impl SurfaceEval {
             } => Ok(SurfaceEval::Cone {
                 axes: Axes::new(frame),
                 radius_at_origin: *radius_at_origin,
-                slope: half_angle.tan(),
+                slope: det::tan(*half_angle),
             }),
             Surface::Sphere { frame, radius } => Ok(SurfaceEval::Sphere {
                 axes: Axes::new(frame),
@@ -412,7 +413,7 @@ impl SurfaceEval {
             }
             SurfaceEval::Sphere { axes: a, radius } => {
                 let (r, dr) = a.radial(u);
-                let (s, c) = v.sin_cos();
+                let (s, c) = det::sin_cos(v);
                 (
                     a.o + (r * c + a.z * s) * *radius,
                     dr * (c * radius),
@@ -426,7 +427,7 @@ impl SurfaceEval {
                 tube,
             } => {
                 let (r, dr) = a.radial(u);
-                let (s, c) = (v + tube).sin_cos();
+                let (s, c) = det::sin_cos(v + tube);
                 let ring = major + minor * c;
                 (
                     a.o + r * ring + a.z * (minor * s),
@@ -441,6 +442,22 @@ impl SurfaceEval {
     #[must_use]
     pub fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
         self.derivs(uv[0], uv[1]).map(|d| d.0)
+    }
+
+    /// Whether the natural orientations of two qualified coplanar supports
+    /// oppose each other. Each parameter rectangle must have a regular interior.
+    pub fn opposed_to(
+        &self,
+        domain: [[f64; 2]; 2],
+        support: &Self,
+        support_domain: [[f64; 2]; 2],
+    ) -> Option<bool> {
+        let normal = |surface: &Self, domain: [[f64; 2]; 2]| {
+            let [u, v] = domain.map(|[a, b]| a + (b - a) * 0.37);
+            let (_, du, dv) = surface.derivs(u, v)?;
+            du.cross(dv).normalized()
+        };
+        Some(normal(self, domain)?.dot(normal(support, support_domain)?) < 0.0)
     }
 
     /// The second partial derivatives `(S_uu, S_uv, S_vv)` at (u, v): in closed form on the
@@ -466,7 +483,7 @@ impl SurfaceEval {
             }
             SurfaceEval::Sphere { axes: a, radius } => {
                 let (r, dr) = a.radial(u);
-                let (s, c) = v.sin_cos();
+                let (s, c) = det::sin_cos(v);
                 (
                     r * (-c * radius),
                     dr * (-s * radius),
@@ -480,7 +497,7 @@ impl SurfaceEval {
                 tube,
             } => {
                 let (r, dr) = a.radial(u);
-                let (s, c) = (v + tube).sin_cos();
+                let (s, c) = det::sin_cos(v + tube);
                 (
                     r * -(major + minor * c),
                     dr * (-s * minor),
@@ -600,18 +617,21 @@ impl SurfaceEval {
                 let [a, b, h] = axes.local(p);
                 [
                     angle(a, b, near.map(|n| n[0])),
-                    ((a.hypot(b) - radius_at_origin) * slope + h) / (1.0 + slope * slope),
+                    ((det::hypot(a, b) - radius_at_origin) * slope + h) / (1.0 + slope * slope),
                 ]
             }
             SurfaceEval::Sphere { axes, .. } => {
                 let [a, b, h] = axes.local(p);
-                [angle(a, b, near.map(|n| n[0])), h.atan2(a.hypot(b))]
+                [
+                    angle(a, b, near.map(|n| n[0])),
+                    det::atan2(h, det::hypot(a, b)),
+                ]
             }
             SurfaceEval::Torus {
                 axes, major, tube, ..
             } => {
                 let [a, b, h] = axes.local(p);
-                let v = (h.atan2(a.hypot(b) - major) - tube).rem_euclid(TAU);
+                let v = (det::atan2(h, det::hypot(a, b) - major) - tube).rem_euclid(TAU);
                 [angle(a, b, near.map(|n| n[0])), v]
             }
         };
@@ -687,7 +707,7 @@ impl SurfaceEval {
                 // float: the parameter given for it is off by up to its rounding.
                 let err = radius.abs() * (g(3) + 2.0 * unit * v.abs());
                 (
-                    circle(radius * v.cos(), err, within(*radius))?,
+                    circle(radius * det::cos(v), err, within(*radius))?,
                     circle(*radius, 0.0, within(*radius))?,
                 )
             }
@@ -695,7 +715,7 @@ impl SurfaceEval {
                 major, minor, tube, ..
             } => {
                 let w = v + tube;
-                let ring = major + minor * w.cos();
+                let ring = major + minor * det::cos(w);
                 let err = g(4) * (major.abs() + minor.abs()) + minor.abs() * 2.0 * unit * w.abs();
                 (
                     circle(ring, err, within(major.abs() + minor.abs()))?,
@@ -736,6 +756,26 @@ impl SurfaceEval {
         Ok(self.collapse(uv, reach)?.flags())
     }
 
+    /// Whether the piece of the iso-line along `d` through `uv` over the `d` parameters `range`
+    /// lies within `reach` mm of `centre`, certified ([`super::collapse::iso_within`]): where a
+    /// loop's uses meet a jump apart at a vertex, the run between them inside its tolerance. A
+    /// plane's or a spline's only, any other surface refused.
+    pub fn iso_within(
+        &self,
+        uv: [f64; 2],
+        d: usize,
+        range: (f64, f64),
+        centre: Vec3,
+        reach: f64,
+    ) -> Result<bool, EvalError> {
+        match self {
+            SurfaceEval::Eval(e, _) => super::collapse::iso_within(e, uv, d, range, centre, reach),
+            _ => Err(EvalError::Unevaluable(
+                "an iso-line piece of a surface that is not a spline".into(),
+            )),
+        }
+    }
+
     /// A certified bound on how far the surface moves per unit of parameter `d`, over the
     /// points whose other parameter lies in `across`, or past an end of the range it reaches by
     /// at most `beyond_across`, and whose `d` parameter is on the knot range or past it by at
@@ -754,6 +794,24 @@ impl SurfaceEval {
             }
             _ => Err(EvalError::Unevaluable(
                 "a partial bound of a surface that is not a spline".into(),
+            )),
+        }
+    }
+
+    /// A certified bound on how far the surface moves when a point of the strip `along` ×
+    /// `across` moves along `d` by at most `o` within it
+    /// ([`super::collapse::strip_shift_bound`]); a spline's only, any other surface refused.
+    pub fn strip_shift_bound(
+        &self,
+        d: usize,
+        along: [f64; 2],
+        across: [f64; 2],
+        o: f64,
+    ) -> Result<f64, EvalError> {
+        match self {
+            SurfaceEval::Eval(e, _) => super::collapse::strip_shift_bound(e, d, along, across, o),
+            _ => Err(EvalError::Unevaluable(
+                "a shift bound of a surface that is not a spline".into(),
             )),
         }
     }

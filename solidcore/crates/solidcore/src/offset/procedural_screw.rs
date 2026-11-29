@@ -22,7 +22,7 @@ use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::{Point2, Point3, Vec3};
+use crate::math::{det, Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::surface::procedural_sweep::screw_offset::{
     IntersectionIsolation, ScrewOffsetSection, SectionIntersection,
@@ -579,14 +579,18 @@ fn uv_curve(
     Ok(Curve::from(spline))
 }
 
-fn span(definition: &ProceduralSweep, angle: f64) -> Result<(f64, f64)> {
+fn span(definition: &ProceduralSweep, angle: f64) -> Result<(f64, f64, f64)> {
     let stations = definition.stations();
     let i = stations
         .partition_point(|&v| v <= angle)
         .saturating_sub(1)
         .min(stations.len().saturating_sub(2));
-    match (stations.get(i), stations.get(i + 1)) {
-        (Some(&a), Some(&b)) if a < b => Ok((a, b)),
+    match (
+        stations.get(i),
+        stations.get(i + 1),
+        definition.half_angles().get(i),
+    ) {
+        (Some(&a), Some(&b), Some(&half)) if a < b => Ok((a, b, half)),
         _ => Err(bad("missing screw arc span")),
     }
 }
@@ -631,6 +635,13 @@ fn append_helix(
     if angles.len() > 24_002 {
         return Err(bad("screw helix exceeds its arc budget"));
     }
+    let begin = a.definition.parameter_at_angle(lo)?;
+    let end = a.definition.parameter_at_angle(hi)?;
+    if begin >= end {
+        return Err(bad(
+            "the screw helix has no representable parameter interval",
+        ));
+    }
     let wa = a.profile_parameter(x);
     let wb = b.profile_parameter(y);
     let mut points = Vec::new();
@@ -644,24 +655,35 @@ fn append_helix(
         Ivl::from(b.source[0]) + (Ivl::from(b.source[1]) - Ivl::from(b.source[0])) * Ivl::from(y);
     for pair in angles.windows(2) {
         let [from, to] = *pair else { continue };
+        let first = a.definition.parameter_at_angle(from)?;
+        let last = a.definition.parameter_at_angle(to)?;
+        // The outward-rounded angular bound and a seam can project to the
+        // same endpoint. A zero-width endpoint span contributes no controls.
+        if first == last && (first == begin || first == end) {
+            continue;
+        }
+        if first >= last {
+            return Err(bad(
+                "the screw helix parameters are not strictly increasing",
+            ));
+        }
         let mid = from + (to - from) * 0.5;
-        let (a0, a1) = span(a.definition, mid)?;
-        let (b0, b1) = span(b.definition, mid + shift)?;
+        let (a0, a1, ah) = span(a.definition, mid)?;
+        let (b0, b1, bh) = span(b.definition, mid + shift)?;
         let am = (a0 + a1) * 0.5;
         let bm = (b0 + b1) * 0.5;
-        let at = ((a1 - a0) * 0.25).tan();
-        let bt = ((b1 - b0) * 0.25).tan();
-        let q = ((am + shift - bm) * 0.5).tan();
+        let at = det::tan(ah * 0.5);
+        let bt = det::tan(bh * 0.5);
+        let q = det::tan((am + shift - bm) * 0.5);
         let aw = Ivl::from(a1) - Ivl::from(a0);
         let bw = Ivl::from(b1) - Ivl::from(b0);
         let exact_am = (Ivl::from(a0) + Ivl::from(a1)) / Ivl::from(2.0);
         let exact_bm = (Ivl::from(b0) + Ivl::from(b1)) / Ivl::from(2.0);
-        let exact_at = certificate::tan(aw / Ivl::from(4.0))?;
-        let exact_bt = certificate::tan(bw / Ivl::from(4.0))?;
+        let exact_at = certificate::tan(Ivl::from(ah) * Ivl::from(0.5))?;
+        let exact_bt = certificate::tan(Ivl::from(bh) * Ivl::from(0.5))?;
         let exact_q = certificate::tan((exact_am + exact_shift - exact_bm) / Ivl::from(2.0))?;
         let mut ideal_span = Vec::new();
-        for angle in [from, to] {
-            let t = a.definition.parameter_at_angle(angle)?;
+        for t in [first, last] {
             let z = at * (2.0 * (t - a0) / (a1 - a0) - 1.0);
             let denominator = 1.0 - q * z;
             let other_t = bm + (b1 - b0) / (2.0 * bt) * (z + q) / denominator;
@@ -677,17 +699,13 @@ fn append_helix(
             let exact_t = exact_bm
                 + bw / (Ivl::from(2.0) * exact_bt) * (exact_z + exact_q) / exact_denominator;
             ideal_span.push(certificate::point(exact_wb, exact_t, exact_denominator));
-            if angle == from {
-                knots.push(t);
-            }
         }
         let [start, end] = ideal_span.as_slice() else {
             return Err(bad("missing ideal helix span"));
         };
         ideal.push([*start, *end]);
+        knots.push(first);
     }
-    let begin = a.definition.parameter_at_angle(lo)?;
-    let end = a.definition.parameter_at_angle(hi)?;
     knots.push(end);
     let multiplicities = vec![2; knots.len()];
     let second_uv = uv_curve(&points, Some(&weights), &knots, &multiplicities)?;
@@ -719,7 +737,7 @@ fn append_helix(
 
 /// Whether two screw motions are the same motion with no radial offset: equal origin, axis and
 /// pitch, and each law absent or all zeros.
-pub(in crate::offset) fn same_motion(
+pub(crate) fn same_motion(
     a: &crate::surface::procedural_sweep::ScrewMotion,
     b: &crate::surface::procedural_sweep::ScrewMotion,
 ) -> bool {
@@ -741,7 +759,7 @@ mod tests {
         use crate::geom::tol::{brep_approx_tol_3d, SmallTopoType};
         use crate::kernel::{KernelOptions, UpstreamFixes};
         use crate::primitive::{api_curves::create_line_segment, api_primitives};
-        use crate::sweep::screw::screw_sweep;
+        use crate::sweep::screw::{screw_sweep_with, Walls};
 
         let mut k = Kernel::new(&KernelOptions::default());
         k.fixes = UpstreamFixes::all();
@@ -778,7 +796,18 @@ mod tests {
             )
             .unwrap()
         } else {
-            screw_sweep(&mut k, &profile, base, Vec3::Z, pitch, 10.0, tolerance).unwrap()
+            screw_sweep_with(
+                &mut k,
+                &profile,
+                base,
+                Vec3::Z,
+                pitch,
+                10.0,
+                None,
+                tolerance,
+                Walls::Joined,
+            )
+            .unwrap()
         };
         let body = boolean_difference(&mut k, stock, cutter).unwrap();
         (k, body)
@@ -966,10 +995,10 @@ mod tests {
         let shift = 0.001;
         let mut phi = start;
         for _ in 0..12 {
-            let residual = 0.4 * (phi - start) + shift - 0.3 * phi.cos();
-            phi -= residual / (0.4 + 0.3 * phi.sin());
+            let residual = 0.4 * (phi - start) + shift - 0.3 * det::cos(phi);
+            phi -= residual / (0.4 + 0.3 * det::sin(phi));
         }
-        let axial = (0.3 * phi.cos()).abs();
+        let axial = (0.3 * det::cos(phi)).abs();
         assert!(axial > 2.9 * shift);
         let bound = groove::cap_axial_motion(
             [Ivl::from(-0.03), Ivl::from(0.0), Ivl::from(1.0)],
@@ -1235,7 +1264,8 @@ mod tests {
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, law).unwrap();
         let stations = [0.0, 0.1, 0.2];
         let net = screw_net(profile, &motion, &stations).unwrap();
-        let definition = ProceduralSweep::create(profile, motion, &stations, 0.05).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(profile, motion, &stations, 0.05).unwrap();
         let mut surface = Surface::from(net);
         surface.set_sweep_definition(definition);
         surface
@@ -1287,7 +1317,9 @@ mod tests {
         let make = |stations: &[f64]| {
             let motion = ScrewMotion::new(Vec3::new(-1.0, -64.0, 0.0), Vec3::Z, 2.5, None).unwrap();
             let net = screw_net(&source, &motion, stations).unwrap();
-            let definition = ProceduralSweep::create(&source, motion, stations, 0.05).unwrap();
+            let definition =
+                ProceduralSweep::create_for_station_widths(&source, motion, stations, 0.05)
+                    .unwrap();
             let mut surface = Surface::from(net);
             surface.set_sweep_definition(definition);
             surface
@@ -1329,7 +1361,9 @@ mod tests {
         let make = |stations: &[f64], swapped| {
             let motion = ScrewMotion::new(Vec3::new(-1.0, -64.0, 0.0), Vec3::Z, 2.5, None).unwrap();
             let net = screw_net(&source, &motion, stations).unwrap();
-            let definition = ProceduralSweep::create(&source, motion, stations, 0.05).unwrap();
+            let definition =
+                ProceduralSweep::create_for_station_widths(&source, motion, stations, 0.05)
+                    .unwrap();
             let mut surface = Surface::from(net);
             surface.set_sweep_definition(definition);
             if swapped {
@@ -1609,7 +1643,8 @@ mod tests {
             }
         }
         let net = screw_net(&profile, &motion, &stations).unwrap();
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.06).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.06).unwrap();
         let mut surface = definition.normal_offset(&net, -0.1, 1e-4).unwrap();
         surface.swap_uv(&k).unwrap();
         surface.set_owner(Some(ObjectRef {

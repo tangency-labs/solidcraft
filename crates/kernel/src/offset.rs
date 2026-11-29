@@ -71,6 +71,7 @@ pub(crate) fn surf_of(b: &Brep, face: usize) -> Option<Surf> {
         | Surface::RationalSpline { .. }
         | Surface::PlacedRevolution { .. }
         | Surface::Blend { .. }
+        | Surface::Sweep { .. }
         | Surface::ProceduralSweep(_) => return None,
     })
 }

@@ -59,7 +59,7 @@
 //!   [`Ellipse::set_up_polar_conversion`]; its `crIntervalDeg` and `crPlacement`
 //!   arguments are `NotUsed` and dropped. The `SmCircle::IsArc` branch for a curve
 //!   that is not an ellipse is unreachable (the curve is always an [`Ellipse`]).
-//!   An ellipse without NURB (only [`Ellipse::empty`]) is not set up: upstream makes
+//!   An ellipse without NURB ([`Ellipse::empty`], or one whose NURB build failed) is not set up: upstream makes
 //!   the NURB lazily inside `GetKnots`, re-entering the set-up; here that is
 //!   `SM_ERR`.
 //!   Its two `while` loops that shift the NURB's angles by whole turns towards the
@@ -70,6 +70,10 @@
 //!   STEP interval restored, so the temporary full-circle domain does not leak.
 //!   An open arc's (WR-719, the fork's cbeb14b) end angles are its ends' own polar angles rather than
 //!   `STEPInversion`'s, whose seam rule turns an end just short of 360 into 0.
+//!   [`PolarConversion::angle_param_to_nurb_param`] takes the span's end weights and
+//!   maps the standard-form root to the span's own parameter, exact for a span whose
+//!   end weights differ (an arc split off a longer arc away from its middle); upstream
+//!   uses the standard-form root for every span.
 //! - **Notifications.** `SmBSplineCurve::SetFromGwNurb` and `Transform` send
 //!   `SM_NO_POST_EDIT`, whose `SmEllipse::Notify` override rebuilds the polar
 //!   converter (status ignored); the port calls [`Ellipse::set_up_polar_conversion`]
@@ -88,6 +92,12 @@
 //!   circle within the intersection tolerance ([`line_coplanar_circle_intersect_distinct`]). Where upstream would have merged
 //!   them, a solution of the second crossing that repeats one of the first (both
 //!   dropped onto the end of a short arc) is not added again.
+//! - **A line's touch between two flank points (#18828).**
+//!   `Ellipse::touch_between_line_flanks` is not upstream: for an ellipse that is no
+//!   circle `IntersectWithLine` leaves the line to the general intersector, which returns
+//!   a tangent line's touch as two points on its flanks. It certifies the one touch they
+//!   stand for by the circle's contact rule read on the ellipse's support function
+//!   ([`line_coplanar_ellipse_touch`]), for `curve.curve_p8` to replace them with.
 //! - **Co-port.** The geometric constructor belongs to unit `curve.ellipse_p1`; it is
 //!   ported here because every method of this unit needs an ellipse with its NURB
 //!   (made by `MakeNurb`, `p1`).
@@ -120,14 +130,15 @@ use crate::curve::curve::p2::{self as curve_base, CIRCLE_TYPE, ELLIPSE_TYPE};
 use crate::curve::curve::p3::local_curve_solve;
 use crate::curve::curve::p4::is_closed_base;
 use crate::curve::line::{CurveLocationType, Line};
-use crate::error::{ignore_status, Result, SolidError};
+use crate::error::curve::{CurveFailure, FastDropBlock};
+use crate::error::{ignore_status, Failure, Result, SolidError};
 use crate::geom::assert_array::labels::POLAR_CONVERSION_TYPE;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::geom_utility::p1::{
     circle_coplanar_circle_intersect_in_contact, line_coplanar_circle_intersect_distinct,
-    line_plane_intersect, point_project_to_plane, transform_point_to_start_plane,
-    vector_project_to_plane, CircleCircle,
+    line_coplanar_ellipse_touch, line_plane_intersect, point_project_to_plane,
+    transform_point_to_start_plane, vector_project_to_plane, CircleCircle,
 };
 use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -137,12 +148,41 @@ use crate::geom::tol::{
 };
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{
     max2, min2, rad_to_deg, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI,
     TWO_PI,
 };
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
+use crate::nurbs::math::NOW;
+
+/// Only a private query Kernel has an owner; source-frame observers do not.
+pub(super) fn charge_query(k: &Kernel, amount: Option<u64>, operation: &'static str) -> Result<()> {
+    crate::nurbs::crv_basic::charge_conic_work(k.context.proof_work(), amount, operation)
+}
+
+fn charge_compact_source(
+    k: &Kernel,
+    source: Option<&crate::nurbs::crv_basic::Curve>,
+    operation: &'static str,
+) -> Result<()> {
+    if let Some(work) = k.context.proof_work() {
+        // EXACT native-copy half: compact32N+8K, wrapper120 and N+K events.
+        let cost = match source {
+            Some(source) => u64::try_from(source.cpts().len())
+                .ok()
+                .and_then(|n| n.checked_mul(33))
+                .and_then(|n| {
+                    n.checked_add(u64::try_from(source.knots().len()).ok()?.checked_mul(9)?)
+                })
+                .and_then(|n| n.checked_add(120)),
+            None => Some(0),
+        };
+        crate::nurbs::crv_basic::charge_conic_work(Some(work), cost, operation)?;
+    }
+    Ok(())
+}
 
 const OP_SET_UP: &str = "curve::ellipse::p2::Ellipse::set_up_polar_conversion";
 
@@ -155,6 +195,7 @@ const OP_ANGLE: &str = "curve::ellipse::p2::PolarConversion::angle_param_to_nurb
 const OP_EVAL_STEP: &str = "curve::ellipse::p2::Ellipse::evaluate_step";
 const OP_DROP: &str = "curve::ellipse::p2::Ellipse::drop_point_fast";
 const OP_TRANSFORM: &str = "curve::ellipse::p2::Ellipse::transform";
+const OP_MIRROR: &str = "curve::ellipse::p2::Ellipse::create_mirror_curve";
 
 /// `SM_SINE_10DEG`: the sine of 10 degrees (near-parallel checks).
 const SINE_10DEG: f64 = 0.173_648_177_666_930_35;
@@ -167,6 +208,22 @@ fn table(v: &[f64], i: usize, operation: &'static str) -> Result<f64> {
             "polar conversion table is shorter than its knot list",
         )
     })
+}
+
+/// The weight of control point `i` of `curve`'s NURB, `1` for a non-rational NURB.
+///
+/// # Errors
+///
+/// `InvalidInput` when the NURB has no control point `i` (a polar table that does not
+/// match its curve); those of the NURB.
+fn span_weight(curve: &Ellipse, i: usize) -> Result<f64> {
+    let p = curve.base.control_points()?.get(i).ok_or_else(|| {
+        SolidError::invalid_input(
+            OP_TO_NURBS,
+            "polar conversion table has more spans than its curve",
+        )
+    })?;
+    Ok(if p.w == NOW { 1.0 } else { p.w })
 }
 
 // ---- back-edges -----------------------------------------------------------------------
@@ -504,20 +561,40 @@ impl PolarConversion {
     }
 
     /// The NURB parameter of the angle `angle_deg` in the span from
-    /// `start_nurb`/`start_angle_deg` to `end_nurb`/`end_angle_deg`
-    /// (`AngleParamToNurbParam`): the root in `[0, 1]` of the span's quadratic, scaled
-    /// to the span. Angles within `SM_EFF_ZERO_DEG` of an end give that end.
+    /// `start_nurb`/`start_angle_deg` to `end_nurb`/`end_angle_deg` whose first and last
+    /// weights are `end_weights` (`AngleParamToNurbParam`): the root `s` in `[0, 1]` of
+    /// the span's quadratic, taken to the span's own weights and scaled to the span.
+    /// Angles within `SM_EFF_ZERO_DEG` of an end give that end.
+    ///
+    /// The quadratic is that of a span in standard form, its end weights equal
+    /// (Hoschek/Lasser; see [`PolarConversion`]). Not upstream, which uses `s` for every
+    /// span: an arc split off a longer arc away from its middle has end weights
+    /// `w0 != w2`. The rational quadratic `(B0 w0 P0 + B1 w1 P1 + B2 w2 P2) / (B0 w0 + B1
+    /// w1 + B2 w2)`, `B = ((1 - u)^2, 2 u (1 - u), u^2)`, is unchanged as a point set
+    /// under `u = l s / ((1 - s) + l s)`, `l > 0`: then `1 - u = (1 - s) / ((1 - s) + l
+    /// s)`, so `B(u)` is `((1 - s)^2, 2 l s (1 - s), l^2 s^2)` over the common factor
+    /// `((1 - s) + l s)^2`, which cancels, and in `s` the weights are `(w0, l w1, l^2
+    /// w2)`. With `l = sqrt(w0 / w2)` the end weights are equal: the span in `s` is in
+    /// standard form, the quadratic's root is its parameter, and `u = l s / ((1 - s) + l
+    /// s)` is the span's own. Equal end weights give `l = 1` and `u = s` exactly
+    /// (`(1 - s) + s` rounds to 1 for `s` in `[0, 1]`). On arcs 3e-5 to 1.2e-4 long
+    /// split off a sphere's crossing circles (a box's corner cut off by a ball), `s` put
+    /// the point up to 1.4e-6 off, and the point inversion that refines it stopped
+    /// 3.6e-10 off, beyond the check's conversion test (Ellipse test 1, 1e-10); `u` puts
+    /// it within 3e-18.
     ///
     /// # Errors
     ///
     /// `SM_ERR` when the angle is outside the span, the quadratic has no real root or
-    /// no root in `[0, 1]`.
+    /// no root in `[0, 1]`; `InvalidInput` when an end weight is not positive and finite
+    /// (not an arc).
     pub fn angle_param_to_nurb_param(
         start_nurb: f64,
         end_nurb: f64,
         start_angle_deg: f64,
         end_angle_deg: f64,
         angle_deg: f64,
+        end_weights: (f64, f64),
     ) -> Result<f64> {
         // locals
         let theta = (end_angle_deg - start_angle_deg) / 2.0 * PI / 180.0;
@@ -529,12 +606,27 @@ impl PolarConversion {
             max2(start_angle_deg, end_angle_deg),
         );
         let inside = ivl.contains_value(angle_deg, 0.0); // Note, don't check 'periodic'. [B90]
+        let unclamped = angle_deg;
         let angle_deg = ivl.clamp_value(angle_deg);
 
         if !inside {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_ANGLE,
-                "the angle is outside the arc",
+                CurveFailure::AngleOutsideArc {
+                    angle_deg: unclamped,
+                    start_deg: start_angle_deg,
+                    end_deg: end_angle_deg,
+                },
+            ));
+        }
+
+        // take the standard form's T to the span's own weights (see above)
+        let (w0, w2) = end_weights;
+        let lambda = (w0 / w2).sqrt();
+        if !(w0 > 0.0 && w2 > 0.0 && lambda.is_normal()) {
+            return Err(SolidError::invalid_input(
+                OP_ANGLE,
+                "the span's end weights are not positive and finite",
             ));
         }
 
@@ -549,9 +641,9 @@ impl PolarConversion {
         let angle_rad = (angle_deg - start_angle_deg) * PI / 180.0;
 
         // get coefficients of quadratic equation
-        let cos_angle = angle_rad.cos();
-        let cos_theta = theta.cos();
-        let a = 2.0 * cos_angle * (1.0 - cos_theta) - 1.0 + 2.0 * cos_theta - (2.0 * theta).cos();
+        let cos_angle = det::cos(angle_rad);
+        let cos_theta = det::cos(theta);
+        let a = 2.0 * cos_angle * (1.0 - cos_theta) - 1.0 + 2.0 * cos_theta - det::cos(2.0 * theta);
         let b = 2.0 * cos_angle * (-1.0 + cos_theta) + 2.0 - 2.0 * cos_theta;
         let c = cos_angle - 1.0;
 
@@ -560,9 +652,9 @@ impl PolarConversion {
 
         // check determinate for error condition
         if d < 0.0 {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_ANGLE,
-                "the quadratic has no real root",
+                CurveFailure::AngleHasNoNurbParameter { angle_deg },
             ));
         }
 
@@ -574,12 +666,14 @@ impl PolarConversion {
             t = (-b - d) / (2.0 * a);
 
             if !(0.0..=1.0).contains(&t) {
-                return Err(SolidError::curve_failed(
+                return Err(SolidError::curve(
                     OP_ANGLE,
-                    "neither root is in [0, 1]",
+                    CurveFailure::AngleHasNoNurbParameter { angle_deg },
                 ));
             }
         }
+
+        let t = lambda * t / ((1.0 - t) + lambda * t);
 
         // scale normalized T to Nurb interval
         Ok((end_nurb - start_nurb) * t + start_nurb)
@@ -625,13 +719,10 @@ impl PolarConversion {
         zone_tol: f64,
     ) -> Result<Option<f64>> {
         let mut written = None;
-        match self.convert_to_nurbs_parameter_into(
-            k,
-            curve,
-            polar_param_deg,
-            zone_tol,
-            &mut written,
-        ) {
+        let result =
+            self.convert_to_nurbs_parameter_into(k, curve, polar_param_deg, zone_tol, &mut written);
+        charge_query(k, Some(0), OP_TO_NURBS)?;
+        match result {
             Ok((t, _)) => Ok(Some(t)),
             Err(e) if e.is_unported_or_cancelled() => Err(e),
             Err(_) => Ok(written),
@@ -648,6 +739,7 @@ impl PolarConversion {
         _zone_tol: f64,
         written: &mut Option<f64>,
     ) -> Result<(f64, bool)> {
+        charge_query(k, Some(64), OP_TO_NURBS)?;
         if !self.has_curve {
             return Err(SolidError::InvalidInput {
                 operation: OP_TO_NURBS,
@@ -705,6 +797,7 @@ impl PolarConversion {
             } else {
                 // for every arc interval
                 for ii in 1..self.angles.len() {
+                    charge_query(k, Some(1), OP_TO_NURBS)?;
                     let angle = table(&self.angles, ii, OP_TO_NURBS)?;
 
                     // check interval other bound
@@ -716,13 +809,16 @@ impl PolarConversion {
 
                     // check interval interior
                     if (!inside_out && polar_deg <= angle) || (inside_out && polar_deg >= angle) {
-                        // Try cheap exact conversion when possible
+                        // Try cheap exact conversion when possible (the span's control
+                        // points are 2 ii - 2 to 2 ii, the knots inside being double)
+                        charge_query(k, Some(32), OP_TO_NURBS)?;
                         nurbs_guess = Self::angle_param_to_nurb_param(
                             table(&self.natural_knots, ii - 1, OP_TO_NURBS)?,
                             table(&self.natural_knots, ii, OP_TO_NURBS)?,
                             table(&self.angles, ii - 1, OP_TO_NURBS)?,
                             angle,
                             polar_deg,
+                            (span_weight(curve, ii * 2 - 2)?, span_weight(curve, ii * 2)?),
                         )?;
                         *written = Some(nurbs_guess);
                         break;
@@ -733,7 +829,9 @@ impl PolarConversion {
 
         // for tolerance purposes - always refine the current guess with a NewtonRaphson
         // solution: get Target 3DPoint and see if current guess is good enough
+        charge_query(k, Some(48 + 16), OP_TO_NURBS)?;
         let step_pnt = curve.step_point(polar_deg);
+        curve.base.charge_query_point(k, OP_TO_NURBS)?;
         let nurb_pnt = curve.base.evaluate_point(nurbs_guess)?;
         let dist = (nurb_pnt - step_pnt).length();
 
@@ -749,14 +847,31 @@ impl PolarConversion {
                 nurbs_guess,
                 step_pnt,
             )?;
-            if !found {
-                return Err(SolidError::curve_failed(
+            if !found && !step_ivl.contains_value(polar_deg, angle_tol) {
+                // the caller's angle off the arc (the tables, which clamp it, are not set
+                // up): its point is on the full ellipse, not on the bounded NURB
+                return Err(SolidError::curve(
                     OP_TO_NURBS,
-                    "no NURBS parameter was found for the step point",
+                    CurveFailure::AngleOutsideArc {
+                        angle_deg: polar_deg,
+                        start_deg: step_ivl.min(),
+                        end_deg: step_ivl.max(),
+                    },
+                ));
+            }
+            if !found {
+                return Err(SolidError::curve(
+                    OP_TO_NURBS,
+                    CurveFailure::Defect {
+                        why: "the point inversion found no NURB parameter for a point the \
+                              ellipse's own analytic form puts on it, started from the \
+                              conversion's guess within the same curve",
+                    },
                 ));
             }
             param
         };
+        charge_query(k, Some(0), OP_TO_NURBS)?;
         *written = Some(nurbs_param);
         Ok((nurbs_param, true))
     }
@@ -945,6 +1060,7 @@ impl Ellipse {
         if let Some(nurb) = opts.nurb {
             // copy and save the gw_CURVE
             let stat = e.set_from_gw_nurb(k, nurb.gw_nurb());
+            charge_query(k, Some(0), OP_SET_UP)?;
 
             // If problems there, call MakeNurb().
             if stat.is_ok() && e.polar.is_polar_conversion_possible() {
@@ -954,9 +1070,11 @@ impl Ellipse {
 
         if call_make_nurb {
             ignore_status(e.make_nurb(k))?;
+            charge_query(k, Some(0), OP_SET_UP)?;
         }
 
         // set form factor
+        charge_query(k, Some(0), OP_SET_UP)?;
         e.base.form = BSplineCurveForm::EllipticArc;
         Ok(e)
     }
@@ -968,13 +1086,16 @@ impl Ellipse {
         k: &Kernel,
         gw_nurb: Option<&crate::nurbs::crv_basic::Curve>,
     ) -> Result<()> {
+        charge_compact_source(k, gw_nurb, OP_SET_UP)?;
         self.base.set_from_gw_nurb(gw_nurb)?;
         self.notify_post_edit(k)
     }
 
     /// `Notify(SM_NO_POST_EDIT, ..)`: recompute the polar converter (status ignored).
     pub(crate) fn notify_post_edit(&mut self, k: &Kernel) -> Result<()> {
-        ignore_status(self.set_up_polar_conversion(k))
+        let result = ignore_status(self.set_up_polar_conversion(k));
+        charge_query(k, Some(0), OP_SET_UP)?;
+        result
     }
 
     // ---- access -----------------------------------------------------------------------
@@ -1212,9 +1333,8 @@ impl Ellipse {
     ///
     /// # Errors
     ///
-    /// `SM_ERR` without a NURB, when the end knots are not triple or the tables come
-    /// out inconsistent; the errors of the evaluations (the STEP domain may already
-    /// be changed, as upstream).
+    /// `SM_ERR` without a NURB or when the end knots are not triple; the errors of the
+    /// evaluations (the STEP domain may already be changed, as upstream).
     pub fn set_up_polar_conversion(&mut self, k: &Kernel) -> Result<()> {
         let mut pc = core::mem::take(&mut self.polar);
         let r = set_up_polar_conversion(&mut pc, self, k);
@@ -1247,9 +1367,12 @@ impl Ellipse {
     /// `SM_ERR` for more than 3 derivatives.
     pub fn evaluate_step(&self, step_param: f64, num_derivs: usize) -> Result<Vec<Vec3>> {
         if num_derivs > 3 {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_EVAL_STEP,
-                "more than 3 derivatives were asked",
+                CurveFailure::TooManyDerivatives {
+                    asked: num_derivs,
+                    most: 3,
+                },
             ));
         }
         Ok(self.eval_step(step_param, num_derivs))
@@ -1283,8 +1406,8 @@ impl Ellipse {
 
         // get input in radians
         let angle_rad = t * PI / 180.0;
-        let cos_u = angle_rad.cos();
-        let sin_u = angle_rad.sin();
+        let cos_u = det::cos(angle_rad);
+        let sin_u = det::sin(angle_rad);
         let o = self.position.origin();
         let x = self.position.x_axis();
         let y = self.position.y_axis();
@@ -1434,7 +1557,7 @@ impl Ellipse {
         // get dAngleParam in radians [-Pi, +Pi]
         let mut angle_param = 0.0;
         if self.radius_y != 0.0 {
-            angle_param = (self.radius_x / self.radius_y * dy).atan2(dx);
+            angle_param = det::atan2(self.radius_x / self.radius_y * dy, dx);
         }
 
         // convert to degrees, in [ 0, 360 ) strictly positive result [B630]
@@ -1463,8 +1586,8 @@ impl Ellipse {
 
         // Calculate end point on Ellipse
         let angle_rad = self.anal_domain.max() * PI / 180.0;
-        let cos_u = angle_rad.cos();
-        let sin_u = angle_rad.sin();
+        let cos_u = det::cos(angle_rad);
+        let sin_u = det::sin(angle_rad);
         let end = self.position.origin()
             + self.radius_x * cos_u * self.position.x_axis()
             + self.radius_y * sin_u * self.position.y_axis();
@@ -1576,33 +1699,41 @@ impl Ellipse {
     ) -> Result<Vec<Solution<O>>> {
         // init outputs
         let mut solutions = Vec::new();
+        let mut solution_capacity = 0;
 
         // no work - no polar conversion
         if !self.polar.is_polar_conversion_possible() {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_DROP,
-                "the polar conversion is not possible",
+                CurveFailure::FastDropUnavailable {
+                    reason: FastDropBlock::NoPolarConversion,
+                },
             ));
         }
 
         // no work - not a circle or circular arc
         if !self.is_circle() {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_DROP,
-                "the ellipse is not a circle",
+                CurveFailure::FastDropUnavailable {
+                    reason: FastDropBlock::NotACircle,
+                },
             ));
         }
 
         // no work - operation not minimize or intersect
         if operation != SolverOperation::Minimize && operation != SolverOperation::Intersect {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_DROP,
-                "the operation is neither minimize nor intersect",
+                CurveFailure::FastDropUnavailable {
+                    reason: FastDropBlock::Operation,
+                },
             ));
         }
 
         // get angle of TestPoint in ellipse coordinate system as a side effect of
         // rotating TestPoint about ellipse's Z-Axis to the X/Z Plane
+        charge_query(k, Some(40 + 16), OP_DROP)?;
         let sp = self.transform_point_to_start_plane(test_point, tol, false)?;
         let mut num_angles = sp.num_angles;
         let mut angles_deg = [
@@ -1634,6 +1765,7 @@ impl Ellipse {
         }
 
         // initialize solution object
+        charge_query(k, Some(512 + 64), OP_DROP)?;
         let mut sol = Solution::new();
         sol.solution_type = SolutionType::SingleValue;
         sol.num_objects = 1;
@@ -1649,6 +1781,7 @@ impl Ellipse {
 
         // For every angle, convert the angle to curve parameter and set up the Solutions.
         for (angle, dist) in angles_deg.iter().zip(dists.iter_mut()).take(num_angles) {
+            charge_query(k, Some(16), OP_DROP)?;
             // clamp angle to full curve analytic extent - so convert angle will work
             let clamped_angle = if num_angles == 1 {
                 self.anal_domain
@@ -1667,6 +1800,7 @@ impl Ellipse {
 
             // when the conversion is not exact
             if !exact {
+                charge_query(k, Some(48 + 16), OP_DROP)?;
                 let pnt = self.step_point(clamped_angle);
 
                 // refine parameter value with NewtonRaphson iteration
@@ -1678,6 +1812,7 @@ impl Ellipse {
 
             // reclamp point and get 3DPoint
             t = interval.clamp_value(t);
+            self.base.charge_query_point(k, OP_DROP)?;
             let pnt = self.base.evaluate_point(t)?;
 
             // get testPoint/ProjectedPoint gap
@@ -1694,11 +1829,20 @@ impl Ellipse {
             // save the solution
             sol.start.solution_value = *dist;
             sol.start.parameters[0] = t;
+            curve_base::proof_vec_capacity(
+                k.context.proof_work(),
+                &mut solutions,
+                &mut solution_capacity,
+                1,
+                512,
+                OP_DROP,
+            )?;
             solutions.push(sol);
         }
 
         // Chose the value to use when only one solution is requested
         if requested == SolutionRequested::Single && solutions.len() > 1 {
+            charge_query(k, Some(512 + 8), OP_DROP)?;
             // Note: if the two values are equal, use the first.
             if dists[1] < dists[0] {
                 solutions.remove(0);
@@ -1706,6 +1850,7 @@ impl Ellipse {
                 solutions.truncate(1);
             }
         }
+        charge_query(k, Some(0), OP_DROP)?;
         Ok(solutions)
     }
 
@@ -1831,11 +1976,20 @@ impl Ellipse {
             let (line_pnt, line_vec) =
                 match intersect_two_planes(this_center, this_normal, other_center, other_normal)? {
                     PlanesIntersection::Line { point, direction } => (point, direction),
+                    // Unreachable: here the sine of the planes' angle is at least that of
+                    // 10 degrees (`nearly_parallel` returned above), and the planes'
+                    // intersection calls them parallel only below `SM_EFF_ZERO`. Planes that do
+                    // not cross take the nearly parallel exit. Kept an error, so no path
+                    // returns an empty answer as if it were checked.
                     PlanesIntersection::Parallel { .. } => {
-                        return Err(SolidError::curve_failed(
+                        return Err(SolidError::curve(
                             "curve::ellipse::p2::Ellipse::intersect_with_ellipse",
-                            "the ellipses' planes are parallel",
-                        ))
+                            CurveFailure::Defect {
+                                why: "the planes' intersection called the ellipses' planes \
+                                      parallel after the nearly parallel exit, which takes \
+                                      every pair whose angle is below 10 degrees",
+                            },
+                        ));
                     }
                 };
 
@@ -2100,9 +2254,11 @@ impl Ellipse {
             let solutions2: Vec<Solution<O>> =
                 match line_global_point_solve(line, other_interval, *ip, tol * 10.0) {
                     Ok(s) => s,
-                    Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => {
-                        return Err(e)
-                    }
+                    Err(
+                        e @ (SolidError::Unported { .. }
+                        | SolidError::Cancelled { .. }
+                        | SolidError::OutOfFuel { .. }),
+                    ) => return Err(e),
                     Err(_) => return Ok(out),
                 };
 
@@ -2113,9 +2269,11 @@ impl Ellipse {
             let solutions1: Vec<Solution<O>> =
                 match ellipse_global_point_solve(k, self, interval, *ip, tol * 10.0) {
                     Ok(s) => s,
-                    Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => {
-                        return Err(e)
-                    }
+                    Err(
+                        e @ (SolidError::Unported { .. }
+                        | SolidError::Cancelled { .. }
+                        | SolidError::OutOfFuel { .. }),
+                    ) => return Err(e),
                     Err(_) => return Ok(out),
                 };
 
@@ -2174,6 +2332,110 @@ impl Ellipse {
 
         out.needs_more_intersections = false;
         Ok(out)
+    }
+
+    /// Not upstream (#18828): the touch of `line` with this ellipse (no circle) that two
+    /// point solutions of the general curve/curve intersector, `flanks` (`[ellipse
+    /// parameter, line parameter]` each), stand for, as `[ellipse parameter, line
+    /// parameter, distance]`.
+    ///
+    /// The general intersector meets a line tangent to an ellipse at a double root, where
+    /// its local solves stop on either side of the touch, as far out as the curves stay
+    /// within its zero of each other (2.4e-5 to 2.7e-5 from the touch on an ellipse of
+    /// in-plane radius of curvature 11), so the touch comes back as two points on its
+    /// flanks. Two such points are one touch when the line lies in the ellipse's plane (to
+    /// `SM_EFF_ZERO_SQRT`) and touches the ellipse by the circle's contact rule
+    /// ([`line_coplanar_ellipse_touch`] with `contact_tol`): then the line stays outside
+    /// the ellipse, or enters it by no more than the contact tolerance, which the contact
+    /// rule reads as one touch, as it does for a circle; either way the two points are not
+    /// two crossings to keep. The touch is the support point's drop onto the line, dropped onto
+    /// both curves as [`Ellipse::intersect_with_line`] drops its candidates; it must lie
+    /// between the two flank points on both curves (or at one of them) and within `tol` of
+    /// both (the scaled zero added). `None` when any of that fails, for a circle (which
+    /// the analytic intersector already decides), or for a line out of the plane. `None`
+    /// too when the touch rule or a point solve fails: the two points were a valid answer
+    /// before this was asked, so they stand, as [`Ellipse::intersect_with_line`] keeps
+    /// what it has when a point solve fails.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations; an unported path or a cancellation of a point solve.
+    pub(crate) fn touch_between_line_flanks(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        line: &Line,
+        line_interval: &Extent1d,
+        tol: f64,
+        contact_tol: f64,
+        flanks: [[f64; 2]; 2],
+    ) -> Result<Option<[f64; 3]>> {
+        if self.is_circle() {
+            return Ok(None);
+        }
+        let normal = self.position.z_axis();
+        let start = line.line_point();
+        let line_vec = line.line_vector() * line.line_scale();
+        let length = line_vec.length();
+        if length <= EFF_ZERO * (1.0 + start.max_dimension()) {
+            return Ok(None);
+        }
+        if normal.dot(line_vec).abs() > EFF_ZERO_SQRT * length {
+            return Ok(None);
+        }
+        // (a line too short against the radii to have a direction certifies nothing)
+        let Ok(Some(t)) = line_coplanar_ellipse_touch(
+            start,
+            line_vec,
+            self.position.origin(),
+            self.position.x_axis(),
+            self.position.y_axis(),
+            [self.x_radius(), self.y_radius()],
+            contact_tol,
+        ) else {
+            return Ok(None);
+        };
+        let candidate =
+            point_project_to_plane(start, self.position.origin(), normal) + t * line_vec;
+        let between = |v: f64, a: f64, b: f64| min2(a, b) <= v && v <= max2(a, b);
+        let on_line: Vec<Solution<()>> =
+            match line_global_point_solve(line, line_interval, candidate, tol * 10.0) {
+                Ok(s) => s,
+                Err(
+                    e @ (SolidError::Unported { .. }
+                    | SolidError::Cancelled { .. }
+                    | SolidError::OutOfFuel { .. }),
+                ) => return Err(e),
+                Err(_) => return Ok(None),
+            };
+        let on_ellipse: Vec<Solution<()>> =
+            match ellipse_global_point_solve(k, self, interval, candidate, tol * 10.0) {
+                Ok(s) => s,
+                Err(
+                    e @ (SolidError::Unported { .. }
+                    | SolidError::Cancelled { .. }
+                    | SolidError::OutOfFuel { .. }),
+                ) => return Err(e),
+                Err(_) => return Ok(None),
+            };
+        let mut best: Option<[f64; 3]> = None;
+        for s1 in &on_ellipse {
+            for s2 in &on_line {
+                let (u, w) = (s1.start.parameters[0], s2.start.parameters[0]);
+                if !(between(u, flanks[0][0], flanks[1][0])
+                    && between(w, flanks[0][1], flanks[1][1]))
+                {
+                    continue;
+                }
+                let p1 = self.base.evaluate_point(u)?;
+                let dist = p1.distance(line.evaluate_point(w));
+                let scaled_zero = EFF_ZERO * (1.0 + p1.max_dimension());
+                if dist <= tol + scaled_zero && best.is_none_or(|b| dist < b[2]) {
+                    best = Some([u, w, dist]);
+                }
+            }
+        }
+        Ok(best)
     }
 
     /// Where a line in this circle's plane that overlaps it by less than the contact
@@ -2275,10 +2537,16 @@ impl Ellipse {
         // check input and get scaling value - only allow uniform scaling
         let mut d_scale = 1.0;
         if let Some(s) = scale {
-            if !are_same(s.x, s.y) || !are_same(s.x, s.z) || s.x.abs() < EFF_ZERO {
-                return Err(SolidError::curve_failed(
+            if !are_same(s.x, s.y) || !are_same(s.x, s.z) {
+                return Err(SolidError::curve(
                     OP_TRANSFORM,
-                    "the scale is not uniform",
+                    CurveFailure::NonUniformScale { scale: s },
+                ));
+            }
+            if s.x.abs() < EFF_ZERO {
+                return Err(SolidError::curve(
+                    OP_TRANSFORM,
+                    CurveFailure::ZeroScale { scale: s.x },
                 ));
             }
             d_scale = s.x;
@@ -2292,8 +2560,10 @@ impl Ellipse {
                 self.position.x_axis(),
                 self.position.y_axis(),
             )
-            .map_err(|_| {
-                SolidError::curve_failed(OP_TRANSFORM, "the placement could not be set")
+            .map_err(|e| {
+                Failure::new(OP_TRANSFORM, CurveFailure::PlacementNotSet)
+                    .caused_by(e)
+                    .into_error()
             })?;
 
         // apply rotation to scaled placement
@@ -2308,12 +2578,60 @@ impl Ellipse {
 
         // apply transformation to underlying Nurb, which notifies the polar converter
         if self.base.nurb.is_some() {
-            self.base.transform(rotate_n_move, scale).map_err(|_| {
-                SolidError::curve_failed(OP_TRANSFORM, "the NURB could not be transformed")
+            self.base.transform(rotate_n_move, scale).map_err(|e| {
+                Failure::new(OP_TRANSFORM, CurveFailure::NurbNotTransformed)
+                    .caused_by(e)
+                    .into_error()
             })?;
             self.notify_post_edit(k)?;
         }
         Ok(())
+    }
+
+    /// A copy mirrored about the XY plane of `mirror_plane`, still an ellipse (a circle
+    /// stays a circle): its origin, X axis and Y axis mirrored, its radii, angular domain
+    /// and `inside_out` as they were, an existing NURB mirrored with it, a missing one
+    /// made from the mirrored placement (so the copy can be evaluated). The mirrored axes
+    /// are a right-handed placement whose normal `X × Y` is the reverse of the mirrored
+    /// normal, so each angle (and each NURB parameter) is the mirror of the same point and
+    /// the edge intervals stay valid. Not upstream (WR-21139, after WR-784 for lines):
+    /// `SmBSplineCurve::CreateMirrorCurve`, which an ellipse inherits, gives the plain
+    /// rational B-spline of the ellipse's NURB.
+    ///
+    /// # Errors
+    ///
+    /// [`CurveFailure::Defect`] (`SM_ERR`) when the mirrored placement cannot be set; those of
+    /// [`Ellipse::copy`], [`BSplineCurve::create_mirror_curve`] and [`Ellipse::make_nurb`].
+    pub fn create_mirror_curve(&self, k: &Kernel, mirror_plane: &Axis2Placement) -> Result<Self> {
+        let mut ellipse = self.copy(k)?;
+        let mut position = Axis2Placement::IDENTITY;
+        position
+            .set_canonical(
+                mirror_plane.mirror_point(self.position.origin()),
+                mirror_plane.mirror_vector(self.position.x_axis()),
+                mirror_plane.mirror_vector(self.position.y_axis()),
+            )
+            .map_err(|e| {
+                Failure::new(
+                    OP_MIRROR,
+                    CurveFailure::Defect {
+                        why: "the mirror of the ellipse's placement was refused as a placement, \
+                              though a reflection keeps its axes unit and perpendicular",
+                    },
+                )
+                .caused_by(e)
+                .into_error()
+            })?;
+        ellipse.position = position;
+        if self.base.nurb.is_some() {
+            ellipse.base = self.base.create_mirror_curve(mirror_plane)?;
+            ellipse.notify_post_edit(k)?;
+        } else {
+            // the B-spline mirror made the NURB first, so its result could be evaluated:
+            // keep that, from the mirrored placement
+            ellipse.make_nurb(k)?;
+        }
+        Ok(ellipse)
     }
 }
 
@@ -2326,6 +2644,7 @@ pub(crate) fn set_up_polar_conversion(
     e: &mut Ellipse,
     k: &Kernel,
 ) -> Result<()> {
+    charge_query(k, Some(64), OP_SET_UP)?;
     // init state
     pc.possible = false;
 
@@ -2336,19 +2655,28 @@ pub(crate) fn set_up_polar_conversion(
 
     // get curve knots (a NURB-less ellipse would make its NURB here, re-entering)
     if e.base.nurb.is_none() {
-        return Err(SolidError::curve_failed(
+        return Err(SolidError::curve(
             OP_SET_UP,
-            "the ellipse has no NURB",
+            CurveFailure::EllipseWithoutNurb,
         ));
+    }
+    if let Some(work) = k.context.proof_work() {
+        let count = e.base.nurb.as_ref().map_or(0, |n| n.knots().len());
+        // Two output Vec growth/copy envelopes and actual knot scans.
+        let cost = u64::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_mul(98))
+            .and_then(|n| n.checked_add(432));
+        crate::nurbs::crv_basic::charge_conic_work(Some(work), cost, OP_SET_UP)?;
     }
     let (knots, multiplicities) = e.base.knots(None)?;
     pc.natural_knots = knots;
 
     // no work - start/end knots are not full multiplicities
     if multiplicities.first().copied() != Some(3) || multiplicities.last().copied() != Some(3) {
-        return Err(SolidError::curve_failed(
+        return Err(SolidError::curve(
             OP_SET_UP,
-            "the end knots are not of full multiplicity",
+            CurveFailure::EndKnotsNotClamped,
         ));
     }
 
@@ -2356,6 +2684,7 @@ pub(crate) fn set_up_polar_conversion(
 
     // no work - internal knots not double - no conversion possible
     for m in multiplicities.iter().take(cnt.saturating_sub(1)).skip(1) {
+        charge_query(k, Some(1), OP_SET_UP)?;
         if *m != 2 {
             return Ok(());
         }
@@ -2371,6 +2700,7 @@ pub(crate) fn set_up_polar_conversion(
     let mut anal_ivl = e.step_interval();
 
     if anal_ivl.length() < 360.0 - EFF_ZERO {
+        charge_query(k, Some(64), OP_SET_UP)?;
         let idx = if inside_out { cnt.saturating_sub(1) } else { 0 };
         let lowest_angle_param = table(&pc.natural_knots, idx, OP_SET_UP)?;
         let idx = if inside_out { 0 } else { cnt.saturating_sub(1) };
@@ -2380,98 +2710,126 @@ pub(crate) fn set_up_polar_conversion(
         // won't bump into the limits.
         e.set_step_interval(Extent1d::from_min_max(0.0, 360.0));
 
-        // Get Polar angle about ZAxis from XAxis in degrees.
-        let pnt1 = e.base.evaluate_point(lowest_angle_param)?;
-        let pnt2 = e.base.evaluate_point(highest_angle_param)?;
+        let adjusted = (|| -> Result<Extent1d> {
+            // Get Polar angle about ZAxis from XAxis in degrees.
+            e.base.charge_query_point(k, OP_SET_UP)?;
+            let pnt1 = e.base.evaluate_point(lowest_angle_param)?;
+            e.base.charge_query_point(k, OP_SET_UP)?;
+            let pnt2 = e.base.evaluate_point(highest_angle_param)?;
 
-        // WR-719 (the fork's cbeb14b): STEPInversion() on the full
-        // circle set above takes a point at its seam's end (360, to its zone tolerance /
-        // 100 and 1e-4 deg) as the seam's start (0): right for a closed curve, whose end
-        // is its start, but an open arc ending that near the seam (an ellipse trimmed
-        // 1.2e-6 deg short of 360) had its end angle made 360, its analytic domain then
-        // disagreeing with its NURB by the gap. An open arc's ends are their own polar
-        // angles, as STEPInversion() computes them before that rule.
-        let (mut lowest_deg, mut highest_deg);
-        if is_closed_base(k, &e.base, &e.base.natural_interval(), 0.0)? {
-            lowest_deg = e.step_inversion(k, pnt1, false, 0.0).0;
-            highest_deg = e.step_inversion(k, pnt2, false, 0.0).0;
-        } else {
-            let own_angle = |pnt: Point3| {
-                let vec = pnt - e.position.origin();
-                let mut angle = (e.radius_x / e.radius_y * vec.dot(e.position.y_axis()))
-                    .atan2(vec.dot(e.position.x_axis()));
-                if angle < 0.0 {
-                    angle += TWO_PI;
-                }
-                rad_to_deg(angle)
+            // WR-719 (the fork's cbeb14b): STEPInversion() on the full
+            // circle set above takes a point at its seam's end (360, to its zone tolerance /
+            // 100 and 1e-4 deg) as the seam's start (0): right for a closed curve, whose end
+            // is its start, but an open arc ending that near the seam (an ellipse trimmed
+            // 1.2e-6 deg short of 360) had its end angle made 360, its analytic domain then
+            // disagreeing with its NURB by the gap. An open arc's ends are their own polar
+            // angles, as STEPInversion() computes them before that rule.
+            let (mut lowest_deg, mut highest_deg);
+            if is_closed_base(k, &e.base, &e.base.natural_interval(), 0.0)? {
+                charge_query(k, Some(32), OP_SET_UP)?;
+                lowest_deg = e.step_inversion(k, pnt1, false, 0.0).0;
+                charge_query(k, Some(32), OP_SET_UP)?;
+                highest_deg = e.step_inversion(k, pnt2, false, 0.0).0;
+            } else {
+                let own_angle = |pnt: Point3| {
+                    let vec = pnt - e.position.origin();
+                    let mut angle = det::atan2(
+                        e.radius_x / e.radius_y * vec.dot(e.position.y_axis()),
+                        vec.dot(e.position.x_axis()),
+                    );
+                    if angle < 0.0 {
+                        angle += TWO_PI;
+                    }
+                    rad_to_deg(angle)
+                };
+                lowest_deg = own_angle(pnt1);
+                highest_deg = own_angle(pnt2);
+            }
+
+            // STEPInversion will snap dHighestDeg to Min param according to tolerance.
+            // Only account for noise here. [B630]
+            if highest_deg <= lowest_deg + EFF_ZERO {
+                highest_deg += 360.0; // closed curve.
+            }
+
+            // Move to period of greatest overlap with input sAnalIvl.
+            let input_mid = anal_ivl.mid();
+            let mut this_mid = (lowest_deg + highest_deg) / 2.0;
+
+            // Upstream loops without a bound; a shift that no longer changes the midpoint
+            // (beyond about 2^61 degrees) would never end.
+            let stuck = || SolidError::NotConverged {
+                operation: OP_SET_UP,
+                iterations: u32::try_from(MAX_PERIOD_SHIFTS).unwrap_or(u32::MAX),
             };
-            lowest_deg = own_angle(pnt1);
-            highest_deg = own_angle(pnt2);
-        }
-
-        // STEPInversion will snap dHighestDeg to Min param according to tolerance.
-        // Only account for noise here. [B630]
-        if highest_deg <= lowest_deg + EFF_ZERO {
-            highest_deg += 360.0; // closed curve.
-        }
-
-        // Move to period of greatest overlap with input sAnalIvl.
-        let input_mid = anal_ivl.mid();
-        let mut this_mid = (lowest_deg + highest_deg) / 2.0;
-
-        // Upstream loops without a bound; a shift that no longer changes the midpoint
-        // (beyond about 2^61 degrees) would never end.
-        let stuck = || SolidError::NotConverged {
-            operation: OP_SET_UP,
-            iterations: u32::try_from(MAX_PERIOD_SHIFTS).unwrap_or(u32::MAX),
-        };
-        let mut shifts = 0usize;
-        while this_mid > input_mid + 180.0 + EFF_ZERO {
-            let next_mid = this_mid - 360.0;
-            shifts += 1;
-            if next_mid == this_mid || shifts > MAX_PERIOD_SHIFTS {
-                e.set_step_interval(anal_ivl);
-                return Err(stuck());
+            let mut shifts = 0usize;
+            while this_mid > input_mid + 180.0 + EFF_ZERO {
+                charge_query(k, Some(8), OP_SET_UP)?;
+                let next_mid = this_mid - 360.0;
+                shifts += 1;
+                if next_mid == this_mid || shifts > MAX_PERIOD_SHIFTS {
+                    return Err(stuck());
+                }
+                lowest_deg -= 360.0;
+                highest_deg -= 360.0;
+                this_mid = next_mid;
             }
-            lowest_deg -= 360.0;
-            highest_deg -= 360.0;
-            this_mid = next_mid;
-        }
-        while this_mid < input_mid - 180.0 - EFF_ZERO {
-            let next_mid = this_mid + 360.0;
-            shifts += 1;
-            if next_mid == this_mid || shifts > MAX_PERIOD_SHIFTS {
-                e.set_step_interval(anal_ivl);
-                return Err(stuck());
+            while this_mid < input_mid - 180.0 - EFF_ZERO {
+                charge_query(k, Some(8), OP_SET_UP)?;
+                let next_mid = this_mid + 360.0;
+                shifts += 1;
+                if next_mid == this_mid || shifts > MAX_PERIOD_SHIFTS {
+                    return Err(stuck());
+                }
+                lowest_deg += 360.0;
+                highest_deg += 360.0;
+                this_mid = next_mid;
             }
-            lowest_deg += 360.0;
-            highest_deg += 360.0;
-            this_mid = next_mid;
-        }
 
-        // watch out for tolerance creep
-        let low_change_deg = lowest_deg - anal_ivl.min();
-        if low_change_deg < EFF_ZERO * 1000.0 && low_change_deg > -EFF_ZERO * 1000.0 {
-            lowest_deg = anal_ivl.min();
-        }
+            // watch out for tolerance creep
+            let low_change_deg = lowest_deg - anal_ivl.min();
+            if low_change_deg < EFF_ZERO * 1000.0 && low_change_deg > -EFF_ZERO * 1000.0 {
+                lowest_deg = anal_ivl.min();
+            }
 
-        let high_change_deg = highest_deg - anal_ivl.max();
-        if high_change_deg < EFF_ZERO * 1000.00 && high_change_deg > -EFF_ZERO * 1000.0 {
-            highest_deg = anal_ivl.max();
-        }
+            let high_change_deg = highest_deg - anal_ivl.max();
+            if high_change_deg < EFF_ZERO * 1000.00 && high_change_deg > -EFF_ZERO * 1000.0 {
+                highest_deg = anal_ivl.max();
+            }
 
-        // (SetMinMax's status is ignored upstream)
-        let _ = anal_ivl.set_min_max(lowest_deg, highest_deg);
+            // (SetMinMax's status is ignored upstream)
+            let _ = anal_ivl.set_min_max(lowest_deg, highest_deg);
+            Ok(anal_ivl)
+        })();
+        match adjusted {
+            Ok(interval) => anal_ivl = interval,
+            Err(error) => {
+                e.set_step_interval(anal_ivl);
+                return Err(error);
+            }
+        }
         e.set_step_interval(anal_ivl);
     }
 
     // Tolerance is around 6 decimal places of accuracy (unused for an ellipse: the
     // placement and radius come from the curve).
     let nurb_ivl = e.base.natural_interval();
+    e.base.charge_query_point(k, OP_SET_UP)?;
     let _pnt1 = e.base.evaluate_point(nurb_ivl.min())?;
+    e.base.charge_query_point(k, OP_SET_UP)?;
     let _pnt2 = e.base.evaluate_point(nurb_ivl.evaluate(0.4567))?;
 
     // get curve control points and weights
+    if let Some(work) = k.context.proof_work() {
+        let count = e.base.nurb.as_ref().map_or(0, |n| n.cpts().len());
+        // Points24N +retained weights8N +nonrational shadow8N, headers72,
+        // and three actual map/initialization events per point.
+        let cost = u64::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_mul(43))
+            .and_then(|n| n.checked_add(72));
+        crate::nurbs::crv_basic::charge_conic_work(Some(work), cost, OP_SET_UP)?;
+    }
     let (control_polygon, weights) = e.base.control_polygon()?;
 
     // UPSTREAM QUIRK: for a non-rational NURB, SmBSplineCurve::GetControlPolygon sizes the
@@ -2487,15 +2845,36 @@ pub(crate) fn set_up_polar_conversion(
     // Clear cached array values
     pc.angles.clear();
     pc.exact_conversion.clear();
+    let mut angle_capacity = 0;
+    let mut exact_capacity = 0;
+    curve_base::proof_vec_capacity(
+        k.context.proof_work(),
+        &mut pc.angles,
+        &mut angle_capacity,
+        cnt,
+        8,
+        OP_SET_UP,
+    )?;
+    curve_base::proof_vec_capacity(
+        k.context.proof_work(),
+        &mut pc.exact_conversion,
+        &mut exact_capacity,
+        cnt.saturating_sub(1),
+        8,
+        OP_SET_UP,
+    )?;
 
     let angle_tol = EFF_ZERO_DEG;
 
     // for every span boundary
     for ii in 0..cnt {
+        charge_query(k, Some(16), OP_SET_UP)?;
+        e.base.charge_query_point(k, OP_SET_UP)?;
         // get Polar angle about ZAxis from XAxis in degrees watching out for periodicity
         let pnt2 = e
             .base
             .evaluate_point(table(&pc.natural_knots, ii, OP_SET_UP)?)?;
+        charge_query(k, Some(32), OP_SET_UP)?;
         let (mut angle_deg, _) = e.step_inversion(k, pnt2, false, 0.0);
 
         // when knots match up with Interval endPoints - use the sAnalIvl end value when appropriate
@@ -2550,19 +2929,14 @@ pub(crate) fn set_up_polar_conversion(
         let weight_a = table(&weights, ii * 2 - 2, OP_SET_UP)?;
         let weight_b = table(&weights, ii * 2 - 1, OP_SET_UP)?;
         let weight_c = table(&weights, ii * 2, OP_SET_UP)?;
-        let cos_half_ang = ((span_end_angle - span_start_angle) / 2.0 * PI / 180.0).cos();
+        let cos_half_ang = det::cos((span_end_angle - span_start_angle) / 2.0 * PI / 180.0);
         pc.exact_conversion
             .push(are_same(weight_a, weight_c) && are_same(weight_b / weight_c, cos_half_ang));
     }
 
-    // quit - something went wrong
-    if pc.angles.len() != pc.natural_knots.len() || pc.exact_conversion.len() + 1 != pc.angles.len()
-    {
-        return Err(SolidError::curve_failed(
-            OP_SET_UP,
-            "the angles do not match the knots",
-        ));
-    }
+    // (upstream's "something went wrong" check of the table sizes is gone: the loop above
+    // writes one angle per knot and, from the second knot on, one exactness flag per span,
+    // and the full-multiplicity check gives at least one knot)
 
     // Reset the curve's analytic interval to what we've calculated.
     anal_ivl.init();
@@ -2571,6 +2945,7 @@ pub(crate) fn set_up_polar_conversion(
     e.set_step_interval(anal_ivl);
 
     // all done - conversion tables are set up
+    charge_query(k, Some(16), OP_SET_UP)?;
     pc.possible = true;
     Ok(())
 }
@@ -2581,6 +2956,55 @@ fn crossings_merged_upstream(points: &[Point3], tol: f64) -> bool {
     match points {
         [a, b] => a.distance(*b) <= tol * 10.0,
         _ => false,
+    }
+}
+
+/// Not upstream: the content digest ([`crate::geom::content`]).
+impl crate::geom::content::Content for Ellipse {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            base,
+            position,
+            anal_domain,
+            radius_x,
+            radius_y,
+            polar,
+            inside_out,
+            circle,
+        } = self;
+        d.tag(0xE11);
+        base.content(d)?;
+        position.content(d)?;
+        anal_domain.content(d)?;
+        d.f64(*radius_x);
+        d.f64(*radius_y);
+        polar.content(d)?;
+        d.bool(*inside_out);
+        d.bool(*circle);
+        Some(())
+    }
+}
+
+/// Not upstream: the content digest ([`crate::geom::content`]).
+impl crate::geom::content::Content for PolarConversion {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            possible,
+            natural_knots,
+            angles,
+            exact_conversion,
+            has_curve,
+        } = self;
+        d.tag(0x9C);
+        d.bool(*possible);
+        d.f64s(natural_knots);
+        d.f64s(angles);
+        d.usize(exact_conversion.len());
+        for &x in exact_conversion {
+            d.bool(x);
+        }
+        d.bool(*has_curve);
+        Some(())
     }
 }
 
@@ -2608,6 +3032,34 @@ mod tests {
             &opts,
         )
         .expect("circle")
+    }
+
+    /// A circle of radius 2 at (1, 2, 3) mirrored in the plane x = 0, with its NURB and with
+    /// the NURB dropped: both copies are circles of radius 2 that evaluate, at each parameter,
+    /// to the mirror `(-x, y, z)` of the source's point (WR-21139). Without a NURB the copy
+    /// gets one from the mirrored placement, as the B-spline mirror made one before.
+    #[test]
+    fn a_mirrored_circle_evaluates_with_or_without_a_nurb() {
+        let k = kernel();
+        let plane = Axis2Placement::new(Vec3::ZERO, Vec3::Y, Vec3::Z);
+        let source = circle(&k, 0.0, 360.0, 2.0, false);
+        let mut bare = source.copy(&k).expect("copy");
+        bare.base_mut().nurb = None;
+        let d = source.base().natural_interval();
+        for mirrored in [
+            source.create_mirror_curve(&k, &plane).expect("mirror"),
+            bare.create_mirror_curve(&k, &plane)
+                .expect("mirror without a NURB"),
+        ] {
+            assert!(mirrored.is_circle() && (mirrored.radius() - 2.0).abs() < 1e-12);
+            for i in 0..=8 {
+                let t = d.evaluate(f64::from(i) / 8.0);
+                let p = source.base().evaluate_point(t).expect("source point");
+                let q = mirrored.base().evaluate_point(t).expect("mirrored point");
+                let want = Vec3::new(-p.x, p.y, p.z);
+                assert!((q - want).length() < 1e-12, "{q:?}, expected {want:?}");
+            }
+        }
     }
 
     #[test]
@@ -2823,7 +3275,7 @@ mod tests {
             &EllipseOptions::default(),
         )
         .expect("ellipse");
-        assert!(e
+        let err = e
             .drop_point_fast::<i64>(
                 &k,
                 &ivl,
@@ -2835,7 +3287,54 @@ mod tests {
                 SolutionRequested::All,
                 None,
             )
-            .is_err());
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.curve_failure(),
+                Some(CurveFailure::FastDropUnavailable {
+                    reason: FastDropBlock::NoPolarConversion | FastDropBlock::NotACircle
+                })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            crate::error::upstream_status(&err),
+            Some(crate::error::SM_ERR)
+        );
+        // a circle, but a solve that is neither a minimisation nor an intersection
+        let full = circle(&k, 0.0, 360.0, 1.0, false);
+        let err = full
+            .drop_point_fast::<i64>(
+                &k,
+                &ivl,
+                SolverOperation::Maximize,
+                p,
+                None,
+                1e-6,
+                None,
+                SolutionRequested::All,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.curve_failure(),
+            Some(&CurveFailure::FastDropUnavailable {
+                reason: FastDropBlock::Operation
+            })
+        );
+        // more derivatives than the analytic form gives
+        assert_eq!(
+            full.evaluate_step(0.0, 4).unwrap_err().curve_failure(),
+            Some(&CurveFailure::TooManyDerivatives { asked: 4, most: 3 })
+        );
+        // an empty ellipse has no NURB to set its polar conversion up from
+        let mut empty = Ellipse::empty(3);
+        let err = empty.set_up_polar_conversion(&k).unwrap_err();
+        assert_eq!(err.curve_failure(), Some(&CurveFailure::EllipseWithoutNurb));
+        assert_eq!(
+            crate::error::upstream_status(&err),
+            Some(crate::error::SM_ERR)
+        );
     }
 
     #[test]
@@ -2866,13 +3365,98 @@ mod tests {
 
     #[test]
     fn angle_param_conversion() {
-        let t = PolarConversion::angle_param_to_nurb_param(0.0, 1.0, 0.0, 90.0, 45.0).expect("t");
+        let t = PolarConversion::angle_param_to_nurb_param(0.0, 1.0, 0.0, 90.0, 45.0, (1.0, 1.0))
+            .expect("t");
         assert!((t - 0.5).abs() < 1e-12);
         assert_eq!(
-            PolarConversion::angle_param_to_nurb_param(0.0, 1.0, 0.0, 90.0, 0.0).expect("t"),
+            PolarConversion::angle_param_to_nurb_param(0.0, 1.0, 0.0, 90.0, 0.0, (1.0, 1.0))
+                .expect("t"),
             0.0
         );
-        assert!(PolarConversion::angle_param_to_nurb_param(0.0, 1.0, 0.0, 90.0, 120.0).is_err());
+        let err =
+            PolarConversion::angle_param_to_nurb_param(0.0, 1.0, 0.0, 90.0, 120.0, (1.0, 1.0))
+                .unwrap_err();
+        assert_eq!(
+            err.curve_failure(),
+            Some(&CurveFailure::AngleOutsideArc {
+                angle_deg: 120.0,
+                start_deg: 0.0,
+                end_deg: 90.0
+            })
+        );
+        assert_eq!(
+            crate::error::upstream_status(&err),
+            Some(crate::error::SM_ERR)
+        );
+    }
+
+    /// The left part of a quarter of the unit circle split at `f` by de Casteljau, in
+    /// homogeneous coordinates `(w x, w y, w)`: a span whose end weights differ
+    /// (`1` and `(1 - f)^2 + 2 f (1 - f) cos 45 + f^2`), as an arc split off a longer arc
+    /// away from its middle has them. The NURB parameter converted from a polar angle
+    /// must give the circle's point at that angle, `(cos a, sin a)`, to rounding: the
+    /// evaluation below is the span's Bernstein form, a handful of roundings of 1.
+    #[test]
+    fn angle_param_conversion_is_exact_on_a_span_with_unequal_end_weights() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = [[1.0, 0.0, 1.0], [c, c, c], [0.0, 1.0, 1.0]];
+        let lerp =
+            |a: [f64; 3], b: [f64; 3], t: f64| [0, 1, 2].map(|i| (1.0 - t) * a[i] + t * b[i]);
+        let f = 0.8;
+        let q1 = lerp(quarter[0], quarter[1], f);
+        let q2 = lerp(q1, lerp(quarter[1], quarter[2], f), f);
+        let span = [quarter[0], q1, q2];
+        let (w0, w2) = (span[0][2], span[2][2]);
+        assert!((w0 - w2).abs() > 0.09, "end weights {w0}, {w2}");
+        let end_deg = det::atan2(q2[1], q2[0]).to_degrees();
+        let point = |u: f64| {
+            let b = [(1.0 - u) * (1.0 - u), 2.0 * u * (1.0 - u), u * u];
+            let h = [0, 1, 2].map(|i| b[0] * span[0][i] + b[1] * span[1][i] + b[2] * span[2][i]);
+            (h[0] / h[2], h[1] / h[2])
+        };
+        let mut worst = 0.0_f64;
+        for i in 1..20 {
+            let angle_deg = end_deg * f64::from(i) / 20.0;
+            let u = PolarConversion::angle_param_to_nurb_param(
+                0.0,
+                1.0,
+                0.0,
+                end_deg,
+                angle_deg,
+                (w0, w2),
+            )
+            .expect("u");
+            let (x, y) = point(u);
+            let a = angle_deg.to_radians();
+            worst = worst.max(det::hypot(x - det::cos(a), y - det::sin(a)));
+        }
+        assert!(worst < 1e-14, "worst distance {worst}");
+    }
+
+    /// An end weight must be positive and finite even when the angle is at an end, which
+    /// otherwise answers that end before the weights are looked at. A non-arc span is refused
+    /// for every angle in it.
+    #[test]
+    fn angle_param_conversion_refuses_end_weights_that_are_not_an_arc() {
+        let bad = [
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (1.0, f64::NAN),
+            (1.0, 0.0),
+        ];
+        for weights in bad {
+            for angle_deg in [0.0, 45.0, 90.0] {
+                let got = PolarConversion::angle_param_to_nurb_param(
+                    0.0, 1.0, 0.0, 90.0, angle_deg, weights,
+                );
+                assert!(
+                    got.is_err(),
+                    "weights {weights:?} at {angle_deg} gave {got:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2932,9 +3516,28 @@ mod tests {
         let t = c.base().natural_interval().min();
         let q = c.base().evaluate_point(t).expect("q");
         assert!(p.distance(q) < 1e-9);
-        assert!(c
+        let err = c
             .transform(&k, &mv, Some(Vec3::new(1.0, 2.0, 1.0)))
-            .is_err());
+            .unwrap_err();
+        assert_eq!(
+            err.curve_failure(),
+            Some(&CurveFailure::NonUniformScale {
+                scale: Vec3::new(1.0, 2.0, 1.0)
+            })
+        );
+        assert_eq!(
+            crate::error::upstream_status(&err),
+            Some(crate::error::SM_ERR)
+        );
+        let err = c.transform(&k, &mv, Some(Vec3::ZERO)).unwrap_err();
+        assert_eq!(
+            err.curve_failure(),
+            Some(&CurveFailure::ZeroScale { scale: 0.0 })
+        );
+        assert_eq!(
+            crate::error::upstream_status(&err),
+            Some(crate::error::SM_ERR)
+        );
     }
 
     #[test]
@@ -2995,7 +3598,7 @@ mod tests {
         let x = c + Vec3::new(s, 10.0 - delta, 0.0);
         // an arc that starts on the line at the right crossing touches it at its start, not
         // at the chord's midpoint further along it
-        let theta = 90.0 - (s / 10.0).asin().to_degrees();
+        let theta = 90.0 - det::asin(s / 10.0).to_degrees();
         let arc = circle(&k, theta, 180.0, 10.0, false);
         let r = flat
             .intersect_with_ellipse::<i64>(
@@ -3014,7 +3617,11 @@ mod tests {
         };
         let p = arc.base().evaluate_point(sol.start.parameters[1]).unwrap();
         assert!(p.distance(x) < 1e-6, "arc: {p:?} vs {x:?}");
-        let d = Vec3::new(3_f64.to_radians().cos(), 0.0, 3_f64.to_radians().sin());
+        let d = Vec3::new(
+            det::cos(3_f64.to_radians()),
+            0.0,
+            det::sin(3_f64.to_radians()),
+        );
         let tilted = Line::from_points(x - 20.0 * d, x + 20.0 * d, 3);
         let r = a
             .intersect_with_line::<i64>(
@@ -3033,5 +3640,162 @@ mod tests {
         };
         let p = a.base().evaluate_point(sol.start.parameters[0]).unwrap();
         assert!(p.distance(x) < 1e-6, "{p:?} vs {x:?}");
+    }
+
+    #[test]
+    fn optional_proof_circle_preserves_tables_and_fast_drop_below_a_period_bound() {
+        use crate::geom::context::ProofWork;
+        let ordinary_kernel = kernel();
+        let ordinary = circle(&ordinary_kernel, 0.0, 360.0, 2.0, false);
+        let mut query = kernel();
+        // Less than MAX_PERIOD_SHIFTS: a normal circle must not prepay that cap.
+        let work = ProofWork::new(250_000);
+        query.context.set_proof_work(Some(work.clone()));
+        let observed = circle(&query, 0.0, 360.0, 2.0, false);
+        assert!(ordinary
+            .base()
+            .gw_nurb()
+            .unwrap()
+            .same_definition(observed.base().gw_nurb().unwrap()));
+        assert_eq!(
+            ordinary.polar_converter().angles(),
+            observed.polar_converter().angles()
+        );
+        assert_eq!(
+            ordinary.polar_converter().natural_knots(),
+            observed.polar_converter().natural_knots()
+        );
+        assert_eq!(
+            ordinary.polar_converter().exact_conversion(),
+            observed.polar_converter().exact_conversion()
+        );
+        let interval = ordinary.base().natural_interval();
+        let point = Point3::new(5.0, 2.0, 3.0);
+        let plain = ordinary
+            .drop_point_fast(
+                &ordinary_kernel,
+                &interval,
+                SolverOperation::Minimize,
+                point,
+                None,
+                1.0e-9,
+                None,
+                SolutionRequested::Single,
+                None::<u64>,
+            )
+            .unwrap();
+        let metered = observed
+            .drop_point_fast(
+                &query,
+                &interval,
+                SolverOperation::Minimize,
+                point,
+                None,
+                1.0e-9,
+                None,
+                SolutionRequested::Single,
+                None::<u64>,
+            )
+            .unwrap();
+        assert_eq!(format!("{plain:?}"), format!("{metered:?}"));
+        assert!(!work.is_disabled());
+    }
+
+    #[test]
+    fn optional_proof_written_guess_is_not_returned_after_native_budget_declines() {
+        use crate::geom::context::ProofWork;
+        let ordinary = circle(&kernel(), 0.0, 360.0, 2.0, false);
+        let query = || {
+            let mut k = kernel();
+            let work = ProofWork::new(192);
+            k.context.set_proof_work(Some(work.clone()));
+            (k, work)
+        };
+        let (first, work) = query();
+        let mut written = None;
+        let result = ordinary.polar.convert_to_nurbs_parameter_into(
+            &first,
+            &ordinary,
+            0.0,
+            0.0,
+            &mut written,
+        );
+        assert!(matches!(result, Err(SolidError::OutOfFuel { .. })));
+        assert!(
+            written.is_some(),
+            "the table wrote its seam guess before native evaluation declined"
+        );
+        assert!(work.is_disabled());
+        let (second, work) = query();
+        assert!(matches!(
+            ordinary
+                .polar
+                .convert_to_nurbs_parameter_or_written(&second, &ordinary, 0.0, 0.0),
+            Err(SolidError::OutOfFuel { .. })
+        ));
+        assert!(work.is_disabled());
+    }
+
+    #[test]
+    fn optional_proof_soft_setup_errors_do_not_continue_to_success_or_fallback() {
+        use crate::geom::context::ProofWork;
+        let source = circle(&kernel(), 0.0, 360.0, 2.0, false);
+        let mut observed = source.clone_exact_bounded();
+        let mut query = kernel();
+        let work = ProofWork::new(100);
+        query.context.set_proof_work(Some(work.clone()));
+        assert!(matches!(
+            observed.notify_post_edit(&query),
+            Err(SolidError::OutOfFuel { .. })
+        ));
+        assert!(work.is_disabled());
+        let mut other = kernel();
+        let work = ProofWork::new(100);
+        other.context.set_proof_work(Some(work.clone()));
+        let result = Ellipse::new(
+            &other,
+            source.position.origin(),
+            source.position.x_axis(),
+            source.position.y_axis(),
+            source.step_interval(),
+            source.radius_x,
+            source.radius_y,
+            &EllipseOptions {
+                nurb: Some(source.base()),
+                ..EllipseOptions::default()
+            },
+        );
+        assert!(matches!(result, Err(SolidError::OutOfFuel { .. })));
+        assert!(work.is_disabled());
+        assert!(source.polar_converter().is_polar_conversion_possible());
+    }
+
+    #[test]
+    fn a_declined_endpoint_restores_the_short_arc_step_domain_before_retry() {
+        use crate::geom::context::ProofWork;
+        let ordinary = kernel();
+        let source = circle(&ordinary, -360.0, -270.0, 2.0, false);
+        assert_eq!(source.base().gw_nurb().unwrap().knots().len(), 6);
+        let original_domain = source.step_interval();
+        let mut observed = source.clone_exact_bounded();
+        let mut limited = kernel();
+        // Owner64, quarter-circle setup64, six-knot scan/storage98*6+432, no
+        // internal knot, then64 for the temporary-domain records. The first
+        // Point header needs32 more, so it declines after full-turn installation.
+        let work = ProofWork::new(64 + 64 + 98 * 6 + 432 + 64);
+        limited.context.set_proof_work(Some(work.clone()));
+        let mut actual = PolarConversion::default();
+        let error = set_up_polar_conversion(&mut actual, &mut observed, &limited).unwrap_err();
+        assert!(matches!(error, SolidError::OutOfFuel { .. }));
+        assert!(work.is_disabled());
+        assert_eq!(observed.step_interval(), original_domain);
+        set_up_polar_conversion(&mut actual, &mut observed, &ordinary).unwrap();
+        let mut reference = source.clone_exact_bounded();
+        let mut expected = PolarConversion::default();
+        set_up_polar_conversion(&mut expected, &mut reference, &ordinary).unwrap();
+        assert_eq!(observed.step_interval(), original_domain);
+        assert_eq!(actual.natural_knots, expected.natural_knots);
+        assert_eq!(actual.angles, expected.angles);
+        assert_eq!(actual.exact_conversion, expected.exact_conversion);
     }
 }

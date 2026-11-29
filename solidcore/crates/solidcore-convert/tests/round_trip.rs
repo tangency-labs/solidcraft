@@ -363,7 +363,7 @@ fn procedural_screw_records_preserve_source_fit_and_parameter_map() {
             weights: Some(vec![0.5, 0.75, 1.0, 1.25]),
         },
         stations: vec![-1.0, 0.5, 2.0],
-        half: 0.1875,
+        half: r::SpanHalfAngles::Uniform(0.1875),
         bound: 0.000_75,
         map_a: [7.0, -0.25],
         map_b: [-2.0, 0.5],
@@ -445,11 +445,25 @@ fn procedural_screw_records_preserve_source_fit_and_parameter_map() {
         (kernel.map_a, kernel.map_b, kernel.swapped),
         ([7.0, -0.25], [-2.0, 0.5], true)
     );
-    assert_eq!((kernel.half, kernel.bound), (0.1875, 0.000_75));
+    assert_eq!(kernel.halves, vec![0.1875; 2]);
+    assert_eq!(kernel.bound, 0.000_75);
     assert_eq!(
         kernel.net.weights.as_deref(),
         Some([0.5, 0.75, 1.0, 1.25].as_slice())
     );
+    let mut varied = kernel.clone();
+    varied.halves[1] = 0.25;
+    let varied = k::Surface::ProceduralSweep(varied);
+    let varied_record = record_surface(varied.clone()).unwrap();
+    solidcore_record::brep::check_surface(
+        &varied_record,
+        &mut solidcore_record::brep::Budget::input(),
+    )
+    .unwrap();
+    let varied_json = serde_json::to_string(&varied_record).unwrap();
+    let loaded: Surface = serde_json::from_str(&varied_json).unwrap();
+    assert_eq!(surface(&loaded).unwrap(), varied);
+
     let back = record_surface(k::Surface::ProceduralSweep(kernel)).unwrap();
     assert_eq!(serde_json::to_string(&back).unwrap(), json);
 

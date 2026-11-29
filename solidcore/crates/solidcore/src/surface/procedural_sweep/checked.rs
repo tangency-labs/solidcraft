@@ -13,7 +13,7 @@ use crate::blend::fillet_section::interval::{
     sin_cos_certified, sin_cos_point_certified, tan_certified,
 };
 use crate::error::{Result, SolidError};
-use crate::math::{Point2, Point3, Vec3};
+use crate::math::{det, Point2, Point3, Vec3};
 use crate::nurbs::math::gamma;
 
 const OP: &str = "surface::procedural_sweep::checked";
@@ -169,7 +169,7 @@ impl<K: Copy + PartialEq, V: Copy> Memo<K, V> {
     }
 }
 
-/// A station span's turn constants: `tan(width / 4)` enclosed, and its scalar candidate
+/// A station span's turn constants: `tan(half_angle / 2)` enclosed, and its scalar candidate
 /// when that candidate passed [`verify`] (`None` keeps the refusal for a fresh call); and
 /// the span's rotation certificate, the sine and cosine of its middle `(a + b) / 2`
 /// enclosed ([`span_mid_sin_cos`]), from which [`ProceduralSweep::span_rotation`] encloses
@@ -187,16 +187,17 @@ fn span_mid_sin_cos(a: f64, b: f64) -> (Ivl, Ivl) {
     sin_cos_certified((Ivl::from(a) + Ivl::from(b)) / Ivl::from(2.0))
 }
 
-/// The enclosure of `tan(width / 4)` for the station span `[a, b]`.
-fn span_tau_box(a: f64, b: f64) -> Ivl {
-    let width = Ivl::from(b) - Ivl::from(a);
-    tan_certified(width / Ivl::from(4.0))
+/// The enclosure of `tan(half_angle / 2)` for a span's stored half angle.
+fn span_tau_box(half_angle: f64) -> Ivl {
+    tan_certified(Ivl::from(half_angle) / Ivl::from(2.0))
 }
 
-/// The checked scalar `tan(width / 4)` for the station span `[a, b]`.
-fn span_tau(a: f64, b: f64) -> Result<f64> {
-    let width = b - a;
-    tan(0.25 * width)
+/// Since `atan(tan(h / 2)) = h / 2`, the angle limits are the span's
+/// midpoint minus and plus its nominal half angle.
+pub(super) fn span_endpoint_angles(a: f64, b: f64, half_angle: f64) -> [Ivl; 2] {
+    let mid = (Ivl::from(a) + Ivl::from(b)) / Ivl::from(2.0);
+    let h = Ivl::from(half_angle);
+    [mid - h, mid + h]
 }
 
 fn bad(reason: &'static str) -> SolidError {
@@ -326,13 +327,14 @@ fn atan_enclosure(x: Ivl) -> Ivl {
     Ivl::new(atan_point_enclosure(x.lo).lo, atan_point_enclosure(x.hi).hi)
 }
 
-pub(super) fn tan(x: f64) -> Result<f64> {
-    verify(x.tan(), tan_certified(Ivl::from(x)), x)
+#[cfg(test)]
+fn tan(x: f64) -> Result<f64> {
+    verify(det::tan(x), tan_certified(Ivl::from(x)), x)
 }
 #[cfg(test)]
 fn atan(x: f64) -> Result<f64> {
     // atan_enclosure of the point interval [x, x], its one endpoint enclosed once
-    verify(x.atan(), atan_point_enclosure(x), x)
+    verify(det::atan(x), atan_point_enclosure(x), x)
 }
 
 pub(super) fn powi(x: f64, n: usize) -> Result<f64> {
@@ -343,7 +345,7 @@ pub(super) fn powi(x: f64, n: usize) -> Result<f64> {
     for _ in 0..n {
         enclosure = enclosure * Ivl::from(x);
     }
-    let candidate = x.powi(n as i32);
+    let candidate = det::powi(x, n as i32);
     verify(candidate, enclosure, enclosure.mag())
 }
 
@@ -353,7 +355,7 @@ pub(super) fn powi(x: f64, n: usize) -> Result<f64> {
 /// candidates from this one function and they are the same bits whichever check runs.
 #[inline(never)]
 fn candidates(theta: f64) -> (f64, f64) {
-    (theta.sin(), theta.cos())
+    (det::sin(theta), det::cos(theta))
 }
 
 /// A checked rotation by `theta`: its sine and cosine, and the enclosures of the exact
@@ -411,7 +413,7 @@ pub(super) struct Turn {
 }
 
 /// The proof of a [`Turn`]'s angle: the clamped parameter `t` it was taken at, in the
-/// station span `[a, b]` whose `tan(width / 4)` is enclosed by `tau_box`, the enclosure
+/// station span `[a, b]` whose `tan(half_angle / 2)` is enclosed by `tau_box`, the enclosure
 /// `x_box` of the exact `x` at `t` ([`turn_x_box`]), and the enclosure of the exact turn
 /// at `t` that `theta` was checked against.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -460,8 +462,8 @@ fn finite_box(a: Box3) -> bool {
 }
 
 /// The exact turn at `t` in the station span `[a, b]` and its rate, enclosed as
-/// [`ProceduralSweep::turn_enclosure`] does but for the atan: `x_box` encloses the exact
-/// `x = tan(width / 4) (2 (t - a) / width - 1)`, `atan_x` the exact `atan` of the double
+/// [`turn_enclosure`] does but for the atan: `x_box` encloses the exact
+/// `x = tau (2 (t - a) / width - 1)`, `atan_x` the exact `atan` of the double
 /// `x` near it, and as `|atan' | <= 1`, `atan(x_box)` lies within `|x_box - x|` of
 /// `atan(x)` (one series for the turn, not one at each end of `x_box`). Outside
 /// `|x| <= 1/2`, where the series is not taken, the angle's enclosure is the whole line,
@@ -479,17 +481,22 @@ fn turn_near(t: f64, a: f64, b: f64, tau_box: Ivl, x: f64, atan_x: Ivl) -> (Ivl,
     (theta, rate)
 }
 
-/// The enclosure of the exact `x = tan(width / 4) (2 (t - a) / width - 1)` at `t` in the
-/// station span `[a, b]`, `tau_box` enclosing `tan(width / 4)`.
+/// The enclosure of the exact `x = tau (2 (t - a) / width - 1)` at `t` in the
+/// station span `[a, b]`, `tau_box` enclosing `tan(half_angle / 2)`.
 fn turn_x_box(t: f64, a: f64, b: f64, tau_box: Ivl) -> Ivl {
     let width = Ivl::from(b) - Ivl::from(a);
     tau_box * (Ivl::from(2.0) * (Ivl::from(t) - Ivl::from(a)) / width - Ivl::from(1.0))
 }
 
+/// The exact turn at `t` within one span, enclosed from the atan series at both
+/// ends of the enclosure of its argument.
+fn turn_enclosure(t: f64, a: f64, b: f64, tau_box: Ivl) -> Ivl {
+    let x = turn_x_box(t, a, b, tau_box);
+    (Ivl::from(a) + Ivl::from(b)) / Ivl::from(2.0) + Ivl::from(2.0) * atan_enclosure(x)
+}
+
 impl ProceduralSweep {
-    /// Station span `index`'s turn constants, derived on its first use and kept (a long
-    /// coil has many spans, and a face or a query meets few of them); `None` past the
-    /// spans. `[a, b]` is that span, as [`Self::checked_span_index`] reads it.
+    /// A station span's turn constants, derived on first use and kept.
     fn span_turn(&self, index: usize, a: f64, b: f64) -> Option<SpanTurn> {
         let slots = self.checked_cache.spans.get_or_init(|| {
             (0..self.stations.len().saturating_sub(1))
@@ -497,28 +504,15 @@ impl ProceduralSweep {
                 .collect()
         });
         let slot = slots.get(index)?;
-        Some(*slot.get_or_init(|| SpanTurn {
-            tau_box: span_tau_box(a, b),
-            tau: span_tau(a, b).ok(),
-            mid_sin_cos: span_mid_sin_cos(a, b),
+        let (&half_angle, &tau) = (self.halves.get(index)?, self.taus.get(index)?);
+        Some(*slot.get_or_init(|| {
+            let tau_box = span_tau_box(half_angle);
+            SpanTurn {
+                tau_box,
+                tau: verify(tau, tau_box, half_angle * 0.5).ok(),
+                mid_sin_cos: span_mid_sin_cos(a, b),
+            }
         }))
-    }
-
-    /// [`span_tau_box`] of span `index`, `[a, b]`, from the kept table.
-    fn span_tau_box_at(&self, index: usize, a: f64, b: f64) -> Ivl {
-        match self.span_turn(index, a, b) {
-            Some(span) => span.tau_box,
-            None => span_tau_box(a, b),
-        }
-    }
-
-    /// [`span_tau`] of span `index`, `[a, b]`, from the kept table; a refusal is
-    /// derived afresh, so it carries the same error.
-    fn span_tau_at(&self, index: usize, a: f64, b: f64) -> Result<f64> {
-        match self.span_turn(index, a, b).and_then(|span| span.tau) {
-            Some(tau) => Ok(tau),
-            None => span_tau(a, b),
-        }
     }
 
     /// The exact screw section and its source interval
@@ -605,11 +599,6 @@ impl ProceduralSweep {
             .map(|(points, domain)| (points, domain, distance)))
     }
 
-    fn checked_span(&self, t: f64, ending: bool) -> Result<(f64, f64, f64)> {
-        self.checked_span_index(t, ending)
-            .map(|(t, a, b, _)| (t, a, b))
-    }
-
     fn checked_span_index(&self, t: f64, ending: bool) -> Result<(f64, f64, f64, usize)> {
         if !t.is_finite() {
             return Err(bad("screw parameter must be finite"));
@@ -632,53 +621,45 @@ impl ProceduralSweep {
         Ok((t, a, b, index))
     }
 
-    /// The exact turn at `t` and its rate, enclosed from the atan series at both ends of
-    /// the enclosure of `x`.
-    fn turn_enclosure(&self, t: f64, ending: bool) -> Result<(Ivl, Ivl)> {
-        let (t, a, b, index) = self.checked_span_index(t, ending)?;
-        let width = Ivl::from(b) - Ivl::from(a);
-        let tau = self.span_tau_box_at(index, a, b);
-        let x = tau * (Ivl::from(2.0) * (Ivl::from(t) - Ivl::from(a)) / width - Ivl::from(1.0));
-        let theta =
-            (Ivl::from(a) + Ivl::from(b)) / Ivl::from(2.0) + Ivl::from(2.0) * atan_enclosure(x);
-        let rate = Ivl::from(4.0) * tau / (width * (Ivl::from(1.0) + x * x));
-        Ok((theta, rate))
-    }
-
     /// The checked turn at `t`, on the span that ends there when `ending`.
     ///
     /// The angle is checked first against the exact turn enclosed from the series that
-    /// checked `atan(x)` ([`Self::turn_near`]), and only where that cannot prove it,
-    /// against the endpoint enclosure [`Self::turn_enclosure`]: it passes when either
+    /// checked `atan(x)` ([`turn_near`]), and only where that cannot prove it,
+    /// against the endpoint enclosure [`turn_enclosure`]: it passes when either
     /// proves it, so the order never changes an answer.
     pub(super) fn checked_turn_at_side(&self, t: f64, ending: bool) -> Result<Turn> {
         let (t, a, b, index) = self.checked_span_index(t, ending)?;
         let width = b - a;
-        let tau = self.span_tau_at(index, a, b)?;
+        let span = self
+            .span_turn(index, a, b)
+            .ok_or_else(|| bad("missing screw span turn constants"))?;
+        let tau = span.tau.ok_or_else(|| {
+            bad("scalar evaluation is not enclosed within its accuracy requirement")
+        })?;
+        let tau_box = span.tau_box;
         let x = tau * (2.0 * (t - a) / width - 1.0);
         // the series from the nearest node first; where it cannot prove the candidate,
         // the half-angle one, then the whole-angle one (any of them proves it)
         let noded = atan_point_noded(x);
-        let (atan, atan_x) = if let Ok(atan) = verify(x.atan(), noded, x) {
+        let (atan, atan_x) = if let Ok(atan) = verify(det::atan(x), noded, x) {
             (atan, noded)
         } else {
             let halved = atan_point_halved(x);
-            if let Ok(atan) = verify(x.atan(), halved, x) {
+            if let Ok(atan) = verify(det::atan(x), halved, x) {
                 (atan, halved)
             } else {
                 let whole = atan_point_enclosure(x);
-                (verify(x.atan(), whole, x)?, whole)
+                (verify(det::atan(x), whole, x)?, whole)
             }
         };
         let theta = 0.5 * (a + b) + 2.0 * atan;
         let rate = 2.0 * tau / (1.0 + x * x) * (2.0 / width);
-        let tau_box = self.span_tau_box_at(index, a, b);
         let (near_box, rate_box) = turn_near(t, a, b, tau_box, x, atan_x);
         let scale = a.abs().max(b.abs());
         let (theta, theta_box) = if let Ok(theta) = verify(theta, near_box, scale) {
             (theta, near_box)
         } else {
-            let (theta_box, _) = self.turn_enclosure(t, ending)?;
+            let theta_box = turn_enclosure(t, a, b, tau_box);
             (verify(theta, theta_box, scale)?, theta_box)
         };
         Ok(Turn {
@@ -806,22 +787,42 @@ impl ProceduralSweep {
         })
     }
 
-    /// Monotone mathematical turn range, including exact station endpoints.
+    /// Mathematical turn range, including both one-sided limits at each station.
     pub(crate) fn mathematical_turn_range(&self, range: Ivl) -> Result<Ivl> {
-        if !range.lo.is_finite() || !range.hi.is_finite() || range.lo > range.hi {
+        if !range.is_finite() {
             return Err(bad("invalid mathematical turn range"));
         }
-        let endpoint = |value: f64, ending: bool| -> Result<Ivl> {
-            let (t, a, b) = self.checked_span(value, ending)?;
-            if t == a || t == b {
-                return Ok(Ivl::from(t));
-            }
-            Ok(self.turn_enclosure(t, ending)?.0)
-        };
-        let lo = endpoint(range.lo, false)?;
-        let hi = endpoint(range.hi, true)?;
-        let result = Ivl::new(lo.lo, hi.hi);
-        if !result.lo.is_finite() || !result.hi.is_finite() {
+        let (lo, _, _, first) = self.checked_span_index(range.lo, true)?;
+        let (hi, _, _, last) = self.checked_span_index(range.hi, false)?;
+        let mut result = Ivl::new(f64::INFINITY, f64::NEG_INFINITY);
+        // The turn increases within each span. Rounded station differences can differ
+        // from the nominal widths, so include each span's own angle limits.
+        for index in first..=last {
+            let (Some(&a), Some(&b), Some(&half_angle)) = (
+                self.stations.get(index),
+                self.stations.get(index + 1),
+                self.halves.get(index),
+            ) else {
+                return Err(bad("missing screw span"));
+            };
+            let [start, end] = span_endpoint_angles(a, b, half_angle);
+            let angle_at = |t| -> Result<Ivl> {
+                if t <= a {
+                    return Ok(start);
+                }
+                if t >= b {
+                    return Ok(end);
+                }
+                let span = self
+                    .span_turn(index, a, b)
+                    .ok_or_else(|| bad("missing screw span turn constants"))?;
+                Ok(turn_enclosure(t, a, b, span.tau_box))
+            };
+            let lower = angle_at(lo)?;
+            let upper = if hi == lo { lower } else { angle_at(hi)? };
+            result = result.hull(Ivl::new(lower.lo, upper.hi));
+        }
+        if !result.is_finite() {
             return Err(bad("turn range could not be enclosed"));
         }
         Ok(result)
@@ -911,12 +912,15 @@ impl ProceduralSweep {
         let mw = map_size(Ivl::new(domain.min(), domain.max()), a0, b0)?;
         let mt = map_size(Ivl::new(first, last), a1, b1)?;
         let mut rate = 0.0_f64;
-        for pair in self.stations.windows(2) {
+        let mut theta = 0.0_f64;
+        for (pair, &half_angle) in self.stations.windows(2).zip(&self.halves) {
             let [a, b] = *pair else { continue };
             let w = Ivl::from(b) - Ivl::from(a);
-            rate = rate.max((Ivl::from(4.0) * tan_certified(w / Ivl::from(4.0)) / w).hi);
+            rate = rate.max((Ivl::from(4.0) * span_tau_box(half_angle) / w).hi);
+            let [start, end] = span_endpoint_angles(a, b, half_angle);
+            theta = theta.max(start.mag()).max(end.mag());
         }
-        let theta = Ivl::from(first.abs().max(last.abs()));
+        let theta = Ivl::from(theta);
         let k = magnitude(boxed(motion.axis()));
         let arm = magnitude(sub(point, boxed(motion.origin())));
         let angular = arm * (Ivl::from(1.0) + k + k * k)
@@ -963,8 +967,7 @@ impl ProceduralSweep {
         let Some((point, t)) = self.checked_source_and_turn_parameter([u, v])? else {
             return Ok(None);
         };
-        // theta(t) is monotone and continuous across all retained arc joints.
-        // Endpoint enclosures therefore cover even a rounded map crossing a knot.
+        // Enclose all the spans the rounded map reaches, including both sides of a knot.
         let theta = self.mathematical_turn_range(t)?;
         // A whole patch can cross many quadrants. A width at most one radian
         // leaves the nearest-quadrant remainder inside [-1.5,1.5]; wider
@@ -1043,9 +1046,9 @@ impl ProceduralSweep {
     /// Soundness: the exact turn parameter lies in `t_box` (the map in interval
     /// arithmetic), clamped to the stations in `reached`, where the exact turn is
     /// `theta(t') = (a + b) / 2 + 2 atan(x(t'))` of the span holding `t'`, its rate at
-    /// most `slope` ([`Self::turn_slope_over`]). So it lies within `slope |t' - t|` of
-    /// the exact turn at the turn's `t`, which `theta_box` encloses: `theta` below
-    /// encloses it. Sine and cosine move by at most
+    /// most `slope` with total seam jumps bounded by `jump` ([`Self::turn_change_over`]).
+    /// It lies within `slope |t' - t| + jump` of the exact turn at the turn's `t`, which
+    /// `theta_box` encloses. Sine and cosine move by at most
     /// the change of their angle, so the exact sine and cosine there lie within
     /// `|theta - theta_c|` of those of the candidate's angle `theta_c`, which the
     /// rotation's boxes enclose. The rest is [`Self::screw_box`], as for a patch.
@@ -1069,11 +1072,12 @@ impl ProceduralSweep {
             crate::math::clamp_between(t_box.lo, first, last),
             crate::math::clamp_between(t_box.hi, first, last),
         );
-        let Some(slope) = self.turn_slope_over(proof, reached) else {
+        let Some((slope, jump)) = self.turn_change_over(proof, reached) else {
             return Ok(None);
         };
         let off = (reached - Ivl::from(proof.t)).mag();
-        let theta = proof.theta_box + Ivl::from(slope) * Ivl::new(-off, off);
+        let change = (Ivl::from(slope) * Ivl::from(off) + jump).hi;
+        let theta = proof.theta_box + Ivl::new(-change, change);
         let moved = (theta - Ivl::from(turn.theta)).mag();
         let s = rotation.sine_box + Ivl::new(-moved, moved);
         let c = rotation.cosine_box + Ivl::new(-moved, moved);
@@ -1083,39 +1087,48 @@ impl ProceduralSweep {
         Ok(self.screw_box(point, theta, s, c).ok())
     }
 
-    /// An upper bound on the rate of the exact turn over `reached` and the turn's own
-    /// parameter: the largest `4 tan(width / 4) / width`, enclosed above, of the turn's
-    /// station span and of the span on either side that `reached` runs into; `None` past
-    /// those.
-    ///
-    /// Soundness: on a span the exact turn's rate `4 tau / (width (1 + x^2))` is at most
-    /// `4 tau / width`, and the turn is continuous at each station (`theta(a) = a` from
-    /// both sides), so the largest of the bounds bounds its change between any two
-    /// parameters of the spans taken.
-    fn turn_slope_over(&self, proof: &TurnProof, reached: Ivl) -> Option<f64> {
+    /// Bounds the turn's rate and any seam jumps between the proof's span and
+    /// `reached`. Returns `None` when `reached` goes beyond the adjacent spans.
+    fn turn_change_over(&self, proof: &TurnProof, reached: Ivl) -> Option<(f64, Ivl)> {
         let slope = |index: usize| -> Option<f64> {
             let (&a, &b) = (self.stations.get(index)?, self.stations.get(index + 1)?);
-            let tau = self.span_tau_box_at(index, a, b);
+            let tau = self.span_turn(index, a, b)?.tau_box;
             let width = Ivl::from(b) - Ivl::from(a);
+            // The exact rate is 4 tau / (width (1 + x^2)).
             let bound = (Ivl::from(4.0) * tau / width).hi;
             (tau.lo > 0.0 && width.lo > 0.0 && bound.is_finite()).then_some(bound)
         };
-        let mut bound = slope(proof.index)?;
-        if reached.lo < proof.a {
-            let before = proof.index.checked_sub(1)?;
-            if !(*self.stations.get(before)? <= reached.lo) {
+        let seam_jump = |left: usize| -> Option<Ivl> {
+            let (&a, &c) = (self.stations.get(left)?, self.stations.get(left + 2)?);
+            let (&h_left, &h_right) = (self.halves.get(left)?, self.halves.get(left + 1)?);
+            // At station b the right start minus the left end is
+            // ((b + c) / 2 - h_right) - ((a + b) / 2 + h_left).
+            let delta = (Ivl::from(c) - Ivl::from(a)) / Ivl::from(2.0)
+                - (Ivl::from(h_left) + Ivl::from(h_right));
+            Some(Ivl::from(delta.mag()))
+        };
+        let mut rate = slope(proof.index)?;
+        let mut jump = Ivl::from(0.0);
+        if let Some(before) = proof.index.checked_sub(1).filter(|_| reached.lo <= proof.a) {
+            if *self.stations.get(before)? > reached.lo {
                 return None;
             }
-            bound = bound.max(slope(before)?);
+            rate = rate.max(slope(before)?);
+            jump = jump + seam_jump(before)?;
         }
-        if reached.hi > proof.b {
-            let after = proof.index + 1;
-            if !(*self.stations.get(after + 1)? >= reached.hi) {
+        let after = proof.index + 1;
+        if let Some(&end) = self
+            .stations
+            .get(after + 1)
+            .filter(|_| reached.hi >= proof.b)
+        {
+            if end < reached.hi {
                 return None;
             }
-            bound = bound.max(slope(after)?);
+            rate = rate.max(slope(after)?);
+            jump = jump + seam_jump(proof.index)?;
         }
-        Some(bound)
+        Some((rate, jump))
     }
 
     /// [`Self::verify_runtime_point`] for a candidate evaluated with `turn` and
@@ -1172,11 +1185,11 @@ mod tests {
     #[test]
     fn candidates_are_verified_not_replaced() {
         let x = 0.371_f64;
-        assert_eq!(tan(x).unwrap(), x.tan());
-        assert_eq!(atan(x).unwrap(), x.atan());
+        assert_eq!(tan(x).unwrap(), det::tan(x));
+        assert_eq!(atan(x).unwrap(), det::atan(x));
         let r = Rotation::new(x).unwrap();
-        assert_eq!(r.sine, x.sin());
-        assert_eq!(r.cosine, x.cos());
+        assert_eq!(r.sine, det::sin(x));
+        assert_eq!(r.cosine, det::cos(x));
         let (s, _) = sin_cos_certified(Ivl::from(x));
         assert!(verify(0.5, s, x).is_err());
         assert!(verify(f64::NAN, s, x).is_err());
@@ -1231,8 +1244,8 @@ mod tests {
                 );
                 // it proves the candidate wherever the whole-angle one does
                 assert_eq!(
-                    verify(v.atan(), n, v).is_ok(),
-                    verify(v.atan(), w, v).is_ok(),
+                    verify(det::atan(v), n, v).is_ok(),
+                    verify(det::atan(v), w, v).is_ok(),
                     "{v}"
                 );
             }
@@ -1266,8 +1279,13 @@ mod tests {
             .map(|i| 4000.0 + f64::from(i) * 0.45)
             .collect::<Vec<_>>();
         for stations in [vec![0.0, 0.3, 0.7, 1.2, 1.25], far] {
-            let definition =
-                ProceduralSweep::create(&profile, motion.clone(), &stations, 0.3).unwrap();
+            let definition = ProceduralSweep::create_for_station_widths(
+                &profile,
+                motion.clone(),
+                &stations,
+                0.3,
+            )
+            .unwrap();
             let (first, last) = (stations[0], stations[stations.len() - 1]);
             let mut covered = 0;
             for i in -10..=1010 {
@@ -1292,6 +1310,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_rounded_station_uses_the_nominal_turn_in_both_evaluators() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::procedural_sweep::ScrewMotion;
+
+        let profile = BSplineCurve::create_line_segment(3, Vec3::X, Vec3::Y).unwrap();
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
+        let stations = [4096.0, 4096.3, 4096.8];
+        let halves = [0.15_f64, 0.25];
+        let definition = ProceduralSweep::create(&profile, motion, &stations, &halves).unwrap();
+        assert_ne!(halves[0], 0.5 * (stations[1] - stations[0]));
+        for t in [stations[0], 4096.13, stations[1], 4096.6, stations[2]] {
+            let range = definition.mathematical_turn_range(Ivl::from(t)).unwrap();
+            for ending in [false, true] {
+                let checked = definition.checked_turn_at_side(t, ending).unwrap();
+                let plain = definition.turn_at_side(t, ending);
+                assert_eq!(
+                    [checked.theta, checked.rate].map(f64::to_bits),
+                    [plain.0, plain.1].map(f64::to_bits)
+                );
+                assert!(range.lo <= checked.theta && checked.theta <= range.hi);
+            }
+            let parameter = definition
+                .parameter_at_angle(definition.turn_at(t).0)
+                .unwrap();
+            assert!((t - parameter).abs() <= 2.0 * f64::EPSILON * t);
+        }
+        assert!(definition.parameter_at_angle(4095.9).is_err());
+        assert!(definition.parameter_at_angle(4096.9).is_err());
+    }
+
     /// The point check from the turn's and rotation's proofs covers the points inside
     /// spans, at stations and past the ends (where the map's interval runs into the next
     /// span or is clamped), and refuses what the full check refuses: a candidate off by
@@ -1309,7 +1358,8 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.3, 0.7, 1.2, 1.25];
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.3).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.3).unwrap();
         let cap = definition.runtime_evaluation_allowance().unwrap();
         let mut covered = 0;
         for &t in &[
@@ -1374,7 +1424,9 @@ mod tests {
         let stations = [0.0, 0.3, 0.6];
         let line = BSplineCurve::create_line_segment(3, start, end).unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
-        let plain = ProceduralSweep::create(&line, motion.clone(), &stations, 0.15).unwrap();
+        let plain =
+            ProceduralSweep::create_for_station_widths(&line, motion.clone(), &stations, 0.15)
+                .unwrap();
         assert_eq!(
             plain.runtime_evaluation_allowance_if_proved().unwrap(),
             Some(plain.compute_runtime_evaluation_allowance().unwrap())
@@ -1391,7 +1443,8 @@ mod tests {
             false,
         );
         assert!(rational.is_rational().unwrap());
-        let weighted = ProceduralSweep::create(&rational, motion, &stations, 0.15).unwrap();
+        let weighted =
+            ProceduralSweep::create_for_station_widths(&rational, motion, &stations, 0.15).unwrap();
         assert_eq!(
             weighted.runtime_evaluation_allowance_if_proved().unwrap(),
             None
@@ -1399,7 +1452,8 @@ mod tests {
 
         let law = RadialLaw::new(Vec3::X, vec![0.0, 0.6], vec![0.0, 0.1]).unwrap();
         let tapered = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, Some(law)).unwrap();
-        let tapered = ProceduralSweep::create(&line, tapered, &stations, 0.15).unwrap();
+        let tapered =
+            ProceduralSweep::create_for_station_widths(&line, tapered, &stations, 0.15).unwrap();
         assert_eq!(
             tapered.runtime_evaluation_allowance_if_proved().unwrap(),
             None
@@ -1426,7 +1480,8 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = (0..=560).map(|i| f64::from(i) * 0.1).collect::<Vec<_>>();
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.05).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.05).unwrap();
         let proved = definition.compute_runtime_evaluation_allowance().unwrap();
         let first = Point2::new(0.37, 0.0);
         let point = definition.evaluate_definition(first, 0, 0).unwrap()[0][0];
@@ -1492,7 +1547,8 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.3, 0.7, 1.2, 1.25];
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.3).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.3).unwrap();
         let points = [
             Point2::new(0.37, 0.0),
             Point2::new(0.5, 0.3),
@@ -1517,10 +1573,11 @@ mod tests {
                 spans[index].get().copied().map(|s| s.tau_box),
                 Some(span.tau_box)
             );
-            assert_eq!(span.tau_box, span_tau_box(a, b));
+            let half_angle = 0.5 * (b - a);
+            assert_eq!(span.tau_box, span_tau_box(half_angle));
             assert_eq!(
                 span.tau.map(f64::to_bits),
-                Some(span_tau(a, b).unwrap().to_bits())
+                Some(tan(half_angle * 0.5).unwrap().to_bits())
             );
         }
         assert_eq!(
@@ -1584,7 +1641,8 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.3, 0.7, 1.2, 1.25];
-        let mut definition = ProceduralSweep::create(&profile, motion, &stations, 0.3).unwrap();
+        let mut definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.3).unwrap();
         let same = |d: &ProceduralSweep| {
             for axis in 0..2 {
                 for n in 0..=5 {
@@ -1622,7 +1680,8 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.3, 0.7, 1.2, 1.25];
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.3).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.3).unwrap();
         let bits = |(turn, rotation): (Turn, Rotation)| {
             [
                 turn.theta,

@@ -325,6 +325,7 @@ pub(crate) fn surface(s: &BSurface) -> W<Option<(SolvedSurfaceGeometry, Chart)>>
         }
         BSurface::BallPatch { .. }
         | BSurface::Blend { .. }
+        | BSurface::Sweep { .. }
         | BSurface::PlacedRevolution { .. }
         | BSurface::ProceduralSweep(_) => Ok(None),
     }

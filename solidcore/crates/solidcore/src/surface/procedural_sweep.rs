@@ -16,9 +16,11 @@
 //! `S(w, t) = o + R_k(theta) (P(w) - o + e delta(theta)) + k pitch theta / (2 pi)`.
 //!
 //! On the span `[t_i, t_i+1]`, with `s = 2 (t - t_i) / (t_i+1 - t_i) - 1` and
-//! `tau = tan(h / 2)` (`h` the spans' half angle), `theta = mid_i + 2 atan(tau s)`: the
-//! angle the net's rational quadratic arc turns a point to at the same parameter, so S
-//! and B are compared point for point.
+//! `tau_i = tan(h_i / 2)` (`h_i` the span's half angle), `theta = mid_i + 2 atan(tau_i s)`:
+//! the angle the net's rational quadratic arc turns a point to at the same parameter, so S
+//! and B are compared point for point. Each span keeps its own half angle: a wall joined
+//! from pieces of different span widths ([`crate::sweep::screw`]'s joined walls) has
+//! spans of more than one.
 //!
 //! **The bound.** The net is the profile's NURBS across, and across the turns each control
 //! point's path: an exact rational quadratic arc (weights `1, cos h, 1`), its lift and
@@ -38,7 +40,9 @@
 //! Both are enclosed in rounded interval arithmetic ([`Ivl`], `atan` by its alternating
 //! series with its remainder), never sampled. The bound is
 //! `sqrt((lambda E_l*)^2 + (D / 2 E_o*)^2)` plus a floor ([`ProceduralSweep::floor`]), a
-//! forward error bound of computing the net and of evaluating B and S.
+//! forward error bound of computing the net and of evaluating B and S; with spans of more
+//! than one half angle, the largest of that over the half angles, each with the largest
+//! `|D|` of its spans.
 //!
 //! **Two motions, one kind (slice 2).** A wall swept along a general path ([`path`],
 //! [`PathMotion`]) is the same definition with another motion: the profile carried along the
@@ -62,10 +66,10 @@ mod derivatives;
 mod offset;
 mod offset_profile;
 pub(crate) use offset_profile::affine_source;
-mod record;
 mod refined_net;
 pub mod screw_offset;
 
+use crate::math::det;
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
@@ -83,7 +87,9 @@ use crate::nurbs::math::gamma;
 use crate::nurbs::srf_adv::p6::SweepTrace;
 use crate::surface::procedural_blend::{BlendRef, NetScope};
 
+pub(crate) mod cylinder_section;
 pub mod path;
+pub mod record;
 
 pub use path::PathMotion;
 
@@ -291,7 +297,7 @@ impl ScrewMotion {
     #[cfg(test)]
     fn turn(&self, v: Vec3, a: f64) -> Vec3 {
         let k = self.axis;
-        v * a.cos() + k.cross(v) * a.sin() + k * (k.dot(v) * (1.0 - a.cos()))
+        v * det::cos(a) + k.cross(v) * det::sin(a) + k * (k.dot(v) * (1.0 - det::cos(a)))
     }
 
     /// The lift at angle `a`.
@@ -337,14 +343,16 @@ pub enum Motion {
 }
 
 /// A swept wall by its definition (module docs).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProceduralSweep {
     profile: BSplineCurve,
     offset: Option<offset_profile::OffsetProfile>,
     motion: Motion,
     stations: Vec<f64>,
-    half: f64,
-    tau: f64,
+    /// Each span's half angle (one per span; empty for a path motion).
+    halves: Vec<f64>,
+    /// `tan(h_i / 2)` of each span's half angle.
+    taus: Vec<f64>,
     bound: f64,
     map: SweepMap,
     /// A successful definition-wide runtime proof, never a sampled point result.
@@ -356,6 +364,35 @@ pub struct ProceduralSweep {
     /// derivation would. Copies share it until one is edited, since every edit clears it
     /// first (and replaces it in that copy alone).
     checked_cache: std::sync::Arc<checked::CheckedCache>,
+    /// The definition is the wall's label only ([`ProceduralSweep::is_label`]).
+    label: bool,
+    /// The wall and its rational trims were constructed together on the net.
+    net_boundary: bool,
+}
+
+/// The stored definition, omitting its cache state and inactive flags.
+#[allow(clippy::missing_fields_in_debug)] // querying a sweep does not change its debug output
+impl std::fmt::Debug for ProceduralSweep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("ProceduralSweep");
+        d.field("profile", &self.profile)
+            .field("motion", &self.motion)
+            .field("stations", &self.stations)
+            .field("halves", &self.halves)
+            .field("taus", &self.taus)
+            .field("bound", &self.bound)
+            .field("map", &self.map);
+        if let Some(offset) = &self.offset {
+            d.field("offset", offset);
+        }
+        if self.label {
+            d.field("label", &self.label);
+        }
+        if self.net_boundary {
+            d.field("net_boundary", &self.net_boundary);
+        }
+        d.finish()
+    }
 }
 
 /// `sum_{n >= 0} (-1)^n c(n) p0 r^n` enclosed, for `0 <= p0`, `0 <= r` and terms that fall
@@ -376,7 +413,7 @@ fn alternating(p0: Ivl, r: Ivl, c: impl Fn(u32) -> Ivl) -> Ivl {
         power = power * r;
         n += 1;
         term = c(n) * power;
-        if term.mag() <= sum.mig() * f64::powi(2.0, -64) {
+        if term.mag() <= sum.mig() * det::powi(2.0, -64) {
             break;
         }
     }
@@ -495,21 +532,74 @@ fn offset_error_bound(tau: f64) -> f64 {
 }
 
 impl ProceduralSweep {
+    /// Builds a screw definition whose arc spans are defined by the station differences.
+    pub(crate) fn create_for_station_widths(
+        profile: &BSplineCurve,
+        motion: ScrewMotion,
+        stations: &[f64],
+        half: f64,
+    ) -> Result<Self> {
+        if !(half > 0.0 && half <= MAX_HALF_ANGLE) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "the supplied half angle is outside the certified limit",
+            ));
+        }
+        let mut halves = Vec::new();
+        for pair in stations.windows(2) {
+            let [a, b] = *pair else {
+                continue;
+            };
+            let span = b - a;
+            let half = 0.5 * span;
+            // TwoSum's residual distinguishes a width that rounded down to the limit.
+            let bv = span - b;
+            let av = span - bv;
+            let above_limit = half == MAX_HALF_ANGLE && (b - av) + (-a - bv) > 0.0;
+            if !(half > 0.0 && half <= MAX_HALF_ANGLE) || above_limit {
+                return Err(SolidError::invalid_input(
+                    OP_CREATE,
+                    "a station span exceeds the certified half-angle limit",
+                ));
+            }
+            halves.push(half);
+        }
+        Self::create(profile, motion, stations, &halves)
+    }
+
     /// The definition of the wall `sweep::screw` builds from `profile` over `stations`
-    /// (the net's knots across the turns, radians, ascending) with spans of half angle
-    /// `half`, under `motion`; its bound certified ([`ProceduralSweep::certify`]).
+    /// (the net's knots across the turns, radians, ascending) with spans of half angles
+    /// `halves` (one per span, in order), under `motion`; its bound certified
+    /// ([`ProceduralSweep::certify`]).
     ///
     /// # Errors
     ///
     /// `InvalidInput` for a profile not of dimension 3 or with numbers not finite or
     /// weights not positive, fewer than two stations, stations not finite or not strictly
-    /// ascending, a half angle out of `(0, MAX_HALF_ANGLE]`, or a bound not certified
-    /// finite; those of reading the profile.
+    /// ascending, not one half angle per span, a half angle out of `(0, MAX_HALF_ANGLE]`,
+    /// or a bound not certified finite; those of reading the profile.
     pub(crate) fn create(
         profile: &BSplineCurve,
         motion: ScrewMotion,
         stations: &[f64],
-        half: f64,
+        halves: &[f64],
+    ) -> Result<Self> {
+        let mut sweep = Self::checked(profile, motion, stations, halves)?;
+        sweep.bound = sweep.certify()?;
+        Ok(sweep)
+    }
+
+    /// [`ProceduralSweep::create`]'s definition with its checks, its bound not yet certified
+    /// (nought).
+    ///
+    /// # Errors
+    ///
+    /// As [`ProceduralSweep::create`]'s, but for the bound's.
+    pub(crate) fn checked(
+        profile: &BSplineCurve,
+        motion: ScrewMotion,
+        stations: &[f64],
+        halves: &[f64],
     ) -> Result<Self> {
         let c = profile.canonical()?;
         let finite = c
@@ -532,52 +622,50 @@ impl ProceduralSweep {
                 "a wall's stations are at least two finite angles, strictly ascending",
             ));
         }
-        if !(half > 0.0 && half <= MAX_HALF_ANGLE) {
+        if halves.len() + 1 != stations.len() {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "a wall has one half angle per span",
+            ));
+        }
+        if !halves.iter().all(|&h| h > 0.0 && h <= MAX_HALF_ANGLE) {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
                 "a span turns more than nothing and at most an eighth of a turn",
             ));
         }
-        let mut profile = profile.copy();
-        profile.set_out_of_bounds_enabled(false);
-        // Joined walls retain their original arc spans, which can have different
-        // widths. The largest bounds every span; turn_at uses each local width.
-        let half = stations.windows(2).fold(half, |largest, pair| match pair {
-            [a, b] => largest.max(0.5 * (b - a)),
-            _ => largest,
-        });
-        let rounded_past_limit = stations.windows(2).any(|pair| match pair {
-            [a, b] if b - a == 2.0 * MAX_HALF_ANGLE => {
-                // TwoSum's residual for b + (-a) disambiguates an exact span
-                // just above the limit that rounded down to it. The sum is
-                // finite here; no overflow is possible in these residuals.
-                // Shewchuk (1997), §2.4, https://www.cs.cmu.edu/~quake/robust.html.
-                let span = b - a;
-                let bv = span - b;
-                let av = span - bv;
-                (b - av) + (-a - bv) > 0.0
-            }
-            _ => false,
-        });
-        if half > MAX_HALF_ANGLE || rounded_past_limit {
+        // The builder places each knot by interpolating the ends of its piece. The
+        // nominal arc width and the difference of two knots may differ by rounding.
+        // Reject a larger mismatch before the span certificate uses that arc.
+        if !stations.windows(2).zip(halves).all(|(pair, &half)| {
+            let [a, b] = *pair else {
+                return false;
+            };
+            let width_error = (Ivl::from(b) - Ivl::from(a) - Ivl::from(2.0 * half)).mag();
+            let scale = a.abs().max(b.abs()).max(2.0 * half);
+            width_error <= gamma(16) * scale
+        }) {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
-                "a station span exceeds the certified half-angle limit",
+                "a half angle does not match its station span",
             ));
         }
-        let mut sweep = Self {
+        let mut profile = profile.copy();
+        profile.set_out_of_bounds_enabled(false);
+        let sweep = Self {
             profile,
             offset: None,
             motion: Motion::Screw(motion),
             stations: stations.to_vec(),
-            half,
-            tau: (0.5 * half).tan(),
+            halves: halves.to_vec(),
+            taus: halves.iter().map(|h| det::tan(0.5 * h)).collect(),
             bound: 0.0,
             map: SweepMap::default(),
             runtime_allowance: OnceLock::new(),
             checked_cache: std::sync::Arc::default(),
+            label: false,
+            net_boundary: false,
         };
-        sweep.bound = sweep.certify()?;
         Ok(sweep)
     }
 
@@ -618,16 +706,49 @@ impl ProceduralSweep {
         &self.stations
     }
 
-    /// The spans' half angle.
+    /// The spans' largest half angle (nought for a path motion).
     #[must_use]
-    pub const fn half_angle(&self) -> f64 {
-        self.half
+    pub fn half_angle(&self) -> f64 {
+        self.halves.iter().fold(0.0_f64, |m, &h| m.max(h))
+    }
+
+    /// Each span's half angle, in order: one per span of [`ProceduralSweep::stations`]
+    /// for a screw motion, none for a path motion.
+    #[must_use]
+    pub fn half_angles(&self) -> &[f64] {
+        &self.halves
     }
 
     /// The net's certified distance from the definition.
     #[must_use]
     pub const fn bound(&self) -> f64 {
         self.bound
+    }
+
+    /// Whether the definition is the wall's label only: the wall a record names by its
+    /// definition, read back from it. The kernel works on such a wall's net alone, exactly as
+    /// on a plain B-spline (no evaluation reads the definition:
+    /// [`crate::surface::surface::Surface::procedural_sweep`] is `None` for it), carries the
+    /// definition with the net through copies, pieces, moves and reparametrisations as it does a
+    /// live one, and writes it back to the record ([`record`]). Its bound is the record's, never
+    /// re-proved, since nothing reads it as one.
+    #[must_use]
+    pub const fn is_label(&self) -> bool {
+        self.label
+    }
+
+    /// Makes this definition the wall's label only ([`ProceduralSweep::is_label`]).
+    pub(crate) fn make_label(&mut self) {
+        self.label = true;
+    }
+
+    /// Use the exact spline geometry for a face sewn to rational cylinder paths.
+    pub(crate) fn keep_net_boundary(&mut self) {
+        self.net_boundary = true;
+    }
+
+    pub(crate) const fn has_net_boundary(&self) -> bool {
+        self.net_boundary
     }
 
     /// Whether the net answers an evaluation on `k`: the innermost [`NetScope`] asks for
@@ -681,11 +802,11 @@ impl ProceduralSweep {
         let (Some(&t0), Some(&t1)) = (self.stations.get(i), self.stations.get(i + 1)) else {
             return (t, 1.0);
         };
+        let tau = self.taus.get(i).copied().unwrap_or(0.0);
         let width = t1 - t0;
         let s = 2.0 * (t - t0) / width - 1.0;
-        let tau = (0.25 * width).tan();
         let x = tau * s;
-        let theta = 0.5 * (t0 + t1) + 2.0 * x.atan();
+        let theta = 0.5 * (t0 + t1) + 2.0 * det::atan(x);
         let rate = 2.0 * tau / (1.0 + x * x) * (2.0 / width);
         (theta, rate)
     }
@@ -881,16 +1002,23 @@ impl ProceduralSweep {
             return Ok(self.bound);
         };
         let lam = Ivl::from(m.pitch.abs()) / Ivl::from(TAU);
-        let lift = lam * Ivl::from(lift_error_bound(self.tau));
-        let change = self.largest_change_per_span();
-        let offset = if change > 0.0 {
-            Ivl::from(0.5 * change) * Ivl::from(offset_error_bound(self.tau))
-        } else {
-            Ivl::from(0.0)
+        // Spans of one half angle share its error bounds: each distinct one is enclosed
+        // once, with the largest change across its spans.
+        let mut exact = 0.0_f64;
+        for (tau, change) in self.changes_per_half() {
+            let lift = lam * Ivl::from(lift_error_bound(tau));
+            let offset = if change > 0.0 {
+                Ivl::from(0.5 * change) * Ivl::from(offset_error_bound(tau))
+            } else {
+                Ivl::from(0.0)
+            };
+            exact = exact.max((lift * lift + offset * offset).sqrt().hi);
+        }
+        let floor = self.floor()?;
+        let bound = match &self.offset {
+            Some(section) => (Ivl::from(exact) + Ivl::from(section.bound) + Ivl::from(floor)).hi,
+            None => round_up(exact + floor),
         };
-        let exact = (lift * lift + offset * offset).sqrt().hi;
-        let section = self.offset.as_ref().map_or(0.0, |offset| offset.bound);
-        let bound = (Ivl::from(exact) + Ivl::from(section) + Ivl::from(self.floor()?)).hi;
         if bound.is_finite() && bound > 0.0 {
             Ok(bound)
         } else {
@@ -901,29 +1029,45 @@ impl ProceduralSweep {
         }
     }
 
-    /// An upper bound of the law's change across one span, `|D|`.
-    fn largest_change_per_span(&self) -> f64 {
-        let Motion::Screw(m) = &self.motion else {
-            return 0.0;
+    /// Each distinct `tau` of the spans, in the order first met, with an upper bound of
+    /// the law's change across any one of its spans, `|D|` (nought without a law).
+    fn changes_per_half(&self) -> Vec<(f64, f64)> {
+        let slope = match (&self.motion, self.stations.first(), self.stations.last()) {
+            (Motion::Screw(m), Some(&first), Some(&last)) => m
+                .law
+                .as_ref()
+                .map(|law| law.largest_slope_over(first, last)),
+            _ => None,
         };
-        let Some(law) = m.law.as_ref() else {
-            return 0.0;
-        };
-        let (Some(&first), Some(&last)) = (self.stations.first(), self.stations.last()) else {
-            return 0.0;
-        };
-        let width = self.stations.windows(2).fold(0.0_f64, |m, w| match w {
-            [a, b] => m.max((Ivl::from(*b) - Ivl::from(*a)).hi),
-            _ => m,
-        });
-        (Ivl::from(law.largest_slope_over(first, last)) * Ivl::from(width)).hi
+        let mut widths: Vec<(f64, f64)> = Vec::new();
+        for (w, &tau) in self.stations.windows(2).zip(&self.taus) {
+            let width = match w {
+                [a, b] => (Ivl::from(*b) - Ivl::from(*a)).hi,
+                _ => 0.0,
+            };
+            match widths
+                .iter_mut()
+                .find(|(t, _)| t.to_bits() == tau.to_bits())
+            {
+                Some((_, most)) => *most = most.max(width),
+                None => widths.push((tau, width)),
+            }
+        }
+        widths
+            .into_iter()
+            .map(|(tau, width)| {
+                let change = slope.map_or(0.0, |s| (Ivl::from(s) * Ivl::from(width)).hi);
+                (tau, change)
+            })
+            .collect()
     }
 
     /// The floor of the bound: a forward error bound of how the net is computed and B
     /// and S are evaluated, `G gamma_K (A + (R + lambda) Theta + R)`:
     ///
     /// - A bounds the coordinates of the net's points, `|o| + (max |P_l - o| + delta*) /
-    ///   cos h + lambda Theta` (a mid-span control point is moved out by `1 / cos h`);
+    ///   cos h + lambda Theta` (a mid-span control point is moved out by `1 / cos h`; `h`
+    ///   the spans' largest half angle);
     ///   each coordinate is the sum of a few products of numbers of at most that size;
     /// - `(R + lambda) Theta`: an angle of at most `Theta` (the stations' largest) is
     ///   rounded relative to its size, which turns a point at reach `R` (the profile's
@@ -954,7 +1098,7 @@ impl ProceduralSweep {
                     (lo.min(w), hi.max(w))
                 })
         };
-        let cos_h = self.half.cos();
+        let cos_h = det::cos(self.half_angle());
         let mut dist = 0.0_f64;
         let mut reach = 0.0_f64;
         for &p in &c.control_points {
@@ -1158,8 +1302,8 @@ impl ProceduralSweep {
             offset: None,
             motion: Motion::Path(motion),
             stations,
-            half: 0.0,
-            tau: 0.0,
+            halves: Vec::new(),
+            taus: Vec::new(),
             bound,
             map: SweepMap {
                 swapped: true,
@@ -1167,6 +1311,8 @@ impl ProceduralSweep {
             },
             runtime_allowance: OnceLock::new(),
             checked_cache: std::sync::Arc::default(),
+            label: false,
+            net_boundary: false,
         };
         Ok((sweep, net))
     }
@@ -1186,8 +1332,8 @@ impl ProceduralSweep {
             offset: None,
             motion: Motion::Path(motion),
             stations,
-            half: 0.0,
-            tau: 0.0,
+            halves: Vec::new(),
+            taus: Vec::new(),
             bound,
             map: SweepMap {
                 swapped,
@@ -1195,6 +1341,8 @@ impl ProceduralSweep {
             },
             runtime_allowance: OnceLock::new(),
             checked_cache: std::sync::Arc::default(),
+            label: false,
+            net_boundary: false,
         })
     }
 }
@@ -1326,6 +1474,43 @@ impl<'a> DefinitionRef<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_screw_label_that_proves_its_net_becomes_live() {
+        use crate::surface::surface::Surface;
+        use crate::sweep::screw::screw_net_with_half_angles;
+
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
+        let profile =
+            BSplineCurve::create_line_segment(3, Point3::X, Point3::new(2.0, 0.0, 1.0)).unwrap();
+        let stations = [0.0, 0.2];
+        let halves = [0.1];
+        let mut label =
+            ProceduralSweep::create(&profile, motion.clone(), &stations, &halves).unwrap();
+        label.make_label();
+        let net = screw_net_with_half_angles(&profile, &motion, &stations, &halves).unwrap();
+        let mut wall = Surface::from(net);
+        wall.set_sweep_definition(label.clone());
+        assert!(wall.procedural_sweep().is_none());
+        assert!(record::reactivate_screw_label(&mut wall).unwrap());
+        assert!(wall.procedural_sweep().is_some());
+        assert!(!record::reactivate_screw_label(&mut wall).unwrap());
+
+        let wrong_profile =
+            BSplineCurve::create_line_segment(3, Point3::X * 10.0, Point3::new(11.0, 0.0, 1.0))
+                .unwrap();
+        let wrong_net =
+            screw_net_with_half_angles(&wrong_profile, &motion, &stations, &halves).unwrap();
+        let mut wrong_wall = Surface::from(wrong_net);
+        // An arbitrarily loose bound on the label cannot authorize changing the wall.
+        label.bound = 1e6;
+        wrong_wall.set_sweep_definition(label);
+        assert!(record::reactivate_screw_label(&mut wrong_wall).is_err());
+        assert!(wrong_wall.procedural_sweep().is_none());
+        assert!(wrong_wall
+            .kept_sweep()
+            .is_some_and(ProceduralSweep::is_label));
+    }
+
     /// The certificate reads the profile, motion, stations and half angle, not the map:
     /// after the map is reparametrized and swapped, `certify()` is the bound `create`
     /// stored, bit for bit, so reopening a record takes that bound rather than certifying
@@ -1340,7 +1525,8 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.3, 0.7, 1.2, 1.25];
-        let mut definition = ProceduralSweep::create(&profile, motion, &stations, 0.3).unwrap();
+        let mut definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.3).unwrap();
         let stored = definition.bound.to_bits();
         assert_eq!(definition.certify().unwrap().to_bits(), stored);
         definition.reparametrize_map(true, 1e8, -2.0);
@@ -1363,7 +1549,7 @@ mod tests {
                 sum = if n % 2 == 0 { sum + term } else { sum - term };
                 power = power * r;
                 n += 1;
-                if (c(n) * power).mag() <= sum.mig() * f64::powi(2.0, -64) {
+                if (c(n) * power).mag() <= sum.mig() * det::powi(2.0, -64) {
                     break;
                 }
             }
@@ -1424,7 +1610,8 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Point3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.3, 0.6];
-        let definition = ProceduralSweep::create(&corner, motion, &stations, 0.15).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&corner, motion, &stations, 0.15).unwrap();
         // The face's (u, v) at the profile corner w = 0.5, inverting the parameter map
         // (`definition_parameters`: w = a + b p).
         let at = |w: f64, t: f64| {
@@ -1449,7 +1636,7 @@ mod tests {
     fn atan_is_enclosed() {
         for x in [0.0, 1e-9, 0.05, 0.0985, 0.19891, 0.5] {
             let e = atan_point(x);
-            let y = f64::atan(x);
+            let y = det::atan(x);
             assert!(e.lo <= y && y <= e.hi, "{x}: {e:?} misses {y}");
             assert!(e.hi - e.lo <= 1e-13 * y + 1e-290, "{x}: {e:?} is loose");
         }
@@ -1462,9 +1649,9 @@ mod tests {
     #[test]
     fn the_lift_error_bound_is_its_maximum() {
         for half in [MAX_HALF_ANGLE, 0.1, 1e-3] {
-            let tau = (0.5 * half).tan();
-            let k = 2.0 * (1.0 + tau * tau) * tau.atan() / tau;
-            let e = |x: f64| k * x / (1.0 + x * x) - 2.0 * x.atan();
+            let tau = det::tan(0.5 * half);
+            let k = 2.0 * (1.0 + tau * tau) * det::atan(tau) / tau;
+            let e = |x: f64| k * x / (1.0 + x * x) - 2.0 * det::atan(x);
             let bound = lift_error_bound(tau);
             let mut most = 0.0_f64;
             for i in 0..=20_000 {
@@ -1483,7 +1670,7 @@ mod tests {
     #[test]
     fn the_offset_error_bound_holds_and_is_tight() {
         for half in [MAX_HALF_ANGLE, 0.05] {
-            let tau = (0.5 * half).tan();
+            let tau = det::tan(0.5 * half);
             let bound = offset_error_bound(tau);
             let mut most = 0.0_f64;
             for i in 0..=20_000 {
@@ -1504,7 +1691,9 @@ mod tests {
             BSplineCurve::create_line_segment(3, Point3::X, Point3::new(2.0, 0.0, 1.0)).unwrap();
         let motion = ScrewMotion::new(Point3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let at_limit = [0.0, 2.0 * MAX_HALF_ANGLE];
-        let definition = ProceduralSweep::create(&line, motion.clone(), &at_limit, 0.01).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&line, motion.clone(), &at_limit, 0.01)
+                .unwrap();
         assert_eq!(definition.half_angle(), MAX_HALF_ANGLE);
         assert!(definition.bound().is_finite());
 
@@ -1513,10 +1702,16 @@ mod tests {
         for stations in [
             vec![0.0, 2.0 * MAX_HALF_ANGLE + 1e-6],
             vec![0.0, MAX_HALF_ANGLE, std::f64::consts::PI],
-            vec![-2.0_f64.powi(-55), 2.0 * MAX_HALF_ANGLE],
+            vec![-det::powi(2.0, -55), 2.0 * MAX_HALF_ANGLE],
         ] {
             assert!(
-                ProceduralSweep::create(&line, motion.clone(), &stations, MAX_HALF_ANGLE).is_err(),
+                ProceduralSweep::create_for_station_widths(
+                    &line,
+                    motion.clone(),
+                    &stations,
+                    MAX_HALF_ANGLE
+                )
+                .is_err(),
                 "an oversized station span was admitted: {stations:?}"
             );
         }
@@ -1532,18 +1727,21 @@ mod tests {
         .unwrap();
         let z = Vec3::new(0.0, 0.0, 1.0);
         let motion = ScrewMotion::new(Point3::ZERO, z, 1.5, None).unwrap();
-        let ok = ProceduralSweep::create(&line, motion.clone(), &[0.0, 0.5, 1.0], 0.25);
+        let ok = ProceduralSweep::create(&line, motion.clone(), &[0.0, 0.5, 1.0], &[0.25, 0.25]);
         assert!(ok.is_ok_and(|s| s.bound() > 0.0));
-        for (stations, half) in [
-            (vec![0.0], 0.25),
-            (vec![0.0, 0.0], 0.25),
-            (vec![1.0, 0.0], 0.25),
-            (vec![0.0, f64::NAN], 0.25),
-            (vec![0.0, 1.0], 0.0),
-            (vec![0.0, 1.0], 1.0),
-            (vec![0.0, 1.0], f64::NAN),
+        for (stations, halves) in [
+            (vec![0.0], vec![]),
+            (vec![0.0, 0.0], vec![0.25]),
+            (vec![1.0, 0.0], vec![0.25]),
+            (vec![0.0, f64::NAN], vec![0.25]),
+            (vec![0.0, 1.0], vec![0.0]),
+            (vec![0.0, 1.0], vec![1.0]),
+            (vec![0.0, 1.0], vec![f64::NAN]),
+            (vec![0.0, 1.0], vec![]),
+            (vec![0.0, 1.0], vec![0.25, 0.25]),
+            (vec![0.0, 0.5, 1.0], vec![0.25, 0.0]),
         ] {
-            assert!(ProceduralSweep::create(&line, motion.clone(), &stations, half).is_err());
+            assert!(ProceduralSweep::create(&line, motion.clone(), &stations, &halves).is_err());
         }
         assert!(ScrewMotion::new(Point3::ZERO, Vec3::ZERO, 1.0, None).is_err());
         assert!(ScrewMotion::new(Point3::ZERO, z, 0.0, None).is_err());
@@ -1568,14 +1766,16 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, TAU, None).unwrap();
         let stations = [0.0, 0.2, 0.8];
-        let definition = ProceduralSweep::create(&profile, motion.clone(), &stations, 0.3).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion.clone(), &stations, 0.3)
+                .unwrap();
         let net = crate::sweep::screw::screw_net(&profile, &motion, &stations).unwrap();
         let (before, after) = net.split_at(0.2, SurfParamType::V).unwrap();
         let _exact = NetScope::exact(&k);
 
         // The rational circle parameter has endpoint rate 2*sin(width/2)/width.
         // Unequal spans meet on the same screw but have different one-sided jets.
-        let rates = [0.2_f64, 0.6].map(|width| 2.0 * (width * 0.5).sin() / width);
+        let rates = [0.2_f64, 0.6].map(|width| 2.0 * det::sin(width * 0.5) / width);
         assert!((rates[0] - rates[1]).abs() > 0.01);
         for (ending, width, rate) in [(true, 0.2_f64, rates[0]), (false, 0.6, rates[1])] {
             let side = if ending { Side::Right } else { Side::Left };
@@ -1589,10 +1789,10 @@ mod tests {
                 .unwrap();
             let arm = motion.turn(Vec3::new(1.37, 0.0, 0.37), 0.2);
             let velocity = Vec3::Z.cross(arm) + Vec3::Z;
-            let tau = (width * 0.25).tan();
+            let tau = det::tan(width * 0.25);
             let x = if ending { tau } else { -tau };
             let alpha = 2.0 * tau / width;
-            let second = -4.0 * alpha * alpha * x / (1.0 + x * x).powi(2);
+            let second = -4.0 * alpha * alpha * x / det::powi(1.0 + x * x, 2);
             let expected = [
                 velocity * rate,
                 Vec3::Z.cross(Vec3::Z.cross(arm)) * (rate * rate) + velocity * second,
@@ -1682,9 +1882,13 @@ mod tests {
         for axis in [Vec3::Z, Vec3::new(1.0, 0.3, 0.9)] {
             let motion = ScrewMotion::new(Vec3::ZERO, axis, 1.5, None).unwrap();
             for offset in [false, true] {
-                let mut definition =
-                    ProceduralSweep::create(&profile, motion.clone(), &[0.0, 0.2, 0.7], 0.25)
-                        .unwrap();
+                let mut definition = ProceduralSweep::create_for_station_widths(
+                    &profile,
+                    motion.clone(),
+                    &[0.0, 0.2, 0.7],
+                    0.25,
+                )
+                .unwrap();
                 if offset {
                     definition.offset = Some(OffsetProfile {
                         source: profile.clone(),
@@ -1730,11 +1934,52 @@ mod tests {
             BSplineCurve::create_line_segment(3, Vec3::X, Vec3::new(2.0, 0.0, 1.0)).unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 1.5, None).unwrap();
         let definition =
-            ProceduralSweep::create(&profile, motion, &[3e15, 3e15 + 0.5], 0.25).unwrap();
+            ProceduralSweep::create_for_station_widths(&profile, motion, &[3e15, 3e15 + 0.5], 0.25)
+                .unwrap();
         for order in [0, 1, 4] {
             assert!(definition
                 .evaluate_definition(Point2::new(0.37, 3e15), order, order)
                 .is_err());
         }
+    }
+
+    /// Spans of different half angles: each turns by its own (the angle at a span's end
+    /// is its station), and the bound is the larger half angle's, which a definition of
+    /// that half angle alone has.
+    #[test]
+    fn each_span_keeps_its_own_half_angle() {
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(4.0, 0.0, 0.0),
+            Point3::new(5.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let law = RadialLaw::new(Vec3::X, vec![0.0, 2.0], vec![0.0, 0.5]).unwrap();
+        let motion = ScrewMotion::new(Point3::ZERO, z, 1.5, Some(law)).unwrap();
+        // a span of 0.2 then two of 0.1: half angles 0.1 and 0.05
+        let stations = [0.0, 0.2, 0.3, 0.4];
+        let mixed =
+            ProceduralSweep::create(&line, motion.clone(), &stations, &[0.1, 0.05, 0.05]).unwrap();
+        assert_eq!(mixed.half_angles(), &[0.1, 0.05, 0.05]);
+        assert_eq!(mixed.half_angle(), 0.1);
+        for (t, want) in [(0.0, 0.0), (0.2, 0.2), (0.3, 0.3), (0.4, 0.4)] {
+            assert!((mixed.turn_at(t).0 - want).abs() < 1e-15, "{t}");
+        }
+        // mid-span, the arc turns as a span of its own half angle does
+        for (t0, t1, half) in [(0.0_f64, 0.2_f64, 0.1_f64), (0.2, 0.3, 0.05)] {
+            let t = t0 + 0.3 * (t1 - t0);
+            let s = 2.0 * (t - t0) / (t1 - t0) - 1.0;
+            let want = 0.5 * (t0 + t1) + 2.0 * det::atan(det::tan(0.5 * half) * s);
+            assert!((mixed.turn_at(t).0 - want).abs() < 1e-15, "{t}");
+        }
+        let wide = ProceduralSweep::create(&line, motion.clone(), &[0.0, 0.2], &[0.1]).unwrap();
+        let narrow =
+            ProceduralSweep::create(&line, motion, &[0.2, 0.3, 0.4], &[0.05, 0.05]).unwrap();
+        assert!(narrow.bound() < wide.bound());
+        // the floor grows with the stations' largest angle: the wide span alone has the
+        // same error terms over smaller angles
+        assert!(mixed.bound() >= wide.bound());
+        assert!(mixed.bound() <= wide.bound() * (1.0 + 1e-6));
     }
 }

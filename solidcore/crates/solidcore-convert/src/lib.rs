@@ -31,7 +31,9 @@
 //! | [`BlendDefinition`](solidcore_record::brep::blend::BlendDefinition) (a face's blend) | `FaceDefinition` | [`blend::blend`] | [`blend::record_blend`] |
 //!
 //! [`brep`] converts the record's B-rep to the kernel's body and back; [`cell_grid`] the cell
-//! grid's spec and plan; [`develop`] a sheet metal part's surfaces and its flat pattern.
+//! grid's spec and plan; [`develop`] a sheet metal part's surfaces and its flat pattern; [`frame`]
+//! frame-stock pieces, members and gusset supports; [`shaft_spline`] a shaft spline's numbers,
+//! plan and outlines.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_methods)]
@@ -41,7 +43,10 @@ pub mod brep;
 pub mod cell_grid;
 pub mod curve_context;
 pub mod develop;
-mod sweep;
+pub mod frame;
+pub mod round_face;
+pub mod shaft_spline;
+pub mod sweep;
 
 use solidcore::eval as k;
 use solidcore::prism::profile as kp;
@@ -313,7 +318,7 @@ fn record_curve_inner(c: k::Curve) -> Curve {
 pub fn procedural_sweep(
     s: &solidcore_record::brep::sweep::ProceduralSweepRecord,
 ) -> solidcore::eval::geometry::sweep::ProceduralSweepRecord {
-    sweep::sweep(s)
+    sweep::procedural_sweep(s)
 }
 
 /// The kernel's procedural-sweep DTO as the portable record.
@@ -321,7 +326,7 @@ pub fn procedural_sweep(
 pub fn record_procedural_sweep(
     s: solidcore::eval::geometry::sweep::ProceduralSweepRecord,
 ) -> solidcore_record::brep::sweep::ProceduralSweepRecord {
-    sweep::record_sweep(s)
+    sweep::record_procedural_sweep(s)
 }
 
 /// A record surface as the kernel's; refuses geometry deeper than [`MAX_DEPTH`].
@@ -335,7 +340,9 @@ pub fn surface(s: &Surface) -> Result<k::Surface, Invalid> {
 /// definition crosses with [`blend`].
 fn surface_inner(s: &Surface) -> Result<k::Surface, Invalid> {
     Ok(match s {
-        Surface::ProceduralSweep(s) => k::Surface::ProceduralSweep(Box::new(sweep::sweep(s))),
+        Surface::ProceduralSweep(s) => {
+            k::Surface::ProceduralSweep(Box::new(sweep::procedural_sweep(s)))
+        }
         Surface::Plane {
             origin,
             u_axis,
@@ -422,6 +429,11 @@ fn surface_inner(s: &Surface) -> Result<k::Surface, Invalid> {
                 "a blend's label: its geometry is the face's NURBS form",
             ))
         }
+        Surface::Sweep { .. } => {
+            return Err(Invalid(
+                "a sweep's label: its geometry is the face's NURBS form",
+            ))
+        }
     })
 }
 
@@ -436,7 +448,7 @@ pub fn record_surface(s: k::Surface) -> Result<Surface, Invalid> {
 fn record_surface_inner(s: k::Surface) -> Surface {
     match s {
         k::Surface::ProceduralSweep(s) => {
-            Surface::ProceduralSweep(Box::new(sweep::record_sweep(*s)))
+            Surface::ProceduralSweep(Box::new(sweep::record_procedural_sweep(*s)))
         }
         k::Surface::Plane {
             origin,
@@ -661,5 +673,19 @@ pub fn record_region2(r: &kp::Region2) -> Region2 {
     Region2 {
         outer: record_loop2(&r.outer),
         holes: r.holes.iter().map(record_loop2).collect(),
+    }
+}
+
+/// The kernel's standing of an imported cubic as the record's.
+#[must_use]
+pub fn record_cubic_standing(
+    s: solidcore::curve::hermite_curve::CubicStanding,
+) -> solidcore_record::curve_query::CubicStanding {
+    use solidcore::curve::hermite_curve::CubicStanding as K;
+    use solidcore_record::curve_query::CubicStanding as R;
+    match s {
+        K::Chord => R::Chord,
+        K::Curve => R::Curve,
+        K::Refused => R::Refused,
     }
 }

@@ -64,15 +64,15 @@ fn overrun(range: Ivl, lo: f64, hi: f64) -> Ivl {
     )
 }
 
-fn screw_point(wall: &Wall<'_>, source: [Ivl; 3], span: [f64; 2], t: Jet) -> Result<Vector> {
+fn screw_point(wall: &Wall<'_>, source: [Ivl; 3], span: [f64; 3], t: Jet) -> Result<Vector> {
     let motion = wall
         .definition
         .screw()
         .ok_or_else(|| bad("missing paired screw motion"))?;
-    let [a, b] = span;
+    let [a, b, half] = span;
     let width = Ivl::from(b) - Ivl::from(a);
     let mid = (Ivl::from(a) + Ivl::from(b)) / Ivl::from(2.0);
-    let tau = certificate::tan(width / Ivl::from(4.0))?;
+    let tau = certificate::tan(Ivl::from(half) * Ivl::from(0.5))?;
     let q = constant(tau) * (number(2.0) * (t - number(a)) / constant(width) - number(1.0));
     let denominator = number(1.0) + q * q;
     let (sm, cm) = sin_cos_certified(mid);
@@ -305,11 +305,16 @@ pub(super) fn certify(
     let source = wall.section.point_enclosure(Ivl::from(x))?;
     let turn_speed = wall.section.speed_upper_bounds(Ivl::from(x))?[1];
     let mut global_rate = 0.0_f64;
-    for pair in wall.definition.stations().windows(2) {
+    for (pair, &half) in wall
+        .definition
+        .stations()
+        .windows(2)
+        .zip(wall.definition.half_angles())
+    {
         let [a, b] = *pair else { continue };
         let width = Ivl::from(b) - Ivl::from(a);
-        global_rate = global_rate
-            .max((Ivl::from(4.0) * certificate::tan(width / Ivl::from(4.0))? / width).hi);
+        let tau = certificate::tan(Ivl::from(half) * Ivl::from(0.5))?;
+        global_rate = global_rate.max((Ivl::from(4.0) * tau / width).hi);
     }
     let mut bound = 0.0_f64;
     let mut remaining = MAX_SPANS;
@@ -322,7 +327,7 @@ pub(super) fn certify(
                 .checked_sub(1)
                 .ok_or_else(|| bad("paired cylinder Taylor budget exceeded"))?;
             let mid = lo + (hi - lo) * 0.5;
-            let (sa, sb) = super::super::span(wall.definition, mid)?;
+            let (sa, sb, half) = super::super::span(wall.definition, mid)?;
             let center = Jet::of_terms(Ivl::from(mid), Ivl::from(1.0));
             let whole = Jet::of_terms(Ivl::new(lo, hi), Ivl::from(1.0));
             let uv_center = pcurve(stored, [a, b], center);
@@ -335,7 +340,7 @@ pub(super) fn certify(
                 .find(|arc| angular.mid() >= arc.parameter[0] && angular.mid() <= arc.parameter[1])
                 .ok_or_else(|| bad("paired cylinder lies outside its polar spans"))?;
             let dc = sub(
-                screw_point(wall, source, [sa, sb], center)?,
+                screw_point(wall, source, [sa, sb, half], center)?,
                 cylinder_point(cylinder, arc, height, uv_center),
             );
             let [dx, dy, dz] = coefficient(dc, 0).map(|v| Ivl::from(v.mig()));
@@ -346,7 +351,7 @@ pub(super) fn certify(
                 ));
             }
             let di = sub(
-                screw_point(wall, source, [sa, sb], whole)?,
+                screw_point(wall, source, [sa, sb, half], whole)?,
                 cylinder_point(cylinder, arc, height, uv_whole),
             );
             let h = Ivl::from(

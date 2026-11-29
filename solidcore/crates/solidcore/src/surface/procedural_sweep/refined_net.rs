@@ -150,7 +150,7 @@ fn lift_error_for_pieces(
     let bad = |reason| SolidError::invalid_input(OP, reason);
     let lambda = Ivl::from(motion.pitch().abs()) / Ivl::from(core::f64::consts::TAU);
     let mut error = 0.0_f64;
-    for pair in definition.stations.windows(2) {
+    for (pair, &half) in definition.stations.windows(2).zip(&definition.halves) {
         let [a, b] = *pair else {
             return Err(bad("invalid original span"));
         };
@@ -158,7 +158,7 @@ fn lift_error_for_pieces(
         if width.lo <= 0.0 {
             return Err(bad("original stations are not ascending"));
         }
-        let original_tan = tan_certified(width * Ivl::from(0.25));
+        let original_tan = tan_certified(Ivl::from(half) * Ivl::from(0.5));
         let sub_tan = tan_certified(original_tan / Ivl::from(pieces as f64));
         let bound = (lambda * Ivl::from(super::lift_error_bound(sub_tan.hi))).hi;
         if bound.is_nan() {
@@ -217,7 +217,7 @@ pub(super) fn candidate_refined_net(
     }
     let mut cuts = Vec::new();
     let mut spans = Vec::new();
-    for parent in stations.windows(2) {
+    for (parent, &tau) in stations.windows(2).zip(&definition.taus) {
         let [first, last] = *parent else {
             return Err(bad("invalid original span"));
         };
@@ -240,7 +240,7 @@ pub(super) fn candidate_refined_net(
             }
             let x = (previous - first) / width;
             let y = (next - first) / width;
-            let weights = subarc_weights((width * 0.25).tan(), x, y)?;
+            let weights = subarc_weights(tau, x, y)?;
             let t0 = definition.turn_at(previous).0;
             let t1 = definition.turn_at(next).0;
             let net = screw_net(profile, motion, &[t0, t1])?.canonical()?;
@@ -327,7 +327,7 @@ fn signed_atan(x: Ivl) -> Ivl {
 
 /// Select an original definition span for a net cell. A cell may not cross a
 /// definition station; its endpoint may coincide with that station.
-fn original_span(stations: &[f64], left: f64, right: f64) -> Result<(f64, f64)> {
+fn original_span(stations: &[f64], left: f64, right: f64) -> Result<(usize, f64, f64)> {
     let bad = || SolidError::invalid_input(OP, "a refined cell crosses an original station");
     let index = stations
         .partition_point(|&t| t <= left)
@@ -340,7 +340,7 @@ fn original_span(stations: &[f64], left: f64, right: f64) -> Result<(f64, f64)> 
     if !(a <= left && left < right && right <= b) {
         return Err(bad());
     }
-    Ok((a, b))
+    Ok((index, a, b))
 }
 
 type IVec3 = [Ivl; 3];
@@ -485,12 +485,16 @@ pub(super) fn candidate_coefficient_error(
         if !(left < right) {
             return Err(bad("refined knots must ascend"));
         }
-        let (first, last) = original_span(&definition.stations, left, right)?;
+        let (index, first, last) = original_span(&definition.stations, left, right)?;
         let width = Ivl::from(last) - Ivl::from(first);
         if width.lo <= 0.0 {
             return Err(bad("invalid original span"));
         }
-        let tau = tan_certified(width * Ivl::from(0.25));
+        let &half = definition
+            .halves
+            .get(index)
+            .ok_or_else(|| bad("missing half angle"))?;
+        let tau = tan_certified(Ivl::from(half) * Ivl::from(0.5));
         let midpoint = (Ivl::from(first) + Ivl::from(last)) * Ivl::from(0.5);
         let normalized = |t: f64| {
             let x = (Ivl::from(t) - Ivl::from(first)) / width;
@@ -729,12 +733,16 @@ fn exact_real_error_bound(
         let [a, b] = *pair else {
             return Err(bad("invalid refined knot span"));
         };
-        let (first, last) = original_span(&definition.stations, a, b)?;
+        let (index, first, last) = original_span(&definition.stations, a, b)?;
         let width = Ivl::from(last) - Ivl::from(first);
         if width.lo <= 0.0 {
             return Err(bad("invalid original span"));
         }
-        let tau = tan_certified(width * Ivl::from(0.25));
+        let &half = definition
+            .halves
+            .get(index)
+            .ok_or_else(|| bad("missing half angle"))?;
+        let tau = tan_certified(Ivl::from(half) * Ivl::from(0.5));
         let normalize = |t: f64| {
             let x = (Ivl::from(t) - Ivl::from(first)) / width;
             Ivl::new(x.lo.max(0.0), x.hi.min(1.0))
@@ -924,6 +932,7 @@ pub(super) fn certify_refined(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
     use crate::surface::procedural_sweep::lift_error_bound;
 
     #[test]
@@ -941,7 +950,9 @@ mod tests {
         let stations: Vec<_> = (0..=560)
             .map(|i| f64::from(i) * std::f64::consts::PI / 28.0)
             .collect();
-        let definition = ProceduralSweep::create(&profile, motion.clone(), &stations, 0.1).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion.clone(), &stations, 0.1)
+                .unwrap();
         assert!(lift_error_for_pieces(&definition, &motion, 2).unwrap() > 5e-7);
         assert!(lift_error_for_pieces(&definition, &motion, 3).unwrap() <= 5e-7);
         let pieces = pieces_for_lift(&definition, 5e-7).unwrap();
@@ -959,7 +970,7 @@ mod tests {
 
     #[test]
     fn restricted_weights_keep_the_old_angle_and_reduce_the_lift_bound() {
-        let tau = (0.3_f64 / 4.0).tan();
+        let tau = det::tan(0.3 / 4.0);
         let original = lift_error_bound(tau);
         for (a, b) in [(0.0, 0.5), (0.5, 1.0)] {
             let w = subarc_weights(tau, a, b).unwrap();
@@ -968,14 +979,14 @@ mod tests {
             // derivation above, not these evaluations.
             for x in [0.13, 0.37, 0.71] {
                 let old_t = a + (b - a) * x;
-                let old_angle = 2.0 * (tau * (2.0 * old_t - 1.0)).atan();
+                let old_angle = 2.0 * det::atan(tau * (2.0 * old_t - 1.0));
                 let ratio = (w.scale[2].mid() / w.scale[0].mid()).sqrt();
                 let local = ratio * x / (1.0 - x + ratio * x);
-                let start = 2.0 * (tau * (2.0 * a - 1.0)).atan();
-                let end = 2.0 * (tau * (2.0 * b - 1.0)).atan();
+                let start = 2.0 * det::atan(tau * (2.0 * a - 1.0));
+                let end = 2.0 * det::atan(tau * (2.0 * b - 1.0));
                 let half = (end - start) * 0.5;
-                let new_angle =
-                    (start + end) * 0.5 + 2.0 * ((half * 0.5).tan() * (2.0 * local - 1.0)).atan();
+                let new_angle = (start + end) * 0.5
+                    + 2.0 * det::atan(det::tan(half * 0.5) * (2.0 * local - 1.0));
                 assert!((old_angle - new_angle).abs() < 1e-14);
             }
             assert!(w.old[1].lo <= (w.scale[1] * w.middle).hi);
@@ -999,7 +1010,8 @@ mod tests {
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.3];
         let definition =
-            ProceduralSweep::create(&profile, motion.clone(), &stations, 0.15).unwrap();
+            ProceduralSweep::create_for_station_widths(&profile, motion.clone(), &stations, 0.15)
+                .unwrap();
         let old = screw_net(&profile, &motion, &stations).unwrap();
         let refined = candidate_refined_net(&definition, &profile, 4).unwrap();
         let coefficient_error = candidate_coefficient_error(&definition, &refined).unwrap();
@@ -1078,7 +1090,8 @@ mod tests {
             OffsetProfile::build(&source, &motion, 0.1, [0.0, 1.0], 1e-6).unwrap();
         assert!(profile.canonical().unwrap().control_points.len() > 2);
         let stations = [0.0, 0.23, 0.53, 0.78];
-        let mut definition = ProceduralSweep::create(&profile, motion, &stations, 0.15).unwrap();
+        let mut definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.15).unwrap();
         definition.invalidate_runtime_allowance();
         definition.offset = Some(offset);
         let net = candidate_refined_net(&definition, &profile, 4).unwrap();
@@ -1116,7 +1129,8 @@ mod tests {
         let stations: Vec<_> = (0..=100)
             .map(|i| (f64::from(i) * 10.0 * TAU) / 100.0)
             .collect();
-        let mut definition = ProceduralSweep::create(&profile, motion, &stations, 0.32).unwrap();
+        let mut definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.32).unwrap();
         definition.invalidate_runtime_allowance();
         definition.offset = Some(offset);
         let pieces = pieces_for_lift(&definition, 3e-6).unwrap();
@@ -1147,7 +1161,8 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.25, 0.5];
-        let mut definition = ProceduralSweep::create(&profile, motion, &stations, 0.125).unwrap();
+        let mut definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.125).unwrap();
         let mut net = candidate_refined_net(&definition, &profile, 4).unwrap();
         net.reverse(SurfParamType::U).unwrap();
         net.reverse(SurfParamType::V).unwrap();
@@ -1185,7 +1200,8 @@ mod tests {
         let (profile, offset) =
             OffsetProfile::build(&source, &motion, 0.1, [0.0, 1.0], 1e-6).unwrap();
         let stations = [0.0, 0.25, 0.5];
-        let mut definition = ProceduralSweep::create(&profile, motion, &stations, 0.125).unwrap();
+        let mut definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.125).unwrap();
         definition.offset = Some(offset);
         let (mut net, pieces) = build_refined(&definition, &profile, 3e-6).unwrap();
         net.reverse(SurfParamType::U).unwrap();
@@ -1242,7 +1258,8 @@ mod tests {
         let original_axis = motion.axis();
         let stations = [0.0, 0.25];
         let net = screw_net(&profile, &motion, &stations).unwrap();
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.125).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.125).unwrap();
         let record = definition.to_record(&net).unwrap();
         let restored = ProceduralSweep::from_record(&record).unwrap();
         let restored_axis = restored
@@ -1270,7 +1287,8 @@ mod tests {
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.25];
         let net = screw_net(&profile, &motion, &stations).unwrap();
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.125).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.125).unwrap();
         for axis in [
             [2.0, 0.0, 0.0],
             [0.0, 0.0, 0.0],

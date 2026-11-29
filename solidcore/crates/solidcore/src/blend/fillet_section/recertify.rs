@@ -40,19 +40,20 @@
 //! accepts degrees at most 16, at most 262,144 retained interval coefficients, and at most
 //! eight million refinement steps or coefficient comparisons.
 
+use crate::math::det;
 use core::cmp::Ordering;
 
-use super::certificate::{gn_certify_span, gn_certify_span_reusing, GnLaw, NurbsCurve, SpanReuse};
+use super::certificate::{gn_certify_span, gn_certify_span_reusing, NurbsCurve, SpanReuse};
 use super::continuation::{growth, section_degree, section_weight_range};
 use super::interval::Ivl;
 use super::section::{
-    certificate_faces, crosses_knot, inner_knots, net_of_spans, param, varying, NetForm,
-    StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
+    certificate_faces, crosses_knot, inner_knots, net_of_spans, param, section_law, varying,
+    NetForm, StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
 };
 use super::series::Trunc;
 use super::station::{as_b_spline, GnStation, Nurbs, STATION_STEP};
 use crate::error::blend::{BlendFailure, SectionInput, SectionLimit, SectionProof};
-use crate::error::{Result, SolidError};
+use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -161,7 +162,7 @@ fn extrapolate_curve(pts: &[Hpt], lo: f64, hi: f64) -> Result<(Vec<Hpt>, f64)> {
         )
     })?;
     #[allow(clippy::cast_precision_loss)]
-    let err = d as f64 * gamma(4) * lambda.powi(exp) * size;
+    let err = d as f64 * gamma(4) * det::powi(lambda, exp) * size;
     if err.is_finite() {
         Ok((out, err))
     } else {
@@ -354,22 +355,18 @@ fn net_distance_with_cross<M: NetMetric>(
 ) -> Result<f64> {
     let flat = |n: &[Vec<MetricPoint<M>>]| n.iter().flatten().copied().collect::<Vec<_>>();
     let (pb, ph) = (flat(b), flat(h));
-    if pb.len() != ph.len() || pb.is_empty() {
+    let Some(first) = ph.first().copied().filter(|_| pb.len() == ph.len()) else {
         return Err(SolidError::invalid_input(
             OP,
             "the net is not of its definition's degrees",
         ));
-    }
+    };
     if !pb.iter().chain(&ph).all(|&(_, w)| M::positive(w)) {
         return Err(SolidError::invalid_input(
             OP,
             "a weight of the net is not positive",
         ));
     }
-    let first = ph
-        .first()
-        .copied()
-        .ok_or_else(|| SolidError::blend_missing(OP, "the first homogeneous control"))?;
     let c = M::euclid(first);
     let mut d_points = 0.0_f64;
     let mut reach = 0.0_f64;
@@ -379,15 +376,8 @@ fn net_distance_with_cross<M: NetMetric>(
     }
     let mut cross = saved_cross.unwrap_or(0.0);
     if saved_cross.is_none() {
-        for (i, &(_, wi)) in pb.iter().enumerate() {
-            let vi = ph
-                .get(i)
-                .map(|q| q.1)
-                .ok_or_else(|| SolidError::blend_missing(OP, "a homogeneous control's weight"))?;
-            for (j, &(_, wj)) in pb.iter().enumerate() {
-                let vj = ph.get(j).map(|q| q.1).ok_or_else(|| {
-                    SolidError::blend_missing(OP, "a homogeneous control's weight")
-                })?;
+        for (&(_, wi), &(_, vi)) in pb.iter().zip(&ph) {
+            for (&(_, wj), &(_, vj)) in pb.iter().zip(&ph) {
                 cross = cross.max(M::cross(wi, vi, wj, vj));
             }
         }
@@ -517,17 +507,28 @@ fn bezier_spans(knots: &[f64], degree: usize, count: usize) -> Result<Vec<Bezier
 
 impl BezierNet {
     fn new(net: &BSplineSurface) -> Result<Self> {
-        let nurb = net
-            .gw_nurb()
-            .ok_or_else(|| SolidError::blend_missing(OP, "the net's NURBS form"))?;
+        let nurb = net.gw_nurb().ok_or_else(|| {
+            Failure::new(
+                OP,
+                BlendFailure::Defect {
+                    why:
+                        "the certificate net has no NURBS data, although a B-spline surface holds \
+                    that representation",
+                },
+            )
+            .with_status(SM_ERR_NULL_POINTER)
+            .into_error()
+        })?;
         let (p, q) = nurb.degrees();
         let (n, m, _, _) = nurb.array_sizes();
         let nu = n
             .checked_add(1)
-            .ok_or_else(|| SolidError::blend_failed(OP, "the net's control count overflows"))?;
+            .ok_or_else(|| SolidError::blend(OP, BlendFailure::Defect { why: "the NURBS control count overflows, although the surface already stores that \
+                    many controls" }))?;
         let nv = m
             .checked_add(1)
-            .ok_or_else(|| SolidError::blend_failed(OP, "the net's control count overflows"))?;
+            .ok_or_else(|| SolidError::blend(OP, BlendFailure::Defect { why: "the NURBS control count overflows, although the surface already stores that \
+                    many controls" }))?;
         if nu
             .checked_mul(nv)
             .is_none_or(|n| n > MAPPED_MAX_COEFFICIENTS)
@@ -542,10 +543,8 @@ impl BezierNet {
         }
         for row in nurb.rows() {
             if row.len() != nv {
-                return Err(SolidError::blend_failed(
-                    OP,
-                    "the net's rows are not all the same length",
-                ));
+                return Err(SolidError::blend(OP, BlendFailure::Defect { why: "a row has a different control count from the NURBS metadata, although the \
+                    surface stores a rectangular net" }));
             }
             for c in row {
                 let w = if c.w == NOW { 1.0 } else { c.w };
@@ -598,12 +597,14 @@ impl BezierNet {
                     .get(u.first + i)
                     .and_then(|row| row.get(v.first + j))
                     .copied()
-                    .ok_or_else(|| SolidError::blend_missing(OP, "a net control point"))?;
+                    .ok_or_else(|| Failure::new(OP, BlendFailure::Defect { why: "a Bezier span has no control at an index in its degree window, although the \
+                    spans were taken from the refined net" }).with_status(SM_ERR_NULL_POINTER).into_error())?;
                 let (s, t) = if swapped { (j, i) } else { (i, j) };
                 let s = if flip[0] { ds - s } else { s };
                 let t = if flip[1] { dt - t } else { t };
                 *net.get_mut(s).and_then(|r| r.get_mut(t)).ok_or_else(|| {
-                    SolidError::blend_missing(OP, "the mapped net's control point")
+                    Failure::new(OP, BlendFailure::Defect { why: "a control was mapped outside the Bezier cell, although its indices were \
+                    only exchanged or reversed within the cell degrees" }).with_status(SM_ERR_NULL_POINTER).into_error()
                 })? = point;
             }
         }
@@ -631,16 +632,23 @@ fn insert_interval_knot(
     k: usize,
     mult: usize,
 ) -> Result<Vec<IHpt>> {
-    let unchanged = k
-        .checked_sub(degree)
-        .ok_or_else(|| SolidError::blend_failed(OP, "the knot index is below the degree"))?;
+    let unchanged = k.checked_sub(degree).ok_or_else(|| {
+        SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why: "the insertion span starts before the degree, although the active knot was \
+                    chosen inside a clamped domain",
+            },
+        )
+    })?;
     (0..=points.len())
         .map(|i| {
             let at = |i| {
                 points
                     .get(i)
                     .copied()
-                    .ok_or_else(|| SolidError::blend_missing(OP, "a curve control point"))
+                    .ok_or_else(|| Failure::new(OP, BlendFailure::Defect { why: "knot insertion could not read a control point within the index range set by \
+                    its validated knots and degree" }).with_status(SM_ERR_NULL_POINTER).into_error())
             };
             if i <= unchanged {
                 return at(i);
@@ -651,11 +659,13 @@ fn insert_interval_knot(
             let lo = knots
                 .get(i)
                 .copied()
-                .ok_or_else(|| SolidError::blend_missing(OP, "a knot below the span"))?;
+                .ok_or_else(|| Failure::new(OP, BlendFailure::Defect { why: "knot insertion could not read the lower knot, although the validated vector \
+                    covers every control in its span" }).with_status(SM_ERR_NULL_POINTER).into_error())?;
             let hi = knots
                 .get(i + degree)
                 .copied()
-                .ok_or_else(|| SolidError::blend_missing(OP, "a knot above the span"))?;
+                .ok_or_else(|| Failure::new(OP, BlendFailure::Defect { why: "knot insertion could not read the upper knot, although the validated vector \
+                    covers its active controls through the degree" }).with_status(SM_ERR_NULL_POINTER).into_error())?;
             let alpha = (Ivl::from(knot) - Ivl::from(lo)) / (Ivl::from(hi) - Ivl::from(lo));
             if !alpha.lo.is_finite() || !alpha.hi.is_finite() {
                 return Err(SolidError::invalid_input(
@@ -692,7 +702,8 @@ fn refine_bezier(
                 .filter(|n| *n <= MAPPED_MAX_COEFFICIENTS)
                 .ok_or_else(|| SolidError::invalid_input(OP, "mapped net coefficient budget"))?;
             *work = work.checked_add(next).ok_or_else(|| {
-                SolidError::blend_failed(OP, "the refinement work count overflows")
+                SolidError::blend(OP, BlendFailure::Defect { why: "the refinement work counter overflows, although each step and the preceding \
+                    total are bounded by the budgets" })
             })?;
             if *work > MAPPED_MAX_WORK {
                 return Err(SolidError::invalid_input(
@@ -704,7 +715,8 @@ fn refine_bezier(
                 .partition_point(|x| *x <= knot)
                 .checked_sub(1)
                 .ok_or_else(|| {
-                    SolidError::blend_failed(OP, "the knot lies before the first knot")
+                    SolidError::blend(OP, BlendFailure::Defect { why: "the insertion search found no preceding knot, although the inserted knot \
+                    came from the same validated interior knot runs" })
                 })?;
             let mut refined = Vec::new();
             if u {
@@ -714,7 +726,8 @@ fn refine_bezier(
                         .iter()
                         .map(|row| {
                             row.get(j).copied().ok_or_else(|| {
-                                SolidError::blend_missing(OP, "a net column's control")
+                                Failure::new(OP, BlendFailure::Defect { why: "a row has no control in a column taken from the net width, although the net \
+                    was constructed rectangular" }).with_status(SM_ERR_NULL_POINTER).into_error()
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
@@ -727,7 +740,8 @@ fn refine_bezier(
                         cols.iter()
                             .map(|col| {
                                 col.get(i).copied().ok_or_else(|| {
-                                    SolidError::blend_missing(OP, "a refined column's control")
+                                    Failure::new(OP, BlendFailure::Defect { why: "a refined column ends before the other columns, although the same \
+                    subdivision was done on each column" }).with_status(SM_ERR_NULL_POINTER).into_error()
                                 })
                             })
                             .collect::<Result<Vec<_>>>()?,
@@ -783,7 +797,8 @@ fn interval_patch(net: &[Vec<IHpt>], s: [Ivl; 2], t: [Ivl; 2]) -> Result<Vec<Vec
             .map(|r| {
                 r.get(j)
                     .copied()
-                    .ok_or_else(|| SolidError::blend_missing(OP, "a net column's control"))
+                    .ok_or_else(|| Failure::new(OP, BlendFailure::Defect { why: "a row has no control in a column taken from the net width, although the net \
+                    was constructed rectangular" }).with_status(SM_ERR_NULL_POINTER).into_error())
             })
             .collect::<Result<Vec<_>>>()?;
         cut_columns.push(interval_sub_curve(&column, s[0], s[1]));
@@ -795,7 +810,8 @@ fn interval_patch(net: &[Vec<IHpt>], s: [Ivl; 2], t: [Ivl; 2]) -> Result<Vec<Vec
                 .map(|c| {
                     c.get(i)
                         .copied()
-                        .ok_or_else(|| SolidError::blend_missing(OP, "a refined column's control"))
+                        .ok_or_else(|| Failure::new(OP, BlendFailure::Defect { why: "a refined column ends before the other columns, although the same \
+                    subdivision was done on each column" }).with_status(SM_ERR_NULL_POINTER).into_error())
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(interval_sub_curve(&row, t[0], t[1]))
@@ -859,12 +875,28 @@ impl CoveredSpan {
 // each exterior direction. Explicit boundary strips cover every mapped parameter,
 // including outward rounding bands; no part of the actual net is discarded.
 fn covered_spans(spans: &[BezierSpan], range: [Ivl; 2], clamped: bool) -> Result<Vec<CoveredSpan>> {
-    let first = *spans
-        .first()
-        .ok_or_else(|| SolidError::blend_missing(OP, "the first span"))?;
-    let last = *spans
-        .last()
-        .ok_or_else(|| SolidError::blend_missing(OP, "the last span"))?;
+    let first = *spans.first().ok_or_else(|| {
+        Failure::new(
+            OP,
+            BlendFailure::Defect {
+                why: "the coverage search has no first Bezier span, although the validated \
+                    clamped knot vector has two distinct end knots",
+            },
+        )
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error()
+    })?;
+    let last = *spans.last().ok_or_else(|| {
+        Failure::new(
+            OP,
+            BlendFailure::Defect {
+                why: "the coverage search has no last Bezier span, although the validated clamped \
+                    knot vector has two distinct end knots",
+            },
+        )
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error()
+    })?;
     let [lo, hi] = [range[0].lo, range[1].hi];
     let mut result = Vec::new();
     if clamped && lo < first.range[0] {
@@ -949,12 +981,28 @@ pub(crate) fn same_basis(
     if a != [0.0; 2] || b != [1.0; 2] {
         return Ok(false);
     }
-    let x = actual
-        .gw_nurb()
-        .ok_or_else(|| SolidError::blend_missing(OP, "the saved net's NURBS form"))?;
-    let y = expected
-        .gw_nurb()
-        .ok_or_else(|| SolidError::blend_missing(OP, "the regenerated net's NURBS form"))?;
+    let x = actual.gw_nurb().ok_or_else(|| {
+        Failure::new(
+            OP,
+            BlendFailure::Defect {
+                why: "the saved certificate net has no NURBS data, although it was rebuilt as a \
+                    B-spline surface",
+            },
+        )
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error()
+    })?;
+    let y = expected.gw_nurb().ok_or_else(|| {
+        Failure::new(
+            OP,
+            BlendFailure::Defect {
+                why: "the regenerated certificate net has no NURBS data, although it was built as \
+                    a B-spline surface",
+            },
+        )
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error()
+    })?;
     let (xs, ys) = (x.array_sizes(), y.array_sizes());
     let (xd, yd) = (x.degrees(), y.degrees());
     Ok(if swapped {
@@ -993,9 +1041,17 @@ pub(crate) fn same_basis_net_distance(
     }
     let x = interval_coefficients(actual)?;
     let y = interval_coefficients(expected)?;
-    let nurb = expected
-        .gw_nurb()
-        .ok_or_else(|| SolidError::blend_missing(OP, "the regenerated net's NURBS form"))?;
+    let nurb = expected.gw_nurb().ok_or_else(|| {
+        Failure::new(
+            OP,
+            BlendFailure::Defect {
+                why: "the regenerated certificate net has no NURBS data, although it was built as \
+                    a B-spline surface",
+            },
+        )
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error()
+    })?;
     let (p, q) = nurb.degrees();
     let rows = y.len();
     let columns = y.first().map_or(0, Vec::len);
@@ -1026,7 +1082,8 @@ pub(crate) fn same_basis_net_distance(
             } else {
                 x.get(i).and_then(|r| r.get(j))
             };
-            let &a = a.ok_or_else(|| SolidError::blend_missing(OP, "a saved net control point"))?;
+            let &a = a.ok_or_else(|| Failure::new(OP, BlendFailure::Defect { why: "a saved control has no partner on its other net, although both nets have \
+                    the same validated control counts" }).with_status(SM_ERR_NULL_POINTER).into_error())?;
             let point = IntervalMetric::euclid(e);
             out.push(Pair {
                 point,
@@ -1051,7 +1108,8 @@ pub(crate) fn same_basis_net_distance(
                     pairs
                         .get(i)
                         .and_then(|r| r.get(j))
-                        .ok_or_else(|| SolidError::blend_missing(OP, "a paired control point"))
+                        .ok_or_else(|| Failure::new(OP, BlendFailure::Defect { why: "an active span asks for a control outside the paired grid, although its \
+                    degree window came from the same basis" }).with_status(SM_ERR_NULL_POINTER).into_error())
                 })
                 .collect::<Result<_>>()?;
             bound = bound.max(span_distance(&active)?);
@@ -1073,7 +1131,17 @@ struct Pair {
 fn span_distance(active: &[&Pair]) -> Result<f64> {
     let c = active
         .first()
-        .ok_or_else(|| SolidError::blend_missing(OP, "the span's first active control"))?
+        .ok_or_else(|| {
+            Failure::new(
+                OP,
+                BlendFailure::Defect {
+                    why: "a same-basis span has no active controls, although its degree window \
+                    supplies at least one",
+                },
+            )
+            .with_status(SM_ERR_NULL_POINTER)
+            .into_error()
+        })?
         .point;
     let mut d_points = 0.0_f64;
     let mut reach = 0.0_f64;
@@ -1109,16 +1177,36 @@ fn span_distance(active: &[&Pair]) -> Result<f64> {
 /// checked finite with positive weights, within the mapped certificates' coefficient
 /// budget.
 fn interval_coefficients(net: &BSplineSurface) -> Result<Vec<Vec<IHpt>>> {
-    let nurb = net
-        .gw_nurb()
-        .ok_or_else(|| SolidError::blend_missing(OP, "the net's NURBS form"))?;
+    let nurb = net.gw_nurb().ok_or_else(|| {
+        Failure::new(
+            OP,
+            BlendFailure::Defect {
+                why: "the certificate net has no NURBS data, although a B-spline surface holds \
+                    that representation",
+            },
+        )
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error()
+    })?;
     let (n, m, _, _) = nurb.array_sizes();
-    let nu = n
-        .checked_add(1)
-        .ok_or_else(|| SolidError::blend_failed(OP, "the net's control count overflows"))?;
-    let nv = m
-        .checked_add(1)
-        .ok_or_else(|| SolidError::blend_failed(OP, "the net's control count overflows"))?;
+    let nu = n.checked_add(1).ok_or_else(|| {
+        SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why: "the NURBS control count overflows, although the surface already stores that \
+                    many controls",
+            },
+        )
+    })?;
+    let nv = m.checked_add(1).ok_or_else(|| {
+        SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why: "the NURBS control count overflows, although the surface already stores that \
+                    many controls",
+            },
+        )
+    })?;
     let (p, q) = nurb.degrees();
     if p > MAPPED_MAX_DEGREE
         || q > MAPPED_MAX_DEGREE
@@ -1137,9 +1225,13 @@ fn interval_coefficients(net: &BSplineSurface) -> Result<Vec<Vec<IHpt>>> {
     let mut out = Vec::new();
     for row in nurb.rows() {
         if row.len() != nv {
-            return Err(SolidError::blend_failed(
+            return Err(SolidError::blend(
                 OP,
-                "the net's rows are not all the same length",
+                BlendFailure::Defect {
+                    why:
+                        "a row has a different control count from the NURBS metadata, although the \
+                    surface stores a rectangular net",
+                },
             ));
         }
         let mut r = Vec::new();
@@ -1679,10 +1771,7 @@ fn recertify_in_frame(
     let any_defs = defs.faces.iter().any(Option::is_some);
     let face_n = [&n0, &n1];
     let leader_n = NurbsCurve::of(&d.leader)?;
-    let law = match &d.law {
-        Some(c) => Some(GnLaw::of(c)?),
-        None => None,
-    };
+    let law = section_law(d.law.as_ref(), d.chamfer)?;
 
     // the stations: the seeds' knots
     let [seed0, seed1] = &d.seeds;
@@ -1693,16 +1782,16 @@ fn recertify_in_frame(
             "the seeds are not on one set of stations",
         ));
     }
-    let r = match &law {
-        Some(l) => {
+    let r = match &d.law {
+        Some(curve) => {
             let first = sigma.first().copied().unwrap_or(f64::NAN);
-            let r0 = l.curve.evaluate_point(first)?.x;
+            let r0 = curve.evaluate_point(first)?.x;
             [r0, r0]
         }
         None => d.offsets,
     };
     let tr = Trunc::new(
-        if law.is_some() { 2 } else { 1 },
+        if d.law.is_some() { 2 } else { 1 },
         if n >= 2 { n } else { 0 },
     )?;
     let system = StationSystem {
@@ -2196,10 +2285,7 @@ fn spans_of_definition(
     let ([n0, n1], mut defs) = certificate_faces(k, faces, n, d.law.is_some())?;
     let any_defs = defs.faces.iter().any(Option::is_some);
     let leader_n = NurbsCurve::of(&d.leader)?;
-    let law = match &d.law {
-        Some(c) => Some(GnLaw::of(c)?),
-        None => None,
-    };
+    let law = section_law(d.law.as_ref(), d.chamfer)?;
     let [seed0, seed1] = &d.seeds;
     let sigma = seed0.knots(None)?.0;
     if seed1.knots(None)?.0 != sigma || sigma.len() < 2 {
@@ -2208,16 +2294,16 @@ fn spans_of_definition(
             "the seeds are not on one set of stations",
         ));
     }
-    let r = match &law {
-        Some(l) => {
+    let r = match &d.law {
+        Some(curve) => {
             let first = sigma.first().copied().unwrap_or(f64::NAN);
-            let r0 = l.curve.evaluate_point(first)?.x;
+            let r0 = curve.evaluate_point(first)?.x;
             [r0, r0]
         }
         None => d.offsets,
     };
     let tr = Trunc::new(
-        if law.is_some() { 2 } else { 1 },
+        if d.law.is_some() { 2 } else { 1 },
         if n >= 2 { n } else { 0 },
     )?;
     let system = StationSystem {
@@ -2365,7 +2451,7 @@ mod tests {
 
     /// `T_m(x)` for `x >= 1` by its closed form, independent of the recurrence.
     fn cheb(m: usize, x: f64) -> f64 {
-        (m as f64 * x.acosh()).cosh()
+        det::cosh(m as f64 * det::acosh(x))
     }
 
     /// The circle section's weight `1 - 2 t (1 - t) (1 - c)` is at most 1 over the
@@ -2411,8 +2497,8 @@ mod tests {
             .map(|i| {
                 let x = f64::from(i);
                 (
-                    Vec3::new(x, (0.7 * x).sin() * 3.0, (0.3 * x * x).cos()),
-                    1.0 + 0.3 * (1.3 * x).sin(),
+                    Vec3::new(x, det::sin(0.7 * x) * 3.0, det::cos(0.3 * x * x)),
+                    1.0 + 0.3 * det::sin(1.3 * x),
                 )
             })
             .collect()
@@ -2425,7 +2511,7 @@ mod tests {
         let mut binom = 1.0_f64;
         let (mut p, mut w) = (Vec3::ZERO, 0.0);
         for (i, &(q, wq)) in pts.iter().enumerate() {
-            let b = binom * tau.powi(i as i32) * (1.0 - tau).powi((d - i) as i32);
+            let b = binom * det::powi(tau, i as i32) * det::powi(1.0 - tau, (d - i) as i32);
             p += q * b;
             w += wq * b;
             binom = binom * (d - i) as f64 / (i + 1) as f64;

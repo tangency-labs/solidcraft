@@ -20,6 +20,7 @@ use super::{
     MAX_WINDINGS, TAU,
 };
 use crate::blend::fillet_section::recertify::interval_net_distance;
+use crate::math::det;
 use crate::nurbs::math::UNIT;
 use crate::surface::cone::checked::{polar_coefficients, HeightMap};
 use crate::surface::cone::Cone;
@@ -156,7 +157,7 @@ impl CircleArc {
     fn parameter_at(&self, theta: f64) -> Result<f64> {
         let [a, b] = self.endpoint_scale;
         let [t0, t1] = self.angle;
-        let q = ((theta - (t0 + t1) * 0.5) * 0.5).tan();
+        let q = det::tan((theta - (t0 + t1) * 0.5) * 0.5);
         let denominator = self.tau * (a + b) - q * (b - a);
         let s = a * (q + self.tau) / denominator;
         let [u0, u1] = self.parameter;
@@ -173,7 +174,7 @@ impl CircleArc {
         let [t0, t1] = self.angle;
         let s = (u - u0) / (u1 - u0);
         let q = self.tau * ((a + b) * s - a) / (a + (b - a) * s);
-        (t0 + t1) * 0.5 + 2.0 * q.atan()
+        (t0 + t1) * 0.5 + 2.0 * det::atan(q)
     }
 }
 
@@ -344,7 +345,7 @@ impl<'a> Cylinder<'a> {
             }
             let ea = Ivl::from(w0).sqrt();
             let eb = Ivl::from(w1).sqrt();
-            let tau = ((theta1 - theta0) * 0.25).tan();
+            let tau = det::tan((theta1 - theta0) * 0.25);
             let raw = raw_controls
                 .get(2 * i..2 * i + 3)
                 .ok_or_else(|| bad("polar certificate is missing control points"))?;
@@ -742,9 +743,10 @@ fn intersect_candidate(
         .hi;
         let point = wall.section.evaluate(x)?.0;
         let meridian = wall.section.meridian(x, radial)?;
-        let reference = radial
-            .dot(frame.origin.y_axis())
-            .atan2(radial.dot(frame.origin.x_axis()));
+        let reference = det::atan2(
+            radial.dot(frame.origin.y_axis()),
+            radial.dot(frame.origin.x_axis()),
+        );
         let phase = cylinder.sense * meridian.phase + reference;
         let base_height = (point - frame.origin.origin()).dot(frame.origin.z_axis());
         let rise = motion.pitch() / TAU;
@@ -868,6 +870,13 @@ fn append(
     out: &mut SurfaceIntersection,
 ) -> Result<()> {
     let [lo, hi] = angles;
+    let begin = wall.definition.parameter_at_angle(lo)?;
+    let end = wall.definition.parameter_at_angle(hi)?;
+    if begin >= end {
+        return Err(bad(
+            "the cylinder pcurve has no representable parameter interval",
+        ));
+    }
     let mut cuts = vec![lo, hi];
     cuts.extend(
         wall.definition
@@ -923,14 +932,15 @@ fn append(
         *budget = budget
             .checked_sub(pieces)
             .ok_or_else(|| bad("cylinder pcurve span budget exceeded"))?;
-        let (a0, a1) = span(wall.definition, mid)?;
+        let (a0, a1, ah) = span(wall.definition, mid)?;
         let am = (a0 + a1) * 0.5;
-        let at = ((a1 - a0) * 0.25).tan();
+        let at = det::tan(ah * 0.5);
         let [b0, b1] = arc.angle;
-        let q0 = ((cylinder.sense * am + shift - (b0 + b1) * 0.5) * 0.5).tan();
+        let q0 = det::tan((cylinder.sense * am + shift - (b0 + b1) * 0.5) * 0.5);
         let [ea, eb] = arc.endpoint_scale;
         for i in 0..pieces {
-            for j in [i, i + 1] {
+            let mut controls = [(0.0, Point3::ZERO, 0.0); 2];
+            for (control, j) in controls.iter_mut().zip([i, i + 1]) {
                 let u = first_u + (last_u - first_u) * j as f64 / pieces as f64;
                 let theta = if j == 0 {
                     from
@@ -947,16 +957,28 @@ fn append(
                 if !denominator.is_finite() || denominator <= 0.0 {
                     return Err(bad("singular cylinder paired parameter map"));
                 }
-                points.push(cylinder.uv(u, base_height + cylinder.sense * rise * theta)?);
-                weights.push(denominator);
-                if j == i {
-                    knots.push(t);
-                }
+                *control = (
+                    t,
+                    cylinder.uv(u, base_height + cylinder.sense * rise * theta)?,
+                    denominator,
+                );
             }
+            let [(first, a, wa), (last, b, wb)] = controls;
+            // Distinct angle cuts can map to one floating-point chart parameter.
+            // Such a span has no knot interval; the full pair is certified below.
+            if first == last {
+                continue;
+            }
+            if first > last {
+                return Err(bad(
+                    "the cylinder pcurve parameters are not strictly increasing",
+                ));
+            }
+            knots.push(first);
+            points.extend([a, b]);
+            weights.extend([wa, wb]);
         }
     }
-    let begin = wall.definition.parameter_at_angle(lo)?;
-    let end = wall.definition.parameter_at_angle(hi)?;
     knots.push(end);
     let second_uv = uv_curve(&points, Some(&weights), &knots, &vec![2; knots.len()])?;
     let w = wall.profile_parameter(x);
@@ -1139,7 +1161,8 @@ mod tests {
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.1];
         let net = screw_net(&profile, &motion, &stations).unwrap();
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.05).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.05).unwrap();
         // Zero displacement retains the offset class without moving the exact line.
         let wall = definition.normal_offset(&net, 0.0, 1e-4).unwrap();
         let sweep = wall.procedural_sweep().unwrap();
@@ -1219,7 +1242,7 @@ mod tests {
                 let point = curve
                     .evaluate_point(&k, interval.min() + fraction * interval.length())
                     .unwrap();
-                assert!((point.x.hypot(point.y) - 9.5).abs() <= tolerance);
+                assert!((det::hypot(point.x, point.y) - 9.5).abs() <= tolerance);
             }
         }
         // Public acceptance requires both the continuum incidence certificate
@@ -1344,7 +1367,9 @@ mod tests {
         for (pitch, heights) in [(2.5, [10.2, 13.2]), (-2.5, [5.2, 8.2])] {
             let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, pitch, None).unwrap();
             let net = screw_net(&profile, &motion, &stations).unwrap();
-            let definition = ProceduralSweep::create(&profile, motion, &stations, 0.05).unwrap();
+            let definition =
+                ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.05)
+                    .unwrap();
             let wall = definition.normal_offset(&net, 0.0, 1e-4).unwrap();
             let domain = wall.natural_uv_domain_with_nurb(&k).unwrap();
             let [low, high] = heights;
@@ -1402,7 +1427,8 @@ mod tests {
             .map(|i| 10.0 * TAU * f64::from(i) / 640.0)
             .collect::<Vec<_>>();
         let net = screw_net(&profile, &motion, &stations).unwrap();
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.05).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.05).unwrap();
         let wall = definition.normal_offset(&net, 0.1, 1e-4).unwrap();
         let domain = wall.natural_uv_domain_with_nurb(&k).unwrap();
         let cylinder = Surface::from(
@@ -1434,7 +1460,8 @@ mod tests {
             .map(|i| f64::from(i) * (TAU / 56.0))
             .collect::<Vec<_>>();
         let net = screw_net(&profile, &motion, &stations).unwrap();
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.06).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.06).unwrap();
         let wall = definition.normal_offset(&net, -0.1, 1e-4).unwrap();
         let domain = wall.natural_uv_domain_with_nurb(&k).unwrap();
         let placement = Axis2Placement::from_stored(
@@ -1478,7 +1505,8 @@ mod tests {
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.1];
         let net = screw_net(&profile, &motion, &stations).unwrap();
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 0.05).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 0.05).unwrap();
         let wall = definition.normal_offset(&net, 0.0, 1e-4).unwrap();
         let domain = wall.procedural_sweep().unwrap().net().natural_uv_domain();
         let cylinder = Surface::from(
@@ -1519,7 +1547,7 @@ mod tests {
         let interval = Ivl::new(0.0, 0.001);
         let a = section.evaluate(interval.lo).unwrap().0;
         let b = section.evaluate(interval.hi).unwrap().0;
-        let radial = (a.x.hypot(a.y) - b.x.hypot(b.y)).abs();
+        let radial = (det::hypot(a.x, a.y) - det::hypot(b.x, b.y)).abs();
         let spatial = (a - b).length();
         assert!(
             radial < 1e-5 && spatial > 1e-3,

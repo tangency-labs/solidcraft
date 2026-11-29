@@ -5,6 +5,7 @@
 //! two solids touching at one point, on a seam or off it, also check clean at Level2. A body
 //! cut by an exact copy of itself leaves nothing, with STEP-sized tolerances too.
 #![allow(clippy::unwrap_used)] // test helpers
+use solidcore::math::det;
 
 #[path = "support/solidcraft_fixes.rs"]
 mod solidcraft_fixes;
@@ -106,7 +107,7 @@ fn operands(k: &mut Kernel, name: &str) -> solidcore::Result<(Brep, Brep, Op)> {
         ),
         // An r=2 sphere touching an r=3 one at latitude 30 of its seam meridian.
         "seam-sphere-sphere" => {
-            let (sin, cos) = (PI / 6.0).sin_cos();
+            let (sin, cos) = det::sin_cos(PI / 6.0);
             (
                 api::create_sphere(k, p(0.0, 0.0, 0.0), 3.0)?,
                 api::create_sphere(k, p(5.0 * cos, 0.0, 5.0 * sin), 2.0)?,
@@ -129,7 +130,7 @@ fn operands(k: &mut Kernel, name: &str) -> solidcore::Result<(Brep, Brep, Op)> {
         // meridian.
         "seam-torus-sphere" => {
             let a = PI / 4.0;
-            let (x, z) = (5.0 + 3.5 * a.cos(), 3.5 * a.sin());
+            let (x, z) = (5.0 + 3.5 * det::cos(a), 3.5 * det::sin(a));
             (
                 api::create_torus(k, p(0.0, 0.0, 0.0), 5.0, 1.5)?,
                 api::create_sphere(k, p(x, 0.0, z), 2.0)?,
@@ -270,7 +271,7 @@ struct PointContact {
 }
 
 fn point_contacts() -> Vec<PointContact> {
-    let sphere = |r: f64| 4.0 / 3.0 * PI * r.powi(3);
+    let sphere = |r: f64| 4.0 / 3.0 * PI * det::powi(r, 3);
     let torus = 2.0 * PI * PI * 5.0 * 1.5 * 1.5;
     let contact = |name, volume, faces| PointContact {
         name,
@@ -532,7 +533,7 @@ fn sphere_box_corner_volume(r: f64, delta: f64, zmin: f64) -> f64 {
         let s2 = (r * r - y * y).max(0.0);
         let s = s2.sqrt();
         let below = if d < s {
-            s2 * (d / s).acos() - d * (s2 - d * d).sqrt()
+            s2 * det::acos(d / s) - d * (s2 - d * d).sqrt()
         } else {
             0.0
         };
@@ -562,7 +563,7 @@ fn sphere_box_corner_volume(r: f64, delta: f64, zmin: f64) -> f64 {
 #[test]
 fn sphere_box_edge_cutting_a_shallow_cap() {
     let r: f64 = 3e-4;
-    let sphere = 4.0 / 3.0 * PI * r.powi(3);
+    let sphere = 4.0 / 3.0 * PI * det::powi(r, 3);
     let mut failures = Vec::new();
     for (delta, cap) in [(5e-5, 1.5e-5), (6e-5, 1.2e-5)] {
         let zmin = -r + cap;
@@ -696,7 +697,7 @@ fn sphere_box_edge_cutting_a_shallow_cap() {
 #[test]
 fn sphere_box_edge_crossings_farther_apart_than_tolerance_are_two_vertices() {
     let r: f64 = 3e-4;
-    let sphere = 4.0 / 3.0 * PI * r.powi(3);
+    let sphere = 4.0 / 3.0 * PI * det::powi(r, 3);
     let mut failures = Vec::new();
     for (delta, cap) in [
         (6e-5, 1.6e-5),
@@ -713,7 +714,7 @@ fn sphere_box_edge_crossings_farther_apart_than_tolerance_are_two_vertices() {
         let block = size[0] * size[1] * size[2];
         let common = sphere_box_corner_volume(r, delta, -(r - cap));
         // the half chord of the box edge in the sphere: the crossings are twice it apart
-        let apart = 2.0 * (r * r - (r - cap).powi(2) - delta * delta).sqrt();
+        let apart = 2.0 * (r * r - det::powi(r - cap, 2) - delta * delta).sqrt();
         assert!(
             apart > 1.3e-4 && apart < 1.8e-4,
             "crossings {apart:e} apart"
@@ -801,7 +802,7 @@ fn disc_rect_area(rho: f64, c: [f64; 2], x: [f64; 2], y: [f64; 2]) -> f64 {
     // the integral of s from the centre to x
     let half_disc = |x: f64| {
         let t = ((x - c[0]) / rho).clamp(-1.0, 1.0);
-        0.5 * rho * rho * (t.asin() + t * (1.0 - t * t).sqrt())
+        0.5 * rho * rho * (det::asin(t) + t * (1.0 - t * t).sqrt())
     };
     let mut cuts = vec![a, b];
     for h in [y[1] - c[1], c[1] - y[0]] {
@@ -817,7 +818,7 @@ fn disc_rect_area(rho: f64, c: [f64; 2], x: [f64; 2], y: [f64; 2]) -> f64 {
             continue;
         };
         let m = 0.5 * (u + v);
-        let s = (rho * rho - (m - c[0]).powi(2)).max(0.0).sqrt();
+        let s = (rho * rho - det::powi(m - c[0], 2)).max(0.0).sqrt();
         if (c[1] + s).min(y[1]) - (c[1] - s).max(y[0]) <= 0.0 {
             continue;
         }
@@ -850,7 +851,7 @@ fn sphere_box_volume(c: [f64; 3], r: f64, o: [f64; 3], d: [f64; 3]) -> f64 {
     (0..n)
         .map(|i| {
             let z = z0 + (f64::from(i) + 0.5) * h;
-            let rho = (r * r - (z - c[2]).powi(2)).max(0.0).sqrt();
+            let rho = (r * r - det::powi(z - c[2], 2)).max(0.0).sqrt();
             disc_rect_area(rho, [c[0], c[1]], [o[0], o[0] + d[0]], [o[1], o[1] + d[1]])
         })
         .sum::<f64>()
@@ -888,7 +889,7 @@ fn a_tiny_sphere_and_a_box_whose_edge_crosses_it_twice_give_exact_volumes() {
         0.001_441_225_834_284_898_7,
         0.000_394_815_843_801_023_2,
     ];
-    let sphere = 4.0 / 3.0 * PI * r.abs().powi(3);
+    let sphere = 4.0 / 3.0 * PI * det::powi(r.abs(), 3);
     let block = d[0] * d[1] * d[2];
     let common = sphere_box_volume(c, r.abs(), o, d);
     assert!((common - 5.424_275_463e-11).abs() < 1e-19, "{common:e}");
@@ -1152,7 +1153,7 @@ fn a_tiny_sphere_and_a_box_edge_grazing_it_across_its_seam_give_valid_solids() {
         0.000_535_188_654_593_634_2,
         0.000_719_601_710_449_030_5,
     ];
-    let sphere = 4.0 / 3.0 * PI * r.powi(3);
+    let sphere = 4.0 / 3.0 * PI * det::powi(r, 3);
     let block = d[0] * d[1] * d[2];
     let common = sphere_box_volume(c, r, o, d);
     // the lens between the side face's circle and the box edge
@@ -1436,15 +1437,15 @@ fn an_arc_bowing_past_a_coplanar_box_face_keeps_its_segment() {
     for b in [4e-5, 1e-3] {
         let mut k = Kernel::default();
         let r = 5.0_f64;
-        let alpha = (1.0 - b / r).acos();
-        let centre = (10.0 - r + b, 10.0 + r * alpha.sin());
+        let alpha = det::acos(1.0 - b / r);
+        let centre = (10.0 - r + b, 10.0 + r * det::sin(alpha));
         let end_deg = 36.0_f64;
         let top = (
-            centre.0 + r * end_deg.to_radians().cos(),
-            centre.1 + r * end_deg.to_radians().sin(),
+            centre.0 + r * det::cos(end_deg.to_radians()),
+            centre.1 + r * det::sin(end_deg.to_radians()),
         );
         let brep = arc_graze_union(&mut k, centre, r, -alpha.to_degrees(), end_deg, top).unwrap();
-        let segment = 0.5 * r * r * (2.0 * alpha - (2.0 * alpha).sin());
+        let segment = 0.5 * r * r * (2.0 * alpha - det::sin(2.0 * alpha));
         let want = 10.0 * (5.0 * top.1 + 125.0 + segment);
         // (the segment adds 1.07e-5 at b = 4e-5 and 1.33e-3 at 1e-3; the slack, 1.9e-6, is
         // below both)
@@ -1497,9 +1498,9 @@ fn relating_coincident_edges_needs_their_curves_within_tolerance() {
     for (dent, want) in [(1e-7, 1), (4e-5, 0), (1e-3, 0)] {
         let mut k = Kernel::default();
         let r = 5.0_f64;
-        let alpha = (1.0 - dent / r).acos();
-        let (cx, cy) = (10.0 - dent + r, 10.0 + r * alpha.sin());
-        let y2 = 10.0 + 2.0 * r * alpha.sin();
+        let alpha = det::acos(1.0 - dent / r);
+        let (cx, cy) = (10.0 - dent + r, 10.0 + r * det::sin(alpha));
+        let y2 = 10.0 + 2.0 * r * det::sin(alpha);
         let deg = alpha.to_degrees();
         let arc =
             Curve::from(curves::create_arc(p(cx, cy, 0.0), r, 180.0 - deg, 180.0 + deg).unwrap());
@@ -1601,7 +1602,8 @@ fn a_boss_a_hair_past_a_cylinders_rim_joins() {
 fn a_boss_a_hair_past_a_cut_balls_rim_joins() {
     let (big, cut, r, h) = (25.0_f64, 15.0_f64, 2.4_f64, 4.8_f64);
     let c = big - cut;
-    let want = 4.0 / 3.0 * PI * big.powi(3) - PI * c * c * (3.0 * big - c) / 3.0 + PI * r * r * h;
+    let want =
+        4.0 / 3.0 * PI * det::powi(big, 3) - PI * c * c * (3.0 * big - c) / 3.0 + PI * r * r * h;
     let kernel = |zone: f64| Kernel {
         fixes: solidcraft_fixes::solidcraft_fixes(),
         ..Kernel::new(&solidcore::KernelOptions {
@@ -1642,8 +1644,8 @@ fn an_arc_tangent_to_a_coplanar_box_face_joins() {
     let mut k = Kernel::default();
     let theta = 36.0_f64;
     let (px, py) = (
-        5.0 + 5.0 * theta.to_radians().cos(),
-        10.0 + 5.0 * theta.to_radians().sin(),
+        5.0 + 5.0 * det::cos(theta.to_radians()),
+        10.0 + 5.0 * det::sin(theta.to_radians()),
     );
     let brep = arc_graze_union(&mut k, (5.0, 10.0), 5.0, 0.0, theta, (px, py)).unwrap();
     assert_closed_with_volume(&mut k, brep, 10.0 * (5.0 * py + 125.0), 1e-6 * 2000.0);
@@ -1792,7 +1794,8 @@ fn a_nearly_axial_bore_through_a_cylinder_with_step_tolerances() {
         key_of: &key_of,
     };
     let volume = brep_volume(&k, &mut result, 1e-9, &attrs).unwrap();
-    let expected = PI * 11.0 * (3.75_f64.powi(2) - 2.4_f64.powi(2) / 1e-5_f64.cos());
+    let expected =
+        PI * 11.0 * (det::powi(3.75_f64, 2) - det::powi(2.4_f64, 2) / det::cos(1e-5_f64));
     assert!(
         (volume - expected).abs() / expected < VOLUME_REL_TOL,
         "volume {volume} vs {expected}"
@@ -1846,7 +1849,7 @@ fn a_pocket_tangent_to_a_bore_just_past_its_axis_cuts() {
     // the pocket takes its box less the bore's part of it, the circle below the chord `h`
     // above its centre
     let h = top - cy;
-    let below = PI * r * r / 2.0 + h * (r * r - h * h).sqrt() + r * r * (h / r).asin();
+    let below = PI * r * r / 2.0 + h * (r * r - h * h).sqrt() + r * r * det::asin(h / r);
     let pocket_material = ((x1 - x0) * (top - bottom) - below) * 2.0;
     let want = 36.0 * height * length - PI * r * r * length - pocket_material;
     let got = volume_of(&k, &mut result);
@@ -1934,7 +1937,7 @@ fn counts(b: &Brep) -> [usize; 3] {
 fn unit_sphere_half_space_slab(delta: f64, hz: f64) -> f64 {
     let segment = |z: f64| {
         let rho = (1.0 - z * z).sqrt();
-        rho * rho * (delta / rho).acos() - delta * (rho * rho - delta * delta).sqrt()
+        rho * rho * det::acos(delta / rho) - delta * (rho * rho - delta * delta).sqrt()
     };
     let n = 20_000_u32;
     let h = 2.0 * hz / f64::from(n);
@@ -2189,8 +2192,8 @@ fn a_cone_lying_on_a_face_along_a_generator_touches_it_along_that_line() {
             (4.0, 2.0, 6.0, 0.0),
             (4.0, 2.0, 6.0, 137.0),
         ] {
-            let l = ((small - big).powi(2) + h * h).sqrt();
-            let (c, s) = (turn.to_radians().cos(), turn.to_radians().sin());
+            let l = (det::powi(small - big, 2) + h * h).sqrt();
+            let (c, s) = (det::cos(turn.to_radians()), det::sin(turn.to_radians()));
             // the radial direction at the turn goes to e, the tangent there to y
             let e = Vec3::new((small - big) / l, 0.0, -h / l);
             let place = Axis2Placement::new(
@@ -2259,5 +2262,365 @@ fn a_cone_lying_on_a_face_along_a_generator_touches_it_along_that_line() {
                 );
             }
         }
+    }
+}
+
+/// #18639: a box whose face x = 1 - d lies d inside the side of a cylinder of radius 1
+/// and height 1. Within the contact tolerance (1e-5) the plane touches the cylinder's
+/// wall along one line (WR-510, docs/booleans.md §6), so the union is the body of the
+/// exact tangency d = 0: the same faces, edges, vertices and two solids sharing the
+/// tangent line. The plane crosses the cylinder sqrt(2d - d^2) (3.2e-3 at 5e-6) from the
+/// line, and Level 2 read their order at 20 edge tolerances, inside that crossing, as the
+/// box face lying inside the cylinder (`SmEdge` test 9). Past the band, where the faces
+/// are more than the contact tolerance apart, the box face lies outside.
+///
+/// The test asks for the body of d = 0, clean at Level 2, in both operand orders, with no
+/// operand lost (the volume is pi + 1 - s within 1e-6 relative, s the circular segment
+/// acos(1 - d) - (1 - d) sqrt(1 - (1 - d)^2), under 3e-8 here). Then it moves the box face
+/// of the same bodies in until it dips 1.1e-5 (just past the contact tolerance), 2e-5 and
+/// 3.5e-5 into the cylinder at the line, a box face on the wrong side of the cylinder past
+/// the tolerance, and asks for `SmEdge` test 9 each time.
+#[test]
+fn issue_18639_box_face_inside_a_cylinder_wall_unions_as_tangent() {
+    fn union(d: f64, cylinder_first: bool) -> (Kernel, Brep) {
+        let mut k = Kernel::default();
+        let c = api::create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 1.0, 1.0).unwrap();
+        let b = api::create_box(&mut k, Point3::new(1.0 - d, -0.5, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let (x, y) = if cylinder_first { (c, b) } else { (b, c) };
+        let u = boolean_union(&mut k, x, y).unwrap();
+        (k, u)
+    }
+    fn solids(b: &Brep) -> usize {
+        solidcore::topology::brep::p1::regions(b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&r| Some(r) != b.infinite_region())
+            .count()
+    }
+    for cylinder_first in [true, false] {
+        let (_, tangent) = union(0.0, cylinder_first);
+        let want_counts = counts(&tangent);
+        let want_solids = solids(&tangent);
+        for d in [1e-6, 5e-6, 9e-6] {
+            let case = format!("d {d:e}, cylinder first {cylinder_first}");
+            let (mut k, mut u) = union(d, cylinder_first);
+            assert_eq!(counts(&u), want_counts, "{case}");
+            assert_eq!(solids(&u), want_solids, "{case}");
+            let lines = check_brep(&mut k, &mut u, CheckLevel::Level2)
+                .unwrap()
+                .lines();
+            assert!(lines.is_empty(), "{case}: {lines:?}");
+            let e: f64 = 1.0 - d;
+            let s = det::acos(e) - e * (1.0 - e * e).sqrt();
+            let want = PI + 1.0 - s;
+            let v = volume_of(&k, &mut u);
+            assert!(
+                (v - want).abs() <= VOLUME_REL_TOL * want,
+                "{case}: {v} against {want}"
+            );
+            // Real defects are still caught: the box face moved in until it dips past the
+            // contact tolerance into the cylinder at the line lies on the wrong side of
+            // the cylinder by more than the tolerance there, and crosses it farther out.
+            for dip in [1.1e-5, 2e-5, 3.5e-5] {
+                let (mut k, mut u) = union(d, cylinder_first);
+                let line = solidcore::topology::brep::p1::edges(&u, None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|&e| u.edge(e).unwrap().edgeuses.len() == 8)
+                    .unwrap();
+                let inward = Axis2Placement::new(Point3::new(d - dip, 0.0, 0.0), Vec3::X, Vec3::Y);
+                for f in solidcore::topology::edge::faces(&u, line, None).unwrap() {
+                    let face = u.face_mut(f).unwrap();
+                    let surface = face.surface.as_mut().unwrap();
+                    if matches!(
+                        surface.kind(),
+                        solidcore::surface::surface::SurfaceKind::Plane(_)
+                    ) {
+                        surface.transform(&k, &inward, None).unwrap();
+                    }
+                }
+                let lines = check_brep(&mut k, &mut u, CheckLevel::Level2)
+                    .unwrap()
+                    .lines();
+                assert!(
+                    lines.iter().any(|l| l.starts_with("SmEdge::Test #9 ")),
+                    "{case}, box face dipping {dip:e}: {lines:?}"
+                );
+            }
+        }
+    }
+}
+
+/// #18639 at small radii: a box whose face x = r - d lies d = 5e-6 inside the side of a
+/// cylinder of radius r = 0.01 or 0.002 (height 1) unions as the tangent body, clean at
+/// Level 2 in both operand orders (main reports `SmEdge` test 9 at r = 0.01), with no
+/// operand lost (the analytic volume within less than the cylinder's volume).
+///
+/// Real defects: the same bodies with the box face moved in until it dips 1.1e-5, 1.5e-5
+/// or 2e-5 into the cylinder at the line, or with the overlap split between the faces (box
+/// face in by h, cylinder wall out by h, h = 7.5e-6 or 9.5e-6, so each face lies within the
+/// 1e-5 edge tolerance of the line but they overlap by 1.5e-5 or 1.9e-5), report test 9
+/// wherever main reports it. Those are the rows below; on the other rows of the same
+/// matrix (r = 0.01 cylinder first dipping 1.5e-5 or 2e-5, r = 0.002 cylinder first, and
+/// the r = 0.002 splits) main reports no test 9 either. At these radii a dip comes back
+/// within the contact tolerance by 20 edge tolerances (it recovers by (2e-4)^2 / 2r, 2e-6
+/// at r = 0.01 and 1e-5 at r = 0.002), so test 9 sees the crossing only by checking the
+/// faces' gap from the line itself out.
+#[test]
+fn issue_18639_small_cylinders_union_as_tangent_and_still_report_real_defects() {
+    use solidcore::surface::surface::SurfaceKind;
+    fn union(r: f64, d: f64, cylinder_first: bool) -> (Kernel, Brep) {
+        let mut k = Kernel::default();
+        let c = api::create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), r, 1.0).unwrap();
+        let b = api::create_box(&mut k, Point3::new(r - d, -0.5, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let (x, y) = if cylinder_first { (c, b) } else { (b, c) };
+        let u = boolean_union(&mut k, x, y).unwrap();
+        (k, u)
+    }
+    // Moves the box face on the tangent line in until it dips `dip` into the cylinder at
+    // the line and the cylinder wall out by `h` along x, and returns the Level 2 report.
+    fn moved(r: f64, d: f64, cylinder_first: bool, dip: f64, h: f64) -> Vec<String> {
+        let (mut k, mut u) = union(r, d, cylinder_first);
+        let line = solidcore::topology::brep::p1::edges(&u, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| u.edge(e).unwrap().edgeuses.len() == 8)
+            .unwrap();
+        for f in solidcore::topology::edge::faces(&u, line, None).unwrap() {
+            let face = u.face_mut(f).unwrap();
+            let surface = face.surface.as_mut().unwrap();
+            let by = if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                d - dip + h
+            } else {
+                h
+            };
+            let shift = Axis2Placement::new(Point3::new(by, 0.0, 0.0), Vec3::X, Vec3::Y);
+            surface.transform(&k, &shift, None).unwrap();
+        }
+        check_brep(&mut k, &mut u, CheckLevel::Level2)
+            .unwrap()
+            .lines()
+    }
+    let d = 5e-6;
+    for r in [0.01, 0.002] {
+        for cylinder_first in [true, false] {
+            let (mut k, mut u) = union(r, d, cylinder_first);
+            let lines = check_brep(&mut k, &mut u, CheckLevel::Level2)
+                .unwrap()
+                .lines();
+            assert!(
+                lines.is_empty(),
+                "r {r}, cylinder first {cylinder_first}: {lines:?}"
+            );
+            // No operand lost: the union is the unit box plus the cylinder (pi r^2, height
+            // 1) less their overlap, the cylinder's segment x >= e = r - d (area
+            // r^2 acos(e / r) - e sqrt(r^2 - e^2), under 1e-9 here; the box spans y in
+            // [-0.5, 0.5], wider than the cylinder), within 1e-6 relative. That bound is
+            // under pi r^2, so a union that dropped the cylinder fails.
+            let e: f64 = r - d;
+            let s = r * r * det::acos(e / r) - e * (r * r - e * e).sqrt();
+            let want = PI * r * r + 1.0 - s;
+            assert!(VOLUME_REL_TOL * want < PI * r * r, "r {r}");
+            let v = volume_of(&k, &mut u);
+            assert!(
+                (v - want).abs() <= VOLUME_REL_TOL * want,
+                "r {r}, cylinder first {cylinder_first}: {v} against {want}"
+            );
+        }
+    }
+    // (r, cylinder first, the box face's dip at the line, the cylinder wall's move out):
+    // a split of h each is a dip of 2h with the wall h out.
+    let defects = [
+        (0.01, true, 1.1e-5, 0.0),
+        (0.01, true, 1.5e-5, 7.5e-6),
+        (0.01, true, 1.9e-5, 9.5e-6),
+        (0.01, false, 1.1e-5, 0.0),
+        (0.01, false, 1.5e-5, 0.0),
+        (0.01, false, 2e-5, 0.0),
+        (0.01, false, 1.5e-5, 7.5e-6),
+        (0.01, false, 1.9e-5, 9.5e-6),
+        (0.002, false, 1.1e-5, 0.0),
+        (0.002, false, 1.5e-5, 0.0),
+        (0.002, false, 2e-5, 0.0),
+    ];
+    for (r, cylinder_first, dip, h) in defects {
+        let lines = moved(r, d, cylinder_first, dip, h);
+        assert!(
+            lines.iter().any(|l| l.starts_with("SmEdge::Test #9 ")),
+            "r {r}, cylinder first {cylinder_first}, dip {dip:e}, wall out {h:e}: {lines:?}"
+        );
+    }
+}
+
+/// #21104: a box 40 x 30 x 10 united with a cylinder of radius 5 and length 50 lying along
+/// its top face, axis along x at y = 15, sunk `d` = 1e-5 (exactly the contact tolerance)
+/// into the face, turned so the cylinder's seam lies on the contact line. Within the
+/// contact tolerance the wall touches the face along that line (WR-510,
+/// docs/booleans.md §6, `within_contact_tol` takes a distance at the tolerance as within
+/// it), so the union is the body of the exact tangency: the box's top face split in two by
+/// the line (7 faces) and the cylinder's wall and caps (3), 10 faces; the box's 12 edges,
+/// the two top edges the line ends on split (2 more) and the line, which is also the seam's
+/// middle piece, plus the two circles and the seam's two pieces past the box, 19 edges;
+/// the box's 8 vertices, the line's ends and the seam's two ends on the circles, 12
+/// vertices. Below the tolerance (#20695) this body is clean at Level 2; at the tolerance
+/// test 9 read the crossing check at its strict side and kept the 20 edge tolerance step,
+/// where the box face reads inside the cylinder (`SmEdge` test 9).
+///
+/// The test asks for that body, clean at Level 2, in both operand orders, with no operand
+/// lost: the volume is 12000 + 1250 pi less the overlap, 40 times the circular segment of
+/// height d, within 1e-6 relative (a union that dropped the cylinder would miss by
+/// 1250 pi).
+#[test]
+fn issue_21104_cylinder_sunk_the_contact_tolerance_on_its_seam_unions_as_tangent() {
+    let d = 1e-5;
+    let r = 5.0;
+    for cylinder_first in [false, true] {
+        let case = format!("d {d:e}, cylinder first {cylinder_first}");
+        let mut k = Kernel::default();
+        let block = api::create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+        let mut cylinder =
+            api::create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), r, 50.0).unwrap();
+        // The cylinder's axis (local z) goes to x, its seam (local x) to -z: the seam is
+        // the cylinder's lowest line, on the box's top face.
+        let place = Axis2Placement::new(
+            Point3::new(-5.0, 15.0, 15.0 - d),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        solidcore::topology::brep::p5::transform(&mut k, &mut cylinder, &place, None, false)
+            .unwrap();
+        let (a, b) = if cylinder_first {
+            (cylinder, block)
+        } else {
+            (block, cylinder)
+        };
+        let mut u = boolean_union(&mut k, a, b).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(counts(&u), [10, 19, 12], "{case}");
+        let lines = check_brep(&mut k, &mut u, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "{case}: {lines:?}");
+        let e: f64 = r - d;
+        let segment = r * r * det::acos(e / r) - e * (r * r - e * e).sqrt();
+        let want = 12000.0 + 1250.0 * PI - 40.0 * segment;
+        let v = volume_of(&k, &mut u);
+        assert!(
+            (v - want).abs() <= VOLUME_REL_TOL * want,
+            "{case}: {v} against {want}"
+        );
+    }
+}
+
+/// A Ø12 x 2 disk seated inside a Ø12.4 x 4.2 pocket (0.2 mm radial clearance, top coplanar at
+/// z = 5.0) far from the origin at (688.2, 656.8): rays fired from points on the disk along +x
+/// hit both the cylindrical pocket wall (large cylinder `u` parameter on the lower half of the
+/// circle) and the far outer planar face of the housing (smaller planar `u` parameter).
+///
+/// `SmBrep::RayFire` keeps the nearest intersection along the ray instead of letting a farther
+/// face with a smaller `param(0)` overwrite it, so point classification returns void (outside)
+/// everywhere inside the pocket and `boolean_intersection` is empty in both operand orders, at
+/// multiple disk seam angles, and at both identity and 180° Z rotation — while a disk truly
+/// embedded in a solid block still intersects to its full volume.
+#[test]
+fn ray_fire_selects_nearest_hit_over_farther_face_with_smaller_u_param() {
+    use solidcore::error::EntityRef;
+    use solidcore::intersect::point_class::PointClassType;
+    use solidcore::query::brep::BrepQuery;
+
+    let (cx, cy) = (688.2, 656.8);
+    let make_housing = |k: &mut Kernel, with_pocket: bool, rot180: bool| -> Brep {
+        let block =
+            api::create_box(k, Point3::new(cx - 25.0, cy - 25.0, 0.0), 450.0, 50.0, 5.0).unwrap();
+        let mut body = if with_pocket {
+            let pocket = api::create_cylinder(k, Point3::new(cx, cy, 0.8), 6.2, 5.2).unwrap();
+            boolean_difference(k, block, pocket).unwrap()
+        } else {
+            block
+        };
+        if rot180 {
+            let rot = Axis2Placement::new(
+                Point3::ZERO,
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec3::new(0.0, -1.0, 0.0),
+            );
+            solidcore::topology::brep::p5::transform(k, &mut body, &rot, None, false).unwrap();
+        }
+        body
+    };
+    let make_disk = |k: &mut Kernel, seam_deg: f64, rot180: bool| -> Brep {
+        let mut disk = api::create_cylinder(k, Point3::ZERO, 6.0, 2.0).unwrap();
+        let rad = seam_deg.to_radians();
+        let (s, c) = det::sin_cos(rad);
+        let (dx, dy) = if rot180 { (-cx, -cy) } else { (cx, cy) };
+        let place = Axis2Placement::new(
+            Point3::new(dx, dy, 3.0),
+            Vec3::new(c, s, 0.0),
+            Vec3::new(-s, c, 0.0),
+        );
+        solidcore::topology::brep::p5::transform(k, &mut disk, &place, None, false).unwrap();
+        disk
+    };
+
+    for rot180 in [false, true] {
+        let mut k = Kernel::default();
+        let mut housing = make_housing(&mut k, true, rot180);
+        let query = BrepQuery::of_brep(&housing);
+        let (dx, dy) = if rot180 { (-cx, -cy) } else { (cx, cy) };
+        // Probe points inside the Ø12 x 2 disk envelope around the full circle, including the
+        // lower half (y < dy) where the cylindrical pocket wall has large `u` and the coplanar
+        // top plane z = 5.0.
+        for z in [3.05, 4.0, 4.95, 5.0] {
+            for deg in [0.0_f64, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
+                let (s, c) = det::sin_cos(deg.to_radians());
+                let pt = Point3::new(dx + 5.9 * c, dy + 5.9 * s, z);
+                let pc = query
+                    .point_3d_classify(&k, &mut housing, pt, solidcore::math::EFF_ZERO, false)
+                    .unwrap();
+                assert_eq!(
+                    pc.point_class(),
+                    PointClassType::Region,
+                    "rot180={rot180} z={z} deg={deg}: {pc:?}"
+                );
+                let Some(EntityRef::Region(r)) = pc.object() else {
+                    panic!("rot180={rot180} z={z} deg={deg}: missing region in {pc:?}");
+                };
+                assert!(
+                    housing.region(r).unwrap().is_void() != 0,
+                    "rot180={rot180} z={z} deg={deg}: pocket point classified inside solid"
+                );
+            }
+        }
+
+        // Boolean intersection of pocket-seated disk and housing must be empty in both orders and
+        // for multiple disk seam orientations.
+        for seam_deg in [0.0, 90.0, 180.0, 270.0] {
+            for disk_first in [true, false] {
+                let housing = make_housing(&mut k, true, rot180);
+                let disk = make_disk(&mut k, seam_deg, rot180);
+                let (a, b) = if disk_first {
+                    (disk, housing)
+                } else {
+                    (housing, disk)
+                };
+                let inter = boolean_intersection(&mut k, a, b).unwrap();
+                assert_eq!(
+                    counts(&inter),
+                    [0, 0, 0],
+                    "rot180={rot180} seam={seam_deg} disk_first={disk_first}: pocket disk must not overlap housing"
+                );
+            }
+        }
+
+        // Contrast: the same disk embedded in a solid housing (no pocket) intersects to its exact
+        // full volume π * 6^2 * 2.
+        let solid_housing = make_housing(&mut k, false, rot180);
+        let disk = make_disk(&mut k, 180.0, rot180);
+        let mut inter = boolean_intersection(&mut k, disk, solid_housing).unwrap();
+        let want = PI * 36.0 * 2.0;
+        let got = volume_of(&k, &mut inter);
+        assert!(
+            (got - want).abs() <= VOLUME_REL_TOL * want,
+            "rot180={rot180}: embedded disk got {got} vs {want}"
+        );
     }
 }

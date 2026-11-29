@@ -11,7 +11,7 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
-use crate::math::{Point2, Vec3};
+use crate::math::{det, Point2, Vec3};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::surface::surface::Surface;
 use crate::sweep::screw::MAX_STATIONS;
@@ -64,7 +64,7 @@ fn refine_stations(
         let mut pieces = 1_usize;
         loop {
             let width = (b - a) / pieces as f64;
-            let bound = (lambda * Ivl::from(lift_error_bound((width * 0.25).tan()))).hi;
+            let bound = (lambda * Ivl::from(lift_error_bound(det::tan(width * 0.25)))).hi;
             if width * 0.5 <= super::MAX_HALF_ANGLE && bound.is_finite() && bound <= target {
                 break;
             }
@@ -246,32 +246,66 @@ impl ProceduralSweep {
     }
 
     /// The net parameter for a physical screw angle, inverse to [`Self::turn_at`].
+    /// An angle within the rounding enclosure of a span endpoint can name that endpoint.
     ///
     /// # Errors
-    /// Refuses a non-screw definition, an angle outside its stations or invalid data.
+    /// Refuses a non-screw definition, an angle outside its support or invalid data.
     pub fn parameter_at_angle(&self, angle: f64) -> Result<f64> {
-        if self.screw().is_none() || !angle.is_finite() {
+        if self.screw().is_none() || !angle.is_finite() || self.stations.len() < 2 {
             return Err(bad("invalid screw angle"));
         }
-        let (Some(&first), Some(&last)) = (self.stations.first(), self.stations.last()) else {
-            return Err(bad("empty screw stations"));
+        let span = |index: usize| -> Result<([f64; 2], [Ivl; 2])> {
+            let (Some(&a), Some(&b), Some(&half)) = (
+                self.stations.get(index),
+                self.stations.get(index + 1),
+                self.halves.get(index),
+            ) else {
+                return Err(bad("missing screw span"));
+            };
+            let [start, end] = super::checked::span_endpoint_angles(a, b, half);
+            if !start.is_finite() || !end.is_finite() {
+                return Err(bad("screw span angles could not be enclosed"));
+            }
+            Ok(([a, b], [start, end]))
         };
-        if angle < first || angle > last {
-            return Err(bad("angle outside the screw support"));
-        }
-        if angle == first || angle == last {
-            return Ok(angle);
-        }
-        let i = self
+        let initial = self
             .stations
             .partition_point(|&t| t <= angle)
-            .saturating_sub(1);
-        let (Some(&a), Some(&b)) = (self.stations.get(i), self.stations.get(i + 1)) else {
-            return Err(bad("missing screw span"));
+            .saturating_sub(1)
+            .min(self.stations.len() - 2);
+        let (mut interval, mut limits) = span(initial)?;
+        // A rounded station can lie to either side of its nominal span's angle limit.
+        let other = if angle < limits[0].lo {
+            initial.checked_sub(1)
+        } else if angle > limits[1].hi {
+            Some(initial + 1).filter(|&next| next < self.halves.len())
+        } else {
+            Some(initial)
         };
+        let index = other.ok_or_else(|| bad("angle outside the screw support"))?;
+        if index != initial {
+            (interval, limits) = span(index)?;
+        }
+        let [a, b] = interval;
+        let [start, end] = limits;
+        if angle < start.lo || angle > end.hi {
+            return Err(bad("angle outside the screw support"));
+        }
+        let tau = *self
+            .taus
+            .get(index)
+            .ok_or_else(|| bad("missing screw span"))?;
         let mid = 0.5 * (a + b);
-        let tau = ((b - a) * 0.25).tan();
-        Ok(mid + 0.5 * (b - a) * ((angle - mid) * 0.5).tan() / tau)
+        let parameter = mid + 0.5 * (b - a) * det::tan((angle - mid) * 0.5) / tau;
+        if !parameter.is_finite()
+            || (parameter < a && angle > start.hi)
+            || (parameter > b && angle < end.lo)
+        {
+            return Err(bad("screw angle has no parameter in its span"));
+        }
+        // An inverse behind an endpoint is valid only within that endpoint's own
+        // rounding enclosure. Never extrapolate the span map.
+        Ok(crate::math::clamp_between(parameter, a, b))
     }
 
     fn definition_box(&self, face: &Extent2d) -> Result<Extent2d> {
@@ -439,7 +473,7 @@ impl ProceduralSweep {
             [domain.u_min(), domain.u_max()],
             budget,
         )?;
-        let mut definition = Self::create(&profile, motion, &stations, half)?;
+        let mut definition = Self::create_for_station_widths(&profile, motion, &stations, half)?;
         definition.invalidate_runtime_allowance();
         definition.offset = Some(offset);
         definition.map = self.map;
@@ -494,7 +528,8 @@ mod tests {
         let motion = ScrewMotion::new(Point3::ZERO, Vec3::Z, pitch, None).unwrap();
         let stations = [0.0, 0.1];
         let definition =
-            ProceduralSweep::create(&profile, motion.clone(), &stations, 0.05).unwrap();
+            ProceduralSweep::create_for_station_widths(&profile, motion.clone(), &stations, 0.05)
+                .unwrap();
         let net = screw_net(&profile, &motion, &stations).unwrap();
         definition.normal_offset(&net, distance, 1e-3).unwrap()
     }

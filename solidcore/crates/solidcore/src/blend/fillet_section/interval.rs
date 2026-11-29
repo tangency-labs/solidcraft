@@ -916,17 +916,16 @@ mod tests {
                 f64::from(i) * 1.0e-9,
             ] {
                 let (ps, pc) = sin_cos_point_certified(x);
+                let sine = crate::math::det::sin(x);
+                let cosine = crate::math::det::cos(x);
                 let (fs, fc) = sin_cos_certified(Ivl::from(x));
                 assert!(
                     close(ps, fs) && close(pc, fc),
                     "{x}: {ps:?} {fs:?} {pc:?} {fc:?}"
                 );
+                assert!(ps.lo <= sine + 1.0e-15 && sine - 1.0e-15 <= ps.hi, "{x}");
                 assert!(
-                    ps.lo <= x.sin() + 1.0e-15 && x.sin() - 1.0e-15 <= ps.hi,
-                    "{x}"
-                );
-                assert!(
-                    pc.lo <= x.cos() + 1.0e-15 && x.cos() - 1.0e-15 <= pc.hi,
+                    pc.lo <= cosine + 1.0e-15 && cosine - 1.0e-15 <= pc.hi,
                     "{x}"
                 );
             }

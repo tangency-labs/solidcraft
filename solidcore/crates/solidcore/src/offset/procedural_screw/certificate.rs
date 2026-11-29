@@ -64,12 +64,12 @@ pub(super) fn point(x: Ivl, y: Ivl, weight: Ivl) -> Homogeneous {
 }
 
 pub(super) fn angle_parameter(wall: &Wall<'_>, angle: f64) -> Result<Ivl> {
-    let (a, b) = super::span(wall.definition, angle)?;
+    let (a, b, half) = super::span(wall.definition, angle)?;
     let width = Ivl::from(b) - Ivl::from(a);
     let mid = (Ivl::from(a) + Ivl::from(b)) / Ivl::from(2.0);
     Ok(mid
         + width / Ivl::from(2.0) * tan((Ivl::from(angle) - mid) / Ivl::from(2.0))?
-            / tan(width / Ivl::from(4.0))?)
+            / tan(Ivl::from(half) * Ivl::from(0.5))?)
 }
 
 fn rounding(n: usize) -> Ivl {
@@ -259,21 +259,36 @@ pub(super) fn wall_error_with_deviation(
     let source = (w - Ivl::from(wall.source[0])) / width;
     let [profile, turn] = wall.section.speed_upper_bounds(source)?;
     let mut turn_rate = 0.0_f64;
+    let mut half_angle_error = 0.0_f64;
     let mut angles = Ivl::new(f64::INFINITY, f64::NEG_INFINITY);
-    for pair in wall.definition.stations().windows(2) {
+    for (pair, &half) in wall
+        .definition
+        .stations()
+        .windows(2)
+        .zip(wall.definition.half_angles())
+    {
         let [a, b] = *pair else { continue };
         angles = angles.hull(Ivl::new(a, b));
         let span = Ivl::from(b) - Ivl::from(a);
-        turn_rate = turn_rate.max((Ivl::from(4.0) * tan(span / Ivl::from(4.0))? / span).hi);
+        let station_half = span / Ivl::from(2.0);
+        half_angle_error = half_angle_error.max((Ivl::from(half) - station_half).mag());
+        turn_rate = turn_rate.max((Ivl::from(4.0) * tan(station_half / Ivl::from(2.0))? / span).hi);
     }
     let clamped_t = (Ivl::from(angles.lo) - t)
         .hi
         .max((t - Ivl::from(angles.hi)).hi)
         .max(0.0);
-    let outside_angle = Ivl::from(turn_rate) * Ivl::from(clamped_t);
+    // The station half widths define a continuous turn map across knots.
+    // On a span, 2 atan(q tan(h/2)) has derivative in h of magnitude at
+    // most one for |q| <= 1 and |tan(h/2)| <= 1. Pay the resulting
+    // difference at both parameters, including when they straddle a knot.
+    let half_angle_error = Ivl::from(half_angle_error);
+    let outside_angle = Ivl::from(turn_rate) * Ivl::from(clamped_t) + half_angle_error;
     angles = angles + Ivl::new(-outside_angle.hi, outside_angle.hi);
+    let turn_error = Ivl::from(turn_rate) * (Ivl::from(error[1]) + Ivl::from(clamped_t))
+        + Ivl::from(2.0) * half_angle_error;
     let bound = (Ivl::from(profile) / width * (Ivl::from(error[0]) + Ivl::from(clamped_w))
-        + Ivl::from(turn) * Ivl::from(turn_rate) * (Ivl::from(error[1]) + Ivl::from(clamped_t))
+        + Ivl::from(turn) * turn_error
         + Ivl::from(wall.section.unit_axis_orbit_deviation(source, angles)?)
         + Ivl::from(wall.definition.runtime_evaluation_allowance()?))
     .hi;

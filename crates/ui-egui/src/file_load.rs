@@ -56,7 +56,7 @@ pub enum Kind {
     Recover { id: String, dir: Option<String> },
     /// Export a snapshot of the current design without adopting the worker's session.
     ExportDxf,
-    /// Write a sheet of the open drawing to a file (`drawing.export` with a path), the same way.
+    /// Export a sheet of the open drawing to a file or a control-channel reply.
     ExportSheet,
     /// Read the active design's linked designs again (`component.update_links`, with the
     /// request's options: `component` or `components` reads only those links).
@@ -109,14 +109,25 @@ pub struct Request {
     pub tab: Option<u64>,
     /// How many times it ran again because the design changed while it ran.
     pub tries: u8,
+    /// An open into a new design tab at this place among the tabs (files dropped on the tab bar,
+    /// `doc.open`'s `tab`), never in place of the design shown, blank or not.
+    pub new_tab_at: Option<usize>,
     /// The Verify preference added `verify` to the options; unlike a caller's own option it must
     /// not stop an already-open design from being reused. Its check then runs separately.
     pub(crate) auto_verify: bool,
     /// Open the file with an importer plugin (`file.import`) even when SolidCraft reads it too.
     pub plugin_import: bool,
+    /// The person started this Open from Home. A plugin importer's refusal then leaves Home
+    /// showing, as the dialog says nothing was opened (the command's start closed it).
+    pub(crate) from_home: bool,
+    /// Consent from an entry dialog for this request only; never populated from command params.
+    pub(crate) plugin_folders: Option<Box<solidcraft_engine::plugin::folders::DialogFolders>>,
     /// An export written to be printed: once written it opens in the system's PDF viewer
     /// ([`crate::drawing_workspace::print::written`]).
     pub print: bool,
+    /// An open (`doc.open` with `new_tab`) that gets a tab of its own, even where a blank design
+    /// would be replaced.
+    pub new_tab: bool,
 }
 
 impl Request {
@@ -137,9 +148,13 @@ impl Request {
             serial: crate::operations::serial(),
             tab: None,
             tries: 0,
+            new_tab_at: None,
             auto_verify: false,
             plugin_import: false,
+            from_home: false,
+            plugin_folders: None,
             print: false,
+            new_tab: false,
         }
     }
     /// It adds what it reads to the active design.
@@ -150,16 +165,31 @@ impl Request {
     fn reads_again(&self) -> bool {
         matches!(self.kind, Kind::UpdateLinks | Kind::ReloadCloud)
     }
+    fn sheet_in_reply(&self) -> bool {
+        self.kind == Kind::ExportSheet && self.path.is_empty()
+    }
     /// The command's parameters: the path and the caller's import options.
     fn params(&self) -> Value {
         let mut params = self.options.clone();
         params.insert("path".into(), json!(self.path));
         Value::Object(params)
     }
+    /// [`Self::params`] for `doc.open`. A design saved without the bodies of its linked designs
+    /// reads only the linked files in its own folder or below it as it opens here: the others
+    /// wait for the question the app asks before it loads linked files from another folder
+    /// (`linked_source::update_changed`). A caller that names `linked_bodies` keeps its choice.
+    fn open_params(&self) -> Value {
+        let mut params = self.options.clone();
+        params.insert("path".into(), json!(self.path));
+        if solidcraft_engine::io::is_design_path(&self.path) {
+            params.entry("linked_bodies").or_insert_with(|| json!("folder"));
+        }
+        Value::Object(params)
+    }
     fn command(&self) -> (&'static str, Value) {
         match &self.kind {
             Kind::Open if self.plugin_import => ("file.import", self.params()),
-            Kind::Open => ("doc.open", self.params()),
+            Kind::Open => ("doc.open", self.open_params()),
             Kind::Insert if self.gerber => {
                 let mut params = self.options.clone();
                 params.insert("set".into(), json!(self.path));
@@ -169,7 +199,8 @@ impl Request {
             Kind::Insert if solidcraft_engine::io::is_point_cloud_path(&self.path) => ("pointcloud.insert", self.params()),
             Kind::Insert => (insert_command(&self.path), self.params()),
             Kind::InsertDesign => ("component.insert_design", self.params()),
-            Kind::Recover { id, dir } => ("doc.recover", json!({"id": id, "dir": dir})),
+            // As an open: a link in another folder that the copy has no bodies of waits for Load.
+            Kind::Recover { id, dir } => ("doc.recover", json!({"id": id, "dir": dir, "linked_bodies": "folder"})),
             Kind::ExportDxf => ("file.export_view_dxf", Value::Object(self.options.clone())),
             // Printing writes the whole drawing's PDF that asks for actual size.
             Kind::ExportSheet if self.print => ("drawing.print", Value::Object(self.options.clone())),
@@ -179,15 +210,24 @@ impl Request {
         }
     }
     fn answer(&self, r: Result<Value, String>) {
+        self.answer_response(match r {
+            Ok(v) => json!({"ok": true, "result": v}),
+            Err(e) => json!({"ok": false, "error": e}),
+        });
+    }
+    fn answer_failure(&self, failure: &LoadFailure) {
+        let mut response = json!({"ok": false, "error": failure.text});
+        if let Some(refusal) = &failure.refusal
+            && let solidcraft_engine::plugin::HostError::Unsupported { reason } = &refusal.error
+        {
+            response["plugin_error"] = json!({"kind": "unsupported", "plugin": refusal.plugin, "reason": reason});
+        }
+        self.answer_response(response);
+    }
+    fn answer_response(&self, response: Value) {
         if let Some(reply) = &self.reply {
-            let mut response = if crate::control::chat_turn_cancelled(self.chat_turn.as_deref()) {
-                crate::control::cancelled_chat_response()
-            } else {
-                match r {
-                    Ok(v) => json!({"ok": true, "result": v}),
-                    Err(e) => json!({"ok": false, "error": e}),
-                }
-            };
+            let mut response =
+                if crate::control::chat_turn_cancelled(self.chat_turn.as_deref()) { crate::control::cancelled_chat_response() } else { response };
             if let Some((level, warnings)) = &self.param_check {
                 crate::control::add_param_warnings(&mut response, warnings.clone());
                 if let Some(o) = response.as_object_mut() {
@@ -211,7 +251,43 @@ struct Made {
     /// Draw its Home picture once it is open (off the UI thread: a large design takes a while).
     thumbnail: bool,
 }
-type Job = Result<Made, String>;
+/// Keep a plugin's deliberate refusal alongside the worker's localised error text until it
+/// reaches the window. All other failures retain their existing status-line behaviour.
+#[derive(Debug)]
+struct LoadFailure {
+    text: String,
+    refusal: Option<Box<solidcraft_engine::plugin::PluginFailure>>,
+}
+
+impl From<String> for LoadFailure {
+    fn from(text: String) -> Self {
+        Self { text, refusal: None }
+    }
+}
+
+impl From<&str> for LoadFailure {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
+impl From<solidcraft_engine::EngineError> for LoadFailure {
+    fn from(error: solidcraft_engine::EngineError) -> Self {
+        // Format here, within the worker's language scope, as before.
+        let text = error.to_string();
+        let refusal = match error {
+            solidcraft_engine::EngineError::PluginFailed(failure)
+                if matches!(failure.error, solidcraft_engine::plugin::HostError::Unsupported { .. }) =>
+            {
+                Some(failure)
+            }
+            _ => None,
+        };
+        Self { text, refusal }
+    }
+}
+
+type Job = Result<Made, LoadFailure>;
 struct Running {
     request: Request,
     base: Arc<Document>,
@@ -220,18 +296,31 @@ struct Running {
     rx: Receiver<Job>,
     phase: Arc<AtomicU8>,
     progress: Arc<Progress>,
-    preview_rx: Option<Receiver<egui::ColorImage>>,
-    preview: Option<egui::TextureHandle>,
+    preview_rx: Option<Receiver<crate::ui_kit::PreviewImage>>,
+    preview: Option<crate::ui_kit::PreviewTextures>,
     /// Pictures of the model as far as it is built (the picture, features built).
-    partial_rx: Option<Receiver<(egui::ColorImage, usize)>>,
+    partial_rx: Option<Receiver<(crate::ui_kit::PreviewImage, usize)>>,
     /// The picture shown is of the first this many features (`None`: the saved preview).
     built: Option<usize>,
+    /// The design as a model cache another build computed has it, shown while the open
+    /// rebuilds it ([`show_provisional`]).
+    provisional: Provisional,
     /// A STEP file read a piece per frame on this thread (the web app), instead of on a worker.
     staged: Option<Staged>,
     /// Its result, once in, while it waits to land ([`Land::Wait`]).
     ready: Option<Job>,
     /// The sketch open when it started (an insert into it): still open, it doesn't keep it waiting.
     sketch: Option<u64>,
+}
+
+/// A design opened from a file whose model cache another build of SolidCraft computed (an earlier
+/// version, or another platform): its saved model is shown, view only, the moment the file is
+/// read, and the design this build rebuilds takes its tab when it is ready.
+#[derive(Default)]
+struct Provisional {
+    rx: Option<Receiver<Session>>,
+    /// The tab that shows it, once shown.
+    tab: Option<u64>,
 }
 
 impl Drop for Running {
@@ -255,6 +344,8 @@ struct Staged {
     reading: Option<solidcraft_engine::kernel::StepReading>,
     /// A design being opened: its features evaluated so far.
     opening: Option<solidcraft_engine::OpenSteps>,
+    /// Where the design as another build's model cache has it goes, to be shown meanwhile.
+    stale_tx: Option<Sender<Session>>,
     /// The feature of that design whose imported STEP file was read last (by `reading`), and
     /// the result, held until the feature has been evaluated, which finds the file read.
     read_for: Option<usize>,
@@ -320,6 +411,12 @@ impl Running {
 
 #[derive(Default)]
 pub struct FileLoad {
+    import_questions: Option<Receiver<solidcraft_engine::plugin::import_consent::Question>>,
+    import_question: Option<solidcraft_engine::plugin::import_consent::Question>,
+    /// Home was showing when Open started; read by the next request that begins.
+    pub(crate) home_at_start: bool,
+    /// Interactive importer refusals, each kept until the person acknowledges it.
+    refusals: VecDeque<solidcraft_engine::plugin::PluginFailure>,
     queued: VecDeque<Request>,
     running: Option<Running>,
     /// Results that are in and wait to land: their design's tab is not shown, or the person is in
@@ -342,6 +439,11 @@ pub struct FileLoad {
 }
 
 impl FileLoad {
+    #[cfg(test)]
+    pub(crate) fn current_request(&self) -> Option<&Request> {
+        self.running.as_ref().map(|running| &running.request).or_else(|| self.queued.front())
+    }
+
     /// How many more requests can wait.
     pub(crate) fn room(&self) -> usize {
         crate::documents::MAX_OPEN.saturating_sub(self.queued.len())
@@ -371,7 +473,20 @@ impl FileLoad {
         self.warm = None;
     }
     /// Signal the running request's cancellation and release its slot; queued requests go on.
+    fn cancel_import_question(&mut self) {
+        use solidcraft_engine::plugin::import_consent::Answer;
+        if let Some(question) = self.import_question.take() {
+            let _ = question.reply.send(Answer::Cancel);
+        }
+        if let Some(questions) = self.import_questions.take() {
+            for question in questions.try_iter() {
+                let _ = question.reply.send(Answer::Cancel);
+            }
+        }
+    }
+
     pub(crate) fn cancel_running(&mut self) {
+        self.cancel_import_question();
         if let Some(r) = &self.running {
             r.progress.cancel();
             if self.warm.as_ref().is_some_and(|(serial, _)| *serial == r.request.serial) {
@@ -388,6 +503,12 @@ impl FileLoad {
         }
     }
     /// Drop the `index`th queued request (from 0), answering it as cancelled.
+    /// The requests waiting to start, oldest first.
+    #[cfg(test)]
+    pub(crate) fn queued_requests(&self) -> &VecDeque<Request> {
+        &self.queued
+    }
+
     pub(crate) fn cancel_queued(&mut self, index: usize) {
         if let Some(q) = self.queued.remove(index) {
             self.drop_warm(q.serial);
@@ -412,6 +533,7 @@ impl FileLoad {
                 _ => std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
             },
             steps: None,
+            importer_status: None,
             percent: false,
             queued: true,
             cancelled: false,
@@ -419,6 +541,7 @@ impl FileLoad {
         };
         let running = self.running.as_ref().map(|r| FileOperation {
             steps: steps(r),
+            importer_status: if r.cancelled() { None } else { importer_status(&r.progress) },
             percent: r.request.kind != Kind::UpdateLinks && work(r).is_some_and(|(stage, _, _)| crate::operations::bytes_stage(stage)),
             queued: false,
             cancelled: r.cancelled(),
@@ -443,6 +566,7 @@ pub(crate) struct FileOperation {
     pub command: &'static str,
     pub name: String,
     pub steps: Option<(usize, usize)>,
+    pub importer_status: Option<String>,
     /// The steps are bytes (the file being read).
     pub percent: bool,
     pub queued: bool,
@@ -485,8 +609,16 @@ impl SolveApp {
 }
 
 pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
+    // Only interactive entry points ask for options. MCP and scripts use begin_request directly.
+    if !insert && crate::plugin_menu::offer_import(app, path) {
+        return;
+    }
     // An STL or OBJ file states no unit: ask which, then import (see `crate::mesh_units`).
     if crate::mesh_units::ask(app, path, insert) {
+        return;
+    }
+    // A STEP, IGES, FreeCAD, Rhino or glTF file: its import options first (`crate::import_options`).
+    if crate::import_options::ask(app, path, insert) {
         return;
     }
     let mut request = Request::new(path, if insert { Kind::Insert } else { Kind::Open });
@@ -530,8 +662,8 @@ fn default_reuse_import(app: &SolveApp, request: &mut Request) {
 }
 
 /// Import options the preferences add for `path` (with `history: solids` a FreeCAD file brings
-/// only its solids, as before its history was rebuilt; with `reader: cadmpeg` a STEP, FreeCAD or
-/// Rhino file is read by cadmpeg straight into records).
+/// only its solids, as before its history was rebuilt; with `reader: cadmpeg` a STEP, IGES,
+/// FreeCAD or Rhino file is read by cadmpeg straight into records).
 pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     let freecad = std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("fcstd"));
@@ -542,7 +674,8 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"));
-    if (step || solidcraft_engine::io::is_native_cad_path(path)) && app.preferences.cadmpeg_import {
+    let cadmpeg_reads = step || solidcraft_engine::io::is_iges_path(path) || solidcraft_engine::io::is_native_cad_path(path);
+    if cadmpeg_reads && app.preferences.cadmpeg_import {
         out.insert("reader".into(), json!("cadmpeg"));
     }
     out
@@ -550,6 +683,11 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
 
 /// Queue a file operation; on the web (no threads) it runs now.
 pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), String> {
+    // Starting `doc.open` closed Home before the file was chosen: `home_at_start` remembers it.
+    let started_from_home = std::mem::take(&mut app.file_load.home_at_start);
+    if request.kind == Kind::Open && request.reply.is_none() {
+        request.from_home = app.home.open || started_from_home;
+    }
     if request.kind == Kind::Open
         && !request.plugin_import
         && app.preferences.verify_opened_designs
@@ -622,8 +760,10 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             Kind::ExportDxf | Kind::ExportSheet => {
                 let (command, params) = request.command();
                 let r = app.run(command, params);
-                if r.is_ok() && !request.path.is_empty() {
-                    app.set_status(solidcraft_ui_text::format("ui.saved_to", &[("path", &request.path)]), false);
+                if let Ok(reply) = &r
+                    && !request.path.is_empty()
+                {
+                    app.set_status(crate::drawing_workspace::export::saved_status(crate::display_user_path(&request.path), reply), false);
                 }
                 r
             }
@@ -700,8 +840,8 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> bool {
     }
 }
 
-/// A control-channel (MCP) `doc.open` or STEP/mesh import runs like File > Open: off the window
-/// thread, answered when the file is in. Other requests come back to be handled now.
+/// Run control-channel file operations and sheet exports off the window thread.
+/// Other requests come back to be handled now.
 pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Option<crate::control::ControlRequest> {
     if cfg!(target_arch = "wasm32") || !matches!(req.method.as_str(), "engine.execute" | "command") {
         return Some(req);
@@ -716,7 +856,6 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         "doc.open" | "file.import" => Kind::Open,
         "file.insert_step" | "file.insert_mesh" | "pointcloud.insert" => Kind::Insert,
         "file.export_view_dxf" => Kind::ExportDxf,
-        // Without a path the reply holds the document, which is quick: it runs at once.
         "drawing.export" => Kind::ExportSheet,
         "pointcloud.reload" => Kind::ReloadCloud,
         _ => return Some(req),
@@ -724,7 +863,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     let params = req.params.get("params");
     let path = match params.and_then(|p| p.get("path")).and_then(Value::as_str) {
         Some(path) => path,
-        None if matches!(kind, Kind::ExportDxf | Kind::ReloadCloud) => "",
+        None if kind.exports() || kind == Kind::ReloadCloud => "",
         None => return Some(req),
     };
     // This never reaches `control::handle`, so the request's own `param_check` is taken here. The
@@ -760,6 +899,22 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         options.remove("path");
         options.retain(|_, v| !v.is_null());
     }
+    // The tab to open in is the window's business, not the command's.
+    let new_tab_at = match options.remove("tab").filter(|_| kind == Kind::Open) {
+        None => None,
+        Some(v) => match open_tab_param(&v) {
+            Ok(at) => Some(at),
+            Err(e) => {
+                let _ = req.reply.send(json!({"ok": false, "error": e}));
+                return None;
+            }
+        },
+    };
+    // `new_tab` is for where the design lands: the engine, which has no tabs, never sees it.
+    // A value that is no boolean stays in the options, for the engine's own check of them.
+    let new_tab =
+        id == "doc.open" && matches!(options.get("new_tab"), Some(serde_json::Value::Bool(_))) && options.remove("new_tab") == Some(json!(true));
+    let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session).then(|| app.docs.active_tab());
     let request = Request {
         path: path.into(),
         kind,
@@ -774,14 +929,23 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         param_check,
         note: None,
         serial: crate::operations::serial(),
-        tab: None,
+        tab,
         tries: 0,
+        new_tab_at,
         auto_verify: false,
         plugin_import: id == "file.import",
+        from_home: false,
+        plugin_folders: None,
         print: false,
+        new_tab,
     };
     let _ = begin_request(app, request);
     None
+}
+
+/// `doc.open`'s `tab`: a place among the design tabs (0 is the first; past the last is the end).
+fn open_tab_param(v: &Value) -> Result<usize, String> {
+    v.as_u64().map(|at| usize::try_from(at).unwrap_or(usize::MAX)).ok_or_else(|| "doc.open: `tab` must be a whole number, 0 or more".to_string())
 }
 
 /// What to say once a linked design is inserted: whether its file carries a signature, without
@@ -838,19 +1002,8 @@ fn start(app: &mut SolveApp) {
     if app.file_load.running.is_some() || app.file_picker_busy() {
         return;
     }
-    // A request for a tab that was closed has nowhere to land: answer it so it does not wait for
-    // a tab number that will never match again and hold the queue.
-    let mut at = 0;
-    while at < app.file_load.queued.len() {
-        let orphan = app.file_load.queued[at].tab.is_some_and(|tab| !app.docs.tab_open(tab));
-        if orphan {
-            if let Some(request) = app.file_load.queued.remove(at) {
-                orphaned_request(app, request);
-            }
-        } else {
-            at += 1;
-        }
-    }
+    app.file_load.cancel_import_question();
+    answer_orphaned(app);
     // The first that can start: one for a design in a tab not shown waits for it.
     let shown = app.docs.active_tab();
     let Some(next) = app.file_load.queued.iter().position(|r| r.tab.is_none_or(|tab| tab == shown)) else { return };
@@ -865,6 +1018,14 @@ fn start(app: &mut SolveApp) {
     if request.design.as_deref().is_some_and(|d| !app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, d))) {
         crate::operations::ended(app, &format!("file:{}", request.serial), Outcome::Failed("the design it was for is no longer shown".into()));
         request.answer(Err("the design it was for is no longer shown".into()));
+        return;
+    }
+    if request.new_tab_at.is_some()
+        && let Err(e) = crate::documents::tab_room(app)
+    {
+        crate::operations::ended(app, &format!("file:{}", request.serial), Outcome::Failed(e.clone()));
+        app.set_status(e.clone(), true);
+        request.answer(Err(e));
         return;
     }
     if matches!(request.kind, Kind::Open | Kind::Recover { .. })
@@ -891,12 +1052,24 @@ fn start(app: &mut SolveApp) {
     } else {
         Session::default()
     };
+    // A view DXF without planes of its own is cut by the Section Analysis on show (#22913).
+    if request.kind == Kind::ExportDxf {
+        scratch.set_section_state(app.session.section_state());
+    }
     // A design opened or recovered here is run through the host's pre-command check too, and
     // evaluated under the user's validation mode.
     scratch.set_command_check(app.session.command_check());
     scratch.set_validation(app.preferences.validation);
     // A file an importer plugin reads opens with the plugins the user installed and left on.
     scratch.plugin_state = app.session.plugin_state.clone();
+    scratch.plugin_state.user.dialog_folders = request.plugin_folders.as_deref().cloned();
+    scratch.plugin_state.user.import_prompt = None;
+    if interactive_import_prompt(&request) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scratch.plugin_state.user.import_prompt = Some(solidcraft_engine::plugin::import_consent::Prompt::new(tx));
+        app.file_load.import_questions = Some(rx);
+    }
+
     scratch.disabled_plugins = app.session.disabled_plugins.clone();
     scratch.plugin_limits = app.session.plugin_limits;
     crate::print_face_ui::sync(&mut scratch, &app.preferences);
@@ -938,7 +1111,7 @@ fn start(app: &mut SolveApp) {
                 let began = std::time::Instant::now();
                 let picture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| partial_picture(&partial.world, &stop))).ok().flatten();
                 if solidcraft_engine::geom::env::var_os("PROFILE_OPEN").is_some() {
-                    eprintln!(
+                    solidcraft_engine::note!(
                         "SolidCraft partial picture: features={} bodies={} drawn={} ms={:.1}",
                         partial.features,
                         partial.world.bodies.len(),
@@ -954,6 +1127,10 @@ fn start(app: &mut SolveApp) {
         partial_rx
     });
     let worker_finished = finished;
+    // A person's own Open shows a design whose model another build computed at once, while it is
+    // rebuilt; a program's open is answered with the rebuilt design only.
+    let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+    let shows_stale = shows_stale(app, &request, command);
     #[cfg(test)]
     let worker_gate = app.file_load.worker_gate.take();
     // A plugin's failure is worded on the worker, in the window's language.
@@ -979,11 +1156,19 @@ fn start(app: &mut SolveApp) {
                     if let Some(picture) = picture.filter(|_| !progress.is_cancelled()) {
                         let _ = preview_tx.send(picture);
                         if solidcraft_engine::geom::env::var_os("PROFILE_OPEN").is_some() {
-                            eprintln!("SolidCraft saved preview: ready_ms={:.3}", preview_began.elapsed().as_secs_f64() * 1000.0);
+                            solidcraft_engine::note!("SolidCraft saved preview: ready_ms={:.3}", preview_began.elapsed().as_secs_f64() * 1000.0);
                         }
                     }
                 }
             }));
+            if shows_stale {
+                let progress = worker_progress.clone();
+                scratch.open_stale = Some(Box::new(move |session| {
+                    if !progress.is_cancelled() {
+                        let _ = stale_tx.send(session);
+                    }
+                }));
+            }
         }
         // Servers allowed once hold for this request only, on this worker thread.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1009,6 +1194,7 @@ fn start(app: &mut SolveApp) {
                 preview: None,
                 partial_rx,
                 built: None,
+                provisional: Provisional { rx: shows_stale.then_some(stale_rx), tab: None },
                 staged: None,
                 ready: None,
                 sketch: app.session.active_sketch,
@@ -1023,12 +1209,30 @@ fn start(app: &mut SolveApp) {
     }
 }
 
+/// Answer the queued requests whose design's tab was closed: each has nowhere to land, and it
+/// would wait for a tab number that never matches again and hold the queue.
+fn answer_orphaned(app: &mut SolveApp) {
+    let mut at = 0;
+    while at < app.file_load.queued.len() {
+        let orphan = app.file_load.queued[at].tab.is_some_and(|tab| !app.docs.tab_open(tab));
+        if orphan {
+            if let Some(request) = app.file_load.queued.remove(at) {
+                orphaned_request(app, request);
+            }
+        } else {
+            at += 1;
+        }
+    }
+}
+
 /// Start the next queued STEP file as a [`Staged`] import (see [`step_staged`]).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn start_staged(app: &mut SolveApp) {
     if app.file_load.running.is_some() || app.file_picker_busy() {
         return;
     }
+    app.file_load.cancel_import_question();
+    answer_orphaned(app);
     // The first that can start: one for a design in a tab not shown waits for it.
     let shown = app.docs.active_tab();
     let Some(next) = app.file_load.queued.iter().position(|r| r.tab.is_none_or(|tab| tab == shown)) else { return };
@@ -1044,6 +1248,8 @@ fn start_staged(app: &mut SolveApp) {
     }
     let (command, params) = request.command();
     let (tx, rx) = std::sync::mpsc::channel();
+    let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+    let shows_stale = shows_stale(app, &request, command);
     let progress = Arc::new(Progress::default());
     #[cfg(test)]
     if let Some(i) = app.file_load.hold_at.take() {
@@ -1060,6 +1266,7 @@ fn start_staged(app: &mut SolveApp) {
         preview: None,
         partial_rx: None,
         built: None,
+        provisional: Provisional { rx: shows_stale.then_some(stale_rx), tab: None },
         staged: Some(Staged {
             tx,
             session: Some(session),
@@ -1067,6 +1274,7 @@ fn start_staged(app: &mut SolveApp) {
             params,
             reading: None,
             opening: None,
+            stale_tx: shows_stale.then_some(stale_tx),
             read_for: None,
             held: None,
             ran: None,
@@ -1134,7 +1342,7 @@ fn step_staged(running: &mut Running) {
                 running.phase.store(1, Ordering::Relaxed);
                 staged.ran = Some(result);
             }
-            Some(Err(e)) => send(staged, Err(e)),
+            Some(Err(e)) => send(staged, Err(e.into())),
         }
         return;
     }
@@ -1152,7 +1360,7 @@ fn step_staged(running: &mut Running) {
                 staged.session = Some(session);
                 staged.ran = Some(result);
             }
-            Err(e) => send(staged, Err(e.to_string())),
+            Err(e) => send(staged, Err(e.to_string().into())),
         }
         return;
     }
@@ -1168,7 +1376,7 @@ fn step_staged(running: &mut Running) {
         });
         match read {
             Ok(reading) => staged.reading = Some(reading),
-            Err(e) => send(staged, Err(e)),
+            Err(e) => send(staged, Err(e.into())),
         }
         return;
     };
@@ -1190,7 +1398,7 @@ fn step_staged(running: &mut Running) {
         Err(e) => Err(format!("{path}: {e}")),
     };
     let (Some(mut session), Ok(import)) = (staged.session.take(), import.clone()) else {
-        send(staged, Err(import.err().unwrap_or_else(|| "file operation cancelled".into())));
+        send(staged, Err(import.err().unwrap_or_else(|| "file operation cancelled".into()).into()));
         return;
     };
     let (command, params) = (staged.command, staged.params.clone());
@@ -1205,7 +1413,7 @@ fn step_staged(running: &mut Running) {
             staged.session = Some(session);
             staged.ran = Some(result);
         }
-        Err(e) => send(staged, Err(e.to_string())),
+        Err(e) => send(staged, Err(e.to_string().into())),
     }
 }
 
@@ -1226,7 +1434,13 @@ fn step_opening(
         let params = staged.params.clone();
         let validation = session.validation();
         match scoped(scope.clone(), || watch(progress.clone(), || solidcraft_engine::OpenSteps::start(&params, validation))) {
-            Ok(Some(opening)) => staged.opening = Some(opening),
+            Ok(Some(mut opening)) => {
+                // Shown while it is evaluated here, a few features a frame ([`show_provisional`]).
+                if let (Some(provisional), Some(tx)) = (opening.take_provisional(), staged.stale_tx.take()) {
+                    let _ = tx.send(provisional);
+                }
+                staged.opening = Some(opening);
+            }
             // Options only `doc.open` takes: it opens the file at once.
             Ok(None) => {
                 return Some(scoped(scope, || watch(progress.clone(), || session.execute(staged.command, &params))).map_err(|e| e.to_string()));
@@ -1268,11 +1482,9 @@ fn step_opening(
 /// the finished model), or `None` when there is nothing to show yet, too much to draw, or the
 /// load ended meanwhile (`stop`).
 #[cfg(not(target_arch = "wasm32"))]
-fn partial_picture(world: &solidcraft_engine::doc::ModelState, stop: &dyn Fn() -> bool) -> Option<egui::ColorImage> {
-    use solidcraft_engine::geom::Aabb3;
-    use solidcraft_viewport::{Camera, Rgb, Scene, SceneMesh, StandardView};
-    let mut scene = Scene::default();
-    let mut bounds = Aabb3::EMPTY;
+fn partial_picture(world: &solidcraft_engine::doc::ModelState, stop: &dyn Fn() -> bool) -> Option<crate::ui_kit::PreviewImage> {
+    use solidcraft_viewport::{Rgb, SceneMesh};
+    let mut meshes = Vec::new();
     let mut triangles = 0usize;
     for body in &world.bodies {
         if stop() {
@@ -1283,29 +1495,17 @@ fn partial_picture(world: &solidcraft_engine::doc::ModelState, stop: &dyn Fn() -
         if triangles > 4_000_000 {
             return None;
         }
-        bounds = bounds.union(&mesh.bounds());
-        scene.meshes.push(SceneMesh::solid(mesh, Rgb(176, 186, 199)));
+        meshes.push(SceneMesh::solid(mesh, Rgb(176, 186, 199)));
     }
-    if bounds.is_empty() {
-        return None;
-    }
-    let mut camera = Camera::default();
-    camera.set_view(StandardView::Iso);
-    camera.fit(&solidcraft_engine::render::view_bounds(&bounds));
-    scene.radius = bounds.diagonal();
-    if stop() || !preview_work_fits(&scene, &camera) {
-        return None;
-    }
-    preview_image(&scene, &camera)
+    preview_image(meshes, |scene, camera| !stop() && preview_work_fits(scene, camera))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn saved_picture(preview: solidcraft_engine::io::DesignPreview) -> Option<egui::ColorImage> {
+fn saved_picture(preview: solidcraft_engine::io::DesignPreview) -> Option<crate::ui_kit::PreviewImage> {
     use solidcore_record::Vec3;
-    use solidcraft_engine::geom::{Aabb3, Mesh};
-    use solidcraft_viewport::{Camera, Rgb, Scene, SceneMesh, StandardView};
-    let mut scene = Scene::default();
-    let mut bounds = Aabb3::EMPTY;
+    use solidcraft_engine::geom::Mesh;
+    use solidcraft_viewport::{Rgb, SceneMesh};
+    let mut meshes = Vec::new();
     for cached in preview.meshes {
         let mut mesh = Mesh {
             positions: cached.positions.as_chunks::<3>().0.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect(),
@@ -1327,33 +1527,20 @@ fn saved_picture(preview: solidcraft_engine::io::DesignPreview) -> Option<egui::
         for normal in &mut mesh.normals {
             *normal = normal.normalized().unwrap_or(Vec3::Z);
         }
-        bounds = bounds.union(&mesh.bounds());
         let [r, g, b] = cached.color.unwrap_or([0.69, 0.73, 0.78]).map(|c| (c * 255.0).round() as u8);
-        scene.meshes.push(SceneMesh::solid(Arc::new(mesh), Rgb(r, g, b)));
+        meshes.push(SceneMesh::solid(Arc::new(mesh), Rgb(r, g, b)));
     }
-    if bounds.is_empty() {
-        return None;
-    }
-    let mut camera = Camera::default();
-    camera.set_view(StandardView::Iso);
-    camera.fit(&solidcraft_engine::render::view_bounds(&bounds));
-    scene.radius = bounds.diagonal();
-    if !preview_work_fits(&scene, &camera) {
-        return None;
-    }
-    preview_image(&scene, &camera)
+    preview_image(meshes, preview_work_fits)
 }
 
-/// The preview picture, drawn on the GPU by the renderer the app installs (none: no picture).
+/// The loading preview's picture, drawn as every file preview is
+/// ([`solidcraft_engine::thumbnail`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn preview_image(scene: &solidcraft_viewport::Scene, camera: &solidcraft_viewport::Camera) -> Option<egui::ColorImage> {
-    match solidcraft_engine::capture::rgba(scene, camera, 320, 200) {
-        Ok(picture) => Some(egui::ColorImage::from_rgba_unmultiplied([320, 200], &picture.rgba)),
-        Err(e) => {
-            log::warn!("no preview picture: {e}");
-            None
-        }
-    }
+fn preview_image(
+    meshes: Vec<solidcraft_viewport::SceneMesh>,
+    fits: impl FnOnce(&solidcraft_viewport::Scene, &solidcraft_viewport::Camera) -> bool,
+) -> Option<crate::ui_kit::PreviewImage> {
+    solidcraft_engine::thumbnail::render_meshes(meshes, fits).map(|picture| crate::home::preview_image(&picture))
 }
 
 /// Bound drawing work as well as file size: repeated full-screen triangles (a hostile file) must
@@ -1412,15 +1599,16 @@ fn compute(
 ) -> Job {
     let profile = solidcraft_engine::geom::env::var_os("PROFILE_OPEN").is_some();
     let began = std::time::Instant::now();
-    let cancelled = || Err("file operation cancelled".to_string());
+    let cancelled = || Err("file operation cancelled".into());
     if progress.is_cancelled() {
         return cancelled();
     }
+    session.plugin_state.defer_user_settings();
     // The timeline's rebuild reports each feature and stops at the next one after Cancel. An
     // agent's scope is per thread, so it is set again here.
     let result =
         solidcraft_engine::io::vfs::scoped(scope, || solidcraft_engine::doc::progress::watch(progress.clone(), || session.execute(command, params)))
-            .map_err(|e| e.to_string())?;
+            .map_err(LoadFailure::from)?;
     if export {
         // A successful export has already published its complete file. A Cancel arriving
         // after that commit must not turn a completed save into a misleading cancellation.
@@ -1445,7 +1633,7 @@ fn compute(
     phase.store(2, Ordering::Relaxed);
     let view_ms = view_began.elapsed().as_secs_f64() * 1000.0;
     if profile {
-        eprintln!(
+        solidcraft_engine::note!(
             "SolidCraft open phases: geometry_ms={geometry_ms:.3} placement_ms={placement_ms:.3} tessellation_ms={tessellation_ms:.3} display_warmup_ms={view_ms:.3} total_ms={:.3}",
             began.elapsed().as_secs_f64() * 1000.0
         );
@@ -1481,20 +1669,21 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(running) = &mut app.file_load.running {
         if !running.cancelled() && running.matches(&app.session) {
             if let Some(image) = running.preview_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-                running.preview = Some(ctx.load_texture("opening-preview", image, egui::TextureOptions::LINEAR));
+                running.preview = Some(crate::ui_kit::PreviewTextures::load(ctx, "opening-preview", image));
                 running.built = None;
             }
             // The model as far as it is built, unless the file's saved picture (all of it) is up.
             if let Some((image, built)) = running.partial_rx.as_ref().and_then(|rx| rx.try_iter().last())
                 && (running.preview.is_none() || running.built.is_some())
             {
-                running.preview = Some(ctx.load_texture("opening-preview", image, egui::TextureOptions::LINEAR));
+                running.preview = Some(crate::ui_kit::PreviewTextures::load(ctx, "opening-preview", image));
                 running.built = Some(built);
             }
         } else {
             running.preview = None;
         }
     }
+    show_provisional(app);
     if let Some(r) = app.file_load.running.as_mut()
         && r.ready.is_none()
     {
@@ -1511,6 +1700,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         && r.ready.is_some()
     {
         let land = landing(app, r);
+        app.file_load.cancel_import_question();
         match land {
             Land::Wait => {
                 if let Some(running) = app.file_load.running.take() {
@@ -1565,6 +1755,113 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// The design as the file's model cache from another build has it, shown the moment the file is
+/// read, while the open rebuilds it: view only ([`Session::provisional`]), until the rebuilt
+/// design takes its tab ([`land_now`]). Only when it can land now, as the open would.
+fn show_provisional(app: &mut SolveApp) {
+    let Some(r) = app.file_load.running.as_mut() else { return };
+    let Some(session) = r.provisional.rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+    r.provisional.rx = None;
+    let Some(r) = app.file_load.running.as_ref() else { return };
+    if r.cancelled() || r.ready.is_some() || app.preferences.file_operations_wait || !quiet(app, r) || !session.provisional {
+        return;
+    }
+    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&session.doc.name);
+    app.open_meshing_next = true;
+    if !crate::documents::adopt(app, session) {
+        app.open_meshing_next = false;
+        return;
+    }
+    app.home.open = false;
+    crate::open_meshing::start(app, None);
+    let tab = app.docs.active_tab();
+    if let Some(r) = app.file_load.running.as_mut() {
+        r.provisional.tab = Some(tab);
+    }
+    app.set_status(solidcraft_ui_text::format("file_load.provisional", &[("name", &name)]), false);
+}
+
+/// Close the tab `tab` while it still shows a provisional design: its open did not finish.
+fn close_provisional(app: &mut SolveApp, tab: Option<u64>) {
+    let Some(tab) = tab else { return };
+    let index = if app.docs.current_tab() == tab { app.session.provisional.then_some(app.docs.active) } else { app.docs.provisional_behind(tab) };
+    if let Some(index) = index {
+        crate::documents::close(app, index, true);
+    }
+}
+
+/// Whether `request` (running `command`) shows a design whose model cache another build computed
+/// while it rebuilds it: a person's own Open. A program's open is answered with the rebuilt design
+/// only, and "Wait for files to open" waits for it.
+fn shows_stale(app: &SolveApp, request: &Request, command: &str) -> bool {
+    command == "doc.open"
+        && request.kind == Kind::Open
+        && request.reply.is_none()
+        && request.chat_turn.is_none()
+        && !app.preferences.file_operations_wait
+}
+
+/// The tab showing the provisional design `r` opened, while it is still open.
+fn provisional_tab(app: &SolveApp, r: &Running) -> Option<u64> {
+    r.provisional.tab.filter(|tab| app.docs.tab_open(*tab))
+}
+
+/// The app's shared message card, with plugin-controlled content rendered as plain text.
+pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
+    show_import_question(app, ctx);
+
+    let Some(refusal) = app.file_load.refusals.front().cloned() else { return };
+    let solidcraft_engine::plugin::HostError::Unsupported { reason } = &refusal.error else { return };
+    let (closed, action) =
+        crate::ui_kit::Confirm::new(egui::Id::unique("sc_import_refusal"), "status_warning", app.tr("plugin_import.refused_title"))
+            .tone(crate::ui_kit::Tone::Warning)
+            .actions(app.tr("ui.heading_ok"), "", None)
+            .show(ctx, true, |ui| {
+                crate::ui_kit::text(ui, &refusal.plugin, crate::ui_kit::Text::Report("plugin", false));
+                crate::ui_kit::text(ui, reason, crate::ui_kit::Text::Report("message", false));
+            });
+    app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
+    if closed || action != crate::ui_kit::Action::None {
+        app.file_load.refusals.pop_front();
+    }
+}
+
+pub(crate) fn interactive_import_prompt(request: &Request) -> bool {
+    request.kind == Kind::Open && request.reply.is_none() && request.scope.is_none() && request.chat_turn.is_none()
+}
+
+fn show_import_question(app: &mut SolveApp, ctx: &egui::Context) {
+    use solidcraft_engine::plugin::import_consent::Answer;
+    if app.file_load.running.is_none() {
+        app.file_load.cancel_import_question();
+        return;
+    }
+    if app.file_load.import_question.is_none() {
+        app.file_load.import_question = app.file_load.import_questions.as_ref().and_then(|rx| rx.try_recv().ok());
+    }
+    let Some(question) = &app.file_load.import_question else { return };
+    let message = solidcraft_ui_text::Locale::for_language(&app.preferences.language)
+        .format("plugin_import.folder_question", &[("plugin", question.plugin.as_str()), ("folder", question.folder.as_str())]);
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_import_folder"), "status_warning", app.tr("plugin_import.folder_title"))
+        .actions(app.tr("plugin_import.folder_once"), app.tr("plugin_import.folder_cancel"), Some(app.tr("plugin_import.folder_always")))
+        .show(ctx, true, |ui| {
+            ui_kit::text(ui, &message, ui_kit::Text::Report("message", false));
+        });
+    app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
+    let answer = match action {
+        ui_kit::Action::Ok => Some(Answer::Once),
+        ui_kit::Action::Apply => Some(Answer::Always),
+        ui_kit::Action::Cancel => Some(Answer::Cancel),
+        _ if closed => Some(Answer::Cancel),
+        _ => None,
+    };
+    if let Some(answer) = answer
+        && let Some(question) = app.file_load.import_question.take()
+    {
+        let _ = question.reply.send(answer);
+    }
+}
+
 /// What a finished file operation does now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Land {
@@ -1604,8 +1901,8 @@ fn quiet(app: &SolveApp, r: &Running) -> bool {
 
 fn landing(app: &SolveApp, r: &Running) -> Land {
     let Some(job) = r.ready.as_ref() else { return Land::Wait };
-    // As it always was: the design waited for it.
-    if app.preferences.file_operations_wait || r.cancelled() || job.is_err() || r.request.kind == Kind::ExportDxf {
+    // An in-memory sheet reply is for the snapshot the worker started with.
+    if app.preferences.file_operations_wait || r.cancelled() || job.is_err() || r.request.kind == Kind::ExportDxf || r.request.sheet_in_reply() {
         return Land::Now;
     }
     // The tab list is being edited (a close prompt, a quit, Close Other/All Tabs): landing a
@@ -1617,7 +1914,14 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     if r.request.tab.is_some_and(|tab| !app.docs.tab_open(tab)) {
         return Land::Gone;
     }
+    // The rebuilt design takes the tab that shows the saved one, once that tab is shown and the
+    // person is not in the middle of something there.
+    // Behind the one shown, it takes that tab at once.
+    if let Some(tab) = provisional_tab(app, r) {
+        return if tab != app.docs.current_tab() || quiet(app, r) { Land::Now } else { Land::Wait };
+    }
     match r.request.kind {
+        Kind::Open if r.request.chat_turn.is_some() && r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) => Land::Wait,
         Kind::Open | Kind::Recover { .. } if quiet(app, r) => Land::Now,
         Kind::Open | Kind::Recover { .. } => Land::Behind,
         _ if r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) || !quiet(app, r) => Land::Wait,
@@ -1639,11 +1943,19 @@ fn again(app: &mut SolveApp, mut running: Running) {
 
 /// A design opened while the person is busy goes in a new tab behind the one shown.
 fn behind(app: &mut SolveApp, mut running: Running) {
+    if running.cancelled() {
+        land_now(app, running);
+        return;
+    }
     let Some(Ok(made)) = running.ready.take() else { return };
     let request = &running.request;
     let key = format!("file:{}", request.serial);
     let uid = made.session.uid;
-    match crate::documents::open_tab_behind(app, made.session) {
+    let opened = match request.new_tab_at {
+        Some(at) => crate::documents::open_tab_behind_at(app, made.session, at),
+        None => crate::documents::open_tab_behind(app, made.session),
+    };
+    match opened {
         Ok(()) => {
             crate::operations::ended(app, &key, Outcome::Done);
             if request.kind == Kind::Open {
@@ -1699,12 +2011,31 @@ pub(crate) fn cancel_waiting(app: &mut SolveApp, serial: u64) {
     let running = app.file_load.waiting.remove(at);
     app.file_load.drop_warm(serial);
     crate::operations::ended(app, &format!("file:{serial}"), Outcome::Cancelled);
-    app.set_status("file operation cancelled", false);
+    app.set_status(solidcraft_ui_text::tr("file_load.cancelled"), false);
     running.request.answer(Err("file operation cancelled".into()));
 }
 
 /// Take up a finished file operation now.
 fn land_now(app: &mut SolveApp, mut running: Running) {
+    // Behind the tab shown, the rebuilt design takes its tab there and says so.
+    if let Some(tab) = provisional_tab(app, &running).filter(|tab| *tab != app.docs.current_tab())
+        && !running.cancelled()
+        && matches!(running.ready, Some(Ok(_)))
+        && let Some(Ok(made)) = running.ready.take()
+    {
+        let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&made.session.doc.name);
+        if crate::documents::replace_provisional_behind(app, tab, made.session) {
+            app.set_status(solidcraft_ui_text::format("file_load.provisional_done", &[("name", &name)]), false);
+            running.request.answer(Ok(made.result));
+            crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Done);
+        } else {
+            close_provisional(app, Some(tab));
+            let e = "the rebuilt design could not take its tab";
+            running.request.answer(Err(e.into()));
+            crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Failed(e.into()));
+        }
+        return;
+    }
     let Some(job) = running.ready.take() else { return };
     if app.file_load.warm.as_ref().is_some_and(|(serial, _)| *serial == running.request.serial) {
         app.file_load.warm = None;
@@ -1713,16 +2044,18 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
     let opens = !app.preferences.file_operations_wait && matches!(running.request.kind, Kind::Open | Kind::Recover { .. });
     let key = format!("file:{}", running.request.serial);
     let mut outcome = Outcome::Done;
+    // The tab that shows the saved model of the design, while the rebuild ran ([`show_provisional`]).
+    let provisional = provisional_tab(app, &running).filter(|tab| *tab == app.docs.current_tab() && app.session.provisional);
     {
         let request = &running.request;
         match job {
             Ok(made) if request.kind.exports() && request.print => {
-                crate::drawing_workspace::print::written(app, &request.path);
+                crate::drawing_workspace::print::written(app, &request.path, &made.result);
                 request.answer(Ok(made.result));
             }
-            Ok(made) if request.kind.exports() => {
+            Ok(made) if request.kind.exports() && (!request.sheet_in_reply() || !running.cancelled()) => {
                 if !request.path.is_empty() {
-                    app.set_status(solidcraft_ui_text::format("ui.saved_to", &[("path", &request.path)]), false);
+                    app.set_status(crate::drawing_workspace::export::saved_status(crate::display_user_path(&request.path), &made.result), false);
                 }
                 request.answer(Ok(made.result));
             }
@@ -1765,7 +2098,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 request.answer(r);
             }
-            Ok(_) if reuse_open(app, request) => {}
+            Ok(_) if provisional.is_none() && reuse_open(app, request) => {}
             Ok(made) if opens || running.matches(&app.session) => 'open: {
                 // Not meshed yet: framing it while it goes in must not mesh it here.
                 app.open_meshing_next = true;
@@ -1781,13 +2114,21 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     }
                     app.big_operation = true;
                 } else {
-                    // No tab left for it: `adopt` said why, and nothing else of the open happens.
+                    // A tab of its own at the place asked for, or the blank design's place.
                     // Opened by a program, not the user: nothing is asked about its links.
                     app.docs.quiet_open = request.reply.is_some() || request.chat_turn.is_some();
-                    let adopted =
-                        crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::adopt(app, made.session));
+                    let shown = if provisional.is_some() {
+                        crate::documents::replace_provisional(app, made.session)
+                    } else {
+                        crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| match request.new_tab_at {
+                            Some(at) => crate::documents::open_tab_at(app, made.session, at).map_err(|e| app.set_status(e, true)).is_ok(),
+                            None if request.new_tab => crate::documents::adopt_in_new_tab(app, made.session),
+                            None => crate::documents::adopt(app, made.session),
+                        })
+                    };
                     app.docs.quiet_open = false;
-                    if !adopted {
+                    // No tab left for it: the status said why, and nothing else of the open happens.
+                    if !shown {
                         app.open_meshing_next = false;
                         // A design to recover stays offered, as when its read fails.
                         if let Kind::Recover { id, dir } = &request.kind {
@@ -1804,7 +2145,13 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 crate::frame_watch::step(app, "adopt the design");
                 // Shown as its bodies are meshed, framed from their outlines meanwhile; its Home
                 // picture is drawn once they all are.
+                let camera = app.cam;
                 crate::open_meshing::start(app, (request.kind == Kind::Open && made.thumbnail).then(|| request.path.clone()));
+                // In place of the saved model the person may have turned around: their view stays.
+                if provisional.is_some() {
+                    app.cam = camera;
+                    crate::open_meshing::keep_camera(app);
+                }
                 crate::frame_watch::step(app, "start meshing and frame");
                 // A caller that said which way is up has been answered: no offer to stand the part up.
                 if (request.kind == Kind::Open || request.insert()) && !request.options.contains_key("up") {
@@ -1875,10 +2222,22 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 request.answer(Err(e.into()));
                 app.set_status(e, true);
             }
-            Err(e) => {
+            Err(failure) => {
+                request.answer_failure(&failure);
+                if request.from_home && failure.refusal.is_some() {
+                    app.home.open = true;
+                }
+                // Only an interactive Open asks for acknowledgement. Programs get the error;
+                // traps, invalid input and host failures keep the status-line path.
+                if request.kind == Kind::Open
+                    && request.reply.is_none()
+                    && let Some(refusal) = failure.refusal
+                {
+                    app.file_load.refusals.push_back(*refusal);
+                }
+                let e = failure.text;
                 // A real cancel took the `running.cancelled()` arm above; this is a failure.
                 outcome = Outcome::Failed(e.clone());
-                request.answer(Err(e.clone()));
                 if request.reads_again() {
                     // Said as when the command ran here (the status line, the run's messages).
                     app.finish_command(request.command().0, &Err(e));
@@ -1889,6 +2248,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     app.set_status(e, true);
                 }
             }
+        }
+        // Cancelled or failed: the design does not open, nor does its saved model stay.
+        if !matches!(outcome, Outcome::Done) {
+            close_provisional(app, running.provisional.tab);
         }
         // #5064: opened or not, this design is no longer a reopen the session could die on;
         // it comes off the marker the launch wrote before reopening anything.
@@ -1920,6 +2283,13 @@ pub(crate) fn phase(app: &SolveApp) -> Option<&'static str> {
 /// (the kernel's `converting`), then the model is built and shown; a design is read, its
 /// features rebuilt, then shown. `work` is the kernel's last report, which stays at its end
 /// once the step is over; `features` is (built, total).
+fn importer_status(progress: &solidcraft_engine::doc::progress::Progress) -> Option<String> {
+    progress.importer().map(|(plugin, preparing)| {
+        let key = if preparing { "file_load.plugin_preparing" } else { "file_load.plugin_importing" };
+        solidcraft_ui_text::format(key, &[("plugin", &plugin)])
+    })
+}
+
 fn load_steps(
     cad: bool,
     phase: u8,
@@ -1982,9 +2352,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let export = r.request.kind.exports();
     // What Cancel says once it has stopped the job.
     let stopped = match r.request.kind {
-        Kind::ExportDxf => solidcraft_ui_text::tr_label("dxf.cancelled"),
-        Kind::ExportSheet => solidcraft_ui_text::tr_label("drawing_export.cancelled"),
-        _ => "file operation cancelled",
+        Kind::ExportDxf => solidcraft_ui_text::tr("dxf.cancelled"),
+        Kind::ExportSheet => solidcraft_ui_text::tr("drawing_export.cancelled"),
+        _ => solidcraft_ui_text::tr("file_load.cancelled"),
     };
     let work = r.work().filter(|(_, d, t)| export || (phase == 0 && d < t));
     let screen = ctx.content_rect();
@@ -2041,10 +2411,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .placed(egui::Align2::CENTER_TOP, top)
         .actions("", solidcraft_ui_text::tr("ui.cancel"), None)
         .show(ctx, true, |ui| {
-            ui_kit::text(ui, &format!("{name}…"), ui_kit::Text::Report("name", false));
+            if !name.is_empty() {
+                ui_kit::text(ui, &format!("{name}…"), ui_kit::Text::Report("name", false));
+            }
             if let Some(preview) = r.preview.as_ref().filter(|_| !cancelled) {
                 let w = ui.available_width();
-                ui.image((preview.id(), egui::vec2(w, w * 200.0 / 320.0)));
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(w, w * 200.0 / 320.0), egui::Sense::hover());
+                ui_kit::file_preview(ui, response.id.with("preview"), rect, Some(preview.art()), response.hovered(), 1.0);
                 let note = match r.built {
                     Some(built) => solidcraft_ui_text::format("file_load.built", &[("built", &built.to_string()), ("total", &total.to_string())]),
                     None => solidcraft_ui_text::tr("file_load.preview_note").to_string(),
@@ -2054,7 +2427,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // An open or an import goes through three steps the card lists; the other operations
             // (and a cancelled one) say what they are doing in a line.
             let stepped = !cancelled && matches!(r.request.kind, Kind::Open | Kind::Insert | Kind::InsertDesign | Kind::Recover { .. });
-            if stepped {
+            if let Some(status) = (!cancelled).then(|| importer_status(&r.progress)).flatten() {
+                ui_kit::steps(ui, "file_load", &[status.as_str()], 0, None);
+            } else if stepped {
                 let cad = matches!(r.request.kind, Kind::Open | Kind::Insert)
                     && (solidcraft_engine::io::is_step_path(&r.request.path) || solidcraft_engine::io::is_iges_path(&r.request.path));
                 let (labels, current, detail) = load_steps(cad, phase, r.progress.work(), (done, total));
@@ -2125,6 +2500,89 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn file_first_import_carries_the_chosen_folder_outside_its_json_options() {
+        for file_first in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let library = h.dir.join("library");
+            std::fs::create_dir_all(&library).unwrap();
+            let entry = serde_json::from_value(json!({"name":"convert","kind":"importer","effect":"open","extensions":["smp"],
+            "input_schema":{"type":"object","properties":{
+                "library":{"type":"string","format":"directory","x-solidcraft-grant":"read"}
+            }}}))
+            .unwrap();
+            h.app.plugin_menu.listed = vec![crate::plugins::Plugin {
+                id: "sample".into(),
+                name: "Sample".into(),
+                version: "1".into(),
+                description: String::new(),
+                path: String::new(),
+                approval: "reviewed".into(),
+                disabled: false,
+                groups: Default::default(),
+                entries: vec![entry],
+                declarations: Default::default(),
+                ribbon_groups: Vec::new(),
+                images: Default::default(),
+                swatches: Default::default(),
+                shaders: Vec::new(),
+                tints: Vec::new(),
+                panels: Vec::new(),
+                shader_settings: Default::default(),
+                pictures: Vec::new(),
+                updates: None,
+                themes: Vec::new(),
+            }];
+            h.app.plugin_menu.loaded = true;
+            crate::plugin_menu::open_entry(&mut h.app, 0, 0);
+            h.app.services.pick_folder = Some(Box::new(|_| Box::pin(std::future::pending())));
+            let path = h.dir.join("part.smp").to_string_lossy().into_owned();
+            // Supply the host's file-facts result before editing for file-first, afterwards for
+            // options-first. Both forms must publish the text editor's handle beside Browse.
+            let choose_file = |app: &mut SolveApp| {
+                let dialog = app.plugin_menu.dialogs.last_mut().unwrap();
+                dialog.source = Some(path.clone());
+                dialog.file = Some(solidcraft_engine::plugin::dialog::FileFacts {
+                    name: "part.smp".into(),
+                    extension: "smp".into(),
+                    size: 0,
+                    format: "sample.convert".into(),
+                    generation: dialog.file_generation,
+                });
+            };
+            if file_first {
+                choose_file(&mut h.app);
+            }
+            h.frames(2);
+            let editor = crate::scenario::handle_at("plugin_dialog:field:library").expect("directory editor is drawn in either flow");
+            let browse = crate::scenario::handle_at("plugin_dialog:browse:library").expect("Browse has its own handle");
+            assert_ne!(editor, browse);
+            h.step(&json!({"click":{"handle":"plugin_dialog:field:library"}})).unwrap();
+            h.step(&json!({"text":library.to_string_lossy()})).unwrap();
+            let id = h.app.plugin_menu.dialogs.last().unwrap().id;
+            choose_file(&mut h.app);
+            // Keep file execution queued while inspecting the exact request the form submits.
+            h.app.services.pick_open = Some(Box::new(|_| Box::pin(std::future::pending())));
+            h.app.pick_open_for(&["smp"], |_, _| {});
+            assert!(h.app.file_picker_busy());
+            crate::plugin_menu::run_dialog(&mut h.app, id).unwrap();
+            let request = h.app.file_load.queued.back().unwrap();
+            assert_eq!(request.path, path);
+            assert!(request.plugin_import);
+            assert_eq!(request.options["options"]["library"], library.to_string_lossy().as_ref());
+            assert!(!request.options.contains_key("dialog_folders"));
+            let consent = request.plugin_folders.as_ref().unwrap();
+            assert_eq!((consent.plugin.as_str(), consent.entry.as_str(), consent.approval.as_str()), ("sample", "convert", "reviewed"));
+            assert_eq!(consent.folders.len(), 1);
+            assert_eq!(consent.folders[0].folder, std::fs::canonicalize(&library).unwrap());
+            assert!(consent.folders[0].read && !consent.folders[0].write);
+            assert!(h.app.plugin_menu.dialogs.is_empty());
+            h.app.file_load.cancel();
+            assert!(h.app.file_load.idle() && h.app.session.plugin_state.user.dialog_folders.is_none());
+        }
+    }
+
     /// Cancelling the queued retry forgets the session it read the file into: nothing runs again
     /// for a request that is gone.
     #[test]
@@ -2171,10 +2629,94 @@ mod tests {
             preview: None,
             partial_rx: None,
             built: None,
+            provisional: Default::default(),
             staged: None,
             ready: None,
             sketch: None,
         });
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn settings_import(h: &mut crate::scenario::Harness) -> (Request, Made) {
+        let folder = h.dir.join("plugins/sample");
+        std::fs::create_dir_all(&folder).unwrap();
+        let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["formats@0.2","user-storage@0.1"],
+            "runtime":{"module":"importer.wasm","commands":[],"entries":[{"name":"convert","kind":"importer","extensions":["smp"]}],
+                "limits":{"fuel":10_000_000,"memory_mib":2,"deadline_ms":5000}}});
+        std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
+        let code = "i32.const 512 i32.const 5 i32.const 2048 i32.const 2 i32.const 128 call $set";
+        let fixture = include_str!("../../craft-plugin-wasm/src/importer_storage_fixture.wat").replace("__CODE__", code);
+        std::fs::write(folder.join("importer.wasm"), wat::parse_str(fixture).unwrap()).unwrap();
+        let path = h.dir.join("part.smp");
+        let doc = solidcraft_engine::doc::Document::new("Imported settings");
+        std::fs::write(&path, solidcraft_engine::io::write_design(&doc).unwrap()).unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.join("plugins"));
+        h.app.session.plugin_state.user.user_settings_dir = Some(h.dir.join("settings"));
+        let mut scratch = Session::default();
+        scratch.plugin_state = h.app.session.plugin_state.clone();
+        let request = Request::new(&path.to_string_lossy(), Kind::Open);
+        let (command, params) = request.command();
+        let made = compute(scratch, command, &params, None, false, false, &AtomicU8::new(0), &Arc::new(Progress::default())).unwrap();
+        assert!(
+            solidcraft_engine::plugin::user_storage::load(&h.dir.join("settings"), "sample").unwrap().is_empty(),
+            "a fully computed file worker cannot publish before it lands"
+        );
+        (request, made)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn importer_settings_wait_for_final_open_acceptance_and_conflicts_keep_the_live_design() {
+        for outcome in ["cancel", "conflict", "accept", "behind"] {
+            let mut h = crate::scenario::Harness::new();
+            let before = h.app.session.doc.clone();
+            let (mut request, made) = settings_import(&mut h);
+            let settings = h.dir.join("settings");
+            let (answer, reply) = std::sync::mpsc::channel();
+            request.reply = Some(answer);
+            completed_open(&mut h.app, request, made.session);
+            let mut running = h.app.file_load.running.take().unwrap();
+            running.ready = Some(running.rx.recv().unwrap());
+            if outcome == "cancel" {
+                let serial = running.request.serial;
+                h.app.file_load.waiting.push(running);
+                cancel_waiting(&mut h.app, serial);
+                assert_eq!(reply.recv().unwrap()["ok"], false);
+                assert!(solidcraft_engine::plugin::user_storage::load(&settings, "sample").unwrap().is_empty());
+                assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+            } else {
+                if outcome == "conflict" {
+                    solidcraft_engine::plugin::user_storage::save(
+                        &settings,
+                        "sample",
+                        &std::collections::BTreeMap::from([("external".into(), json!(true))]),
+                    )
+                    .unwrap();
+                }
+                if outcome == "behind" {
+                    behind(&mut h.app, running);
+                } else {
+                    land_now(&mut h.app, running);
+                }
+                let response = reply.recv().unwrap();
+                let saved = solidcraft_engine::plugin::user_storage::load(&settings, "sample").unwrap();
+                if outcome == "conflict" {
+                    assert_eq!(response["ok"], false, "{response}");
+                    assert!(response["error"].as_str().unwrap().contains("settings"), "{response}");
+                    assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+                    assert_eq!(saved, std::collections::BTreeMap::from([("external".into(), json!(true))]));
+                } else {
+                    assert_eq!(response["ok"], true, "{response}");
+                    assert_eq!(saved["hinge"], json!(42));
+                    if outcome == "accept" {
+                        assert_eq!(h.app.session.doc.name, "Imported settings");
+                    } else {
+                        assert_eq!(h.app.docs.count(), 2);
+                        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+                    }
+                }
+            }
+        }
     }
 
     /// An Open says which design it brought in, by the name its tab shows, and whether it took
@@ -2324,28 +2866,71 @@ M30
         }
     }
 
-    /// A STEP file is read by SolidCraft's own reader, which keeps the STEP text; with "Import
-    /// with cadmpeg" on, by cadmpeg into records, with no STEP text kept. Both bring the same
-    /// washer.
+    /// A STEP or IGES file is read by SolidCraft's own reader, which keeps the STEP text (an IGES
+    /// file restated as STEP); with "Import with cadmpeg" on, by cadmpeg's STEP or IGES decoder
+    /// into records, with no STEP text kept. Both bring the same washer, and the same
+    /// 10 × 20 × 30 mm box (6000 mm³) written as an IGES manifold solid.
     #[test]
-    fn cadmpeg_import_preference_reads_step_with_cadmpeg_into_records() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/washer.step");
+    fn cadmpeg_import_preference_reads_step_and_iges_with_cadmpeg_into_records() {
+        use solidcore_record::Vec3;
         assert!(!crate::prefs::Prefs::default().cadmpeg_import, "off by default");
-        let mut volumes = Vec::new();
+        let dir = std::env::temp_dir().join(format!("solidcraft-cadmpeg-iges-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let block = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let body = solidcraft_engine::kernel::ExportBody { name: "Block".into(), body: &block, color: None };
+        let iges = dir.join("block.igs");
+        std::fs::write(&iges, solidcraft_engine::kernel::iges_export_bodies(&[body], &Default::default()).unwrap()).unwrap();
+        let washer = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/washer.step").to_string();
+        for (path, want) in [(washer, None), (iges.to_string_lossy().to_string(), Some(6000.0))] {
+            let file = &path;
+            let mut volumes = Vec::new();
+            for on in [false, true] {
+                let mut app = SolveApp::new(Session::default(), Default::default());
+                app.preferences.cadmpeg_import = on;
+                app.insert_path(&path);
+                let import = app.session.doc.features.iter().find_map(|f| match &f.kind {
+                    solidcraft_engine::doc::FeatureKind::Import { step, records, .. } => Some((step.is_empty(), records.is_some())),
+                    _ => None,
+                });
+                assert_eq!(import, Some((on, on)), "{file}: preference {on}");
+                let bodies = &app.session.model.state().bodies;
+                assert_eq!(bodies.len(), 1, "{file}: preference {on}");
+                volumes.push(solidcraft_engine::kernel::measure(&bodies[0].body).unwrap().volume);
+            }
+            assert!((volumes[0] - volumes[1]).abs() < 1e-6 * volumes[0], "{file}: {volumes:?}");
+            if let Some(want) = want {
+                assert!((volumes[0] - want).abs() < 1e-6 * want, "{file}: {volumes:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// File › Export of a STEP or IGES file asks for cadmpeg's writer only while "Export STEP and
+    /// IGES with cadmpeg" is on (off by default); other formats never carry a writer. The file
+    /// written then names cadmpeg in its header, and SolidCraft's own writer's does not.
+    #[test]
+    fn cadmpeg_export_preference_chooses_the_step_and_iges_writer() {
+        assert!(!crate::prefs::Prefs::default().cadmpeg_export, "off by default");
+        let dir = std::env::temp_dir().join(format!("solidcraft-cadmpeg-export-pref-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         for on in [false, true] {
             let mut app = SolveApp::new(Session::default(), Default::default());
-            app.preferences.cadmpeg_import = on;
-            app.insert_path(path);
-            let import = app.session.doc.features.iter().find_map(|f| match &f.kind {
-                solidcraft_engine::doc::FeatureKind::Import { step, records, .. } => Some((step.is_empty(), records.is_some())),
-                _ => None,
-            });
-            assert_eq!(import, Some((on, on)), "preference {on}");
-            let bodies = &app.session.model.state().bodies;
-            assert_eq!(bodies.len(), 1, "preference {on}");
-            volumes.push(solidcraft_engine::kernel::measure(&bodies[0].body).unwrap().volume);
+            app.preferences.cadmpeg_export = on;
+            app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+            for name in ["part.step", "part.STP", "part.igs", "part.iges", "part.stl", "part.3mf", "part.usda", "part.3dm"] {
+                let path = dir.join(name).to_string_lossy().to_string();
+                let mut params = json!({"path": path});
+                crate::toolbar::with_export_writer(&app, &path, &mut params);
+                let step_or_iges = !matches!(name.rsplit_once('.').map(|(_, e)| e), Some("stl" | "3mf" | "usda" | "3dm"));
+                assert_eq!(params.get("writer").and_then(Value::as_str), (on && step_or_iges).then_some("cadmpeg"), "{name} {on}");
+                app.run("file.export", params).unwrap_or_else(|e| panic!("{name} {on}: {e}"));
+                if step_or_iges {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert_eq!(text.contains("cadmpeg"), on, "{name} {on}");
+                }
+            }
         }
-        assert!((volumes[0] - volumes[1]).abs() < 1e-6 * volumes[0], "{volumes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2412,6 +2997,82 @@ M30
         begin_request(&mut h.app, request).unwrap();
         assert_eq!(h.app.docs.count(), tabs, "the open design is reused, not opened again");
         assert!(h.app.verifying.is_some(), "the automatic check runs separately");
+    }
+
+    #[test]
+    fn a_read_only_open_of_a_chosen_design_lands_read_only() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plate.sc").to_string_lossy().into_owned();
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        part.execute("file.save", &json!({"path": path, "cache": false})).unwrap();
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.open_chosen_file_read_only(&path);
+        let asked = app.file_load.running.as_ref().map(|r| &r.request).or(app.file_load.queued.front());
+        assert_eq!(asked.and_then(|r| r.options.get("read_only")), Some(&json!(true)));
+        let ctx = crate::fonts::test_context();
+        for _ in 0..5000 {
+            if app.file_load.running.is_none() && app.file_load.queued.is_empty() {
+                break;
+            }
+            tick(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(app.session.path.as_deref(), Some(path.as_str()));
+        assert!(app.session.read_only);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A design under a name no format claims (the `.bak` a save keeps) is still read as a design,
+    /// so `--read-only` must not open it for writing.
+    #[test]
+    fn a_read_only_open_of_a_design_under_another_name_lands_read_only() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-bak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("plate.sc").to_string_lossy().into_owned();
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        part.execute("file.save", &json!({"path": saved, "cache": false})).unwrap();
+        let path = dir.join("plate.sc.bak").to_string_lossy().into_owned();
+        std::fs::copy(&saved, &path).unwrap();
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.open_chosen_file_read_only(&path);
+        let asked = app.file_load.running.as_ref().map(|r| &r.request).or(app.file_load.queued.front());
+        assert_eq!(asked.and_then(|r| r.options.get("read_only")), Some(&json!(true)));
+        let ctx = crate::fonts::test_context();
+        for _ in 0..5000 {
+            if app.file_load.running.is_none() && app.file_load.queued.is_empty() {
+                break;
+            }
+            tick(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(app.session.path.as_deref(), Some(path.as_str()));
+        assert_eq!(app.session.doc.features.len(), 1, "read as the design");
+        assert!(app.session.read_only);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_only_open_does_not_ask_about_a_design_open_elsewhere() {
+        use solidcraft_engine::io::design_lock::{self, Lock};
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("plate.sc");
+        std::fs::write(&file, b"x").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        // Another computer holds the design, with a fresh lock (a lock left on this computer by a
+        // process that has ended no longer counts, #20522).
+        let now = design_lock::now_secs();
+        design_lock::write(&file, &Lock { host: "WORKSHOP-PC".into(), pid: std::process::id().wrapping_add(1), ..Lock::mine(now) }).unwrap();
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        crate::open_elsewhere::start(&mut app);
+        assert!(crate::open_elsewhere::check_open(&mut app, Request::new(&path, Kind::Open)).is_none(), "a plain open asks");
+        let mut read_only = Request::new(&path, Kind::Open);
+        read_only.options.insert("read_only".into(), json!(true));
+        assert!(crate::open_elsewhere::check_open(&mut app, read_only).is_some(), "a read-only open does not ask");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2550,6 +3211,7 @@ M30
                 preview: None,
                 partial_rx: None,
                 built: None,
+                provisional: Default::default(),
                 staged: None,
                 ready: None,
                 sketch: None,
@@ -2591,6 +3253,7 @@ M30
                 preview: None,
                 partial_rx: None,
                 built: None,
+                provisional: Default::default(),
                 staged: None,
                 ready: None,
                 sketch: None,
@@ -2616,6 +3279,7 @@ M30
                 preview: None,
                 partial_rx: None,
                 built: None,
+                provisional: Default::default(),
                 staged: None,
                 ready: None,
                 sketch: None,
@@ -2624,32 +3288,49 @@ M30
         }
     }
 
-    /// A control-channel sheet export to a file goes to the worker as an export, as the view DXF does,
-    /// with its path among its options; one without a path holds its document in the reply and runs at
-    /// once.
     #[test]
-    fn a_sheet_export_to_a_file_runs_off_the_window_thread() {
-        let mut app = SolveApp::new(Session::default(), Default::default());
-        let request = |path: Value| json!({"command": "drawing.export", "params": {"sheet": "Sheet 1", "format": "png", "path": path}});
-        let (now, _now) = crate::control::ControlRequest::new("engine.execute", request(Value::Null));
-        assert!(control(&mut app, now).is_some());
-        assert!(app.file_load.idle());
-        let (later, _later) = crate::control::ControlRequest::new("engine.execute", request(json!("sheet.png")));
-        assert!(control(&mut app, later).is_none());
-        let running = app.file_load.running.as_ref().map(|r| (r.request.kind.clone(), r.request.options.get("path").cloned()));
-        assert_eq!(running, Some((Kind::ExportSheet, Some(json!("sheet.png")))));
+    fn sheet_exports_to_a_file_or_reply_run_off_the_window_thread() {
+        for (options, expected_path) in
+            [(json!({"sheet": "Sheet 1", "format": "svg"}), ""), (json!({"sheet": "Sheet 1", "format": "dxf", "path": "sheet.dxf"}), "sheet.dxf")]
+        {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            let (request, _reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "drawing.export", "params": options}));
+            assert!(control(&mut app, request).is_none());
+            let running = app.file_load.running.as_ref().expect("sheet export worker");
+            assert_eq!(running.request.kind, Kind::ExportSheet);
+            assert_eq!(running.request.path, expected_path);
+            assert_eq!(running.request.command(), ("drawing.export", options));
+        }
     }
 
-    /// A deferred drawing held since its last update (the model changed after it), written to a file
-    /// beside the window, is the sheet an export at once gives: its views' last lines, not a sheet
-    /// without them.
     #[test]
-    fn a_held_deferred_sheet_written_beside_the_window_is_the_one_exported_at_once() {
+    fn cancelling_a_sheet_export_discards_an_inline_result_that_is_ready() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let (request, reply) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"command": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg"}}),
+        );
+        assert!(control(&mut app, request).is_none());
+        let running = app.file_load.running.as_mut().unwrap();
+        let key = format!("file:{}", running.request.serial);
+        let (worker, result) = std::sync::mpsc::channel();
+        running.rx = result;
+        worker.send(Ok(Made { session: Session::default(), result: json!({"svg": "<svg/>"}), thumbnail: false })).unwrap();
+        crate::operations::control(&mut app, &json!({"cancel": key})).unwrap();
+        tick(&mut app, &crate::fonts::test_context());
+        assert_eq!(reply.try_recv().unwrap(), json!({"ok": false, "error": "file operation cancelled"}));
+        assert!(app.file_load.idle());
+    }
+
+    /// A deferred drawing exported by the worker keeps the lines from its last update.
+    #[test]
+    fn a_held_deferred_sheet_exports_the_same_lines_to_a_file_and_reply() {
         let dir = std::env::temp_dir().join(format!("solidcraft-held-sheet-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sheet.svg").to_string_lossy().into_owned();
         let ctx = crate::fonts::test_context();
         let mut app = SolveApp::new(Session::default(), Default::default());
+        app.preferences.file_operations_wait = false;
         let run = |app: &mut SolveApp, id: &str, p: Value| app.session.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
         run(&mut app, "solid.box", json!({"length": 100, "width": 50, "height": 20}));
         let drawing = run(&mut app, "drawing.create", json!({}))["id"].clone();
@@ -2665,17 +3346,29 @@ M30
         run(&mut app, "drawing.open", json!({"drawing": drawing}));
         let at_once = run(&mut app, "drawing.export", svg);
         assert_eq!(at_once["out_of_date"].as_array().map(Vec::len), Some(2), "held: {at_once}");
-        let request = json!({"command": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg", "path": path}});
-        let (request, _reply) = crate::control::ControlRequest::new("engine.execute", request);
-        assert!(control(&mut app, request).is_none(), "written beside the window");
-        for _ in 0..5000 {
-            if app.file_load.running.is_none() {
-                break;
+        for options in [json!({"sheet": "Sheet 1", "format": "svg", "path": path}), json!({"sheet": "Sheet 1", "format": "svg"})] {
+            let request = json!({"command": "drawing.export", "params": options});
+            let (request, reply) = crate::control::ControlRequest::new("engine.execute", request);
+            assert!(control(&mut app, request).is_none());
+            if options.get("path").is_none() {
+                // A newer revision must not restart an export that already has its snapshot.
+                app.session.revision += 1;
             }
-            tick(&mut app, &ctx);
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            for _ in 0..5000 {
+                if app.file_load.running.is_none() {
+                    break;
+                }
+                tick(&mut app, &ctx);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let reply = reply.try_recv().expect("the export finished");
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["result"]["out_of_date"], at_once["out_of_date"]);
+            assert!(app.file_load.idle());
+            if options.get("path").is_none() {
+                assert_eq!(reply["result"]["svg"], at_once["svg"]);
+            }
         }
-        assert!(app.file_load.running.is_none(), "the export finished");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), at_once["svg"].as_str().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2689,7 +3382,8 @@ M30
             let base = app.session.doc.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             let (preview_tx, preview_rx) = std::sync::mpsc::channel();
-            preview_tx.send(egui::ColorImage::new([2, 2], vec![egui::Color32::RED; 4])).unwrap();
+            let picture = egui::ColorImage::new([2, 2], vec![egui::Color32::RED; 4]);
+            preview_tx.send(crate::ui_kit::PreviewImage { picture, shadow: None }).unwrap();
             app.file_load.running = Some(Running {
                 request: Request::new("old.solidcraft", if insert { Kind::Insert } else { Kind::Open }),
                 base,
@@ -2702,6 +3396,7 @@ M30
                 preview: None,
                 partial_rx: None,
                 built: None,
+                provisional: Default::default(),
                 staged: None,
                 ready: None,
                 sketch: None,
@@ -2722,6 +3417,85 @@ M30
         }
     }
 
+    /// A design whose file keeps a model cache another build computed shows that model at once,
+    /// view only, in a tab of its own; the rebuilt design takes that same tab the moment it is
+    /// ready, with the view the person turned it to, also while another tab is shown. Cancelled,
+    /// the tab goes with the open.
+    #[test]
+    fn a_stale_cache_shows_the_saved_model_until_the_rebuilt_design_takes_its_tab() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        for (cancel, behind) in [(false, false), (false, true), (true, false)] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+            let part = || {
+                let mut part = Session::default();
+                part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+                part.path = Some("part.sc".into());
+                part
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+            let progress = Arc::new(Progress::default());
+            app.file_load.running = Some(Running {
+                request: Request::new("part.sc", Kind::Open),
+                base: app.session.doc.clone(),
+                base_revision: app.session.revision,
+                before: Vec::new(),
+                rx,
+                phase: Arc::new(AtomicU8::new(0)),
+                progress: progress.clone(),
+                preview_rx: None,
+                preview: None,
+                partial_rx: None,
+                built: None,
+                provisional: Provisional { rx: Some(stale_rx), tab: None },
+                staged: None,
+                ready: None,
+                sketch: None,
+            });
+            let mut saved = part();
+            saved.provisional = true;
+            saved.read_only = true;
+            stale_tx.send(saved).unwrap();
+            tick(&mut app, &ctx);
+            assert_eq!(app.docs.count(), 2, "the saved model is shown in a tab of its own at once");
+            assert!(app.session.provisional && app.session.read_only);
+            let status = app.status.clone().unwrap_or_default().0;
+            assert!(status.starts_with("Rebuilding") && status.contains("view only"), "{status}");
+            let tab = app.docs.current_tab();
+            assert!(app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).is_err(), "view only");
+            app.cam.yaw += 0.5;
+            let turned = app.cam;
+            if cancel {
+                progress.cancel();
+            }
+            let first = app.docs.active.saturating_sub(1);
+            if behind {
+                crate::documents::switch(&mut app, first);
+                assert!(!app.session.provisional);
+            }
+            tx.send(Ok(Made { session: part(), result: json!({"path": "part.sc"}), thumbnail: false })).unwrap();
+            tick(&mut app, &ctx);
+            assert!(app.file_load.idle());
+            if cancel {
+                assert_eq!(app.docs.count(), 1, "a cancelled open leaves no saved model behind");
+                assert!(!app.session.provisional);
+                continue;
+            }
+            assert_eq!(app.docs.count(), 2, "the rebuilt design takes the same tab");
+            if behind {
+                assert!(app.status.clone().unwrap_or_default().0.ends_with("is rebuilt."));
+                assert!(crate::documents::select_tab(&mut app, tab), "the tab is still there");
+            }
+            assert_eq!(app.docs.current_tab(), tab);
+            assert!(!app.session.provisional && !app.session.read_only);
+            assert_eq!(app.session.path.as_deref(), Some("part.sc"));
+            assert_eq!(app.cam, turned, "the view the person turned stays");
+            assert!(app.run("solid.box", json!({"length": 1, "width": 1, "height": 1, "operation": "new_body"})).is_ok());
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn provisional_picture_renders_without_adopting_cached_meshes() {
@@ -2737,8 +3511,8 @@ M30
                 corner_normals: Default::default(),
             }],
         };
-        let picture = saved_picture(preview).unwrap();
-        assert_eq!(picture.size, [320, 200]);
+        let picture = saved_picture(preview).unwrap().picture;
+        assert_eq!(picture.size, solidcraft_engine::thumbnail::SIZE);
         assert!(picture.pixels.iter().any(|p| u16::from(p.r()) > u16::from(p.g()) * 2));
     }
 
@@ -2774,6 +3548,7 @@ M30
             preview: None,
             partial_rx: None,
             built: None,
+            provisional: Default::default(),
             staged: None,
             ready: None,
             sketch: None,
@@ -2805,6 +3580,7 @@ M30
                 preview: None,
                 partial_rx: None,
                 built: None,
+                provisional: Default::default(),
                 staged: None,
                 ready: None,
                 sketch: None,
@@ -3091,5 +3867,50 @@ M30
         assert_eq!(asked(&app, "a.stp", None), Some(Value::Bool(true)), "a folder while they are on");
         assert_eq!(asked(&app, "a.step", Some(false)), Some(Value::Bool(false)), "the caller's choice stays");
         assert_eq!(asked(&app, "a.stl", None), None, "a mesh has no folders");
+    }
+    #[test]
+    fn interactive_import_folder_question_draws_a_dialog() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.file_load.running = Some(Running {
+            request: Request::new("assembly.smp", Kind::Open),
+            base: app.session.doc.clone(),
+            base_revision: app.session.revision,
+            before: Vec::new(),
+            rx,
+            phase: Arc::new(AtomicU8::new(0)),
+            progress: Arc::new(Progress::default()),
+            preview_rx: None,
+            preview: None,
+            partial_rx: None,
+            built: None,
+            provisional: Default::default(),
+            staged: None,
+            ready: None,
+            sketch: None,
+        });
+        let (reply, answer) = std::sync::mpsc::channel();
+        app.file_load.import_question =
+            Some(solidcraft_engine::plugin::import_consent::Question { plugin: "Sample Importer".into(), folder: "/parts".into(), reply });
+        let ctx = crate::fonts::test_context();
+        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        assert!(app.viewport.dialog_rect.is_some());
+        assert!(app.file_load.import_question.is_some(), "drawing must not approve access");
+        let request = Request::new("next.step", Kind::Open);
+        app.file_load.queued.push_back(request);
+        app.file_load.cancel_running();
+        assert_eq!(answer.recv().unwrap(), solidcraft_engine::plugin::import_consent::Answer::Cancel);
+        assert!(app.file_load.import_question.is_none(), "canceling the open drops its question");
+        start_staged(&mut app);
+        assert_eq!(app.file_load.running.as_ref().unwrap().request.path, "next.step");
+        let (sender, questions) = std::sync::mpsc::channel();
+        let (reply, next_answer) = std::sync::mpsc::channel();
+        sender.send(solidcraft_engine::plugin::import_consent::Question { plugin: "Next Importer".into(), folder: "/next".into(), reply }).unwrap();
+        app.file_load.import_questions = Some(questions);
+        let _ = ctx.run_ui(Default::default(), |ui| show_import_question(&mut app, ui.ctx()));
+        assert_eq!(app.file_load.import_question.as_ref().unwrap().plugin, "Next Importer");
+        assert!(next_answer.try_recv().is_err(), "the next question needs its own answer");
+        app.file_load.cancel_running();
+        assert_eq!(next_answer.recv().unwrap(), solidcraft_engine::plugin::import_consent::Answer::Cancel);
     }
 }

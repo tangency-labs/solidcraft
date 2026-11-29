@@ -140,6 +140,7 @@ use crate::curve::curve::p6::{calculate_bounding_box_base, CurveHandle, DroppedP
 use crate::curve::curve_cache::CurveCache;
 use crate::curve::line::Line;
 use crate::curve::tangent_field::{TangentFieldCurve, TangentFieldMembers};
+use crate::error::curve::{CurveEdit, CurveFailure};
 use crate::error::{ignored, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
@@ -1172,7 +1173,11 @@ impl CrvOnSurf {
             &self.surface,
         ) {
             Ok(classes) => classes,
-            Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => return Err(e),
+            Err(
+                e @ (SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }),
+            ) => return Err(e),
             Err(e) => {
                 let status = Err(e);
                 return Ok(KnotsWithStatus {
@@ -1926,9 +1931,11 @@ impl CrvOnSurf {
     ) -> Result<Extent1d> {
         // Don't own curve can not reverse parameterization
         if self.owner_flag == 0 {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP,
-                "a curve that does not own its base curve cannot be reparametrised",
+                CurveFailure::BaseCurveNotOwned {
+                    edit: CurveEdit::Reparametrise,
+                },
             ));
         }
         *self.curve_cache_mut() = None;
@@ -1960,9 +1967,11 @@ impl CrvOnSurf {
     ) -> Result<()> {
         // Don't own curve can not trim the curve
         if self.owner_flag == 0 {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP,
-                "a curve that does not own its base curve cannot be trimmed",
+                CurveFailure::BaseCurveNotOwned {
+                    edit: CurveEdit::Trim,
+                },
             ));
         }
 
@@ -2500,7 +2509,9 @@ mod tests {
         let spans = if large { 1124 } else { 4 };
         let mut stations: Vec<_> = (0..=spans).map(|i| f64::from(i) / 128.0).collect();
         stations[0] = -0.0;
-        let definition = ProceduralSweep::create(&profile, motion, &stations, 1.0 / 256.0).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion, &stations, 1.0 / 256.0)
+                .unwrap();
         let net = crate::sweep::screw::screw_net(
             definition.profile(),
             definition.screw().unwrap(),
@@ -2537,7 +2548,9 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.6];
-        let definition = ProceduralSweep::create(&profile, motion.clone(), &stations, 0.3).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion.clone(), &stations, 0.3)
+                .unwrap();
         let net = crate::sweep::screw::screw_net(&profile, &motion, &stations).unwrap();
         let seed = net
             .create_iso_parametric_curve(
@@ -2634,8 +2647,13 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, PI / 4.0, PI / 2.0, 3.0 * PI / 4.0, PI];
-        let definition =
-            ProceduralSweep::create(&profile, motion.clone(), &stations, PI / 8.0).unwrap();
+        let definition = ProceduralSweep::create_for_station_widths(
+            &profile,
+            motion.clone(),
+            &stations,
+            PI / 8.0,
+        )
+        .unwrap();
         let mut owner =
             Surface::from(crate::sweep::screw::screw_net(&profile, &motion, &stations).unwrap());
         owner.set_sweep_definition(definition);
@@ -3621,10 +3639,25 @@ mod tests {
             .unwrap();
         assert_eq!(c.breaks(), &[0.0, 0.5, 2.0]);
         let mut ivl = Extent1d::from_min_max(0.5, 1.5);
-        assert!(c.trim(&k, &mut ivl, TrimMode::Notify).is_err());
-        assert!(c
-            .reverse_parameterization(&Kernel::default(), &ivl)
-            .is_err());
+        let err = c.trim(&k, &mut ivl, TrimMode::Notify).unwrap_err();
+        assert_eq!(
+            err.curve_failure(),
+            Some(&CurveFailure::BaseCurveNotOwned {
+                edit: CurveEdit::Trim
+            })
+        );
+        assert_eq!(
+            crate::error::upstream_status(&err),
+            Some(crate::error::SM_ERR)
+        );
+        assert_eq!(
+            c.reverse_parameterization(&Kernel::default(), &ivl)
+                .unwrap_err()
+                .curve_failure(),
+            Some(&CurveFailure::BaseCurveNotOwned {
+                edit: CurveEdit::Reparametrise
+            })
+        );
     }
 
     #[test]

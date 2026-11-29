@@ -4,6 +4,8 @@
 //! regenerated net's basis by their control nets span by span, any other by Bezier cells.
 //! A face's record keeps its wall over the face's own turns alone ([`ProceduralSweep::to_record_over`]),
 //! so a wall split into many faces is not written once per face in full.
+//! Plain screw walls also have a compact definition label for their stored net.
+//! A label leaves evaluation on the net and is not a certificate.
 //! Deviations: no upstream counterpart. No recursion; counts use the screw-net budgets.
 
 use crate::blend::fillet_section::interval::Ivl;
@@ -13,13 +15,15 @@ use crate::blend::fillet_section::recertify::{
 use crate::error::{Result, SolidError};
 use crate::eval::geometry::sweep as r;
 use crate::geom::extent2d::Extent2d;
-use crate::math::Vec3;
+use crate::kernel::Kernel;
+use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::gamma;
 use crate::surface::procedural_blend::{convert, record as raw};
-use crate::surface::surface::Surface;
-use crate::sweep::screw::{screw_net, MAX_LAW, MAX_NET_POINTS, MAX_STATIONS};
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::sweep::screw::{screw_net_with_half_angles, MAX_LAW, MAX_NET_POINTS, MAX_STATIONS};
+use crate::topology::{Brep, FaceId};
 
 use super::offset_profile::OffsetProfile;
 use super::{Motion, ProceduralSweep, RadialLaw, ScrewMotion, SweepMap};
@@ -155,7 +159,7 @@ impl ProceduralSweep {
             },
             net: net_record(net)?,
             stations: self.stations.clone(),
-            half: self.half,
+            halves: self.half_angles().to_vec(),
             bound: self.bound,
             map_a: self.map.a,
             map_b: self.map.b,
@@ -164,9 +168,9 @@ impl ProceduralSweep {
     }
 
     /// [`ProceduralSweep::to_record`] over the face box `uv` (in the net's own parameters):
-    /// the same profile, motion and law, with only the stations whose spans the box's turns
-    /// cross and the net's control points over those spans, and the bound certified for that
-    /// piece. A face cut from a long wall then carries its own turns, not the whole wall's. A
+    /// the same profile, motion and law, with only the stations and half angles of the spans
+    /// the box's turns cross, the net's control points over those spans and the bound certified
+    /// for that piece. A face cut from a long wall then carries its own turns, not the whole wall's. A
     /// wall the piece would not be the same surface of in the same parameters (an offset
     /// wall, a remapped turn parameter, a net not on its stations) goes whole.
     ///
@@ -188,7 +192,7 @@ impl ProceduralSweep {
     /// Refuses malformed data, unsupported offset sources, singular maps, oversized
     /// records and nets whose relation to the definition cannot be certified.
     pub fn from_record(record: &r::ProceduralSweepRecord) -> Result<Surface> {
-        let (mut definition, net) = Self::proved(record)?;
+        let (mut definition, net) = Self::proved(record, false)?;
         if definition.offset.is_none() {
             definition.bound = record.bound.max(definition.bound);
         }
@@ -199,12 +203,15 @@ impl ProceduralSweep {
 
     /// The definition and net a saved screw record holds, the definition's bound the
     /// certificate of the net against it alone, the record's claimed bound no operand.
-    fn proved(record: &r::ProceduralSweepRecord) -> Result<(Self, BSplineSurface)> {
+    fn proved(
+        record: &r::ProceduralSweepRecord,
+        from_label: bool,
+    ) -> Result<(Self, BSplineSurface)> {
         if !record.bound.is_finite()
             || record.bound <= 0.0
-            || !record.half.is_finite()
-            || record.half <= 0.0
+            || record.stations.len() < 2
             || record.stations.len() as f64 > MAX_STATIONS + 1.0
+            || record.halves.len() != record.stations.len().saturating_sub(1)
             || !record
                 .map_a
                 .iter()
@@ -252,14 +259,8 @@ impl ProceduralSweep {
         let mut motion =
             ScrewMotion::new(Vec3::from(motion.origin), saved_axis, motion.pitch, law)?;
         motion.axis = saved_axis;
-        let half = record
-            .stations
-            .windows(2)
-            .fold(0.0_f64, |largest, pair| match pair {
-                [a, b] => largest.max((b - a) * 0.5),
-                _ => largest,
-            });
-        let mut definition = Self::create(&profile, motion.clone(), &record.stations, half)?;
+        let mut definition =
+            Self::create(&profile, motion.clone(), &record.stations, &record.halves)?;
         if let Some(offset) = offset {
             if !offset.signed_distance.is_finite()
                 || !offset.approximation_bound.is_finite()
@@ -291,7 +292,8 @@ impl ProceduralSweep {
             let pieces = super::refined_net::saved_reference_pieces(&definition, &net)?;
             definition.bound = super::refined_net::certify_refined(&definition, &net, pieces)?;
         } else {
-            let expected = screw_net(&profile, &motion, &record.stations)?;
+            let expected =
+                screw_net_with_half_angles(&profile, &motion, &record.stations, &record.halves)?;
             // A wall's saved net is on its regenerated net's own basis (the same knots,
             // read through an identity map, transposed when swapped) unless it was cut or
             // reparametrized. On one basis their control nets bound their distance span
@@ -302,8 +304,13 @@ impl ProceduralSweep {
             } else {
                 mapped_clamped_net_distance(&net, &expected, a, b, swapped)?
             };
-            // `create` stored `certify()` as the bound, and the certificate reads the
-            // profile, motion, stations and half angle alone (not the map set since, and
+            // A label may accompany a foreign net. Promote only when the discrepancy
+            // fits within the regenerated wall's own construction bound.
+            if from_label && (!discrepancy.is_finite() || discrepancy > definition.bound) {
+                return Err(bad("a screw label does not describe this net"));
+            }
+            // The constructor stored `certify()` as the bound, and the certificate reads the
+            // profile, motion, stations and half angles alone (not the map set since, and
             // there is no offset here): the same value, not derived twice
             let certified = (Ivl::from(definition.bound) + Ivl::from(discrepancy)).hi;
             if !certified.is_finite() {
@@ -317,16 +324,16 @@ impl ProceduralSweep {
 
 /// `whole` restricted to the stations `t_i0 <= .. <= t_i1` whose spans hold the face box
 /// `uv`'s turns, `i0` the last station at or below the box and `i1` the first at or above it,
-/// and its net to the control points over them. The record is kept whole where that is not
+/// and its half angles and net controls over them. The record is kept whole where that is not
 /// the same wall in the same parameters: an offset wall (its net is refined independently of
 /// its stations), a map that does not take the net's turn parameter to the definition's as
 /// the identity, or turn knots that are not the stations (triple at the ends, double
 /// between, degree 2).
 ///
 /// **Why it is the same surface.** The wall's definition on a span reads only that span's two
-/// stations ([`ProceduralSweep::turn_at`]: its middle and width) and the motion and law, which
-/// are absolute in the turn angle; so on the kept spans the restricted definition is the
-/// whole one. On the net, a station is a knot of multiplicity 2 in degree 2: there the net
+/// stations and nominal half angle ([`ProceduralSweep::turn_at`]) and the motion and law,
+/// which are absolute in the turn angle, so the restricted definition is identical on the
+/// kept spans. On the net, a station is a knot of multiplicity 2 in degree 2: there the net
 /// interpolates its control point, and the spans on either side read disjoint control points
 /// but that one. The control points `2 i0 ..= 2 i1` with the knots
 /// `t_i0 (3), t_i0+1 (2), .., t_i1 (3)` are then the same piecewise rational map over
@@ -392,6 +399,11 @@ fn restricted(whole: r::ProceduralSweepRecord, uv: &Extent2d) -> Result<r::Proce
         .get(i0..=i1)
         .ok_or_else(|| bad("a face's turns are past its wall's stations"))?
         .to_vec();
+    let halves = whole
+        .halves
+        .get(i0..i1)
+        .ok_or_else(|| bad("a face's turns are past its wall's half angles"))?
+        .to_vec();
     let rows = usize::try_from(n.u_count).map_err(|_| bad("a screw net's count"))?;
     let columns = usize::try_from(n.v_count).map_err(|_| bad("a screw net's count"))?;
     let kept = |k: usize| k >= 2 * i0 && k <= 2 * i1;
@@ -428,12 +440,6 @@ fn restricted(whole: r::ProceduralSweepRecord, uv: &Extent2d) -> Result<r::Proce
     } else {
         (n.u_count, count, n.u_knots.clone(), knots)
     };
-    let half = stations
-        .windows(2)
-        .fold(0.0_f64, |largest, pair| match pair {
-            [a, b] => largest.max((b - a) * 0.5),
-            _ => largest,
-        });
     let mut part = r::ProceduralSweepRecord {
         net: r::NurbsSurfaceRecord {
             u_degree,
@@ -446,9 +452,270 @@ fn restricted(whole: r::ProceduralSweepRecord, uv: &Extent2d) -> Result<r::Proce
             weights,
         },
         stations,
-        half,
+        halves,
         ..whole
     };
-    part.bound = ProceduralSweep::proved(&part)?.0.bound;
+    part.bound = ProceduralSweep::proved(&part, false)?.0.bound;
     Ok(part)
+}
+
+const OP_ADOPT: &str = "surface::procedural_sweep::record::adopt_sweeps";
+
+/// A radial law's numbers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LawRecord {
+    /// The unit direction, square to the axis.
+    pub direction: [f64; 3],
+    /// The angles, radians of turn, strictly ascending.
+    pub angles: Vec<f64>,
+    /// The offset at each angle.
+    pub offsets: Vec<f64>,
+}
+
+/// A screw-swept wall's definition: [`ProceduralSweep`] with a screw motion, field for field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SweepRecord {
+    /// The profile, as stored.
+    pub profile: raw::NurbsCurveRecord,
+    /// A point of the axis.
+    pub origin: [f64; 3],
+    /// The unit axis.
+    pub axis: [f64; 3],
+    /// The rise per turn, signed (positive is right-handed about the axis).
+    pub pitch: f64,
+    /// The radial law, if any.
+    pub law: Option<LawRecord>,
+    /// The net's stations across the turns, radians.
+    pub stations: Vec<f64>,
+    /// Each span's half angle.
+    pub halves: Vec<f64>,
+    /// The map's terms `(a, b, swapped)` ([`ProceduralSweep::definition_map`]).
+    pub map: ([f64; 2], [f64; 2], bool),
+    /// The bound the kernel held.
+    pub bound: f64,
+}
+
+fn arr(p: Point3) -> [f64; 3] {
+    [p.x, p.y, p.z]
+}
+
+/// The definition of the wall `surface` is the net of, live or as its label, when it is a
+/// screw-swept wall's ([`Surface::kept_sweep`] with a screw motion); `None` for any other surface
+/// (a path sweep keeps its walls as their nets in a record).
+///
+/// # Errors
+///
+/// Those of reading the profile.
+pub fn face_sweep(k: &Kernel, surface: &Surface) -> Result<Option<SweepRecord>> {
+    let Some(d) = surface.kept_sweep() else {
+        return Ok(None);
+    };
+    // A label is checked against its net before the record names the net by it: an edit of
+    // the net in place that kept the label (a span added at an end) leaves the net alone.
+    if d.is_label() && !agrees(k, surface, d).unwrap_or(false) {
+        return Ok(None);
+    }
+    if d.is_normal_offset() {
+        return Ok(None);
+    }
+    let Motion::Screw(m) = d.motion() else {
+        return Ok(None);
+    };
+    Ok(Some(SweepRecord {
+        profile: convert::curve_record(d.profile())?,
+        origin: arr(m.origin()),
+        axis: [m.axis().x, m.axis().y, m.axis().z],
+        pitch: m.pitch(),
+        law: m.law().map(|l| LawRecord {
+            direction: [l.direction().x, l.direction().y, l.direction().z],
+            angles: l.angles().to_vec(),
+            offsets: l.offsets().to_vec(),
+        }),
+        stations: d.stations().to_vec(),
+        halves: d.half_angles().to_vec(),
+        map: d.definition_map(),
+        bound: d.bound(),
+    }))
+}
+
+/// The definition a record holds, rebuilt as a wall's label ([`ProceduralSweep::is_label`]): the
+/// same checks as [`ProceduralSweep::create`]'s, its bound the record's (a label's is never read
+/// as one, so it is not proved again).
+///
+/// # Errors
+///
+/// `InvalidInput` for a map whose terms are not finite or whose scales are nought, or a bound
+/// that is not finite and nonnegative; those of rebuilding the profile, the motion and the law,
+/// and of [`ProceduralSweep::create`]'s checks.
+pub fn sweep_of(r: &SweepRecord) -> Result<ProceduralSweep> {
+    let law = match &r.law {
+        Some(l) => Some(RadialLaw::new(
+            Vec3::new(l.direction[0], l.direction[1], l.direction[2]),
+            l.angles.clone(),
+            l.offsets.clone(),
+        )?),
+        None => None,
+    };
+    let motion = ScrewMotion::new(
+        Point3::new(r.origin[0], r.origin[1], r.origin[2]),
+        Vec3::new(r.axis[0], r.axis[1], r.axis[2]),
+        r.pitch,
+        law,
+    )?;
+    let (a, b, swapped) = r.map;
+    let finite = a.iter().chain(&b).all(|x| x.is_finite()) && b.iter().all(|&x| x != 0.0);
+    if !finite {
+        return Err(SolidError::invalid_input(
+            OP_ADOPT,
+            "a sweep's map has finite terms and non-zero scales",
+        ));
+    }
+    if !(r.bound.is_finite() && r.bound >= 0.0) {
+        return Err(SolidError::invalid_input(
+            OP_ADOPT,
+            "a sweep's bound is finite and nonnegative",
+        ));
+    }
+    let mut sweep = ProceduralSweep::checked(
+        &convert::curve_of(&r.profile)?,
+        motion,
+        &r.stations,
+        &r.halves,
+    )?;
+    sweep.map = SweepMap { a, b, swapped };
+    sweep.bound = r.bound;
+    sweep.make_label();
+    Ok(sweep)
+}
+
+/// Whether the net `net` answers to `sweep` where both are known to meet: at the corners and the
+/// middle of the net's domain, the net and the definition are within the bound (with the
+/// coordinates' rounding). A net of another wall fails it; a check, not a proof, that keeps a
+/// record's definition from riding on a net it does not describe.
+fn agrees(k: &Kernel, net: &Surface, sweep: &ProceduralSweep) -> Result<bool> {
+    let SurfaceKind::BSpline(spline) = net.kind() else {
+        return Ok(false);
+    };
+    let d = spline.natural_uv_domain();
+    let (u, v) = (d.u_interval(), d.v_interval());
+    let mid = |i: crate::geom::extent1d::Extent1d| 0.5 * (i.min() + i.max());
+    for uv in [
+        Point2::new(u.min(), v.min()),
+        Point2::new(u.max(), v.min()),
+        Point2::new(u.min(), v.max()),
+        Point2::new(u.max(), v.max()),
+        Point2::new(mid(u), mid(v)),
+    ] {
+        let b = net.evaluate_point(k, uv)?;
+        let s = sweep.evaluate_definition_point(uv)?;
+        let scale = 1.0 + b.x.abs().max(b.y.abs()).max(b.z.abs());
+        if !((b - s).length() <= sweep.bound + 1e-12 * scale) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Certifies a standard screw wall before using its exact definition in an offset operation.
+/// The caller supplies the operation's own copy of the surface. Its net and parameters stay
+/// in place. A regular import leaves the label inert.
+///
+/// Returns whether the surface's definition was promoted. A nonmatching or malformed label is a
+/// typed refusal and leaves the surface unchanged.
+pub(crate) fn reactivate_screw_label(surface: &mut Surface) -> Result<bool> {
+    let Some(sweep) = surface
+        .kept_sweep()
+        .filter(|sweep| (sweep.is_label() || sweep.has_net_boundary()) && sweep.screw().is_some())
+    else {
+        return Ok(false);
+    };
+    let SurfaceKind::BSpline(net) = surface.kind() else {
+        return Ok(false);
+    };
+    let (sweep, _) = ProceduralSweep::proved(&sweep.to_record(net)?, true)?;
+    surface.set_sweep_definition(sweep);
+    Ok(true)
+}
+
+/// Give the faces `faces` (each by its id in `b`) the definitions their record holds: each
+/// face's surface, a B-spline net, carries its wall's definition again as its label
+/// ([`sweep_of`]), which no evaluation reads. A face
+/// whose surface is not a plain B-spline, or whose net does not agree with the definition (a
+/// record whose definition belongs to another net), keeps its net alone: the face is valid as
+/// it is, and is never refused.
+///
+/// # Errors
+///
+/// `InvalidInput` for a face `b` does not have.
+pub fn adopt_sweeps(k: &Kernel, b: &mut Brep, faces: &[(FaceId, SweepRecord)]) -> Result<()> {
+    for (face, record) in faces {
+        let face = *face;
+        // A definition that does not rebuild, or a net it does not describe, leaves the face on
+        // its net, which is the face's geometry either way.
+        let Ok(sweep) = sweep_of(record) else {
+            continue;
+        };
+        let takes = match b.face(face)?.surface.as_ref() {
+            Some(surface) => {
+                matches!(surface.kind(), SurfaceKind::BSpline(_))
+                    && surface.procedural_definition().is_none()
+                    && surface.kept_sweep().is_none()
+                    && agrees(k, surface, &sweep).unwrap_or(false)
+            }
+            None => false,
+        };
+        // The label goes on the face's own surface, in place: the net, its caches and its
+        // trims stay exactly as they are (a copy of the surface would refit its knots).
+        if takes {
+            if let Some(surface) = b.face_mut(face)?.surface.as_mut() {
+                surface.set_sweep_definition(sweep);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expand the half angle saved by the older, uniform screw record. It reused one piece's
+/// rounded half angle throughout a joined chart. On an earlier piece the rounding can exceed
+/// the scale of just that piece, even when it fits the full chart that supplied the scalar.
+/// Keep every half angle that already passes the local rule. When the full chart accounts
+/// for the discrepancy, the others take their span's own half angle. The rebuilt definition
+/// still has to pass the local check and certify the saved net again.
+#[must_use]
+pub fn legacy_half_angles(stations: &[f64], half: f64) -> Vec<f64> {
+    let count = stations.len().saturating_sub(1);
+    if count as f64 > MAX_STATIONS {
+        return Vec::new();
+    }
+    let nominal = || vec![half; count];
+    let (Some(&first), Some(&last)) = (stations.first(), stations.last()) else {
+        return nominal();
+    };
+    if !half.is_finite()
+        || half <= 0.0
+        || half > super::MAX_HALF_ANGLE
+        || stations.iter().any(|x| !x.is_finite())
+    {
+        return nominal();
+    }
+    let scale = first.abs().max(last.abs()).max(2.0 * half);
+    let error = |a, b| (Ivl::from(b) - Ivl::from(a) - Ivl::from(2.0 * half)).mag();
+    if stations
+        .windows(2)
+        .any(|p| !matches!(*p, [a, b] if a < b && error(a, b) <= gamma(16) * scale))
+    {
+        return nominal();
+    }
+    stations
+        .windows(2)
+        .filter_map(|pair| {
+            let [a, b] = *pair else { return None };
+            let local = a.abs().max(b.abs()).max(2.0 * half);
+            Some(if error(a, b) <= gamma(16) * local {
+                half
+            } else {
+                (b - a) * 0.5
+            })
+        })
+        .collect()
 }

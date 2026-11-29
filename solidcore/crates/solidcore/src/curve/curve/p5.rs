@@ -117,7 +117,8 @@ use crate::curve::curve::p4::{
 };
 use crate::curve::curve_cache::{CurveCache, CurveCacheOptions};
 use crate::curve::ellipse::Ellipse;
-use crate::error::{ignore_status, ignored, Result, SolidError};
+use crate::error::curve::{CurveFailure, FunctionGap, PropertyOption};
+use crate::error::{ignore_status, ignored, Failure, Result, SolidError};
 use crate::geom::a_object::{CacheId, ObjectCacheType};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
@@ -135,6 +136,7 @@ use crate::geom::solution_array::{Solution, SolutionType};
 use crate::geom::tol::are_same;
 use crate::geom::vector3d::{acos, sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{max2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p2::ArcData;
 use crate::nurbs::b_spline_curve::speed::SpanSpeed;
@@ -207,7 +209,11 @@ pub fn is_line_base(
                     pt_vec[1] = d;
                 }
             }
-            Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => return Err(e),
+            Err(
+                e @ (SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }),
+            ) => return Err(e),
             Err(_) => {}
         }
         pt1 = pt_vec[0];
@@ -340,6 +346,11 @@ pub fn make_curve_cache_with_zone_tol<O: Copy + PartialEq>(
     handle: Option<O>,
     zone_tol_3d: Option<f64>,
 ) -> Result<CurveCache<O>> {
+    // The optional proof uses its own cold cache; never touch a source memo,
+    // lookup/retag a cached tree, or publish a partial build after quota decline.
+    if k.context.proof_work().is_some() {
+        return build_curve_cache(k, curve, handle, zone_tol_3d);
+    }
     // not upstream: the memo of this build in the curve value (see CurveMemo)
     let key = CurveMemoKey::of(k, curve, zone_tol_3d);
     if let Some(key) = &key {
@@ -367,6 +378,9 @@ pub(crate) fn memoized_cache_top_box(
     curve: &Curve,
     zone_tol_3d: Option<f64>,
 ) -> Option<Extent3d> {
+    if k.context.proof_work().is_some() {
+        return None;
+    }
     let key = CurveMemoKey::of(k, curve, zone_tol_3d)?;
     curve.memo().top_box(&key)
 }
@@ -602,8 +616,20 @@ fn build_curve_cache<O: Copy + PartialEq>(
     let angular_tol_deg = 15.0; // 15 degrees might be ok
 
     // construct new CurveCache Object
+    let copied = if let Some(work) = k.context.proof_work() {
+        if !work.charge(Some(512)) {
+            return Err(work.stopped("curve::make_curve_cache"));
+        }
+        let Some(copy) = curve.clone_detached_for_optional_proof(work)? else {
+            work.disable();
+            return Err(work.stopped("curve::make_curve_cache"));
+        };
+        copy
+    } else {
+        curve.clone_detached()?
+    };
     let mut cache = CurveCache::new(
-        curve.clone_detached()?,
+        copied,
         ivl,
         CurveCacheOptions {
             make_full_tree: true,
@@ -1470,10 +1496,7 @@ pub fn validate_curve_cache(
 ) -> Result<Option<CacheId>> {
     // when requested ObjectCache Type is not Curve return NULL
     if cache_type != ObjectCacheType::Curve {
-        return Err(SolidError::curve_failed(
-            OP_CACHE,
-            "the cache asked for is not a curve cache",
-        ));
+        return Err(SolidError::curve(OP_CACHE, CurveFailure::CacheTypeNotCurve));
     }
     // low work - use OldCache when its given
     Ok(old)
@@ -1594,6 +1617,8 @@ where
     C: CurveEvaluate + ?Sized,
     D: FnOnce(&C, f64) -> Result<bool>,
 {
+    const OP_IS_ARC: &str = "curve::curve::p5::is_arc_base";
+    crate::curve::curve::p3::charge_query_work(k, Some(512), OP_IS_ARC)?;
     // no work - degenerate curve
     if is_degenerate(curve, tol)? {
         return Ok(None);
@@ -1662,6 +1687,7 @@ where
     // center of circle and on plane.
     let mut ave_radius = radius;
     for i in 1..num_samples {
+        crate::curve::curve::p3::charge_query_work(k, Some(64), OP_IS_ARC)?;
         // get next samplePoint param value
         let param = if i == num_samples - 1 {
             interval.max()
@@ -1959,9 +1985,12 @@ impl Curve {
                     // upstream (`TRUE`).
                     let pv = bsp.evaluate(k, t, 1, t != seg_ivl.max(), false)?;
                     pv.get(1).map(|v| v.length()).ok_or_else(|| {
-                        SolidError::curve_failed(
+                        SolidError::curve(
                             "curve::length",
-                            "the evaluation gave no first derivative",
+                            CurveFailure::Defect {
+                                why: "an evaluation asked for one derivative returns the \
+                                      point and that derivative",
+                            },
                         )
                     })
                 },
@@ -2032,7 +2061,7 @@ fn circle_length(e: &Ellipse, interval: &Extent1d) -> Result<Option<f64>> {
             first + Vec3::new(from[0], from[1], from[2]),
             first + Vec3::new(to[0], to[1], to[2]),
         );
-        angle += from.cross(to).length().atan2(from.dot(to));
+        angle += det::atan2(from.cross(to).length(), from.dot(to));
     }
     Ok(Some(radius * angle))
 }
@@ -2069,6 +2098,15 @@ pub fn local_property_analysis<C: CurveEvaluate + ?Sized, O: Copy>(
     vectors: &[Vec3],
     solution: &mut Solution<O>,
 ) -> Result<bool> {
+    // Only PointInversion is reached by the optional finite-domain query.
+    if let Some(work) = k.context.proof_work() {
+        if property != CurvePropertyType::PointInversion {
+            work.disable();
+            return Err(work.stopped(OP_LPA));
+        }
+        crate::curve::curve::p3::charge_local_scalar_work(k, OP_LPA)?;
+    }
+
     let vec = |i: usize| -> Result<Vec3> {
         vectors
             .get(i)
@@ -2109,11 +2147,17 @@ pub fn local_property_analysis<C: CurveEvaluate + ?Sized, O: Copy>(
     ls.set_desired_accuracy(EFF_ZERO_SQ);
 
     // solve with NewtonRaphson iteration
-    let outcome = match ls.solve_it(&mut efo, guess, EFF_ZERO_SQRT) {
+    let solved = ls.solve_it(&mut efo, guess, EFF_ZERO_SQRT);
+    crate::curve::curve::p3::charge_query_work(k, Some(0), OP_LPA)?;
+    let outcome = match solved {
         Ok(o) => o,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         // Something went wrong in 1d solver return error
-        Err(_) => return Err(SolidError::curve_failed(OP_LPA, "the 1D solver failed")),
+        Err(e) => {
+            return Err(Failure::new(OP_LPA, CurveFailure::LocalSolveFailed)
+                .caused_by(e)
+                .into_error())
+        }
     };
     let mut found_t = outcome.t;
 
@@ -2228,10 +2272,9 @@ fn projected_maximum_at<C: CurveEvaluate + ?Sized>(
     match efo.evaluate(t, &mut at_root, true) {
         Ok(()) => Ok(at_root.f_prime >= 0.0),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Err(SolidError::curve_failed(
-            OP_LPA,
-            "the function could not be evaluated at the root",
-        )),
+        Err(e) => Err(Failure::new(OP_LPA, CurveFailure::RootNotEvaluated { t })
+            .caused_by(e)
+            .into_error()),
     }
 }
 
@@ -2348,7 +2391,11 @@ fn projected_maximum_from_samples<C: CurveEvaluate + ?Sized>(
     let outcome = match ls.solve_it(efo, 0.5 * (lower + upper), EFF_ZERO_SQRT) {
         Ok(o) => o,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Err(SolidError::curve_failed(OP_LPA, "the 1D solver failed")),
+        Err(e) => {
+            return Err(Failure::new(OP_LPA, CurveFailure::LocalSolveFailed)
+                .caused_by(e)
+                .into_error())
+        }
     };
     if outcome.found && projected_maximum_at(efo, outcome.t)? {
         return Ok(Some(outcome.t));
@@ -2497,9 +2544,9 @@ impl<C1: CurveEvaluate + ?Sized, C2: CurveEvaluate + ?Sized> FindCcNormalEnfo<'_
     /// # Errors
     ///
     /// `SM_ERR` for (nearly) zero tangents, a missing option vector where upstream
-    /// checks it, a projected gap below the tolerance (projected tangency), a
-    /// failed unitization (at distance) or a second curve that is not a curve on a
-    /// surface (surface projected intersection); `InvalidInput` for `x` or `f`
+    /// checks it, a projected gap below the tolerance (projected tangency) or a
+    /// second curve that is not a curve on a surface (surface projected
+    /// intersection); `InvalidInput` for `x` or `f`
     /// shorter than 2 and for a missing pivot point (signed pivot, which upstream
     /// reads unchecked); those of the evaluations and of the Jacobian writes.
     #[allow(clippy::too_many_lines)] // one upstream function, one branch per operation
@@ -2523,9 +2570,11 @@ impl<C1: CurveEvaluate + ?Sized, C2: CurveEvaluate + ?Sized> FindCcNormalEnfo<'_
             self.opt_vectors
                 .and_then(|v| v.get(i).copied())
                 .ok_or_else(|| {
-                    SolidError::curve_failed(
+                    SolidError::curve(
                         OP_NORMAL,
-                        "the property function has no option vectors",
+                        CurveFailure::PropertyOptionMissing {
+                            option: PropertyOption::Vectors,
+                        },
                     )
                 })
         };
@@ -2550,9 +2599,10 @@ impl<C1: CurveEvaluate + ?Sized, C2: CurveEvaluate + ?Sized> FindCcNormalEnfo<'_
         let tan_len_sq2 = pvv2[1].length_squared();
 
         if tan_len_sq1 < EFF_ZERO_SQ || tan_len_sq2 < EFF_ZERO_SQ {
-            return Err(SolidError::curve_failed(
+            let t = if tan_len_sq1 < EFF_ZERO_SQ { x0 } else { x1 };
+            return Err(SolidError::curve(
                 OP_NORMAL,
-                "a curve has a zero-length tangent",
+                CurveFailure::ZeroTangent { t },
             ));
         }
 
@@ -2606,9 +2656,12 @@ impl<C1: CurveEvaluate + ?Sized, C2: CurveEvaluate + ?Sized> FindCcNormalEnfo<'_
 
                 // If projection of vector between curves is too small just error out
                 if v.length_squared() < self.squared_tolerance {
-                    return Err(SolidError::curve_failed(
+                    return Err(SolidError::curve(
                         OP_NORMAL,
-                        "the projected vector between the curves is too short",
+                        CurveFailure::FunctionUndefined {
+                            t: x0,
+                            why: FunctionGap::ProjectedGapShort,
+                        },
                     ));
                 }
 
@@ -2731,12 +2784,10 @@ impl<C1: CurveEvaluate + ?Sized, C2: CurveEvaluate + ?Sized> FindCcNormalEnfo<'_
                 // fun[1] = (g-f)^2 - c^2
                 let vec_g_minus_f = pvv2[0] - pvv1[0];
 
-                let _ufp = pvv1[1].unitize().map_err(|_| {
-                    SolidError::curve_failed(OP_NORMAL, "a curve's tangent does not unitize")
-                })?;
-                let ugp = pvv2[1].unitize().map_err(|_| {
-                    SolidError::curve_failed(OP_NORMAL, "a curve's tangent does not unitize")
-                })?;
+                // (both squared lengths are at least SM_EFF_ZERO_SQ, checked above, the bound
+                // under which Unitize fails, so the tangents unitize)
+                let _ufp = pvv1[1].unitize_or_z();
+                let ugp = pvv2[1].unitize_or_z();
                 let _ufpp = pvv1[1].unitized_derivative(pvv1[2]);
                 let ugpp = pvv2[1].unitized_derivative(pvv2[2]);
 
@@ -2808,9 +2859,9 @@ impl<C1: CurveEvaluate + ?Sized, C2: CurveEvaluate + ?Sized> FindCcNormalEnfo<'_
 
             SolverOperation::SurfaceProjectedIntersect => {
                 let Some(crv_on_surf) = self.curve2.as_crv_on_surf() else {
-                    return Err(SolidError::curve_failed(
+                    return Err(SolidError::curve(
                         OP_NORMAL,
-                        "the second curve is not a curve on a surface",
+                        CurveFailure::SecondCurveNotOnSurface,
                     ));
                 };
 
@@ -3275,7 +3326,7 @@ mod tests {
         let mut pts: Vec<Point3> = (0..8)
             .map(|i| {
                 let t = core::f64::consts::PI * f64::from(i) / 4.0;
-                Point3::new(5.0 * t.cos(), 3.0 * t.sin(), 0.5 * t)
+                Point3::new(5.0 * det::cos(t), 3.0 * det::sin(t), 0.5 * t)
             })
             .collect();
         pts.push(pts[0]);
@@ -3352,7 +3403,9 @@ mod tests {
         .unwrap();
         let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
         let stations = [0.0, 0.6];
-        let definition = ProceduralSweep::create(&profile, motion.clone(), &stations, 0.3).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&profile, motion.clone(), &stations, 0.3)
+                .unwrap();
         let net = crate::sweep::screw::screw_net(&profile, &motion, &stations).unwrap();
         let on = |screw: bool| {
             let mut surface = Surface::from(net.clone_exact());
@@ -3597,5 +3650,99 @@ mod tests {
         assert!(out.f > 1.9, "{out:?}");
         // a stall that misses the guess finds no root either
         assert!(!perpendicular_on_stalled_quartic(&k, 0.991).unwrap().0);
+    }
+
+    #[test]
+    fn optional_finite_proof_preserves_empty_and_populated_source_memos() {
+        use crate::geom::context::ProofWork;
+        type Entries = Vec<(CurveMemoKey, usize, usize, String)>;
+        type Snapshot = Option<(usize, Entries)>;
+        fn snapshot(curve: &Curve) -> Snapshot {
+            let slot = curve.memo().0.get()?;
+            let state = slot.lock().unwrap();
+            let entries = state
+                .iter()
+                .map(|e| {
+                    (
+                        e.key,
+                        e.cache.spans().as_ptr() as usize,
+                        e.cache.parents().as_ptr() as usize,
+                        format!("{:?}", e.cache),
+                    )
+                })
+                .collect();
+            Some((Arc::as_ptr(slot) as usize, entries))
+        }
+        fn native_bits(curve: &Curve) -> (Vec<[u64; 4]>, Vec<u64>) {
+            let CurveKind::BSpline(b) = curve.kind() else {
+                panic!("the fixture is a native spline")
+            };
+            let n = b.gw_nurb().unwrap();
+            (
+                n.cpts()
+                    .iter()
+                    .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), p.w.to_bits()])
+                    .collect(),
+                n.knots().iter().map(|v| v.to_bits()).collect(),
+            )
+        }
+        for populated in [false, true] {
+            let k = Kernel {
+                memoize_curve_caches: true,
+                ..Kernel::default()
+            };
+            let a = bseg([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+            let b = bseg([10.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+            if populated {
+                make_curve_cache::<()>(&k, &a, None).unwrap();
+                make_curve_cache::<()>(&k, &b, None).unwrap();
+            }
+            let before_a = snapshot(&a);
+            let before_b = snapshot(&b);
+            assert_eq!(before_a.is_some(), populated);
+            assert_eq!(before_b.is_some(), populated);
+            let native_a = native_bits(&a);
+            let native_b = native_bits(&b);
+            let ia = a.natural_interval();
+            let ib = b.natural_interval();
+            let allowance = crate::prism::sheet::READ_WORK;
+            for headroom in [0, 512, allowance] {
+                let work = ProofWork::new(allowance);
+                let _ = work.charge(Some((allowance - headroom) as u64));
+                let proved = a
+                    .proved_together_with_work(&k, &ia, (&b, &ib), 1e-4, &[], &work)
+                    .unwrap();
+                assert_eq!(proved, !work.is_disabled());
+                if headroom == allowance {
+                    assert!(proved);
+                }
+                assert_eq!(
+                    snapshot(&a),
+                    before_a,
+                    "query changed the first source memo (populated={populated})"
+                );
+                assert_eq!(
+                    snapshot(&b),
+                    before_b,
+                    "query changed the second source memo (populated={populated})"
+                );
+                assert_eq!(native_bits(&a), native_a);
+                assert_eq!(native_bits(&b), native_b);
+                assert!(a.notify_key().is_none());
+                assert!(b.notify_key().is_none());
+            }
+            // Check the old path after observing the source state, so the cold control stays cold.
+            assert!(a.proved_together(&k, &ia, &b, &ib, 1e-4, &[]).unwrap());
+        }
+    }
+
+    #[test]
+    fn arc_recognition_names_its_own_optional_work_stop() {
+        use crate::geom::context::ProofWork;
+        let mut query = Kernel::default();
+        query.context.set_proof_work(Some(ProofWork::new(0)));
+        let error = is_arc_base(&query, &unevaluable(), |_, _| Ok(false), 10, 1e-6).unwrap_err();
+        assert!(matches!(error, SolidError::OutOfFuel { operation, .. }
+            if operation == "curve::curve::p5::is_arc_base"));
     }
 }

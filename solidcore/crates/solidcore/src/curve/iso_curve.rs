@@ -117,8 +117,14 @@ impl IsoCurve {
     /// An exact evaluation copy without re-clamping or resetting surface owners.
     /// `depth` is the surface's depth in the shared `MAX_GEOMETRY_NESTING` (32) geometry traversal.
     pub(crate) fn clone_for_evaluation(&self, depth: usize) -> Result<Self> {
+        let surface = if self.surface.retained_screw().is_some() {
+            self.surface
+                .clone_for_evaluation_depth_keeping_definition(depth)?
+        } else {
+            self.surface.clone_for_evaluation_depth(depth)?
+        };
         Ok(Self {
-            surface: Box::new(self.surface.clone_for_evaluation_depth(depth)?),
+            surface: Box::new(surface),
             surf_param: self.surf_param,
             iso_parameter: self.iso_parameter,
             from_left: self.from_left,
@@ -645,7 +651,10 @@ pub(crate) fn screw_patch_enclosure(
         ));
     }
     let net = sweep.net().gw_nurb().ok_or_else(|| {
-        SolidError::curve_missing(OP_SCREW_BOX, "the retained screw net's NURBS form")
+        SolidError::curve(
+            OP_SCREW_BOX,
+            crate::error::curve::CurveFailure::Missing("the retained screw net's NURBS form"),
+        )
     })?;
     let u_support = net
         .u_knots()
@@ -719,7 +728,8 @@ mod tests {
         let law = RadialLaw::new(Vec3::X, vec![0.0, 0.6], vec![0.0, 0.1]).unwrap();
         let motion = ScrewMotion::new(Point3::ZERO, Vec3::Z, 2.5, Some(law)).unwrap();
         let stations = [0.0, 0.3, 0.6];
-        let definition = ProceduralSweep::create(&line, motion, &stations, 0.15).unwrap();
+        let definition =
+            ProceduralSweep::create_for_station_widths(&line, motion, &stations, 0.15).unwrap();
         let net = crate::sweep::screw::screw_net(
             definition.profile(),
             definition.screw().unwrap(),

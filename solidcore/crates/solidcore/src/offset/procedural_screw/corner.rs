@@ -93,7 +93,7 @@ pub(crate) fn corner(
 #[allow(clippy::unwrap_used)] // test assertions
 mod tests {
     use super::*;
-    use crate::math::Vec2;
+    use crate::math::{det, Vec2};
     use crate::surface::plane::Plane;
 
     fn plane(origin: Point3, x: Vec3, y: Vec3) -> Surface {
@@ -117,12 +117,12 @@ mod tests {
         let b = plane(Point3::new(2.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
         let c = plane(
             Point3::new(0.0, 3.0, 0.0),
-            Vec3::new(tilt.cos(), tilt.sin(), 0.0),
+            Vec3::new(det::cos(tilt), det::sin(tilt), 0.0),
             Vec3::Z,
         );
         let domain = |s: &Surface| s.natural_uv_domain_with_nurb(&k).unwrap();
         let (da, db, dc) = (domain(&a), domain(&b), domain(&c));
-        let exact = Point3::new(2.0, 3.0 + 2.0 * tilt.tan(), 1.0);
+        let exact = Point3::new(2.0, 3.0 + 2.0 * det::tan(tilt), 1.0);
         let start = exact + Vec3::new(1e-4, -1e-4, 1e-4);
         let found = corner(&k, [(&a, &da), (&b, &db), (&c, &dc)], start, 1e-3)
             .unwrap()

@@ -99,8 +99,8 @@ pub struct ProceduralSweepRecord {
     pub net: NurbsSurfaceRecord,
     /// Net stations along the turn, in radians.
     pub stations: Vec<f64>,
-    /// Half angle of the net's spans.
-    pub half: f64,
+    /// Half angle of each net span.
+    pub halves: Vec<f64>,
     /// Certified net-to-definition distance; the kernel verifies it on reconstruction.
     pub bound: f64,
     /// Affine parameter-map origins.
