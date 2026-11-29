@@ -74,6 +74,7 @@ pub use panel::tip as panel_tip;
 pub use panel::toggle;
 pub use panel::toggle_shortcut;
 pub(crate) use panel::tool_space;
+use solidcraft_ui_text::tr;
 
 /// Most entries kept in the conversation; older ones are dropped.
 const MAX_ITEMS: usize = 2000;

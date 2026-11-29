@@ -11,6 +11,8 @@ use super::export::export_dialog;
 use super::*;
 use crate::ui_kit;
 use solidcraft_theme::Tokens;
+use solidcraft_ui_text::format as trf;
+use solidcraft_ui_text::tr;
 
 const MIN_WIDTH: f32 = 280.0;
 
