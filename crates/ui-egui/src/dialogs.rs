@@ -6298,6 +6298,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
+        // Whether to place the tool, and the next rule's values, come back; the rules added were
+        // picked on that Combine's bodies, so a new Combine picks its own (#23542).
+        (Kind::Combine { placement, .. }, Kind::Combine { placement: fresh, .. }) => placement.rules = fresh.rules.clone(),
         // The spacing and slabs come back; where the stack starts and ends belonged to that body
         // and plane, so a new one spans its body again.
         (Kind::MeshSectionStack { from, to, .. }, Kind::MeshSectionStack { from: fresh_from, to: fresh_to, .. }) => {

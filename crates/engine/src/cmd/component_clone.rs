@@ -905,7 +905,11 @@ fn build_to(
         if let FeatureKind::FrameTrim { members, to, .. } = &feature.kind {
             let targets = to.iter().filter_map(|t| match t {
                 solidcraft_doc::frame::TrimTarget::Member { member, .. } => Some(member),
-                solidcraft_doc::frame::TrimTarget::Plane { .. } => None,
+                solidcraft_doc::frame::TrimTarget::Plane { .. }
+                | solidcraft_doc::frame::TrimTarget::Point { .. }
+                | solidcraft_doc::frame::TrimTarget::Line { .. }
+                | solidcraft_doc::frame::TrimTarget::Surface { .. }
+                | solidcraft_doc::frame::TrimTarget::Body { .. } => None,
             });
             for member in members.iter().chain(targets) {
                 if source.find_feature(&member.feature.0).is_some() && !names.contains_key(&member.feature.0) {
