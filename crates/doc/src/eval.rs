@@ -3739,6 +3739,10 @@ impl PlacementReads {
                 self.link_with_pins(doc, st, a, pinned_sketches);
                 self.link_with_pins(doc, st, b, pinned_sketches);
             }
+            L::FaceOffset { body, from, .. } => {
+                self.body(doc, st, body);
+                self.link_with_pins(doc, st, from, pinned_sketches);
+            }
             // In the sketch's own frame: the component's origin, axes and planes, its own axes, text.
             // A construction point is kept in its own component's frame: the sketch reads where
             // that component is placed (#12075).
@@ -4130,6 +4134,10 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
         L::Intersection { a, b } => {
             link_reads(st, a, read)?;
             link_reads(st, b, read)
+        }
+        L::FaceOffset { body: b, from, .. } => {
+            body(b, read)?;
+            link_reads(st, from, read)
         }
         // Kept in its own component's frame, which these reads do not follow: key on the whole model.
         L::ConstructionPoint { .. } => None,
