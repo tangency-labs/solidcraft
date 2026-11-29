@@ -120,7 +120,7 @@ fn corner(inside: bool) -> Record {
 /// edge along (sin, cos) of the angle in the xy plane (+x at 90°), its normal pointing into the
 /// void.
 fn wedge(inside: bool, degrees: f64) -> Record {
-    let (s, c) = degrees.to_radians().sin_cos();
+    let (s, c) = crate::math::det::sin_cos(degrees.to_radians());
     let wall = |u: [f64; 3], v: [f64; 3], runs_up: bool| Face {
         parameters: None,
         surface: Some(Surface::Plane {

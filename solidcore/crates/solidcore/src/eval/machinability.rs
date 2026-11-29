@@ -484,12 +484,11 @@ fn shaded(
     failed: &std::cell::Cell<bool>,
 ) -> Option<bool> {
     let (q, n) = sight?;
-    match query.ray(q + n * OFFSET, d, ACCEPT) {
-        Ok(hits) => Some(!hits.is_empty()),
-        Err(_) => {
-            failed.set(true);
-            None
-        }
+    if let Ok(hits) = query.ray(q + n * OFFSET, d, ACCEPT) {
+        Some(!hits.is_empty())
+    } else {
+        failed.set(true);
+        None
     }
 }
 
