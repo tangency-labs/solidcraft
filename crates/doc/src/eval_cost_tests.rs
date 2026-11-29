@@ -9115,6 +9115,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 hole: HoleKind::Simple,
                 points: None,
                 thread: None,
+                auto_thread_diameter: false,
                 thread_depth: None,
                 hand: Default::default(),
                 thread_class: None,
