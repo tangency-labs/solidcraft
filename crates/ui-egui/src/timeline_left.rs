@@ -1256,8 +1256,13 @@ fn feature_row_body(
         if let Some((key, default)) = fold {
             crate::browser::toggle_fold(app, key, *default);
         }
-    } else if response.clicked() && !crate::timeline::pick_feature_into_dialog(app, id, ui.input(|i| i.modifiers)) {
-        select_item(app, ui, TimelineItem::Feature(id), order);
+    } else if response.clicked() {
+        let modifiers = ui.input(|i| i.modifiers);
+        // A plain click on a sketch gives an open Extrude, Revolve or Emboss its profiles, as
+        // the bottom History and the Browser's Sketches folder do (#23872).
+        if !crate::timeline::pick_feature_into_dialog(app, id, modifiers) && !(!modifiers.any() && crate::browser::pick_sketch_into_dialog(app, id)) {
+            select_item(app, ui, TimelineItem::Feature(id), order);
+        }
     }
     if response.double_clicked() && !on_fold {
         rows.edit = Some(id);
@@ -2213,6 +2218,29 @@ mod tests {
         let mut restored = Harness::new();
         restored.app.load_prefs(&h.app.prefs());
         assert!(restored.app.tree.expanded.contains(&sketches_key(block)));
+    }
+
+    #[test]
+    fn a_sketch_clicked_in_the_history_rows_fills_an_open_extrude() {
+        let mut h = nested_history();
+        let profile = square(&mut h, "Profile", 0.0);
+        extrude(&mut h, "Profile", "Block", "new");
+        extrude(&mut h, "Profile", "Copy", "new");
+        h.settle();
+        h.step(&json!({"click": {"handle": "timeline-sketches-fold:Block"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline-sketches-fold:Copy"}})).unwrap();
+        h.settle();
+        for row in ["timeline:Profile", "timeline-reference:Copy:Profile"] {
+            h.app.run("select.clear", json!({})).unwrap();
+            h.app.start("solid.extrude");
+            h.frames(2);
+            h.step(&json!({"click": {"handle": row}})).unwrap();
+            h.frames(2);
+            let dialog = h.app.dialog.take().unwrap();
+            let picked = dialog.inputs.iter().any(|input| !input.items.is_empty());
+            assert!(picked, "{row} gives Extrude the profiles of sketch {profile}");
+            assert!(!h.app.session.has_selection(), "{row} is a pick, not a selection");
+        }
     }
 
     #[test]

@@ -13,12 +13,13 @@ use super::profile::{simple_loops_with_data, to_local, Loop2, Region2, Seg2};
 use super::read::{planar_pieces, principal, Run};
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
+use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{face_get_boundary_loops, get_faces};
 use crate::surface::surface::SurfaceKind;
-use crate::topology::{edge, Brep, EdgeId, VertexId};
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "prism::sheet::sheet_regions";
 const OP_LOOPS: &str = "prism::sheet::region_loops";
@@ -278,7 +279,25 @@ pub(super) fn weld_lines<T>(
 /// `Unsupported` for a face not on a plane parallel to the frame, an edge not read exactly in
 /// it, a hole held by no piece or not decided; those of the topology walk.
 pub fn sheet_regions(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> Result<SheetRegions> {
-    let out = sheet_regions_with_data(k, b, frame, tol, |_, _| ())?;
+    planar_face_regions(k, b, frame, tol, |_, _| Ok(true))
+}
+
+/// As [`sheet_regions`], over the faces of `b` that `keep` keeps: it is asked each face with its
+/// surface's natural unit normal (`None` for a face not on a plane) and keeps it, skips it or
+/// refuses the read. A kept face must be on a plane parallel to the frame, else the read is
+/// refused as in [`sheet_regions`].
+///
+/// # Errors
+///
+/// Those of [`sheet_regions`], and `keep`'s.
+pub(crate) fn planar_face_regions(
+    k: &Kernel,
+    b: &Brep,
+    frame: &Frame,
+    tol: f64,
+    keep: impl Fn(FaceId, Option<Vec3>) -> Result<bool>,
+) -> Result<SheetRegions> {
+    let out = planar_face_regions_with_data(k, b, frame, tol, keep, |_, _| ())?;
     Ok(SheetRegions {
         regions: out.regions.into_iter().map(|r| r.region).collect(),
         touching: out.touching,
@@ -299,6 +318,22 @@ pub fn sheet_regions_with_data<T: Clone>(
     tol: f64,
     data: impl Fn(EdgeId, bool) -> T,
 ) -> Result<SheetRegionsWithData<T>> {
+    planar_face_regions_with_data(k, b, frame, tol, |_, _| Ok(true), data)
+}
+
+/// [`sheet_regions_with_data`] over the faces `keep` keeps, as in [`planar_face_regions`].
+///
+/// # Errors
+///
+/// Those of [`sheet_regions_with_data`], and `keep`'s.
+fn planar_face_regions_with_data<T: Clone>(
+    k: &Kernel,
+    b: &Brep,
+    frame: &Frame,
+    tol: f64,
+    keep: impl Fn(FaceId, Option<Vec3>) -> Result<bool>,
+    data: impl Fn(EdgeId, bool) -> T,
+) -> Result<SheetRegionsWithData<T>> {
     let (_, _, _, n) = super::profile::axes(frame);
     let mut work = READ_WORK;
     let mut owner: HashMap<VertexId, usize> = HashMap::new();
@@ -312,10 +347,17 @@ pub fn sheet_regions_with_data<T: Clone>(
             .surface
             .as_ref()
             .ok_or_else(|| refused("a face without a surface"))?;
-        let SurfaceKind::Plane(plane) = surface.kind() else {
+        let normal = match surface.kind() {
+            SurfaceKind::Plane(plane) => Some(plane.evaluate_normal()),
+            _ => None,
+        };
+        if !keep(face, normal)? {
+            continue;
+        }
+        let Some(normal) = normal else {
             return Err(refused("a face not on a plane"));
         };
-        let up = plane.evaluate_normal().dot(n);
+        let up = normal.dot(n);
         if up.abs() < 1.0 - 1e-9 {
             return Err(refused("a face not in the plane of the regions"));
         }
@@ -463,6 +505,25 @@ fn canonical_with_data<T>(regions: &mut Vec<RegionWithData<T>>, tol: f64) -> Res
     }
     keyed.sort_by(|a, b| by_key(&a.0, &b.0));
     regions.extend(keyed.into_iter().map(|(_, r)| r));
+    Ok(())
+}
+
+/// [`canonical_with_data`] for regions that carry no segment data.
+pub(crate) fn canonical(regions: &mut Vec<Region2>, tol: f64) -> Result<()> {
+    let mut with: Vec<RegionWithData<()>> = std::mem::take(regions)
+        .into_iter()
+        .map(|region| RegionWithData {
+            outer: vec![(); region.outer.segs.len()],
+            holes: region
+                .holes
+                .iter()
+                .map(|h| vec![(); h.segs.len()])
+                .collect(),
+            region,
+        })
+        .collect();
+    canonical_with_data(&mut with, tol)?;
+    regions.extend(with.into_iter().map(|r| r.region));
     Ok(())
 }
 

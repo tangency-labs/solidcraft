@@ -1503,6 +1503,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         rotatable: crate::sketch_dims::last_rectangle_rotatable(),
         preselected: false,
         finished: false,
+        brush: Default::default(),
     })
 }
 
@@ -1602,7 +1603,9 @@ fn project_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, hits: &[Hit]) {
 fn hole_under_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Vec<Value>> {
     let (origin, dir) = proj.ray(pos);
     let state = crate::open_meshing::shown_world(app);
-    let rim = solidcraft_engine::doc::project::hole_rim_along_ray(&state, origin, dir, |name| app.session.body_visible(name))?;
+    let rim = solidcraft_engine::doc::project::hole_rim_along_ray(&state, origin, dir, |name| {
+        app.session.body_visible(name) && app.display_opacity(name) > 0.0
+    })?;
     let refs: Vec<Value> = rim.edges.iter().filter(|p| p.is_finite()).map(|p| json!({"edge": [p.x, p.y, p.z], "body": rim.body})).collect();
     (!refs.is_empty()).then_some(refs)
 }
@@ -2230,24 +2233,35 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
 /// stale id on every try: the Undo button can take away a picked curve and leaves the tool on
 /// (#23086). The constraint tools that pick entities (Parallel, Coincident, ...) drop theirs too, a
 /// preselected pick included, and Horizontal and Vertical their first point (#23602). The
-/// construction line tools drop a lost reference curve, and a segment's start with it (#23702). An
-/// origin axis pick (`x`, `y` or a JSON reference) is kept. Run on every frame before the value
+/// construction line tools drop a lost reference curve, and a segment's start with it (#23702).
+/// The Dimension tool drops a lost pick and the line middles (`mid:<line>`) it snapped to on a lost
+/// line; a `mid:<line>` pick stands while its line does (#23903). An origin axis pick (`x`, `y` or
+/// a JSON reference) is kept. Run on every frame before the value
 /// boxes are decided, so 2-Tangent Circle's Radius box goes with the pair. After a drop the boxes
 /// start over and true is returned, for the caller to show the hint.
 pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     let entities = matches!(mode(t.cmd), Some(Mode::Entities(_)));
     let construction = matches!(mode(t.cmd), Some(Mode::Construction));
     let aligns = t.kind == crate::tools::Kind::HorizontalVertical;
-    if !(entities || construction || aligns || matches!(t.kind, crate::tools::Kind::Pick(_))) || (t.picks.is_empty() && t.point_picks.is_empty()) {
+    let dimension = t.kind == crate::tools::Kind::Dimension;
+    if !(entities || construction || aligns || dimension || matches!(t.kind, crate::tools::Kind::Pick(_)))
+        || (t.picks.is_empty() && t.point_picks.is_empty())
+    {
         return false;
     }
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = active_sketch(app).and_then(|s| st.sketch(s)) else { return false };
-    let stands =
-        |id: &str| ss.sketch.curve_index(id).is_some() || ss.sketch.resolve_point(id).is_some() || matches!(id, "x" | "y") || id.starts_with('{');
+    // A dimension also picks a line's middle as `mid:<line>`, which stands while its line does.
+    let stands = |id: &str| {
+        ss.sketch.curve_index(id).is_some()
+            || ss.sketch.resolve_point(id).is_some()
+            || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
+            || matches!(id, "x" | "y")
+            || id.starts_with('{')
+    };
     // Horizontal and Vertical keep their first point, a point's id or a line's middle, until
-    // the second one is picked.
-    let points_dropped = aligns && {
+    // the second one is picked; a dimension keeps the middles it snapped to.
+    let points_dropped = (aligns || dimension) && {
         let before = t.point_picks.len();
         t.point_picks.retain(|point| match point {
             Value::String(id) => stands(id),
@@ -2270,6 +2284,15 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     });
     let mut flags = keep.iter();
     t.picks.retain(|_| flags.next().copied().unwrap_or(true));
+    // A dimension's first pick turns into its line's middle when a second entity joins; the middle
+    // stays among the snapped points. With the second one gone, the pick is the line again, as a
+    // first click on the middle leaves it.
+    if dimension
+        && let [only] = t.picks.as_mut_slice()
+        && let Some(line) = only.strip_prefix("mid:").map(str::to_string)
+    {
+        *only = line;
+    }
     crate::sketch_dims::reset(t);
     // A constraint tool ends on a right-click whatever it holds; only a tool that applies on one
     // keeps on for it, and a construction line tool, whose right-click clears its reference and
