@@ -872,38 +872,9 @@ pub fn find_radial_sector_between(
     // midpoint of an edge round the tip of one hole's lens in the other's wall sits in a
     // neck 0.018 mm wide, the walls within 1e-5 of each other, and the steps that ran on past
     // the next tip put the face in the holes' space.
-    for ii in 0u32..10 {
-        let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
-        let mut inside = None;
-        let mut clear = true;
-        for &eu in &cands {
-            match radial_sector_classify_at_edge(
-                k,
-                b,
-                e,
-                param,
-                eu,
-                other.as_deref_mut(),
-                classify_eu,
-            ) {
-                Ok(Some(RadialSectorClass::Inside)) => {
-                    inside = Some(eu);
-                    break;
-                }
-                Ok(Some(_)) => {}
-                Err(err) if err.is_unported_or_cancelled() => return Err(err),
-                // a point that does not classify at the edge is left to the steps below,
-                // which report its failure where they reach it
-                Ok(None) | Err(_) => {
-                    clear = false;
-                    break;
-                }
-            }
-        }
-        if let (true, Some(eu)) = (clear, inside) {
-            out.radial_edgeuse = Some(eu);
-            return Ok(out);
-        }
+    if let Some(eu) = sector_at_edge(k, b, e, &cands, other.as_deref_mut(), classify_eu)? {
+        out.radial_edgeuse = Some(eu);
+        return Ok(out);
     }
 
     // for 10 points along the edge until one classifies uniquely
@@ -984,6 +955,120 @@ pub fn find_radial_sector_between(
         OP,
         TopologyFailure::NoRadialSectorBetween,
     ))
+}
+
+/// Not upstream: the edge use of `cands` whose sector holds the face of `classify_eu`, read at
+/// the first of [`find_radial_sector_between`]'s points where every candidate's faces leave the
+/// edge at a clear angle (`radial_sector_classify_at_edge`); `None` where no point decides at
+/// the edge, which the stepped readings of [`find_radial_sector_between`] then settle.
+///
+/// # Errors
+///
+/// Unported dependencies and cancellations.
+fn sector_at_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    cands: &[EdgeuseId],
+    mut other: Option<&mut Brep>,
+    classify_eu: EdgeuseId,
+) -> Result<Option<EdgeuseId>> {
+    for ii in 0u32..10 {
+        let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
+        let mut inside = None;
+        let mut clear = true;
+        for &eu in cands {
+            match radial_sector_classify_at_edge(
+                k,
+                b,
+                e,
+                param,
+                eu,
+                other.as_deref_mut(),
+                classify_eu,
+            ) {
+                Ok(Some(RadialSectorClass::Inside)) => {
+                    inside = Some(eu);
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                // a point that does not classify at the edge is left to the steps below,
+                // which report its failure where they reach it
+                Ok(None) | Err(_) => {
+                    clear = false;
+                    break;
+                }
+            }
+        }
+        if let (true, Some(eu)) = (clear, inside) {
+            return Ok(Some(eu));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Not upstream (#23570): [`find_radial_sector_between`]'s sector where the faces' binormals
+/// decide it at the edge alone (every candidate's faces at least 10° apart there), with no
+/// stepping off the edge: the edge use whose sector holds the face of `classify_eu`, among the
+/// edge uses of `e` with orientation `required_orientation`, read at the first point where
+/// every candidate reads clear and exactly one reads `Inside`; `None` where no point of the
+/// edge decides that way (near tangency), or for a wire edge.
+///
+/// # Errors
+///
+/// Unported dependencies and cancellations; [`SolidError::InvalidInput`] for an edge use
+/// without a shell.
+pub fn find_radial_sector_at_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    mut other: Option<&mut Brep>,
+    classify_eu: EdgeuseId,
+    required_orientation: OrientType,
+) -> Result<Option<EdgeuseId>> {
+    let mut cands = Vec::new();
+    for eu in edgeuses(b, e, None, None)? {
+        eu1::shell(b, eu)?.ok_or_else(|| null("FindRadialSector: edge use without shell"))?;
+        if eu1::orientation(b, eu)? == required_orientation {
+            cands.push(eu);
+        }
+    }
+    if cands.is_empty() || (cands.len() == 1 && is_wire(b, e)?) {
+        return Ok(None);
+    }
+    // unlike `sector_at_edge`, which stops at the first edge use that reads `Inside`, every
+    // candidate is read before a point counts, so the answer does not hang on their order: a
+    // point counts only where each reads clear and exactly one reads `Inside`
+    for ii in 0u32..10 {
+        let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
+        let mut inside = Vec::new();
+        let mut clear = true;
+        for &eu in &cands {
+            match radial_sector_classify_at_edge(
+                k,
+                b,
+                e,
+                param,
+                eu,
+                other.as_deref_mut(),
+                classify_eu,
+            ) {
+                Ok(Some(RadialSectorClass::Inside)) => inside.push(eu),
+                Ok(Some(_)) => {}
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Ok(None) | Err(_) => {
+                    clear = false;
+                    break;
+                }
+            }
+        }
+        if let (true, [eu]) = (clear, inside.as_slice()) {
+            return Ok(Some(*eu));
+        }
+    }
+    Ok(None)
 }
 
 /// `FindRadialSectorOfCurve`: the radial sector of this edge containing `curve` (over

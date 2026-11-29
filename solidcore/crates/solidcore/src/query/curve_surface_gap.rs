@@ -6385,14 +6385,24 @@ fn bound_trim_pair(
         None
     };
     if let Some(key) = memo_key.as_ref() {
-        if let Some(cached) = k.caches.trim_move_bounds.borrow().get(key) {
+        let cached = k
+            .caches
+            .trim_move_bounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key);
+        if let Some(cached) = cached {
             k.check_cancelled(OP)?;
             return Ok(cached);
         }
     }
     let finish = |memo_key: Option<TrimBoundKey>, outcome: TrimBoundOutcome| {
         if let Some(key) = memo_key {
-            k.caches.trim_move_bounds.borrow_mut().insert(key, outcome);
+            k.caches
+                .trim_move_bounds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, outcome);
         }
         Ok(outcome)
     };

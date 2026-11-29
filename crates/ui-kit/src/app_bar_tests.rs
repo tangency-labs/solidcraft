@@ -1182,6 +1182,8 @@ struct TabsRig {
     room: Option<f32>,
     single_view: bool,
     name: &'static str,
+    /// The first design has unsaved changes.
+    dirty: bool,
     detached: bool,
     clear: bool,
     layout: Option<(usize, usize)>,
@@ -1221,6 +1223,7 @@ impl TabsRig {
             room: None,
             single_view: false,
             name: "One",
+            dirty: false,
             detached: false,
             clear: false,
             layout: None,
@@ -1269,7 +1272,7 @@ impl TabsRig {
         } else {
             &[]
         };
-        let first = DocTab { views, collapsed: self.collapsed.get(), ..tab(self.name) };
+        let first = DocTab { views, collapsed: self.collapsed.get(), dirty: self.dirty, ..tab(self.name) };
         let mut layout = self.layout.map(|(visible, window_count)| layout_test_data(visible, window_count));
         if self.layout_details
             && let Some(data) = &mut layout
@@ -1773,6 +1776,119 @@ fn a_double_click_on_a_sub_tab_renames_its_view() {
     }
 }
 
+/// A folded design's tab with room to spare gives its name the full room a tab's name gets: its
+/// count, + and chevron come on top of the name's room, not out of it. The name is the longest a
+/// design can have (128 characters, what `component.rename` takes).
+#[test]
+fn a_folded_tab_with_room_keeps_its_names_full_room() {
+    let mut rig = TabsRig::with(Some(true));
+    rig.name = Box::leak("W".repeat(128).into_boxed_str());
+    rig.collapsed.set(true);
+    rig.frame(Vec::new());
+    let tab = solidcraft_ui_registry::rect_of("t:tab:0").expect("the design's tab");
+    let mut needed = 0.0;
+    crate::test_support::raw_frame(&rig.ctx, egui::RawInput::default(), |ui| {
+        needed = TAB_NAME_MAX + 30.0 + SMALL_PLUS + CHEVRON + 7.0 + badge_width(ui, VIEWS.len());
+    });
+    assert!(tab.width() >= needed, "the folded tab {tab:?} keeps the name's room beside its count, +, chevron and × ({needed})");
+    // In a strip without that room the name gives way: the tabs and the strip's + stay inside
+    // the strip, and the folded tab's buttons stay inside the tab.
+    rig.room = Some(394.0);
+    rig.frame(Vec::new());
+    let tab = solidcraft_ui_registry::rect_of("t:tab:0").expect("the design's tab");
+    assert!(tab.width() < needed, "the name gives way in a narrow strip: {tab:?}");
+    assert!(rig.at("t:new").x <= 20.0 + 394.0, "the strip's + stays inside the strip");
+    for handle in ["t:vnew", "t:vcollapse", "t:close:0"] {
+        let rect = solidcraft_ui_registry::rect_of(handle).unwrap_or_else(|| panic!("{handle} is drawn"));
+        assert!(tab.contains_rect(rect), "{handle} fits in the folded tab {tab:?}: {rect:?}");
+    }
+}
+
+/// The text a frame drew for `text`, as it shows: with "…" where it was cut.
+fn shown_text(output: &egui::FullOutput, text: &str) -> Option<String> {
+    fn find(shape: &egui::Shape, text: &str, found: &mut Option<String>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, text, found)),
+            egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                *found = Some(shape.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect());
+            }
+            _ => {}
+        }
+    }
+    let mut found = None;
+    output.shapes.iter().for_each(|clipped| find(&clipped.shape, text, &mut found));
+    found
+}
+
+/// A design's name that fits its tab shows whole; one cut to the tab's room ends in "…" rather
+/// than being chopped mid-letter, and an unsaved design keeps its mark after the "…".
+#[test]
+fn a_cut_tab_name_ends_in_an_ellipsis_and_keeps_its_unsaved_mark() {
+    let mut rig = TabsRig::with(Some(true));
+    rig.collapsed.set(true);
+    rig.name = "Plastic Enclosure";
+    let (_, output) = rig.frame_output(Vec::new());
+    assert_eq!(shown_text(&output, rig.name).as_deref(), Some("Plastic Enclosure"), "a name that fits shows whole");
+    rig.name = Box::leak("W".repeat(128).into_boxed_str());
+    for room in [None, Some(394.0)] {
+        rig.room = room;
+        let (_, output) = rig.frame_output(Vec::new());
+        let shown = shown_text(&output, rig.name).unwrap_or_else(|| panic!("room {room:?}: the name is drawn"));
+        assert!(shown.ends_with('\u{2026}') && shown.starts_with('W') && shown.chars().count() < 128, "room {room:?}: cut with an ellipsis: {shown}");
+    }
+    rig.dirty = true;
+    let (_, output) = rig.frame_output(Vec::new());
+    assert!(shown_text(&output, rig.name).is_some_and(|shown| shown.ends_with('\u{2026}')), "the cut name still ends in an ellipsis");
+    assert_eq!(shown_text(&output, " •").as_deref(), Some(" •"), "the unsaved mark stays after it");
+}
+
+/// In a bar too crowded for every design, the other designs go behind the » button before the
+/// selected one is squeezed: its name block, view and buttons stay apart inside the strip, no
+/// other tab is drawn over them, and its name shows at least its first letter and "…".
+#[test]
+fn a_crowded_bar_keeps_the_selected_tab_whole() {
+    for single_view in [true, false] {
+        // Below 300 points a design with several views has no room even alone for its shown
+        // view and its "N more" button side by side.
+        let rooms: &[f32] = if single_view { &[260.0, 300.0, 360.0, 420.0] } else { &[300.0, 360.0, 420.0] };
+        for &room in rooms {
+            let mut rig = TabsRig::with(Some(true));
+            rig.clear = true;
+            rig.single_view = single_view;
+            rig.name = "Plastic Enclosure";
+            rig.room = Some(room);
+            let (_, output) = rig.frame_output(Vec::new());
+            let case = format!("{} view(s), room {room}", if single_view { 1 } else { 3 });
+            // The selected tab's name block (what selects and drags it) and its pieces after it.
+            let block = solidcraft_ui_registry::rect_of("t:tab:0").unwrap_or_else(|| panic!("{case}: the selected tab is drawn"));
+            let mut pieces: Vec<_> = ["t:view:", "t:vnew", "t:vcollapse", "t:vmore", "t:close:0"]
+                .into_iter()
+                .flat_map(solidcraft_ui_registry::rects)
+                .filter(|(name, _)| !name.starts_with("t:close:") || name == "t:close:0")
+                .collect();
+            assert!(!pieces.is_empty(), "{case}: the tab's pieces are drawn");
+            pieces.push(("t:tab:0".to_string(), block));
+            let others: Vec<_> = solidcraft_ui_registry::rects("t:tab:").into_iter().filter(|(name, _)| name != "t:tab:0").collect();
+            for (k, (name, rect)) in pieces.iter().enumerate() {
+                assert!(rect.left() >= 20.0 - 0.5 && rect.right() <= 20.0 + room + 0.5, "{case}: {name} {rect:?} stays in the strip");
+                for (other, other_rect) in pieces.iter().skip(k + 1).chain(&others) {
+                    assert!(rect.intersect(*other_rect).width() <= 0.5, "{case}: {name} {rect:?} is not drawn over {other} {other_rect:?}");
+                }
+            }
+            // Narrower, the tab's pieces alone take the room the strip has once every other design
+            // is behind the »: they still stay apart, and the name gives way altogether.
+            if room < if single_view { 300.0 } else { 360.0 } {
+                continue;
+            }
+            let shown = shown_text(&output, rig.name).unwrap_or_else(|| panic!("{case}: the name is drawn"));
+            assert!(
+                shown.starts_with('P') && (shown == rig.name || shown.ends_with('\u{2026}')),
+                "{case}: a letter of the name and \"…\": {shown:?}"
+            );
+        }
+    }
+}
+
 /// With a view switcher the views list in a menu: a row picks a view, the footer's rows are the app's.
 #[test]
 fn the_view_switcher_lists_every_view() {
@@ -2086,8 +2202,14 @@ fn a_narrow_switcher_keeps_its_targets_inside_the_tab() {
     rig.frame(Vec::new());
     let switcher = solidcraft_ui_registry::rect_of("t:switcher").expect("switcher remains available");
     let close = solidcraft_ui_registry::rect_of("t:close:0").expect("close remains available");
-    assert!(switcher.is_positive() && switcher.left() >= 20.0 && switcher.right() <= 108.0);
-    assert!(close.right() <= 108.0 && !close.intersects(switcher));
+    // The other designs make way behind the » before the selected one is squeezed: its name
+    // block, switcher and × stay apart, inside the strip, and clear of every other tab.
+    let block = solidcraft_ui_registry::rect_of("t:tab:0").expect("the selected tab's name block");
+    assert!(switcher.is_positive() && switcher.left() >= block.right() - 0.5 && close.left() >= switcher.right() - 0.5);
+    assert!(block.left() >= 20.0 && close.right() <= 20.0 + 304.0);
+    for (name, other) in solidcraft_ui_registry::rects("t:tab:").into_iter().filter(|(name, _)| name != "t:tab:0") {
+        assert!(!other.intersects(switcher) && !other.intersects(close), "{name} {other:?} is drawn over the switcher or ×");
+    }
     assert!(rig.press(switcher.center(), egui::PointerButton::Primary).is_empty());
     rig.frame(Vec::new());
     rig.frame(Vec::new());
