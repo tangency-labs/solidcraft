@@ -945,6 +945,10 @@ pub struct ConvertParams {
     /// The side of the faces the material lies on: inside (default) or outside.
     #[serde(default)]
     pub direction: Option<MaterialSide>,
+    /// Keep the body as it was and make the sheet a new body beside it, so one body can be the
+    /// template for several sheets. Default: false (the body becomes the sheet).
+    #[serde(default)]
+    pub keep_body: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

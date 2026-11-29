@@ -1510,8 +1510,8 @@ fn convert_takes_the_faces_picked_and_the_bend_edges() {
 }
 
 /// Convert (#6748) fixes no face: it takes the body, the edges that bend and the faces it skips,
-/// and the material's side; a solid tray converts with its top skipped. Edit Feature brings all
-/// of it back.
+/// the material's side and whether the body is kept; a solid tray converts with its top skipped,
+/// beside the block it was made from. Edit Feature brings all of it back.
 #[test]
 fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     let mut s = Session::default();
@@ -1543,7 +1543,16 @@ fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     }
     let c = apply_commands(&app, &d).unwrap();
     assert!(c[0].1.get("direction").is_none());
+    // Replacing the body is the default, and goes unsaid; Keep Original Body sends it.
+    assert!(c[0].1.get("keep_body").is_none(), "{}", c[0].1);
+    if let Kind::Sheet(Sm::Convert { keep_body, .. }) = &mut d.kind {
+        *keep_body = true;
+    }
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["keep_body"], json!(true), "{}", c[0].1);
     run_all(&mut app, c);
+    let names: Vec<String> = app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Block (2)", "Block"], "the block stays beside its sheet");
     let flat = app.session.execute("sheet.flat_pattern", &json!({})).unwrap();
     assert_eq!(flat["bends"].as_array().map(Vec::len), Some(4), "{flat}");
     // Edit Feature as the app opens it: rolled back to before the conversion, where the skipped
@@ -1551,7 +1560,7 @@ fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
     let f = app.session.doc.features.last().unwrap().clone();
     app.edit_feature(f.id);
     let e = app.dialog.clone().unwrap();
-    assert!(matches!(&e.kind, Kind::Sheet(Sm::Convert { side: 0, .. })));
+    assert!(matches!(&e.kind, Kind::Sheet(Sm::Convert { side: 0, keep_body: true, .. })));
     assert_eq!(e.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 4, 1, 0, 0]);
 }
 

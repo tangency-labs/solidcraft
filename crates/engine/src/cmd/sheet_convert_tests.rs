@@ -279,6 +279,92 @@ fn a_solid_block_takes_its_rules_thickness_inward() {
     }
 }
 
+/// Keep Original Body: the block stays a 100 x 60 x 30 solid (180000 mm³) and each conversion of
+/// it is a new sheet body beside it, the tray the block converts to in place. One template makes
+/// two sheets under two rules, one from a picked face and one from every face but the skipped top;
+/// the design reopens with all three bodies.
+#[test]
+fn a_kept_body_is_the_template_for_several_sheets() {
+    const K: f64 = 0.44;
+    const R: f64 = 2.0;
+    const GAP: f64 = 0.5;
+    fn check(s: &mut Session) {
+        let volumes: Vec<(String, f64)> =
+            s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).map_or(f64::NAN, |m| m.volume))).collect();
+        // Each sheet takes the place of the body it was made from, and the kept body comes after it.
+        let names: Vec<&str> = volumes.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Block (2)", "Block (3)", "Block"]);
+        assert!((volumes[2].1 - 180_000.0).abs() < 1e-6 * 180_000.0, "the template is untouched: {}", volumes[2].1);
+        for (i, name, t) in [(0, "Block (2)", 2.0), (1, "Block (3)", 3.0)] {
+            let expect = tray_volume(100.0, 60.0, 30.0, t, R, GAP);
+            assert!((volumes[i].1 - expect).abs() < 2e-3 * expect, "{name}: {} vs {expect}", volumes[i].1);
+            let f = run(s, "sheet.flat_pattern", json!({"body": name}));
+            assert!((f["thickness"].as_f64().unwrap_or(0.0) - t).abs() < 1e-9, "{name}: {f}");
+            let size = (f["flat_size_mm"][0].as_f64().unwrap_or(f64::NAN), f["flat_size_mm"][1].as_f64().unwrap_or(f64::NAN));
+            let bd = deduction(FRAC_PI_2, R, t, K);
+            assert!(same_size(size, (160.0 - 2.0 * bd, 120.0 - 2.0 * bd), 1e-6), "{name}: {size:?}");
+        }
+        assert!(s.execute("sheet.flat_pattern", &json!({"body": "Block"})).is_err(), "the template is no sheet");
+    }
+    let mut s = Session::default();
+    rule(&mut s, "Thick", 3.0, K, R, GAP);
+    rule(&mut s, "Test", 2.0, K, R, GAP);
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Block"}));
+    assert!(s.execute("sheet.convert", &json!({"body": "Block", "face": [50, 30, 0], "keep_body": "yes"})).is_err());
+    run(&mut s, "sheet.convert", json!({"body": "Block", "face": [50, 30, 0], "bends": BOTTOM_EDGES, "keep_body": true}));
+    let top = [[50.0, 30.0, 30.0]];
+    run(&mut s, "sheet.convert", json!({"body": "Block", "skip": top, "bends": BOTTOM_EDGES, "rule": "Thick", "keep_body": true}));
+    assert!(s.model.results.iter().all(|x| x.error.is_none()), "{:?}", s.model.results.iter().map(|x| (&x.name, &x.error)).collect::<Vec<_>>());
+    check(&mut s);
+    let saved = s.doc.to_json();
+    let compact = serde_json::from_str::<Value>(&saved).unwrap_or_default().to_string();
+    assert_eq!(compact.matches("\"keep_body\":true").count(), 2, "{saved}");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+    check(&mut reopened);
+}
+
+/// Keep Original Body turned off and on after the sheet is made never moves the sheet: the sheet
+/// is a body the conversion makes, its name and its faces' names the same whether the body it was
+/// made from is kept or not. A return flange on the sheet's front wall (picked by its edge's name)
+/// stays on the sheet through every change; only the 100 x 60 x 30 block (180000 mm³) comes and
+/// goes beside it, under the name it was given first.
+#[test]
+fn turning_keep_original_body_off_and_on_never_moves_the_sheet() {
+    fn bodies(s: &Session) -> Vec<(String, f64)> {
+        let state = s.model.state();
+        state.bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).map_or(f64::NAN, |m| m.volume))).collect()
+    }
+    for made_kept in [false, true] {
+        let mut s = Session::default();
+        rule(&mut s, "Test", 2.0, 0.44, 2.0, 0.5);
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Block"}));
+        let made = run(&mut s, "sheet.convert", json!({"body": "Block", "face": [50, 30, 0], "bends": BOTTOM_EDGES, "keep_body": made_kept}));
+        let (sheet, tool) = if made_kept { ("Block (2)", "Block") } else { ("Block", "Block (2)") };
+        let tray = bodies(&s).iter().find(|(n, _)| n == sheet).map_or(f64::NAN, |b| b.1);
+        run(&mut s, "sheet.flange", json!({"body": sheet, "edges": [[50, 0, 30]], "height": 10, "angle": 90}));
+        let flanged = bodies(&s).iter().find(|(n, _)| n == sheet).map_or(f64::NAN, |b| b.1);
+        assert!(flanged > tray + 500.0, "made kept {made_kept}: {tray} {flanged}");
+        for keep in [!made_kept, made_kept, !made_kept, made_kept] {
+            run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": {"keep_body": keep}}));
+            let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
+            assert!(errors.is_empty(), "made kept {made_kept}, kept {keep}: {errors:?}");
+            let now = bodies(&s);
+            let want: Vec<&str> = if keep { vec![sheet, tool] } else { vec![sheet] };
+            assert_eq!(now.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), want, "made kept {made_kept}, kept {keep}");
+            assert!(
+                (now[0].1 - flanged).abs() < 1e-6 * flanged,
+                "made kept {made_kept}, kept {keep}: the sheet with its flange: {} vs {flanged}",
+                now[0].1
+            );
+            if keep {
+                assert!((now[1].1 - 180_000.0).abs() < 1e-6 * 180_000.0, "made kept {made_kept}: the block: {}", now[1].1);
+            }
+            let f = run(&mut s, "sheet.flat_pattern", json!({"body": sheet}));
+            assert_eq!(f["bends"].as_array().map(Vec::len), Some(5), "made kept {made_kept}, kept {keep}: {f}");
+        }
+    }
+}
+
 #[test]
 fn a_trapezoid_section_unfolds_through_72_and_108_degree_bends() {
     let (t, k, r) = (2.0, 0.5, 1.0);
