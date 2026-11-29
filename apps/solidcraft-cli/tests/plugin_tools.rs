@@ -84,13 +84,16 @@ fn plugin_help_lists_each_operation_and_each_operation_has_its_own_help() {
     assert!(check.status.success(), "{}", text(&check.stderr));
     let test = cli(&["plugin", "test", "--help"]);
     assert!(test.status.success(), "{}", text(&test.stderr));
-    let (both, check, test) = (text(&both.stdout), text(&check.stdout), text(&test.stdout));
+    let precompile = cli(&["plugin", "precompile", "--help"]);
+    assert!(precompile.status.success(), "{}", text(&precompile.stderr));
+    let (both, check, test, precompile) = (text(&both.stdout), text(&check.stdout), text(&test.stdout), text(&precompile.stdout));
+    assert!(precompile.contains("solidcraft-cli plugin precompile") && !precompile.contains("solidcraft-cli plugin check"), "{precompile}");
     assert!(both.contains("solidcraft-cli plugin check") && both.contains("solidcraft-cli plugin test"), "{both}");
     assert!(check.contains("solidcraft-cli plugin check") && !check.contains("solidcraft-cli plugin test"), "{check}");
     assert!(test.contains("solidcraft-cli plugin test") && !test.contains("solidcraft-cli plugin check"), "{test}");
-    // `plugin --help` is both operations' help, one after the other.
+    // `plugin --help` is every operation's help, one after the other.
     let body = |usage: &str| usage.strip_prefix("usage:\n").unwrap_or_default().to_string();
-    assert_eq!(both, format!("usage:\n{}{}", body(&check), body(&test)));
+    assert_eq!(both, format!("usage:\n{}{}{}", body(&check), body(&test), body(&precompile)));
 }
 
 /// #19237: an argument that is not a plugin says what was expected (the plugin's package folder,

@@ -112,19 +112,21 @@ const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|scrip
 /// `plugin --help` prints both and an operation's own `--help` prints its own lines alone
 /// (#19237): what the operation does, its arguments and its exit codes.
 macro_rules! define_plugin_usage {
-    ($check:literal, $test:literal) => {
+    ($check:literal, $test:literal, $precompile:literal) => {
         /// `check`'s lines: what `plugin check --help` prints.
         const USAGE_PLUGIN_CHECK: &str = $check;
         /// `test`'s lines: what `plugin test --help` prints.
         const USAGE_PLUGIN_TEST: &str = $test;
-        /// Both operations' lines: what `plugin --help` and the top-level usage print.
-        const USAGE_PLUGIN: &str =
-            concat!($check, $test, "  solidcraft-cli plugin precompile <plugin>    compile an installed plugin into the disk cache\n");
+        /// `precompile`'s lines: what `plugin precompile --help` prints.
+        const USAGE_PLUGIN_PRECOMPILE: &str = $precompile;
+        /// Every operation's lines: what `plugin --help` and the top-level usage print.
+        const USAGE_PLUGIN: &str = concat!($check, $test, $precompile);
     };
 }
 define_plugin_usage!(
     "  solidcraft-cli plugin check <folder|plugin.zip> [--json]    what Install and a call would refuse, with fixes\n      (check: what Install and a call would refuse, without running the plugin: the manifest and its size, permissions\n       (net is refused), limits, the component's WIT world and version; each problem with how to fix it; exits non-zero on an error;\n       a folder is checked without its tests folder and hidden files; plugin.inspect and plugin.run need the folder named after\n       the plugin's id, as Install names it)\n",
     "  solidcraft-cli plugin test <folder|plugin.zip> [--json] [--out DIR] [--require-cases]  run the plugin's tests/*.json on the real host\n      (test: installs the package in a scratch folder and runs its test cases, tests/*.json, on the real host and limits;\n       an entry with no case runs once with its defaults when it can; --json prints pass or fail per case; --out DIR keeps\n       each case's resulting design and log; exits non-zero when a case fails; --require-cases also fails an entry no case\n       covers, instead of skipping it; see the plugin guide in the docs)\n"
+    "  solidcraft-cli plugin precompile <plugin>    compile an installed plugin into the disk cache\n      (precompile: compiles an installed plugin with the optimizing compiler into the plugin compile cache and returns, so\n       later command-line and headless runs load it from the cache; exits non-zero when the plugin is unknown or there is\n       no cache folder)\n",
 );
 
 /// `crashes`'s lines in the usage.
@@ -474,7 +476,7 @@ fn command_usage(cmd: &str, args: &[String]) -> String {
 fn plugin_usage(operation: Option<&str>) -> String {
     match operation {
         Some("check") => format!("usage:\n{USAGE_PLUGIN_CHECK}"),
-        Some("precompile") => "usage: solidcraft-cli plugin precompile <plugin>\n".into(),
+        Some("precompile") => format!("usage:\n{USAGE_PLUGIN_PRECOMPILE}"),
         Some("test") => format!("usage:\n{USAGE_PLUGIN_TEST}"),
         _ => format!("usage:\n{USAGE_PLUGIN}"),
     }
