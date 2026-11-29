@@ -812,6 +812,9 @@ pub struct Constraint {
     /// A driven (reference) dimension: it measures, it does not constrain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub driven: bool,
+    /// For a driven dimension: the read-only parameter name exposing its measured value (#14426).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driven_param: Option<String>,
     /// For dimensions: where the value text was placed, relative to the dimension's frame
     /// (see [`crate::dim_frame`]); None for the default place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -994,6 +997,23 @@ impl Sketch {
     /// A new unused id with the given prefix (`l` → `l3`).
     pub fn fresh(&mut self, prefix: &str) -> Result<String> {
         self.next_id(prefix, None)
+    }
+
+    /// Reserve many identities with the same counters as `fresh`, indexing taken ids once.
+    pub fn fresh_ids_on_load(&mut self, prefix: &str, count: usize) -> Result<Vec<String>> {
+        let mut taken: HashSet<String> = self.all_ids().map(str::to_owned).collect();
+        let mut ids = Vec::new();
+        for _ in 0..count {
+            let id = self.next_id(prefix, Some(&taken))?;
+            taken.insert(id.clone());
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Remove damaged guides in one pass, preserving constraints on surviving curves.
+    pub fn drop_guides_on_load(&mut self, which: &[usize]) {
+        self.drop_curves(which);
     }
 
     /// [`Sketch::fresh`], asking `taken` (every id the sketch holds, kept by a [`SketchBatch`])
@@ -1257,7 +1277,7 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.fresh("k")?;
-        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, text: None });
+        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, driven_param: None, text: None });
         Ok(id)
     }
 
@@ -2532,6 +2552,20 @@ impl Sketch {
         Ok(())
     }
 
+    /// Discard damaged tangent data on load while keeping points and remapping constraints.
+    pub fn discard_spline_handles_on_load(&mut self, id: &str) {
+        let removed: Vec<_> =
+            self.curves.iter().enumerate().filter(|(_, curve)| curve.spline_handle_of.as_deref() == Some(id)).map(|(index, _)| index).collect();
+        self.drop_curves(&removed);
+        for curve in &mut self.curves {
+            if curve.id == id
+                && let CurveKind::Spline { handles, .. } = &mut curve.kind
+            {
+                handles.clear();
+            }
+        }
+    }
+
     /// Refuse malformed persisted spline guides before they reach sketch evaluation.
     pub fn validate_spline_handles(&self) -> Result<()> {
         let mut work = 0usize;
@@ -2588,8 +2622,9 @@ impl Sketch {
                     _ => None,
                 })
                 .collect();
+            let fit_indices: std::collections::BTreeSet<usize> = pts.iter().copied().collect();
             let unique: std::collections::BTreeSet<usize> = handles.iter().copied().collect();
-            if unique.len() != handles.len() || handles.iter().any(|handle| pts.contains(handle)) {
+            if unique.len() != handles.len() || handles.iter().any(|handle| fit_indices.contains(handle)) {
                 return Err(SketchError::Invalid("invalid spline tangent handle points".into()));
             }
             let fit: Vec<Vec2> = pts
@@ -2765,6 +2800,7 @@ impl Sketch {
         self.prune_offsets_for_removed_curves(which);
         let removed: std::collections::BTreeSet<String> = which.iter().filter_map(|i| self.curves.get(*i).map(|c| c.id.clone())).collect();
         self.prune_equations(&removed);
+        let which: std::collections::BTreeSet<_> = which.iter().copied().collect();
         let mut cmap = vec![None; self.curves.len()];
         let mut n = 0;
         for (i, slot) in cmap.iter_mut().enumerate() {
