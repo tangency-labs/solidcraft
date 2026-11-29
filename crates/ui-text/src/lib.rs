@@ -159,7 +159,7 @@ fn english() -> &'static Catalog {
 }
 
 pub fn is_supported(id: &str) -> bool {
-    let id = normalize_legacy_id(id.trim());
+    let id = normalize_legacy_id(id.trim()).replace('_', "-");
     locales().iter().any(|catalog| catalog.id.eq_ignore_ascii_case(&id))
 }
 
@@ -515,6 +515,17 @@ mod tests {
         // Installing the same list again changes nothing.
         installed();
         assert_eq!(Locale::for_language("de").text("ui.cancel"), "Abbrechen");
+    }
+
+    #[test]
+    fn catalog_validation_accepts_the_same_regional_ids_as_lookup() {
+        installed();
+        for id in ["zh-TW", "zh_TW", " ZH_tw "] {
+            assert_eq!(Locale::for_language(id).catalog().id, "zh-TW", "{id}");
+            assert!(is_supported(id), "{id}");
+        }
+        assert!(!is_supported("zh_XX"));
+        assert!(!is_supported(SYSTEM));
     }
 
     #[test]
