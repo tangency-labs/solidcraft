@@ -1462,7 +1462,7 @@ fn edge_middle(part: &Body, edge: usize) -> Result<[f64; 3]> {
 }
 
 /// The kernel's zone tolerance ([`profiles::zone_tolerance`]).
-fn zone_tolerance() -> Result<f64> {
+pub(crate) fn zone_tolerance() -> Result<f64> {
     profiles::zone_tolerance().map_err(|e| GrooveRefusal::Kernel(KernelError::Failed(format!("zone tolerance: {e}"))))
 }
 
@@ -1516,7 +1516,7 @@ fn face_name(side: FillSide) -> &'static str {
 /// On the root side the same dip is root concavity (ISO 6520-1 no. 515), which ISO 5817 limits by
 /// plate thickness and quality level, all along a weld at some of them: still a warning, but not
 /// called 511 and not said to fail every level (CodeRabbit on #22033).
-fn weld_note(note: &FillNote, zone: f64) -> WeldNote {
+pub(crate) fn weld_note(note: &FillNote, zone: f64) -> WeldNote {
     let (text, warning) = match *note {
         FillNote::DeeperThanChannel { asked, channel } => {
             (format!("a depth of {asked:.2} mm is deeper than the groove ({channel:.2} mm): the whole groove is filled"), false)
@@ -1570,7 +1570,11 @@ fn fill_text(why: &FillFailure, fit: Option<f64>) -> String {
             format!("a convex {} {height:.2} mm high rises past half a circle across the groove", face_name(side))
         }
         FillFailure::BlendedToesOffChord { side } => {
-            format!("blended toes on the {} need the plate surfaces beside the toes to run level with the line between them", face_name(side))
+            format!(
+                "blended toes on the {} need the plates beside the toes to lie square to the joint's depth (a butt joint), at levels close \
+                 enough for this overlap and height",
+                face_name(side)
+            )
         }
         _ => why.to_string(),
     };
@@ -1593,7 +1597,7 @@ fn fill_text(why: &FillFailure, fit: Option<f64>) -> String {
 /// apart and are refused as a section that changes; a bound from their angle or the edges' own
 /// tolerance if such a groove is refused. The round groove's build test (brett19's point C on
 /// #22033 review 6) shows a swept groove's tangent reads within it: its vertices are exact.
-const ALLOWANCE: f64 = 8.0;
+pub(crate) const ALLOWANCE: f64 = 8.0;
 
 /// How far a groove face may drift across the joint from one end of it to the other (a draft, a
 /// sloppy model) and still be built with one section, read in the middle of the stretch, with no
@@ -1814,7 +1818,7 @@ fn one_seg(pieces: &[PlanarPiece]) -> Option<Seg2> {
 
 /// A line's or an arc's two ends. shortcut: an arc's ends by its angles in plain trigonometry,
 /// as the app's sheet-metal code reads them; a kernel call for it if reviewers ask.
-fn ends(s: &Seg2) -> (Vec2, Vec2) {
+pub(crate) fn ends(s: &Seg2) -> (Vec2, Vec2) {
     match *s {
         Seg2::Arc { center, radius, start, sweep } => {
             let at = |t: f64| Vec2::new(center.x + radius * t.cos(), center.y + radius * t.sin());
@@ -1825,7 +1829,7 @@ fn ends(s: &Seg2) -> (Vec2, Vec2) {
     }
 }
 
-fn near(p: Vec2, q: Vec2, tol: f64) -> bool {
+pub(crate) fn near(p: Vec2, q: Vec2, tol: f64) -> bool {
     (p.x - q.x).abs() <= tol && (p.y - q.y).abs() <= tol
 }
 
@@ -1854,7 +1858,7 @@ fn same_turn((s0, w0): (f64, f64), (s1, w1): (f64, f64), eps: f64) -> bool {
 }
 
 /// The same line or arc the other way round.
-fn reversed(s: &Seg2) -> Seg2 {
+pub(crate) fn reversed(s: &Seg2) -> Seg2 {
     match *s {
         Seg2::Line { a, b } => Seg2::Line { a: b, b: a },
         Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center, radius, start: start + sweep, sweep: -sweep },
