@@ -2,7 +2,9 @@
 //! is with its faces, run and gap checked by hand; a gap, an overlap and the reach; the order of
 //! the bodies changing nothing but the order of the fields; a narrow face and a narrow hole on a
 //! long edge; a plate leaning on its edge; faces at two heights not flush; a pair at the edge of
-//! the reach found in neither order; faces meeting at an angle on one edge not flush.
+//! the reach found in neither order; faces meeting at an angle on one edge not flush; each
+//! contact's air direction, and a third part standing on a corner or lying over a butt joint
+//! cutting its run.
 
 #![allow(
     clippy::unwrap_used,
@@ -293,4 +295,87 @@ fn faces_meeting_at_an_angle_on_one_edge_are_not_flush() {
     assert_eq!(flush_edges(&a, &level, REACH, TOL).len(), 1);
     assert!(flush_edges(&a, &turned, REACH, TOL).is_empty());
     assert!(flush_edges(&turned, &a, REACH, TOL).is_empty());
+}
+
+/// A wall 120 x 10 x 80 standing on a base, and a plate 10 x 40 x 80 standing on the base
+/// against the wall's front face, its foot across the wall's front corner at x -5..5.
+fn wall_and_plate() -> (Body, Body, Body) {
+    let base = make_box([-60.0, -60.0, -10.0], [120.0, 120.0, 10.0]).unwrap();
+    let wall = make_box([-60.0, 0.0, 0.0], [120.0, 10.0, 80.0]).unwrap();
+    let plate = make_box([-5.0, 10.0, 0.0], [10.0, 40.0, 80.0]).unwrap();
+    (base, wall, plate)
+}
+
+#[test]
+fn a_corner_s_air_points_halfway_between_the_face_and_the_rising_face() {
+    let (base, wall, _) = wall_and_plate();
+    let found = on_faces(&wall, &base, REACH);
+    let front = found
+        .iter()
+        .find(|j| j.run.iter().all(|p| (p[1] - 10.0).abs() < 1e-6))
+        .unwrap();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    for (got, want) in front.air.iter().zip([0.0, h, h]) {
+        close(*got, want);
+    }
+}
+
+#[test]
+fn a_third_part_standing_on_a_corner_cuts_its_run_and_one_clear_of_it_does_not() {
+    let (base, wall, plate) = wall_and_plate();
+    let found = on_faces(&wall, &base, REACH);
+    let at_y = |y: f64| {
+        *found
+            .iter()
+            .find(|j| j.run.iter().all(|p| (p[1] - y).abs() < 1e-6))
+            .unwrap()
+    };
+    let front = at_y(10.0);
+    let open = plate.open_stretches(front.run, front.air, TOL).unwrap();
+    assert_eq!(open.len(), 2, "{open:?}");
+    for (got, want) in sorted_lengths(open.iter().map(|o| o.run))
+        .into_iter()
+        .zip([55.0, 55.0])
+    {
+        close(got, want);
+    }
+    for o in &open {
+        close((o.t[1] - o.t[0]) * 120.0, 55.0);
+        assert!(o
+            .run
+            .iter()
+            .all(|p| p[0] <= -5.0 + 1e-6 || p[0] >= 5.0 - 1e-6));
+    }
+    let back = at_y(0.0);
+    let open = plate.open_stretches(back.run, back.air, TOL).unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    close(open[0].t[0], 0.0);
+    close(open[0].t[1], 1.0);
+}
+
+#[test]
+fn a_part_lying_over_a_butt_joint_cuts_it_from_above() {
+    let left = make_box([0.0, 0.0, 0.0], [50.0, 40.0, 5.0]).unwrap();
+    let right = make_box([52.0, 0.0, 0.0], [48.0, 40.0, 5.0]).unwrap();
+    let cover = make_box([40.0, 10.0, 5.0], [20.0, 10.0, 3.0]).unwrap();
+    let found = flush(&left, &right, REACH);
+    let top = found
+        .iter()
+        .find(|j| j.run.iter().all(|p| (p[2] - 5.0).abs() < 1e-6) && length(j.run) > 39.0)
+        .unwrap();
+    for (got, want) in top.air.iter().zip([0.0, 0.0, 1.0]) {
+        close(*got, want);
+    }
+    let open = cover.open_stretches(top.run, top.air, TOL).unwrap();
+    for (got, want) in sorted_lengths(open.iter().map(|o| o.run))
+        .into_iter()
+        .zip([10.0, 20.0])
+    {
+        close(got, want);
+    }
+    assert_eq!(open.len(), 2, "{open:?}");
+    assert!(matches!(
+        cover.open_stretches(top.run, top.air, 0.0),
+        Err(Error::Argument)
+    ));
 }
