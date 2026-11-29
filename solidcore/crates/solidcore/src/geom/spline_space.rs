@@ -414,6 +414,18 @@ impl Interpolant {
         Interpolant::new(Space::with_breaks(3, &breaks)?, conds)
     }
 
+    /// The complete cubic spline interpolant of a space with simple knots at `breaks`: values at
+    /// the breaks and first derivatives at both ends of the domain (NURBS Book §9.2.2, end
+    /// derivatives given). `space` must have as many basis functions as there are breaks and two
+    /// more, as a cubic space with those breaks does.
+    pub fn complete(space: Space, breaks: &[f64]) -> Result<Interpolant> {
+        let [a, b] = space.domain();
+        let mut conds: Vec<Cond> = breaks.iter().map(|&t| Cond { t, der: 0 }).collect();
+        conds.push(Cond { t: a, der: 1 });
+        conds.push(Cond { t: b, der: 1 });
+        Interpolant::new(space, conds)
+    }
+
     /// Space retained by the factored interpolation operator.
     pub fn space(&self) -> &Space {
         &self.space
@@ -623,6 +635,55 @@ pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> Result<Vec<T>> 
     Ok(h.into_iter().map(T::from_h).collect())
 }
 
+/// The tensor-product interpolant of the data `f(k, l)`, condition `k` of `along` and condition
+/// `l` of `across`: `along` applied to each column of data (fixed `l`), then `across` to each
+/// row of the control values found (fixed control index along). The net is `net[a][b]`, `a`
+/// along and `b` across. Interpolation is linear in the data, so the order of the two steps
+/// does not change the net (up to rounding).
+pub fn tensor_fit<T: Linear>(
+    along: &Interpolant,
+    across: &Interpolant,
+    mut f: impl FnMut(usize, usize) -> T,
+) -> Result<Vec<Vec<T>>> {
+    let (ns, nt) = (along.conds().len(), across.conds().len());
+    let mut cols: Vec<Vec<T>> = Vec::new();
+    for l in 0..nt {
+        let data: Vec<T> = (0..ns).map(|k| f(k, l)).collect();
+        cols.push(along.fit(&data)?);
+    }
+    let mut net = Vec::new();
+    for a in 0..along.space().count() {
+        let data = cols
+            .iter()
+            .map(|c| {
+                c.get(a)
+                    .copied()
+                    .ok_or_else(|| SolidError::nurbs(OP, NurbsFailure::Index))
+            })
+            .collect::<Result<Vec<T>>>()?;
+        net.push(across.fit(&data)?);
+    }
+    Ok(net)
+}
+
+/// A tensor-product net evaluated from precomputed basis functions: `Σ N_k M_l net[i + k][j +
+/// l]` for `n = (i, N)` along and `m = (j, M)` across, as [`Space::basis`] returns them (values
+/// or derivatives). Entries outside the net count as zero.
+pub fn contract<T: Linear>(net: &[Vec<T>], n: &(usize, Vec<f64>), m: &(usize, Vec<f64>)) -> T {
+    let mut sum = T::zero();
+    for (k, nk) in n.1.iter().enumerate() {
+        let Some(col) = net.get(n.0 + k) else {
+            continue;
+        };
+        for (l, ml) in m.1.iter().enumerate() {
+            if let Some(p) = col.get(m.0 + l) {
+                sum = sum.plus(p.times(nk * ml));
+            }
+        }
+    }
+    sum
+}
+
 /// A Bézier piece's control values one degree higher, the same polynomial (NURBS Book eq. 5.36):
 /// `Qᵢ = (i/(p+1))·Pᵢ₋₁ + (1 − i/(p+1))·Pᵢ`.
 fn elevate_bezier<T: Linear>(pts: &[T]) -> Vec<T> {
@@ -776,6 +837,40 @@ mod tests {
             assert!((p[0] - expected).abs() < 1e-12);
             assert!((p[1] - 2. * expected).abs() < 1e-12);
             assert!((p[2] + expected).abs() < 1e-12);
+        }
+    }
+
+    /// A bicubic polynomial lies in every tensor-product cubic space, so the complete
+    /// interpolants of its values and end derivatives give it back, with its derivatives.
+    #[test]
+    fn tensor_fit_of_complete_interpolants_reproduces_a_bicubic() {
+        let f = |u: f64, v: f64| 1.0 + 2.0 * u - v * v + 3.0 * u * u * u * v + u * v * v * v;
+        let fu = |u: f64, v: f64| 2.0 + 9.0 * u * u * v + v * v * v;
+        let fv = |u: f64, v: f64| -2.0 * v + 3.0 * u * u * u + 3.0 * u * v * v;
+        let fuv = |u: f64, v: f64| 9.0 * u * u + 3.0 * v * v;
+        let (ub, vb) = ([0.0, 0.25, 0.6, 1.0], [0.0, 0.5, 1.0]);
+        let iu = Interpolant::complete(Space::with_breaks(3, &ub).unwrap(), &ub).unwrap();
+        let iv = Interpolant::complete(Space::with_breaks(3, &vb).unwrap(), &vb).unwrap();
+        let (cu, cv) = (iu.conds().to_vec(), iv.conds().to_vec());
+        let net = tensor_fit(&iu, &iv, |k, l| {
+            let (c, d) = (cu[k], cv[l]);
+            match (c.der, d.der) {
+                (0, 0) => f(c.t, d.t),
+                (1, 0) => fu(c.t, d.t),
+                (0, _) => fv(c.t, d.t),
+                _ => fuv(c.t, d.t),
+            }
+        })
+        .unwrap();
+        for (u, v) in [(0.1, 0.9), (0.5, 0.3), (0.95, 0.05)] {
+            let n0 = iu.space().basis(u, 0).unwrap();
+            let n1 = iu.space().basis(u, 1).unwrap();
+            let m0 = iv.space().basis(v, 0).unwrap();
+            let m1 = iv.space().basis(v, 1).unwrap();
+            assert!((contract(&net, &n0, &m0) - f(u, v)).abs() < 1e-12);
+            assert!((contract(&net, &n1, &m0) - fu(u, v)).abs() < 1e-12);
+            assert!((contract(&net, &n0, &m1) - fv(u, v)).abs() < 1e-12);
+            assert!((contract(&net, &n1, &m1) - fuv(u, v)).abs() < 1e-12);
         }
     }
 

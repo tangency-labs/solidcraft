@@ -80,7 +80,9 @@
 //! evaluation is checked, and nothing here panics. No recursion.
 
 use crate::error::{Result, SolidError};
-use crate::geom::spline_space::{embed, Cond, Interpolant, Linear, Monotone, Space};
+use crate::geom::spline_space::{
+    contract, embed, tensor_fit, Cond, Interpolant, Linear, Monotone, Space,
+};
 use crate::hlr::vec::clamp_to;
 use crate::math::{det, Vec3};
 use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -2598,39 +2600,6 @@ fn graded(breaks: &mut Vec<f64>, at: f64, cell: f64) {
     add_breaks(breaks, new);
 }
 
-/// The interpolant of a space with simple knots at `breaks`: values at the breaks and first
-/// derivatives at both ends (the complete cubic spline).
-fn complete(space: &Space, breaks: &[f64]) -> Step<Interpolant> {
-    let mut conds: Vec<Cond> = breaks.iter().map(|&t| Cond { t, der: 0 }).collect();
-    conds.push(Cond { t: 0.0, der: 1 });
-    conds.push(Cond { t: 1.0, der: 1 });
-    Ok(Interpolant::new(space.clone(), conds)?)
-}
-
-/// The tensor-product interpolant of `f(k, l)` (condition `k` along, condition `l` across):
-/// along each condition across first, then across each control point along. `net[a][b]`.
-fn tensor_fit(
-    along: &Interpolant,
-    across: &Interpolant,
-    mut f: impl FnMut(usize, usize) -> Vec3,
-) -> Step<Vec<Vec<Vec3>>> {
-    let (ns, nt) = (along.conds().len(), across.conds().len());
-    let mut cols: Vec<Vec<Vec3>> = Vec::new();
-    for l in 0..nt {
-        let data: Vec<Vec3> = (0..ns).map(|k| f(k, l)).collect();
-        cols.push(along.fit(&data)?);
-    }
-    let mut net = Vec::new();
-    for a in 0..along.space().count() {
-        let data = cols
-            .iter()
-            .map(|c| c.get(a).copied().ok_or_else(|| internal("a control index")))
-            .collect::<Step<Vec<Vec3>>>()?;
-        net.push(across.fit(&data)?);
-    }
-    Ok(net)
-}
-
 /// A point where a fit is checked: its span, its parameter, and the space's basis functions and
 /// their first derivatives there.
 struct Sample {
@@ -2664,21 +2633,6 @@ fn dot(ctrl: &[Vec3], n: &(usize, Vec<f64>)) -> Vec3 {
         .fold(Vec3::ZERO, |sum, (nk, c)| sum + *c * *nk)
 }
 
-/// `Σ N_k M_l net[first + k][first + l]` for the basis functions `n` along and `m` across.
-fn contract(net: &[Vec<Vec3>], n: &(usize, Vec<f64>), m: &(usize, Vec<f64>)) -> Vec3 {
-    let mut sum = Vec3::ZERO;
-    for (k, nk) in n.1.iter().enumerate() {
-        let Some(col) = net.get(n.0 + k) else {
-            continue;
-        };
-        for (l, ml) in m.1.iter().enumerate() {
-            if let Some(p) = col.get(m.0 + l) {
-                sum += *p * (nk * ml);
-            }
-        }
-    }
-    sum
-}
 /// The weighted terms at a grid of parameters: each term's values along its field and across
 /// it, at the u-parameters `us` and the v-parameters `vs`.
 struct TermGrid {
@@ -2719,7 +2673,7 @@ impl TermGrid {
 /// along u and v and the net.
 ///
 /// The spaces are the directions' fitting spaces, graded toward each corner ([`graded`]) to its
-/// cell width. The sum is interpolated ([`complete`]) from its values at the
+/// cell width. The sum is interpolated ([`Interpolant::complete`]) from its values at the
 /// breaks and its first derivatives at the ends. Interpolation is linear, so this is the sum of each term's
 /// interpolant. Along a term's field's curve it takes value 0 and the residual as cross
 /// derivative, which the space holds exactly (the field's own control points less its coarse
@@ -2761,7 +2715,10 @@ fn fit_weighted(
     }
     loop {
         let (fu, fv) = (Space::with_breaks(3, &ub)?, Space::with_breaks(3, &vb)?);
-        let (iu, iv) = (complete(&fu, &ub)?, complete(&fv, &vb)?);
+        let (iu, iv) = (
+            Interpolant::complete(fu.clone(), &ub)?,
+            Interpolant::complete(fv.clone(), &vb)?,
+        );
         let params = |i: &Interpolant| i.conds().iter().map(|c| c.t).collect::<Vec<_>>();
         let grid = TermGrid::new(terms, &params(&iu), &params(&iv))?;
         let (cu, cv) = (iu.conds(), iv.conds());
