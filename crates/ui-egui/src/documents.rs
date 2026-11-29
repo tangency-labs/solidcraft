@@ -451,6 +451,12 @@ impl Documents {
         self.active_tab == tab || self.slots.iter().flatten().any(|slot| slot.tab == tab)
     }
 
+    /// The place among the tabs of the tab numbered `tab` behind the one shown, while it holds a
+    /// [`Session::provisional`] design.
+    pub(crate) fn provisional_behind(&self, tab: u64) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.as_ref().is_some_and(|slot| slot.tab == tab && slot.session.provisional))
+    }
+
     /// Number of open designs (at least the active one).
     pub fn count(&self) -> usize {
         self.slots.len().max(1)
@@ -1723,6 +1729,16 @@ fn views_of(app: &SolveApp, design: usize) -> Option<&ViewSet> {
     if design == app.docs.active { Some(&app.docs.views) } else { app.docs.slots.get(design)?.as_ref().map(|slot| &slot.views) }
 }
 
+/// The window's device was replaced (`SolveApp::device_replaced`): every view of the shown design,
+/// the one on screen and the tiles beside it, builds and uploads its scenes again. Other designs'
+/// views upload again when shown (`switch_to`).
+pub(crate) fn forget_view_uploads(app: &mut SolveApp) {
+    app.viewport.invalidate_view_uploads();
+    for look in app.docs.navigation.values_mut() {
+        look.scenes = Default::default();
+    }
+}
+
 /// Live root-window slots across all designs. Closed views retain their camera/navigation,
 /// but their consumed upload slots must be fresh before Reopen can draw them again.
 pub(crate) fn live_view_picture_slots(app: &mut SolveApp) -> Vec<u64> {
@@ -2120,49 +2136,85 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
 
 /// Show `session` (a design built or read elsewhere): in place of a blank active design,
 /// otherwise in a new tab. Whether it is shown (no tab left for it: the status says so).
-pub fn adopt(app: &mut SolveApp, mut session: Session) -> bool {
+pub fn adopt(app: &mut SolveApp, session: Session) -> bool {
     if active_is_blank(app) {
-        if let Err(error) = session.plugin_state.publish_user_settings() {
-            app.set_status(error.to_string(), true);
-            return false;
-        }
-        let rev = app.session.revision;
-        crate::browser::discard_reveals(app);
-        crate::semantic_content::leave_document(app);
-        crate::dialogs::cancel(app);
-        app.tool = None;
-        app.bom = None;
-        crate::design_properties::close_object(app);
-        crate::sketch_attachment_ui::clear(app);
-        app.session.replace_design(session);
-        app.sketch_last_views = Default::default();
-        give_up_renames_of_other_designs(app);
-        reset_chat(app);
-        // Another design in the tab: what waits for the blank one's tab no longer does.
-        app.docs.active_tab = next_tab();
-        app.docs.views = ViewSet::new();
-        app.docs.navigation.clear();
-        // The blank design's record of its links goes with it; the new one's start now.
-        app.docs.link_stamps.clear();
-        crate::history_folds::load(app);
-        crate::timeline_scope::reset(app);
-        crate::render_workspace::reset_document(app);
-        crate::drawing_workspace::reset_document(app);
-        app.session.invalidate_view(rev);
-        app.cam = Camera { frame: app.session.doc.view_frame, ..Camera::default() };
-        *app.forms_prototype = Default::default();
-        crate::forms_prototype::opened(app);
-        app.fit_view();
-        // The linked designs that changed while it was closed are read again (#9739): last, as a
-        // read is taken up only by the design revision it started from.
-        crate::linked_source::update_changed(app);
-        true
+        take_in_active(app, session, true)
     } else if let Err(e) = open_tab(app, session) {
         app.set_status(e, true);
         false
     } else {
         true
     }
+}
+
+/// The design rebuilt from a [`Session::provisional`] one that the active tab shows takes its
+/// place there: the tab, its views and its camera stay as the person left them.
+pub(crate) fn replace_provisional(app: &mut SolveApp, session: Session) -> bool {
+    app.session.provisional && take_in_active(app, session, false)
+}
+
+/// The design rebuilt from a [`Session::provisional`] one in the tab numbered `tab`, behind the
+/// one shown, takes its place there; its view stays as the person left it.
+pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut session: Session) -> bool {
+    let Some(index) = app.docs.provisional_behind(tab) else { return false };
+    let Some(slot) = app.docs.slots.get_mut(index).and_then(Option::as_mut) else { return false };
+    if session.plugin_state.publish_user_settings().is_err() {
+        return false;
+    }
+    let rev = slot.session.revision;
+    slot.session.replace_design(session);
+    slot.session.invalidate_view(rev);
+    slot.link_stamps.clear();
+    true
+}
+
+/// `session` in place of the active design (`fresh`: a design of its own, framed, in a tab
+/// numbered anew; otherwise the same design, its tab, views and camera kept).
+fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool {
+    if let Err(error) = session.plugin_state.publish_user_settings() {
+        app.set_status(error.to_string(), true);
+        return false;
+    }
+    let rev = app.session.revision;
+    crate::browser::discard_reveals(app);
+    crate::semantic_content::leave_document(app);
+    crate::dialogs::cancel(app);
+    app.tool = None;
+    app.bom = None;
+    crate::design_properties::close_object(app);
+    crate::sketch_attachment_ui::clear(app);
+    app.session.replace_design(session);
+    app.sketch_last_views = Default::default();
+    give_up_renames_of_other_designs(app);
+    if fresh {
+        reset_chat(app);
+        // Another design in the tab: what waits for the blank one's tab no longer does.
+        app.docs.active_tab = next_tab();
+        app.docs.views = ViewSet::new();
+        app.docs.navigation.clear();
+    }
+    // The blank design's record of its links goes with it; the new one's start now.
+    app.docs.link_stamps.clear();
+    crate::history_folds::load(app);
+    crate::timeline_scope::reset(app);
+    crate::render_workspace::reset_document(app);
+    crate::drawing_workspace::reset_document(app);
+    app.session.invalidate_view(rev);
+    if fresh {
+        app.cam = Camera { frame: app.session.doc.view_frame, ..Camera::default() };
+    }
+    *app.forms_prototype = Default::default();
+    crate::forms_prototype::opened(app);
+    if fresh {
+        app.fit_view();
+    }
+    // The linked designs that changed while it was closed are read again (#9739): last, as a
+    // read is taken up only by the design revision it started from. Not into a provisional
+    // design: the rebuilt one that takes its place reads them.
+    if !app.session.provisional {
+        crate::linked_source::update_changed(app);
+    }
+    true
 }
 
 /// Show `session` in a new tab after the active one, even when the active design is blank
@@ -2468,6 +2520,7 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
+        app.viewport.ink_selected_paths.retain(|(session, _, _), _| *session != uid);
     }
     if n <= 1 {
         crate::browser::discard_reveals(app);
@@ -3404,7 +3457,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
             }),
             menu: &menu,
             close_name: solidcraft_ui_text::tr("ui.close_tab"),
-            close_tip: "Close",
+            close_tip: solidcraft_ui_text::tr("ui.close"),
             more_tip: solidcraft_ui_text::tr_label("All open designs"),
             new_tip: &new_tip,
             id: tab_strip_id(ui.ctx().viewport_id()),
@@ -5037,6 +5090,26 @@ mod tests {
             assert!(Arc::ptr_eq(expected, &actual));
         }
         assert_eq!(app.viewport.upload_keys_for_test(), [0; 4], "reopening regenerates every consumed upload");
+    }
+
+    /// A replaced graphics device holds nothing the views uploaded: the view on screen and the
+    /// tiles beside it all build and upload their scenes again.
+    #[test]
+    fn a_replaced_device_uploads_every_shown_view_again() {
+        let mut app = app();
+        let root = app.docs.views.active().id;
+        let tile = view_duplicate(&mut app, root).unwrap();
+        let mut shown = ViewLook::from_ui(&app.ui);
+        let _ = shown.scenes.mark_uploaded_for_test(41);
+        shown.scenes.swap(&mut app.viewport);
+        let mut beside = ViewLook::from_ui(&app.ui);
+        let _ = beside.scenes.mark_uploaded_for_test(42);
+        app.docs.navigation.insert(tile, beside);
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [41; 3]);
+        app.device_replaced();
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [0; 3], "the view on screen uploads again");
+        assert_eq!(app.docs.navigation[&tile].scenes.upload_keys_for_test(), [0; 4], "the tile uploads again");
+        assert!(app.viewport.gpu_preparing, "the view says it is being prepared until the new pipelines are in");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -1267,6 +1267,12 @@ pub trait SurfaceSolveContext<O: Copy + PartialEq> {
     /// Read-only classification of the topology prepared by this context.
     fn face_queries(&self) -> Option<&dyn FaceQueries<O>>;
 
+    /// The geometric interval of a bounded line operand, if this context has one.
+    /// A window used to search for contacts does not supply an operand interval.
+    fn line_operand_interval(&self, _curve: O) -> Option<Extent1d> {
+        None
+    }
+
     /// The searches of the certified line pass this context's operation keeps for its
     /// solves that repeat one on the same inputs
     /// ([`crate::surface::surface::certified_line::LinePasses`]; not upstream). By default

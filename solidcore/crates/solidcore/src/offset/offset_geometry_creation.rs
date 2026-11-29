@@ -254,7 +254,7 @@ use crate::geom::geom_utility::p1::point_project_to_plane;
 use crate::geom::geom_utility::p2::{circle_plane_intersect, ContinuityType, CurveIntersection};
 use crate::geom::global_solver::{ObjectZoneTol, SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType};
-use crate::geom::tol::{approx_tol3d, are_same, zone_tol_3d_of_curve};
+use crate::geom::tol::{approx_tol3d, are_same, within_contact_tol, zone_tol_3d_of_curve};
 use crate::intersect::point_class::{ClassGeometry, ClassObject};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -281,6 +281,7 @@ use crate::surface::surface::p2::{
     SPHERE_TYPE, TORUS_TYPE,
 };
 use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::face_context::FaceQueries;
 use crate::surface::surface_cache::{SurfaceCache, SurfaceCacheState};
@@ -3059,15 +3060,29 @@ fn between_faces<O: ClassObject + SolutionObject>(
 /// `g1^2 / (2 |g2|)` from the surface. Within `tol` that is a touch: a curve exact to `tol`
 /// that touches the surface meets it twice, close together, wherever the error leaves it.
 ///
+/// Not upstream (solidcraft#22787): the depth is measured where it can be, not taken from the
+/// model. The model puts the deepest point at `s = -g1 / g2`; the curve's point there (on its
+/// natural interval) is dropped onto the surface over `domain`, from `uv`, and where it drops
+/// square onto it (within `tol` of its normal there), its height on the side the curve dips
+/// to is the depth. The model's own value is off by its third-order terms (3.6e-6 of a lens
+/// 1e-5 deep, a boss's offset wall against its side's), and that decided a dip at the
+/// tolerance either way. Where the point does not drop square (it falls past the surface's
+/// extension: curves that bend apart barely, the model's deepest point far off), the model's
+/// value stands. "Within" is read
+/// as every contact site reads it ([`within_contact_tol`]), so a dip of exactly `tol` is a
+/// touch: a boss overhanging its face's edge by the contact tolerance joins with one touching
+/// vertex there, and the offsets of its wall and of the side dip into each other by that much.
+///
 /// # Errors
 ///
 /// [`OffsetFailure::CrossingUndecided`] where the curve stops or the surface is singular (no
-/// tangent plane); those of the evaluations.
+/// tangent plane); those of the evaluations and of the drop.
 fn passes_through(
     k: &Kernel,
     curve: &Curve,
     t: f64,
     surface: &Surface,
+    domain: &Extent2d,
     uv: Point2,
     tol: f64,
 ) -> Result<bool> {
@@ -3110,7 +3125,47 @@ fn passes_through(
     let normal_curvature = n.dot(duu) * a * a + 2.0 * n.dot(duv) * a * b + n.dot(dvv) * b * b;
     let g1 = n.dot(tangent);
     let g2 = n.dot(d2 - tangent * d2.dot(tangent)) / speed2 - normal_curvature;
-    Ok(g1 * g1 > 2.0 * g2.abs() * tol)
+    // a curve along the surface dips nowhere; one that does not bend back passes through
+    // however shallow
+    if g1 == 0.0 {
+        return Ok(false);
+    }
+    if g2 == 0.0 {
+        return Ok(true);
+    }
+    // the deepest point, `s = -g1 / g2` along the curve, on the curve, dropped onto the
+    // surface: where it drops square onto it (along the normal at its foot, within `tol`),
+    // its height there on the side the curve dips to is the depth; where it does not (a curve
+    // and surface that bend apart so little that the model puts the deepest point past the
+    // surface's extension, its drop landing on the side of the domain), nothing measures it
+    // and the model's value stands
+    let ivl = curve.natural_interval();
+    let t_dip = (t - g1 / (g2 * speed2.sqrt()))
+        .max(ivl.min())
+        .min(ivl.max());
+    let dip = curve.evaluate_point(k, t_dip)?;
+    let dropped = surface.drop_point::<NoObject>(
+        k,
+        dip,
+        domain,
+        &DropPointOptions {
+            guess_uv: Some(uv),
+            ..DropPointOptions::default()
+        },
+    )?;
+    let mut depth = g1 * g1 / (2.0 * g2.abs());
+    if dropped.success {
+        let foot = surface.evaluate_point(k, dropped.result_uv)?;
+        let normal = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
+        let away = dip - foot;
+        let height = away.dot(normal);
+        if (away - normal * height).length() <= tol {
+            // the dip lies on the side `-g2` points to along the crossing's normal
+            depth = (-g2.signum() * away.dot(n)).max(0.0);
+        }
+    }
+    let size = pv.first().ok_or_else(short)?.max_dimension();
+    Ok(!within_contact_tol(depth, tol, size))
 }
 
 /// The offset geometry creator (`SmOffsetGeometryCreation`).
@@ -5403,6 +5458,7 @@ impl OffsetGeometryCreation {
                                 curve_of(brep, curve_3d)?,
                                 sol.start.param(0)?,
                                 surface_of(brep, ext_surface)?,
+                                &ext_domain,
                                 uv,
                                 tol_3d,
                             )?);
@@ -10316,6 +10372,11 @@ mod tests {
         Curve::from(BSplineCurve::from_nurb(nl, 3, false))
     }
 
+    /// The domain the crossing tests drop onto: the planes' parameters about the curves.
+    fn about_the_curves() -> Extent2d {
+        Extent2d::from_points(Point2::new(-10.0, -10.0), Point2::new(10.0, 10.0))
+    }
+
     /// A curve that touches a surface, exact to the tolerance, meets it where its error
     /// lifts it: the curve of radius 3 lifted 1e-6 over the plane meets it 2.4e-3 from the
     /// touch, 0.05 degrees off it, and does not pass through it by more than the 1e-5
@@ -10326,15 +10387,37 @@ mod tests {
         let k = Kernel::default();
         let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
         let uv = Point2::new(0.0, 0.0);
+        let domain = about_the_curves();
         let tol = 1e-5;
         let at = |e: f64| (1.0 + (6.0 * e).sqrt()) / 2.0;
         let touching = over_the_plane(1e-6, 1.0 / 3.0, true);
         assert!(touching.evaluate_point(&k, at(1e-6)).unwrap().z.abs() < 1e-15);
-        assert!(!passes_through(&k, &touching, at(1e-6), &plane, uv, tol).unwrap());
+        assert!(!passes_through(&k, &touching, at(1e-6), &plane, &domain, uv, tol).unwrap());
         let lifted = over_the_plane(1e-3, 1.0 / 3.0, true);
-        assert!(passes_through(&k, &lifted, at(1e-3), &plane, uv, tol).unwrap());
+        assert!(passes_through(&k, &lifted, at(1e-3), &plane, &domain, uv, tol).unwrap());
         let shallow = over_the_plane(det::tan(0.6_f64.to_radians()), 0.0, false);
-        assert!(passes_through(&k, &shallow, 0.5, &plane, uv, tol).unwrap());
+        assert!(passes_through(&k, &shallow, 0.5, &plane, &domain, uv, tol).unwrap());
+    }
+
+    /// solidcraft#22787: a curve that dips exactly the tolerance under a surface touches it.
+    /// The parabola `z = x^2 / 6 - 1e-5` meets the plane 7.7e-3 from its vertex; the jet's
+    /// model reads its dip there as `1e-5 (1 + g1^2 / 2)`, past the tolerance by 3.3e-11, and
+    /// called it a crossing. Measured at the model's deepest point, the vertex, the dip is
+    /// 1e-5, a touch; 1.1e-5 deep, it crosses.
+    #[test]
+    fn a_curve_dipping_by_the_tolerance_touches_a_surface() {
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
+        let uv = Point2::new(0.0, 0.0);
+        let domain = about_the_curves();
+        let tol = 1e-5;
+        let at = |e: f64| (1.0 + (6.0 * e).sqrt()) / 2.0;
+        let dipping = over_the_plane(-tol, -1.0 / 3.0, true);
+        assert!(dipping.evaluate_point(&k, at(tol)).unwrap().z.abs() < 1e-15);
+        assert!(!passes_through(&k, &dipping, at(tol), &plane, &domain, uv, tol).unwrap());
+        let deeper = over_the_plane(-1.1 * tol, -1.0 / 3.0, true);
+        assert!(passes_through(&k, &deeper, at(1.1 * tol), &plane, &domain, uv, tol).unwrap());
     }
 
     /// The crossing test uses only the second-order jet. An implicit offset keeps
@@ -10359,14 +10442,15 @@ mod tests {
             "surface::offset_surface::OffsetSurface::evaluate"
         );
 
+        let domain = about_the_curves();
         let tol = 1e-5;
         let at = |e: f64| (1.0 + (6.0 * e).sqrt()) / 2.0;
         let touching = over_the_plane(1e-6, 1.0 / 3.0, true);
-        assert!(!passes_through(&k, &touching, at(1e-6), &surface, uv, tol).unwrap());
+        assert!(!passes_through(&k, &touching, at(1e-6), &surface, &domain, uv, tol).unwrap());
         let lifted = over_the_plane(1e-3, 1.0 / 3.0, true);
-        assert!(passes_through(&k, &lifted, at(1e-3), &surface, uv, tol).unwrap());
+        assert!(passes_through(&k, &lifted, at(1e-3), &surface, &domain, uv, tol).unwrap());
         let shallow = over_the_plane(det::tan(0.6_f64.to_radians()), 0.0, false);
-        assert!(passes_through(&k, &shallow, 0.5, &surface, uv, tol).unwrap());
+        assert!(passes_through(&k, &shallow, 0.5, &surface, &domain, uv, tol).unwrap());
     }
 
     #[test]
@@ -10641,7 +10725,17 @@ mod tests {
         let k = Kernel::default();
         let plane = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::Z));
         let point = Curve::from(BSplineCurve::create_degenerate_curve(3, Point3::ZERO).unwrap());
-        let e = passes_through(&k, &point, 0.5, &plane, Point2::new(0.0, 0.0), 1e-5).unwrap_err();
+        let domain = about_the_curves();
+        let e = passes_through(
+            &k,
+            &point,
+            0.5,
+            &plane,
+            &domain,
+            Point2::new(0.0, 0.0),
+            1e-5,
+        )
+        .unwrap_err();
         assert_eq!(e.offset_failure(), Some(&OffsetFailure::CrossingUndecided));
         assert_eq!(e.upstream_status(), Some(SM_ERR));
         assert!(e.cause().is_some(), "{e:?}");
