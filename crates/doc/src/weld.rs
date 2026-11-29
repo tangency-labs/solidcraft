@@ -149,6 +149,10 @@ pub struct WeldSettings {
     /// Filler metal designation, e.g. `ISO 14341-A G 3Si1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filler: Option<String>,
+    /// This weld's process texture switched off (Q266); otherwise its process's look shows
+    /// ([`crate::weld_process::look_of`]). Left out of the file when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plain_texture: bool,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -193,6 +197,7 @@ impl Default for WeldSettings {
             ndt: None,
             tail_text: None,
             filler: None,
+            plain_texture: false,
         }
     }
 }
@@ -201,6 +206,14 @@ impl WeldSettings {
     /// The caller retains unsupported choices in this settings record; no symbol is invented.
     pub fn symbol(&self) -> solidcraft_geom::weld::Result<Weld> {
         use solidcraft_geom::weld::{Contour, Intermittent, Invalid, Kind, Size, WeldSide};
+        if self.weld_type == "tack" {
+            // ISO 2553:2019 4.2: the basic welding symbol (no elementary symbol) marks tack welds;
+            // "tack" goes in the tail after the process
+            let tail = Some(self.process.as_ref().map_or_else(|| "tack".to_owned(), |p| format!("{p}/tack")));
+            let symbol = Weld { arrow_side: None, other_side: None, all_round: self.all_around, field: self.field_weld, tail };
+            symbol.validate()?;
+            return Ok(symbol);
+        }
         let kind = match self.weld_type.as_str() {
             "fillet" => Kind::Fillet,
             "butt" if self.groove == "square" => Kind::SquareButt,

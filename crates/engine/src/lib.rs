@@ -18,6 +18,8 @@ pub mod control_auth;
 pub mod control_pending;
 pub mod cosmetic_threads;
 pub mod crash;
+#[cfg(not(target_arch = "wasm32"))]
+mod crash_symbols;
 pub mod drawing_balloon_paper;
 pub mod drawing_dimension_paper;
 pub mod drawing_note_paper;
@@ -94,6 +96,7 @@ pub use cmd::extrude_reach;
 pub use cmd::find_command;
 pub use cmd::motion::AutomaticExplode;
 pub use cmd::normalize_command_id;
+pub use cmd::parameter_completions;
 pub use cmd::resolve_design_links;
 pub use cmd::scan_align::preview_align as preview_scan_align;
 pub use cmd::settings::MAX_PROFILE_NAME;

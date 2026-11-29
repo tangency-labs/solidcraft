@@ -147,9 +147,14 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
         assert!(p.get("overlap").is_none());
         assert!(p.get("texture").is_none());
         assert!(p.get("tack").is_none());
-        let supported = matches!(info.weld_type, crate::weld_panel::WeldType::Fillet | crate::weld_panel::WeldType::Butt);
+        let tack = info.weld_type == crate::weld_panel::WeldType::Tack;
+        let supported = tack || matches!(info.weld_type, crate::weld_panel::WeldType::Fillet | crate::weld_panel::WeldType::Butt);
         assert_eq!(!p["symbol"].is_null(), supported, "{typ}");
-        if supported {
+        if tack {
+            // ISO 2553 basic symbol: "tack" follows the process in the tail.
+            let tail = p["process"].as_str().map_or_else(|| "tack".to_owned(), |process| format!("{process}/tack"));
+            assert_eq!(p["symbol"]["tail"], tail.as_str());
+        } else if supported {
             assert_eq!(p["symbol"]["tail"], p["process"]);
         }
         if typ == "butt" {

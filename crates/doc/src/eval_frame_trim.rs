@@ -169,7 +169,7 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, boo
                 sketch: None,
                 region: None,
                 caps: [None, Some(role(format!("face:{cap}")))],
-                cap_synonyms: [None, None],
+                cap_synonyms: Default::default(),
                 thin: None,
             };
             let tool = roles.tool(tool, None).rebuilt(feature);

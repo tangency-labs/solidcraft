@@ -278,3 +278,26 @@ fn a_grown_tool_stands_off_by_the_gap() {
     let coped = coped_tool(&square_to(a, b), &box_tube(), 0.0, 400.0, &[cut], 2.0).unwrap();
     assert!(rel(volume(&coped), (44.0 * 44.0 - (4.0 - PI) * 64.0) * 302.0) < MEASURED, "{}", volume(&coped));
 }
+
+/// A 150 × 75 channel, its web 6 and flanges 9 thick, its root radius `root`.
+fn channel(root: f64) -> Vec<Region2> {
+    section(serde_json::json!({"kind": "channel", "height": 150, "width": 75, "web": 6, "flange": 9, "root_radius": root}))
+}
+
+#[test]
+fn a_gap_wider_than_a_channels_root_radius_grows_it_as_if_its_inside_corners_were_sharp() {
+    // Grown by 10, a root fillet of radius 5 would turn inside out. Once the gap reaches the radius, the fillet's fill
+    // lies at least the gap from where the grown sides meet, so the grown tool is the sharp-cornered channel's grown.
+    let (a, b) = (Vec3::new(300.0, -200.0, 0.0), Vec3::new(300.0, 200.0, 0.0));
+    let tool = |root: f64, gap: f64| fit_tool(&square_to(a, b), &channel(root), 0.0, 400.0, &[], gap).unwrap();
+    let (plain, rounded, sharp) = (tool(5.0, 0.0), tool(5.0, 10.0), tool(0.0, 10.0));
+    let (p, g) = (plain.body.exact_bounds().unwrap(), rounded.body.exact_bounds().unwrap());
+    for (lo, hi, glo, ghi) in [(p.min.x, p.max.x, g.min.x, g.max.x), (p.min.z, p.max.z, g.min.z, g.max.z)] {
+        assert!((glo - (lo - 10.0)).abs() < 1e-9 && (ghi - (hi + 10.0)).abs() < 1e-9, "{p:?} grown {g:?}");
+    }
+    assert!(rel(volume(&rounded), volume(&sharp)) < MEASURED, "{} against {}", volume(&rounded), volume(&sharp));
+    // Worked out: the sharp channel grown by 10 is a 95 × 170 rectangle (its outside corners mitred) less the slot
+    // between the flanges, 69 deep (75 less the web 6, the open side moved out as far as the web face) and 112 wide
+    // (150 less two flanges of 9, less the gap on each side): 16150 − 7728 = 8422 mm² over 400.
+    assert!(rel(volume(&rounded), 8422.0 * 400.0) < MEASURED, "{}", volume(&rounded));
+}
