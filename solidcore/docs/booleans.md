@@ -179,7 +179,8 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
 `p1::classify_point_editing_disabled`, which is `BrepQuery::point_3d_classify` (`query/brep.rs`):
 - the boundary solve runs first: a point on a vertex, edge or face of the other body classifies to
   that entity, which is no region, and the next edge is tried (#6472). A face set none of whose edge
-  points finds a region gets no class and is kept, as upstream;
+  points finds a region gets no class, as upstream: a face of A then stays in the result, a face
+  of B is not copied (`make_other_faces` copies the kept ones);
 - a body with one region answers without a ray;
 - otherwise a ray is fired along +x, then −x, then ±y, then ±z, until one finds a region
   (`CLASSIFY_RAYS`). `bp2::ray_fire_with_bbox_and_solver` (`topology/brep/p2.rs`) solves the ray
