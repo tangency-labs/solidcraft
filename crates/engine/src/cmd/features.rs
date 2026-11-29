@@ -5551,12 +5551,16 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         None
     };
     // On a face, in the air or inside: decided on the exact faces, never the display mesh, whose
-    // reach grows with the part (a start 6 mm over a 2 m plate would count as on its top).
+    // reach grows with the part (a start 6 mm over a 2 m plate would count as on its top), and on
+    // the placed bodies where the position is in the world: a moved component's body is not where
+    // its definition puts it, and another component's body can be there instead.
     let off_face = !from_position
         && points.is_none()
         && match unbound_world {
             Some(world) => super::face::bodies_on_boundary(&*s.world_state()?, world).is_empty(),
-            None => !solidcraft_doc::on_a_face_exactly(&s.model.state(), position),
+            // A pick on a placed body reaches here in that body's frame; where it was picked is
+            // the world point. A point not picked on a face is in the active component's frame.
+            None => !solidcraft_doc::on_a_face_exactly(&*s.world_state()?, crate::frames::picked_world(position, 0).unwrap_or_else(world_position)),
         };
     let position_in_component = from_position || (points.is_none() && picked.is_none() && (off_face || unbound_world.is_some()));
     let no_face = || {

@@ -12580,8 +12580,14 @@ const ENTRY_COS: f64 = 1e-6;
 /// Why a start inside a body stays where it was put.
 const START_INSIDE: &str = "the hole's start is inside the body, not on a face: it starts where it was placed";
 
-/// How far from a face's boundary a point still counts as on the edge, in mm.
+/// How far from a face's boundary a point still counts as on the edge, in mm: a fixed band, not
+/// scaled by the body, used only to say how an axis that does not enter the body meets it.
 const HOLE_EDGE_BAND: f64 = 1e-4;
+
+/// How far past a point where the axis meets the body without entering it the axis is looked at
+/// again (to name the edge or face it runs on, or to find where it meets the body next), in mm:
+/// ten edge bands, fixed, never scaled by the body.
+const PAST_CONTACT: f64 = 10.0 * HOLE_EDGE_BAND;
 
 /// What [`hole_free_start`] decides.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12610,15 +12616,22 @@ impl FreeStart {
     }
 }
 
+/// [`hole_free_start`] among the bodies named in `scope` (all with none named). Every decision is
+/// the exact B-rep's: the start's class (solidcore's point classification at the body's
+/// tolerance), the first place the axis meets each body (its exact ray fire, which also meets a
+/// sphere's pole or a cone's apex, where no face normal is), and whether the axis enters the
+/// material there: inside a face by the face's outward normal; on an edge, at a corner or where
+/// no normal is, by the class of the point a fixed [`PAST_CONTACT`] further along the axis,
+/// whatever the size of the body (a thin sheet entered at its edge is entered on a long sheet
+/// too).
 fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeStart {
-    let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let Some(unit) = crate::unit_direction(dir) else { return FreeStart::On };
     let mut inside = false;
     let mut best: Option<Vec3> = None;
     let (mut edge, mut grazed) = (None, false);
     for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
         let Ok(bounds) = b.body.exact_bounds() else { continue };
-        if !line_meets_box(p, dir, &bounds.inflated(size * 8e-6)) {
+        if !line_meets_box(p, dir, &bounds.inflated(b.body.record().tolerance.max(HOLE_EDGE_BAND))) {
             continue;
         }
         match b.body.classify_point(p) {
@@ -12630,43 +12643,49 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
             Ok(kernel::PointClass::Outside) => {}
             Err(_) => continue,
         }
-        // The first place the axis enters the body by: a hit on an edge, or one the axis only
-        // touches (the far side of a tangent contact is still air), is not an entry.
         let mut from = p;
         for _ in 0..8 {
-            let Ok(Some(hit)) = b.body.fire_ray(from, dir) else { break };
-            let q = hit.point;
-            // On an edge: within the band of more than one of the body's exact faces. What the
-            // axis does past it, a little further along, says which: it enters the material there
-            // (an entry, as a pick on that point is), runs on along the edge, runs on along one of
-            // the faces (a touch), or leaves the body again (it met it at one point).
-            if faces_at(&b.body, q) > 1 {
-                let further = q + unit * (b.body.size() * 1e-3).max(10.0 * HOLE_EDGE_BAND);
+            let (q, normal) = match b.body.fire_ray(from, unit) {
+                Ok(Some(hit)) => (hit.point, Some(hit.normal)),
+                Ok(None) => break,
+                // No face normal where the ray meets the body (a sphere's pole, a cone's apex):
+                // the meeting itself, exactly.
+                Err(_) => match b.body.ray_meeting(from, unit) {
+                    Ok(Some((q, _))) => (q, None),
+                    _ => break,
+                },
+            };
+            let on_edge = faces_at(&b.body, q) > 1;
+            let further = q + unit * PAST_CONTACT;
+            // Inside one face the axis enters the material where the face's outward normal turns
+            // against it (a face it runs along or touches, a tangent contact, is no entry). On an
+            // edge or a corner, or where the face has no normal, it enters where the material
+            // holds the axis just past the meeting: solidcore classifies that point, a fixed
+            // [`PAST_CONTACT`] on, not a length scaled by the body.
+            let enters = match normal.filter(|_| !on_edge) {
+                Some(n) => solidcraft_kernel::affine::distance_along([0.0; 3], [n.x, n.y, n.z], [unit.x, unit.y, unit.z]) < -ENTRY_COS,
+                None => matches!(b.body.classify_point(further), Ok(kernel::PointClass::Inside)),
+            };
+            if enters {
+                if best.is_none_or(|bq| q.dist(p) < bq.dist(p)) {
+                    best = Some(q);
+                }
+                break;
+            }
+            // It meets the body at `q` without entering it. On an edge or a corner, what holds
+            // the axis just past it says how: an edge it runs along, a face it runs on (a touch),
+            // or nothing (it met the body at that one point).
+            if on_edge {
                 match faces_at(&b.body, further) {
-                    0 if matches!(b.body.classify_point(further), Ok(kernel::PointClass::Inside)) => {
-                        if best.is_none_or(|bq| q.dist(p) < bq.dist(p)) {
-                            best = Some(q);
-                        }
-                    }
                     0 => edge = Some(edge.unwrap_or(false)),
                     1 => grazed = true,
                     _ => edge = Some(true),
                 }
                 break;
             }
-            // Exact: the axis enters the material where the face's outward normal turns against
-            // it. A face the axis runs along or touches (a tangent contact) is not an entry.
-            if solidcraft_kernel::affine::distance_along([0.0; 3], [hit.normal.x, hit.normal.y, hit.normal.z], [unit.x, unit.y, unit.z]) < -ENTRY_COS
-            {
-                if best.is_none_or(|bq| q.dist(p) < bq.dist(p)) {
-                    best = Some(q);
-                }
-                break;
-            }
+            // On one face, a touch: the far side of it is still air, so look on past it.
             grazed = true;
-            // Past the contact, scaled by this body (a thin sheet is no thicker for a large
-            // body elsewhere in the model).
-            from = q + dir * (b.body.size() * 1e-5);
+            from = further;
         }
     }
     if inside {
@@ -12690,12 +12709,16 @@ fn faces_at(body: &Body, q: Vec3) -> usize {
 }
 
 /// Whether `p` lies on a face of a body, for a hole placed there, decided on the bodies' exact
-/// faces (no display mesh): on a planar face within the body's modelling tolerance, on a curved
-/// face within the display sag a pick on its facets can have (the body's chord tolerance, and
-/// never more than the face's own radius of curvature, the furthest a chord can lie from it), or
-/// in the plane of a planar face inside the outline of its exact edges (over an opening in it,
-/// the mouth of a bore a counterbore is centred on). Neither the sag nor anything else is scaled
-/// by the size of the part: a point 6 mm over the top of a 2 m plate is off it, as over a 40 mm one.
+/// faces (no display mesh):
+/// - on the boundary, by solidcore's point classification at the body's own tolerance;
+/// - in the air, only in the plane of a planar face (within that tolerance) inside the face's
+///   outer boundary, over an opening in it (the mouth of a bore a counterbore is centred on) but
+///   not past its edge (the notch of an L-shaped face), as solidcore classifies it against the
+///   face's outer trim loop; nowhere else, at any distance or body size: a start in the air is
+///   in the air;
+/// - inside the material, within the display chord of a curved face (the body's chord
+///   tolerance, never more than the face's own radius): a pick on that face's display facets,
+///   whose chords lie inside the material of a convex face, starts on the face's exact surface.
 pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
     if !p.is_finite() {
         return false;
@@ -12709,68 +12732,24 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
         if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(sag + tol).contains(p)) {
             return false;
         }
-        if matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary)) {
-            return true;
-        }
-        let near = b.body.faces_within(p, sag).unwrap_or_default();
-        let on_curved = near.iter().any(|&(face, d)| match kernel::face_surface(&b.body, face) {
-            Some(kernel::FaceSurface::Plane { .. }) => d <= tol,
-            Some(kernel::FaceSurface::Cylinder { radius, .. } | kernel::FaceSurface::Sphere { radius, .. }) => d <= radius.min(sag),
-            Some(kernel::FaceSurface::Torus { major, minor, .. }) => d <= (major + minor).min(sag),
-            // The radius of curvature at the face's nearest point: its radius round the axis
-            // (its slant distance from the apex times the sine of the half-angle) over the cosine
-            // of the half-angle, at the exact foot solidcore finds on the face.
-            Some(kernel::FaceSurface::Cone { apex, half_angle, .. }) => {
-                let Ok(Some(foot)) = b.body.point_lies_on_face(face, p, d + tol) else { return d <= tol };
-                let round = (foot - apex).len() * half_angle.sin().abs();
-                d <= (round / half_angle.cos().abs().max(1e-9)).min(sag)
+        match b.body.classify_point(p) {
+            Ok(kernel::PointClass::OnBoundary) => true,
+            Ok(kernel::PointClass::Outside) => (0..b.body.face_count()).any(|face| {
+                b.body.planar_face(face).is_some_and(|plane| plane.height(p).abs() <= tol)
+                    && matches!(b.body.point_within_face_outline(face, p, tol), Ok(Some(_)))
+            }),
+            Ok(kernel::PointClass::Inside) => {
+                b.body.faces_within(p, sag).unwrap_or_default().iter().any(|&(face, d)| match kernel::face_surface(&b.body, face) {
+                    Some(kernel::FaceSurface::Plane { .. }) => false,
+                    Some(kernel::FaceSurface::Cylinder { radius, .. } | kernel::FaceSurface::Sphere { radius, .. }) => d <= radius,
+                    Some(kernel::FaceSurface::Torus { minor, .. }) => d <= minor,
+                    Some(kernel::FaceSurface::Cone { .. }) => true,
+                    None => b.body.planar_face(face).is_none(),
+                })
             }
-            None if b.body.planar_face(face).is_some() => d <= tol,
-            None => d <= sag,
-        });
-        on_curved || in_a_planar_face_outline(&b.body, p, tol)
-    })
-}
-
-/// Whether `p` lies in the plane of a planar face of `body` (within `tol`) and inside the hull of
-/// that face's exact edges, so over its openings too but not past its edge.
-fn in_a_planar_face_outline(body: &Body, p: Vec3, tol: f64) -> bool {
-    (0..body.face_count()).any(|face| {
-        let Some(plane) = body.planar_face(face) else { return false };
-        if plane.height(p).abs() > tol {
-            return false;
+            Err(_) => false,
         }
-        let flat = |q: Vec3| {
-            let local = plane.to_local(q);
-            (local.x, local.y)
-        };
-        let mut corners: Vec<(f64, f64)> = body.face_edge_polylines(face).into_iter().flatten().map(flat).collect();
-        corners.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        corners.dedup();
-        inside_hull(&corners, flat(p))
     })
-}
-
-/// Whether `q` is inside (or on) the convex hull of `sorted` points (sorted by x, then y).
-fn inside_hull(sorted: &[(f64, f64)], q: (f64, f64)) -> bool {
-    let cross = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0);
-    let chain = |points: &mut dyn Iterator<Item = &(f64, f64)>| {
-        let mut h: Vec<(f64, f64)> = Vec::new();
-        for &pt in points {
-            while let [.., a, b] = *h.as_slice() {
-                if cross(a, b, pt) > 0.0 {
-                    break;
-                }
-                h.pop();
-            }
-            h.push(pt);
-        }
-        h.pop();
-        h
-    };
-    let mut hull = chain(&mut sorted.iter());
-    hull.extend(chain(&mut sorted.iter().rev()));
-    hull.len() >= 3 && hull.iter().zip(hull.iter().cycle().skip(1)).all(|(&a, &b)| cross(a, b, q) >= -1e-9)
 }
 
 /// The surface start and whether it was moved to a face ahead of the given point. A correction

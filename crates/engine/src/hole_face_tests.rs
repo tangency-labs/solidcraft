@@ -2459,3 +2459,137 @@ fn countersunk_hole_on_plane_tangent_to_cylinder_with_flip_succeeds_across_toler
         }
     }
 }
+
+/// A start 1.5 mm in the air beside a cylinder's side is in the air whatever the cylinder's size:
+/// beside one of radius 10 and one of radius 1000 alike, the start moves the 1.5 mm along the
+/// radial axis (-1, 0, 0) to the side, and the bore of radius 2, 3 deep from there, ends on the
+/// plane x = r - 3. Beside the radius-10 one its volume is the integral over its disc of the
+/// side's height over that plane, 2 sqrt(4 - y^2) (sqrt(r^2 - y^2) - (r - 3)) over y in -2..2
+/// (y = 2 sin t). Grown by 4.5 mm, the side covers the start, which stays 3 mm inside and says
+/// so: the hole was placed in the air.
+#[test]
+fn a_start_in_the_air_beside_a_large_cylinder_moves_to_it_like_beside_a_small_one() {
+    for r in [10.0_f64, 1000.0] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "r", "expression": format!("{r} mm")}));
+        run(&mut s, "solid.cylinder", json!({"radius": "r", "height": 2.0 * r, "body_name": "C"}));
+        let before = volume(&mut s);
+        let reply = run(&mut s, "solid.hole", json!({"position": [r + 1.5, 0, r], "direction": [-1, 0, 0], "depth": 3, "diameter": 4, "name": "H"}));
+        let note = reply["note"].as_str().unwrap_or_default();
+        assert!(note.contains("Start moved 1.5 mm") && note.contains("first face"), "r={r}: {reply}");
+        if r < 100.0 {
+            let n = 20_000;
+            let step = std::f64::consts::PI / n as f64;
+            let expected: f64 = (0..n)
+                .map(|i| {
+                    let t = -std::f64::consts::FRAC_PI_2 + (i as f64 + 0.5) * step;
+                    let y = 2.0 * t.sin();
+                    2.0 * 2.0 * t.cos() * ((r * r - y * y).sqrt() - (r - 3.0)) * 2.0 * t.cos() * step
+                })
+                .sum();
+            let removed = before - volume(&mut s);
+            assert!((removed - expected).abs() < 1e-3, "r={r}: removed {removed} mm^3, expected {expected}");
+        }
+        assert!(!solid_at(&s, r - 2.99, 0.0, r) && solid_at(&s, r - 3.01, 0.0, r), "r={r}: the bore ends at x = r - 3");
+        change(&mut s, "r", &format!("{} mm", r + 4.5));
+        assert!(said(&s, "H").contains("the hole's start is inside the body"), "r={r}: {}", said(&s, "H"));
+    }
+}
+
+/// An axis entering a 0.1 mm sheet at its top edge enters it there however long the sheet is:
+/// down (-1, 0, -1) from 9.5 mm out and 9.5 mm over the edge x = len, z = t, the start moves the
+/// 9.5 sqrt(2) = 13.435029 mm to the edge, on a sheet 40, 400 and (0.5 mm thick) 2000 long. On the
+/// axis 0.03 mm past the edge, inside the sheet, the hole has taken the material.
+#[test]
+fn an_axis_entering_a_thin_sheet_at_an_edge_moves_to_it_on_a_long_sheet_too() {
+    for (len, t, depth) in [(40.0_f64, 0.1_f64, 0.06), (400.0, 0.1, 0.06), (2000.0, 0.5, 0.3)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": t, "corner": [0, 0, 0], "body_name": "S"}));
+        let reply = s.execute(
+            "solid.hole",
+            &json!({"position": [len + 9.5, 20, t + 9.5], "direction": [-1, 0, -1], "depth": depth, "diameter": 4, "name": "H"}),
+        );
+        let note = reply.as_ref().map(|r| r["note"].as_str().unwrap_or_default().to_owned()).map_err(|e| e.to_string());
+        assert!(note.as_ref().is_ok_and(|n| n.contains("Start moved 13.435029 mm")), "len={len}: {note:?}");
+        assert_eq!(said(&s, "H"), "", "len={len}");
+        let past = 0.03 / 2.0_f64.sqrt();
+        assert!(!solid_at(&s, len - past, 20.0, t - past), "len={len}: the hole cuts the sheet past the edge");
+    }
+}
+
+/// A start over a sphere's pole, on the axis through it: the axis enters the sphere straight on at
+/// the pole (0, 0, 20), as 1e-9 mm off it. From z = 25 the start moves 5 mm, from z = 20.5 0.5 mm.
+/// The radius-1 bore, 2 deep from the pole, removes the cap over z = 18 within radius 1: the
+/// integral of 2 pi rho (sqrt(400 - rho^2) - 18) over rho in 0..1,
+/// 2 pi / 3 (8000 - 399^1.5) - 18 pi = 6.2439 mm^3.
+#[test]
+fn an_axis_through_a_spheres_pole_moves_to_the_pole() {
+    let expected = 2.0 * pi() / 3.0 * (8000.0 - 399.0_f64.powf(1.5)) - 18.0 * pi();
+    for (x, z, moved) in [(0.0, 25.0, "Start moved 5 mm"), (0.0, 20.5, "Start moved 0.5 mm"), (1e-9, 25.0, "Start moved 5 mm")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "S"}));
+        let before = volume(&mut s);
+        let reply = s.execute("solid.hole", &json!({"position": [x, 0, z], "direction": [0, 0, -1], "depth": 2, "diameter": 2, "name": "H"}));
+        let note = reply.as_ref().map(|r| r["note"].as_str().unwrap_or_default().to_owned()).map_err(|e| e.to_string());
+        assert!(note.as_ref().is_ok_and(|n| n.contains(moved)), "({x}, {z}): {note:?}");
+        let removed = before - volume(&mut s);
+        assert!((removed - expected).abs() < 1e-3, "({x}, {z}): removed {removed} mm^3, expected {expected}");
+    }
+}
+
+/// A start in the plane of an L-shaped top face, in its notch: the face's outline does not hold it
+/// (the hull of its corners does), so it is on no face. Without a direction it is refused; down
+/// the axis through the notch meets no face, so it is refused too. Over the mouth of a through
+/// bore (radius 2, pi 4 10 = 125.66 mm^3) in the same face a start still counts as on the face,
+/// and a wider hole there cuts.
+#[test]
+fn a_start_in_the_notch_of_an_l_shaped_face_is_not_on_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "L"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [20, 20, -5], "operation": "cut"}));
+    let v0 = volume(&mut s);
+    exactly(v0, 40.0 * 40.0 * 10.0 - 20.0 * 20.0 * 10.0);
+    for p in [json!({"position": [30, 30, 10], "diameter": 4}), json!({"position": [30, 30, 10], "direction": [0, 0, -1], "depth": 3, "diameter": 4})]
+    {
+        let e = s.execute("solid.hole", &p).map(|r| r.to_string()).map_err(|e| e.to_string());
+        assert!(e.as_ref().is_err_and(|e| e.contains("is not on a face of a body")), "{p}: {e:?}");
+    }
+    exactly(volume(&mut s), v0);
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": 4}));
+    let v1 = volume(&mut s);
+    exactly(v0 - v1, pi() * 4.0 * 10.0);
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": 8, "depth": 2}));
+    assert!(volume(&mut s) < v1, "the wider hole cuts round the bore");
+}
+
+/// Whether a start is on a face is decided where the bodies are placed, not where their
+/// component's definition puts them. Part's 40 x 40 x 10 Plate, moved 100 mm along x: with the
+/// design active, (20, 20, 10), where the Plate's top would be unmoved, is in the air, so a hole
+/// there is refused and nothing is cut, and (120, 20, 10) on the moved top drills pi 2^2 3. With
+/// Part active and a 20 mm Tall block of the design at the origin, (120, 20, 20) is 10 mm over the
+/// moved Plate, in the air: it is refused, though in Part's frame it is (20, 20, 20), the top of
+/// the Tall block in the design's.
+#[test]
+fn a_start_is_on_a_face_where_a_moved_components_body_is_placed() {
+    for tall in [false, true] {
+        let mut s = Session::default();
+        if tall {
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Tall"}));
+        }
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+        if !tall {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let v0 = volume(&mut s);
+        let air = if tall { json!([120, 20, 20]) } else { json!([20, 20, 10]) };
+        let e = s.execute("solid.hole", &json!({"position": air, "diameter": 4, "depth": 3})).map(|r| r.to_string()).map_err(|e| e.to_string());
+        assert!(e.as_ref().is_err_and(|e| e.contains("is not on a face of a body")), "tall={tall}: {e:?}");
+        exactly(volume(&mut s), v0);
+        if !tall {
+            run(&mut s, "solid.hole", json!({"position": [120, 20, 10], "diameter": 4, "depth": 3}));
+            exactly(v0 - volume(&mut s), pi() * 4.0 * 3.0);
+        }
+    }
+}

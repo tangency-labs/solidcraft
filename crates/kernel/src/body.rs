@@ -2607,6 +2607,25 @@ impl Body {
         Ok(point_class(class))
     }
 
+    /// The point of face `face_index` nearest `point`, when `point` lies within `tolerance` of the
+    /// face's surface inside its outer boundary or on it, else `None`: [`Self::point_lies_on_face`]
+    /// against the face's outer trim loop alone ([`solidcore_ops::Body::point_within_face_outline`]),
+    /// so over an opening in the face (the mouth of a bore) but not past its edge, decided exactly,
+    /// no mesh. `None` too for a mesh body, an index out of range, a point or tolerance that is not
+    /// usable; `Err` for the kernel's failure.
+    pub fn point_within_face_outline(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        match body.point_within_face_outline(order, face_index, [point.x, point.y, point.z], tolerance) {
+            Ok(found) => Ok(found.map(|p| Vec3::new(p[0], p[1], p[2]))),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("point within face outline: {e}"))),
+        }
+    }
+
     /// The point of face `face_index` nearest `point`, when `point` lies on that face itself
     /// within `tolerance`, else `None`: solidcore decides it exactly on the face's surface and
     /// trim ([`solidcore_ops::Body::point_on_face`]), no mesh. `None` too for a mesh body, an
@@ -3087,6 +3106,26 @@ impl Body {
             .min_by(|(_, a), (_, b)| a.dot(d).total_cmp(&b.dot(d)));
         let (face, normal) = best.ok_or_else(|| KernelError::Failed("ray: no outward normal of the face it meets".into()))?;
         Ok(Some(RayPick { face, edge, vertex, point, normal, depth: hit.distance }))
+    }
+
+    /// Where the ray from `origin` along `dir` first meets the body and how far along it, decided
+    /// exactly as [`Self::fire_ray`] decides it (solidcore's ray fire at the body's own
+    /// tolerance, no mesh; a mesh body's triangles are its exact shape), without the face normal
+    /// there: so a ray through a point where a face has no normal (a sphere's pole, a cone's apex)
+    /// still meets the body. `None` where it meets nothing in front of its origin.
+    pub fn ray_meeting(&self, origin: Vec3, dir: Vec3) -> Result<Option<(Vec3, f64)>> {
+        let (o, d) = ([origin.x, origin.y, origin.z], [dir.x, dir.y, dir.z]);
+        let unit = solidcore_ops::unit_direction(d)
+            .filter(|_| o.iter().all(|x| x.is_finite()))
+            .ok_or_else(|| KernelError::Invalid(format!("ray: the origin {origin} and direction {dir} must be finite, the direction not zero")))?;
+        let at = |t: f64| solidcore_ops::point_along_line(o, unit, t).map(|p| (Vec3::new(p[0], p[1], p[2]), t));
+        if let Some(m) = &self.mesh {
+            return Ok(crate::meshbody::mesh_ray(m, origin, Vec3::new(unit[0], unit[1], unit[2])).and_then(|(t, _)| at(t)));
+        }
+        let form = self.ops_body_result("ray", || KernelError::Failed("ray: the body has no solidcore form".into()))?;
+        let (ops, order) = &*form;
+        let hit = ops.fire_ray(order, o, unit).map_err(|e| KernelError::Failed(format!("ray: {e}")))?;
+        Ok(hit.and_then(|h| at(h.distance)))
     }
 
     /// B-rep faces (a mesh body is one face; [`crate::measure`] counts its triangles).

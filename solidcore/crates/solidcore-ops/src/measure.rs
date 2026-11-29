@@ -2110,6 +2110,33 @@ impl Body {
         })?
     }
 
+    /// The point of record face `face`'s surface nearest `p`, when `p` lies within `tolerance` of
+    /// that surface inside the face's outer boundary or on it, else `None`: [`Body::point_on_face`]
+    /// against the outer trim loop alone (`query::face::p1::point_within_face_outline`), so a point
+    /// over an opening in the face (the mouth of a bore) passes and one past the face's edge does
+    /// not.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces, a coordinate that is not finite or a
+    /// tolerance that is not finite and positive; the kernel's error.
+    pub fn point_within_face_outline(
+        &self,
+        order: &Order,
+        face: usize,
+        p: [f64; 3],
+        tolerance: f64,
+    ) -> Result<Option<[f64; 3]>> {
+        let f = order::face(order, face)?;
+        let p = point(p)?;
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return Err(Error::Argument);
+        }
+        with_body("point_within_face_outline", self, |k, b| {
+            face_p1::point_within_face_outline(k, b, f, p, tolerance)
+                .map(|n| Ok(n.map(|n| [n.x, n.y, n.z])))
+        })?
+    }
+
     /// The area of record face `face` and the centroid of that area
     /// (`SmApiFaceComputeCentroid`, one integration of the area and its first moments) at
     /// `relative_accuracy`, as the kernel's contract takes it (ops passes it on as given).

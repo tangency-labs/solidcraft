@@ -1382,18 +1382,44 @@ pub fn point_on_face(
     point: Point3,
     tolerance: f64,
 ) -> Result<Option<Point3>> {
+    point_on_face_within(k, b, f, point, tolerance, Point3dClassifyOptions::default())
+}
+
+/// (not upstream) [`point_on_face`] against face `f`'s outer loop alone: the point of its
+/// surface nearest `point`, when `point` lies within `tolerance` of the surface inside the face's
+/// outer boundary (over an opening its inner loops cut, too) or on that boundary, else `None`.
+/// The point is dropped onto the surface and classified against the outer trim loop only
+/// ([`Point3dClassifyOptions::tgt_loops_only`] with no loops named), so a point past the face's
+/// edge (in the notch of an L-shaped face, say) does not pass.
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_at`].
+pub fn point_within_face_outline(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Point3>> {
+    let opts = Point3dClassifyOptions {
+        tgt_loops_only: true,
+        ..Point3dClassifyOptions::default()
+    };
+    point_on_face_within(k, b, f, point, tolerance, opts)
+}
+
+/// [`point_on_face`] with the classification's loop options `opts`.
+fn point_on_face_within(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+    opts: Point3dClassifyOptions<'_>,
+) -> Result<Option<Point3>> {
     let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
-    let Some(uv) = point_3d_classify_at(
-        k,
-        b,
-        f,
-        point,
-        tolerance,
-        true,
-        &mut pc,
-        Point3dClassifyOptions::default(),
-    )?
-    else {
+    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
         return Ok(None);
     };
     if !matches!(
