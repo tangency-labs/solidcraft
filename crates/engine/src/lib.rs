@@ -18,6 +18,8 @@ pub mod control_auth;
 pub mod control_pending;
 pub mod cosmetic_threads;
 pub mod crash;
+#[cfg(not(target_arch = "wasm32"))]
+mod crash_symbols;
 pub mod drawing_balloon_paper;
 pub mod drawing_dimension_paper;
 pub mod drawing_note_paper;
