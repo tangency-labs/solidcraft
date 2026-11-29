@@ -85,6 +85,45 @@ fn strict_keeps_todays_errors() {
     }
 }
 
+/// The published schema takes a `strength` where the handler does (#24168 review): on a body's
+/// edges with g1 or g2, as a number or an expression, or null anywhere; a strength without g1 or
+/// g2, or on sketch curves or a point, does not conform, as the handler refuses it.
+#[test]
+fn the_schema_takes_a_strength_only_on_edges_with_g1_or_g2() {
+    let schema = input_schema_for::<BoundaryParams>();
+    let schema = schema.as_value();
+    let edge = |extra: Value| {
+        let mut o = json!({"body": "Sheet", "edges": [[5.0, 0.0, 0.0]]});
+        if let (Some(o), Some(extra)) = (o.as_object_mut(), extra.as_object()) {
+            o.extend(extra.clone());
+        }
+        o
+    };
+    let takes = |item: Value| conforms(schema, schema, &json!({"u": [item, "l1"]}));
+    for good in [
+        edge(json!({"continuity": "g1", "strength": 0.5})),
+        edge(json!({"continuity": "G2", "strength": "k - 0.5"})),
+        edge(json!({"continuity": "g1"})),
+        edge(json!({"continuity": "g0"})),
+        edge(json!({"strength": null})),
+        edge(json!({})),
+        json!({"curves": ["l1"], "strength": null}),
+        json!({"curves": ["l1"]}),
+        json!({"point": [0, 0, 0]}),
+    ] {
+        assert!(takes(good.clone()), "{good}");
+    }
+    for bad in [
+        edge(json!({"strength": 0.5})),
+        edge(json!({"continuity": "g0", "strength": 0.5})),
+        edge(json!({"continuity": null, "strength": "k"})),
+        json!({"curves": ["l1"], "strength": 0.5}),
+        json!({"point": [0, 0, 0], "strength": 2}),
+    ] {
+        assert!(!takes(bad.clone()), "{bad}");
+    }
+}
+
 /// #11083: both forms reply with `FeatureResult`, in Warn without warnings for good calls and
 /// with them for a misspelt key: a patch between two sides of the square with every loop key,
 /// and the square as a network.
