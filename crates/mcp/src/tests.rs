@@ -510,6 +510,34 @@ fn version_uses_the_backend_found_during_automatic_discovery() {
     assert_eq!(seen.lock().unwrap().1, ["ui.help"]);
 }
 
+/// #24255: a bridged auto-mode server whose app stopped listening asks again where the app is
+/// (`current.port`) and calls it there, instead of failing until the server restarts; while the
+/// app reports no other port, the call fails as before.
+#[test]
+fn an_auto_bridge_follows_the_app_to_its_new_port() {
+    use crate::Backend;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}));
+    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
+    let port = Rc::new(Cell::new(Some(gone)));
+    let discover = port.clone();
+    let token = Some("0123456789abcdef0123456789abcdef");
+    let mut auto = crate::Auto::new(Headless::default(), Box::new(move || discover.get()), token);
+    let error = auto.call("ui.help", json!({})).unwrap_err();
+    assert!(error.starts_with(crate::backend::NOT_RUNNING) && error.contains(&gone.to_string()), "{error}");
+    assert!(auto.has_ui(), "bridged to the app's first port");
+    // The app restarts on another port and says so in current.port: the same call reaches it.
+    port.set(Some(moved));
+    assert_eq!(auto.call("ui.help", json!({})).unwrap()["version"], "0.52.0");
+    assert_eq!(seen.lock().unwrap().1, ["ui.help"], "sent once, to the new port");
+    assert!(auto.describe().contains(&moved.to_string()), "{}", auto.describe());
+}
+
 #[test]
 fn version_is_refused_in_batches_including_execute_wrappers() {
     for step in [json!({"command": "version"}), json!({"command": "execute", "params": {"command": "version"}})] {
