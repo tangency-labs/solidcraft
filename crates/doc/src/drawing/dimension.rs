@@ -79,7 +79,7 @@ use solidcraft_geom::prelude::*;
 use super::coverage::{edge_makers, face_maker};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
-use crate::construct::{MAX_VERTEX_EDGES, as_circle, as_line, point_tolerance, shared_ends};
+use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::length_number;
 use crate::format::MAX_REAL;
 use solidcraft_kernel::{FaceSurface, PointClass, edge_circle, face_surface};
@@ -2031,6 +2031,38 @@ fn one_arc(segs: &[Seg2]) -> Option<(f64, [Vec2; 4])> {
 }
 
 /// The centre of the one circle every one of `pieces` lies on: `None` if they aren't on one circle.
+/// A polyline that is straight: its line. Fitted to a drawing view's projected polyline, which
+/// has no edge curve.
+fn as_line(pts: &[Vec3]) -> Option<(Vec3, Vec3)> {
+    let (a, b) = (*pts.first()?, *pts.last()?);
+    let d = (b - a).normalized()?;
+    let len = (b - a).len();
+    pts.iter().all(|p| p.dist_to_segment(a, b) <= len * 1e-6 + 1e-9).then_some((a, d))
+}
+
+/// A polyline on a circle: (centre, unit normal, radius). Fitted to a drawing view's projected
+/// polyline, which has no edge curve.
+fn as_circle(pts: &[Vec3]) -> Option<(Vec3, Vec3, f64)> {
+    let n = pts.len();
+    if n < 4 {
+        return None;
+    }
+    let (a, b, c) = (*pts.first()?, *pts.get(n / 3)?, *pts.get(2 * n / 3)?);
+    let (ab, ac) = (b - a, c - a);
+    let nrm = ab.cross(ac);
+    let l2 = nrm.len2();
+    if l2 < 1e-24 {
+        return None;
+    }
+    // Circumcentre of abc.
+    let centre = a + (nrm.cross(ab) * ac.len2() + ac.cross(nrm) * ab.len2()) * (1.0 / (2.0 * l2));
+    let r = (a - centre).len();
+    let unit = nrm.normalized()?;
+    pts.iter()
+        .all(|p| ((*p - centre).len() - r).abs() <= r * 1e-3 + 1e-6 && (*p - centre).dot(unit).abs() <= r * 1e-3 + 1e-6)
+        .then_some((centre, unit, r))
+}
+
 /// The circle is read from all their points together ([`as_circle`], four at least), since a short
 /// arc's three points are too few to read one from alone, and every point lies on it, in its plane.
 /// Two points could be a chord, so a piece needs three.
