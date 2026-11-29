@@ -36,6 +36,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ),
         ("frame_member_turn", json!({"type":"frame_member_turn","member":{"feature":7,"line":"l1"},"angle":"turn.angle"})),
         (
+            "form",
+            json!({"type":"form","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "cage":{"points":[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],"faces":[[0,1,2,3]]},
+                "parameters":{"kind":"face","dimensions":[10,10,10],"segments":[1,1,1]}},"tolerance":"form.tolerance","targets":["B"]}),
+        ),
+        (
             "dogbone",
             json!({"type": "dogbone", "edges": [o], "faces": [o], "diameter": "dogbone.diameter", "style": "minimal", "gap": "dogbone.gap",
                 "max_angle": "dogbone.max_angle", "along": [0, 0, 1]}),
@@ -163,6 +170,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("split_face", json!({"type": "split_face", "faces": [o], "plane": plane("split_face")})),
         ("scale", json!({"type": "scale", "bodies": ["B"], "factor": "scale.factor", "factors": ["scale.x", "scale.y", "scale.z"]})),
         ("offset_face", json!({"type": "offset_face", "faces": [o], "distance": "offset_face.distance"})),
+        (
+            "transform_face",
+            json!({"type": "transform_face", "face": o, "body": "B", "translate": ["tx", "ty", "tz"],
+                "rotate_axis": [0, 0, 1], "origin": ["ox", "oy", "oz"], "angle": "turn"}),
+        ),
         ("delete_face", json!({"type": "delete_face", "faces": [o]})),
         ("bounding_solid", json!({"type": "bounding_solid", "bodies": ["B"], "margin": "bounding.margin"})),
         ("pipe", json!({"type": "pipe", "path_sketch": 1, "path": ["l1"], "diameter": "pipe.diameter", "wall": "pipe.wall"})),
@@ -288,6 +300,15 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "surface_midsurface",
             json!({"type": "surface_midsurface", "faces": [o, o], "max_thickness": "smid.max_thickness", "min_thickness": "smid.min_thickness",
                 "suppress_holes_below": "smid.suppress_holes_below"}),
+        ),
+        (
+            "surface_fillet",
+            json!({"type": "surface_fillet", "a": {"body": "B", "point": o}, "b": {"body": "B", "point": o}, "radius": "sfil.radius"}),
+        ),
+        (
+            "surface_chamfer",
+            json!({"type": "surface_chamfer", "a": {"body": "B", "point": o}, "b": {"body": "B", "point": o}, "distance": "schm.distance",
+                "distance2": "schm.distance2", "angle": "schm.angle"}),
         ),
         // The Class-A surface family (surface.blend/boundary/match/fair).
         (
@@ -427,7 +448,9 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "rest" => json!({"along": [0.6, 0.8, 0.0]}),
         "align" => json!({"from_normal": [0.0, 0.0, 1.0], "to_normal": [1.0, 0.0, 0.0]}),
         "scale" => json!({"origin": p(8.0)}),
+        "transform_face" => json!({"origin": p(8.0)}),
         "move" => json!({"rotate_axis": [0.0, 1.0, 0.0]}),
+        "split_face" => json!({"wires": ["w1"], "direction": [0.0, 0.6, 0.8]}),
         "unstitch" | "reverse_normal" => json!({"faces": [p(10.0)]}),
         _ => json!({}),
     };

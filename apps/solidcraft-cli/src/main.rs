@@ -21,8 +21,9 @@
 //! solidcraft-cli oracle <case-dir>...                         replay recipes and compare with expected.json
 //! solidcraft-cli kernel-cases [--json] [--dumps=DIR] [--validation=MODE] <case-dir>... the kernel regression rig (tests/kernel-cases)
 //! solidcraft-cli mcp [--headless] [--in design|script] [--connect HOST:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]
-//!                    [--param-check off|warn|strict] [--compact] [--structured]
-//!                                                             MCP server on stdio (docs/mcp.md)
+//!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools]
+//!                    [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]
+//!                                                             MCP server on stdio or local loopback Streamable HTTP (docs/mcp.md)
 //! solidcraft-cli mcp setup [--dry-run] [--client NAME] [--live] (alias: mcp install) add it to OpenCode, Claude Desktop, Claude Code, Cursor
 //! solidcraft-cli plugin check <folder|plugin.zip> [--json]    what Install and a call would refuse, with fixes
 //! solidcraft-cli plugin test <folder|plugin.zip> [--json] [--out DIR] [--require-cases]  run the plugin's tests/*.json on the real host
@@ -106,7 +107,7 @@ const USAGE_KERNEL_CASES: &str = "  solidcraft-cli kernel-cases <case-dir>... [-
 const USAGE_FUZZ: &str =
     "  solidcraft-cli fuzz [--from N] [--count N] [--jobs J] [--timeout S] [--steps N] [--minimise] [--out DIR] [--report FILE]\n";
 /// `mcp`'s lines in the usage.
-const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured]\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
+const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so multiple local clients share one warm session; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, skill_reference and pending; every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
 /// The plugin operations' lines in the usage. The macro holds one text for each operation, so
 /// `plugin --help` prints both and an operation's own `--help` prints its own lines alone
 /// (#19237): what the operation does, its arguments and its exit codes.
@@ -604,7 +605,27 @@ fn print_file_warnings(path: &str, reply: &Value) {
 /// Run `script`, read from `path`, on `s`. At the warn level each step's `param_warnings` go to
 /// stderr as the step completes, even when a later step fails (stdout stays the caller's).
 fn run_script_warning(s: &mut Session, path: &str, script: &Value) -> Result<Vec<Value>, String> {
-    s.run_script_each(script, &mut |step, r| print_param_warnings(path, step, r)).map_err(|e| e.to_string())
+    run_script_noting(s, path, script, &mut Vec::new())
+}
+
+/// [`run_script_warning`], also keeping in `lost` what each `component.update_links` step
+/// warned about (a feature that newly fails after the update, as `<feature>: <error>`).
+fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec<String>) -> Result<Vec<Value>, String> {
+    s.run_script_each(script, &mut |step, r| {
+        print_param_warnings(path, step, r);
+        note_lost_references(r, lost);
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// The warnings of a `component.update_links` result that updated something, added to `lost`.
+/// Such a result says which timeline features the update left failing, each as
+/// `<feature>: <error>`; any other result adds nothing.
+fn note_lost_references(r: &Value, lost: &mut Vec<String>) {
+    let updated = r.get("updated").and_then(Value::as_array).is_some_and(|u| !u.is_empty());
+    if updated && r.get("unchanged").is_some_and(Value::is_array) {
+        lost.extend(r.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+    }
 }
 
 /// Step `step`'s `param_warnings` and plugin warnings on stderr, one per line, named after the script at `path`.
@@ -758,6 +779,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let script = path.is_some_and(|p| p == "-" || is_script(p));
     let profile = script && args.iter().any(|a| a == "--profile" || a == "--profile-out");
     let timings = profile || args.iter().any(|a| a == "--timings");
+    let mut lost = Vec::new();
     let (mut s, results) = if want_results || timings {
         // Collect every command's result or time (scripts only), then process requested files too.
         let (mut s, for_script) = match base {
@@ -779,8 +801,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let script = path.ok_or(needs)?;
         let mut v = script_of(read_script_json(script)?)?;
         override_script("run", &mut v, &for_script, base.is_some())?;
-        let run =
-            s.run_script_kept(&v, timings.then_some(profile), &mut |step, r| print_param_warnings(script, step, r)).map_err(|e| e.to_string())?;
+        let run = s
+            .run_script_kept(&v, timings.then_some(profile), &mut |step, r| {
+                print_param_warnings(script, step, r);
+                note_lost_references(r, &mut lost);
+            })
+            .map_err(|e| e.to_string())?;
         let mut out = match run.timings {
             Some(mut t) => {
                 if want_results && let Some(o) = t.as_object_mut() {
@@ -802,15 +828,21 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
         (s, Some(out))
     } else {
-        (open_overriding(base, path, check, validation, "run", &overrides)?, None)
+        (open_overriding(base, path, check, validation, "run", &overrides, &mut lost)?, None)
     };
     // A feature that fails leaves the bodies as they were before it (a parameter change can
     // break a feature without failing the command that made it): writing them would hand out
     // the wrong part with success, so fail the run unless asked to write it anyway.
     // A feature only a newer SolidCraft can build isn't a broken design: saving the design keeps it
-    // and hands out no part. Exporting bodies without it would, so that still stops.
+    // and hands out no part. Exporting bodies without it would, so that still stops. Likewise a
+    // feature whose reference `component.update_links` just lost: the design keeps it, failed, so
+    // it can be reselected there (the update warned about it), while body files are not written.
+    let saves_only = flags(args, "--out").is_empty();
+    if !saves_only {
+        lost.clear();
+    }
     if !args.iter().any(|a| a == "--allow-errors") {
-        timeline_ok(&s, flags(args, "--out").is_empty(), "so nothing was written (--allow-errors writes the bodies anyway)")?;
+        timeline_ok(&s, saves_only, &lost, "so nothing was written (--allow-errors writes the bodies anyway)")?;
     }
     for out in flags(args, "--out") {
         let mut params = json!({"path": out});
@@ -841,6 +873,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         warn_if_open_elsewhere(p);
         let reply = s.execute("file.save_as", &json!({"path": p})).map_err(|e| e.to_string())?;
         print_file_warnings(p, &reply);
+    }
+    // The features the update left failing are saved failed: say so, unless asked to be quiet.
+    if saves_only && !args.iter().any(|a| a == "--quiet") && !args.iter().any(|a| a == "--allow-errors") {
+        for r in &s.model.results {
+            if let Some(e) = r.error.as_ref().filter(|e| lost.contains(&lost_text(&r.name, e))) {
+                solidcraft_engine::note!("warning: {}", lost_text(&r.name, e));
+            }
+        }
     }
     if let Some(results) = results {
         print_json(&results, json_out)?;
@@ -924,6 +964,7 @@ fn open_overriding(
     validation: solidcraft_engine::kernel::Validation,
     cmd: &str,
     overrides: &[(String, String)],
+    lost: &mut Vec<String>,
 ) -> Result<Session, String> {
     let load = |p: &str| load_with(p, check, validation);
     match (base, path) {
@@ -934,7 +975,7 @@ fn open_overriding(
             let rest = apply_known_overrides(cmd, &mut s, overrides)?;
             let mut script = script_of(read_script_json(p)?)?;
             override_script(cmd, &mut script, &rest, true)?;
-            run_script_warning(&mut s, p, &script)?;
+            run_script_noting(&mut s, p, &script, lost)?;
             Ok(s)
         }
         (Some(b), None) => {
@@ -950,7 +991,7 @@ fn open_overriding(
             let mut s = Session::default();
             s.param_check = check;
             s.set_validation(validation);
-            run_script_warning(&mut s, "-", &script)?;
+            run_script_noting(&mut s, "-", &script, lost)?;
             Ok(s)
         }
         (None, Some(p)) if !overrides.is_empty() && is_script(p) => {
@@ -959,7 +1000,7 @@ fn open_overriding(
             let mut s = Session::default();
             s.param_check = check;
             s.set_validation(validation);
-            run_script_warning(&mut s, p, &script)?;
+            run_script_noting(&mut s, p, &script, lost)?;
             Ok(s)
         }
         (None, Some(p)) => {
@@ -1138,16 +1179,24 @@ fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], po
     Ok(())
 }
 
+/// How `component.update_links` words a feature that fails after the update: `<feature>: <error>`.
+fn lost_text(name: &str, error: &str) -> String {
+    if error.starts_with(&format!("{name}: ")) { error.to_string() } else { format!("{name}: {error}") }
+}
+
 /// Every failing timeline feature, one per line, as an error that says `what_now` (what the
 /// command did about it); Ok when none fails. `run` and `eval` fail on this one rule (#11225).
 /// With `skip_newer_features`, a feature from a newer SolidCraft that this build can't rebuild
 /// doesn't count.
-fn timeline_ok(s: &Session, skip_newer_features: bool, what_now: &str) -> Result<(), String> {
+fn timeline_ok(s: &Session, skip_newer_features: bool, lost: &[String], what_now: &str) -> Result<(), String> {
     let newer = |id: u64| {
         skip_newer_features && s.doc.feature(id).is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::NewerFileFeature { .. }))
     };
+    // A feature `component.update_links` left failing, with the very error it warned about, is not
+    // skipped when the error has changed since: that failure is a different one.
+    let skipped = |r: &solidcraft_engine::doc::FeatureResult| newer(r.id) || r.error.as_ref().is_some_and(|e| lost.contains(&lost_text(&r.name, e)));
     let failed: Vec<String> =
-        s.model.results.iter().filter(|r| !newer(r.id)).filter_map(|r| r.error.as_ref().map(|e| format!("  {}: {e}", r.name))).collect();
+        s.model.results.iter().filter(|r| !skipped(r)).filter_map(|r| r.error.as_ref().map(|e| format!("  {}: {e}", r.name))).collect();
     if failed.is_empty() {
         return Ok(());
     }
@@ -1237,7 +1286,15 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     )?;
     let validation = validation_flag("eval", args)?;
     let overrides = param_overrides("eval", args)?;
-    let mut s = open_overriding(flag(args, "--in"), positional(args), solidcraft_engine::schema::ParamCheck::Off, validation, "eval", &overrides)?;
+    let mut s = open_overriding(
+        flag(args, "--in"),
+        positional(args),
+        solidcraft_engine::schema::ParamCheck::Off,
+        validation,
+        "eval",
+        &overrides,
+        &mut Vec::new(),
+    )?;
     let m = s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?;
     let d = s.execute("document.inspect", &json!({})).map_err(|e| e.to_string())?;
     let mut out = json!({
@@ -1261,7 +1318,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     // good one. `--allow-errors` keeps status 0 for a design inspected on purpose. A newer
     // file's features are reported under `newer_file`, not counted as failures.
     if !args.iter().any(|a| a == "--allow-errors") {
-        timeline_ok(&s, true, "so eval exits with status 1 (the report lists them; --allow-errors exits 0)")?;
+        timeline_ok(&s, true, &[], "so eval exits with status 1 (the report lists them; --allow-errors exits 0)")?;
     }
     Ok(())
 }
@@ -1370,6 +1427,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         solidcraft_engine::kernel::Validation::default(),
         "snapshot",
         &overrides,
+        &mut Vec::new(),
     )?;
     // How the bodies are drawn and where the model is cut, through the commands the app's
     // Appearance dialog and Section Analysis run (`preview`).
@@ -1520,20 +1578,94 @@ fn cmd_mcp_setup(args: &[String]) -> Result<(), String> {
     if ok { Ok(()) } else { Err("mcp setup: some clients could not be configured".into()) }
 }
 
-const MCP_VALUED_FLAGS: &[&str] = &["--in", "--connect", "--token", "--allow-path", "--param-check"];
-const MCP_SWITCH_FLAGS: &[&str] =
-    &["--headless", "--allow-any-path", "--require-allow-path", "--render-gpu", solidcraft_mcp::COMPACT_FLAG, solidcraft_mcp::STRUCTURED_FLAG];
+const MCP_HTTP_VALUED_FLAGS: &[&str] = &["--http", "--http-token-file", "--http-info-file"];
+const MCP_VALUED_FLAGS: &[&str] =
+    &["--in", "--connect", "--token", "--allow-path", "--param-check", "--http", "--http-token-file", "--http-info-file"];
+const MCP_SWITCH_FLAGS: &[&str] = &[
+    "--headless",
+    "--allow-any-path",
+    "--require-allow-path",
+    "--render-gpu",
+    solidcraft_mcp::COMPACT_FLAG,
+    solidcraft_mcp::STRUCTURED_FLAG,
+    solidcraft_mcp::ALL_TOOLS_FLAG,
+];
 
-/// MCP server on stdio: headless (optionally starting from a design or script) or bridged to
-/// a running app's control port. stdout carries only protocol messages. Files the agent's tool
-/// calls reach are confined to `solidcraft_mcp::agent_scope` unless `--allow-any-path` is given.
+struct McpHttpArgs {
+    addr: std::net::SocketAddr,
+    token: String,
+    token_source: solidcraft_mcp::http::TokenSource,
+    info_file: Option<std::path::PathBuf>,
+}
+
+fn single_value_flag<'a>(args: &'a [String], name: &str, hint: &str) -> Result<Option<&'a str>, String> {
+    let prefix = format!("{name}=");
+    let mut found = None;
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let value = if arg == name {
+            let v = args.get(i + 1).filter(|v| !v.starts_with("--")).ok_or_else(|| format!("mcp: {name} needs {hint}"))?;
+            i += 2;
+            Some(v.as_str())
+        } else if let Some(v) = arg.strip_prefix(&prefix) {
+            if v.is_empty() {
+                return Err(format!("mcp: {name} needs {hint}"));
+            }
+            i += 1;
+            Some(v)
+        } else {
+            i += 1;
+            None
+        };
+        if let Some(v) = value
+            && found.replace(v).is_some()
+        {
+            return Err(format!("mcp: {name} may be given only once"));
+        }
+    }
+    Ok(found)
+}
+
+fn parse_mcp_http_args(args: &[String]) -> Result<Option<McpHttpArgs>, String> {
+    let raw_addr = single_value_flag(args, "--http", "a loopback address such as 127.0.0.1:8765 or 127.0.0.1:0")?;
+    let token_file = single_value_flag(args, "--http-token-file", "a token file path")?.map(std::path::PathBuf::from);
+    let info_file = single_value_flag(args, "--http-info-file", "an info file path")?.map(std::path::PathBuf::from);
+    let Some(raw_addr) = raw_addr else {
+        if token_file.is_some() || info_file.is_some() {
+            return Err("mcp: --http-token-file and --http-info-file require --http".into());
+        }
+        return Ok(None);
+    };
+    let addr = solidcraft_mcp::http::parse_loopback_addr(raw_addr).map_err(|e| format!("mcp: {e}"))?;
+    let (token, token_source) = solidcraft_mcp::http::resolve_token_from_env(token_file.as_deref()).map_err(|e| format!("mcp: {e}"))?;
+    if token_source == solidcraft_mcp::http::TokenSource::Generated && info_file.is_none() {
+        return Err(format!(
+            "mcp: --http requires --http-info-file FILE when no bearer token is supplied (or pass --http-token-file FILE or {}); generated tokens are not printed to stderr",
+            solidcraft_mcp::http::TOKEN_ENV
+        ));
+    }
+    Ok(Some(McpHttpArgs { addr, token, token_source, info_file }))
+}
+
+/// MCP server on stdio or local loopback Streamable HTTP (`--http`): headless (optionally starting
+/// from a design or script) or bridged to a running app's control port. On stdio, stdout carries
+/// only protocol messages. Files the agent's tool calls reach are confined to
+/// `solidcraft_mcp::agent_scope` unless `--allow-any-path` is given.
 fn cmd_mcp(args: &[String]) -> Result<(), String> {
     if matches!(args.first().map(String::as_str), Some("setup" | "install")) {
         return cmd_mcp_setup(&args[1..]);
     }
-    // Before the option check, so a bare `--param-check` gets the words its own check uses.
+    // Before the option check, so a bare `--param-check` or `--http` gets the words its own check uses.
     let param_check = parse_param_check("mcp", args)?;
-    known_args("mcp", args, MCP_VALUED_FLAGS, MCP_SWITCH_FLAGS, false)?;
+    let http = parse_mcp_http_args(args)?;
+    let normalized_args: Vec<String> = args
+        .iter()
+        .flat_map(|arg| match arg.split_once('=') {
+            Some((k, v)) if MCP_HTTP_VALUED_FLAGS.contains(&k) => vec![k.to_string(), v.to_string()],
+            _ => vec![arg.clone()],
+        })
+        .collect();
+    known_args("mcp", &normalized_args, MCP_VALUED_FLAGS, MCP_SWITCH_FLAGS, false)?;
     let render_gpu = args.iter().any(|arg| arg == "--render-gpu");
     if render_gpu && flag(args, "--connect").is_some() {
         return Err("mcp: --render-gpu installs a headless image host; a connected application owns its own device".into());
@@ -1605,23 +1737,26 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                 if render_gpu {
                     solidcraft_engine::note!("solidcraft mcp: --render-gpu is ignored while bridged to the running app");
                 }
-                let remote = solidcraft_mcp::Remote::new(&format!("127.0.0.1:{port}"), flag(args, "--token")).with_param_check(param_check);
-                return serve_mcp(Box::new(remote), scope, options);
-            }
-            let mut headless = solidcraft_mcp::Headless::default();
-            headless.session.param_check = param_check;
-            if render_gpu {
-                headless.session.register_render_job_host(solidcraft_gpu::path::host().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-            }
-            if auto {
-                // The app may start after the agent: look for it again until there is work here.
-                Box::new(solidcraft_mcp::Auto::new(headless, Box::new(discover_app), flag(args, "--token")).with_render_gpu(render_gpu))
+                Box::new(solidcraft_mcp::Remote::new(&format!("127.0.0.1:{port}"), flag(args, "--token")).with_param_check(param_check))
             } else {
-                Box::new(headless)
+                let mut headless = solidcraft_mcp::Headless::default();
+                headless.session.param_check = param_check;
+                if render_gpu {
+                    headless.session.register_render_job_host(solidcraft_gpu::path::host().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                }
+                if auto {
+                    // The app may start after the agent: look for it again until there is work here.
+                    Box::new(solidcraft_mcp::Auto::new(headless, Box::new(discover_app), flag(args, "--token")).with_render_gpu(render_gpu))
+                } else {
+                    Box::new(headless)
+                }
             }
         }
     };
-    serve_mcp(backend, scope, options)
+    match http {
+        Some(http) => serve_mcp_http(backend, scope, options, http),
+        None => serve_mcp(backend, scope, options),
+    }
 }
 
 fn serve_mcp(
@@ -1633,6 +1768,43 @@ fn serve_mcp(
     let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
     solidcraft_mcp::Server::new(backend).with_path_scope(scope).with_options(options).serve(stdin, stdout).map_err(|e| e.to_string())
+}
+
+fn serve_mcp_http(
+    backend: Box<dyn solidcraft_mcp::Backend>,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    options: solidcraft_mcp::Options,
+    http: McpHttpArgs,
+) -> Result<(), String> {
+    let listener = solidcraft_mcp::http::bind_loopback(http.addr).map_err(|e| format!("mcp: {e}"))?;
+    let local_addr = listener.local_addr().map_err(|e| format!("mcp: {e}"))?;
+    let url = solidcraft_mcp::http::endpoint_url(local_addr);
+    let _info_guard = match &http.info_file {
+        Some(path) => Some(
+            solidcraft_mcp::http::write_info_file(path, &url, &http.token, std::process::id())
+                .map_err(|e| format!("mcp: {}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
+    solidcraft_engine::note!("solidcraft mcp: listening on {url} (loopback only, Bearer auth required)");
+    match &http.token_source {
+        solidcraft_mcp::http::TokenSource::File(path) => {
+            solidcraft_engine::note!("solidcraft mcp: bearer token loaded from {}", path.display());
+        }
+        solidcraft_mcp::http::TokenSource::Env => {
+            solidcraft_engine::note!("solidcraft mcp: bearer token loaded from {}", solidcraft_mcp::http::TOKEN_ENV);
+        }
+        solidcraft_mcp::http::TokenSource::Generated => {}
+    }
+    if let Some(path) = &http.info_file {
+        solidcraft_engine::note!("solidcraft mcp: connection info written to {}", path.display());
+    }
+    let config = solidcraft_mcp::http::HttpConfig::new(http.token);
+    solidcraft_mcp::Server::new(backend)
+        .with_path_scope(scope)
+        .with_options(options)
+        .serve_http_listener(listener, config)
+        .map_err(|e| format!("mcp: {e}"))
 }
 
 /// The port of the running desktop app: the one its discovery file names, if something listens
@@ -1944,6 +2116,14 @@ mod tests {
             "strict",
             "--render-gpu",
             "--compact",
+            "--structured",
+            "--all-tools",
+            "--http",
+            "127.0.0.1:0",
+            "--http-token-file",
+            "mcp.token",
+            "--http-info-file",
+            "mcp-info.json",
         ]);
         assert!(known_args("mcp", &valid, MCP_VALUED_FLAGS, MCP_SWITCH_FLAGS, false).is_ok());
 

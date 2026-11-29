@@ -40,7 +40,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use solidcore::blend::band_room::law_fits_band;
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
 use solidcore::blend::blend_corner::rollover::{
     chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain, seams_back,
@@ -175,10 +174,6 @@ pub fn delete_fillet_chain(
 
 /// The largest size, setback or radius the operations take.
 pub const MAX_SIZE: f64 = 1e6;
-
-/// The stations, less one, at which [`fillet_variable`] has the kernel check a law against
-/// its band's room.
-const LAW_STATIONS: usize = 32;
 
 /// The most control radii a radius law takes.
 pub const MAX_LAW_RADII: usize = 100;
@@ -666,10 +661,39 @@ fn blend_failure(
         // a failure the kernel states in words says what the session noted of the step too
         Err(e) => (session_failure(s, &e).unwrap_or_else(|| status(e)), None),
     };
+    let error = narrowed(s, error);
     (
         crate::session::noted_as(kind, operation, class, error),
         edge,
     )
+}
+
+/// Not upstream (#16404): a failure that gives no other reason (an unsupported corner or step,
+/// a step of the executive failing, a bare status) where the corners step found a face beside a blended edge closing to a point
+/// is that face: no blend of any size fits there. A refusal that names its own reason (a blend
+/// too large, no room, a setback too short, or the picked chain's Mixed corner) keeps it.
+fn narrowed(s: &FilletSession<'_>, error: Error) -> Error {
+    // The picked chain's zero-width cusp (#22151) takes precedence over a face
+    // narrowing noted at another endpoint (#16404). Keep its reason and location;
+    // generic unsupported corners (including the hole-rim chamfer) still use the
+    // face diagnosis below. The corner check has already run in create_corners.
+    if matches!(&error, Error::CornerUnsupported { .. })
+        && s.error_info().comment == solidcore::blend::blend_corner::mixed::MIXED_ROUNDS_NOT_BUILT
+    {
+        return error;
+    }
+    match (s.narrowing_vertex(), &error) {
+        (
+            Some(p),
+            Error::Status(..)
+            | Error::BlendFailed { .. }
+            | Error::Unsupported(..)
+            | Error::CornerUnsupported { .. },
+        ) => Error::FaceClosesToPoint {
+            at: Some([p.x, p.y, p.z]),
+        },
+        _ => error,
+    }
 }
 
 /// The refusal of a swept turn the corners step noted at its vertex (the blend corner's
@@ -1640,6 +1664,40 @@ fn roll_over(
             lead_sizes.push(size);
         }
     }
+    // A cusp's end face split along a line through the cusp, its two pieces on one surface (a
+    // boss joined onto a plate leaves its cone in two halves; #23441), gives the corner a
+    // fourth edge, where the first pass leaves the convex round's end in an extra piece and
+    // the second pass's corner beside it does not compute. The pieces are one face: the splits
+    // at the cusps are taken out first (only an edge between two pieces of one surface comes
+    // out), so each cusp is the corner of three edges. A ledge's corner is left as it is.
+    let vertex_order = b.vertex_list().to_vec();
+    let fresh_vertices = fresh.vertex_list().to_vec();
+    let mut splits = Vec::new();
+    for r in roll_overs.iter().filter(|r| r.kind == RollOverKind::Cusp) {
+        let at = vertex_order.iter().position(|&v| v == r.vertex);
+        if let Some(&v) = at.and_then(|i| fresh_vertices.get(i)) {
+            for e in vertex::edges(&fresh, v, None)? {
+                if !again.contains(&e) && !splits.contains(&e) {
+                    splits.push(e);
+                }
+            }
+        }
+    }
+    if !splits.is_empty() {
+        let keep: Vec<EdgeId> = fresh
+            .edge_list()
+            .iter()
+            .copied()
+            .filter(|e| !splits.contains(e))
+            .collect();
+        solidcore::topology::brep::p5::remove_splits_of_one_sweep(
+            k,
+            &mut fresh,
+            Some(&keep),
+            Some(&fresh_vertices),
+        )?;
+        fresh.refresh_cached_topology();
+    }
     let first = match pass_or_refuse(
         k,
         &mut fresh,
@@ -2385,8 +2443,14 @@ fn blend_on_body(
         }
     }
     // constant rounds between planes, built in closed form ([`exact_round`]); anything it does
-    // not cover, or a result that does not finish, goes to the fillet sessions as before
-    if kind == Blend::Round && turn == Turn::Mitre && back.is_empty() && corners == Corners::Filled
+    // not cover, or a result that does not finish, goes to the fillet sessions as before.
+    // `exact_round::endings` only covers valence-3 vertices with 1 or 3 rounded edges (never a
+    // 2-round sharp-side-edge turn where `Turn::Auto` differs from `Turn::Mitre`), so `Turn::Auto`
+    // is semantically identical here.
+    if kind == Blend::Round
+        && matches!(turn, Turn::Mitre | Turn::Auto)
+        && back.is_empty()
+        && corners == Corners::Filled
     {
         if let Some((rounded, made)) = exact_round::round_on(k, b, &picked, each)? {
             if let Ok((r, _)) = finish_under(k, rounded, expect, contract)? {
@@ -4030,10 +4094,8 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// [`Error::Argument`] for a law that is no clamped B-spline of degree 1 to 3 from 0 to 1 with
 /// 2 to [`MAX_LAW_RADII`] radii each in [0, [`MAX_SIZE`]], an index past its list, or a
 /// `start` that is not a vertex of the edge; [`Error::Unsupported`] for a law whose radius is
-/// zero inside the edge; [`Error::RoomRunsOut`] on a straight edge between planes for a law larger
-/// than its band's room at a station (the kernel's `law_fits_band`); [`Error::NoRoom`] for a
-/// law whose balls fold over one another; the refusals of [`blend`]; those of the result
-/// contract ([`Contract::Closed`]).
+/// zero inside the edge; [`Error::NoRoom`] for a law whose balls fold over one another; the
+/// refusals of [`blend`]; those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable(
     body: &Body,
     edge: usize,
@@ -4064,7 +4126,6 @@ pub fn fillet_variable_with(
         None,
         edge,
         VariableStart::Vertex(start),
-        BandCheck::First,
         degree,
         knots,
         radii,
@@ -4125,7 +4186,6 @@ pub fn fillet_variable_ordered_with(
         Some(order),
         edge,
         VariableStart::Point(start),
-        BandCheck::First,
         degree,
         knots,
         radii,
@@ -4135,15 +4195,11 @@ pub fn fillet_variable_ordered_with(
 
 /// [`fillet_variable`] with the law running from the end of the edge's curve nearest `start`,
 /// as [`fillet_variable_ordered`] measures it (a tie starts at the interval's first end);
-/// `edge` indexes the body's native edge list. It does not first refuse a law larger than its
-/// band's room ([`Error::RoomRunsOut`]): a round wider than a face is built over that face's
-/// far edge where the kernel builds it across the cliff there, and refused by the kernel's own
-/// tests where it does not.
+/// `edge` indexes the body's native edge list.
 ///
 /// # Errors
-/// Those of [`fillet_variable`] but [`Error::RoomRunsOut`]; [`Error::Argument`] for a start
-/// point that is not finite or an edge without a curve; the kernel's refusal of endpoint
-/// evaluation or distance.
+/// Those of [`fillet_variable`]; [`Error::Argument`] for a start point that is not finite or
+/// an edge without a curve; the kernel's refusal of endpoint evaluation or distance.
 pub fn fillet_variable_from(
     body: &Body,
     edge: usize,
@@ -4174,7 +4230,6 @@ pub fn fillet_variable_from_with(
         None,
         edge,
         VariableStart::Point(start),
-        BandCheck::Never,
         degree,
         knots,
         radii,
@@ -4188,8 +4243,7 @@ pub fn fillet_variable_from_with(
 /// its interval in the joined-curve parameterization gives, scaled by endpoint-speed ratios
 /// so speed agrees at joints (the kernel's `FilletLaw::chain_of_radii`), so the
 /// radius agrees where two edges meet and the rounds run on into each other as a constant
-/// round's do. One edge is [`fillet_variable_from`]'s round. Like it, a law is not first
-/// checked against its band's room.
+/// round's do. One edge is [`fillet_variable_from`]'s round.
 ///
 /// # Errors
 /// [`Error::Argument`] for a law as [`fillet_variable`] refuses it, no edges, an index past
@@ -4263,14 +4317,6 @@ pub fn fillet_variable_chain_from(
     })?
 }
 
-/// Whether a variable round's law is checked against its band's room (the kernel's
-/// `law_fits_band`) before it is built.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BandCheck {
-    First,
-    Never,
-}
-
 #[derive(Clone, Copy)]
 enum VariableStart {
     Vertex(usize),
@@ -4282,7 +4328,6 @@ fn fillet_variable_impl(
     order: Option<&crate::Order>,
     edge: usize,
     start: VariableStart,
-    room: BandCheck,
     degree: usize,
     knots: &[f64],
     radii: &[f64],
@@ -4328,24 +4373,10 @@ fn fillet_variable_impl(
                 point_distance(hi, point)?.value < point_distance(lo, point)?.value
             }
         };
+        // a law wider than its band's room is no refusal of its own: the round overflows
+        // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
+        // checks refuse what does not build (§3.3 to §3.5)
         let law = FilletLaw::of_radii(degree, knots, radii, reversed)?;
-        // the band's room along a straight edge between planes, at evenly spaced stations
-        #[allow(
-            clippy::float_arithmetic,
-            reason = "the stations' parameters ops chooses, not a geometric quantity (docs/layers.md)"
-        )]
-        let stations: Vec<f64> = (0..=LAW_STATIONS)
-            .map(|i| i as f64 / LAW_STATIONS as f64)
-            .collect();
-        if room == BandCheck::First {
-            match law_fits_band(k, b, e, &stations, &law) {
-                Ok(()) => {}
-                Err(e @ SolidError::RoundRefused { .. }) => {
-                    return Ok(Err(room::refusal(b, e, reversed)))
-                }
-                Err(e) => return Err(e),
-            }
-        }
         let expect = Expect::under(k, b, Proof::default(), contract)?;
         let (r0, r1) = (
             radii.first().copied().unwrap_or(0.0),
