@@ -62,13 +62,13 @@
 //! the tilt's tangent). A ball only for two sheets: in a stack every faying face has its own nugget,
 //! which no look draws.
 
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_record::brep::Curve as RecordCurve;
 use solidcraft_kernel::api::FaceHit;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, KernelError, affine};
+use solidcraft_kernel::{Body, KernelError, Members, affine, segment_closest};
 
 /// Why a spot is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -492,7 +492,7 @@ impl Layout {
 
     /// Every length the spot builds with: its pieces' radii, heights, widths and depths.
     fn lengths(&self) -> Vec<f64> {
-        let mut out = vec![self.t_u, self.t_l, self.thinnest];
+        let mut out = vec![self.t_l, self.thinnest];
         if let Some([core, band, edge]) = self.zones {
             out.extend([core, band - core, edge]);
             if edge > band {
@@ -517,10 +517,15 @@ impl Layout {
 /// with its own, misleading reason).
 fn check_sizes(spot: &SpotWeld, layout: &Layout, tol: f64) -> Result<()> {
     let lengths = layout.lengths();
-    let largest = lengths.iter().fold(0.0_f64, |m, &l| m.max(l));
+    let largest = lengths.iter().fold(layout.t_u.abs(), |m, &l| m.max(l));
     let reach = spot.at.iter().fold(0.0_f64, |m, &c| m.max(c.abs())) + largest;
-    if lengths.iter().any(|l| !l.is_finite()) || reach > profiles::MAX_COORD {
+    if !layout.t_u.is_finite() || lengths.iter().any(|l| !l.is_finite()) || reach > profiles::MAX_COORD {
         return bad("a spot diameter or sheet so large that the spot passes the model's size limit");
+    }
+    // the last sheet's outer face is a coordinate (every gap and overlap in it), not a length: it
+    // must lie past the first faying face, or the fit's overlaps put it inside the first sheet
+    if layout.t_u < tol {
+        return bad("a spot fit whose overlaps put the last sheet's outer face inside the first sheet");
     }
     if let Some((_, [upper, lower])) = layout.pin {
         let between = (layout.t_u - upper.unwrap_or(0.0)) - (-layout.t_l + lower.unwrap_or(0.0));
@@ -808,6 +813,13 @@ fn site_of(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diamet
         }
         notices.push(notice);
     }
+    // the last sheet's outer face must lie past the first sheet's far face (both kernel distances
+    // along the line): an overlap past it leaves no stack to build on
+    if let (Some((_, _, first)), Some((sheet, _, top))) = (crossed.first(), crossed.last())
+        && top.distance - first.distance < tol
+    {
+        return Err(SpotRefusal::SheetsOverlap { sheet: *sheet });
+    }
 
     // every face crossed flat (square, or tilted with a notice), and the footprint inside it
     let mut upper = None;
@@ -823,9 +835,7 @@ fn site_of(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diamet
                 if strict {
                     return Err(SpotRefusal::FaceNotSquare { sheet, face: hit.face });
                 }
-                // arithmetic on the kernel's two unit normals: the angle between their lines
-                let cos = n.iter().zip(normal).map(|(a, b)| a * b).sum::<f64>().abs().min(1.0);
-                notices.push(SpotNotice::Tilted { sheet, face: hit.face, angle: cos.acos() });
+                notices.push(SpotNotice::Tilted { sheet, face: hit.face, angle: tilt(normal, n)? });
                 if last == Some((sheet, hit.face)) {
                     upper = Some((hit.point, n));
                 }
@@ -834,7 +844,14 @@ fn site_of(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diamet
             if edges.is_empty() {
                 continue;
             }
-            let Some(c) = b.closest_to_point(&[], &edges, hit.point)? else {
+            // from the spot's line (a segment of it through the sheet, past the sheet's box both
+            // ways), not from where it crosses the face: on a tilted face the two differ
+            let bb = b.exact_bounds()?;
+            let reach = (bb.max.x - bb.min.x) + (bb.max.y - bb.min.y) + (bb.max.z - bb.min.z) + diameter;
+            let p = hit.point;
+            let from = [p[0] - reach * normal[0], p[1] - reach * normal[1], p[2] - reach * normal[2]];
+            let to = [p[0] + reach * normal[0], p[1] + reach * normal[1], p[2] + reach * normal[2]];
+            let Some(c) = segment_closest(v3(from), v3(to), b, Members::Edges(&edges))? else {
                 return Err(SpotRefusal::EdgeNotMeasured { sheet, face: hit.face });
             };
             if tightest.is_none_or(|(room, ..)| c.distance < room) {
@@ -857,6 +874,16 @@ fn site_of(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diamet
             .collect(),
     };
     Ok(SpotFound { site, fit: SpotFit { gaps, upper }, notices })
+}
+
+/// The angle between the lines of the unit vectors `a` and `b` (`0` to a quarter turn), from the
+/// kernel: `b`'s turn from `a` about the axis square to both (`a` and its square in their plane,
+/// that one turned a quarter about `a`), folded to the line's.
+fn tilt(a: [f64; 3], b: [f64; 3]) -> Result<f64> {
+    let [x, y] = affine::orthonormal_axes(a, b)?;
+    let axis = affine::apply_point(&affine::rotation([0.0; 3], x, FRAC_PI_2)?, y);
+    let turn = affine::signed_unit_angle(axis, x, b)?;
+    Ok(turn.min(PI - turn))
 }
 
 /// The outward unit normal of flat record face `face` of sheet `sheet`.
