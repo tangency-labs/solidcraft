@@ -20,7 +20,7 @@ use solidcraft_geom::Vec3Geom as _;
 
 use super::check::{located, whole};
 use super::config::RowRef;
-use super::types::{not_blank_pattern, present};
+use super::types::{Direction3, not_blank_pattern, present};
 use crate::cmd::LinkState;
 use crate::params;
 use crate::schema::component::{ExprMatrixParam, MatrixTolerance, MoveAngle};
@@ -165,7 +165,7 @@ pub struct Translation(pub Vec3);
 
 impl<'de> Deserialize<'de> for Translation {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec3(&Value::deserialize(d)?)
+        params::move3(&Value::deserialize(d)?)
             .filter(|t| t.is_finite() && t.len() < 1e9)
             .map(Translation)
             .ok_or_else(|| D::Error::custom(whole("`translate` must be [x, y, z] in mm")))
@@ -222,8 +222,8 @@ pub struct InsertDesignKeys {
     pub translate: Option<Translation>,
     /// The axis to turn about. Default: [0, 0, 1]. Not with `matrix` or `to_matrix`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point3")]
-    pub axis: Option<Point3>,
+    #[schemars(with = "Direction3")]
+    pub axis: Option<Direction3>,
     /// The turn about `axis`: radians (a number) or an angle expression such as "90 deg". Default: 0.
     /// Not with `matrix` or `to_matrix`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]

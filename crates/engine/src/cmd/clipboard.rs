@@ -9,7 +9,7 @@ use solidcraft_doc::construct::GeoRef;
 use solidcraft_doc::{AxisRef, FeatureKind, PlaneRef};
 
 use super::CommandSpec;
-use crate::params::{bad, name_or_id_values, vec3};
+use crate::params::{bad, move3, name_or_id_values};
 use crate::schema::timeline_clipboard::{CopyParams, CopyResult, PasteError, PasteParams, PasteResult, Pasted};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -139,7 +139,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "nothing copied (timeline.copy first)"));
     }
     let translate = match p.get("translate") {
-        Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z]"))?),
+        Some(v) => Some(move3(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y, z]"))?),
         None => None,
     };
     // A body transfer records which component bodies moved to, but the copies go into the

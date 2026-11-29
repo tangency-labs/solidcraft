@@ -1330,7 +1330,7 @@ fn map_local_with_input(
                     // through untouched so the command keeps its persistent reference.
                     // Coil takes a bare direction in vector, expression, or letter form (#21098).
                     // Use its parser to distinguish a direction from a saved axis reference.
-                    if vec3(v).is_some() || (id == "solid.coil" && crate::cmd::axis_dir_form(v).is_ok()) {
+                    if crate::params::direction3(v).is_some() || (id == "solid.coil" && crate::cmd::axis_dir_form(v).is_ok()) {
                         m.dir(v)
                     } else if id == "solid.coil" && crate::cmd::axis_expr_form(v).is_ok() {
                         let frame = m.first.unwrap_or(m.f.active);

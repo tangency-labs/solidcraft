@@ -15,7 +15,7 @@ use solidcraft_doc::{Document, ModelState};
 use solidcraft_geom::Aabb3;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, str_, unique_reference, vec3};
+use crate::params::{bad, bool_, direction3, num, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ContactStop, CouplingResult, CreateJointParams, DeleteJointParams,
     DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, FloatingChain, GearParams, HeldValue, InspectJointParams,
@@ -669,7 +669,7 @@ pub(crate) fn in_first_placement(s: &Session, v: &Value, path: &[u64], cmd: &str
         }
     };
     let dir = |v: &mut Value| {
-        if let Some(d) = vec3(v) {
+        if let Some(d) = direction3(v) {
             let d = solidcraft_doc::apply_vector(&to_first, d);
             *v = json!([d.x, d.y, d.z]);
         }
@@ -1194,10 +1194,10 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             }
         }
         "point" => {
-            let z = v.get("z").and_then(vec3).map(local_dir);
+            let z = v.get("z").and_then(direction3).map(local_dir);
             let x = match v.get("x") {
                 None | Some(Value::Null) => None,
-                Some(x) => Some(vec3(x).map(local_dir).ok_or_else(|| bad(cmd, "a point origin's `x` is a direction [x, y, z]"))?),
+                Some(x) => Some(direction3(x).map(local_dir).ok_or_else(|| bad(cmd, "a point origin's `x` is a direction [x, y, z]"))?),
             };
             // An x along z (or no direction at all) would leave the frame's turn to chance.
             if let Some(x) = x
@@ -1209,8 +1209,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
         }
         _ => {
             let f = v.get("frame").cloned().unwrap_or_default();
-            let z = f.get("z").and_then(vec3).ok_or_else(|| bad(cmd, "`frame` needs a z axis"))?;
-            Snap::Frame { origin: local(world), z: local_dir(z), x: f.get("x").and_then(vec3).map(local_dir) }
+            let z = f.get("z").and_then(direction3).ok_or_else(|| bad(cmd, "`frame` needs a z axis"))?;
+            Snap::Frame { origin: local(world), z: local_dir(z), x: f.get("x").and_then(direction3).map(local_dir) }
         }
     };
     let o = JointOrigin::new(occurrence, snap);
@@ -1273,9 +1273,10 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
 fn given_z(v: &Value, local_dir: &dyn Fn(Vec3) -> Vec3, cmd: &str) -> Result<Option<Vec3>> {
     match v.get("z") {
         None | Some(Value::Null) => Ok(None),
-        Some(z) => {
-            vec3(z).filter(|z| z.is_finite() && z.len() > 1e-9).map(|z| Some(local_dir(z))).ok_or_else(|| bad(cmd, "`z` is a direction [x, y, z]"))
-        }
+        Some(z) => direction3(z)
+            .filter(|z| z.is_finite() && z.len() > 1e-9)
+            .map(|z| Some(local_dir(z)))
+            .ok_or_else(|| bad(cmd, "`z` is a direction [x, y, z]")),
     }
 }
 
@@ -1389,7 +1390,7 @@ fn x_param(s: &Session, v: &Value, component: u64, inv: &solidcraft_doc::Mat, cm
             None => Err(wrong()),
         },
         Some(d) => {
-            let d = vec3(d).filter(|d| d.is_finite() && d.len() > 1e-9).ok_or_else(wrong)?;
+            let d = direction3(d).filter(|d| d.is_finite() && d.len() > 1e-9).ok_or_else(wrong)?;
             Ok(Some(XRef::Dir(solidcraft_doc::apply_vector(inv, d))))
         }
     }

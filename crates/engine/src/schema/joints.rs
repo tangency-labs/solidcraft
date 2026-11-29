@@ -2592,7 +2592,7 @@ fn face_name(v: &Value) -> bool {
 
 /// `x`, as `x_param` reads it: `null` is left out; a direction, a face's name or `{face}`.
 fn origin_x(m: &Map<String, Value>) -> Result<(), String> {
-    let direction = |v: &Value| params::vec3(v).filter(|d| d.is_finite() && d.len() > 1e-9).map(|_| ()).ok_or_else(|| ORIGIN_X.to_string());
+    let direction = |v: &Value| params::direction3(v).filter(|d| d.is_finite() && d.len() > 1e-9).map(|_| ()).ok_or_else(|| ORIGIN_X.to_string());
     match m.get("x") {
         None | Some(Value::Null) => Ok(()),
         Some(v) if face_name(v) => Ok(()),
@@ -2615,7 +2615,7 @@ fn origin_z(m: &Map<String, Value>) -> Result<bool, String> {
     match m.get("z") {
         None | Some(Value::Null) => Ok(false),
         Some(z) => {
-            params::vec3(z).filter(|z| z.is_finite() && z.len() > 1e-9).map(|_| true).ok_or_else(|| "`z` is a direction [x, y, z]".to_string())
+            params::direction3(z).filter(|z| z.is_finite() && z.len() > 1e-9).map(|_| true).ok_or_else(|| "`z` is a direction [x, y, z]".to_string())
         }
     }
 }
@@ -2755,7 +2755,7 @@ impl MakeJointOriginParams {
             }
             _ => {
                 let frame = m.get("frame");
-                frame.and_then(|f| f.get("z")).and_then(params::vec3).ok_or("`frame` needs a z axis")?;
+                frame.and_then(|f| f.get("z")).and_then(params::direction3).ok_or("`frame` needs a z axis")?;
                 origin_point(frame.and_then(|f| f.get("x")), "`frame`'s x must be a direction [x, y, z]")?;
                 origin_end(m, false)
             }
