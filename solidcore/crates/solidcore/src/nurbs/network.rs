@@ -362,6 +362,14 @@ pub enum NetworkSurfaceRefusal {
     CurvatureBothWays,
     /// Two conditioned curves, one of each direction, that meet where their faces have no
     /// common tangent plane: no surface is tangent to both faces there.
+    ///
+    /// Faces closer than the 1° of [`NetworkSurfaceRefusal::LeavesFace`] share one here. Each
+    /// curve at such a corner is then a crossing curve that leans out of the other's face by
+    /// at most the angle between the faces, and is fitted as any such curve is, with that
+    /// face's tangent as its end derivative: an angle that fit cannot take is refused as
+    /// [`NetworkSurfaceRefusal::LeansOffFace`]. A corner that builds is off each face by at
+    /// most the angle between them, at the corner, and tangent to it beyond the end span of
+    /// the curve's fit.
     CreasedCorner {
         /// The u-curve.
         u: CurveId,
@@ -4702,6 +4710,17 @@ mod tests {
     /// first u-curve against the plane z = 0, the first v-curve against a plane through the y
     /// axis tilted by `alpha` about it. 5° is refused, naming both curves and the angle, before
     /// either curve is named as leaving the other's face.
+    ///
+    /// Where 0.05° builds, the u-curve is fitted with the tilted face's field `(cos α, 0,
+    /// sin α)` as its end derivative, and the v-curve with the plane's field `(0, 1, 0)`, which
+    /// is the v-curve's own direction. So at the corner the surface's normal is
+    /// `(cos α, 0, sin α) × (0, 1, 0)`, the tilted face's: it is off the plane by `α` there and
+    /// off the tilted face by nothing. Along the u-curve the surface takes the plane's field,
+    /// so it is off the plane only in the end span of the u-curve's fit, which the mesh graded
+    /// toward the corner keeps short: measured 0.0456° at 0.01 % of the edge, 0.0129° at
+    /// 0.1 %, 0.0027° at 0.5 %, 4e-5° at 2 %. Along the v-curve it takes the tilted face's
+    /// field, so it is tangent to that face all along. The bounds are those values plus the
+    /// fields' tolerance (0.006°, rounded up to 0.01°).
     #[test]
     fn faces_creased_at_a_corner_are_refused() {
         let net = |alpha: f64| {
@@ -4735,8 +4754,31 @@ mod tests {
         // that no number of spans takes (as on main for a crossing curve that leans out of its
         // face within the 1°): refused as leaning, naming the first u-curve and the first
         // v-curve's face. Taking the curve's lean into the field is a follow-up.
-        let (us, vs, _) = net(0.05);
-        built(us, vs);
+        let (us, vs, (sa, ca)) = net(0.05);
+        let s = built(us, vs);
+        let (du, dv) = domain(&s);
+        assert!(eval(&s, du[0], dv[0]).length() < 1e-9);
+        assert!(eval(&s, du[1], dv[0]).distance(v(10.0, 0.0, 0.0)) < 1e-9);
+        let fs = [
+            0.0, 1e-4, 1e-3, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0,
+        ];
+        let lerp1 = |r: [f64; 2], f: f64| r[0] + (r[1] - r[0]) * f;
+        let off_u: Vec<f64> = fs
+            .iter()
+            .map(|f| normal_off(&s, lerp1(du, *f), dv[0], v(0.0, 0.0, 1.0)))
+            .collect();
+        let off_v: Vec<f64> = fs
+            .iter()
+            .map(|f| normal_off(&s, du[0], lerp1(dv, *f), v(-sa, 0.0, ca)))
+            .collect();
+        let corner = off_u.first().copied().unwrap_or(f64::NAN);
+        assert!((corner - 0.05).abs() < 0.01, "{off_u:?}");
+        assert!(off_u.iter().all(|a| *a < 0.05 + 0.01), "{off_u:?}");
+        assert!(
+            fs.iter().zip(&off_u).all(|(f, a)| *f < 0.005 || *a < 0.01),
+            "{off_u:?}"
+        );
+        assert!(off_v.iter().all(|a| *a < 0.01), "{off_v:?}");
         let (us, vs, _) = net(0.5);
         let r = refused(us, vs);
         assert!(
