@@ -579,7 +579,11 @@ enum Meets {
 /// outline's corner, flanges at a concave corner), and a flange in a notch of the outline with no
 /// relief builds, with a note. Joined pieces (a zone and its panels, a tab and the panel it rides
 /// with, panels a seam joins) may share an edge but no area; the bends of a split edge's
-/// stretches (`junctions`) stand side by side in the hole, joined at the junction.
+/// stretches (`junctions`) stand side by side in the hole, joined at the junction. A bend's tabs
+/// (what a cut leaves of its zone, lying flat with one of its panels) are compared with nothing:
+/// they lie in the zone's reach, beside the panels, which show any overlap there; and where a
+/// fold's zone crosses a slanted slit (a tab of a collar, #11903's Fold route), its tab at the
+/// corner is the sheet's own material past the slit, which the sheet's piece holds as well.
 pub(crate) fn refuse_overlaps(
     sheet: &solidcraft_develop::Sheet,
     junctions: &[[usize; 2]],
@@ -700,9 +704,13 @@ pub(crate) fn refuse_overlaps(
         }
         for (&ka, &from) in ride {
             let (Some((xa, ra)), Some(bend)) = (pieces.get(ka), line(from)) else { continue };
+            // A bend's tabs are compared with nothing (see above).
+            if matches!(xa, Piece::Tab(..)) {
+                continue;
+            }
             let reach = loop_box(&ra.outer);
             for (kb, (xb, rb)) in pieces.iter().enumerate() {
-                if ride.contains_key(&kb) || beside.contains(&kb) || boxes_clear(&reach, &[loop_box(&rb.outer)]) {
+                if matches!(xb, Piece::Tab(..)) || ride.contains_key(&kb) || beside.contains(&kb) || boxes_clear(&reach, &[loop_box(&rb.outer)]) {
                     continue;
                 }
                 let Some(meets) = meeting(ra, rb, bend, joined(*xa, *xb), work)? else { continue };
