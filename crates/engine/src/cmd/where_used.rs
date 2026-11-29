@@ -37,6 +37,11 @@ const FILES_PER_FOLDER: usize = 100_000;
 /// The most links of one design that are followed.
 const MAX_LINKS: usize = 10_000;
 
+/// The most links followed in the whole scan, all designs together. Every link not seen before
+/// costs a filesystem lookup, so this bounds that cost whatever the folder holds (10000 designs
+/// of 10000 links each would be 10^8 lookups).
+const MAX_TOTAL_LINKS: usize = 100_000;
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("inspect.where_used", "Where Used", crate::checked!("inspect.where_used", where_used_command))
         .icon("chain")
@@ -53,7 +58,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          opened or evaluated), inside the folders the caller may read; links are followed only to files the caller may reach, and symbolic links \
          are not entered, nor are folders whose name starts with a dot. Only .sc (and legacy .solidcraft) designs are scanned, for their component \
          links: a drawing's sources, plain .json designs and .scdwg drawings are not. At most 10000 designs (unreadable ones count), 20000 folders, \
-         32 folder levels and 10000 links a design are read (truncated says a cap was reached); a relative path is read from the app's working folder",
+         32 folder levels, 10000 links a design and 100000 links in all are read (truncated says a cap was reached); a relative path is read from \
+         the app's working folder",
     ),
     CommandSpec::new("assembly.propagate", "Propagate Changes", crate::checked!("assembly.propagate", propagate_command))
         .icon("update")
@@ -121,10 +127,12 @@ fn key_of(file: &Path, known: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
     known.entry(file.to_path_buf()).or_insert_with(|| real_file(file).unwrap_or_else(|| file.to_path_buf())).clone()
 }
 
-/// Read the link information of every `.sc` design under `root`, within the caps.
-fn scan(root: &Path, cmd: &str, known: &mut HashMap<PathBuf, PathBuf>) -> Result<Scan> {
+/// Read the link information of every `.sc` design under `root`, within the caps. `link_budget`:
+/// the most links followed over the whole scan ([`MAX_TOTAL_LINKS`]).
+fn scan(root: &Path, cmd: &str, known: &mut HashMap<PathBuf, PathBuf>, link_budget: usize) -> Result<Scan> {
     let mut out = Scan { designs: Vec::new(), truncated: false, unreadable: Vec::new(), unreadable_count: 0, warnings: Vec::new() };
     let mut folders = 0usize;
+    let mut followed = 0usize;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     'walk: while let Some((dir, level)) = stack.pop() {
         if folders >= MAX_FOLDERS {
@@ -172,6 +180,13 @@ fn scan(root: &Path, cmd: &str, known: &mut HashMap<PathBuf, PathBuf>) -> Result
                 out.warnings.push(format!("{text} names more than {MAX_LINKS} links: only the first were followed"));
                 names.truncate(MAX_LINKS);
             }
+            // The whole scan follows a bounded number of links: the design that reaches the cap is
+            // kept with the links that fit, and no further design is read.
+            let over_budget = followed + names.len() > link_budget;
+            if over_budget {
+                names.truncate(link_budget - followed);
+            }
+            followed += names.len();
             let links = names
                 .iter()
                 .map(|name| absolute(&resolve(Some(text.as_str()), name)))
@@ -181,6 +196,13 @@ fn scan(root: &Path, cmd: &str, known: &mut HashMap<PathBuf, PathBuf>) -> Result
                 .collect();
             let key = key_of(&file, known);
             out.designs.push(Design { file, key, links });
+            if over_budget {
+                out.truncated = true;
+                out.warnings.push(format!(
+                    "more than {link_budget} links followed under the root: the scan stopped, so some designs and links were not read"
+                ));
+                break 'walk;
+            }
         }
         match solidcraft_io::vfs::dirs_in(&shown, MAX_FOLDERS) {
             Ok(dirs) if level >= MAX_FOLDER_DEPTH => {
@@ -307,7 +329,7 @@ fn find(s: &Session, path: &str, root: &str, max_depth: u32, cmd: &str) -> Resul
         solidcraft_io::vfs::check_design_path(&show(place), s.path.as_deref()).map_err(|e| bad(cmd, e.to_string()))?;
     }
     let mut known = HashMap::new();
-    let scan = scan(&root, cmd, &mut known)?;
+    let scan = scan(&root, cmd, &mut known, MAX_TOTAL_LINKS)?;
     let target_key = key_of(&target, &mut known);
     let found = analyse(&scan.designs, &target_key, max_depth);
     let included: HashMap<&Path, usize> = found.parents.iter().map(|&(i, _)| (scan.designs[i].key.as_path(), i)).collect();

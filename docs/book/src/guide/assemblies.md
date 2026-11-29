@@ -631,8 +631,8 @@ as they are on disk, not as the run would update them, so above the first level 
 list can be shorter than a real run's. Designs under `root` whose links can't be read are listed (`unreadable`,
 `unreadable_count`), since one of them may link the changed design. A cancelled run
 may already have saved the first designs, which go in bottom-up order: a dry run shows what is
-left. A scan reads at most 10000 designs (those that don't read count too), 20000 folders and 32
-folder levels, inside the folders the caller may use, and says when a cap cut it short. It skips
+left. A scan reads at most 10000 designs (those that don't read count too), 20000 folders, 32
+folder levels, 10000 links a design and 100000 links in all, inside the folders the caller may use, and says when a cap cut it short. It skips
 folders whose name starts with a dot, and reads only the component links of `.sc` designs: a
 drawing's sources, plain `.json` designs and drawings are not scanned.
 

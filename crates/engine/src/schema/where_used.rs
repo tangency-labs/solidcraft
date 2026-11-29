@@ -33,8 +33,8 @@ pub struct WhereUsedParams {
     #[schemars(length(min = 1, max = 4095))]
     pub path: String,
     /// The folder scanned recursively for designs that link it, inside the folders the caller may
-    /// read. Symbolic links are not followed. At most 10000 designs, 20000 folders and 32 folder
-    /// levels are read.
+    /// read. Symbolic links are not followed. At most 10000 designs, 20000 folders, 32 folder
+    /// levels and 100000 links in all are read.
     #[schemars(length(min = 1, max = 4095))]
     pub root: String,
     /// How many levels of parents to follow: 1 is the designs that link `path` themselves.

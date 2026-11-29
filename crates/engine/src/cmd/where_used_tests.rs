@@ -379,3 +379,20 @@ fn designs_that_cannot_be_read_are_named_in_the_propagation() {
         assert_eq!(r["steps"].as_array().map(Vec::len), Some(2), "{r}");
     }
 }
+
+/// The links followed over a whole scan are capped: the scan stops, says `truncated` and warns.
+/// The tree holds two links (`sub` links `child`, `master` links `sub`).
+#[test]
+fn the_links_followed_in_one_scan_are_capped() {
+    let t = tree("link-budget");
+    let mut known = std::collections::HashMap::new();
+    let whole = super::scan(&t.root, "inspect.where_used", &mut known, 2).unwrap();
+    assert!(!whole.truncated && whole.warnings.is_empty(), "{:?}", whole.warnings);
+    assert_eq!(whole.designs.len(), 3);
+    let capped = super::scan(&t.root, "inspect.where_used", &mut known, 1).unwrap();
+    assert!(capped.truncated);
+    assert!(capped.warnings.iter().any(|w| w.contains("more than 1 links")), "{:?}", capped.warnings);
+    assert!(capped.designs.iter().map(|d| d.links.len()).sum::<usize>() <= 1);
+    // The real cap is the documented one.
+    assert_eq!(super::MAX_TOTAL_LINKS, 100_000);
+}
