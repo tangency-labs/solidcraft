@@ -2,9 +2,10 @@
 //! ([`Modelling`]), with their inputs.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::Backend;
+use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
 
 /// Which boolean: the names are saved in designs, so they never change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +202,55 @@ pub enum SplitTool<'a, F> {
         /// The direction they are swept along.
         along: Option<Vec3>,
     },
+    /// Curves in space (3D sketch curves), each its exact segments end to end swept along its
+    /// own direction; each splits on its own, an open one extended past its ends along its end
+    /// tangents.
+    Curves3d {
+        /// The curves, each with its sweep direction.
+        wires: Vec<SweptCurve>,
+    },
+}
+
+/// A piece of a curve in space.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpaceSeg {
+    /// A straight line from `a` to `b`.
+    Line {
+        /// Where it starts.
+        a: Vec3,
+        /// Where it ends.
+        b: Vec3,
+    },
+    /// An arc about `center`, turning by `angle` (radians) about `axis` (right hand) from `a`.
+    Arc {
+        /// Where it starts.
+        a: Vec3,
+        /// Its centre.
+        center: Vec3,
+        /// The axis it turns about.
+        axis: Vec3,
+        /// How far it turns.
+        angle: f64,
+    },
+    /// A free-form sketch segment (a Bézier or conic piece): `seg` on `plane`.
+    Curve {
+        /// The sketch plane.
+        plane: Plane,
+        /// The segment in that plane.
+        seg: Seg2,
+    },
+    /// A rational Bézier span on 0…1, its homogeneous control points `(x·w, y·w, z·w, w)`.
+    Bezier(Vec<[f64; 4]>),
+}
+
+/// A curve in space as a split tool: its segments end to end, and the unit direction its sheet
+/// is swept along.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SweptCurve {
+    /// The segments, end to end.
+    pub segs: Vec<SpaceSeg>,
+    /// The unit direction the sheet is swept along.
+    pub along: Vec3,
 }
 
 impl<F> Clone for SplitTool<'_, F> {
@@ -209,6 +259,7 @@ impl<F> Clone for SplitTool<'_, F> {
             SplitTool::Plane(p) => SplitTool::Plane(*p),
             SplitTool::Face { body, face } => SplitTool::Face { body, face: *face },
             SplitTool::Curves { plane, curves, along } => SplitTool::Curves { plane: *plane, curves: curves.clone(), along: *along },
+            SplitTool::Curves3d { wires } => SplitTool::Curves3d { wires: wires.clone() },
         }
     }
 }
@@ -221,6 +272,7 @@ impl<F: std::fmt::Debug> std::fmt::Debug for SplitTool<'_, F> {
             SplitTool::Curves { plane, curves, along } => {
                 f.debug_struct("Curves").field("plane", plane).field("curves", curves).field("along", along).finish()
             }
+            SplitTool::Curves3d { wires } => f.debug_struct("Curves3d").field("wires", wires).finish(),
         }
     }
 }
@@ -247,7 +299,7 @@ impl TrimKeep<'_> {
 }
 
 /// The body-making operations of one kernel ([`crate::OpKind`]'s primitives, `Extrude` to
-/// `OffsetFaces`).
+/// `Split`).
 ///
 /// Edges and faces are picked by points, as the application picks them: the edge or face nearest
 /// each point.
@@ -311,6 +363,9 @@ pub trait Modelling: Backend {
     fn thicken(&self, sheet: &Self::Form, thickness: f64, symmetric: bool) -> Result<Self::Form, Self::Error>;
     /// The faces nearest `at` moved `distance` along their normals.
     fn offset_faces(&self, body: &Self::Form, at: &[Vec3], distance: f64) -> Result<Self::Form, Self::Error>;
+    /// Rotate one face's support by `angle` radians about the axis through `origin`, then
+    /// translate it (mm). Adjacent faces stay on their own supports.
+    fn transform_face(&self, body: &Self::Form, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Self::Form, Self::Error>;
     /// The faces nearest `faces` tilted by `angle` about their line on the `neutral` plane, so
     /// that they lean in (positive angle) going along `pull`.
     fn draft(&self, body: &Self::Form, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Self::Form, Self::Error>;
@@ -327,4 +382,18 @@ pub trait Modelling: Backend {
     fn split_body_by_sheet_where_it_cuts(&self, body: &Self::Form, sheet: &Self::Form, face: usize) -> Result<Option<Vec<Self::Form>>, Self::Error>;
     /// A surface body cut where `tool` meets it, keeping what `keep` says.
     fn trim_keep(&self, body: &Self::Form, tool: &SplitTool<'_, Self::Form>, keep: TrimKeep<'_>) -> Result<Self::Form, Self::Error>;
+    /// A planar region on `plane` swept along `path` (segments end to end), as `options` say.
+    fn sweep(&self, plane: &Plane, region: &Region2, path: &[PathSpan], options: &SweepOptions) -> Result<Self::Form, Self::Error>;
+    /// A planar region swept along a path through 3D sketch curves, as `options` say.
+    fn sweep_points(&self, plane: &Plane, region: &Region2, path: &PointPath, options: &SweepOptions) -> Result<Self::Form, Self::Error>;
+    /// A planar region's outer loop swept along a helix.
+    fn sweep_helix(&self, plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Self::Form, Self::Error>;
+    /// A solid through closed planar sections in order, following 0 to 16 guide `rails`
+    /// (polylines from the first section to the last), `fit` saying how they reshape the
+    /// sections between.
+    fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
+    /// A loft through regions with matching hole counts: the hole walls share the end caps.
+    fn loft_regions(&self, sections: &[(Plane, Region2)]) -> Result<Self::Form, Self::Error>;
+    /// A solid from a planar loop to an apex off its plane, following 0 to 2 guide `rails`.
+    fn loft_to_point(&self, plane: &Plane, section: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
 }
