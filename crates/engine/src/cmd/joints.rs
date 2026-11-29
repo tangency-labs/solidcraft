@@ -683,6 +683,11 @@ pub(crate) fn placement_at(s: &Session, p: Vec3) -> Option<Vec<u64>> {
         }
         let d = if b.body.is_mesh() {
             bb_d
+        } else if b.body.contains(q) {
+            // The point is inside this part, so it is on it, however far its nearest face is:
+            // a part of a linked subassembly is built where the linked design has it, away from
+            // its component's frame, so its own face can be as near a point as another part's.
+            0.0
         } else {
             match best {
                 Some((bd, _)) => match b.body.face_and_dist_at(q, bd + 1e-9) {
