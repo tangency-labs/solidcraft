@@ -80,6 +80,7 @@ mod tests {
                 "both_sides",
                 "density",
                 "different_halves",
+                "easter_egg",
                 "ends",
                 "face",
                 "field_weld",
@@ -236,6 +237,9 @@ pub struct WeldCreateParams {
     /// Filler metal designation, one line of at most 128 bytes.
     #[serde(default)]
     pub filler: Option<String>,
+    /// The "I know a guy" easter egg in place of a process (fillet, butt, edge, tack). Default: false.
+    #[serde(default)]
+    pub easter_egg: Option<bool>,
     /// Spot appearance: marks, ball, marks_ball, marks_pin, pin or dent.
     #[serde(default)]
     pub spot_look: Option<String>,

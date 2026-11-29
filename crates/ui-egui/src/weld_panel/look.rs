@@ -40,7 +40,11 @@ pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] 
 pub(super) fn process(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measurements) {
     section(ui, t, m, "process", |ui, _| {
         kit::hint_field(ui, &mut state.process_search, tr("ui.weld.process.search"));
-        let current = PROCESSES.iter().find(|(_, number, _)| *number == state.process).map_or(state.process.as_str(), |(id, _, _)| tr(id)).to_owned();
+        let current = if state.easter_egg() {
+            solidcraft_engine::doc::weld::EASTER_EGG.to_owned()
+        } else {
+            PROCESSES.iter().find(|(_, number, _)| *number == state.process).map_or(state.process.as_str(), |(id, _, _)| tr(id)).to_owned()
+        };
         let query = state.process_search.to_lowercase();
         kit::dropdown_menu(ui, "process", &current, |ui| {
             let mut group = "";
@@ -54,6 +58,7 @@ pub(super) fn process(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &m
                 }
                 if kit::button(ui, tr(name), if state.process == *number { Button::SmallSelected } else { Button::Normal }).clicked() {
                     state.process = (*number).into();
+                    state.process_search.clear(); // a real process ends the easter egg
                     ui.close();
                 }
             }

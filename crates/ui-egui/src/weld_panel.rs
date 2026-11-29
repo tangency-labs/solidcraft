@@ -257,6 +257,11 @@ impl Default for WeldPanelState {
 }
 
 impl WeldPanelState {
+    /// "I know a guy" typed in the process search of a line weld: the booger weld (T228).
+    pub fn easter_egg(&self) -> bool {
+        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Tack)
+            && solidcraft_engine::doc::weld::is_easter_egg(&self.process_search)
+    }
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
     }

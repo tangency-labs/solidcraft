@@ -17,6 +17,13 @@ pub const QUALITY_STANDARDS: &[&str] = &["ISO 5817", "ISO 10042", "ISO 13919-1",
 pub const NDT_METHODS: &[&str] = &["VT", "PT", "MT", "UT", "RT"];
 /// A label shown in place of W<n>.
 pub const MAX_LABEL_BYTES: usize = 16;
+/// Easter egg (T228): typed in the process field of a line weld, it draws the "booger weld".
+pub const EASTER_EGG: &str = "I know a guy";
+pub const EASTER_EGG_TYPES: &[&str] = &["fillet", "butt", "edge", "tack"];
+/// The easter egg as typed: any case, spaces round it ignored.
+pub fn is_easter_egg(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case(EASTER_EGG)
+}
 const MAX_NUMBER: u32 = 1_000_000;
 /// Size names belonging to the chosen type.
 pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
@@ -145,6 +152,9 @@ pub struct WeldSettings {
     /// Filler metal designation, e.g. `ISO 14341-A G 3Si1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filler: Option<String>,
+    /// The booger weld easter egg in place of a process: the tail and the weld table say [`EASTER_EGG`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub easter_egg: bool,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -188,6 +198,7 @@ impl Default for WeldSettings {
             ndt: None,
             tail_text: None,
             filler: None,
+            easter_egg: false,
         }
     }
 }
@@ -249,7 +260,8 @@ impl WeldSettings {
         } else {
             (Some(side), None)
         };
-        let symbol = Weld { arrow_side, other_side, all_round: self.all_around, field: self.field_weld, tail: self.process.clone() };
+        let tail = if self.easter_egg { Some(EASTER_EGG.into()) } else { self.process.clone() };
+        let symbol = Weld { arrow_side, other_side, all_round: self.all_around, field: self.field_weld, tail };
         symbol.validate()?;
         Ok(symbol)
     }
@@ -311,6 +323,9 @@ impl WeldSettings {
         }
         if self.process.as_deref().is_some_and(|p| !process_valid(p)) {
             return Err("process must be ISO 4063 numbers of 1-3 digits, each with an optional variant (131-D), joined by + for a hybrid".into());
+        }
+        if self.easter_egg && (self.process.is_some() || !EASTER_EGG_TYPES.contains(&self.weld_type.as_str())) {
+            return Err("the easter egg takes the place of a process, on fillet, butt, edge and tack welds only".into());
         }
         if self.position.as_deref().is_some_and(|p| !POSITIONS.contains(&p)) {
             return Err("unknown welding position".into());

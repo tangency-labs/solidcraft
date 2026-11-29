@@ -170,6 +170,26 @@ mod weld_tests {
         assert!(!bad(|s| s.ndt = Some(WeldNdt { methods: Default::default(), note: Some("visual only".into()) })));
     }
     #[test]
+    fn the_easter_egg_replaces_the_process_on_line_welds_and_is_saved_only_when_set() {
+        use crate::weld::{EASTER_EGG, WeldSettings, is_easter_egg, process_valid};
+        assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("easter_egg").is_none());
+        assert!(is_easter_egg("  i KNOW a guy ") && !is_easter_egg("I know a guy!") && !process_valid(EASTER_EGG));
+        for (weld_type, ok) in [("fillet", true), ("butt", true), ("edge", true), ("tack", true), ("spot", false), ("plug", false), ("stud", false)] {
+            let size = crate::weld::size_keys(weld_type)[0];
+            let mut s = WeldSettings { weld_type: weld_type.into(), easter_egg: true, ..Default::default() };
+            s.size = [(size.into(), 5.)].into_iter().collect();
+            if weld_type == "tack" {
+                s.size.insert("e".into(), 40.);
+            }
+            assert_eq!(s.validate().is_ok(), ok, "{weld_type}");
+        }
+        let egg = WeldSettings { easter_egg: true, ..Default::default() };
+        assert_eq!(egg.symbol().unwrap().tail.as_deref(), Some(EASTER_EGG));
+        let back: WeldSettings = serde_json::from_value(serde_json::to_value(&egg).unwrap()).unwrap();
+        assert_eq!(back, egg);
+        assert!(WeldSettings { process: Some("135".into()), ..egg }.validate().is_err(), "a process and the egg never together");
+    }
+    #[test]
     fn weld_numbers_renumber_in_creation_order_and_labels_stay_unique() {
         use crate::weld::{next_number, renumber, set_label, set_number};
         let mut welds: Vec<_> =
