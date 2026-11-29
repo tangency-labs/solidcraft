@@ -127,12 +127,17 @@ fn describe(r: BoundaryRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Ker
     match r {
         R::Source { curve, problem } => {
             let l = label(curve);
+            let edges = matches!((if curve.v { v } else { u }).get(curve.index).map(|c| &c.source), Some(CurveSource::Edges { .. }));
             invalid(match problem {
                 SourceProblem::Count => format!("{l} has no curves, or too many"),
                 SourceProblem::Apart => format!("{l}: its curves don't meet end to end"),
                 SourceProblem::NoLength => format!("{l} has no length"),
-                SourceProblem::NotEvaluated => format!("{l}: an edge can't be evaluated"),
+                SourceProblem::NotEvaluated if edges => format!("{l}: an edge can't be evaluated"),
+                SourceProblem::NotEvaluated => format!("{l} can't be evaluated"),
                 SourceProblem::NotFinite => format!("{l} has a point that is not a finite number"),
+                SourceProblem::Refused(why) => format!("{l}: {why}"),
+                SourceProblem::FaceRefused(why) => return KernelError::Failed(format!("boundary surface: {l}: the face beside it: {why}")),
+                SourceProblem::NotFollowed(why) => format!("{l} can't be followed smoothly: {why}"),
             })
         }
         R::TooManyPieces { curve } => KernelError::TooLarge(format!("{} has more than 1024 pieces", label(curve))),
@@ -232,10 +237,19 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                     if segs.is_empty() || segs.len() > MAX_CHAIN_CURVES {
                         return Err(KernelError::Invalid(format!("{} has no curves, or too many", c.label)));
                     }
+                    let named = |e: KernelError| match e {
+                        KernelError::Invalid(why) => KernelError::Invalid(format!("{}: {why}", c.label)),
+                        other => other,
+                    };
                     let mut pieces = Vec::with_capacity(segs.len());
-                    for s in segs {
-                        let (curve, _) = crate::freeform::segment(plane, s)?;
+                    // A segment of no length adds nothing to the chain: it is left out, as the
+                    // chain measured by length always passed over it.
+                    for s in segs.iter().filter(|s| s.length() != 0.0) {
+                        let (curve, _) = crate::freeform::segment(plane, s).map_err(named)?;
                         pieces.push((curve, crate::freeform::INTERVAL));
+                    }
+                    if pieces.is_empty() {
+                        return Err(KernelError::Invalid(format!("{} has no length", c.label)));
                     }
                     OpsCurve::Sketch(pieces)
                 }
@@ -1244,6 +1258,59 @@ mod tests {
             continuity: Continuity::G0,
         };
         assert!(boundary_surface(&[nan, line3("b", Vec3::Y, Vec3::new(1.0, 1.0, 0.0))], &[]).is_err());
+    }
+
+    /// Sketch segments of no length (one between two others, one at the end) in a curve inside
+    /// the network are left out of their chain, as the chain measured by length always passed
+    /// over them: the loft is the one without them. (A side's curves are also proved against
+    /// the face, which takes each segment as a curve, as it did before.) A chain of nothing but
+    /// such segments has no length. A segment the curve maker refuses (an arc turning more than
+    /// once) is refused naming its curve.
+    #[test]
+    fn sketch_segments_of_no_length_are_left_out() {
+        let seg = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        let far = || line3("far", Vec3::new(0.0, 10.0, 5.0), Vec3::new(10.0, 10.0, 5.0));
+        let dotted = vec![seg([0.0, 0.0], [5.0, 0.0]), seg([5.0, 0.0], [5.0, 0.0]), seg([5.0, 0.0], [10.0, 0.0]), seg([10.0, 0.0], [10.0, 0.0])];
+        let near = || line3("near", Vec3::new(0.0, -10.0, -5.0), Vec3::new(10.0, -10.0, -5.0));
+        let with = boundary_surface(&[near(), sketch("dotted", Plane::XY, dotted), far()], &[]).unwrap();
+        let plain = vec![seg([0.0, 0.0], [5.0, 0.0]), seg([5.0, 0.0], [10.0, 0.0])];
+        let without = boundary_surface(&[near(), sketch("plain", Plane::XY, plain), far()], &[]).unwrap();
+        assert_eq!(with.record().faces[0].surface, without.record().faces[0].surface);
+        let e = boundary_surface(&[sketch("dot", Plane::XY, vec![seg([1.0, 1.0], [1.0, 1.0])]), far()], &[]).unwrap_err();
+        assert_eq!(e.to_string(), KernelError::Invalid("dot has no length".into()).to_string());
+        let spin = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 3.0 * std::f64::consts::PI };
+        let e = boundary_surface(&[sketch("spin", Plane::XY, vec![spin]), far()], &[]).unwrap_err();
+        assert!(matches!(&e, KernelError::Invalid(m) if m.starts_with("spin: ")), "{e:?}");
+    }
+
+    /// The refusals of a curve's source in the words the boundary surface has always used:
+    /// a sketch curve that cannot be evaluated is that curve, an edge chain's is one of its edges;
+    /// a curve the kernel cannot make names the curve and why, as do a face beside it and 3D
+    /// points no smooth curve follows.
+    #[test]
+    fn source_refusals_name_the_curve() {
+        let base = sheet();
+        let seg = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) };
+        let u = [
+            sketch("s", Plane::XY, vec![seg]),
+            BoundaryCurve {
+                label: "e".into(),
+                source: CurveSource::Edges { body: &base, at: vec![Vec3::new(5.0, 0.0, 0.0)] },
+                continuity: Continuity::G1,
+            },
+            line3("p", Vec3::ZERO, Vec3::X),
+        ];
+        let text = |index: usize, problem: SourceProblem| {
+            let e = describe(BoundaryRefusal::Source { curve: CurveRef { v: false, index }, problem }, &u, &[]);
+            (matches!(e, KernelError::Invalid(_)), e.to_string())
+        };
+        let invalid = |m: &str| (true, KernelError::Invalid(m.into()).to_string());
+        assert_eq!(text(0, SourceProblem::NotEvaluated), invalid("s can't be evaluated"));
+        assert_eq!(text(1, SourceProblem::NotEvaluated), invalid("e: an edge can't be evaluated"));
+        assert_eq!(text(1, SourceProblem::Refused("why")), invalid("e: why"));
+        assert_eq!(text(2, SourceProblem::NotFollowed("why")), invalid("p can't be followed smoothly: why"));
+        let (is_invalid, face) = text(1, SourceProblem::FaceRefused("why"));
+        assert!(!is_invalid && face.contains("e") && face.contains("why"), "{face}");
     }
 
     /// A side whose distance from the surface cannot be enclosed is refused by name; a proved

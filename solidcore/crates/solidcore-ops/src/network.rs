@@ -3,15 +3,12 @@
 //! are the record's ([`Curve`]), each over its natural range; ops checks the counts, converts,
 //! hands the kernel the model's zone tolerance and names its refusals.
 
-use solidcore::curve::from_parameters::from_parameters;
-use solidcore::error::SolidError;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::math::Vec3;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::gordon::{gordon as kernel_gordon, NetworkRefusal, MAX_CURVES, MIN_CURVES};
 use solidcore::nurbs::network::{self as net, sources};
-use solidcore::surface::from_parameters::from_parameters as surface_from_parameters;
 use solidcore_record::brep::{Brep as Record, Curve, Surface};
 
 use crate::session::run;
@@ -168,6 +165,12 @@ pub enum SourceProblem {
     NotEvaluated,
     /// A point that is not a finite number.
     NotFinite,
+    /// A curve the kernel cannot make from its numbers, and why.
+    Refused(&'static str),
+    /// The face beside an edge, which the kernel cannot make from its numbers, and why.
+    FaceRefused(&'static str),
+    /// 3D points no smooth curve can be found through, and why.
+    NotFollowed(&'static str),
 }
 
 /// What a fit that could not be made close enough was fitting.
@@ -389,25 +392,38 @@ fn source_problem(p: sources::SourceRefusal) -> SourceProblem {
         sources::SourceRefusal::NoLength => SourceProblem::NoLength,
         sources::SourceRefusal::NotEvaluated => SourceProblem::NotEvaluated,
         sources::SourceRefusal::NotFinite => SourceProblem::NotFinite,
+        sources::SourceRefusal::Refused(why) => SourceProblem::Refused(why),
+        sources::SourceRefusal::FaceRefused(why) => SourceProblem::FaceRefused(why),
+        sources::SourceRefusal::NotFollowed(why) => SourceProblem::NotFollowed(why),
     }
 }
 
-/// A record curve over a record interval as the kernel's piece, run the way `interval` runs.
-fn piece(k: &Kernel, curve: &Curve, interval: [f64; 2]) -> solidcore::Result<Out<sources::Piece>> {
-    let Ok(record) = solidcore_convert::curve(curve) else {
-        return Ok(Err(Error::Argument));
+/// The refusal of the source of the curve `at`.
+fn source_refused(at: CurveRef, problem: sources::SourceRefusal) -> Error {
+    Error::Boundary(BoundaryRefusal::Source {
+        curve: at,
+        problem: source_problem(problem),
+    })
+}
+
+/// A record curve over a record interval, run the way `interval` runs, as the kernel's piece of
+/// the curve `at` (`solidcore::nurbs::network::sources::Piece::of_record`).
+fn piece(
+    k: &Kernel,
+    curve: &Curve,
+    interval: [f64; 2],
+    at: CurveRef,
+) -> solidcore::Result<Out<sources::Piece>> {
+    let record = match solidcore_convert::curve(curve) {
+        Ok(record) => record,
+        Err(e) => {
+            return Ok(Err(source_refused(
+                at,
+                sources::SourceRefusal::Refused(e.0),
+            )))
+        }
     };
-    let [a, z] = interval;
-    let made = match from_parameters(k, &record, [a.min(z), a.max(z)]) {
-        Ok(made) => made,
-        Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
-        Err(e) => return Err(e),
-    };
-    let (lo, hi) = (made.interval.min(), made.interval.max());
-    Ok(Ok(sources::Piece {
-        curve: made.curve,
-        interval: if z < a { [hi, lo] } else { [lo, hi] },
-    }))
+    Ok(sources::Piece::of_record(k, &record, interval)?.map_err(|p| source_refused(at, p)))
 }
 
 /// A refusal of the curve `at`'s source, or its value.
@@ -436,7 +452,7 @@ fn net_curve<'k>(
         BoundaryCurve::Sketch(list) => {
             let mut pieces = Vec::new();
             for (curve, interval) in list {
-                pieces.push(refused!(piece(k, curve, *interval)?));
+                pieces.push(refused!(piece(k, curve, *interval, at)?));
             }
             Box::new(sourced!(
                 sources::CurveChain::new(k, pieces, sources::Measure::Exact, true)?,
@@ -451,25 +467,21 @@ fn net_curve<'k>(
             let mut chain = Vec::new();
             let mut sides = Vec::new();
             for e in pieces {
-                let p = refused!(piece(k, &e.curve, e.interval)?);
+                let p = refused!(piece(k, &e.curve, e.interval, at)?);
                 if *continuity != Continuity::G0 {
                     let Some(b) = &e.beside else {
                         return Ok(Err(Error::Argument));
                     };
-                    let Ok(record) = solidcore_convert::surface(&b.surface) else {
-                        return Ok(Err(Error::Argument));
+                    let record = match solidcore_convert::surface(&b.surface) {
+                        Ok(record) => record,
+                        Err(e) => {
+                            let problem = sources::SourceRefusal::FaceRefused(e.0);
+                            return Ok(Err(source_refused(at, problem)));
+                        }
                     };
-                    let (surface, _) = match surface_from_parameters(k, &record, b.domain) {
-                        Ok(made) => made,
-                        Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
-                        Err(e) => return Err(e),
-                    };
-                    let edge = refused!(piece(k, &e.curve, e.interval)?);
-                    sides.push(sources::EdgeSide {
-                        edge,
-                        surface,
-                        along: b.along,
-                    });
+                    let edge = refused!(piece(k, &e.curve, e.interval, at)?);
+                    let side = sources::EdgeSide::of_record(k, edge, &record, b.domain, b.along)?;
+                    sides.push(refused!(side.map_err(|p| source_refused(at, p))));
                 }
                 chain.push(p);
             }
@@ -513,9 +525,9 @@ fn record_spline(s: &BSplineSurface) -> Out<Surface> {
 /// kernel's refusals ([`BoundaryRefusal`]).
 ///
 /// # Errors
-/// [`Error::Boundary`] for a network the kernel refuses; [`Error::Argument`] for a curve, an
-/// interval or a face the kernel refuses, or a G1 or G2 edge with no face beside it; the
-/// kernel's status.
+/// [`Error::Boundary`] for a network the kernel refuses, or a curve, an interval or a face it
+/// cannot make (naming the curve, [`BoundaryRefusal::Source`]); [`Error::Argument`] for a G1 or
+/// G2 edge with no face beside it; the kernel's status.
 pub fn boundary_surface(
     u: &[BoundaryCurve],
     v: &[BoundaryCurve],
@@ -651,5 +663,234 @@ mod tests {
         let (sheet, bound) = gordon(&us, &vs).unwrap();
         assert_eq!(sheet.faces.len(), 1);
         assert!(bound <= 1e-6, "{bound}");
+    }
+
+    /// The points of a record surface on an `n` × `n` grid of its domain.
+    fn grid(s: &Surface, n: usize) -> Vec<Vec3> {
+        let Surface::Spline {
+            u_knots, v_knots, ..
+        } = s
+        else {
+            panic!("not a spline: {s:?}");
+        };
+        let eval = SurfaceEval::new(&solidcore_convert::surface(s).unwrap()).unwrap();
+        let (u0, u1) = (u_knots[0], *u_knots.last().unwrap());
+        let (v0, v1) = (v_knots[0], *v_knots.last().unwrap());
+        let mut out = Vec::new();
+        for i in 0..=n {
+            for j in 0..=n {
+                let (a, b) = (i as f64 / n as f64, j as f64 / n as f64);
+                out.push(
+                    eval.point([u0 + a * (u1 - u0), v0 + b * (v1 - v0)])
+                        .unwrap(),
+                );
+            }
+        }
+        out
+    }
+
+    fn points(a: [f64; 3], b: [f64; 3]) -> BoundaryCurve {
+        BoundaryCurve::Points(vec![a, b])
+    }
+
+    fn edges(pieces: Vec<EdgePiece>, continuity: Continuity) -> BoundaryCurve {
+        BoundaryCurve::Edges { pieces, continuity }
+    }
+
+    fn edge(curve: Curve, interval: [f64; 2], beside: Option<Beside>) -> EdgePiece {
+        EdgePiece {
+            curve,
+            interval,
+            beside,
+        }
+    }
+
+    const U0: CurveRef = CurveRef { v: false, index: 0 };
+
+    /// A loft between two parallel lines is the plane strip between them, z = y / 2.
+    #[test]
+    fn a_boundary_surface_lofts_two_lines() {
+        let s = boundary_surface(
+            &[
+                points([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+                points([0.0, 10.0, 5.0], [10.0, 10.0, 5.0]),
+            ],
+            &[],
+            0.01,
+            1e-4,
+        )
+        .unwrap();
+        for p in grid(&s, 8) {
+            assert!((p.z - p.y / 2.0).abs() < 1e-9, "{p:?}");
+            assert!((-1e-9..=10.0 + 1e-9).contains(&p.x), "{p:?}");
+        }
+    }
+
+    /// A network whose last cross curve passes 2 mm above the last curve is refused as the
+    /// kernel names it; a G1 chain of edges with no face beside it is an argument error.
+    #[test]
+    fn boundary_surfaces_are_refused() {
+        let miss = boundary_surface(
+            &[
+                points([0.0; 3], [10.0, 0.0, 0.0]),
+                points([0.0, 10.0, 0.0], [10.0, 10.0, 0.0]),
+            ],
+            &[
+                points([0.0; 3], [0.0, 10.0, 0.0]),
+                points([10.0, 0.0, 2.0], [10.0, 10.0, 2.0]),
+            ],
+            0.01,
+            1e-4,
+        );
+        assert!(
+            matches!(miss, Err(Error::Boundary(BoundaryRefusal::Miss { .. }))),
+            "{miss:?}"
+        );
+        let bare = edges(
+            vec![edge(line([0.0; 3], [10.0, 0.0, 0.0]), [0.0, 1.0], None)],
+            Continuity::G1,
+        );
+        let far = points([0.0, 10.0, 5.0], [10.0, 10.0, 5.0]);
+        assert_eq!(
+            boundary_surface(&[bare, far], &[], 0.01, 1e-4),
+            Err(Error::Argument)
+        );
+    }
+
+    /// An edge whose curve is a traced intersection (the line where z = 0 and x = y meet,
+    /// traced from a leader 0.001 off it) builds as a curve inside a loft: the surface is the
+    /// plane x = y through it and the lines either side.
+    #[test]
+    fn an_edge_on_a_traced_intersection_builds() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let traced = Curve::SurfaceIntersection {
+            surfaces: [
+                Box::new(Surface::Plane {
+                    origin: [0.0; 3],
+                    u_axis: [1.0, 0.0, 0.0],
+                    v_axis: [0.0, 1.0, 0.0],
+                }),
+                Box::new(Surface::Plane {
+                    origin: [0.0; 3],
+                    u_axis: [h, h, 0.0],
+                    v_axis: [0.0, 0.0, 1.0],
+                }),
+            ],
+            leader: Box::new(Curve::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![[0.0, 0.001, 0.0], [10.0, 10.001, 0.0]],
+            }),
+            tolerance: 1e-6,
+        };
+        let s = boundary_surface(
+            &[
+                points([0.0, 0.0, -5.0], [10.0, 10.0, -5.0]),
+                edges(vec![edge(traced, [0.0, 1.0], None)], Continuity::G0),
+                points([0.0, 0.0, 5.0], [10.0, 10.0, 5.0]),
+            ],
+            &[],
+            0.01,
+            1e-4,
+        )
+        .unwrap();
+        for p in grid(&s, 8) {
+            assert!((p.x - p.y).abs() < 1e-6, "{p:?}");
+        }
+    }
+
+    /// An edge's interval that is not finite is refused as an edge that cannot be evaluated,
+    /// a curve or a face beside an edge the kernel cannot make is refused naming the curve, and
+    /// a chain of more edges than a sketch chain may have (1001) builds.
+    #[test]
+    fn edge_chains_name_what_the_kernel_refuses() {
+        let far = || points([0.0, 10.0, 5.0], [10.0, 10.0, 5.0]);
+        let source = |problem| {
+            Err(Error::Boundary(BoundaryRefusal::Source {
+                curve: U0,
+                problem,
+            }))
+        };
+        for interval in [[f64::NAN, 1.0], [0.0, f64::NAN]] {
+            let nan = edges(
+                vec![edge(line([0.0; 3], [10.0, 0.0, 0.0]), interval, None)],
+                Continuity::G0,
+            );
+            assert_eq!(
+                boundary_surface(&[nan, far()], &[], 0.01, 1e-4),
+                source(SourceProblem::NotEvaluated)
+            );
+        }
+        // a spline with two knots too few for its points
+        let bad = Curve::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0; 3], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+        };
+        let r = boundary_surface(
+            &[
+                edges(vec![edge(bad, [0.0, 1.0], None)], Continuity::G0),
+                far(),
+            ],
+            &[],
+            0.01,
+            1e-4,
+        );
+        assert!(
+            matches!(
+                r,
+                Err(Error::Boundary(BoundaryRefusal::Source {
+                    curve: U0,
+                    problem: SourceProblem::Refused(_)
+                }))
+            ),
+            "{r:?}"
+        );
+        // a plane whose axes are not square: the kernel's plane cannot hold it
+        let skew = Beside {
+            surface: Surface::Plane {
+                origin: [0.0; 3],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [1.0, 1.0, 0.0],
+            },
+            domain: [[0.0, 10.0], [-10.0, 0.0]],
+            along: false,
+        };
+        let r = boundary_surface(
+            &[
+                edges(
+                    vec![edge(
+                        line([0.0; 3], [10.0, 0.0, 0.0]),
+                        [0.0, 1.0],
+                        Some(skew),
+                    )],
+                    Continuity::G1,
+                ),
+                far(),
+            ],
+            &[],
+            0.01,
+            1e-4,
+        );
+        assert!(
+            matches!(
+                r,
+                Err(Error::Boundary(BoundaryRefusal::Source {
+                    curve: U0,
+                    problem: SourceProblem::FaceRefused(_)
+                }))
+            ),
+            "{r:?}"
+        );
+        let n = sources::MAX_CHAIN_CURVES + 1;
+        let step = 10.0 / n as f64;
+        let many = (0..n)
+            .map(|i| {
+                let x = i as f64 * step;
+                edge(line([x, 0.0, 0.0], [x + step, 0.0, 0.0]), [0.0, 1.0], None)
+            })
+            .collect();
+        let s = boundary_surface(&[edges(many, Continuity::G0), far()], &[], 0.01, 1e-4).unwrap();
+        for p in grid(&s, 8) {
+            assert!((p.z - p.y / 2.0).abs() < 1e-6, "{p:?}");
+        }
     }
 }

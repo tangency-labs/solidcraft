@@ -15,10 +15,15 @@
 //!
 //! Deviations: none (no upstream counterpart). A face's foot is found by the kernel's
 //! [`Surface::drop_point`] from the last foot, where the SolidCraft copy used its own
-//! projection; the two agree where the drop converges. No recursion.
+//! projection; the two agree where the drop converges. A piece is the kernel's curve
+//! ([`curve_from_parameters`]), except a traced intersection curve, which the kernel cannot make
+//! from its numbers: that one is evaluated by its definition ([`CurveEval`]), as the SolidCraft
+//! copy evaluated every edge. No recursion.
 
 use crate::curve::curve::Curve as KCurve;
+use crate::curve::from_parameters::from_parameters as curve_from_parameters;
 use crate::error::{Result, SolidError};
+use crate::eval::{Curve as CurveRecord, CurveEval, EvalError, Surface as SurfaceRecord};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
@@ -26,6 +31,7 @@ use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
 use crate::nurbs::knots::{KnotVector, Side};
+use crate::surface::from_parameters::from_parameters as surface_from_parameters;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -34,7 +40,8 @@ use super::{dist, dist_to_segment, finite, unit, CrossFace, FaceFrame, NetCurve}
 
 const OP: &str = "nurbs::network::sources";
 
-/// Most pieces of one chain.
+/// Most pieces of one chain of sketch curves (a chain of a body's edges has no limit here: the
+/// network refuses a curve of more than 1024 pieces).
 pub const MAX_CHAIN_CURVES: usize = 1000;
 /// Most points a curve through 3D points follows (a longer list is resampled).
 pub const MAX_WIRE_POINTS: usize = 400;
@@ -50,7 +57,7 @@ fn bad(reason: &'static str) -> SolidError {
 /// Why a source of a network cannot be made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceRefusal {
-    /// No pieces, or more than [`MAX_CHAIN_CURVES`].
+    /// No pieces, or more than [`MAX_CHAIN_CURVES`] sketch curves.
     Count,
     /// Pieces that do not meet end to end.
     Apart,
@@ -60,6 +67,38 @@ pub enum SourceRefusal {
     NotEvaluated,
     /// A point that is not a finite number.
     NotFinite,
+    /// A curve the kernel cannot make from its numbers, and why.
+    Refused(&'static str),
+    /// A face beside an edge that the kernel cannot make from its numbers, and why.
+    FaceRefused(&'static str),
+    /// Points no smooth curve can be found through, and why.
+    NotFollowed(&'static str),
+}
+
+/// Why an error stops a source: its reason for a refusal of the input, `None` for a signal the
+/// caller must see (a cancel, the fuel running out, a preparation needed).
+fn refusal_reason(e: &SolidError) -> Option<&'static str> {
+    match e {
+        SolidError::Cancelled { .. }
+        | SolidError::OutOfFuel { .. }
+        | SolidError::PreparationRequired { .. } => None,
+        SolidError::InvalidInput { reason, .. }
+        | SolidError::Unsupported { reason, .. }
+        | SolidError::PortInvariant { reason, .. } => Some(reason),
+        SolidError::Degenerate { .. } => Some("degenerate geometry"),
+        SolidError::NotConverged { .. } => Some("a solve did not converge"),
+        _ => Some("the kernel refuses it"),
+    }
+}
+
+/// The reason of an evaluator's refusal of a curve.
+fn eval_reason(e: &EvalError) -> &'static str {
+    match e {
+        EvalError::Unsupported(_) => "a kind the evaluator does not take",
+        EvalError::Invalid(_) => "invalid geometry",
+        EvalError::TooLarge(_) => "too large",
+        _ => "it cannot be evaluated",
+    }
 }
 
 /// How a chain measures its pieces: by their exact lengths (sketch curves), or along
@@ -72,28 +111,97 @@ pub enum Measure {
     Sampled,
 }
 
-/// A piece of a chain: a kernel curve over a directed interval of its parameter.
+/// The curve of a piece: the kernel's, or a traced intersection curve by its definition.
+pub enum PieceCurve {
+    /// The kernel's curve, on the kernel's parameter.
+    Kernel(Box<KCurve>),
+    /// A traced intersection curve (which the kernel cannot make from its numbers), on its
+    /// record's parameter: the point of both surfaces in the plane through its leader's point
+    /// normal to the leader there ([`CurveEval`]).
+    Traced(CurveEval),
+}
+
+/// A piece of a chain: a curve over a directed interval of its parameter.
 pub struct Piece {
     /// The curve.
-    pub curve: KCurve,
+    pub curve: PieceCurve,
     /// The interval, from where the chain enters the piece to where it leaves it.
     pub interval: [f64; 2],
+}
+
+impl Piece {
+    /// The record curve `record` over `interval` (the record's parameter, from where the chain
+    /// enters it to where it leaves it): the kernel's curve ([`curve_from_parameters`]), or a
+    /// traced intersection curve by its definition.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's signals (a cancel, the fuel running out); a curve it refuses is
+    /// [`SourceRefusal::Refused`], an interval that is not finite
+    /// [`SourceRefusal::NotEvaluated`].
+    pub fn of_record(
+        k: &Kernel,
+        record: &CurveRecord,
+        interval: [f64; 2],
+    ) -> Result<std::result::Result<Piece, SourceRefusal>> {
+        let [a, z] = interval;
+        if !(a.is_finite() && z.is_finite()) {
+            return Ok(Err(SourceRefusal::NotEvaluated));
+        }
+        if let CurveRecord::SurfaceIntersection { .. } = record {
+            return Ok(match CurveEval::new(record) {
+                Ok(c) => Ok(Piece {
+                    curve: PieceCurve::Traced(c),
+                    interval,
+                }),
+                Err(e) => Err(SourceRefusal::Refused(eval_reason(&e))),
+            });
+        }
+        let made = match curve_from_parameters(k, record, [a.min(z), a.max(z)]) {
+            Ok(made) => made,
+            Err(e) => {
+                return match refusal_reason(&e) {
+                    Some(why) => Ok(Err(SourceRefusal::Refused(why))),
+                    None => Err(e),
+                }
+            }
+        };
+        let (lo, hi) = (made.interval.min(), made.interval.max());
+        Ok(Ok(Piece {
+            curve: PieceCurve::Kernel(Box::new(made.curve)),
+            interval: if z < a { [hi, lo] } else { [lo, hi] },
+        }))
+    }
+
+    /// The point at the parameter `t`.
+    fn at(&self, k: &Kernel, t: f64) -> Option<Vec3> {
+        let q = match &self.curve {
+            PieceCurve::Kernel(c) => c.evaluate_point(k, t).ok()?,
+            PieceCurve::Traced(c) => c.point(t)?,
+        };
+        finite(q).then_some(q)
+    }
+
+    /// The first derivative at the parameter `t` (from the left of a knot where `left`).
+    fn derivative(&self, k: &Kernel, t: f64, left: bool) -> Option<Vec3> {
+        match &self.curve {
+            PieceCurve::Kernel(c) => c.evaluate(k, t, 1, left, true).ok()?.get(1).copied(),
+            PieceCurve::Traced(c) => c.parameter_derivs(t).map(|(_, d1)| d1),
+        }
+    }
 }
 
 /// The point `f` (0 to 1) of the way along a piece.
 fn along(k: &Kernel, p: &Piece, f: f64) -> Option<Vec3> {
     let [a, z] = p.interval;
-    let t = a + (z - a) * f.clamp(0.0, 1.0);
-    let q = p.curve.evaluate_point(k, t).ok()?;
-    finite(q).then_some(q)
+    p.at(k, a + (z - a) * f.clamp(0.0, 1.0))
 }
 
 /// The tangent of a piece at the fraction `f` of the way along it, in the chain's direction.
 fn tangent(k: &Kernel, p: &Piece, f: f64) -> Option<Vec3> {
     let [a, z] = p.interval;
     let t = a + (z - a) * f.clamp(0.0, 1.0);
-    let d = p.curve.evaluate(k, t, 1, f >= 1.0, true).ok()?;
-    let d1 = *d.get(1)?;
+    let d1 = p.derivative(k, t, f >= 1.0)?;
     Some(if z < a { -d1 } else { d1 })
 }
 
@@ -108,9 +216,10 @@ pub struct CurveChain<'k> {
 }
 
 impl<'k> CurveChain<'k> {
-    /// The chain of `pieces`, measured by `measure`. `sketch` pieces must meet end to end
-    /// within [`SKETCH_GAP`], and name the joint where they turn most when the chain cannot be
-    /// fitted.
+    /// The chain of `pieces`, measured by `measure`. `sketch` pieces are at most
+    /// [`MAX_CHAIN_CURVES`], must meet end to end within [`SKETCH_GAP`], and name the joint where
+    /// they turn most when the chain cannot be fitted. A traced piece has no exact length here:
+    /// measured [`Measure::Exact`] it is refused as not evaluated (a sketch has none).
     ///
     /// # Errors
     ///
@@ -121,7 +230,7 @@ impl<'k> CurveChain<'k> {
         measure: Measure,
         sketch: bool,
     ) -> Result<std::result::Result<CurveChain<'k>, SourceRefusal>> {
-        if pieces.is_empty() || pieces.len() > MAX_CHAIN_CURVES {
+        if pieces.is_empty() || (sketch && pieces.len() > MAX_CHAIN_CURVES) {
             return Ok(Err(SourceRefusal::Count));
         }
         if sketch {
@@ -142,9 +251,12 @@ impl<'k> CurveChain<'k> {
             starts.push(total);
             let length = match measure {
                 Measure::Exact => {
+                    let PieceCurve::Kernel(c) = &p.curve else {
+                        return Ok(Err(SourceRefusal::NotEvaluated));
+                    };
                     let [a, z] = p.interval;
                     let range = Extent1d::from_min_max(a.min(z), a.max(z));
-                    p.curve.length(k, &range, 1e-12)?
+                    c.length(k, &range, 1e-12)?
                 }
                 Measure::Sampled => {
                     let mut pts = Vec::new();
@@ -226,11 +338,12 @@ pub struct Polyline {
 }
 
 impl Polyline {
-    /// The curve through `pts`.
+    /// The curve through `pts`. An interpolation the kernel refuses is
+    /// [`SourceRefusal::NotFollowed`].
     ///
     /// # Errors
     ///
-    /// Those of the interpolation.
+    /// The kernel's signals (a cancel, the fuel running out).
     pub fn new(pts: &[Vec3]) -> Result<std::result::Result<Polyline, SourceRefusal>> {
         let mut clean: Vec<Vec3> = Vec::new();
         for p in pts {
@@ -253,9 +366,16 @@ impl Polyline {
         }
         let end = params.last().copied().unwrap_or(0.0);
         let degree = (pts.len() - 1).min(3);
-        let knots = interp_knot_vector(&params, degree)?;
-        let curve = interp_given_params(&pts, &params, &KnotVector::from_slice(&knots)?, degree)?;
-        Ok(Ok(Polyline { curve, end }))
+        let made = interp_knot_vector(&params, degree).and_then(|knots| {
+            interp_given_params(&pts, &params, &KnotVector::from_slice(&knots)?, degree)
+        });
+        match made {
+            Ok(curve) => Ok(Ok(Polyline { curve, end })),
+            Err(e) => match refusal_reason(&e) {
+                Some(why) => Ok(Err(SourceRefusal::NotFollowed(why))),
+                None => Err(e),
+            },
+        }
     }
 }
 
@@ -323,6 +443,36 @@ struct Side3 {
 pub struct EdgeFaces<'k> {
     k: &'k Kernel,
     sides: Vec<Side3>,
+}
+
+impl EdgeSide {
+    /// The edge `edge` beside the face of the record surface `surface` over its `domain`
+    /// (`[[u0, u1], [v0, v1]]`), `along` as [`EdgeSide::along`]: the kernel's surface
+    /// ([`surface_from_parameters`]).
+    ///
+    /// # Errors
+    ///
+    /// The kernel's signals (a cancel, the fuel running out); a surface it refuses is
+    /// [`SourceRefusal::FaceRefused`].
+    pub fn of_record(
+        k: &Kernel,
+        edge: Piece,
+        surface: &SurfaceRecord,
+        domain: [[f64; 2]; 2],
+        along: bool,
+    ) -> Result<std::result::Result<EdgeSide, SourceRefusal>> {
+        match surface_from_parameters(k, surface, domain) {
+            Ok((surface, _)) => Ok(Ok(EdgeSide {
+                edge,
+                surface,
+                along,
+            })),
+            Err(e) => match refusal_reason(&e) {
+                Some(why) => Ok(Err(SourceRefusal::FaceRefused(why))),
+                None => Err(e),
+            },
+        }
+    }
 }
 
 impl<'k> EdgeFaces<'k> {
@@ -429,5 +579,198 @@ impl CrossFace for EdgeFaces<'_> {
             outward: b,
             form,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::Frame;
+    use core::f64::consts::FRAC_PI_2;
+
+    fn v(x: f64, y: f64, z: f64) -> Vec3 {
+        Vec3::new(x, y, z)
+    }
+
+    fn near(a: Vec3, b: Vec3, tol: f64) -> bool {
+        dist(a, b) <= tol
+    }
+
+    fn line(k: &Kernel, a: [f64; 3], b: [f64; 3]) -> Piece {
+        let record = CurveRecord::Line { start: a, end: b };
+        Piece::of_record(k, &record, [0.0, 1.0]).unwrap().unwrap()
+    }
+
+    /// Two lines end to end, 10 and 5 long, at a right angle: a point a fraction of the way is
+    /// that fraction of the length along them, the joint is at 10/15, and it turns by π/2.
+    #[test]
+    fn a_chain_of_two_lines_runs_by_length() {
+        let k = Kernel::default();
+        let pieces = vec![
+            line(&k, [0.0; 3], [10.0, 0.0, 0.0]),
+            line(&k, [10.0, 0.0, 0.0], [10.0, 5.0, 0.0]),
+        ];
+        let mut chain = CurveChain::new(&k, pieces, Measure::Exact, true)
+            .unwrap()
+            .unwrap();
+        assert!(near(chain.point(0.5).unwrap(), v(7.5, 0.0, 0.0), 1e-12));
+        assert!(near(chain.point(0.8).unwrap(), v(10.0, 2.0, 0.0), 1e-12));
+        assert!(near(chain.point(1.0).unwrap(), v(10.0, 5.0, 0.0), 1e-12));
+        let joints = chain.joints();
+        assert!(joints.len() == 1 && (joints[0] - 10.0 / 15.0).abs() < 1e-12);
+        let (at, angle) = chain.sharpest_joint().unwrap();
+        assert!(near(at, v(10.0, 0.0, 0.0), 1e-12));
+        assert!((angle - FRAC_PI_2).abs() < 1e-12, "{angle}");
+    }
+
+    /// Sketch pieces that miss each other by more than the sketch gap are refused; a chain of
+    /// sketch pieces is at most [`MAX_CHAIN_CURVES`] long, a chain of edges has no such limit.
+    #[test]
+    fn sketch_chains_meet_end_to_end_and_are_capped() {
+        let k = Kernel::default();
+        let apart = vec![
+            line(&k, [0.0; 3], [10.0, 0.0, 0.0]),
+            line(&k, [10.0, 1e-3, 0.0], [10.0, 5.0, 0.0]),
+        ];
+        let r = CurveChain::new(&k, apart, Measure::Exact, true).unwrap();
+        assert_eq!(r.err(), Some(SourceRefusal::Apart));
+        let many = |k: &Kernel| -> Vec<Piece> {
+            (0..=MAX_CHAIN_CURVES)
+                .map(|i| line(k, [i as f64, 0.0, 0.0], [i as f64 + 1.0, 0.0, 0.0]))
+                .collect()
+        };
+        let r = CurveChain::new(&k, many(&k), Measure::Exact, true).unwrap();
+        assert_eq!(r.err(), Some(SourceRefusal::Count));
+        let mut edges = CurveChain::new(&k, many(&k), Measure::Sampled, false)
+            .unwrap()
+            .unwrap();
+        let end = (MAX_CHAIN_CURVES + 1) as f64;
+        assert!(near(edges.point(1.0).unwrap(), v(end, 0.0, 0.0), 1e-9));
+        assert_eq!(edges.joints().len(), MAX_CHAIN_CURVES);
+    }
+
+    /// A piece over an interval that is not finite is not evaluated (the min and max of a NaN
+    /// would drop it); a traced intersection curve is evaluated by its definition: here the
+    /// line where the planes z = 0 and x = y meet, traced from a leader 0.001 off it, whose
+    /// normal plane at t meets that line at (10t + 0.0005, 10t + 0.0005, 0).
+    #[test]
+    fn pieces_refuse_a_nan_interval_and_trace_an_intersection() {
+        let k = Kernel::default();
+        let record = CurveRecord::Line {
+            start: [0.0; 3],
+            end: [1.0, 0.0, 0.0],
+        };
+        for interval in [[f64::NAN, 1.0], [0.0, f64::NAN], [0.0, f64::INFINITY]] {
+            let r = Piece::of_record(&k, &record, interval).unwrap();
+            assert_eq!(r.err(), Some(SourceRefusal::NotEvaluated));
+        }
+        let h = core::f64::consts::FRAC_1_SQRT_2;
+        let traced = CurveRecord::SurfaceIntersection {
+            surfaces: [
+                Box::new(SurfaceRecord::Plane {
+                    origin: [0.0; 3],
+                    u_axis: [1.0, 0.0, 0.0],
+                    v_axis: [0.0, 1.0, 0.0],
+                }),
+                Box::new(SurfaceRecord::Plane {
+                    origin: [0.0; 3],
+                    u_axis: [h, h, 0.0],
+                    v_axis: [0.0, 0.0, 1.0],
+                }),
+            ],
+            leader: Box::new(CurveRecord::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![[0.0, 0.001, 0.0], [10.0, 10.001, 0.0]],
+            }),
+            tolerance: 1e-6,
+        };
+        let p = Piece::of_record(&k, &traced, [0.0, 1.0]).unwrap().unwrap();
+        assert!(matches!(p.curve, PieceCurve::Traced(_)));
+        for f in [0.0, 0.25, 1.0] {
+            let want = 10.0 * f + 0.0005;
+            assert!(near(along(&k, &p, f).unwrap(), v(want, want, 0.0), 1e-9));
+        }
+        let d = tangent(&k, &p, 0.5).unwrap();
+        assert!(near(d / d.length(), v(h, h, 0.0), 1e-9), "{d:?}");
+    }
+
+    /// Collinear points are followed by the straight line through them, by chord length; a
+    /// point that is not finite is refused.
+    #[test]
+    fn a_polyline_of_collinear_points_is_their_line() {
+        let pts = [
+            v(0.0, 0.0, 0.0),
+            v(1.0, 0.0, 0.0),
+            v(3.0, 0.0, 0.0),
+            v(6.0, 0.0, 0.0),
+        ];
+        let mut p = Polyline::new(&pts).unwrap().unwrap();
+        for t in [0.0, 0.1, 0.5, 0.9, 1.0] {
+            assert!(near(p.point(t).unwrap(), v(6.0 * t, 0.0, 0.0), 1e-12));
+        }
+        let bad = [v(0.0, 0.0, 0.0), v(f64::NAN, 0.0, 0.0)];
+        assert_eq!(
+            Polyline::new(&bad).unwrap().err(),
+            Some(SourceRefusal::NotFinite)
+        );
+    }
+
+    fn faces<'k>(
+        k: &'k Kernel,
+        edge: Piece,
+        s: &SurfaceRecord,
+        d: [[f64; 2]; 2],
+        along: bool,
+    ) -> EdgeFaces<'k> {
+        let side = EdgeSide::of_record(k, edge, s, d, along).unwrap().unwrap();
+        EdgeFaces::new(k, vec![side]).unwrap().unwrap()
+    }
+
+    /// The flat face y ∈ [−10, 0] of z = 0 along its edge on the x axis, its loop running the
+    /// edge from x = 10 to 0: normal +z, outward +y (away from the face), and no curvature.
+    #[test]
+    fn the_frame_of_a_plane() {
+        let k = Kernel::default();
+        let plane = SurfaceRecord::Plane {
+            origin: [0.0; 3],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        };
+        let edge = line(&k, [0.0; 3], [10.0, 0.0, 0.0]);
+        let mut f = faces(&k, edge, &plane, [[0.0, 10.0], [-10.0, 0.0]], false);
+        let frame = f.frame(v(5.0, 0.0, 0.0), v(1.0, 0.0, 0.0)).unwrap();
+        assert!(near(frame.normal, v(0.0, 0.0, 1.0), 1e-12));
+        assert!(near(frame.outward, v(0.0, 1.0, 0.0), 1e-12));
+        assert!(
+            frame.form.iter().all(|x| x.abs() < 1e-12),
+            "{:?}",
+            frame.form
+        );
+    }
+
+    /// A cylinder of radius 10 about the x axis, the face below its edge along (x, 10, 0) (u from
+    /// −π/2 to 0): normal +y, outward +z, straight along the edge (II(t, t) = 0) and bending
+    /// toward the axis across it (II(b, b) = −1/10).
+    #[test]
+    fn the_frame_of_a_cylinder() {
+        let k = Kernel::default();
+        let cylinder = SurfaceRecord::Cylinder {
+            frame: Frame {
+                origin: [0.0; 3],
+                x_axis: [0.0, 1.0, 0.0],
+                y_axis: [0.0, 0.0, 1.0],
+            },
+            radius: 10.0,
+        };
+        let edge = line(&k, [0.0, 10.0, 0.0], [10.0, 10.0, 0.0]);
+        let mut f = faces(&k, edge, &cylinder, [[-FRAC_PI_2, 0.0], [0.0, 10.0]], true);
+        for x in [1.0, 5.0, 9.0] {
+            let frame = f.frame(v(x, 10.0, 0.0), v(1.0, 0.0, 0.0)).unwrap();
+            assert!(near(frame.normal, v(0.0, 1.0, 0.0), 1e-9), "{frame:?}");
+            assert!(near(frame.outward, v(0.0, 0.0, 1.0), 1e-9), "{frame:?}");
+            let [tt, tb, bb] = frame.form;
+            assert!(tt.abs() < 1e-9 && tb.abs() < 1e-9, "{:?}", frame.form);
+            assert!((bb + 0.1).abs() < 1e-9, "{:?}", frame.form);
+        }
     }
 }
