@@ -68,10 +68,10 @@
 //!   unset: on-axis tests use `eps` and side curves use `start_curve_tol`.
 //!   The walls are not moved. Not upstream.
 //! - **A plane covering its trims' control points.** The plane a line square to the axis
-//!   sweeps is upstream's square of 1.1 times the far vertex's radius, grown to 1.1 times
-//!   the farthest control point of its surface of revolution where one lies outside it, so
-//!   that the plane's drop of each trim arc stays its exact control point projection
-//!   (tangency-labs/solidcore#3382). Not upstream.
+//!   sweeps is upstream's square of half side 1.1 times the far vertex's radius, grown to 1.1
+//!   times the largest coordinate along its sides of its surface of revolution's control
+//!   points where one lies outside it, so that the plane's drop of each trim arc stays its
+//!   exact control point projection (tangency-labs/solidcore#3382). Not upstream.
 //! - **Recursion.** None.
 
 use crate::curve::curve::p8::CurveIntersectOptions;
@@ -474,7 +474,9 @@ fn check_edge_on_axis(
 /// The farthest coordinate of `surface`'s control points about `center` along `x` and along
 /// `y`, each in lengths of that vector (not upstream, tangency-labs/solidcore#3382): for the
 /// surface swept by a line square to the axis, with `x` from the axis to its far vertex, the
-/// far vertex is at 1 and an arc's middle control point beyond it.
+/// far vertex is at 1, and the middle control points of the later arc pieces reach up to
+/// 1 / cos 45.5 degrees, about 1.43. A non-finite coordinate adds nothing (`f64::max` drops
+/// NaN), which keeps upstream's square.
 ///
 /// # Errors
 ///
@@ -1060,11 +1062,12 @@ impl RotationalSweepGeometry {
             // Not upstream (tangency-labs/solidcore#3382): the plane's drop of a trim arc is
             // its control points projected, exact only while none is clamped to the plane's
             // domain. An arc of up to 91 degrees has its middle control point at its radius over
-            // the cosine of half its angle, outside the square of 1.1 times the far vertex's
-            // radius at 120 degrees (two arcs of 60): the drop was then fitted at the edge's
-            // tolerance, and the face's area off by that much. Where a control point of the
-            // surface the plane is trimmed by lies outside that square, the square is 1.1 times
-            // the farthest one's coordinate along its sides; otherwise it is upstream's.
+            // the cosine of half its angle, outside the square of half side 1.1 times the far
+            // vertex's radius at 120 degrees (two arcs of 60): the drop was then fitted at the
+            // edge's tolerance, and the face's area off by up to 1e-6 relative. Where a control
+            // point of the surface the plane is trimmed by lies outside that square, the half
+            // side is 1.1 times the farthest one's coordinate along the sides; otherwise it is
+            // upstream's.
             let reach = control_reach(&surf_to_trim, rot_center, x_vect, y_vect)?;
             let swell = if reach > 1.1 { 1.1 * reach } else { 1.1 };
             x_vect = swell * x_vect;
