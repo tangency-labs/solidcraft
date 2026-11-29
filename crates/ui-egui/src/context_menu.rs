@@ -3839,15 +3839,9 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
     show_current_keys(app, &mut list);
     for item in &mut list {
         item.submenu_action = item.id == "ui.appearance";
-        if target == Target::Workspace
-            && let Some((slug, description, tabs)) = workspace_style(item)
-        {
-            item.aliases.push(format!("workspace:menu:{slug}"));
-            item.tip = Some(match tabs {
-                Some(tabs) => format!("{}\n{}", solidcraft_ui_text::tr(description), solidcraft_ui_text::tr(tabs)),
-                None => solidcraft_ui_text::tr(description).to_string(),
-            });
-        }
+    }
+    if target == Target::Workspace {
+        list = workspace_rows(list);
     }
     let pointer = ctx.pointer_hover_pos();
     let just_opened = !std::mem::replace(&mut app.menu.shown, true);
@@ -3929,21 +3923,48 @@ pub fn finish_rename(app: &mut SolveApp, text: Option<&str>, commit: bool) -> Re
     Ok(())
 }
 
-/// How the workspace menu shows each of SolidCraft's workspaces ([`Target::Workspace`]).
-fn workspace_style(item: &Item) -> Option<(&'static str, &'static str, Option<&'static str>)> {
+/// How the workspace menu shows one of SolidCraft's workspaces ([`Target::Workspace`]): the slug of
+/// its handle (`workspace:menu:<slug>`), the message ids of its description and of its tab list,
+/// and its accent ramp (`None`: the main accent).
+struct WorkspaceStyle {
+    slug: &'static str,
+    description: &'static str,
+    tabs: &'static str,
+    ramp: Option<solidcraft_theme::AccentRamp>,
+}
+
+fn workspace_style(item: &Item) -> Option<WorkspaceStyle> {
     if item.params.as_ref().and_then(|params| params.get("workspace")).and_then(Value::as_str).is_some_and(|id| id.starts_with("plugin:")) {
-        return Some((
-            "plugin",
-            if item.enabled { "ui.plugin_workspace.description" } else { "ui.plugin_workspace.unavailable" },
-            Some("ui.plugin_workspace.tabs"),
-        ));
+        return Some(WorkspaceStyle {
+            slug: "plugin",
+            description: if item.enabled { "ui.plugin_workspace.description" } else { "ui.plugin_workspace.unavailable" },
+            tabs: "ui.plugin_workspace.tabs",
+            ramp: None,
+        });
     }
-    match item.label.as_str() {
-        "Design" => Some(("design", "ui.workspace_design_description", Some("ui.workspace_design_tabs"))),
-        "Render" => Some(("render", "ui.workspace_render_description", Some("ui.workspace_render_tabs"))),
-        "Drawing" => Some(("drawing", "ui.workspace_drawing_description", Some("ui.workspace_drawing_tabs"))),
-        _ => None,
-    }
+    let (slug, description, tabs, ramp) = match item.label.as_str() {
+        "Design" => ("design", "ui.workspace_design_description", "ui.workspace_design_tabs", None),
+        "Render" => ("render", "ui.workspace_render_description", "ui.workspace_render_tabs", Some(solidcraft_theme::AccentRamp::Render)),
+        "Drawing" => ("drawing", "ui.workspace_drawing_description", "ui.workspace_drawing_tabs", None),
+        _ => return None,
+    };
+    Some(WorkspaceStyle { slug, description, tabs, ramp })
+}
+
+/// The workspace menu's rows: its heading, then each workspace as a large row with its
+/// description, its ribbon tabs and a Current badge on the one you are in.
+fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
+    let tr = solidcraft_ui_text::tr;
+    let mut rows = vec![Item::heading(tr("ui.ribbon_workspace"))];
+    rows.extend(list.into_iter().map(|mut item| {
+        let Some(style) = workspace_style(&item) else { return item };
+        item.aliases.push(format!("workspace:menu:{}", style.slug));
+        // Translate each tab even when this composed message falls back to English.
+        let tabs = tr(style.tabs).split('·').map(|label| solidcraft_ui_text::tr_label(label.trim())).collect::<Vec<_>>().join(" · ");
+        let badge = (item.shortcut == "current").then(|| tr("ui.workspace_current").to_string());
+        item.detail(crate::ui_kit::ItemDetail { lines: vec![tr(style.description).to_string(), tabs], badge, ramp: style.ramp })
+    }));
+    rows
 }
 
 #[cfg(test)]

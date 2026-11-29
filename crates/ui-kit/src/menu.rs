@@ -149,8 +149,25 @@ pub struct Item {
     pub context: Vec<Item>,
     pub draggable: bool,
     pub lazy_children: bool,
+    /// Shown as a large row: see [`ItemDetail`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Box<ItemDetail>>,
     #[serde(skip)]
     pub widget_id: Option<egui::Id>,
+}
+
+/// What makes an [`Item`] a large row, as the workspace menu draws its workspaces: the icon on a
+/// tinted tile, the label in the heading size with an optional badge beside it (such as
+/// "Current"), and lines of description under it, all accented by one of the theme's ramps.
+/// The host translates the lines and the badge.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ItemDetail {
+    pub lines: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    /// The accent ramp of the stripe, tile and badge; `None` is the main accent.
+    #[serde(skip)]
+    pub ramp: Option<solidcraft_theme::AccentRamp>,
 }
 
 impl Default for Item {
@@ -179,6 +196,7 @@ impl Default for Item {
             context: Vec::new(),
             draggable: false,
             lazy_children: false,
+            detail: None,
             widget_id: None,
         }
     }
@@ -292,6 +310,108 @@ impl Item {
     pub fn secondary(mut self, action: Item) -> Self {
         self.secondary = Some(Box::new(action));
         self
+    }
+    /// Shown as a large row ([`ItemDetail`]).
+    pub fn detail(mut self, detail: ItemDetail) -> Self {
+        self.detail = Some(Box::new(detail));
+        self
+    }
+}
+
+impl ItemDetail {
+    /// At most this many description lines are drawn under the label.
+    pub const MAX_LINES: usize = 2;
+
+    /// The height of a large row with `lines` description lines.
+    pub fn row_height(lines: usize) -> f32 {
+        let t = Tokens::get();
+        t.space_24 * 2.0 + t.space_12 * lines.min(Self::MAX_LINES) as f32
+    }
+
+    /// The side of the tinted tile the icon sits on.
+    fn tile(t: &Tokens) -> f32 {
+        t.space_24 + t.space_16 + t.space_4
+    }
+
+    /// Where the text starts, from the row's left edge.
+    fn text_left(t: &Tokens) -> f32 {
+        t.space_16 + t.space_2 + Self::tile(t) + t.space_12
+    }
+
+    /// The width a large row needs for `label` and its detail, unelided.
+    pub(crate) fn row_width(&self, ctx: &egui::Context, label: &str) -> f32 {
+        let t = Tokens::get();
+        let measure = |text: &str, font: FontId| ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text.to_string(), font, t.form_ink).size().x);
+        let name = measure(solidcraft_ui_text::tr_label(label), crate::type_face::semibold(t.font_heading));
+        let badge = self.badge.as_deref().map_or(0.0, |badge| measure(badge, FontId::proportional(t.font_small)) + t.space_12 + t.space_8);
+        let lines = self.lines.iter().take(Self::MAX_LINES).map(|line| measure(line, FontId::proportional(t.font_body))).fold(0.0, f32::max);
+        Self::text_left(&t) + (name + badge).max(lines) + t.space_12
+    }
+
+    /// Paint `item`'s large row in `r`, `hot` when it is hovered or chosen with the keys.
+    pub(crate) fn paint(&self, ui: &Ui, item: &Item, r: Rect, response: &Response, hot: bool) {
+        let t = Tokens::get();
+        let enabled = item.enabled && ui.is_enabled();
+        let current = item.shortcut == "current";
+        let accent = solidcraft_theme::TabAccent::for_ramp(&t, self.ramp.unwrap_or_default());
+        let mut painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
+        if !enabled {
+            painter.multiply_opacity(0.4);
+        }
+        if current || (enabled && hot) {
+            painter.rect_filled(r, t.control_radius, accent.soft);
+        }
+        // The stripe on the left says which ramp the row belongs to.
+        painter.rect_filled(
+            Rect::from_min_max(pos2(r.left() + t.space_2, r.top() + t.space_8), pos2(r.left() + t.space_2 + t.space_4, r.bottom() - t.space_8)),
+            t.radius_sm / 2,
+            accent.color,
+        );
+        let side = Self::tile(&t);
+        let tile = Rect::from_min_size(pos2(r.left() + t.space_16 + t.space_2, r.center().y - side / 2.0), vec2(side, side));
+        painter.rect_filled(tile, t.radius_xl.saturating_sub(1), accent.soft);
+        let icon = item.icon.as_icon();
+        if !icon.is_blank() {
+            icon.paint_plain(&painter, tile.shrink(t.space_8), 1.0);
+        }
+        let x = r.left() + Self::text_left(&t);
+        let room = (r.right() - x - t.space_8).max(0.0);
+        let ink = if enabled { t.form_ink } else { t.form_dim };
+        let label = solidcraft_ui_text::tr_label(&item.label);
+        let line = |text: &str, font: FontId| {
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, ink);
+            job.wrap.max_width = room;
+            job.wrap.max_rows = 1;
+            painter.layout_job(job)
+        };
+        let name = line(label, crate::type_face::semibold(t.font_heading));
+        let lines: Vec<_> = self.lines.iter().take(Self::MAX_LINES).map(|text| line(text, FontId::proportional(t.font_body))).collect();
+        let gap = t.space_2;
+        let block = name.size().y + lines.iter().map(|galley| galley.size().y + gap).sum::<f32>();
+        let ppp = ui.ctx().pixels_per_point().max(0.5);
+        let snap = |y: f32| (y * ppp).round() / ppp;
+        let mut y = snap(r.center().y - block / 2.0);
+        let name_size = name.size();
+        painter.galley(pos2(x, y), name, ink);
+        if let Some(badge) = &self.badge {
+            let text = painter.layout_no_wrap(badge.clone(), FontId::proportional(t.font_small), if current { t.on_accent } else { accent.ink });
+            let pill = Rect::from_min_size(
+                pos2(x + name_size.x + t.space_8, y + (name_size.y - text.size().y - t.space_3) / 2.0),
+                text.size() + vec2(t.space_12, t.space_3),
+            );
+            painter.rect_filled(pill, t.radius_lg, if current { accent.color } else { accent.soft });
+            painter.galley(pill.min + vec2(t.space_6, t.space_3 / 2.0), text, accent.ink);
+        }
+        y += name_size.y + gap;
+        for galley in lines {
+            let height = galley.size().y;
+            painter.galley(pos2(x, y), galley, ink);
+            y += height + gap;
+        }
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        if enabled && response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
     }
 }
 
