@@ -2359,9 +2359,10 @@ pub fn curve_on_classify_mut_with_seams<O: ClassObject>(
 
 /// [`curve_on_classify_mut_with_seams`], when the curve being classified is already known to be
 /// boundary edge `own_edge` of face `f` (as in a coincident face-pair intersection). Restricting
-/// the self-classification of `own_edge` on its own face to `own_edge` and its own endpoints
-/// prevents an unrelated vertex or parallel edge of `f` across a narrow `(1e-5, 2e-5]` gap from
-/// falsely splitting `own_edge` on its own face.
+/// the self-classification of `own_edge` on its own face to `own_edge`, its endpoints, and edges
+/// of `f` adjacent to those endpoints preserves tangent-corner overlaps while preventing an
+/// unrelated vertex or parallel edge of `f` across a narrow `(1e-5, 2e-5]` gap from falsely
+/// splitting `own_edge` on its own face.
 #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
     k: &Kernel,
@@ -2447,7 +2448,7 @@ fn curve_on_classify_body<O: ClassObject>(
                         .ok_or_else(|| null(OP_CURVE, "unresolvable target loop"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let vertices = if let Some(e) = own_edge.filter(|_| !cc.tgt_loops_only()) {
+            let own_endpoints = if let Some(e) = own_edge.filter(|_| !cc.tgt_loops_only()) {
                 let (v0, v1) = crate::topology::edge::start_end_vertices(objects.brep(), e)?;
                 let mut vs = Vec::with_capacity(2);
                 if let Some(v) = v0 {
@@ -2458,7 +2459,12 @@ fn curve_on_classify_body<O: ClassObject>(
                         vs.push(v);
                     }
                 }
-                vs
+                Some((e, vs))
+            } else {
+                None
+            };
+            let vertices = if let Some((_, ref vs)) = own_endpoints {
+                vs.clone()
             } else {
                 face_vertices(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?
             };
@@ -2510,8 +2516,21 @@ fn curve_on_classify_body<O: ClassObject>(
             cc.intersect_vertices_mut(k, &mut geometry, &vertices, &surface, has_big_gaps, true)?;
 
             // 2nd intersect face edges with the curve
-            let edges = if let Some(e) = own_edge.filter(|_| !cc.tgt_loops_only()) {
-                vec![e]
+            let edges = if let Some((own_e, ref vs)) = own_endpoints {
+                let all_edges =
+                    face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?;
+                let mut kept = Vec::new();
+                for e in all_edges {
+                    if e == own_e {
+                        kept.push(e);
+                        continue;
+                    }
+                    let (a, b) = crate::topology::edge::start_end_vertices(objects.brep(), e)?;
+                    if a.is_some_and(|v| vs.contains(&v)) || b.is_some_and(|v| vs.contains(&v)) {
+                        kept.push(e);
+                    }
+                }
+                kept
             } else {
                 face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?
             };
