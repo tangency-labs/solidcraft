@@ -250,6 +250,57 @@ pub fn drafted_thickness(
         .collect()
 }
 
+/// How the thickness of the drafted wall between `a` and `b` changes across its bisector: the
+/// gradient of [`drafted_thickness`] (mm per mm). It lies in the bisector, square to the line the
+/// two planes meet in, pointing away from it, and is `2 tan(draft / 2)` long: the thickness at
+/// a point `p` of the bisector is the thickness at any other, `q`, plus this vector's dot with
+/// `p - q`. With the mean over a sheet and the sheet's centroid, where the mean holds, it gives
+/// the thickness everywhere on the sheet.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a plane that is not finite, a normal of zero length, or
+/// planes that are not drafted ([`drafted_planes`] answers `None`).
+pub fn drafted_thickness_gradient(
+    kernel: &Kernel,
+    a: &OutwardPlane,
+    b: &OutwardPlane,
+) -> Result<Vec3> {
+    const OP: &str = "surface::face_pair::drafted_thickness_gradient";
+    let Some(d) = drafted_planes(kernel, a, b)? else {
+        return Err(SolidError::InvalidInput {
+            operation: OP,
+            reason: "the two planes are not drafted: parallel, or their normals do not point apart",
+        });
+    };
+    let (ua, ub) = check_planes(OP, a, b)?;
+    // The thickness is -(p . ua + p . ub) / cos(draft / 2) plus a constant: its gradient is
+    // -(ua + ub) / cos(draft / 2), square to the bisector's normal ua - ub.
+    let half_cos = d.bisector.outward.dot(ua);
+    Ok((ua + ub) * (-1.0 / half_cos))
+}
+
+/// How far apart a drafted wall's region and a neighbour's can stand where they only touch, as
+/// a mid-sheet reads them (mm): its region is its faces seen along its bisector's normal, which
+/// stands off a neighbour's, seen along its own, by up to half its thickness times
+/// tan(draft / 2). Counted generously as `thickest` times the draft (radians) over 2, which is
+/// more than that for every draft a wall pairs across.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a thickness or draft that is not finite or is negative.
+pub fn drafted_contact_offset(thickest: f64, draft_degrees: f64) -> Result<f64> {
+    if !(thickest.is_finite()
+        && draft_degrees.is_finite()
+        && thickest >= 0.0
+        && draft_degrees >= 0.0)
+    {
+        return Err(SolidError::InvalidInput {
+            operation: "surface::face_pair::drafted_contact_offset",
+            reason: "the thickness and the draft must be finite and not negative",
+        });
+    }
+    Ok(thickest * (draft_degrees * crate::math::PI / 180.0) * 0.5)
+}
+
 /// `plane` moved `by` behind itself, against its outward normal (a negative `by` moves it in
 /// front): the face of a wall's material `by` in from that face.
 ///
@@ -559,6 +610,49 @@ mod tests {
                 "{s:e}: {d:?}"
             );
             assert!((d.draft - want.draft).abs() < 1e-12, "{s:e}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn a_drafted_walls_thickness_grows_along_its_gradient() {
+        // The 3 degree wedge: the gradient lies in the bisector, square to the line the faces
+        // meet in (along y), 2 tan 1.5 degrees long, and moving along it changes the thickness
+        // by its length per mm.
+        let k = kernel();
+        let (top, bottom) = wedge(3.0);
+        let d = drafted_planes(&k, &top, &bottom).unwrap().unwrap();
+        let g = drafted_thickness_gradient(&k, &top, &bottom).unwrap();
+        let want = 2.0 * (1.5_f64.to_radians()).tan();
+        assert!((g.length() - want).abs() < 1e-12, "{g:?}");
+        assert!(
+            g.dot(d.bisector.outward).abs() < 1e-12 && g.dot(d.x).abs() < 1e-12,
+            "{g:?} {d:?}"
+        );
+        let p = d.bisector.point + d.y * 10.0;
+        let q = p + g * (1.0 / g.length()) * 5.0;
+        let t = drafted_thickness(&k, &top, &bottom, &[p, q]).unwrap();
+        assert!((t[1] - t[0] - 5.0 * want).abs() < 1e-9, "{t:?}");
+        // Parallel planes have no gradient to give.
+        let flat = plane([0.0, 0.0, -1.0], [0.0, 0.0, -1.0]);
+        let lid = plane([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+        assert!(drafted_thickness_gradient(&k, &lid, &flat).is_err());
+    }
+
+    #[test]
+    fn the_contact_offset_is_the_thickest_times_half_the_draft() {
+        let at = drafted_contact_offset(4.0, 6.0).unwrap();
+        assert!(
+            (at - 4.0 * 6.0_f64.to_radians() * 0.5).abs() < 1e-15,
+            "{at}"
+        );
+        assert_eq!(drafted_contact_offset(4.0, 0.0).unwrap(), 0.0);
+        for (t, d) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::INFINITY),
+            (-1.0, 1.0),
+            (1.0, -1.0),
+        ] {
+            assert!(drafted_contact_offset(t, d).is_err(), "{t} {d}");
         }
     }
 

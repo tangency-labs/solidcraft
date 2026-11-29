@@ -17,8 +17,8 @@ use solidcore_record::brep::Loop as Bounds;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::services::face_pair::{
-    CylinderFace, DraftedPlanes, OutwardPlane, axial_range_in, drafted_planes, drafted_thickness, facing_cylinders, facing_planes, inset,
-    material_toward_axis, round_directions,
+    CylinderFace, DraftedPlanes, OutwardPlane, axial_range_in, drafted_contact_offset, drafted_planes, drafted_thickness, drafted_thickness_gradient,
+    facing_cylinders, facing_planes, inset, material_toward_axis, round_directions,
 };
 use solidcraft_kernel::services::mid_joint::{move_edge_onto_line, planes_meeting};
 use solidcraft_kernel::services::mid_sheet::{self as ms, Frame, Wall};
@@ -118,6 +118,17 @@ pub struct Pair {
     /// The angle between the two faces (degrees): 0 for a flat or round wall, up to
     /// [`MAX_DRAFT_DEGREES`] for a drafted one.
     pub draft: f64,
+    /// A point where the wall is `thickness` thick (mm): for a drafted wall the sheet's centroid
+    /// on its bisector, where the mean holds; for a flat wall a point of its mid-plane, for a
+    /// round one a point of its axis (the thickness is the same everywhere).
+    pub thickness_origin: [f64; 3],
+    /// How the thickness changes across the sheet (mm per mm): the wall at a point `p` of the
+    /// sheet is `thickness + thickness_gradient · (p - thickness_origin)` thick. Zero for a flat
+    /// or round wall; for a drafted one it lies in the sheet, square to the line its faces meet
+    /// in, pointing away from it, `2 tan(draft / 2)` long (the kernel's
+    /// `drafted_thickness_gradient`). A shell model takes its thickness from this field, not from
+    /// the mean alone.
+    pub thickness_gradient: [f64; 3],
     /// Area of the sheet the pair gives before its joints are made (mm²).
     pub overlap_area: f64,
     /// Share of the smaller face the overlap covers (0…1).
@@ -614,6 +625,8 @@ fn round_pair(
         thinnest: thickness,
         thickest: thickness,
         draft: 0.0,
+        thickness_origin: a.cylinder.axis_point,
+        thickness_gradient: [0.0; 3],
         overlap_area,
         coverage,
         aspect,
@@ -867,9 +880,28 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
         // walls meet, not a wall both cover ([`competing_area`]): a piece of the overlap counts
         // when any part of it is wider, so a sliver never hides a wall both cover, beside it or
         // joined to it.
-        let contact = touching_slack(p, r, sag);
+        // Curved edges are compared on chords, which can stand off each other by twice their sag
+        // anywhere a curve is, so that much more is taken as touching. An overlap that allowance
+        // dismisses is compared again on chords an eighth as far off, twice: a sliver the chords
+        // made narrows with them, a wall both cover (a straight strip far from any curve) does
+        // not.
+        let compare = |sag: f64| -> std::result::Result<Option<f64>, String> {
+            let contact = touching_slack(p, r, sag)?;
+            shared_overlap(p, r, slack, sag)?.map(|v| competing_area(&v, contact, tol, slack)).transpose()
+        };
+        let mut outcome = compare(sag);
+        if has_curves(p) || has_curves(r) {
+            let mut finer = sag;
+            for _ in 0..2 {
+                if !matches!(outcome, Ok(Some(area)) if area <= 0.0) {
+                    break;
+                }
+                finer *= 0.125;
+                outcome = compare(finer);
+            }
+        }
         let other = r.faces;
-        let note = match shared_overlap(p, r, slack, sag).and_then(|pieces| pieces.map(|v| competing_area(&v, contact, tol, slack)).transpose()) {
+        let note = match outcome {
             Ok(Some(area)) => {
                 if area <= 0.0 {
                     continue;
@@ -1020,10 +1052,10 @@ fn has_curves(p: &Pair) -> bool {
 /// neighbour's (seen along its own) by up to half its thickness times tan(draft / 2); counted
 /// generously as its thickest times the draft (radians) over 2. Curved edges read as chords within
 /// `sag` add twice that. Zero for two flat pairs with straight edges: they touch exactly.
-fn touching_slack(p: &Pair, q: &Pair, sag: f64) -> f64 {
-    let drafted = |x: &Pair| x.thickest * x.draft * (std::f64::consts::PI / 180.0) * 0.5;
+fn touching_slack(p: &Pair, q: &Pair, sag: f64) -> std::result::Result<f64, String> {
+    let drafted = |x: &Pair| drafted_contact_offset(x.thickest, x.draft).map_err(|e| e.to_string());
     let chords = if has_curves(p) || has_curves(q) { 2.0 * sag } else { 0.0 };
-    drafted(p).max(drafted(q)) + chords
+    Ok(drafted(p)?.max(drafted(q)?) + chords)
 }
 
 /// A region's outline alone, its holes filled.
@@ -1191,6 +1223,8 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
         thinnest: gap,
         thickest: gap,
         draft: 0.0,
+        thickness_origin: mid.point,
+        thickness_gradient: [0.0; 3],
         overlap_area,
         coverage,
         aspect,
@@ -1382,8 +1416,10 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let (holes_a, holes_b) = (openings(&ra), openings(&rb));
     let mouths = if holes_a.is_empty() || holes_b.is_empty() { Vec::new() } else { boolean(&holes_a, &holes_b, BoolOp::Intersect)? };
     // Inside the wall, `margin` from both faces: the kernel's wedge between them, each face moved
-    // in.
-    let margin = (tol * 100.0).min(thickest * 0.25);
+    // in. Taken from the wall's thinnest, so the wedge is not empty where the wall is thin (one
+    // from its thickest would leave the thin end blind to an edge inside it); never under twice
+    // the tolerance, which keeps the faces' own edges out.
+    let margin = (tol * 100.0).min(thinnest * 0.25).max(tol * 2.0);
     let inner = [Wall::Drafted { first: inset(&pa, margin).map_err(ops_err(&what))?, second: inset(&pb, margin).map_err(ops_err(&what))? }];
     // A plane or a cylinder that borders both faces spans the wall: an opening through it (a
     // straight bore, a slot) or one of its ends, never material inside it, and never narrowing
@@ -1418,13 +1454,16 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     if overlap_area <= tol * tol {
         return Ok(Drafted::Unproven(thinnest));
     }
-    // Linear across the sheet: its mean is its value at the sheet's centroid, each piece's
-    // weighed by its area.
-    let mut weighed = 0.0;
+    // Linear across the sheet: its mean is its value at the sheet's centroid (its pieces'
+    // centroids weighed by their areas), and the kernel's gradient gives it everywhere else.
+    let mut weighed = Vec2::new(0.0, 0.0);
     for r in &shared {
-        weighed += thickness_at(r.centroid())? * r.area();
+        weighed = weighed + r.centroid() * r.area();
     }
-    let thickness = (weighed / overlap_area).clamp(thinnest, thickest);
+    let centroid = weighed * (1.0 / overlap_area);
+    let thickness = thickness_at(centroid)?.clamp(thinnest, thickest);
+    let thickness_origin = ms::from_frame(&frame, [centroid.x, centroid.y]).map_err(ops_err(&what))?;
+    let thickness_gradient = drafted_thickness_gradient(&pa, &pb).map_err(ops_err(&what))?;
     let exact: f64 = boolean(std::slice::from_ref(&ra), std::slice::from_ref(&rb), BoolOp::Intersect)?.iter().map(Region2::area).sum();
     let filled_over = if overlap_area - exact > tol * tol { overlap_area - exact } else { 0.0 };
     let smaller = ra.area().min(rb.area()).max(f64::MIN_POSITIVE);
@@ -1472,6 +1511,8 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         thinnest,
         thickest,
         draft: d.draft_degrees,
+        thickness_origin,
+        thickness_gradient,
         overlap_area,
         coverage,
         aspect,
@@ -1965,18 +2006,23 @@ pub fn thickness_clusters(analysis: &Analysis) -> Vec<Cluster> {
         // The next thicker pair of any confidence: the next cluster's, or one that needs a
         // decision (chunky, competing, blocked) and could become confident at a lower limit (its
         // rival left out). Only one a limit can tell apart from this cluster: past 1% of its first
-        // and more than twice the slack past its thickest, so the middle plus the slack (what the
-        // scan takes) stops short of it. A wall past the analysis's own limit is no pair, but a
-        // larger limit would take it: the thinnest one it saw counts too.
+        // and past its thickest. A wall past the analysis's own limit is no pair, but a larger
+        // limit would take it: the thinnest one it saw counts too.
         let next = analysis
             .pairs
             .iter()
             // A limit leaves a pair out when it lies below the pair's thickest.
             .map(|p| p.thickest)
             .chain(analysis.beyond)
-            .filter(|t| *t > c.thickness * 1.01 + 1e-6 && *t > c.up_to + 2.0 * slack)
+            .filter(|t| *t > c.thickness * 1.01 + 1e-6 && *t > c.up_to)
             .min_by(f64::total_cmp);
-        c.suggested_limit = next.map_or(own, |n| own.min(0.5 * (c.up_to + n)));
+        // The scan takes what lies within the limit plus the slack: the limit takes this cluster
+        // when it is no less than its thickest less the slack, and leaves the next out when it is
+        // less than the next less the slack. Halfway between the two when they are more than
+        // twice the slack apart (the middle, as for any two thicknesses); closer, halfway along
+        // what is left, the middle less the slack.
+        let between = |n: f64| if n > c.up_to + 2.0 * slack { 0.5 * (c.up_to + n) } else { 0.5 * (c.up_to + n) - slack };
+        c.suggested_limit = next.map_or(own, |n| own.min(between(n)));
     }
     out
 }
@@ -2045,8 +2091,10 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
     let c = completeness(analysis, &built);
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (f, why) in &c.reported {
-        // One line per kind of reason: the kind is the text before the face's own details in brackets.
-        let kind = why.split(" (").next().unwrap_or(why).to_string();
+        // One line per kind of reason: the kind is the text before the face's own details in
+        // brackets. An unchecked candidate keeps its details (which test could not be made, and
+        // on which face): one line for each.
+        let kind = if why.contains("(unchecked: ") { why.clone() } else { why.split(" (").next().unwrap_or(why).to_string() };
         match groups.iter_mut().find(|(k, _)| *k == kind) {
             Some((_, faces)) => faces.push(*f),
             None => groups.push((kind, vec![*f])),
@@ -2747,6 +2795,47 @@ mod tests {
         let strip =
             Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 0.09), Vec2::new(0.0, 0.09)]), holes: vec![] };
         assert_eq!(competing_area(&[strip], 0.1, 0.01, 1e-6).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn a_curve_elsewhere_does_not_hide_a_straight_overlap() {
+        // Two stand-in pairs on one face, flat, at a tolerance of 0.0005 (chords read at a sag of
+        // 0.05, so a comparison with a curve anywhere takes 0.1 more as touching). The first has
+        // a round region (a disc) besides its rectangle; the second overlaps the rectangle in a
+        // straight strip 5 x 0.09, far from the disc. Compared again on finer chords (the
+        // allowance an eighth, then a sixty-fourth), the strip is still there: a wall both cover.
+        let a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
+        let plate = a.pairs[0].clone();
+        let at = |x0: f64, y0: f64, x1: f64, y1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+            holes: vec![],
+        };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(-50.0, 0.0), 5.0), holes: vec![] };
+        let first = Pair { shared: vec![at(0.0, 0.0, 20.0, 10.0), disc], ..plate.clone() };
+        let second = Pair { faces: [plate.faces[0], 99], shared: vec![at(5.0, 9.91, 10.0, 20.0)], ..plate.clone() };
+        let mut pairs = vec![first, second];
+        rivalries(&mut pairs, 0.0005).unwrap();
+        assert!(pairs.iter().all(|p| p.confidence == Confidence::Review), "{pairs:?}");
+        assert!(pairs[0].notes.iter().any(|n| n.contains("competes")), "{:?}", pairs[0].notes);
+    }
+
+    #[test]
+    fn a_review_pair_just_past_a_cluster_is_left_out_by_its_suggested_limit() {
+        // Slack 0.125: a confident drafted pair 2 to 4, and a pair that needs a decision 4.1875
+        // thick, less than twice the slack past it. A limit takes what lies within it plus the
+        // slack, so one between 4 - 0.125 and 4.1875 - 0.125 parts them: halfway along that,
+        // (4 + 4.1875) / 2 - 0.125 = 3.96875, not 6 (which takes both).
+        let mut a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
+        a.tolerance = 0.125;
+        let plate = a.pairs[0].clone();
+        a.pairs = vec![
+            Pair { thickness: 3.0, thinnest: 2.0, thickest: 4.0, draft: 3.0, ..plate.clone() },
+            Pair { thickness: 4.1875, thinnest: 4.1875, thickest: 4.1875, confidence: Confidence::Review, ..plate.clone() },
+        ];
+        let c = thickness_clusters(&a);
+        assert!(c.len() == 1 && (c[0].suggested_limit - 3.96875).abs() < 1e-12, "{c:?}");
+        let limit = c[0].suggested_limit + a.tolerance;
+        assert!(4.0 <= limit && 4.1875 > limit, "{limit}");
     }
 
     #[test]
@@ -3626,6 +3715,45 @@ mod tests {
     }
 
     #[test]
+    fn a_drafted_walls_thickness_field_gives_its_thickness_anywhere_on_the_sheet() {
+        // The 3 degree wedge 60 long: the thickness grows 2 tan 1.5 degrees per mm along the
+        // sheet, square to z (the line the faces meet in runs along z), away from that line (+x
+        // on the whole). From the mean at the sheet's centroid, the field gives the thinnest and
+        // thickest at the sheet's two ends, a distance (thickest - thinnest) / 2 tan 1.5 apart.
+        let p = analyze(&wedge(60.0, 3.0), &opts(10.0)).unwrap().pairs[0].clone();
+        let g = Vec3::new(p.thickness_gradient[0], p.thickness_gradient[1], p.thickness_gradient[2]);
+        let rate = 2.0 * 1.5_f64.to_radians().tan();
+        assert!((g.len() - rate).abs() < 1e-9 && g.z.abs() < 1e-12 && g.x > 0.0, "{g:?}");
+        // The centroid lies halfway across the sheet's length, where the linear thickness is the
+        // mean of its ends.
+        assert!((p.thickness - 0.5 * (p.thinnest + p.thickest)).abs() < 1e-9, "{p:?}");
+        assert!((p.thickness_origin[2] - 20.0).abs() < 1e-9, "{:?}", p.thickness_origin);
+        // A flat plate has no gradient, and its origin is on its mid-plane.
+        let plate = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap().pairs[0].clone();
+        assert_eq!(plate.thickness_gradient, [0.0; 3]);
+        assert!((plate.thickness_origin[2] - 1.0).abs() < 1e-9, "{:?}", plate.thickness_origin);
+    }
+
+    #[test]
+    fn an_edged_void_in_a_drafted_walls_thin_end_is_found_as_in_its_thick_end() {
+        // A 9 degree wedge 60 long, 2 to 11.5 thick, analysed at a tolerance of 0.03 (its margin
+        // from the faces at most 3): a box-shaped void 2 wide (z 10 to 14) near the thin end (x 4
+        // to 6, y 1.0 to 1.8, the wall 2.6 to 2.95 thick there), off the probe in the middle. A
+        // margin taken from the thickest (11.5 / 4 = 2.9) left no room inside the wall there; one
+        // from the thinnest (2 / 4 = 0.5) does: its edges are found, as the same void's are near
+        // the thick end.
+        let loose = Options { tolerance: 0.03, ..opts(15.0) };
+        for (x0, y0) in [(4.0, 1.0), (54.0, 4.0)] {
+            let body =
+                solidcraft_kernel::boolean(&wedge(60.0, 9.0), &cuboid([x0, y0, 10.0], [x0 + 2.0, y0 + 0.8, 14.0]), BoolOp::Cut).unwrap().unwrap();
+            let a = analyze(&body, &loose).unwrap();
+            let wall = a.pairs.iter().find(|p| (p.draft - 9.0).abs() < 1e-9 && p.faces.contains(&face_at(&body, [30.0, 0.0, 30.0]).unwrap()));
+            let notes = wall.map(|p| p.notes.clone()).unwrap_or_default();
+            assert!(notes.iter().any(|n| n.starts_with("blocked")), "{x0}: {:?}", a.pairs);
+        }
+    }
+
+    #[test]
     fn a_wall_drafted_exactly_the_largest_draft_pairs() {
         // 10 degrees, 20 long: 2 to 5.5 thick. Read from the two faces' normals the draft may
         // come out a few units in the last place past 10; it still pairs.
@@ -3813,6 +3941,9 @@ mod tests {
             let reason = a.leftovers.iter().find(|l| l.face == f).map(|l| l.reason.clone());
             assert!(matches!(&reason, Some(Reason::Unchecked { why }) if why.contains("could not be tested")), "{at:?}: {reason:?}");
         }
+        // The build report keeps which test could not be made, and on which face.
+        let said = report(&a, &[]);
+        assert!(said.iter().any(|l| l.contains("unchecked:") && l.contains("could not be tested exactly")), "{said:?}");
     }
 
     #[test]

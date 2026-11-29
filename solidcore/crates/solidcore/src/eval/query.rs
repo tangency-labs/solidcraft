@@ -317,36 +317,41 @@ impl Query {
     }
 
     /// Whether `p`, a point of face `f`'s surface, lies on the face, as [`Query::face_contains`]
-    /// decides it, or `None` where that cannot be decided. Off the face's parameter net (the
-    /// net's nearest point to `p` is further than `accept`) is off the face, when the face's
-    /// domain lies within the net's; `None` where the net cannot place the point (no parameters
-    /// read, a projection that fails). On the net: inside its loops, or on one of its edges; `None`
-    /// where its loops cannot be read (or refuse, `p` on one within rounding) and `p` is on none
-    /// of its edges. The loops are read first: an inside point needs no look at the edges.
+    /// decides it, or `None` where that cannot be decided. When the net's search finds no point
+    /// of it within `accept` of `p`, that is no proof (its starts can miss a basin): `p` is off
+    /// the net, and so off the face, only where the net's whole surface lies away from it (the
+    /// box of its control points, grown by `accept`, [`enclosing_box`]) and the face's domain lies
+    /// within the net's; `None` otherwise, as where the net cannot be read. On the net: inside
+    /// its loops (read first: an inside point needs no look at the edges), or on one of its
+    /// edges; `None` where its loops cannot be read (or refuse, `p` on one within rounding) and
+    /// `p` is on none of its edges.
     fn face_holds(&self, f: usize, p: Vec3, accept: f64) -> Option<bool> {
         let s = self.surfaces.get(f)?.as_ref()?;
         let face = self.record.faces.get(f)?;
-        // Within `accept` first (the usual case, and quick); failing that, the net's nearest
-        // point however far (a spline's projection gives none past `accept`).
-        let uv = s
-            .project(p, None, accept)
-            .or_else(|| s.project(p, None, f64::INFINITY))?;
-        let near = s.point(uv)?;
-        if near.dist(p) > accept {
-            let range = s.domain().range;
-            let within = range.iter().zip(&face.domain).all(|(r, [lo, hi])| match r {
-                None => true,
-                Some((a, b)) => {
-                    let slack = 1e-9 * (b - a).abs() + 1e-12;
-                    *lo >= a - slack && *hi <= b + slack
-                }
-            });
-            return within.then_some(false);
+        if s.project(p, None, accept).is_none() {
+            let within = s
+                .domain()
+                .range
+                .iter()
+                .zip(&face.domain)
+                .all(|(r, [lo, hi])| match r {
+                    None => true,
+                    Some((a, b)) => {
+                        let slack = 1e-9 * (b - a).abs() + 1e-12;
+                        *lo >= a - slack && *hi <= b + slack
+                    }
+                });
+            let away = face
+                .parameters
+                .as_ref()
+                .and_then(enclosing_box)
+                .is_some_and(|(lo, hi)| outside_box(p, lo, hi, accept));
+            return (within && away).then_some(false);
         }
         let uv = self.face_uv(f, p, accept)?;
         match self.inside(f, uv) {
             Some(true) => Some(true),
-            other if self.on_loops(f, p, accept) => Some(true).or(other),
+            _ if self.on_loops(f, p, accept) => Some(true),
             other => other,
         }
     }
@@ -414,7 +419,10 @@ impl Query {
     ///
     /// # Errors
     /// The first face the ray cannot meet exactly and may reach: its enclosing box (grown by
-    /// `accept`) meets the ray within `reach`, or it has none.
+    /// `accept`) meets the ray within `reach`, or it has none; or a face whose surface (a plane,
+    /// a cylinder, any the ray meets exactly) it meets within `reach` where the face cannot say
+    /// whether the point is on it: its parameters or its loops cannot be read, or its parameter
+    /// net's search finds no point there while the net's box does not rule one out.
     pub fn ray(
         &self,
         o: Vec3,
@@ -982,6 +990,19 @@ fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
         }
         _ => None,
     }
+}
+
+/// Whether `p` lies outside the box `lo`..`hi` grown by `accept` and 1e-8 of the box's size (as
+/// [`ray_reaches_box`] grows it, so rounding never puts a point of the box outside it).
+fn outside_box(p: Vec3, lo: Vec3, hi: Vec3, accept: f64) -> bool {
+    let size = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z).max(0.0);
+    let pad = accept.abs() + size * 1e-8;
+    p.x < lo.x - pad
+        || p.x > hi.x + pad
+        || p.y < lo.y - pad
+        || p.y > hi.y + pad
+        || p.z < lo.z - pad
+        || p.z > hi.z + pad
 }
 
 /// Whether the ray from `o` along unit `d` may reach the box `[lo, hi]` ahead of `o`, no further

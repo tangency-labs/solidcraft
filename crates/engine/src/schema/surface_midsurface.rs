@@ -144,6 +144,19 @@ pub struct MidsurfacePair {
     /// The angle between the two faces, degrees: 0 for a flat or round wall; more than 0.5 and at
     /// most 10 for a drafted wall (two planes tilted apart, its sheet on the plane bisecting them).
     pub draft: f64,
+    /// A point (mm, world coordinates) where the wall is `thickness` thick: for a drafted wall
+    /// the sheet's centroid, where its mean holds; for a flat wall a point of its mid-plane, for
+    /// a round one a point of its axis. With `thickness_gradient` it gives the thickness anywhere
+    /// on the sheet.
+    pub thickness_origin: [f64; 3],
+    /// How the thickness changes across the sheet, mm per mm (a vector in world coordinates):
+    /// the wall at a point `p` of the sheet is `thickness + thickness_gradient · (p -
+    /// thickness_origin)` thick. `[0, 0, 0]` for a flat or round wall. For a drafted wall it lies
+    /// in the sheet, square to the line where the two faces' planes meet, pointing away from it,
+    /// and is `2 tan(draft / 2)` long: it is linear across the sheet, so this is exact, and an FE
+    /// shell model reads its element or node thicknesses from it (the mean alone is wrong for a
+    /// taper).
+    pub thickness_gradient: [f64; 3],
     /// The sheet's area before its joints are made, mm².
     pub area: f64,
     /// The share of the smaller face the other covers, 0 to 1.
@@ -180,8 +193,10 @@ pub struct MidsurfaceLeftover {
     pub reason: String,
     /// For `out_of_range`, `too_thin` and `no_overlap`: how far away the facing face is, mm. When
     /// the two are drafted (tilted apart), measured across the wall between them: for
-    /// `out_of_range` its thickest (or, for a wall far past the limit, a thickness it is at least),
-    /// for `too_thin` its thinnest, for `no_overlap` the least it would be between the two faces.
+    /// `out_of_range` its thickest (or, for a wall far past the limit, a thickness it is at
+    /// least; or, for drafted faces that share no area or have a face between them, the least
+    /// distance across, an estimate of the gap rather than one wall's thickness), for `too_thin`
+    /// its thinnest, for `no_overlap` the least it would be between the two faces.
     /// For `too_steep`: the wall's thinnest, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<f64>,

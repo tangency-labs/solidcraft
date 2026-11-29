@@ -808,6 +808,8 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 thinnest: x.thinnest,
                 thickest: x.thickest,
                 draft: x.draft,
+                thickness_origin: x.thickness_origin,
+                thickness_gradient: x.thickness_gradient,
                 area: x.overlap_area,
                 coverage: x.coverage,
                 aspect: x.aspect,

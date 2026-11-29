@@ -321,3 +321,62 @@ fn the_acceptance_bulkhead_pairs_its_drafted_walls_and_reports_its_lofts() {
     let built = s.execute("surface.midsurface", &json!({"body": "Bulkhead", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
     assert!(built.get("created_bodies").and_then(Value::as_array).is_some_and(|b| !b.is_empty()), "{built}");
 }
+
+/// The drafted iso-grid joint (`examples/acceptance/midsurface_isogrid_drafted.json`): a floor 4
+/// thick and two crossing ribs whose sides are drafted 3 degrees each, 4.048 thick at the floor,
+/// 3.0 at mid-height (z = 14) and 1.952 at the top, their mid-planes x = 0 and y = 0. The rib
+/// pairs are drafted walls at 6 degrees, and their thickness field gives the taper everywhere:
+/// what a shell model needs, where the mean alone would be wrong. The sheets build on the right
+/// planes, the floor whole and the ribs from the floor's mid-plane to the top (the T joints).
+/// Not yet: the X at the crossing. Each rib half's sheet stops on the other rib's tapered face,
+/// an edge 3 degrees off the joint line, which the joints do not move onto it (they move an edge
+/// that runs along the joint line): the build says so.
+#[test]
+fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
+    let mut s = Session::default();
+    let script: Value =
+        serde_json::from_str(include_str!("../../../../examples/acceptance/midsurface_isogrid_drafted.json")).unwrap_or_else(|e| panic!("{e}"));
+    s.run_script(&script).unwrap_or_else(|e| panic!("{e}"));
+    let a = s.execute("surface.midsurface_analyze", &json!({"body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
+    assert!(conforms(&schema, &schema, &a), "{a}");
+    let pairs = a.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
+    let num = |p: &Value, k: &str| p.get(k).and_then(Value::as_f64).unwrap_or_else(|| panic!("{k}: {p}"));
+    let vec3 = |p: &Value, k: &str| -> [f64; 3] {
+        let v: Vec<f64> = p.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+        [v.first().copied().unwrap_or(f64::NAN), v.get(1).copied().unwrap_or(f64::NAN), v.get(2).copied().unwrap_or(f64::NAN)]
+    };
+    assert!(pairs.iter().all(|p| p.get("confidence").and_then(Value::as_str) == Some("high")), "{a}");
+    // The floor: four pairs 4 thick, flat (no gradient).
+    let floor: Vec<&Value> = pairs.iter().filter(|p| num(p, "draft") == 0.0).collect();
+    assert!(floor.len() == 4 && floor.iter().all(|p| (num(p, "thickness") - 4.0).abs() < 1e-9 && vec3(p, "thickness_gradient") == [0.0; 3]), "{a}");
+    // The ribs: four drafted pairs (each rib split by the other), 6 degrees between their faces,
+    // 1.952 to 4.048 thick: 3 + 2 tan 3 x 10 at the floor, 3 - 2 tan 3 x 10 at the top.
+    let k = 3.0_f64.to_radians().tan();
+    let ribs: Vec<&Value> = pairs.iter().filter(|p| num(p, "draft") > 0.0).collect();
+    assert_eq!(ribs.len(), 4, "{a}");
+    for p in &ribs {
+        assert!((num(p, "draft") - 6.0).abs() < 1e-9, "{p}");
+        assert!((num(p, "thinnest") - (3.0 - 20.0 * k)).abs() < 1e-6 && (num(p, "thickest") - (3.0 + 20.0 * k)).abs() < 1e-6, "{p}");
+        // The field: the thickness falls 2 tan 3 per mm up, and gives 4.048 at the floor
+        // (z = 4), 3.0 at z = 14 and 1.952 at the top (z = 24); its origin lies on the rib's
+        // mid-plane, x = 0 or y = 0.
+        let (o, g, t) = (vec3(p, "thickness_origin"), vec3(p, "thickness_gradient"), num(p, "thickness"));
+        assert!(g[0].abs() < 1e-12 && g[1].abs() < 1e-12 && (g[2] + 2.0 * k).abs() < 1e-9, "{p}");
+        assert!(o[0].abs() < 1e-9 || o[1].abs() < 1e-9, "{p}");
+        let at = |z: f64| t + g[2] * (z - o[2]);
+        assert!((at(4.0) - (3.0 + 20.0 * k)).abs() < 1e-6 && (at(14.0) - 3.0).abs() < 1e-6 && (at(24.0) - (3.0 - 20.0 * k)).abs() < 1e-6, "{p}");
+    }
+    // The build: the floor whole at z = 2 (4 x 2500), the rib sheets from z = 2 to the top. The
+    // crossing's four slivers, between each half's slanted inner edge (the other rib's half-width,
+    // 1.5 + 12 tan 3 = 2.129 at z = 2 to 1.5 - 10 tan 3 = 0.976 at the top) and the other rib's
+    // mid-plane, are what the X would add: 4 x 22 x (1.5 + tan 3) = 136.6 of the 14400 the
+    // joined sheets would be.
+    let built = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+    let warning = built.get("warning").and_then(Value::as_str).unwrap_or_default();
+    assert!(warning.contains("a joint with the sheet of faces") && warning.contains("was not made"), "{built}");
+    let m = s.execute("inspect.measure", &json!({"bodies": ["Mid"]})).unwrap_or_else(|e| panic!("{e}"));
+    let area = m.pointer("/bodies/0/area_mm2").and_then(Value::as_f64).unwrap_or_else(|| panic!("{m}"));
+    let slivers = 4.0 * 22.0 * (1.5 + k);
+    assert!((area - (14400.0 - slivers)).abs() < 1e-3, "{area} against {}", 14400.0 - slivers);
+}

@@ -8,7 +8,9 @@
 //! converts the arrays; the kernel decides.
 
 use solidcore::surface::face_pair::{
+    drafted_contact_offset as kernel_drafted_contact_offset,
     drafted_planes as kernel_drafted_planes, drafted_thickness as kernel_drafted_thickness,
+    drafted_thickness_gradient as kernel_drafted_thickness_gradient,
     facing_planes as kernel_facing_planes, inset as kernel_inset, OutwardPlane as Plane,
 };
 use solidcore::surface::face_pair_cylinder::{
@@ -133,6 +135,33 @@ pub fn drafted_thickness(
     let points: Vec<Vec3> = points.iter().copied().map(vec).collect();
     run("face_pair::drafted_thickness", |k| {
         kernel_drafted_thickness(k, &plane(a), &plane(b), &points)
+    })
+}
+
+/// How the drafted wall's thickness between `a` and `b` changes across its bisector, mm per mm
+/// ([`solidcore::surface::face_pair::drafted_thickness_gradient`]): in the bisector, square to
+/// the line the planes meet in, away from it, `2 tan(draft / 2)` long.
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of a plane that is not finite, a normal of
+/// zero length, or planes that are not drafted.
+pub fn drafted_thickness_gradient(a: &OutwardPlane, b: &OutwardPlane) -> Result<[f64; 3]> {
+    run("face_pair::drafted_thickness_gradient", |k| {
+        let g = kernel_drafted_thickness_gradient(k, &plane(a), &plane(b))?;
+        Ok([g.x, g.y, g.z])
+    })
+}
+
+/// How far apart a drafted wall's mid-sheet region and a neighbour's can stand where they only
+/// touch, mm ([`solidcore::surface::face_pair::drafted_contact_offset`]): `thickest` times the
+/// draft (`draft_degrees`, in radians) over 2.
+///
+/// # Errors
+/// The kernel's refusal ([`crate::Error::Status`]) of a thickness or draft that is not finite or
+/// is negative.
+pub fn drafted_contact_offset(thickest: f64, draft_degrees: f64) -> Result<f64> {
+    run("face_pair::drafted_contact_offset", |_| {
+        kernel_drafted_contact_offset(thickest, draft_degrees)
     })
 }
 
@@ -381,5 +410,24 @@ mod tests {
         assert!(drafted_thickness(&flat_top, &bottom, &[[0.0, 0.0, 1.0]]).is_err());
         let moved = inset(&at([0.0, 0.0, 2.0], [0.0, 0.0, 4.0]), 0.5).unwrap();
         assert_eq!(moved, at([0.0, 0.0, 1.5], [0.0, 0.0, 1.0]));
+        // The thickness grows 2 tan 2 = 0.0698416... mm per mm (literal), square to y, along
+        // which the planes meet; moving that way from the origin's bisector point adds as much.
+        let g = drafted_thickness_gradient(&top, &bottom).unwrap();
+        let len = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).abs();
+        assert!(
+            (len - 0.069_841_6_f64 * 0.069_841_6).abs() < 1e-8 && g[1].abs() < 1e-15,
+            "{g:?}"
+        );
+        let along =
+            drafted_thickness(&top, &bottom, &[[0.0, 0.0, 1.0], [g[0], g[1], 1.0 + g[2]]]).unwrap();
+        assert!((along[1] - along[0] - len).abs() < 1e-9, "{along:?} {len}");
+        assert!(drafted_thickness_gradient(&flat_top, &bottom).is_err());
+        // The contact offset: 3 mm at 6 degrees (0.104719755 rad) over 2.
+        let off = drafted_contact_offset(3.0, 6.0).unwrap();
+        assert!(
+            (off - 3.0 * 0.104_719_755_119_66 * 0.5).abs() < 1e-12,
+            "{off}"
+        );
+        assert!(drafted_contact_offset(f64::NAN, 1.0).is_err());
     }
 }
