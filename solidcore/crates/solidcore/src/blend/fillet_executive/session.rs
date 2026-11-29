@@ -116,6 +116,7 @@ mod piecewise;
 mod planar_bands;
 mod surface;
 mod tangent_rollover;
+mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
 mod two_offsets;
@@ -1717,6 +1718,9 @@ fn replay_corner_error(
         }
     }
     error.fillet_vertices = note.fillet_vertices.map(map);
+    if note.location.is_some() {
+        error.location = note.location;
+    }
     error.comment.clone_from(&note.comment);
     error.entity_name.clone_from(&note.entity_name);
 }
@@ -4202,19 +4206,12 @@ impl EdgeMapAccess<FilletObject> for SessionObjects<'_> {
                 Ok(edge)
             })
             .collect::<Result<Vec<_>>>()?;
-        let record = self.pseudo.geom(g)?;
-        let Some(side) = record.rails.iter().position(|r| *r == Some(rail)) else {
+        if self.pseudo.geom(g)?.rail_side(rail).is_none() {
             return Err(invalid("mapping rail is not the geometry's"));
-        };
-        // a rail already split (a cliff's) keeps its pieces
-        let others = if side == 0 {
-            &record.other_rails1
-        } else {
-            &record.other_rails2
-        };
-        if !others.is_empty() {
-            return Ok(());
         }
+        // a rail already split (at a cliff, or where another blend's rail touches it) is
+        // offered piece by piece: a piece the stitch split again, where another round's rail
+        // runs along part of it, is split there too; a piece one edge matches whole is kept
         let body = self
             .intermediate
             .as_ref()
@@ -4235,11 +4232,12 @@ impl EdgeMapAccess<FilletObject> for SessionObjects<'_> {
                 )
             },
         )?;
-        let record = self.pseudo.geom_mut(g)?;
-        if side == 0 {
-            record.other_rails1.extend(pieces);
-        } else {
-            record.other_rails2.extend(pieces);
+        if !self
+            .pseudo
+            .geom_mut(g)?
+            .insert_rail_pieces_after(rail, pieces)
+        {
+            return Err(invalid("mapping rail is not the geometry's"));
         }
         Ok(())
     }
@@ -4937,6 +4935,33 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
             radius,
             &joined,
         )
+    }
+
+    fn creation_ball_zone_closed_point(
+        &mut self,
+        k: &mut Kernel,
+        solver: FilletObject,
+    ) -> Result<bool> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        let joined = self.other_blends_edges(id)?;
+        let current = self
+            .solvers
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        let (rolls, law) = ball_regular::rolls_a_ball(current);
+        if !rolls || law {
+            return Ok(false);
+        }
+        Ok(crate::blend::fillet_exact::ball_zone_state(
+            ball_regular::ops_of(current),
+            k,
+            self.target,
+            None,
+            &joined,
+        )? == crate::blend::fillet_exact::CollapsedBallZone::ClosedPointBall)
     }
 
     fn creation_ball_past_an_end(
@@ -5712,6 +5737,13 @@ impl StitchCallback for FilletPatchStitchCallback {
 }
 
 impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
+    fn faces_split_touching_rails(
+        &mut self,
+        k: &mut Kernel,
+        solvers: &[FilletObject],
+    ) -> Result<()> {
+        self.split_touching_rails(k, solvers)
+    }
     fn faces_new_brep(&mut self, k: &mut Kernel) -> Result<FilletObject> {
         let mut body = crate::topology::brep::p3::new_brep(
             k,

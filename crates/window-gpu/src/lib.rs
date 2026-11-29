@@ -14,6 +14,7 @@ pub use egui_wgpu::wgpu;
 pub use egui_winit;
 
 pub mod painter;
+pub mod recovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
 

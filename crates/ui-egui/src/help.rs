@@ -12,7 +12,7 @@ pub const COMMIT: &str = env!("SOLIDCRAFT_COMMIT");
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
 /// The user and developer guide (docs/book, published by .github/workflows/pages.yml).
 pub const DOCS_URL: &str = "https://docs.solidcraft.io/";
-const ATTRIBUTION: &str = include_str!("../../../ATTRIBUTION.md");
+const ATTRIBUTION: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/ATTRIBUTION.md"));
 /// ATTRIBUTION.md as Markdown, parsed once: its tables run to a thousand rows (#7776).
 static ATTRIBUTION_BLOCKS: std::sync::LazyLock<Vec<crate::update::Block>> = std::sync::LazyLock::new(|| crate::update::parse_markdown(ATTRIBUTION));
 use solidcraft_engine::licences::{LICENSE_APACHE, LICENSE_MIT, NOTICE, THIRD_PARTY};
@@ -159,7 +159,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
         for (id, label, icon) in [
             ("docs", "Documentation", "library"),
             ("about", "About SolidCraft", "help"),
-            ("updates", solidcraft_ui_text::tr("update.check_for_updates"), "update"),
+            ("updates", tr!("update.check_for_updates"), "update"),
             ("shortcuts", "Keyboard Shortcuts", "list"),
             ("messages", "Messages…", "list"),
             ("report", "Report an Issue…", "bug_report"),
@@ -172,12 +172,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
         {
             items.push(Item::action(id, label, icon).on_if(available(app, id)));
             if id == "about" && app.header.version == crate::toolbar::VersionPlace::HelpMenu {
-                let label = solidcraft_ui_text::format("help.version", &[("version", crate::update::current_version())]);
+                let label = tr!("help.version", version = crate::update::current_version());
                 items.push(Item::action("version", &label, "update"));
             }
         }
         items.push(Item::sep());
-        items.extend(crate::links::LINKS.iter().map(|link| Item::action(link.id, solidcraft_ui_text::tr(link.menu), link.icon)));
+        items.extend(crate::links::LINKS.iter().map(|link| Item::action(link.id, solidcraft_ui_text::tr_by_id(link.menu), link.icon)));
         let plugins = crate::plugin_slots::items(app, crate::plugin_slots::Slot::Menu("Help"));
         if !plugins.is_empty() {
             items.push(Item::sep());
@@ -209,13 +209,9 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_about"), "help", solidcraft_ui_text::tr_label("About SolidCraft"))
         .cards(2.0)
-        .actions("", "Close", None)
+        .actions("", "ui.close", None)
         .show(ctx, true, |ui| {
-            ui_kit::text(
-                ui,
-                &solidcraft_ui_text::format("help.build", &[("version", VERSION), ("commit", COMMIT), ("date", BUILD_DATE)]),
-                ui_kit::Text::Report("version", false),
-            );
+            ui_kit::text(ui, &tr!("help.build", version = VERSION, commit = COMMIT, date = BUILD_DATE), ui_kit::Text::Report("version", false));
             ui_kit::text(
                 ui,
                 solidcraft_ui_text::tr_label("Open-source parametric 3D CAD in Rust. Licensed MIT OR Apache-2.0."),
@@ -224,7 +220,7 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
             crate::policy::note(app, ui, "about:managed");
             ui.horizontal(|ui| {
                 for link in crate::links::LINKS {
-                    let button = ui_kit::button(ui, solidcraft_ui_text::tr(link.label), ui_kit::Button::Normal).backing_on_hover_text(link.url);
+                    let button = ui_kit::button(ui, solidcraft_ui_text::tr_by_id(link.label), ui_kit::Button::Normal).backing_on_hover_text(link.url);
                     crate::scenario::publish_target(&format!("about:{}", link.id), button.rect);
                     if button.clicked() {
                         crate::links::run(ui.ctx(), link.id);
@@ -237,24 +233,24 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
                 ctx.copy_text(diagnostics(app));
             }
             egui::ScrollArea::vertical().max_height(solidcraft_theme::Tokens::get().control_height * 15.0).show(ui, |ui| {
-                ui_kit::section(ui, "attributions", solidcraft_ui_text::tr("help.attributions"), false, |ui| {
+                ui_kit::section(ui, "attributions", tr!("help.attributions"), false, |ui| {
                     crate::update::markdown_blocks(ui, &ATTRIBUTION_BLOCKS, &solidcraft_theme::Tokens::get());
                 });
-                ui_kit::section(ui, "fonts", solidcraft_ui_text::tr("help.fonts"), false, |ui| {
-                    ui_kit::text(ui, solidcraft_ui_text::tr("help.font_details"), ui_kit::Text::Report("fonts", false));
+                ui_kit::section(ui, "fonts", tr!("help.fonts"), false, |ui| {
+                    ui_kit::text(ui, tr!("help.font_details"), ui_kit::Text::Report("fonts", false));
                 });
-                ui_kit::section(ui, "licences", solidcraft_ui_text::tr("help.licences"), false, |ui| {
+                ui_kit::section(ui, "licences", tr!("help.licences"), false, |ui| {
                     // Indented, so the licences read as the children of Licences (#14388).
                     ui.spacing_mut().indent = solidcraft_theme::Tokens::get().space_14;
                     ui.indent("licence_list", |ui| {
                         for (id, title, text) in
                             [("notice", "help.notice", NOTICE), ("mit", "help.mit", LICENSE_MIT), ("apache", "help.apache", LICENSE_APACHE)]
                         {
-                            ui_kit::section(ui, id, solidcraft_ui_text::tr(title), false, |ui| {
+                            ui_kit::section(ui, id, solidcraft_ui_text::tr_by_id(title), false, |ui| {
                                 ui_kit::text(ui, text, ui_kit::Text::Report(id, false));
                             });
                         }
-                        ui_kit::section(ui, "third_party", solidcraft_ui_text::tr("help.third_party"), false, |ui| {
+                        ui_kit::section(ui, "third_party", tr!("help.third_party"), false, |ui| {
                             if ui_kit::button(ui, solidcraft_ui_text::tr_label("Copy all licences"), ui_kit::Button::Normal).clicked() {
                                 ctx.copy_text(solidcraft_engine::licences::all());
                             }
@@ -303,7 +299,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.help.about = true;
         h.frames(2);
-        let key = |id: &str| format!("dialog:section:{}", solidcraft_ui_text::tr(id));
+        let key = |id: &str| format!("dialog:section:{}", solidcraft_ui_text::tr_by_id(id));
         h.step(&serde_json::json!({"click": {"handle": key("help.licences")}})).unwrap();
         h.frames(2);
         let left = |id: &str| solidcraft_ui_registry::rect_of(&key(id)).map(|r| r.left());

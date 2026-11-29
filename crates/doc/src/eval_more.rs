@@ -1345,6 +1345,10 @@ pub(super) fn sheet_eval(
             bend_relief_shape,
             corners,
             offset,
+            start_setback,
+            end_setback,
+            start_extension,
+            end_extension,
         } if surface_flange_sheet(st, body, f, edges).is_some() => {
             if corners.len() > 2000 {
                 return Err(DocError::Invalid("at most 2000 flange corner choices are supported".into()));
@@ -1372,6 +1376,16 @@ pub(super) fn sheet_eval(
             let offset = match offset {
                 Some(e) => val(vals, e, Kind::Length)?,
                 None => 0.0,
+            };
+            let length = |e: &Option<crate::Expr>| -> Result<f64> {
+                match e {
+                    Some(e) => val(vals, e, Kind::Length),
+                    None => Ok(0.0),
+                }
+            };
+            let ends = crate::sheet_surface_features::FlangeEnds {
+                setback: (length(start_setback)?, length(end_setback)?),
+                extension: (length(start_extension)?, length(end_extension)?),
             };
             // Each edge's own height and angle, else the feature's, and the stretches it bends in:
             // the whole edge, or each run of its segments (see `segment_runs`). Every segment is
@@ -1451,9 +1465,28 @@ pub(super) fn sheet_eval(
             let order = doc.feature_index(f.id).unwrap_or(usize::MAX);
             let mut made = Vec::with_capacity(picks.len());
             let mut square = Vec::with_capacity(picks.len());
+            // At a corner where its edge meets another edge of the feature, a flange neither stops
+            // short nor runs on: the feature closes that corner as it would without them. The
+            // start of an edge is its `b`, its end its `a` (see `SurfaceSheet::flanges_on`).
+            let meets = |k: usize, p, panel: usize| {
+                picks.iter().enumerate().any(|(j, (o, _))| j != k && o.panel == panel && (o.a.dist(p) <= 1e-9 || o.b.dist(p) <= 1e-9))
+            };
+            let own_ends: Vec<crate::sheet_surface_features::FlangeEnds> = picks
+                .iter()
+                .enumerate()
+                .map(|(k, (e, _))| {
+                    let (start, end) = (!meets(k, e.b, e.panel), !meets(k, e.a, e.panel));
+                    let keep = |on: bool, v: f64| if on { v } else { 0.0 };
+                    crate::sheet_surface_features::FlangeEnds {
+                        setback: (keep(start, ends.setback.0), keep(end, ends.setback.1)),
+                        extension: (keep(start, ends.extension.0), keep(end, ends.extension.1)),
+                    }
+                })
+                .collect();
             for (k, (edge, runs)) in picks.into_iter().enumerate() {
                 // One bend for each run: a split edge's butt where its runs meet.
-                let (joints, sides) = sk.flanges_on(edge, &runs, rr, position, offset, from).map_err(named(k))?;
+                let ends = own_ends.get(k).copied().unwrap_or(ends);
+                let (joints, sides) = sk.flanges_on(edge, &runs, rr, position, offset, ends, from).map_err(named(k))?;
                 square.push(sides);
                 if let Some((relief, size)) = own {
                     for &joint in &joints {

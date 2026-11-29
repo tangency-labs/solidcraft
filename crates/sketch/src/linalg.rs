@@ -112,22 +112,44 @@ pub fn rref(a: &mut Mat, tol: f64) -> Vec<usize> {
 /// [`rref`], adding its multiply-adds to `ops`; `None` (the matrix part reduced) once `ops`
 /// passes `budget`.
 pub fn rref_counted(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64) -> Option<Vec<usize>> {
+    reduce(a, tol, ops, budget, false)
+}
+
+/// Reduce using the strongest remaining pivot for 2D sketch diagnostics. Taking a small
+/// pivot solely because its column comes first can amplify finite-difference noise and make
+/// a dependent constraint look independent. Keep the original column indices so the result
+/// still describes the same sketch variables.
+fn reduce_for_analysis(a: &mut Mat, tol: f64) -> Vec<usize> {
+    reduce(a, tol, &mut 0.0, f64::INFINITY, true).unwrap_or_default()
+}
+
+fn reduce(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool) -> Option<Vec<usize>> {
     let mut pivots = Vec::new();
     let mut row = 0;
-    for col in 0..a.cols {
+    for next in 0..a.cols {
         if row >= a.rows {
             break;
         }
+        // Previous pivot columns are zero below their pivot rows.
+        let first = if strongest { 0 } else { next };
+        let end = if strongest { a.cols } else { next + 1 };
         let mut piv = row;
-        let mut best = a.get(row, col).abs();
-        for r in row + 1..a.rows {
-            let v = a.get(r, col).abs();
-            if v > best {
-                best = v;
-                piv = r;
+        let mut col = first;
+        let mut best = if strongest { 0.0 } else { a.get(row, first).abs() };
+        for r in row..a.rows {
+            for c in first..end {
+                let v = a.get(r, c).abs();
+                if v > best {
+                    best = v;
+                    piv = r;
+                    col = c;
+                }
             }
         }
         if !(best > tol) {
+            if strongest {
+                break;
+            }
             continue;
         }
         a.swap_rows(row, piv);
@@ -172,7 +194,7 @@ pub fn rref_counted(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64) -> Option
 /// vector)? Also returns the rank.
 pub fn determined_vars(j: &Mat, tol: f64) -> (Vec<bool>, usize) {
     let mut a = j.clone();
-    let pivots = rref(&mut a, tol);
+    let pivots = reduce_for_analysis(&mut a, tol);
     determined_from(&a, pivots, tol)
 }
 
@@ -183,7 +205,7 @@ pub fn determined_vars(j: &Mat, tol: f64) -> (Vec<bool>, usize) {
 /// column rank.
 pub fn null_mix(j: &Mat, tol: f64, weight: impl Fn(usize) -> f64) -> (Vec<f64>, usize) {
     let mut a = j.clone();
-    let pivots = rref(&mut a, tol);
+    let pivots = reduce_for_analysis(&mut a, tol);
     let mut n = vec![0.0; a.cols];
     let free = (0..a.cols).filter(|c| !pivots.contains(c));
     for (k, f) in free.enumerate() {

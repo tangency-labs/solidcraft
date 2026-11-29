@@ -106,6 +106,8 @@ pub struct AppState {
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
+    /// Window-owned set of plugins with an open panel or workspace.
+    pub listener_open_plugins: Option<BTreeSet<String>>,
     /// Host fetch service for URL installation; native CLI/MCP use the bounded GitHub client by default.
     pub http: Option<github::Client>,
     /// Set by the host for a workspace enter or exit hook: grouped commands that reach files are
@@ -147,9 +149,57 @@ pub struct AppState {
     /// line and headless MCP with `--keep-plugin-approvals`): what this session last read from or wrote to it. `None`: the
     /// grants live only in this session, or the app keeps them itself (the desktop app).
     pub stored: Option<grant_store::Synced>,
+    /// Tests only: see [`AppState::set_time_limit_clock_stopped`]. Scratch sessions copy it, so it
+    /// follows a call onto the worker thread that runs it.
+    #[cfg(any(test, feature = "test-support"))]
+    time_limit_clock_stopped: ClockStopped,
+}
+
+/// Whether a test's plugin calls read a stopped time-limit clock. A session made inside this
+/// crate's own tests starts with it stopped (so how busy the machine is cannot change a test's
+/// result), and a test of the time limit itself sets it running. Every other session, the app's
+/// included, starts running.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), derive(Default))]
+struct ClockStopped(bool);
+
+#[cfg(test)]
+impl Default for ClockStopped {
+    fn default() -> Self {
+        Self(true)
+    }
 }
 
 impl AppState {
+    /// Tests only (feature `test-support`): `true` stops the clock the time limit (`deadline_ms`)
+    /// of each plugin call from this session reads, so how busy the machine is cannot change a
+    /// test's result. Fuel, memory and call counts still stop a plugin. A test of the time limit
+    /// itself leaves it running (`false`, the default), as the app always does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_time_limit_clock_stopped(&mut self, stopped: bool) {
+        self.time_limit_clock_stopped = ClockStopped(stopped);
+    }
+
+    /// Tests only: whether this session's plugin calls read a stopped time-limit clock.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn time_limit_clock_stopped(&self) -> bool {
+        self.time_limit_clock_stopped.0
+    }
+
+    /// A fresh host session for one of `caller`'s plugin calls (an importer's, on its own thread)
+    /// reads the caller's time-limit clock. The app's clock always runs, so this does nothing there.
+    /// Built only where the importers that call it are.
+    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub(crate) fn follow_time_limit_clock(&mut self, caller: &AppState) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.time_limit_clock_stopped = caller.time_limit_clock_stopped;
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = caller;
+    }
+
     /// Compute without publishing settings. Dropping the candidate discards its changes.
     pub fn defer_user_settings(&mut self) {
         self.user.defer_user_settings = true;
@@ -937,7 +987,7 @@ pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
 mod panels;
-pub use panels::{PanelPackage, PanelSnapshot, sync_panels};
+pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1267,9 +1317,15 @@ impl PluginHost for SolidCraftHost {
         panels::set_data(self.transaction.as_mut(), panel, updates)
     }
     fn ui_clear_data(&mut self, panel: &str) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.clear-data from listener".into() });
+        }
         panels::clear_data(self.transaction.as_mut(), panel)
     }
     fn ui_show_panel(&mut self, panel: &str, visible: bool) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.show-panel from listener".into() });
+        }
         panels::show_panel(self.transaction.as_mut(), panel, visible)
     }
     fn granted_command_groups(&self) -> BTreeSet<String> {
@@ -1334,6 +1390,10 @@ impl PluginHost for SolidCraftHost {
     }
     fn is_cancelled(&self) -> bool {
         solidcraft_doc::progress::cancelled()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn time_limit_clock_stopped(&self) -> bool {
+        self.session.plugin_state.time_limit_clock_stopped.0
     }
 }
 
