@@ -941,6 +941,7 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
     let faces = welded.as_deref().unwrap_or(faces);
     let (mut lo, mut hi) =
         (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+    let mut shortest = f64::INFINITY;
     for f in faces {
         for l in &f.loops {
             if l.is_empty() {
@@ -954,12 +955,17 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
                 }
                 lo = lo.min(a).min(b);
                 hi = hi.max(a).max(b);
+                shortest = shortest.min(a.dist(b));
             }
         }
     }
     // The record's working tolerance: 10⁻⁶ of the solid's size, at least 10⁻⁵ mm (the tolerance
-    // of a fitted face, `fill::face_tolerance`).
+    // of a fitted face, `fill::face_tolerance`). SMLib's check holds an edge to its zone, half
+    // the record's tolerance, so an edge whose ends lie nearer than that fails it (a cut's outline
+    // that runs a hair inside a sheet's edge leaves one, #23744). Where an edge is that short,
+    // the record is as fine as that edge, though never finer than 10⁻⁵ mm.
     let tol = (lo.dist(hi) * 1e-6).max(1e-5);
+    let tol = if shortest * 2.0 < tol { shortest.max(1e-5) } else { tol };
     guard("sew", || {
         // Separate fans at a point only where contact is expected (as for edge sheets); a plain
         // sew refuses bodies touching at a vertex.

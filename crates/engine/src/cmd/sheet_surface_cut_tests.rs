@@ -2009,3 +2009,34 @@ fn cuts_on_a_tear_corner_sheet_far_from_origin_succeed_and_slant_across_bend_is_
     assert!(err.contains("not supported yet at a slant, on a roll or across a bend"), "{err}");
     assert!((exact_volume(&s) - v).abs() < 1e-6 * v, "sheet changed after refused cut: {} vs {v}", exact_volume(&s));
 }
+
+/// #23744: an R8 corner round whose arc runs tangent a hair inside the plate's edge leaves a step
+/// that short along the edge. Where the step was shorter than half the sewn body's tolerance
+/// (1.2e-4 mm here, so from about 2e-5 to 6e-5 mm), SMLib's check refused the cut; a plain solid
+/// plate took it. The corner is rounded at every offset, and the body takes a later hole.
+#[test]
+fn a_corner_round_tangent_a_hair_inside_the_edge_cuts_and_takes_a_later_hole() {
+    for d in [1e-5, 3e-5, 5e-5, 6e-5, 1e-4] {
+        let mut s = Session::default();
+        s.set_validation(solidcraft_kernel::Validation::EachFeature);
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.6 mm", "k_factor": 0.48, "bend_radius": "1 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        let c = 8.0 + d;
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Corner"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [c, 8.3], "start": [d, 8.3], "end": [c, 0.3]}));
+        run(&mut s, "sketch.line", json!({"points": [[c, 0.3], [c, -8.0], [-8.0, -8.0], [-8.0, 8.3], [d, 8.3]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Corner", "distance": "5 mm", "direction": "symmetric", "operation": "cut"}));
+        let round = 9600.0 - (c * 8.3 - PI * 16.0) * 1.6;
+        assert!((volume(&mut s) - round).abs() < 1e-3, "d {d}: {} vs {round}", volume(&mut s));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [50, 30], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": "5 mm", "direction": "symmetric", "operation": "cut"}));
+        assert!((volume(&mut s) - (round - PI * 9.0 * 1.6)).abs() < 1e-3, "d {d}: {}", volume(&mut s));
+        assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), Some(1), "d {d}");
+    }
+}
