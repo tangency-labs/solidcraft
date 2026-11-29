@@ -16488,7 +16488,7 @@ fn copied_threads(st: &ModelState, source: &str, name: &str, feature: u64, m: &M
 
 /// Repeated combined mirrors can reflect a marking back onto an existing site.
 /// Provenance is deliberately excluded: the original and copy describe the same thread.
-fn extend_unique_threads(st: &mut ModelState, threads: Vec<ThreadInfo>) {
+fn dedup_threads(st: &mut ModelState) {
     let same = |a: &ThreadInfo, b: &ThreadInfo| {
         let near = |x: f64, y: f64| (x - y).abs() <= 1e-8;
         a.body == b.body
@@ -16505,11 +16505,13 @@ fn extend_unique_threads(st: &mut ModelState, threads: Vec<ThreadInfo>) {
             && near(a.start, b.start)
             && near(a.end, b.end)
     };
-    for thread in threads {
-        if !st.threads.iter().any(|old| same(old, &thread)) {
-            st.threads.push(thread);
+    let mut kept: Vec<ThreadInfo> = Vec::with_capacity(st.threads.len());
+    for thread in std::mem::take(&mut st.threads) {
+        if !kept.iter().any(|old| same(old, &thread)) {
+            kept.push(thread);
         }
     }
+    st.threads = kept;
 }
 
 /// Assign cosmetic records to the exact output lumps after a union splits its result.
@@ -22420,7 +22422,7 @@ fn eval_feature_kind(
                     let pieces = joined.body.lumps()?;
                     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
                     let threads = copied_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
-                    extend_unique_threads(st, threads);
+                    st.threads.extend(threads);
                     let mut outputs = vec![mb.name.clone()];
                     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
                         if k == 0 {
@@ -22435,6 +22437,8 @@ fn eval_feature_kind(
                         }
                     }
                     joined_threads(st, std::slice::from_ref(&mb.name), &outputs)?;
+                    // Only after the union names each record's output body can a reflected copy be matched to the record it lands on.
+                    dedup_threads(st);
                 }
             }
             if let Some(e) = prep_err {

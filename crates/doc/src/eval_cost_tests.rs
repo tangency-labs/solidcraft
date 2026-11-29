@@ -10545,7 +10545,11 @@ fn mirrored_threads_follow_occurrence_past_unrelated_feature() {
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
     let state = model.state();
     let after = state.threads.iter().find(|t| t.feature == mirror).unwrap().axis_point;
-    assert!(after.dist(before + Vec3::new(-7.0, 0.0, 0.0)) < 1e-8);
+    assert!(
+        after.dist(before + Vec3::new(-7.0, 0.0, 0.0)) < 1e-8,
+        "before {before:?} after {after:?} fresh {:?}",
+        eval_fresh_no_cache(&doc).state().threads.iter().find(|t| t.feature == mirror).map(|t| t.axis_point)
+    );
     assert_eq!(state.threads, eval_fresh_no_cache(&doc).state().threads);
 }
 
