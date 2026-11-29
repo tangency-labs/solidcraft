@@ -783,8 +783,9 @@ impl App {
             let software = self.recovery.lost();
             log::error!("graphics: the device was lost ({reason}); making a new one (loss {} this session)", self.recovery.losses);
             solidcraft_engine::note!("SolidCraft graphics: the device was lost ({reason}); making a new one, software {software}");
-            // No crash report: the session goes on, and nothing closed. The loss is in the log and
-            // the session journal.
+            // No crash: the session goes on and nothing closed. The loss is still kept, as a report
+            // of its own kind (`device_lost_recovered`, with the renderer), so it can be counted.
+            solidcraft_engine::crash::device_lost_recovered(&reason);
             solidcraft_engine::crash::phase(&format!("graphics device lost, making a new one: {reason}"));
             // A full-graphics launch that lost its device failed, recovered or not.
             self.full_graphics_up = None;

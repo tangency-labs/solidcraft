@@ -131,11 +131,15 @@ foreach ($case in $cases) {
     $err = if ($stderr.Wait(30000)) { $stderr.Result } else { '(the app output never ended)' }
     Write-Host $err
     if ($ok -and -not $err.Contains($case.Expect)) { $ok = $false; $why = "stderr does not say '$($case.Expect)'" }
-    $reports = @(Get-ChildItem -Recurse -Filter report.json $crashes -ErrorAction SilentlyContinue)
+    $all = @(Get-ChildItem -Recurse -Filter report.json $crashes -ErrorAction SilentlyContinue)
+    # A lost device replaced in place is kept as a report of its own kind, to be counted; it is no crash.
+    $replaced = @($all | Where-Object { (Get-Content $_.FullName -Raw) -match '"kind":\s*"device_lost_recovered"' })
+    $reports = @($all | Where-Object { $replaced -notcontains $_ })
     if ($reports.Count -gt 0) {
         foreach ($r in $reports) { Get-Content $r.FullName | Write-Host }
         if ($ok) { $ok = $false; $why = 'a crash report was written' }
     }
+    if ($ok -and $case.Lose -and $replaced.Count -eq 0) { $ok = $false; $why = 'the replaced device was not recorded (device_lost_recovered)' }
     if (-not $ok) {
         # The app's own log says more than its output (each graphics step it took).
         foreach ($log in @(Get-ChildItem -Recurse -Filter *.log $local -ErrorAction SilentlyContinue)) {
