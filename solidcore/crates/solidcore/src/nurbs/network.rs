@@ -483,10 +483,15 @@ fn finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
-/// `v` made unit, or `None` for a zero or non-finite vector.
+/// The shortest vector [`unit`] makes unit: the floor of the SolidCraft copy this construction
+/// moved from (its `normalized`, at that crate's `EPS`), so a face frame refuses where that copy
+/// refused (a normal, a tangent or an outward direction that all but vanishes).
+const UNIT_FLOOR: f64 = 1e-9;
+
+/// `v` made unit, or `None` for a vector no longer than [`UNIT_FLOOR`] or not finite.
 fn unit(v: Vec3) -> Option<Vec3> {
     let len = v.length();
-    (len > 0.0 && len.is_finite()).then(|| v / len)
+    (gt(len, UNIT_FLOOR) && len.is_finite()).then(|| v / len)
 }
 
 /// The distance from `p` to the segment from `a` to `b`.
@@ -3012,6 +3017,33 @@ mod tests {
                 form: [0.0; 3],
             })
         }
+    }
+
+    /// A face whose normal is shorter than the moved code's floor ([`UNIT_FLOOR`]): refused as
+    /// having no normal, as the SolidCraft copy refused it, not made unit.
+    #[test]
+    fn a_face_normal_below_the_unit_floor_is_refused() {
+        struct Faint;
+        impl CrossFace for Faint {
+            fn frame(&mut self, _: Vec3, _: Vec3) -> Option<FaceFrame> {
+                Some(FaceFrame {
+                    normal: v(0.0, 0.0, 5e-10),
+                    outward: v(0.0, 1.0, 0.0),
+                    form: [0.0; 3],
+                })
+            }
+        }
+        let faint = NetworkCurve {
+            curve: Box::new(F(|t: f64| lerp(v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), t))),
+            condition: Some((Continuity::G1, Box::new(Faint) as Box<dyn CrossFace>)),
+        };
+        let r = refused(
+            vec![faint, line(v(0.0, 5.0, 0.0), v(10.0, 5.0, 0.0))],
+            vec![],
+        );
+        assert_eq!(r, NetworkRefusal::FaceNoNormal { curve: u_id(0) });
+        assert!(unit(v(2e-9, 0.0, 0.0)).is_some());
+        assert!(unit(v(1e-9, 0.0, 0.0)).is_none());
     }
 
     /// A cylinder of radius R about the x axis, the face below its edge at (y = R, z = 0): it
