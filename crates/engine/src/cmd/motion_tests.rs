@@ -1561,6 +1561,226 @@ fn export_animation_streams_gif_in_two_passes_above_palette_budget() {
     assert!(has_blue, "expected blue in global palette under tight budget");
     let _ = std::fs::remove_dir_all(&dir);
 }
+#[test]
+fn export_animation_camera_keys_orbit_easing_and_grid_sequence_guard() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    let dir = out_dir("cam_keys");
+    let gif = dir.join("orbit.gif");
+
+    let cams: Arc<Mutex<Vec<solidcraft_viewport::Camera>>> = Arc::new(Mutex::new(Vec::new()));
+    let cam_rec: Box<crate::capture::Renderer> = Box::new({
+        let cams = Arc::clone(&cams);
+        move |scene, cam, w, h| {
+            cams.lock().unwrap().push(*cam);
+            cpu(scene, cam, w, h)
+        }
+    });
+
+    // Camera-only 360-degree turntable orbit without wrapping yaw modulo 2*PI.
+    let tau = std::f64::consts::TAU;
+    let r = super::animation::export_with(
+        &s,
+        &json!({
+            "path": gif.to_string_lossy(),
+            "camera_keys": [{"at": 0.0, "yaw": 0.0}, {"at": 1.0, "yaw": tau}],
+            "samples": 5,
+            "width": 16,
+            "height": 16
+        }),
+        Some(&*cam_rec),
+    )
+    .unwrap();
+    assert_eq!(r["frames"], 5);
+    {
+        let mut recorded = cams.lock().unwrap();
+        let yaws: Vec<f64> = recorded.iter().map(|c| c.yaw).collect();
+        assert_eq!(yaws.len(), 5);
+        for (i, y) in yaws.iter().enumerate() {
+            let expected = tau * i as f64 / 4.0;
+            assert!((y - expected).abs() < 1e-9, "frame {i}: got {y}, want {expected}");
+        }
+        recorded.clear();
+    }
+
+    // Camera-only default sample count is 61.
+    let r_def = super::animation::export_with(
+        &s,
+        &json!({
+            "path": gif.to_string_lossy(),
+            "camera_keys": [{"at": 0.0, "yaw": 0.0}, {"at": 1.0, "yaw": 1.0}],
+            "width": 16,
+            "height": 16
+        }),
+        Some(&*cam_rec),
+    )
+    .unwrap();
+    assert_eq!(r_def["frames"], 61);
+    cams.lock().unwrap().clear();
+
+    // Study + camera_keys with step and ease_in_out segments.
+    super::animation::export_with(
+        &s,
+        &json!({
+            "study": "Push",
+            "path": gif.to_string_lossy(),
+            "camera_keys": [
+                {"at": 0.0, "yaw": 0.0, "easing": "step"},
+                {"at": 0.5, "yaw": 2.0, "easing": "ease_in_out"},
+                {"at": 1.0, "yaw": 4.0}
+            ],
+            "samples": 5,
+            "width": 16,
+            "height": 16
+        }),
+        Some(&*cam_rec),
+    )
+    .unwrap();
+    {
+        let recorded = cams.lock().unwrap();
+        let yaws: Vec<f64> = recorded.iter().map(|c| c.yaw).collect();
+        assert!((yaws[0] - 0.0).abs() < 1e-9);
+        assert!((yaws[1] - 0.0).abs() < 1e-9, "step segment holds key 0 until at=0.5: {yaws:?}");
+        assert!((yaws[2] - 2.0).abs() < 1e-9);
+        assert!((yaws[3] - 3.0).abs() < 1e-9, "ease_in_out(0.5) == 0.5: {yaws:?}");
+        assert!((yaws[4] - 4.0).abs() < 1e-9);
+    }
+
+    // Sequence reuse is skipped when guides.grid == true + camera_keys, and active when grid == false.
+    let seq_begins = Arc::new(Mutex::new(0usize));
+    struct DummySeq {
+        w: u32,
+        h: u32,
+    }
+    impl crate::capture::Sequence for DummySeq {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, _motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            Ok(crate::capture::Picture { rgba: vec![200; (self.w * self.h * 4) as usize], renderer: "gpu" })
+        }
+    }
+    let sr: Box<crate::capture::SequenceRenderer> = Box::new({
+        let seq_begins = Arc::clone(&seq_begins);
+        move |_scene, w, h| {
+            *seq_begins.lock().unwrap() += 1;
+            Ok(Some(Box::new(DummySeq { w, h })))
+        }
+    });
+    let ck = json!([{"at": 0.0, "yaw": 0.0}, {"at": 1.0, "yaw": 1.0}]);
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "camera_keys": ck, "grid": true, "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    assert_eq!(*seq_begins.lock().unwrap(), 0, "grid + camera_keys must skip sequence reuse");
+
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "camera_keys": ck, "grid": false, "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    assert_eq!(*seq_begins.lock().unwrap(), 1, "!grid + camera_keys reuses GPU sequence");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_animation_camera_keys_exact_time_axes_zoom_and_sequence_upfront() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    let dir = out_dir("cam_keys_edge");
+    let gif = dir.join("edge.gif");
+
+    // 1. Exact key timestamp hit + interior ease_out keeps k0.cam.up strictly before end key.
+    let cams: Arc<Mutex<Vec<solidcraft_viewport::Camera>>> = Arc::new(Mutex::new(Vec::new()));
+    let cam_rec: Box<crate::capture::Renderer> = Box::new({
+        let cams = Arc::clone(&cams);
+        move |scene, cam, w, h| {
+            cams.lock().unwrap().push(*cam);
+            cpu(scene, cam, w, h)
+        }
+    });
+    super::animation::export_with(
+        &s,
+        &json!({
+            "path": gif.to_string_lossy(),
+            "camera_keys": [
+                {"at": 0.0, "yaw": 0.0, "up": "z", "easing": "ease_out"},
+                {"at": 0.5, "yaw": 1.0, "up": "y"},
+                {"at": 1.0, "yaw": 2.0, "up": "z"}
+            ],
+            "samples": 5,
+            "width": 16,
+            "height": 16
+        }),
+        Some(&*cam_rec),
+    )
+    .unwrap();
+    {
+        let recorded = cams.lock().unwrap();
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded[1].up, solidcraft_viewport::UpAxis::Z);
+        assert!((recorded[2].yaw - 1.0).abs() < 1e-9);
+        assert_eq!(recorded[2].up, solidcraft_viewport::UpAxis::Y);
+        assert_eq!(recorded[4].up, solidcraft_viewport::UpAxis::Z);
+    }
+
+    // 2. axes: true + zooming camera_keys (distance changes) skips sequence reuse, whereas axes: false reuses it.
+    let seq_begins = Arc::new(Mutex::new(0usize));
+    struct DummySeq {
+        w: u32,
+        h: u32,
+    }
+    impl crate::capture::Sequence for DummySeq {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, _motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            Ok(crate::capture::Picture { rgba: vec![200; (self.w * self.h * 4) as usize], renderer: "gpu" })
+        }
+    }
+    let sr: Box<crate::capture::SequenceRenderer> = Box::new({
+        let seq_begins = Arc::clone(&seq_begins);
+        move |_scene, w, h| {
+            *seq_begins.lock().unwrap() += 1;
+            Ok(Some(Box::new(DummySeq { w, h })))
+        }
+    });
+    let zoom_ck = json!([{"at": 0.0, "distance": 100.0}, {"at": 1.0, "distance": 200.0}]);
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "camera_keys": zoom_ck, "grid": false, "axes": true, "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    assert_eq!(*seq_begins.lock().unwrap(), 0, "axes + zoom must skip sequence reuse");
+
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": gif.to_string_lossy(), "camera_keys": zoom_ck, "grid": false, "axes": false, "samples": 3, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+    )
+    .unwrap();
+    assert_eq!(*seq_begins.lock().unwrap(), 1, "!grid && !axes reuses sequence even when zooming");
+
+    // 3. Sequence-only (renderer = None) + grid: true + camera_keys fails upfront and preserves existing PNGs.
+    let png_dir = dir.join("pngs");
+    std::fs::create_dir_all(&png_dir).unwrap();
+    let keep = png_dir.join("frame-0001.png");
+    std::fs::write(&keep, b"existing").unwrap();
+    let err = super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Push", "path": png_dir.to_string_lossy(), "camera_keys": zoom_ck, "grid": true, "samples": 3, "width": 16, "height": 16}),
+        None,
+        Some(&*sr),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no renderer"), "expected no renderer error, got: {err}");
+    assert_eq!(std::fs::read(&keep).unwrap(), b"existing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 /// A grounded Base plate, an Arm turning on it about Z (joint `Pivot`) and a Head fixed to the
 /// arm. The Arm's slot sketch projects the arm's own edge and its axis, the Head's bore sketch
 /// an edge of the arm (they move together). With `in_context`, the slot sketch also projects an

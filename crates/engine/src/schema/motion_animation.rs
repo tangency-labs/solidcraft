@@ -48,10 +48,63 @@ pub(crate) const CAMERA_FIELDS: [&str; 7] = ["target", "yaw", "pitch", "roll", "
 /// The handler's message for a camera that isn't finite or is out of range.
 const BAD_CAMERA: &str = "the camera must be finite, with a distance up to 1e15 mm, a pitch within ±π/2 and a fov of 0 (orthographic) to 3 radians";
 
+/// Easing applied across one keyframe interval `[k0, k1]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraEasing {
+    #[default]
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    Step,
+}
+
+impl CameraEasing {
+    pub(crate) fn apply(self, t: f64) -> f64 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            CameraEasing::Linear => t,
+            CameraEasing::EaseIn => t * t,
+            CameraEasing::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+            CameraEasing::EaseInOut => t * t * (3.0 - 2.0 * t),
+            CameraEasing::Step => {
+                if t >= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+/// Validated camera keyframe parsed from `camera_keys`.
+#[derive(Clone, Debug)]
+pub struct CameraKeySpec {
+    pub at: f64,
+    pub easing: CameraEasing,
+    pub fields: Map<String, Value>,
+}
+
+/// What an animation shows on the model, if anything (animations can also drive `camera_keys` alone).
+#[derive(Debug)]
+pub enum AnimatedMotion {
+    /// No model motion: camera-only animation driven by `camera_keys`.
+    CameraOnly,
+    /// An exploded view, by id or name, coming apart (and back together with `back`).
+    View { view: Value, back: bool },
+    /// A motion study, by id or name, played from start to end.
+    Study(Value),
+    /// A joint, by id or name, driven from `from` to `to`: its value `index` (as given; the
+    /// handler checks it against the joint's value count).
+    Joint { joint: Value, index: Option<Value>, from: Value, to: Value },
+}
+
 /// Draw a motion as an animation, frame by frame with the headless renderer: a motion study
-/// played, one joint driven from `from` to `to`, or an exploded view coming apart (and back
-/// together with `back`). Written as an animated GIF, or as a folder of PNG frames. The design
-/// is not changed, nor its placements.
+/// played, one joint driven from `from` to `to`, an exploded view coming apart (and back
+/// together with `back`), or a camera orbit/path via `camera_keys`. Written as an animated GIF, or
+/// as a folder of PNG frames. The design is not changed, nor its placements.
 #[derive(Debug)]
 pub struct ExportAnimationParams {
     /// The `.gif` file, or the folder for the PNG frames.
@@ -68,20 +121,10 @@ pub struct ExportAnimationParams {
     pub motion: AnimatedMotion,
     /// The camera fields given, if any.
     pub camera: Option<Map<String, Value>>,
+    /// Keyframed camera track across normalized time `0..=1`, if given.
+    pub camera_keys: Option<Vec<CameraKeySpec>>,
     /// The frames asked for, if any.
     pub samples: Option<usize>,
-}
-
-/// What an animation shows.
-#[derive(Debug)]
-pub enum AnimatedMotion {
-    /// An exploded view, by id or name, coming apart (and back together with `back`).
-    View { view: Value, back: bool },
-    /// A motion study, by id or name, played from start to end.
-    Study(Value),
-    /// A joint, by id or name, driven from `from` to `to`: its value `index` (as given; the
-    /// handler checks it against the joint's value count).
-    Joint { joint: Value, index: Option<Value>, from: Value, to: Value },
 }
 
 impl ExportAnimationParams {
@@ -108,6 +151,7 @@ impl ExportAnimationParams {
         let (grid, axes) = (flag(o, "grid", true)?, flag(o, "axes", true)?);
         let motion = motion(o)?;
         let camera = o.get("camera").map(camera_fields).transpose()?;
+        let camera_keys = o.get("camera_keys").map(parse_camera_keys).transpose()?;
         let max = MAX_FRAMES.min(if gif { MAX_GIF_PIXELS } else { MAX_PNG_PIXELS } / (width as usize * height as usize));
         let samples = match o.get("samples") {
             None => None,
@@ -118,7 +162,7 @@ impl ExportAnimationParams {
                     .ok_or_else(|| format!("`samples` must be 2…{max} for {width} × {height} frames"))?,
             ),
         };
-        Ok(ExportAnimationParams { path: path.to_string(), width, height, fps, grid, axes, motion, camera, samples })
+        Ok(ExportAnimationParams { path: path.to_string(), width, height, fps, grid, axes, motion, camera, camera_keys, samples })
     }
 }
 
@@ -161,7 +205,15 @@ fn motion(o: &Map<String, Value>) -> Result<AnimatedMotion, String> {
             let back = flag(o, "back", false)?;
             Ok(AnimatedMotion::View { view: id_or_name(view, "`view` must be an id or a name")?, back })
         }
-        (None, None) => Err(picked.into()),
+        (None, None) => {
+            if o.get("camera_keys").is_none() {
+                return Err(picked.into());
+            }
+            if o.contains_key("back") {
+                return Err("`back` goes with an exploded `view`".into());
+            }
+            Ok(AnimatedMotion::CameraOnly)
+        }
         (None, Some(_)) => {
             if o.contains_key("back") {
                 return Err("`back` goes with an exploded `view`".into());
@@ -199,6 +251,11 @@ fn joint_value(v: &Value) -> Result<Value, String> {
 /// camera instead of the session's (each check is on the fields given).
 fn camera_fields(given: &Value) -> Result<Map<String, Value>, String> {
     let fields = given.as_object().ok_or("`camera` must be an object, such as ui.camera's reply")?;
+    validate_camera_map(fields)?;
+    Ok(fields.clone())
+}
+
+fn validate_camera_map(fields: &Map<String, Value>) -> Result<(), String> {
     let mut v = serde_json::to_value(Camera::default()).map_err(|e| e.to_string())?;
     for (k, x) in fields {
         if !CAMERA_FIELDS.contains(&k.as_str()) {
@@ -212,7 +269,45 @@ fn camera_fields(given: &Value) -> Result<Map<String, Value>, String> {
     if !cam.is_valid() || cam.distance > 1e15 || cam.pitch.abs() > std::f64::consts::FRAC_PI_2 || !(0.0..3.0).contains(&cam.fov) {
         return Err(BAD_CAMERA.into());
     }
-    Ok(fields.clone())
+    Ok(())
+}
+
+/// `camera_keys`: 2..=1000 keyframes with strictly increasing `at` in `0..=1`, optional `easing`,
+/// and any subset of [`CAMERA_FIELDS`]. `yaw` is not wrapped so multi-turn orbits work smoothly.
+pub(crate) fn parse_camera_keys(given: &Value) -> Result<Vec<CameraKeySpec>, String> {
+    let items = given
+        .as_array()
+        .filter(|a| (2..=MAX_FRAMES).contains(&a.len()))
+        .ok_or_else(|| format!("`camera_keys` must be an array of 2…{MAX_FRAMES} keyframes"))?;
+    let mut out = Vec::with_capacity(items.len());
+    let mut prev_at: Option<f64> = None;
+    for (i, item) in items.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| format!("`camera_keys[{i}]` must be an object"))?;
+        let at = obj
+            .get("at")
+            .and_then(Value::as_f64)
+            .filter(|t| t.is_finite() && (0.0..=1.0).contains(t) && prev_at.is_none_or(|p| *t > p))
+            .ok_or_else(|| format!("`camera_keys[{i}].at` must be a finite number in 0…1 strictly greater than the previous keyframe"))?;
+        prev_at = Some(at);
+        let easing = match obj.get("easing") {
+            None => CameraEasing::Linear,
+            Some(v) => serde_json::from_value::<CameraEasing>(v.clone())
+                .map_err(|_| format!("`camera_keys[{i}].easing` must be `linear`, `ease_in`, `ease_out`, `ease_in_out`, or `step`"))?,
+        };
+        let mut fields = Map::new();
+        for (k, v) in obj {
+            if k == "at" || k == "easing" {
+                continue;
+            }
+            if !CAMERA_FIELDS.contains(&k.as_str()) {
+                return Err(format!("unknown camera_keys[{i}] field `{k}` (it takes at, easing, {})", CAMERA_FIELDS.join(", ")));
+            }
+            fields.insert(k.clone(), v.clone());
+        }
+        validate_camera_map(&fields)?;
+        out.push(CameraKeySpec { at, easing, fields });
+    }
+    Ok(out)
 }
 
 impl<'de> Deserialize<'de> for ExportAnimationParams {
@@ -245,10 +340,59 @@ impl JsonSchema for ExportAnimationParams {
                 "default": default
             })
         };
+        let camera_field_props = json_schema!({
+            "target": {
+                "description": "The point looked at, [x, y, z] in mm.",
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 3,
+                "maxItems": 3
+            },
+            "yaw": {"description": "Turn about the up axis; 0 looks along +Y, from the front.", "type": "number"},
+            "pitch": {
+                "description": "Elevation of the eye above the ground plane.",
+                "type": "number",
+                "minimum": -std::f64::consts::FRAC_PI_2,
+                "maximum": std::f64::consts::FRAC_PI_2
+            },
+            "roll": {"description": "Turn about the viewing direction.", "type": "number"},
+            "distance": {
+                "description": "From the target to the eye, in mm.",
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1e15
+            },
+            "fov": {
+                "description": "Vertical field of view; 0 is orthographic.",
+                "type": "number",
+                "minimum": 0,
+                "exclusiveMaximum": 3
+            },
+            "up": {"description": "The world's up axis.", "enum": ["z", "y"]}
+        });
+        let mut camera_key_props = camera_field_props.as_value().as_object().cloned().unwrap_or_default();
+        camera_key_props.insert(
+            "at".into(),
+            serde_json::json!({
+                "description": "Normalized position in the clip, 0…1, strictly increasing across keyframes.",
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+            }),
+        );
+        camera_key_props.insert(
+            "easing".into(),
+            serde_json::json!({
+                "description": "Easing curve across the segment starting at this keyframe. Default: `linear`.",
+                "enum": ["linear", "ease_in", "ease_out", "ease_in_out", "step"],
+                "default": "linear"
+            }),
+        );
         json_schema!({
             "description": "Draw a motion as an animation, frame by frame with the headless renderer: a motion study played (`study`), \
-                one joint driven from `from` to `to` (`joint`), or an exploded view coming apart (`view`, and back together with \
-                `back`). Written as an animated GIF, or as a folder of PNG frames. The design is not changed, nor its placements.",
+                one joint driven from `from` to `to` (`joint`), an exploded view coming apart (`view`, and back together with \
+                `back`), or a camera path (`camera_keys`). Written as an animated GIF, or as a folder of PNG frames. The design is \
+                not changed, nor its placements.",
             "type": "object",
             "properties": {
                 "path": {
@@ -297,47 +441,34 @@ impl JsonSchema for ExportAnimationParams {
                 "from": {"description": end_description("starts")},
                 "to": {"description": end_description("ends")},
                 "camera": {
-                    "description": "The camera the frames are drawn from: fields of ui.camera's reply. Fields left out keep the \
+                    "description": "The base camera the frames are drawn from: fields of ui.camera's reply. Fields left out keep the \
                         default view: view.apply's camera, or the home view framing the model (for an exploded view, both \
                         assembled and exploded). Angles in radians.",
                     "type": "object",
-                    "properties": {
-                        "target": {
-                            "description": "The point looked at, [x, y, z] in mm.",
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 3,
-                            "maxItems": 3
-                        },
-                        "yaw": {"description": "Turn about the up axis; 0 looks along +Y, from the front.", "type": "number"},
-                        "pitch": {
-                            "description": "Elevation of the eye above the ground plane.",
-                            "type": "number",
-                            "minimum": -std::f64::consts::FRAC_PI_2,
-                            "maximum": std::f64::consts::FRAC_PI_2
-                        },
-                        "roll": {"description": "Turn about the viewing direction.", "type": "number"},
-                        "distance": {
-                            "description": "From the target to the eye, in mm.",
-                            "type": "number",
-                            "exclusiveMinimum": 0,
-                            "maximum": 1e15
-                        },
-                        "fov": {
-                            "description": "Vertical field of view; 0 is orthographic.",
-                            "type": "number",
-                            "minimum": 0,
-                            "exclusiveMaximum": 3
-                        },
-                        "up": {"description": "The world's up axis.", "enum": ["z", "y"]}
-                    },
+                    "properties": camera_field_props,
                     "additionalProperties": false
+                },
+                "camera_keys": {
+                    "description": format!(
+                        "Keyframed camera track across the clip (2…{MAX_FRAMES} keyframes with strictly increasing `at` in 0…1). \
+                         Can animate alone or alongside `study`, `joint`, or `view`. `yaw` is interpolated without wrapping mod 2π \
+                         so full turntable orbits work cleanly. Omitted camera fields fall back to the resolved base camera."
+                    ),
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": MAX_FRAMES,
+                    "items": {
+                        "type": "object",
+                        "properties": Value::Object(camera_key_props),
+                        "required": ["at"],
+                        "additionalProperties": false
+                    }
                 },
                 "samples": {
                     "description": format!(
                         "How many frames, 2…{MAX_FRAMES}, with at most 2^30 pixels in all for explicit GIF `samples` and PNG frames \
                          (omitted `samples` on a GIF keeps the 2^26-pixel default cap: 4 at 4096 × 4096). Default: the study's steps + 1, \
-                         100 for a joint, 41 for an exploded view (81 with `back`)."
+                         100 for a joint, 41 for an exploded view (81 with `back`), or 61 for camera-only."
                     ),
                     "type": "number",
                     "minimum": 2,
@@ -345,7 +476,19 @@ impl JsonSchema for ExportAnimationParams {
                 }
             },
             "required": ["path"],
-            "oneOf": [{"required": ["view"]}, {"required": ["study"]}, {"required": ["joint"]}],
+            "oneOf": [
+                {"required": ["view"]},
+                {"required": ["study"]},
+                {"required": ["joint"]},
+                {
+                    "allOf": [
+                        {"required": ["camera_keys"]},
+                        {"not": {"required": ["view"]}},
+                        {"not": {"required": ["study"]}},
+                        {"not": {"required": ["joint"]}}
+                    ]
+                }
+            ],
             "anyOf": [
                 {"not": {"required": ["joint"]}},
                 {
