@@ -145,10 +145,9 @@ pub struct CircleFrame {
     pub centre: Vec3,
     /// Square to the circle's axis: world X projected, else world Y where the axis is world X.
     pub x: Vec3,
-    /// Square to the circle's axis: `z` crossed with `x`.
+    /// Square to the circle's axis: the axis out of the material (against the drill) crossed
+    /// with `x`.
     pub y: Vec3,
-    /// Along the circle's axis, out of the material (against the drill).
-    pub z: Vec3,
     pub radius: f64,
 }
 
@@ -162,7 +161,7 @@ impl CircleFrame {
         if !(oy.is_finite() && oy.abs() < 1e9) {
             return Err(DocError::Invalid("the circle offset's Y must be a length".into()));
         }
-        Ok(self.centre + self.x * ox + self.y * oy)
+        Ok(solidcraft_kernel::affine::parallelogram_point(self.centre.into(), self.x.into(), self.y.into(), ox, oy).into())
     }
 
     /// The offset (X, Y) of `p` from the centre.
@@ -200,20 +199,21 @@ pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&s
     let c = crate::kernel::edge_circle(&b.body, index)
         .ok_or_else(|| DocError::Invalid("the reference edge is not a circle or an arc: pick a round edge".into()))?;
     let axis: Vec3 = *c.axis;
-    let affine = solidcraft_kernel::affine::distance_along;
-    if affine([0.0; 3], down.into(), axis.into()).abs() < 1.0 - 1e-6 {
+    if solidcraft_kernel::affine::distance_along([0.0; 3], down.into(), axis.into()).abs() < 1.0 - 1e-6 {
         return Err(DocError::Invalid("the reference circle's axis is not along the hole's direction: pick a circle square to it".into()));
     }
-    let z = -down;
-    // The kernel's frame square to `z` with its `y` along world X's part square to `z` (world
-    // Y's where the axis is world X): that `y` is the offset's X, and its `x` turned back is
-    // the offset's Y (`z × X`).
-    let [across, x] = solidcraft_kernel::affine::frame_axes(z.into(), [1.0, 0.0, 0.0])
-        .or_else(|_| solidcraft_kernel::affine::frame_axes(z.into(), [0.0, 1.0, 0.0]))
+    // The kernel's frame about the drill, its `y` along world X's part square to the drill
+    // (world Y's where the drill is along world X): that is the offset's X, and the frame's `x`
+    // is the offset's Y, the axis out of the material crossed with it.
+    let [y, x] = solidcraft_kernel::affine::frame_axes(down.into(), [1.0, 0.0, 0.0])
+        .or_else(|_| solidcraft_kernel::affine::frame_axes(down.into(), [0.0, 1.0, 0.0]))
         .map_err(|_| DocError::Invalid("the reference circle's plane".into()))?;
-    let (x, y) = (Vec3::from(x), -Vec3::from(across));
-    let centre = c.center + z * affine(c.center.into(), z.into(), at.into());
-    Ok(CircleFrame { body: b.name.clone(), edge: index, centre, x, y, z, radius: c.radius })
+    let (x, y) = (Vec3::from(x), Vec3::from(y));
+    // The circle's axis meets the face's plane (through the hole's point) at the centre.
+    let face = solidcore_record::Plane::new(at, x, y).ok_or_else(|| DocError::Invalid("the reference circle's plane".into()))?;
+    let centre = solidcraft_kernel::points::line_plane_point(&face, c.center, down)
+        .ok_or_else(|| DocError::Invalid("the reference circle's axis does not meet the hole's face".into()))?;
+    Ok(CircleFrame { body: b.name.clone(), edge: index, centre, x, y, radius: c.radius })
 }
 
 /// Whether `p` lies on the flat face a reference frame was made for.
