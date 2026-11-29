@@ -40,15 +40,17 @@ pub struct MidsurfaceParams {
     /// The solid, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
-    /// The thickest wall to pair across. Default: the analysis's suggestion (the thickest
-    /// confident wall thickness found, half as much again, below the next one).
+    /// The thickest wall to pair across. A drafted wall (two faces tilted apart) is taken when its
+    /// thickest section is no thicker. Default: the analysis's suggestion (the thickest confident
+    /// wall thickness found, half as much again, below the next one).
     #[serde(default)]
     pub max_thickness: Option<LengthExpr>,
-    /// The thinnest wall to pair across. Default: 0.
+    /// The thinnest wall to pair across. A drafted wall is taken when its thinnest section is no
+    /// thinner. Default: 0.
     #[serde(default)]
     pub min_thickness: Option<LengthExpr>,
-    /// Walls whose span is less than this many times their thickness need a decision (chunky,
-    /// not shell-like). Default: 5. With `pairs`, it only decides which of the pairs not chosen
+    /// Walls whose span is less than this many times their thickness (a drafted wall's thickest)
+    /// need a decision (chunky, not shell-like). Default: 5. With `pairs`, it only decides which of the pairs not chosen
     /// the `warning` says need a decision.
     #[serde(default)]
     pub min_aspect: Option<f64>,
@@ -102,13 +104,16 @@ pub struct MidsurfaceAnalyzeParams {
     /// The solid, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
-    /// The thickest wall to pair across. Default: the suggestion from a first look at the body.
+    /// The thickest wall to pair across. A drafted wall (two faces tilted apart) is taken when its
+    /// thickest section is no thicker. Default: the suggestion from a first look at the body.
     #[serde(default)]
     pub max_thickness: Option<LengthExpr>,
-    /// The thinnest wall to pair across. Default: 0.
+    /// The thinnest wall to pair across. A drafted wall is taken when its thinnest section is no
+    /// thinner. Default: 0.
     #[serde(default)]
     pub min_thickness: Option<LengthExpr>,
-    /// Walls whose span is less than this many times their thickness need a decision. Default: 5.
+    /// Walls whose span is less than this many times their thickness (a drafted wall's thickest)
+    /// need a decision. Default: 5.
     #[serde(default)]
     pub min_aspect: Option<f64>,
 }
@@ -121,12 +126,13 @@ pub struct MidsurfacePair {
     /// A point inside each face: what `pairs` takes to build this pair.
     pub points: [[f64; 3]; 2],
     /// The wall's thickness, mm. For a drafted wall, its mean over the area its two faces share
-    /// (what the sheet carries); `thinnest` and `thickest` give its range.
+    /// (what the sheet carries), measured along the sheet's normal; `thinnest` and `thickest`
+    /// give its range.
     pub thickness: f64,
     /// The wall's thinnest over the area its two faces share, mm: `thickness` for a flat or round
-    /// wall. On a curved edge of that area it is read within 1e-4 of the body's size times
-    /// 2 tan(draft / 2). The thickness limits take a pair when its thinnest and thickest both lie
-    /// within them.
+    /// wall. Where that area has a curved edge it is read on chords, within 1e-4 × the body's size
+    /// (its bounding-box diagonal, mm) × 2 tan(draft / 2): under a micrometre for most parts. The
+    /// thickness limits take a pair when its thinnest and thickest both lie within them.
     pub thinnest: f64,
     /// The wall's thickest over the area its two faces share, mm: `thickness` for a flat or round
     /// wall. Read as `thinnest` is. `aspect` is read against it.
@@ -162,10 +168,14 @@ pub struct MidsurfaceLeftover {
     /// looks back nearer than `min_thickness`), `no_overlap` (a face looks back within the limits
     /// but the two do not overlap), `too_steep` (a planar face looks back across material within
     /// the limits, but the two lean `draft` degrees apart, past the 10 degrees a drafted wall may
-    /// have), or `no_facing_face`.
+    /// have), or `no_facing_face` (also for two planar faces leaning 45 degrees or more apart: a
+    /// chamfer or a slope is not looked at as a wall).
     pub reason: String,
-    /// For `out_of_range`, `too_thin` and `no_overlap`: how far away the facing face is, mm. For
-    /// `too_steep`: the wall's thinnest, mm.
+    /// For `out_of_range`, `too_thin` and `no_overlap`: how far away the facing face is, mm. When
+    /// the two are drafted (tilted apart), measured across the wall between them: for
+    /// `out_of_range` its thickest (or, for a wall far past the limit, a thickness it is at least),
+    /// for `too_thin` its thinnest, for `no_overlap` the least it would be between the two faces.
+    /// For `too_steep`: the wall's thinnest, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<f64>,
     /// For `too_steep`: the angle between the two faces, degrees.

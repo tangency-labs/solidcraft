@@ -88,9 +88,9 @@ pub struct Pair {
     /// The thinnest and the thickest the wall is over the area its two faces share (mm): both
     /// `thickness` for a flat or round wall; for a drafted wall, at that area's corners nearest and
     /// farthest from the line the two planes meet in. A curved edge of that area is read as chords
-    /// within 1e-4 of the body's size, so on one the two are read within that times
-    /// 2 tan(draft / 2) (under a micrometre for a 40 mm body at 9 degrees). The thickness limits
-    /// take the wall when both lie within them.
+    /// within 1e-4 × the body's size (its bounding-box diagonal), so on one the two are read within
+    /// that × 2 tan(draft / 2) (under a micrometre for a 40 mm body at 9 degrees). The thickness
+    /// limits take the wall when both lie within them.
     pub thinnest: f64,
     /// See `thinnest`.
     pub thickest: f64,
