@@ -441,6 +441,12 @@ pub enum TrimTarget {
     /// evaluation. A line square to the member gives a square end; a slanted line, a slanted end
     /// through it. A line along the member gives no end.
     Line { line: crate::ObjectRef },
+    /// A face of a body, flat or curved: the end is run on past it and cut by the face's
+    /// surface, extended; the piece holding the member's middle is kept.
+    Surface { surface: crate::ObjectRef },
+    /// A body that is not a member: the end is run on past it and coped to it (a solid cut out
+    /// of the member, a surface body cutting it); the piece holding the member's middle is kept.
+    Body { body: crate::BodyName },
 }
 
 /// Which end of a member a trim moves.

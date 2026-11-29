@@ -11376,6 +11376,17 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool) {
                 out.push(Sel::SketchCurve { id: c.id.clone(), sketch: None });
             }
         }
+        // Its 3D lines, arcs and splines, as a click takes them (window: wholly on screen and
+        // inside). Ink strokes are taken below, on the placement drawn. A sketch dialog's
+        // marquee keeps to the plane's curves.
+        if app.dialog.is_none() && !off("sketch") && !off("sketch_curves") {
+            for w in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
+                let pts = to2(&w.pts);
+                if (bx.crossing || pts.len() == w.pts.len()) && bx.takes(&pts) {
+                    out.push(Sel::SketchCurve { id: w.id.clone(), sketch: None });
+                }
+            }
+        }
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
         for (i, p) in ss.sketch.points.iter().enumerate().filter(|_| !off("sketch") && !off("sketch_points")) {
             if accepts.is_none_or(|a| a & crate::selection::SKETCH_POINTS != 0)
@@ -12939,6 +12950,49 @@ mod tests {
         box_select(&mut h.app, &proj, BoxSel::from_drag(screen(97.0, 3.0), screen(113.0, -3.0)), false);
         assert_eq!(h.app.session.selection, [Sel::ExternalSketchCurve { sketch, id }]);
         assert_eq!(crate::brush_3d::copy_strokes(&h.app).unwrap()[0].points, [[100.0, 0.0, 0.0], [110.0, 0.0, 0.0]]);
+    }
+
+    /// #24178: a box in the sketch being edited takes its 3D lines and arcs as it takes the
+    /// ordinary curves, window (wholly inside) and crossing (touching) alike.
+    #[test]
+    fn a_marquee_in_the_edited_sketch_takes_its_3d_curves() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+        let id = |r: serde_json::Value| r["curves"][0].as_str().unwrap().to_owned();
+        let flat = id(h.app.run("sketch.line", json!({"points":[[0,0],[40,0]],"infer":false})).unwrap());
+        let on = id(h.app.run("sketch.line3d", json!({"points":[[0,20,0],[40,20,0]]})).unwrap());
+        let above = id(h.app.run("sketch.line3d", json!({"points":[[0,40,20],[40,40,20]]})).unwrap());
+        let arc = id(h.app.run("sketch.arc3d", json!({"start":[0,60,0],"through":[20,60,20],"end":[40,60,0]})).unwrap());
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[20,30,0],"distance":300}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let curves = |h: &crate::scenario::Harness| -> std::collections::BTreeSet<String> {
+            h.app
+                .session
+                .selection
+                .iter()
+                .filter_map(|s| match s {
+                    Sel::SketchCurve { id, sketch: None } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let all: std::collections::BTreeSet<String> = [&flat, &on, &above, &arc].into_iter().cloned().collect();
+        // Left to right, around everything.
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-15.0, 75.0), screen(55.0, -15.0)), false);
+        assert_eq!(curves(&h), all, "window");
+        // Right to left, across the middle of every piece.
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(25.0, 70.0), screen(15.0, -10.0)), false);
+        assert_eq!(curves(&h), all, "crossing");
+        // A window that cuts the pieces takes none of them.
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(15.0, 70.0), screen(25.0, -10.0)), false);
+        assert!(curves(&h).is_empty(), "a window takes only what is wholly inside");
+        // The selection filter's curve switch holds for them too.
+        h.app.ui.pick_off.push("sketch_curves".into());
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-15.0, 75.0), screen(55.0, -15.0)), false);
+        assert!(curves(&h).is_empty(), "filtered out");
     }
 
     #[test]
