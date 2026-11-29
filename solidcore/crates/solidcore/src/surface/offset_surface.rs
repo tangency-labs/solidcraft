@@ -1155,16 +1155,26 @@ impl OffsetSurface {
     /// The base surface's point at `uv`, extended past its domain as the offset is, with no
     /// offset applied.
     pub fn base_point_extending(&mut self, k: &Kernel, uv: Point2) -> Result<Point3> {
+        let r = self.base_point_extending_for_call(k, uv);
+        self.fold_pending_extension();
+        r
+    }
+
+    /// [`OffsetSurface::base_point_extending`] with no extension stored: an extension made
+    /// serves this call only, as [`OffsetSurface::evaluate_point`] evaluates.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetSurface::base_point_extending`].
+    pub fn base_point_extending_for_call(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
         // a base that is itself an offset is evaluated as itself, with the offset it carries
         if matches!(self.surface.kind(), SurfaceKind::OffsetSurface(_)) {
             return self.surface.evaluate_point(k, uv);
         }
-        let r = self.with_extension(|ext| {
+        self.with_extension(|ext| {
             let (surface, uv) = self.surface_in_use(k, ext, &self.surface, uv)?;
             surface.evaluate_point(k, uv)
-        });
-        self.fold_pending_extension();
-        r
+        })
     }
 
     /// [`OffsetSurface::evaluate_point`], storing an extension it makes in
