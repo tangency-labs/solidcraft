@@ -811,13 +811,10 @@ mod tests {
         assert!(definition_surface(&k, &rec, &net).is_err());
     }
 
-    /// A rational net (unit weights) is refused by the certificate for its own reason, passed on
-    /// typed, not reported as a bound it misses.
-    #[test]
-    fn a_rational_net_is_refused_for_its_reason() {
-        let k = Kernel::new(&KernelOptions::default());
-        let (s, _) = sheet(&k);
-        let (rec, net) = written(&k, &s);
+    /// The sheet's net with every control point's weight set to `w` (`w = 1`: the same points, stored
+    /// rational; else the homogeneous points scaled by `w`).
+    fn weighted(k: &Kernel, s: &Surface, w: f64) -> (FaceDefinition, Surface) {
+        let (rec, net) = written(k, s);
         let SurfaceKind::BSpline(net_nurb) = net.kind() else {
             panic!("a B-spline net");
         };
@@ -825,14 +822,47 @@ mod tests {
         let rows: Vec<Vec<CPoint>> = g
             .cpts()
             .iter()
-            .map(|r| r.iter().map(|p| CPoint::new(p.x, p.y, p.z, 1.0)).collect())
+            .map(|r| {
+                r.iter()
+                    .map(|p| CPoint::new(w * p.x, w * p.y, w * p.z, w))
+                    .collect()
+            })
             .collect();
         let (du, dv) = g.degrees();
         let rational = Nurb::new(rows, du, dv, g.u_knots().to_vec(), g.v_knots().to_vec()).unwrap();
-        let rational = Surface::from(BSplineSurface::from_nurb(rational, false));
-        let error = definition_surface(&k, &rec, &rational)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("a net is a bicubic spline"), "{error}");
+        assert!(rational.is_rational());
+        (
+            rec,
+            Surface::from(BSplineSurface::from_nurb(rational, false)),
+        )
+    }
+
+    /// A net with a weight other than one is refused by the certificate for its own reason, passed
+    /// on typed, not reported as a bound it misses.
+    #[test]
+    fn a_net_with_a_weight_other_than_one_is_refused_for_its_reason() {
+        let k = Kernel::new(&KernelOptions::default());
+        let (s, _) = sheet(&k);
+        let (rec, net) = weighted(&k, &s, 2.0);
+        let error = definition_surface(&k, &rec, &net).unwrap_err().to_string();
+        assert!(
+            error.contains("a net is a polynomial spline, not rational"),
+            "{error}"
+        );
+    }
+
+    /// A net stored with every weight exactly one is the polynomial net: it is certified, and
+    /// reads back with the definition it was written with.
+    #[test]
+    fn a_net_with_every_weight_one_is_certified_as_the_polynomial_it_is() {
+        let k = Kernel::new(&KernelOptions::default());
+        let (s, bound) = sheet(&k);
+        let (rec, unit) = weighted(&k, &s, 1.0);
+        let read = definition_surface(&k, &rec, &unit)
+            .unwrap()
+            .unwrap_or_else(|proved| panic!("proved {proved} past {bound}"));
+        assert_eq!(read.certified_bound(), bound);
+        let definition = read.offset_definition().expect("the definition is kept");
+        assert_eq!(definition.distance, 2.0);
     }
 }

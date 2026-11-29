@@ -1020,6 +1020,36 @@ fn patch_bound(
     Ok((bound, splits))
 }
 
+/// The net `g` as a polynomial spline. A net stored with a weight on every point whose weights are
+/// all exactly one is the polynomial net itself (the homogeneous coordinates `(x, y, z, 1)` are the
+/// points): dropping the weights changes no number, so the certificate reads it as one, with no
+/// tolerance on the weights. A net with a weight other than one is rational, which the certificate
+/// does not cover.
+fn polynomial_form(g: &Nurb) -> Result<std::borrow::Cow<'_, Nurb>> {
+    if !g.is_rational() {
+        return Ok(std::borrow::Cow::Borrowed(g));
+    }
+    if g.cpts().iter().flatten().any(|c| c.w != 1.0) {
+        return Err(invalid("a net is a polynomial spline, not rational"));
+    }
+    let rows = g
+        .cpts()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|c| CPoint::new(c.x, c.y, c.z, NOW))
+                .collect()
+        })
+        .collect();
+    Ok(std::borrow::Cow::Owned(Nurb::new(
+        rows,
+        g.p(),
+        g.q(),
+        g.u_knots().to_vec(),
+        g.v_knots().to_vec(),
+    )?))
+}
+
 /// `offset_net_bound`: the distance of the net `g` from the offset `S + d n` of the base `s`,
 /// proved from the two numbers alone: the sheet's certificate on each patch, the smaller of the
 /// patch's bound and its quarter patches' (no tolerance, so a writer and a reader that hold the
@@ -1030,7 +1060,7 @@ fn patch_bound(
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a rational net, a net not bicubic, a non-finite or zero distance, or a
+/// `InvalidInput` for a net with a weight other than one, a net not bicubic, a non-finite or zero distance, or a
 /// patch that crosses a breakpoint of the base; `Degenerate` where a normal vanishes; a
 /// cancel.
 pub(crate) fn offset_net_bound(
@@ -1043,7 +1073,9 @@ pub(crate) fn offset_net_bound(
     if !(d.is_finite() && d != 0.0) {
         return Err(invalid("an offset distance is finite and not zero"));
     }
-    if g.is_rational() || g.degrees() != (DEGREE, DEGREE) {
+    let g = polynomial_form(g)?;
+    let g = g.as_ref();
+    if g.degrees() != (DEGREE, DEGREE) {
         return Err(invalid("a net is a bicubic spline"));
     }
     let b = Binomials::new();
