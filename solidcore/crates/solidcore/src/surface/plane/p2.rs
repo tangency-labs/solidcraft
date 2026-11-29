@@ -83,6 +83,7 @@
 
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::ellipse::p2::foot_angle;
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::{BoundedLineOptions, Line};
 use crate::error::surface::SurfaceFailure;
@@ -1732,13 +1733,25 @@ impl Plane {
             let vec = point1 - center;
             let dx = vec.dot(x_axis);
             let dy = vec.dot(y_axis);
-            let enter_ang_rad = det::atan2(radius_x / radius_y * dy, dx);
+            let enter_ang_rad = foot_angle(
+                dx,
+                dy,
+                radius_x,
+                radius_y,
+                det::atan2(radius_x / radius_y * dy, dx),
+            );
 
             // ellipse end angle Rad
             let vec = point2 - center;
             let dx = vec.dot(x_axis);
             let dy = vec.dot(y_axis);
-            let exit_ang_rad = det::atan2(radius_x / radius_y * dy, dx);
+            let exit_ang_rad = foot_angle(
+                dx,
+                dy,
+                radius_x,
+                radius_y,
+                det::atan2(radius_x / radius_y * dy, dx),
+            );
 
             // ellipse start/stop angles deg with periodicity
             let enter_ang_deg = anal_ivl
@@ -1761,7 +1774,6 @@ impl Plane {
             // trim arc to input circle domain (status ignored)
             let trim_ivls =
                 ignored(anal_ivl.intersect_periodic(&arc_ivl, 360.0, true))?.unwrap_or_default();
-
             // for every trimmed arc interval
             for trim_ivl in trim_ivls {
                 // Check for degenerate.

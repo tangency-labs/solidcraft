@@ -31,6 +31,7 @@ use crate::math::det;
 use std::borrow::Cow;
 
 use crate::curve::curve::Curve;
+use crate::curve::ellipse::p2::foot_angle;
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
 use crate::error::{Result, SolidError};
@@ -166,7 +167,8 @@ pub fn record_parameter(record: &Record, interval: [f64; 2], t: f64, at: Point3)
     let [moved, _] = turned(interval);
     let near = t.to_radians() + (lo - moved);
     let d = at - p3(frame.origin);
-    let angle = det::atan2(d.dot(p3(frame.y_axis)) / ry, d.dot(p3(frame.x_axis)) / rx);
+    let (dx, dy) = (d.dot(p3(frame.x_axis)), d.dot(p3(frame.y_axis)));
+    let angle = foot_angle(dx, dy, rx, ry, det::atan2(dy / ry, dx / rx));
     angle + TAU * ((near - angle) / TAU).round()
 }
 
@@ -759,7 +761,8 @@ fn form_angles(
     ry: f64,
 ) -> Result<Option<Extent1d>> {
     let d = nurbs.evaluate_point(nurbs.natural_interval().min())? - o;
-    let a0 = det::atan2(d.dot(y) / ry, d.dot(x) / rx).to_degrees();
+    let (dx, dy) = (d.dot(x), d.dot(y));
+    let a0 = foot_angle(dx, dy, rx, ry, det::atan2(dy / ry, dx / rx)).to_degrees();
     let Some(mut sweep) = conic_turn(nurbs, o, x, y, rx, ry)? else {
         return Ok(None);
     };
