@@ -6,7 +6,7 @@ use solidcraft_doc::{BodyName, Expr, FacePick, FeatureKind, MorphMapMode, MorphP
 
 use super::CommandSpec;
 use super::features::add_feature;
-use crate::params::{bad, expr, str_, vec3};
+use crate::params::{bad, opt_expr, str_, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::surface_morph::MorphSurfaceParams;
 use crate::schema::{TypedContract, output_schema_for};
@@ -82,8 +82,8 @@ fn morph_surface(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad(cmd, format!("unknown `map_mode` `{other}` (expected `normal_to_normal` or `translate`)"))),
     };
 
-    let scale = expr(p, "scale").unwrap_or_else(|| Expr::from("1"));
-    let tolerance = expr(p, "tolerance").unwrap_or_else(|| Expr::from("0.01 mm"));
+    let scale = opt_expr(cmd, p, "scale")?.unwrap_or_else(|| Expr::from("1"));
+    let tolerance = opt_expr(cmd, p, "tolerance")?.unwrap_or_else(|| Expr::from("0.01 mm"));
     let flip_u = p.get("flip_u").and_then(Value::as_bool).unwrap_or(false);
     let flip_v = p.get("flip_v").and_then(Value::as_bool).unwrap_or(false);
     let swap_uv = p.get("swap_uv").and_then(Value::as_bool).unwrap_or(false);

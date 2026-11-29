@@ -8,7 +8,7 @@ use solidcraft_doc::{BodyName, CELL_GRID_MAX_SIDES, CELL_GRID_MIN_SIZE, CellGrid
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, profiles, sketch_key};
-use crate::params::{bad, bool_, expr, req_expr, str_, string_list};
+use crate::params::{bad, bool_, expr, opt_expr, req_expr, str_, string_list};
 use crate::schema::cell_grid::CellGridParams;
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -247,7 +247,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let size = if is_sketch { None } else { Some(size_param(s, p, "size", cmd)?) };
     let web = size_param(s, p, "web", cmd)?;
-    let angle = expr(p, "angle");
+    let angle = opt_expr(cmd, p, "angle")?;
     if let Some(a) = &angle {
         check_expr(s, a, Kind::Angle, cmd, "angle")?;
     }

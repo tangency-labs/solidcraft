@@ -675,3 +675,19 @@ fn a_circular_pattern_angle_that_is_out_of_range_is_refused_not_a_full_turn() {
         assert_eq!(s.doc.to_json(), before, "{bad}");
     }
 }
+
+/// Every optional expression key of the other commands that read one is refused out of range:
+/// the same cause as the revolve angle, walked over their keys.
+#[test]
+fn an_optional_number_out_of_range_is_refused_by_name_on_every_command() {
+    for (cmd, key) in [("solid.revolve", "angle"), ("solid.revolve", "angle2"), ("surface.revolve", "angle")] {
+        for bad in [json!(1e9), json!(-1e9)] {
+            let mut s = Session::default();
+            profile(&mut s, false);
+            let mut p = json!({"sketch": "Profile", "axis": {"origin": [0, 0, 0], "dir": [0, 1, 0]}, "count": 3});
+            p[key] = bad.clone();
+            let err = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(err.contains(&format!("`{key}`")) && err.contains("out of range"), "{cmd} {key} {bad}: {err}");
+        }
+    }
+}

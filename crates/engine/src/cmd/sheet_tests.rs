@@ -11997,3 +11997,42 @@ fn flange_set_backs_follow_parameters_and_bad_ones_are_refused() {
         assert_eq!(s.doc.features.len(), features, "{p}");
     }
 }
+
+/// An edge flange's or a fold's angle out of range is refused, never read as the 90 degree
+/// default. Every optional length or angle key of the two commands is walked.
+#[test]
+fn a_sheet_flange_or_fold_key_out_of_range_is_refused_not_defaulted() {
+    let rig = || {
+        let mut s = Session::default();
+        for (c, p) in [
+            ("sheet.manage_rules", json!({"name":"AL2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","active":true})),
+            ("sketch.create", json!({"plane":"XY","name":"Base"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[200,100]})),
+            ("sketch.finish", json!({})),
+            ("sheet.flange", json!({"sketch":"Base"})),
+        ] {
+            run(&mut s, c, p);
+        }
+        s
+    };
+    let flange = json!({"type":"edge","edges":[{"point":[100,0,2]}],"height":"20 mm","position":"inside"});
+    let fold = json!({"points":[[100,0,2],[100,100,2]],"fixed":[20,50,2]});
+    let mut cases = Vec::new();
+    for key in ["angle", "radius", "corner_relief", "offset", "start_setback", "end_setback", "start_extension", "end_extension"] {
+        cases.push(("sheet.flange", &flange, key));
+    }
+    for key in ["angle", "radius"] {
+        cases.push(("sheet.fold", &fold, key));
+    }
+    for (cmd, base, key) in cases {
+        for bad in [json!(1e9), json!(1e308), json!(-1e9)] {
+            let mut s = rig();
+            let mut p = base.clone();
+            p[key] = bad.clone();
+            let before = s.doc.to_json();
+            let err = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(err.contains(&format!("`{key}`")) && err.contains("out of range"), "{cmd} {key} {bad}: {err}");
+            assert_eq!(s.doc.to_json(), before, "{cmd} {key} {bad}");
+        }
+    }
+}

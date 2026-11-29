@@ -3875,3 +3875,28 @@ fn repeated_dependents_checks_do_not_pin_superseded_timelines_before_delete() {
     let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((volume - 32_000.0).abs() < 1e-3, "expected 32000 mm3 after deleting BossB, got {volume}");
 }
+
+/// A chamfer's `distance2` or `angle` out of range is refused, never read as left out (an
+/// equal-distance chamfer). A 20 mm cube with a 1 x 1 chamfer along an edge loses 20 x 1/2 x 1 x 1
+/// = 10 mm3 (7990); with a second distance of 5 it loses 20 x 1/2 x 1 x 5 = 50 (7950).
+#[test]
+fn a_chamfer_key_out_of_range_is_refused_not_left_out() {
+    let rig = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0]}));
+        s
+    };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut s = rig();
+    run(&mut s, "solid.chamfer", json!({"edges":[[10,0,20]],"distance":1,"distance2":5}));
+    assert!((volume(&mut s) - 7950.0).abs() < 1e-6);
+    for key in ["distance2", "angle"] {
+        for bad in [json!(1e9), json!(1e308), json!(-1e9)] {
+            let mut s = rig();
+            let mut p = json!({"edges":[[10,0,20]],"distance":1});
+            p[key] = bad.clone();
+            let err = s.execute("solid.chamfer", &p).unwrap_err().to_string();
+            assert!(err.contains(&format!("`{key}`")) && err.contains("out of range"), "{key} {bad}: {err}");
+        }
+    }
+}

@@ -97,15 +97,22 @@ pub fn expr_problem(v: Option<&Value>) -> &'static str {
     }
 }
 
-/// Refuse an angle given as a number too large to carry (1e9 or more in size). [`expr`] reads
-/// such a number as no value at all, so a caller that then defaults would turn a 1e9 degree
-/// revolve into a full turn, silently. Other values `expr` cannot read are left to the caller.
-pub(crate) fn angle_number_in_range(p: &Value, key: &str, cmd: &str) -> crate::Result<()> {
-    match p.get(key) {
-        Some(Value::Number(n)) if expr(p, key).is_none() => {
-            Err(bad(cmd, format!("`{key}` is out of range: {n} (an angle is more than 0 and at most 360 degrees in size)")))
-        }
-        _ => Ok(()),
+/// An optional expression parameter: `Ok(None)` when the key is absent or `null`, `Ok(Some(_))`
+/// for a value [`expr`] reads, and an error naming the parameter when a number is given that is
+/// out of range (1e9 or more in size). [`expr`] reads such a number as no value at all, so a
+/// caller that then defaults (a 1e9 degree revolve as a full turn, a 1e9 mm hole depth as a
+/// through hole) would take a value the caller gave for one it left out. As [`req_expr`] does
+/// for a required parameter, this refuses it in every parameter-check mode.
+///
+/// A value of another kind that is no expression (a boolean, an empty text) still reads as not
+/// given here: the parameter check reports those, and `Off` keeps its lenient reading of them.
+pub fn opt_expr(cmd: &str, p: &Value, k: &str) -> Result<Option<Expr>> {
+    match p.get(k) {
+        Some(v @ Value::Number(_)) => match expr(p, k) {
+            Some(e) => Ok(Some(e)),
+            None => Err(bad(cmd, format!("`{k}` {} ({v} is out of range)", expr_problem(Some(v))))),
+        },
+        _ => Ok(expr(p, k)),
     }
 }
 

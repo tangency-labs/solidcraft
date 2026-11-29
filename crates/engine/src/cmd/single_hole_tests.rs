@@ -252,3 +252,48 @@ fn a_countersink_beside_a_wall_stays_below_the_face() {
     let got = volume(&mut s);
     assert!((got - want).abs() < 1e-3, "volume {got}, want {want}");
 }
+
+/// A hole's depth or tip angle out of range is refused naming the key, not read as left out (a
+/// through hole, the 118 degree tip). In a 20 mm cube a 3 mm hole 5 deep with the 118 degree tip
+/// removes pi r^2 (5 + r / tan 59 / 3) from 8000; a through hole removes pi r^2 x 20.
+#[test]
+fn a_hole_key_out_of_range_is_refused_not_left_out() {
+    let rig = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"B"}));
+        s
+    };
+    let hole = |extra: Value| {
+        let mut p = json!({"position":[10,10,20],"direction":[0,0,-1],"diameter":3,"type":"drilled","targets":["B"],"depth":5});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    let mut s = rig();
+    run(&mut s, "solid.hole", hole(json!({})));
+    let r = 1.5_f64;
+    let want = 8000.0 - PI * r * r * (5.0 + r / (59.0_f64.to_radians().tan()) / 3.0);
+    assert!((volume(&mut s) - want).abs() < 1e-1, "{want}");
+    for (key, bads) in [
+        ("depth", vec![json!(1e9), json!(1e308), json!(-1e9), json!("1e9 mm")]),
+        ("tip_angle", vec![json!(1e9), json!(1e308), json!(-1e9), json!("1e9 deg"), json!(0), json!(180), json!(-30)]),
+    ] {
+        for bad in bads {
+            for kind in ["drilled", "counterbore", "countersink", "simple"] {
+                let mut extra = json!({key: bad.clone(), "type": kind});
+                if kind == "counterbore" {
+                    extra["cb_diameter"] = json!(6);
+                    extra["cb_depth"] = json!(2);
+                }
+                if kind == "countersink" {
+                    extra["cs_diameter"] = json!(6);
+                }
+                let mut s = rig();
+                let err = s.execute("solid.hole", &hole(extra)).err().unwrap_or_else(|| panic!("{kind} {key} {bad} built")).to_string();
+                assert!(err.contains(&format!("`{key}`")), "{kind} {key} {bad}: {err}");
+                assert!(!err.contains("SMLib"), "{kind} {key} {bad}: {err}");
+            }
+        }
+    }
+}

@@ -595,3 +595,42 @@ fn symmetric_offset_with_second_distance_is_rejected() {
         .to_string();
     assert!(err_from.contains("symmetric offset with From Object"), "unexpected error: {err_from}");
 }
+
+/// A number out of range for an optional extrude key is refused naming the key; it is never read
+/// as a key left out (the straight, one-sided, unoffset extrude). Every optional length and angle
+/// key of the extent is walked. The valid controls are derived: a 10 x 10 profile 10 deep is 1000
+/// mm3; a second side of 5 adds 100 x 5; a taper of 5 degrees pulls each side of the top in by
+/// 10 tan 5 degrees, a frustum of h/3 (A1 + A2 + sqrt(A1 A2)).
+#[test]
+fn an_extrude_key_out_of_range_is_refused_not_left_out() {
+    let volume = |s: &mut Session| {
+        let m = s.execute("inspect.measure", &json!({})).unwrap();
+        m["total"]["volume_mm3"].as_f64().unwrap()
+    };
+    let rig = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"P"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let mut s = rig();
+    run(&mut s, "solid.extrude", json!({"sketch":"P","distance":10,"distance2":5}));
+    assert!((volume(&mut s) - 1500.0).abs() < 1e-6);
+    let mut s = rig();
+    run(&mut s, "solid.extrude", json!({"sketch":"P","distance":10,"taper":5}));
+    let top = 10.0 + 2.0 * 10.0 * 5.0_f64.to_radians().tan();
+    let (a1, a2) = (100.0, top * top);
+    assert!((volume(&mut s) - 10.0 / 3.0 * (a1 + a2 + (a1 * a2).sqrt())).abs() < 1e-6);
+    for key in ["taper", "taper2", "distance2", "to_offset", "to_offset2", "start_offset"] {
+        for bad in [json!(1e9), json!(1e308), json!(-1e9)] {
+            let mut s = rig();
+            let mut p = json!({"sketch":"P","distance":10,"distance2":5});
+            p[key] = bad.clone();
+            let before = s.doc.to_json();
+            let err = s.execute("solid.extrude", &p).unwrap_err().to_string();
+            assert!(err.contains(&format!("`{key}`")) && err.contains("out of range"), "{key} {bad}: {err}");
+            assert_eq!(s.doc.to_json(), before, "{key} {bad}");
+        }
+    }
+}

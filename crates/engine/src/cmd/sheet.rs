@@ -15,7 +15,7 @@ use solidcraft_geom::{Aabb2, Ring};
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, profiles, sketch_id};
-use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
+use crate::params::{bad, bool_, expr, expr_problem, opt_expr, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::sheet::{
     BeadParams, BendTableFormat, BendTableParams, BendTableResult, ConvertParams, CornerJoinParams, DxfFile, ExportDxfParams, ExportDxfResult,
@@ -335,7 +335,9 @@ pub(crate) fn then_list(v: Option<&Value>) -> std::result::Result<Vec<ThenStep>,
             None => None,
         };
         let height = expr(step, "height").ok_or_else(|| format!("then[{i}]: `height` is required"))?;
-        let angle = expr(step, "angle").unwrap_or_else(|| "90 deg".into());
+        let angle = crate::params::opt_expr("", step, "angle")
+            .map_err(|_| format!("then[{i}]: `angle` must be a number between -1e9 and 1e9"))?
+            .unwrap_or_else(|| "90 deg".into());
         out.push((angle, height, flip));
     }
     Ok(out)
@@ -568,7 +570,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let distance = req_expr(cmd, p, "distance")?;
             check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-            let radius = expr(p, "radius");
+            let radius = opt_expr(cmd, p, "radius")?;
             if let Some(r) = &radius {
                 check_expr(s, r, Kind::Length, cmd, "radius")?;
             }
@@ -612,9 +614,9 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let height = req_expr(cmd, p, "height")?;
             check_expr(s, &height, Kind::Length, cmd, "height")?;
-            let angle = expr(p, "angle").unwrap_or_else(|| "90 deg".into());
+            let angle = opt_expr(cmd, p, "angle")?.unwrap_or_else(|| "90 deg".into());
             check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-            let radius = expr(p, "radius");
+            let radius = opt_expr(cmd, p, "radius")?;
             if let Some(r) = &radius {
                 check_expr(s, r, Kind::Length, cmd, "radius")?;
             }
@@ -650,16 +652,22 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 ),
                 None => None,
             };
-            let corner_relief = expr(p, "corner_relief");
+            let corner_relief = opt_expr(cmd, p, "corner_relief")?;
             if let Some(c) = &corner_relief {
                 check_expr(s, c, Kind::Length, cmd, "corner_relief")?;
             }
             // How far the bends move out past their position; none is saved as nothing.
-            let offset = expr(p, "offset");
+            let offset = opt_expr(cmd, p, "offset")?;
             if let Some(o) = &offset {
                 check_expr(s, o, Kind::Length, cmd, "offset")?;
             }
-            let [start_setback, end_setback, start_extension, end_extension] = SET_BACKS.map(|key| expr(p, key));
+            let [start_setback, end_setback, start_extension, end_extension] = {
+                let mut read = [None, None, None, None];
+                for (slot, key) in read.iter_mut().zip(SET_BACKS) {
+                    *slot = opt_expr(cmd, p, key)?;
+                }
+                read
+            };
             for (key, value) in SET_BACKS.iter().zip([&start_setback, &end_setback, &start_extension, &end_extension]) {
                 if let Some(v) = value {
                     check_expr(s, v, Kind::Length, cmd, key)?;
@@ -841,7 +849,7 @@ fn perforate(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
     let pitch = req_expr(cmd, p, "pitch")?;
     check_expr(s, &pitch, Kind::Length, cmd, "pitch")?;
-    let margin = expr(p, "margin");
+    let margin = opt_expr(cmd, p, "margin")?;
     if let Some(m) = &margin {
         check_expr(s, m, Kind::Length, cmd, "margin")?;
     }
@@ -894,7 +902,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
         bad(cmd, format!("the table has no {} in `{thread}`: its sizes are {} (docs/hardware-catalogue.md)", kind.label(), hardware_sizes_text(kind)))
     })?;
     // A stud's or a standoff's length is saved with the hardware; a nut has none.
-    let length = match (kind.has_length(), expr(p, "length")) {
+    let length = match (kind.has_length(), opt_expr(cmd, p, "length")?) {
         (true, None) => return Err(bad(cmd, format!("a {} needs its `length`", kind.label()))),
         (false, Some(_)) => return Err(bad(cmd, format!("a {} has no `length`", kind.label()))),
         (false, None) => None,
@@ -910,7 +918,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     // The mounting hole: the table's size, or another within the makers' tolerance over it.
-    let diameter = match expr(p, "diameter") {
+    let diameter = match opt_expr(cmd, p, "diameter")? {
         None => format!("{} mm", size.hole),
         Some(e) => {
             let e: solidcraft_doc::Expr = s.doc.with_design_unit(e.as_str(), Kind::Length).into();
@@ -989,7 +997,7 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
     let edges = points(p, "edges", cmd)?;
     let length = req_expr(cmd, p, "length")?;
     check_expr(s, &length, Kind::Length, cmd, "length")?;
-    let gap = expr(p, "gap");
+    let gap = opt_expr(cmd, p, "gap")?;
     if let Some(g) = &gap {
         check_expr(s, g, Kind::Length, cmd, "gap")?;
     }
@@ -1029,9 +1037,9 @@ fn fold(s: &mut Session, p: &Value) -> Result<Value> {
     if a.dist(b) < 1e-9 {
         return Err(bad(cmd, "the fold line has no length"));
     }
-    let angle = expr(p, "angle").unwrap_or_else(|| "90 deg".into());
+    let angle = opt_expr(cmd, p, "angle")?.unwrap_or_else(|| "90 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-    let radius = expr(p, "radius");
+    let radius = opt_expr(cmd, p, "radius")?;
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
@@ -1116,13 +1124,13 @@ fn bead(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &depth, Kind::Length, cmd, "depth")?;
     let width = req_expr(cmd, p, "width")?;
     check_expr(s, &width, Kind::Length, cmd, "width")?;
-    let angle = expr(p, "angle");
+    let angle = opt_expr(cmd, p, "angle")?;
     if let Some(e) = &angle {
         check_expr(s, e, Kind::Angle, cmd, "angle")?;
     }
     let mut lengths = Vec::new();
     for key in ["crown_width", "base_radius", "crown_radius", "end_length", "margin"] {
-        let e = expr(p, key);
+        let e = opt_expr(cmd, p, key)?;
         if let Some(x) = &e {
             check_expr(s, x, Kind::Length, cmd, key)?;
         }
@@ -1163,7 +1171,7 @@ fn path_flange(s: &mut Session, p: &Value) -> Result<Value> {
     if curves.is_empty() || curves.len() > sheet::MAX_PATH_LINES {
         return Err(bad(cmd, format!("`curves` must list the path's lines (1…{})", sheet::MAX_PATH_LINES)));
     }
-    let radius = expr(p, "radius");
+    let radius = opt_expr(cmd, p, "radius")?;
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
@@ -1391,7 +1399,7 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc.sheet.rules.iter().find(|r| r.name == name).cloned().unwrap_or_else(|| SheetRule { name: name.clone(), ..s.doc.sheet_rule(None) });
     let picked = library_material(cmd, p, &mut rule)?;
     for (k, slot) in rule.fields_mut() {
-        if let Some(e) = expr(p, k) {
+        if let Some(e) = opt_expr(cmd, p, k)? {
             *slot = e.into();
         }
     }

@@ -5758,3 +5758,16 @@ fn emboss_and_deboss_wrap_onto_a_cylinder_with_a_flat_a_step_or_a_stepped_bore()
     badge_sketch(&mut bore, "Badge", &[([-2.0, 5.0], [2.0, 10.0])]);
     check_wrapped_badge(bore, 20.0);
 }
+
+/// A coil number out of range is reported as out of range for its own key, not as two of the
+/// three missing.
+#[test]
+fn a_coil_number_out_of_range_names_its_key() {
+    for key in ["revolutions", "height", "pitch"] {
+        let mut s = Session::default();
+        let mut p = json!({"diameter":40,"height":16,"section_size":4,"revolutions":4});
+        p[key] = json!(1e9);
+        let err = s.execute("solid.coil", &p).unwrap_err().to_string();
+        assert!(err.contains(&format!("`{key}`")) && err.contains("out of range"), "{key}: {err}");
+    }
+}

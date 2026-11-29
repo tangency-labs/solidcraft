@@ -16,7 +16,7 @@ use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult,
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
-    params::{bad, bool_, expr, str_},
+    params::{bad, bool_, expr, opt_expr, str_},
 };
 
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
@@ -447,7 +447,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
         return Err(bad(cmd, format!("activate component '{name}' first")));
     }
-    let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0.05 mm".into());
+    let tolerance = opt_expr(cmd, p, "tolerance")?.unwrap_or_else(|| "0.05 mm".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
     // Conversion edits the component definition, independent of its occurrence placement.
     let active_component = std::mem::replace(&mut s.active_component, owner);

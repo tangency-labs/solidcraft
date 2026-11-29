@@ -12,9 +12,7 @@ use solidcraft_doc::{Dir, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{
-    UNKNOWN_COMMAND, angle_number_in_range, bad, bool_, expr, expr_problem, req_expr, str_, string_list, string_list_or_default, vec2, vec3,
-};
+use crate::params::{UNKNOWN_COMMAND, bad, bool_, expr, expr_problem, opt_expr, req_expr, str_, string_list, string_list_or_default, vec2, vec3};
 use crate::schema::face_edits::{DeleteFaceParams, OffsetFaceParams, TransformFaceParams};
 use crate::schema::features::SweepParams;
 use crate::schema::features::{
@@ -1934,7 +1932,7 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ThinWall
         None => ThinSide::Center,
         Some(o) => ThinSide::parse(o).ok_or_else(|| bad(cmd, format!("unknown side `{o}` (center, inside, outside or two_sides)")))?,
     };
-    let thickness2 = expr(p, "thickness2");
+    let thickness2 = opt_expr(cmd, p, "thickness2")?;
     match (&thickness2, side) {
         (Some(t), ThinSide::TwoSides) => check_expr(s, t, Kind::Length, cmd, "thickness2")?,
         (None, ThinSide::TwoSides) => return Err(bad(cmd, "`side: two_sides` needs `thickness2` (the thickness outside)")),
@@ -1973,9 +1971,9 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     let to_object = p.get("to").is_some();
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face, vertex or point to extrude to")?;
     let (from, from_ref) = object_param(s, p.get("from"), cmd, "from", "on the face or point to start from")?;
-    let distance = if through_all || to_object { expr(p, "distance").unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
+    let distance = if through_all || to_object { opt_expr(cmd, p, "distance")?.unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-    let taper = expr(p, "taper");
+    let taper = opt_expr(cmd, p, "taper")?;
     if let Some(t) = &taper {
         check_expr(s, t, Kind::Angle, cmd, "taper")?;
     }
@@ -2002,22 +2000,26 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     if (through_all2 || to2.is_some()) && direction == Direction::Symmetric {
         return Err(bad(cmd, "`through_all2` and `to2` are for Two Sides: give direction positive or negative, not symmetric"));
     }
-    let to_offset2 = expr(p, "to_offset2");
+    let to_offset2 = opt_expr(cmd, p, "to_offset2")?;
     if let Some(d) = &to_offset2 {
         check_expr(s, d, Kind::Length, cmd, "to_offset2")?;
     }
-    let distance2 = if through_all2 || to2.is_some() { Some(expr(p, "distance2").unwrap_or_else(|| "0".into())) } else { expr(p, "distance2") };
+    let distance2 = if through_all2 || to2.is_some() {
+        Some(opt_expr(cmd, p, "distance2")?.unwrap_or_else(|| "0".into()))
+    } else {
+        opt_expr(cmd, p, "distance2")?
+    };
     if let Some(d) = &distance2 {
         check_expr(s, d, Kind::Length, cmd, "distance2")?;
     }
     // The second side's taper, as `thickness2` goes with a two-sided wall.
-    let taper2 = expr(p, "taper2");
+    let taper2 = opt_expr(cmd, p, "taper2")?;
     match (&taper2, &distance2) {
         (Some(t), Some(_)) => check_expr(s, t, Kind::Angle, cmd, "taper2")?,
         (Some(_), None) => return Err(bad(cmd, "`taper2` goes with `distance2` (the second side's taper)")),
         (None, _) => {}
     }
-    let start_offset = expr(p, "start_offset");
+    let start_offset = opt_expr(cmd, p, "start_offset")?;
     if let Some(d) = &start_offset {
         check_expr(s, d, Kind::Length, cmd, "start_offset")?;
     }
@@ -2058,7 +2060,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         taper2,
         corner,
         to,
-        to_offset: expr(p, "to_offset"),
+        to_offset: opt_expr(cmd, p, "to_offset")?,
         from,
         to_body_apart,
         through_all2,
@@ -2153,15 +2155,13 @@ fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
         None => (feature_sketch(s, p, cmd)?, None, None),
     };
     let axis = axis_param(s, sketch, p, cmd)?;
-    angle_number_in_range(p, "angle", cmd)?;
-    angle_number_in_range(p, "angle2", cmd)?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    let angle = opt_expr(cmd, p, "angle")?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let profiles = match face_profile {
         Some(f) => f,
         None => profiles_or_default(s, p, sketch, cmd)?,
     };
-    let angle2 = expr(p, "angle2");
+    let angle2 = opt_expr(cmd, p, "angle2")?;
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
@@ -3170,7 +3170,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let picks = edge_points(s, p, cmd)?;
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-    let (distance2, angle) = (expr(p, "distance2"), expr(p, "angle"));
+    let (distance2, angle) = (opt_expr(cmd, p, "distance2")?, opt_expr(cmd, p, "angle")?);
     if let Some(d) = &distance2 {
         check_expr(s, d, Kind::Length, cmd, "distance2")?;
     }
@@ -3468,7 +3468,7 @@ fn world_move(s: &Session, p: &Value) -> Result<Value> {
     if let Some(axis) = p.get("axis") {
         transform["axis"] = axis.clone();
     }
-    if let Some(angle) = expr(p, "angle") {
+    if let Some(angle) = opt_expr(cmd, p, "angle")? {
         transform["angle"] = json!(s.doc.eval(&angle, Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?);
     }
     Ok(transform)
@@ -3640,7 +3640,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             origin,
             rotate_axis: p.get("axis").and_then(vec3).map(Dir),
             rotate_about,
-            angle: expr(p, "angle"),
+            angle: opt_expr(cmd, p, "angle")?,
             copy,
             copy_frames,
             carry: construction_ids(s, cmd, p, "carry")?,
@@ -4235,8 +4235,7 @@ fn pattern_circ(s: &mut Session, p: &Value) -> Result<Value> {
     let (origin, axis, axis_ref, axis_feature) = axis_line_exprs(s, p, cmd)?;
     let count = req_expr(cmd, p, "count")?;
     check_count(s, &count, cmd, "count")?;
-    angle_number_in_range(p, "angle", cmd)?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    let angle = opt_expr(cmd, p, "angle")?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let pattern = solidcraft_doc::PatternKind::Circular {
         origin,
@@ -5602,9 +5601,15 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         let given = s.doc.eval(&diameter, Kind::Length).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
         size.check_drill(given).map_err(|e| bad(cmd, e))?;
     }
-    let depth = expr(p, "depth");
+    let depth = opt_expr(cmd, p, "depth")?;
     if let Some(d) = &depth {
         check_expr(s, d, Kind::Length, cmd, "depth")?;
+        // A depth as long as a number can carry is no hole depth: refused in words here, not
+        // left to the kernel to refuse as a bad record.
+        let mm = s.doc.eval(d, Kind::Length).map_err(|e| bad(cmd, format!("`depth`: {e}")))?;
+        if mm.abs() >= 1e9 {
+            return Err(bad(cmd, format!("`depth` must be a length between -1e9 and 1e9 mm ({mm} mm is out of range)")));
+        }
     }
     let get = |k: &str| -> Result<Expr> {
         let e = req_expr(cmd, p, k)?;
@@ -5634,11 +5639,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         ));
     }
     let kind = match str_(p, "type").unwrap_or(head_type.unwrap_or("simple")) {
-        "simple" => match expr(p, "tip_angle") {
+        "simple" => match opt_expr(cmd, p, "tip_angle")? {
             Some(t) if depth.is_some() => solidcraft_doc::HoleKind::Drilled { tip_angle: t },
             _ => solidcraft_doc::HoleKind::Simple,
         },
-        "drilled" => solidcraft_doc::HoleKind::Drilled { tip_angle: expr(p, "tip_angle").unwrap_or_else(|| "118 deg".into()) },
+        "drilled" => solidcraft_doc::HoleKind::Drilled { tip_angle: opt_expr(cmd, p, "tip_angle")?.unwrap_or_else(|| "118 deg".into()) },
         "counterbore" => {
             // Sized to the screw's head unless given; a value given, even a bad one, is checked.
             let given = |k: &str| !matches!(p.get(k), None | Some(Value::Null));
@@ -5648,7 +5653,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 }
                 _ => (get("cb_diameter")?, get("cb_depth")?),
             };
-            solidcraft_doc::HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: expr(p, "tip_angle"), bridge: bridge.clone() }
+            solidcraft_doc::HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: opt_expr(cmd, p, "tip_angle")?, bridge: bridge.clone() }
         }
         "countersink" => solidcraft_doc::HoleKind::Countersink {
             // Sized to the screw's head unless given; a value given, even a bad one, is checked.
@@ -5662,10 +5667,20 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 Some(Value::String(t)) if t.trim().is_empty() => "90 deg".into(),
                 Some(_) => req_expr(cmd, p, "cs_angle")?,
             },
-            tip_angle: expr(p, "tip_angle"),
+            tip_angle: opt_expr(cmd, p, "tip_angle")?,
         },
         other => return Err(bad(cmd, format!("unknown hole type `{other}`"))),
     };
+    // A drill tip is a cone of more than 0 and less than 180 degrees.
+    if let solidcraft_doc::HoleKind::Drilled { tip_angle: tip }
+    | solidcraft_doc::HoleKind::Counterbore { tip_angle: Some(tip), .. }
+    | solidcraft_doc::HoleKind::Countersink { tip_angle: Some(tip), .. } = &kind
+    {
+        let degrees = s.doc.eval(tip, Kind::Angle).map_err(|e| bad(cmd, format!("`tip_angle`: {e}")))?.to_degrees();
+        if !(degrees > 0.0 && degrees < 180.0) {
+            return Err(bad(cmd, format!("`tip_angle` must be more than 0 and less than 180 degrees ({degrees} degrees is out of range)")));
+        }
+    }
     match (&kind, &bridge) {
         (solidcraft_doc::HoleKind::Counterbore { .. }, Some(b)) => check_expr(s, b, Kind::Length, cmd, "bridge")?,
         (_, Some(_)) => return Err(bad(cmd, "`bridge` needs `type: counterbore`")),
@@ -6471,11 +6486,11 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let ease_out = runout_param(s, p, cmd, "ease_out")?;
-    let length = expr(p, "length");
+    let length = opt_expr(cmd, p, "length")?;
     if let Some(l) = &length {
         check_expr(s, l, Kind::Length, cmd, "length")?;
     }
-    let offset = expr(p, "offset");
+    let offset = opt_expr(cmd, p, "offset")?;
     if let Some(o) = &offset {
         check_expr(s, o, Kind::Length, cmd, "offset")?;
         let value = s.doc.eval(o, Kind::Length).map_err(|err| bad(cmd, format!("offset: {err}")))?;
@@ -6600,7 +6615,7 @@ fn pipe(s: &mut Session, p: &Value) -> Result<Value> {
     let (path_sketch, path, path_body, path_edges) = one_sketch_path(s, p, cmd)?;
     let diameter = req_expr(cmd, p, "diameter")?;
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
-    let wall = expr(p, "wall");
+    let wall = opt_expr(cmd, p, "wall")?;
     if let Some(w) = &wall {
         // A wall is a thickness. A word such as "hollow" is not one, and the message says so
         // instead of naming an unknown parameter (#18344).
@@ -6624,7 +6639,7 @@ fn pipe(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn bounding_solid(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.bounding_solid";
-    let margin = expr(p, "margin").unwrap_or_else(|| "0".into());
+    let margin = opt_expr(cmd, p, "margin")?.unwrap_or_else(|| "0".into());
     check_expr(s, &margin, Kind::Length, cmd, "margin")?;
     let margins = match p.get("margins").and_then(Value::as_array) {
         Some(a) if a.len() == 6 => {
