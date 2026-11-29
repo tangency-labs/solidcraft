@@ -14,7 +14,7 @@ use solidcore_record::cell_grid::CellGridSpec;
 /// kernel (#23997), so the time is the reason here; the cap stays under the old limit, so the
 /// refusal still names the count and the cap.
 pub const MAX_CUT_CELLS: usize = 1000;
-const _: () = assert!(MAX_CUT_CELLS < solidcore_record::brep::MAX_SHELLS, "one shell per cell must fit the record");
+const _: () = assert!(MAX_CUT_CELLS < solidcore_record::brep::MAX_SHELLS, "one shell per cell, and under the count the refusal names");
 
 /// Past this many cells the cut takes noticeable time, and the feature says so.
 pub const SLOW_CUT_CELLS: usize = 100;
