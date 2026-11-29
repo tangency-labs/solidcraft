@@ -1,0 +1,193 @@
+//! Surviving a lost graphics device on our own runner (the driver was reset, Windows' TDR among
+//! others, or the GPU went away): the windows stay open and the app keeps everything it holds.
+//!
+//! A lost device can't be used again, and everything made on it goes with it. So the painter
+//! makes a new device for the same windows ([`crate::painter::Painter::reset_device`]), puts
+//! egui's textures back from the copy it keeps of them ([`TextureShadow`]), and the runner hands
+//! the new device to the app ([`crate::runner::App::device_recreated`]), which builds its own GPU
+//! resources again. The app asks for it ([`DeviceReset::request`]) when it sees the loss, and
+//! after [`SOFTWARE_AFTER`] losses in one session asks for the software renderer instead
+//! ([`after_loss`]), which doesn't depend on the graphics driver.
+//!
+//! The old device and everything made on it, the window surfaces first (a window takes one swap
+//! chain at a time), are dropped on a thread of their own: on a lost NVIDIA device dropping a swap
+//! chain busy-waits in the driver and never returns (#9044). They are waited for
+//! [`SURFACE_RELEASE`]; when that runs out, the app closes and starts again as it did before.
+
+use std::sync::{Arc, Mutex};
+
+use egui::TextureId;
+use egui::epaint::textures::TextureOptions;
+use egui::epaint::{ColorImage, ImageData, ImageDelta};
+use egui_wgpu::WgpuConfiguration;
+
+/// Losses in one session after which the next device is the software renderer's.
+pub const SOFTWARE_AFTER: u32 = 3;
+
+/// How long the lost device's window surfaces may take to be released before the new device
+/// gives up on them (`Painter::reset_device`).
+pub const SURFACE_RELEASE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What the app does about its `losses`-th lost device this session (counting this one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterLoss {
+    /// Make a new device the way the window's first one was made.
+    Recreate,
+    /// Make the new device on the software renderer, for the rest of the session.
+    Software,
+}
+
+/// [`AfterLoss`] for the `losses`-th loss this session; `software` when the session already
+/// draws on the software renderer (nothing further to fall back to: make it again).
+pub fn after_loss(losses: u32, software: bool) -> AfterLoss {
+    if losses >= SOFTWARE_AFTER && !software { AfterLoss::Software } else { AfterLoss::Recreate }
+}
+
+/// A new device asked for: made with `config` (`None`: the painter's own), else, when that makes
+/// none, with `fallback` (the software renderer's).
+pub struct Request {
+    pub config: Option<WgpuConfiguration>,
+    pub fallback: Option<WgpuConfiguration>,
+}
+
+/// The app's way to ask the runner for a new device (any thread); the runner takes the request
+/// between frames.
+#[derive(Clone, Default)]
+pub struct DeviceReset(Arc<Mutex<Option<Request>>>);
+
+impl DeviceReset {
+    /// Ask for a new device, made with `config` (`None`: as before). A later request before the
+    /// runner takes it replaces an earlier one, except that the software renderer once asked for
+    /// stays asked for.
+    pub fn request(&self, config: Option<WgpuConfiguration>, fallback: Option<WgpuConfiguration>) {
+        if let Ok(mut pending) = self.0.lock() {
+            let keep = pending.as_ref().is_some_and(|p| p.config.is_some()) && config.is_none();
+            if !keep {
+                *pending = Some(Request { config, fallback });
+            }
+        }
+    }
+
+    /// The request to act on now, if there is one.
+    pub fn take(&self) -> Option<Request> {
+        self.0.lock().ok().and_then(|mut pending| pending.take())
+    }
+
+    /// A request is waiting.
+    pub fn pending(&self) -> bool {
+        self.0.lock().is_ok_and(|pending| pending.is_some())
+    }
+}
+
+/// egui's textures as the device was last given them: a new device starts empty, and egui only
+/// ever sends changes, so the painter keeps this copy to give a new device everything at once.
+/// Native textures the app registers itself are the app's to register again.
+#[derive(Default)]
+pub struct TextureShadow {
+    textures: std::collections::HashMap<TextureId, (Arc<ColorImage>, TextureOptions)>,
+}
+
+impl TextureShadow {
+    /// `delta` was applied to the device's texture `id`.
+    pub fn set(&mut self, id: TextureId, delta: &ImageDelta) {
+        let ImageData::Color(image) = &delta.image;
+        match delta.pos {
+            None => {
+                self.textures.insert(id, (Arc::clone(image), delta.options));
+            }
+            Some([x, y]) => {
+                // A patch of a texture this copy has; one it lacks (sent before the copy was
+                // kept) can't be completed and is left to the next whole update.
+                let Some((whole, options)) = self.textures.get_mut(&id) else { return };
+                *options = delta.options;
+                let whole = Arc::make_mut(whole);
+                let [width, height] = whole.size;
+                let [patch_width, patch_height] = image.size;
+                for row in 0..patch_height {
+                    let to_y = y + row;
+                    if to_y >= height || x >= width {
+                        break;
+                    }
+                    let count = patch_width.min(width - x);
+                    let from = row * patch_width;
+                    let to = to_y * width + x;
+                    if let (Some(src), Some(dst)) = (image.pixels.get(from..from + count), whole.pixels.get_mut(to..to + count)) {
+                        dst.copy_from_slice(src);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The device's texture `id` was freed.
+    pub fn free(&mut self, id: &TextureId) {
+        self.textures.remove(id);
+    }
+
+    /// Every texture whole, for a new device.
+    pub fn full(&self) -> Vec<(TextureId, ImageDelta)> {
+        self.textures.iter().map(|(id, (image, options))| (*id, ImageDelta::full(Arc::clone(image), *options))).collect()
+    }
+
+    /// How many textures are kept.
+    pub fn len(&self) -> usize {
+        self.textures.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.textures.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Color32;
+
+    fn image(width: usize, height: usize, colour: Color32) -> Arc<ColorImage> {
+        Arc::new(ColorImage::new([width, height], vec![colour; width * height]))
+    }
+
+    #[test]
+    fn three_losses_switch_to_software_and_software_is_made_again() {
+        assert_eq!(after_loss(1, false), AfterLoss::Recreate);
+        assert_eq!(after_loss(2, false), AfterLoss::Recreate);
+        assert_eq!(after_loss(3, false), AfterLoss::Software);
+        assert_eq!(after_loss(7, false), AfterLoss::Software);
+        assert_eq!(after_loss(3, true), AfterLoss::Recreate, "already on software");
+    }
+
+    #[test]
+    fn a_software_request_is_not_replaced_by_a_plain_one() {
+        let reset = DeviceReset::default();
+        assert!(reset.take().is_none() && !reset.pending());
+        reset.request(None, None);
+        assert!(reset.pending());
+        reset.request(Some(WgpuConfiguration::default()), None);
+        reset.request(None, Some(WgpuConfiguration::default()));
+        assert!(reset.take().is_some_and(|r| r.config.is_some()));
+        assert!(reset.take().is_none(), "taken once");
+    }
+
+    #[test]
+    fn the_shadow_holds_whole_textures_their_patches_and_forgets_freed_ones() {
+        let mut shadow = TextureShadow::default();
+        let font = TextureId::Managed(0);
+        let icon = TextureId::Managed(7);
+        shadow.set(font, &ImageDelta::full(image(4, 3, Color32::BLACK), TextureOptions::LINEAR));
+        shadow.set(icon, &ImageDelta::full(image(2, 2, Color32::RED), TextureOptions::NEAREST));
+        // A 2x2 patch at (3, 1): its right column falls outside the 4-wide texture.
+        shadow.set(font, &ImageDelta::partial([3, 1], image(2, 2, Color32::WHITE), TextureOptions::LINEAR));
+        // A patch of a texture it never saw is ignored.
+        shadow.set(TextureId::Managed(9), &ImageDelta::partial([0, 0], image(1, 1, Color32::WHITE), TextureOptions::LINEAR));
+        shadow.free(&icon);
+        let full = shadow.full();
+        let [(id, delta)] = full.as_slice() else { panic!("one whole delta, not {}", full.len()) };
+        assert_eq!(*id, font);
+        assert!(delta.is_whole());
+        let ImageData::Color(got) = &delta.image;
+        let white: Vec<usize> = got.pixels.iter().enumerate().filter(|(_, p)| **p == Color32::WHITE).map(|(i, _)| i).collect();
+        // (3, 1) and (3, 2) in a 4-wide image.
+        assert_eq!(white, vec![7, 11]);
+    }
+}
