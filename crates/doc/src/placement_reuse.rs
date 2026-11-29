@@ -565,8 +565,20 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             };
             no_edge_attachments(f) && face_names_owned_by(doc, before, f, f.component) && body_owned_by(doc, before, &body.0, f.component) && tool_ok
         }
-        FeatureKind::Combine { target, tools, operation: _, keep_tools: _, offset: _, offset_edges: _, offset_faces: _, offset_radius: _ } => {
-            no_edge_attachments(f)
+        FeatureKind::Combine {
+            target,
+            tools,
+            operation: _,
+            keep_tools: _,
+            offset: _,
+            offset_edges: _,
+            offset_faces: _,
+            offset_radius: _,
+            placement,
+        } => {
+            // A placed tool (#23542) is moved by constraints on references outside its own body.
+            placement.is_empty()
+                && no_edge_attachments(f)
                 && face_names_owned_by(doc, before, f, f.component)
                 && body_owned_by(doc, before, &target.0, f.component)
                 && !tools.is_empty()

@@ -9528,6 +9528,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     offset_edges: OffsetEdges::Sharp,
                     offset_faces: Vec::new(),
                     offset_radius: None,
+                    placement: Vec::new(),
                 },
                 None,
             )

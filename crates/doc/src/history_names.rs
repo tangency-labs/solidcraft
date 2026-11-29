@@ -326,9 +326,13 @@ impl<'a> OperandNames<'a> {
                 let body = o.before.body(name)?;
                 Some(OperandNames { operand, names: crate::naming::names(body), body: Some(body.clone()), edges: OnceLock::new(), no_mesh: false })
             }
-            Operand::Historical(body) => {
-                Some(OperandNames { operand, names: crate::naming::names(body), body: Some(body.as_ref().clone()), edges: OnceLock::new() })
-            }
+            Operand::Historical(body) => Some(OperandNames {
+                operand,
+                names: crate::naming::names(body),
+                body: Some(body.as_ref().clone()),
+                edges: OnceLock::new(),
+                no_mesh: false,
+            }),
             Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false })
             }
@@ -360,6 +364,10 @@ impl<'a> OperandNames<'a> {
                 let body = o.before.body(name)?;
                 let names = body.names.cached_names()?;
                 Some(OperandNames { operand, names, body: Some(body.clone()), edges: OnceLock::new(), no_mesh: true })
+            }
+            Operand::Historical(body) => {
+                let names = body.names.cached_names()?;
+                Some(OperandNames { operand, names, body: Some(body.as_ref().clone()), edges: OnceLock::new(), no_mesh: true })
             }
             Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: true })
