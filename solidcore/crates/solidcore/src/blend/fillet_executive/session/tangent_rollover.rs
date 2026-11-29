@@ -50,7 +50,6 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
-use crate::nurbs::knots::Side as KnotSide;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::offset_surface::SS_UNKNOWN;
@@ -1019,7 +1018,24 @@ fn edge_pipe_support(
         if !dropped.success {
             return Ok(None);
         }
-        *normal = surface.evaluate_normal(k, dropped.result_uv, KnotSide::Left, KnotSide::Left)?;
+        // the face's normal in the sense of its use of the edge, as the material side reads it
+        let Some(use_) = edge::edgeuse_of_face(target, rollover.edge, Some(face))? else {
+            return Ok(None);
+        };
+        let Some(loop_use) = eu1::loopuse(target, use_)? else {
+            return Ok(None);
+        };
+        let Some(faceuse) = crate::topology::loopuse::faceuse(target, loop_use)? else {
+            return Ok(None);
+        };
+        *normal = crate::query::api_queries::face_normal_at_uv(
+            k,
+            target,
+            face,
+            dropped.result_uv,
+            faceuse,
+        )?
+        .value;
     }
     let Some(support) = edge_support(k, &curve, ivl, normals, at, offset.abs())? else {
         return Ok(None);
