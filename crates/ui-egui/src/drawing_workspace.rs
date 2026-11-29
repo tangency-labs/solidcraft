@@ -2870,8 +2870,8 @@ mod tests {
     }
 
     /// Delete Drawing with other drawings left opens the one after it in the picker, on its first
-    /// sheet, not the page that starts a drawing. The deleted drawing's panels close with it, and
-    /// opening the next adds no step.
+    /// sheet, not the page that starts a drawing, also when that drawing has no Sheet view open. The
+    /// deleted drawing's panels close with it, and opening the next adds no step.
     #[test]
     fn delete_drawing_opens_the_next_drawing_in_the_picker() {
         use serde_json::json;
@@ -2895,6 +2895,34 @@ mod tests {
         assert!(!h.app.drawing_workspace.settings_open, "the deleted drawing's panels close with it");
         assert_eq!(active_sheet(&h.app), Some(the_drawing(&h).sheets[0].id), "on its first sheet");
         assert!(crate::scenario::handle_at("drawing:first:standard").is_none(), "not the page that starts a drawing");
+
+        // The next drawing with no Sheet view open: the focus leaving the deleted drawing's view
+        // doesn't reach it, so Delete Drawing opens it.
+        h.app.run("drawing.open", json!({"drawing": solidcraft_engine::doc::ids::encode(ids[0])})).unwrap();
+        h.frames(3);
+        let covers: Vec<u64> = h
+            .app
+            .docs
+            .views
+            .views()
+            .iter()
+            .filter(|view| view.kind == solidcraft_views::ViewKind::Sheet)
+            .filter(|view| {
+                crate::sheet_views::resolve_for_session(&h.app.session, view.subject.as_deref()).is_some_and(|(drawing, _)| drawing == ids[2])
+            })
+            .map(|view| view.id)
+            .collect();
+        assert!(!covers.is_empty(), "Cover has a Sheet view to close");
+        for view in covers {
+            assert!(crate::documents::view_close(&mut h.app, view));
+        }
+        h.frames(2);
+        ask_to_delete_the_drawing(&mut h, ids[0]);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.drawings.iter().map(|d| d.id).collect::<Vec<_>>(), [ids[2]]);
+        assert_eq!(h.app.session.open_drawing, Some(ids[2]), "the next drawing opens with no Sheet view of its own");
+        assert_eq!(active_sheet(&h.app), Some(the_drawing(&h).sheets[0].id), "on its first sheet");
     }
 
     /// Delete Drawing on the last drawing in the picker opens the one before it. Deleting the only
