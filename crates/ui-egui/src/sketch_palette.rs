@@ -401,6 +401,16 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     if !editing(app) {
         return image_tool_presentation(app);
     }
+    if crate::brush_3d::active(app) {
+        return Some(crate::panel_runtime::PanelPresentation {
+            title: app.tr("cmd.sketch.brush_3d").into(),
+            icon: "spline".into(),
+            status: None,
+            attention: false,
+            actions: Vec::new(),
+            menu_heading: None,
+        });
+    }
     let active = app.session.active_sketch?;
     let world = crate::open_meshing::session_world(&app.session);
     let sketch = world.sketch(active)?;
@@ -428,6 +438,22 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !editing(app) {
         if image_tool(app) {
             image_tool_body(app, ui);
+        }
+        return;
+    }
+    if crate::brush_3d::active(app) {
+        let width_range = crate::brush_3d::width_range(app);
+        let done = crate::ui_kit::scope(ui, |ui| {
+            let top = ui.cursor().top();
+            crate::brush_3d::width_slider(ui, &mut app.ink_diameter, width_range);
+            crate::brush_3d::palette(app, ui);
+            let done = crate::ui_kit::button(ui, solidcraft_ui_text::tr("sketch.brush_3d.done"), crate::ui_kit::Button::Primary);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &done);
+            crate::panel_runtime::report_content_extent(ui, top, done.rect.bottom() - top, false);
+            done.clicked()
+        });
+        if done {
+            crate::tools::finish(app);
         }
         return;
     }
