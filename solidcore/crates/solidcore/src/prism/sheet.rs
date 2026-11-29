@@ -95,8 +95,9 @@ fn refused(reason: &'static str) -> SolidError {
 /// each hole clockwise, split where a loop passes a point twice (two of its segments starting
 /// within ten times `tol` of each other: pieces of material touching at a corner, an outline
 /// passing a point twice), as the kernel's face builder takes no point where more than two
-/// curves meet. Pieces running counter-clockwise are material, the others holes (turned to run
-/// counter-clockwise).
+/// curves meet. The ends of a segment that short (a step under a micron in an edge) are not such
+/// a point: the loop runs along it ([`short_runs`]). Pieces running counter-clockwise are
+/// material, the others holes (turned to run counter-clockwise).
 ///
 /// # Errors
 ///
@@ -167,14 +168,18 @@ pub fn region_loops_with_data<T: Clone>(
         )
         .collect::<Result<Vec<_>>>()?;
     for lp in loops {
+        let runs = short_runs(&lp.boundary.segs, near);
         let keyed = lp
             .boundary
             .segs
             .into_iter()
             .zip(lp.data)
-            .map(|(s, data)| (s.start(), s, data))
+            .zip(runs)
+            .map(|((s, data), run)| ((s.start(), run), s, data))
             .collect();
-        for (piece, data) in simple_loops_with_data(keyed, |a, b| a.distance(*b) < near) {
+        for (piece, data) in simple_loops_with_data(keyed, |a: &(Point2, Option<usize>), b| {
+            a.0.distance(b.0) < near && (a.1.is_none() || a.1 != b.1)
+        }) {
             match piece.signed_area()?.sign() {
                 Some(true) => out.material.push(LoopWithData {
                     boundary: piece,
@@ -194,6 +199,40 @@ pub fn region_loops_with_data<T: Clone>(
         }
     }
     Ok(out)
+}
+
+/// For each segment of a closed loop, the run of short segments its start belongs to, if any: a
+/// segment is short when its middle and its end lie within `near` of its start, and its start
+/// and its end share the run (as do a chain of short segments). The starts of one run are as
+/// close as the loop's points that [`region_loops_with_data`] takes for one, but the loop runs
+/// along a short segment between them rather than passing a point twice, so they are not split.
+fn short_runs(segs: &[Seg2], near: f64) -> Vec<Option<usize>> {
+    let n = segs.len();
+    let short = |s: &Seg2| {
+        [s.point_at(0.5), s.end()]
+            .iter()
+            .all(|q| q.distance(s.start()) < near)
+    };
+    let mut runs: Vec<Option<usize>> = vec![None; n];
+    for (k, s) in segs.iter().enumerate() {
+        if n < 2 || !short(s) {
+            continue;
+        }
+        let next = (k + 1) % n;
+        let run = runs.get(k).copied().flatten().unwrap_or(k);
+        let old = runs.get(next).copied().flatten();
+        for r in &mut runs {
+            if r.is_some() && *r == old {
+                *r = Some(run);
+            }
+        }
+        for i in [k, next] {
+            if let Some(r) = runs.get_mut(i) {
+                *r = Some(run);
+            }
+        }
+    }
+    runs
 }
 
 /// A loop's straight pieces, read from their curves, made to meet their neighbours: at each

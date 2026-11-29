@@ -1430,6 +1430,45 @@ fn sheet(k: &mut Kernel, region: &Region2, tol: f64) -> Brep {
     acc
 }
 
+/// A step in an edge shorter than ten times the tolerance is a short segment the loop runs along,
+/// not a point it passes twice: the loop stays whole, one piece of material with the step's
+/// area, where it was split into the step alone (no area to turn by) and the rest. A loop that
+/// does pass a point twice, two squares meeting at a corner, is still split there.
+#[test]
+fn a_step_shorter_than_the_loop_tolerance_keeps_its_loop_whole() {
+    let h = 2e-4;
+    let stepped = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(30.0, 0.0),
+            p(30.0, h),
+            p(60.0, h),
+            p(60.0, 20.0),
+            p(0.0, 20.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&stepped, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
+    let area = lp.material[0].signed_area().unwrap();
+    assert!((area.value - (1200.0 - 30.0 * h)).abs() <= 1e-9, "{area:?}");
+    let pinched = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(10.0, 0.0),
+            p(10.0, 10.0),
+            p(20.0, 10.0),
+            p(20.0, 20.0),
+            p(10.0, 20.0),
+            p(10.0, 10.0),
+            p(0.0, 10.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&pinched, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (2, 0), "{lp:?}");
+}
+
 /// A line ending a hair from an arc's start is welded onto the arc only when the move fits the
 /// line's own tolerance: a looser arc does not pull a tighter line off its curve. Two lines
 /// meet at their shared vertex.
