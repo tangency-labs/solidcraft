@@ -29,27 +29,38 @@ pub struct HelpState {
 
 /// One line per fact, for bug reports.
 pub fn diagnostics(app: &SolveApp) -> String {
-    let renderer = if app.viewport.gpu.is_some() { "GPU" } else { "CPU" };
+    diagnostics_for_session(app.viewport.gpu.is_some(), app.help.gpu.as_deref(), app.custom_titlebar, &app.policy, &app.session)
+}
+
+/// [`diagnostics`] for a specific design session (including a background tab).
+pub(crate) fn diagnostics_for_session(
+    has_gpu: bool,
+    gpu: Option<&str>,
+    custom_titlebar: bool,
+    policy: &crate::policy::Policy,
+    session: &solidcraft_engine::Session,
+) -> String {
+    let renderer = if has_gpu { "GPU" } else { "CPU" };
     let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     format!(
         "SolidCraft {VERSION} ({COMMIT}, built {BUILD_DATE})\nOS: {} {}\nRenderer: {renderer}{}\nWindow: {}\nDesign: {} ({}, {}){}",
         std::env::consts::OS,
         std::env::consts::ARCH,
-        app.help.gpu.as_ref().map(|g| format!(", {g}")).unwrap_or_default(),
-        if app.custom_titlebar { "custom title bar" } else { "system title bar" },
-        app.session.doc.name,
-        count(app.session.doc.features.len(), "feature", "features"),
-        count(crate::open_meshing::session_world(&app.session).bodies.len(), "body", "bodies"),
-        policy_line(app),
+        gpu.map(|g| format!(", {g}")).unwrap_or_default(),
+        if custom_titlebar { "custom title bar" } else { "system title bar" },
+        session.doc.name,
+        count(session.doc.features.len(), "feature", "features"),
+        count(crate::open_meshing::session_world(session).bodies.len(), "body", "bodies"),
+        policy_line_for(policy),
     )
 }
 
 /// The diagnostics' Policy line while an organization's policy is set: what it locks, not its name.
-fn policy_line(app: &SolveApp) -> String {
-    if !app.policy.managed() {
+fn policy_line_for(policy: &crate::policy::Policy) -> String {
+    if !policy.managed() {
         return String::new();
     }
-    let locked = app.policy.locked();
+    let locked = policy.locked();
     format!("\nPolicy: managed; locks {}", if locked.is_empty() { "nothing".to_string() } else { locked.join(", ") })
 }
 

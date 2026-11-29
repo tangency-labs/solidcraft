@@ -147,6 +147,9 @@ winit = { version = "0.30", default-features = false, features = ["x11"] }
 # already in the tree through eframe and winit).
 raw-window-handle = "0.6"
 x11rb = { version = "0.13", default-features = false }
+# The crash watchdog passes a stop signal on to the app it runs (src/watchdog.rs), through a safe
+# API (no unsafe); already in the tree through crates/io (MIT OR Apache-2.0).
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The desktop's dark or light preference through the XDG Desktop Portal (src/desktop_theme.rs,
