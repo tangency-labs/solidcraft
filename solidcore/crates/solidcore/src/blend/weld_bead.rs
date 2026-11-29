@@ -59,11 +59,14 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
+use crate::math::Vec2;
 use crate::math::EFF_ZERO_RAD;
 use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::primitive::api_curves::create_line_segment;
+use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadSpan};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::procedural_blend::exact::ExactRound;
@@ -87,6 +90,15 @@ fn not_built(gap: WeldGap, site: Site) -> SolidError {
 
 /// How many pieces [`toes_on_faces`] cuts the edge into: it checks the toes at their ends.
 const TOE_PIECES: u32 = 32;
+
+/// The tolerance a bead's size is checked against: the part's, or the kernel's zone
+/// tolerance when that is coarser, since the bead body is swept at the latter
+/// (`create_linear_sweep` makes a new body): below it a profile edge degenerates and the
+/// sweep fails or makes an empty body, whatever the part's own tolerance (an import's can be
+/// 5e-8).
+fn resolution(k: &Kernel, target: &Brep) -> f64 {
+    target.tolerance().max(k.context.this_zone_tol_3d())
+}
 
 /// Checks that each toe lies on its face of `target`, its trims included, not only on the
 /// face's plane: per side `(face, surface, u, d)` the toe `d` from the edge along `u`, at the
@@ -148,7 +160,7 @@ fn toes_on_faces(
         let fit = (lo - target.face(face)?.tolerance).max(0.0);
         // a leg below the body's resolution is refused before the toes are read
         // (`setback_below_resolution`), so a retry at it would not build: no leg fits
-        let fit = if is_radius_supported(fit, target.tolerance()) {
+        let fit = if is_radius_supported(fit, resolution(k, target)) {
             fit
         } else {
             0.0
@@ -328,7 +340,7 @@ struct Frame {
 /// # Errors
 ///
 /// [`WeldGap::CurvedJoint`] naming the edge for an edge not proved straight ([`straight`]) or
-/// a face on it that is not a plane; [`WeldGap::ObtuseToe`] naming the edge for legs whose toe
+/// a face on it that is neither a plane nor a B-spline proved flat ([`flat_plane`]); [`WeldGap::ObtuseToe`] naming the edge for legs whose toe
 /// is obtuse;
 /// native invalid input for an edge with no curve, not between two faces, or not an inside
 /// corner, and for an `along` that is not one of the edge's faces;
@@ -342,6 +354,7 @@ fn frame(
     size: ChamferSize,
     sagitta: f64,
     along: Option<FaceId>,
+    within: &[BeadSpan],
 ) -> Result<Frame> {
     let curve = target
         .edge(edge_id)?
@@ -372,7 +385,7 @@ fn frame(
     let dir = run.unitize()?;
     // the edge's two faces: each one's direction into it from the edge and its normal
     let middle = interval.evaluate(0.5);
-    let mut sides: Vec<(FaceId, Vec3, Vec3, Surface, Point2)> = Vec::with_capacity(2);
+    let mut sides: Vec<(FaceId, Vec3, Vec3, Surface, Surface, Point2)> = Vec::with_capacity(2);
     // the edge uses on the void's side (the infinite region's shell): their faces' normals
     // point out of the material, whichever way the faces' surfaces run
     let void = target.infinite_region();
@@ -390,11 +403,11 @@ fn frame(
         if sides.iter().any(|s| s.0 == face) {
             continue;
         }
-        let planar = target
-            .face(face)?
-            .surface
-            .as_ref()
-            .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+        // a B-spline face counts once it is proved flat, below
+        let planar =
+            target.face(face)?.surface.as_ref().is_some_and(|s| {
+                matches!(s.kind(), SurfaceKind::Plane(_) | SurfaceKind::BSpline(_))
+            });
         if !planar {
             return Err(not_built(WeldGap::CurvedJoint, at_edge));
         }
@@ -404,20 +417,22 @@ fn frame(
             .surface
             .clone()
             .ok_or_else(|| SolidError::invalid_input(OP, "a face with no surface"))?;
-        // a B-spline edge only lies within tolerance of the line the bead runs along: its
-        // tangent may lean off it, so its binormal is taken square to the line (the section's
-        // plane, as `BeadArc::new` reads it)
-        let binormal = match curve.kind() {
-            CurveKind::Line(_) => eval.binormal,
-            _ => eval.binormal - dir * eval.binormal.dot(dir),
+        // into the face square to the line the bead runs along (the section's plane, as
+        // `BeadArc::new` reads it): a B-spline edge's tangent may lean off that line, so the
+        // edge use's binormal gives only the side
+        let across = eval.face_normal.cross(dir);
+        let binormal = across * across.dot(eval.binormal).signum();
+        let normal = eval.face_normal.unitize()?;
+        // the bead's support: the face's plane, or the exact plane a flat B-spline face lies
+        // within its tolerance of (its own surface stays for the toes)
+        let (support, uv) = if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            (surface.clone(), eval.uv)
+        } else {
+            let tol = target.face(face)?.tolerance.max(target.tolerance());
+            flat_plane(&surface, start, dir, normal, start + run * 0.5, tol)?
+                .ok_or_else(|| not_built(WeldGap::CurvedJoint, at_edge))?
         };
-        sides.push((
-            face,
-            binormal.unitize()?,
-            eval.face_normal.unitize()?,
-            surface,
-            eval.uv,
-        ));
+        sides.push((face, binormal.unitize()?, normal, surface, support, uv));
     }
     let [first, second] = <[_; 2]>::try_from(sides)
         .map_err(|_| SolidError::invalid_input(OP, "an edge between two faces"))?;
@@ -427,7 +442,7 @@ fn frame(
             "a bead's first leg runs along one of its edge's two faces",
         ));
     }
-    let [(face1, u1, n1, s1, uv1), (face2, u2, _, s2, uv2)] = if along == Some(second.0) {
+    let [(face1, u1, n1, f1, s1, uv1), (face2, u2, _, f2, s2, uv2)] = if along == Some(second.0) {
         [second, first]
     } else {
         [first, second]
@@ -442,7 +457,7 @@ fn frame(
             "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge",
         ));
     }
-    let wedge = u1.cross(u2).length().atan2(u1.dot(u2));
+    let wedge = det::atan2(u1.cross(u2).length(), u1.dot(u2));
     let chamfer = ChamferDefinition::new(size, wedge)?;
     let [d1, d2] = chamfer.setbacks();
     // a leg is a setback, how far a toe lies from the edge along its face, whether given as a
@@ -451,7 +466,7 @@ fn frame(
     // on the edge within tolerance, a sliver, refused as the chamfer refuses it (#21138).
     // Checked before the sagitta's bound: the sliver's tiny chord would otherwise be
     // reported as a sagitta too large, hiding the leg that is wrong
-    setback_below_resolution(OP, edge_id, [d1, d2], target.tolerance())
+    setback_below_resolution(OP, edge_id, [d1, d2], resolution(k, target))
         .map_err(|e| e.or_at(at_edge))?;
     // the legs before the sagitta: an obtuse toe and a toe past its face do not depend on the
     // sagitta, so a retry at the sagitta that fits is not refused for a leg. Legs with an
@@ -461,14 +476,20 @@ fn frame(
     let Ok(offsets) = chamfer.offsets() else {
         return Err(not_built(WeldGap::ObtuseToe, at_edge));
     };
-    toes_on_faces(
-        k,
-        target,
-        edge_id,
-        [(face1, &s1, u1, d1), (face2, &s2, u2, d2)],
-        start,
-        run,
-    )?;
+    // over what the bead covers: all of the edge, or its spans (a toe off its face where
+    // no span runs is no toe of the bead's)
+    let whole = [BeadSpan::WHOLE];
+    let covered: &[BeadSpan] = if within.is_empty() { &whole } else { within };
+    for span in covered {
+        toes_on_faces(
+            k,
+            target,
+            edge_id,
+            [(face1, &f1, u1, d1), (face2, &f2, u2, d2)],
+            start + run * span.from,
+            run * (span.to - span.from),
+        )?;
+    }
     // a sagitta past its bound: refused with the bound, the size that builds
     if let Err(refused) = (BeadDefinition { chamfer, sagitta }).check() {
         return Err(sagitta_refusal(edge_id, refused.bound));
@@ -499,7 +520,9 @@ fn frame(
         uv: [uv1, uv2],
         offsets: signed,
         centre,
-        tol: edge::tolerance(target, edge_id)?,
+        // the field's contract: placements are decided within the body's tolerance (the
+        // faces'), not the edge's, which may be 0 or an import's loose one
+        tol: target.tolerance(),
         ball_on_collapsed: false,
         radii_can_change: false,
     };
@@ -531,6 +554,56 @@ fn sagitta_refusal(edge: EdgeId, bound: f64) -> SolidError {
         .or_at(Site::edge(edge))
         .with_fit(Fit::new(fit, FitMeasure::Sagitta, Some(edge)))
         .into_error()
+}
+
+/// The plane through `start` with unit normal `normal`, its x axis `dir` (along the edge), and
+/// the uv of `middle` on it, when `surface` is a B-spline with positive weights whose control
+/// points all lie within `tol` of that plane: the surface lies in their convex hull, so the
+/// whole face is that flat, and the bead is built on the plane. `None` otherwise (also for
+/// other kinds).
+///
+/// # Errors
+///
+/// Those of reading the control net.
+fn flat_plane(
+    surface: &Surface,
+    start: Point3,
+    dir: Vec3,
+    normal: Vec3,
+    middle: Point3,
+    tol: f64,
+) -> Result<Option<(Surface, Point2)>> {
+    let SurfaceKind::BSpline(s) = surface.kind() else {
+        return Ok(None);
+    };
+    let net = s.control_point_net()?;
+    let y = normal.cross(dir).unitize()?;
+    // the support's normal: the part of `normal` square to `dir`, the normal of the plane
+    // `Plane::new(start, dir, y, ..)` builds, so the net is tested against that very plane
+    let normal = dir.cross(y).unitize()?;
+    if !net.weights.iter().all(|&w| w > 0.0)
+        || !net
+            .points
+            .iter()
+            .all(|&p| (p - start).dot(normal).abs() <= tol)
+    {
+        return Ok(None);
+    }
+    // the domain reaches every control point, so every toe on the face lies inside it
+    let reach = net
+        .points
+        .iter()
+        .map(|&p| p.distance(start))
+        .fold(1.0, f64::max);
+    let plane = Surface::from(Plane::new(
+        start,
+        dir,
+        y,
+        Vec2::new(1.0, 1.0),
+        &Extent2d::from_bounds(-reach, -reach, reach, reach),
+    ));
+    let m = middle - start;
+    Ok(Some((plane, Point2::new(m.dot(dir), m.dot(y)))))
 }
 
 /// Whether `curve` is proved to lie within `tol` of the line through `start` and `end` (its
@@ -744,36 +817,41 @@ pub fn beads_apart(
     }
     refuse_repeats_and_corners(target, edges, true)?;
     // every frame first, so a refused edge leaves nothing built; a sagitta too large is
-    // refused with the smallest fit over all edges, and only once no edge is refused for its
-    // legs or toes (each frame checks them before its sagitta), so a retry at it builds on
-    // every one
-    let mut frames = Vec::new();
-    let mut refusal: Option<(f64, SolidError)> = None;
-    for (i, (&e, &size)) in edges.iter().zip(sizes).enumerate() {
-        let along = along.get(i).copied().flatten();
-        match frame(k, target, e, size, sagitta, along) {
-            Ok(f) => frames.push(f),
-            Err(err) => match sagitta_fit_of(&err) {
-                Some(fit) if refusal.as_ref().is_none_or(|(kept, _)| fit < *kept) => {
-                    refusal = Some((fit, err));
+    // refused with the smallest fit over all edges, so a retry at it builds on every one
+    let sagitta_fit = |e: &SolidError| {
+        e.fit()
+            .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
+            .map(|f| f.size)
+    };
+    // the frames read the part on a copy (reading a face's binormal builds its surface cache
+    // and may make missing trim curves), so the part is left as it came, built or refused
+    let frames = target.with_rollback_untouched(
+        |target| {
+            let mut frames = Vec::new();
+            let mut sagitta_refusal: Option<(f64, SolidError)> = None;
+            for (i, (&e, &size)) in edges.iter().zip(sizes).enumerate() {
+                let along = along.get(i).copied().flatten();
+                match frame(k, target, e, size, sagitta, along, &[]) {
+                    Ok(f) => frames.push(f),
+                    Err(err) => match sagitta_fit(&err) {
+                        Some(fit)
+                            if sagitta_refusal.as_ref().is_none_or(|(kept, _)| fit < *kept) =>
+                        {
+                            sagitta_refusal = Some((fit, err));
+                        }
+                        Some(_) => {}
+                        None => return Err(err),
+                    },
                 }
-                Some(_) => {}
-                None => return Err(err),
-            },
-        }
-    }
-    if let Some((_, err)) = refusal {
-        return Err(err);
-    }
+            }
+            match sagitta_refusal {
+                Some((_, err)) => Err(err),
+                None => Ok(frames),
+            }
+        },
+        |_| false,
+    )?;
     frames.iter().map(|f| f.sweep(k, 0.0, f.length)).collect()
-}
-
-/// The sagitta that fits, where `refused` is a refusal with one.
-fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
-    refused
-        .fit()
-        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
-        .map(|f| f.size)
 }
 
 /// The weld bead along `edges` of `target` as one body of its own, built on the foot blend
@@ -789,13 +867,17 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// support 2's), `sagitta` is the arc's height over the chord (`> 0` convex, `< 0` concave,
 /// `0` flat), and edge i's first leg runs along face `along[i]` when given (one of that edge's
 /// two faces; `along` is one per edge, or empty for none). A convex bead overhanging its toe
-/// is built: nothing is trimmed. `spans` are where the
-/// bead runs along each edge, fractions of the edge's length from the start of its curve's
-/// interval ([`BeadSpan`]; none: the whole edge), and `ends` the shape at each span's start
-/// and end, on any joint: square (a planar cap), or tapered or rounded, a leg law over the
-/// end's zone inside the span (the section scaled down to the root at the tip:
-/// [`crate::blend::foot_blend::FootRamp`]; a taper's zone as long as the bead is high, a
-/// rounded end's one bead reach). Nothing is cut.
+/// is built straight between two planes, as the planar bead is (nothing is trimmed, and
+/// nothing beyond the toe is looked at); on any other joint a convex sagitta stays below the
+/// overhang bound, so the arc does not lean back over a face past its toe, and no other face
+/// of the part may stand over the bead beyond a toe. `spans` are where
+/// the bead runs along each edge, fractions of the edge's length from the start of its curve's
+/// interval ([`BeadSpan`]; none: the whole edge; on a closed joint a span that ends at 1 and
+/// one that starts at 0 meet at the seam and are one piece, with no ends there), and `ends`
+/// the shape at each span's start and end, on any joint: square (a planar cap), or tapered or
+/// rounded, a leg law over the end's zone inside the span (the section scaled down to the
+/// root at the tip: [`crate::blend::foot_blend::FootRamp`]; a taper's zone as long as the
+/// bead is high, a rounded end's one bead reach). Nothing is cut.
 ///
 /// Beads whose edges meet at a vertex are joined there (#17916): at an inside corner as they
 /// are, below 90 degrees each cut at the other's wall first; round an outside corner by the
@@ -805,7 +887,7 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 ///
 /// A weld never changes the part it lies on: `target`'s geometry and topology are left as
 /// they were whether the bead is built or refused (it is mutable for the edges' binormals,
-/// asked in 3D only, and for the classification of the toes on their faces, which builds
+/// read on copies of it, and for the classification of the toes on their faces, which builds
 /// nothing on it).
 ///
 /// # Errors
@@ -823,13 +905,17 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// degrees whose walls are not both planes, beads not on one floor, and a bead so short that
 /// it lies wholly behind the other's wall; the same naming the edge for a concave bead on a
 /// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: any face but a
-/// plane and the outside of a cylinder, a cone or a sphere); the foot blend's refusals, typed
-/// and with the size that builds (a toe off its face: checked on every edge built together,
-/// with the legs' sizes, before anything that depends on the sagitta; no toe at the leg,
-/// found while a bead is built; an arc that would cut into a face: the smallest sagitta that
-/// fits over the edges built together, naming that edge, so a retry at it is not refused for
-/// a leg or a toe off its face on any of them. It is read at each joint's check stations, so
-/// a retry can be refused again with a smaller one); those of the closing.
+/// plane and the outside of a cylinder, a cone or a sphere) and a convex bead on such a face
+/// of a joint that is not straight between two planes ([`WeldGap::ConvexNotProved`]), or
+/// where another face of the part stands over the bead beyond a toe
+/// ([`WeldGap::FaceBeyondToe`]); the foot blend's refusals, typed and with the size that
+/// builds (a toe off its face: checked on every edge built together, with the legs' sizes,
+/// before anything that depends on the sagitta; no toe at the leg, found while a bead is
+/// built, with a leg at which that side's feet are proved or with no size; an arc that would
+/// cut into a face: the smallest sagitta that fits over the edges built together, naming
+/// that edge, so a retry at it is not refused for a leg or a toe off its face on any of
+/// them. It is read at each joint's check stations, so a retry can be refused again with a
+/// smaller one); those of the closing.
 #[allow(clippy::too_many_arguments)]
 pub fn bead_body(
     k: &mut Kernel,
@@ -944,17 +1030,31 @@ fn beads_together(
         blend.toes_on_faces_except(k, target, legs, &params, &|p: Point3| {
             cuts.iter().any(|c| c.holds(p, slack))
         })?;
-        // a concave arc only on supports where its bound is proved: refused here, before
-        // any joint's sagitta is read against its size
+        // an arc only on supports where its bound is proved: refused here, before any
+        // joint's sagitta is read against its size (a convex arc straight between two
+        // planes is the planar bead's, and is not gated)
         if sagitta < 0.0 {
             blend.concave_gate(k, legs, &params)?;
+        } else if sagitta > 0.0 {
+            blend.convex_gate(k, legs, &params)?;
+            // and no other face of the part over the bead beyond a toe
+            blend.toe_normals_clear(k, target, legs, &params)?;
         }
         joints.push((legs, blend, params));
     }
     for (i, (legs, blend, params)) in joints.into_iter().enumerate() {
         let mut made = Vec::new();
-        for &p in &params {
-            match blend.add_span(k, &mut body, legs, sagitta, tol, p, ends) {
+        // on a closed joint a span that starts at the joint's start and one that ends at its
+        // end meet at the seam: one piece, with no caps and no shaped ends there
+        let across = blend.meets_across_seam(&params);
+        for (j, &p) in params.iter().enumerate() {
+            let caps = [!(across && j == 0), !(across && j + 1 == params.len())];
+            let [start, end] = ends;
+            let shapes = [
+                if caps[0] { start } else { BeadEnd::Square },
+                if caps[1] { end } else { BeadEnd::Square },
+            ];
+            match blend.add_span_capped(k, &mut body, legs, sagitta, tol, p, shapes, caps) {
                 Ok(faces) => made.extend(faces),
                 // a refusal's size over all of the joint's spans, not the failed one's alone,
                 // and a sagitta's over the joints still to come
@@ -983,10 +1083,12 @@ fn beads_together(
     Ok(body)
 }
 
-/// `refused` with a leg that fits below the smallest `target` builds
-/// ([`is_radius_supported`]: eight times its tolerance) made 0: a retry at such a leg is
-/// refused for its size before anything else is read ([`bead_body`]'s first pass, as the
-/// planar bead's frame), so no leg on that side builds.
+/// `refused` without its size where that is a leg below the smallest `target` builds
+/// ([`is_radius_supported`]: eight times its tolerance): a retry at such a leg is refused for
+/// its size before anything else is read ([`bead_body`]'s first pass, as the planar bead's
+/// frame), so it is not a size that builds, and none is named. 0 is not named either: that
+/// no leg on that side builds would rest on the feet missed at the stations tried, which
+/// are samples, not a proof.
 fn no_leg_below_resolution(target: &Brep, refused: SolidError) -> SolidError {
     let mut failure = match refused {
         SolidError::Failed(failure) => failure,
@@ -996,7 +1098,7 @@ fn no_leg_below_resolution(target: &Brep, refused: SolidError) -> SolidError {
         if matches!(fit.measure, FitMeasure::Leg)
             && !is_radius_supported(fit.size, target.tolerance())
         {
-            failure.fit = Some(Fit::new(0.0, FitMeasure::Leg, fit.edge));
+            failure.fit = None;
         }
     }
     SolidError::Failed(failure)
@@ -1453,7 +1555,7 @@ fn corner_beads(
                 if wall_leg * (off(ea, wa)? + off(eb, wb)?) > WELD_FIT_TOLERANCE {
                     return Err(refuse(v));
                 }
-                let angle = ua.dot(ub).clamp(-1.0, 1.0).acos();
+                let angle = det::acos(ua.dot(ub).clamp(-1.0, 1.0));
                 wraps.push((a, ax, angle));
             }
         }
@@ -1462,7 +1564,7 @@ fn corner_beads(
             let Some((ea, legs, _)) = corner.get(a) else {
                 return Err(defect("an outside corner's wrap named an end the corner does not hold, though the wraps are built from its ends"));
             };
-            let (_, _, section) = ea.blend.cut_curves(k, ea.t, *legs, sagitta)?;
+            let section = ea.blend.end_section(k, ea.t, *legs, sagitta)?;
             let s = &ea.station;
             let [f0, f1] = s.feet;
             let r0 = Curve::from(create_line_segment(s.root, f0)?);

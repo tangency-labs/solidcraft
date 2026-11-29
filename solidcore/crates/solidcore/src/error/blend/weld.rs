@@ -21,10 +21,22 @@ pub enum WeldGap {
     /// (`crate::blend::foot_blend::FootBlend::station_bound`). The failure's site names the
     /// edge, the face and the toe.
     ConcaveNotProved,
+    /// A convex bead (sagitta above 0), on a joint that is not a straight edge between two
+    /// planes, on a face where the overhang bound on its sagitta is not proved to keep the
+    /// arc off the face: any face but a plane and the outside of a cylinder, a cone or a
+    /// sphere (`crate::blend::foot_blend::FootBlend::station_bound`). The failure's site
+    /// names the edge, the face and the toe.
+    ConvexNotProved,
     /// A joint that is not a straight edge between two planes for the exact planar bead
     /// ([`crate::blend::weld_bead::beads_apart`]); the bead on any joint is the foot blend's
     /// ([`crate::blend::weld_bead::bead_body`]). The failure's site names the edge.
     CurvedJoint,
+    /// A convex bead (sagitta above 0), on a joint that is not a straight edge between two
+    /// planes, where another face of the part stands over the bead beyond a toe: it crosses
+    /// the toe's normal within the arc's reach (an undercut lip, a dovetail, a hem;
+    /// `crate::blend::foot_blend::FootBlend::toe_normals_clear`). The failure's site names
+    /// the edge, that face and the point.
+    FaceBeyondToe,
     /// A bead whose toe on one face is obtuse (its second leg at most its first times the
     /// cosine of the angle between the faces, or the other way round): the exact planar
     /// bead's surface is read through the chamfer's ball, which such legs fold. The failure's

@@ -147,9 +147,14 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub extent: Option<ExtentKeyword>,
     /// Draft angle of the side walls (positive: outward, so the far end is larger along the
-    /// extrusion direction; negative: inward, so the far end is smaller).
+    /// extrusion direction; negative: inward, so the far end is smaller). With `direction:
+    /// symmetric` it drafts both halves from the start plane; with `distance2`, the first side.
     #[serde(default)]
     pub taper: Option<AngleExpr>,
+    /// With `distance2`: the second side's draft angle, from the start plane the same way
+    /// (positive: that side's far end is larger). Default: `taper`.
+    #[serde(default)]
+    pub taper2: Option<AngleExpr>,
     /// Which way to extrude. Default: positive.
     #[serde(default)]
     pub direction: Option<DirectionParam>,
@@ -195,6 +200,11 @@ pub struct ExtrudeParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub to_body_apart: Option<bool>,
+    /// With `to` a face: carry the face's surface on past its edges (a plane without end; a
+    /// cylinder, cone, sphere or torus along its surface), so a profile wider than the face, or
+    /// over a bore in it, ends on it instead of being refused. Default: false.
+    #[serde(default)]
+    pub extend_to_face: Option<bool>,
     /// Start at this face or point (From Object), or at a plane or a construction point,
     /// followed when it moves. On a flat face or a plane at a slant the start follows its slope,
     /// and a distance moves it along the extrusion.
@@ -269,6 +279,11 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RevolveConventionParam")]
     pub convention: Option<RevolveConventionParam>,
+    /// Join pieces of the same circular profile. Default: true. Set false to keep the face and
+    /// edge layout of Revolve features saved before arc joining.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub join_profile_arcs: Option<bool>,
     /// Turn until this face, vertex or point (To Object). Takes the place of `angle`, `angle2`
     /// and `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -770,6 +785,13 @@ pub struct CombineParams {
     /// With `offset_edges: round`: the radius of the rounds. Default: the offset's size.
     #[serde(default)]
     pub offset_radius: Option<LengthExpr>,
+    /// Where the one tool goes against the target: 1 to 32 assembly constraints between a
+    /// reference on the target and one on the tool. The boolean uses a copy of the tool moved to
+    /// where they put it, worked out again on every rebuild; the tool body stays where it is.
+    /// Needs exactly one tool. Default: the tool is combined where it is.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 32))]
+    pub placement: Option<Vec<super::joints::CombineConstraintParam>>,
     /// Move the result into a new component, made for it. Default: false.
     #[serde(default)]
     pub new_component: Option<bool>,
@@ -868,6 +890,9 @@ pub struct CombineResult {
     /// With `new_component`: the id of the component the result went into.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<u64>,
+    /// With `placement`: how many degrees of freedom the rules leave the tool (0: fully placed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dof: Option<usize>,
 }
 
 /// Add a construction plane parallel to `base`: `offset` away along its normal, or through a
@@ -911,6 +936,11 @@ pub struct PlaneAtAngleParams {
     /// Omit to use the base plane's origin. `null` counts as not given.
     #[serde(default)]
     pub pivot: Option<GeoRefParam>,
+    /// Bring `base` onto the axis first (moved along its normal, tilted when the axis is not
+    /// parallel to it), so the plane goes through the whole axis even when it is off the base.
+    /// Not with `direction_only`. Default false: `base` turns about the axis where it is.
+    #[serde(default)]
+    pub through_axis: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }
@@ -1167,6 +1197,9 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
+    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
+    #[serde(default)]
+    pub body_name_template: Option<String>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1356,6 +1389,9 @@ fn rectangular_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
+    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
+    #[serde(default)]
+    pub body_name_template: Option<String>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1579,6 +1615,9 @@ fn path_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_required)]
 pub struct PatternPathParams {
+    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
+    #[serde(default)]
+    pub body_name_template: Option<String>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1912,7 +1951,7 @@ fn thread_form<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
         Value::Null => Ok(None),
         Value::String(s) if ThreadForm::from_name(&s).is_some() => Ok(Some(s)),
         Value::String(s) => Err(D::Error::custom(whole(format!(
-            "unknown thread form `{s}` (metric, unified, trapezoidal, acme, buttress, buttress_asme, bspp, rp, bspt, npt or square)"
+            "unknown thread form `{s}` (metric, unified, trapezoidal, acme, buttress, buttress_asme, bspp, rp, bspt, npt, custom or square)"
         )))),
         _ => Err(D::Error::custom("must be a thread form's name")),
     }
@@ -1920,7 +1959,7 @@ fn thread_form<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 
 fn thread_form_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "The thread's form: metric (ISO 68-1), unified (ASME B1.1), trapezoidal (ISO 2904), acme (ASME B1.5), buttress (DIN 513, 3°/30°), buttress_asme (ASME B1.9, 7°/45°), bspp (ISO 228-1, 55° parallel), rp (ISO 7-1's parallel internal thread), bspt (ISO 7-1, 55° taper) or npt (ASME B1.20.1, 60° taper). Matching ignores case and surrounding spaces. square is refused: no current standard defines it. Default: the form `designation` names, else metric.",
+        "description": "The thread's form: metric (ISO 68-1), unified (ASME B1.1), trapezoidal (ISO 2904), acme (ASME B1.5), buttress (DIN 513, 3°/30°), buttress_asme (ASME B1.9, 7°/45°), bspp (ISO 228-1, 55° parallel), rp (ISO 7-1's parallel internal thread), bspt (ISO 7-1, 55° taper), npt (ASME B1.20.1, 60° taper) or custom (not a standard: the ISO 68-1 basic profile at the included angle its designation gives, 20° to 90°). Matching ignores case and surrounding spaces. square is refused: no current standard defines it. Default: the form `designation` names, else metric.",
         "type": ["string", "null"]
     })
 }
@@ -2038,10 +2077,16 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "thread_form")]
     #[schemars(schema_with = "thread_form_schema")]
     pub form: Option<String>,
-    /// The size, as its standard writes it: metric "M8", "M8x1", "M16xPh3P1.5"; unified
+    /// The size, as its standard writes it: metric "M8", "M8x1", "M16xPh3P1.5", with an optional
+    /// ISO 965-1 tolerance class kept in the callout ("M8-6g" on a shaft, "M8-6H" in a hole); unified
     /// "1/4-20 UNC-2A", "#10-32 UNF"; trapezoidal "Tr20x4", "Tr40x14(P7)"; buttress "S20x4"; acme
     /// "1/2-10 ACME"; buttress_asme "2.5-8 BUTT"; bspp "G 1/2"; rp "Rp 1/2"; bspt "R 1/2"
     /// (external) or "Rc 1/2" (internal); npt "1/2-14 NPT". Blank text is the same as left out.
+    /// Also accepts a text parameter name or a text expression, as in sketch.text
+    /// (`size_name` or `'M' + number(size, 0)`). Literal designations take precedence.
+    /// The expression is saved and evaluated on every rebuild, including configuration changes.
+    /// An unknown evaluated designation is refused with its evaluated text.
+    /// pitch x included angle, mm and degrees, 20° to 90°). Blank text is the same as left out.
     /// Default: the standard size that fits the face: a shaft by its major diameter, a hole by its
     /// nominal diameter (a 12 mm hole is M12), else the size whose tap drill it is.
     #[serde(default)]
@@ -2078,9 +2123,15 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "thread_extent")]
     #[schemars(schema_with = "thread_extent_schema")]
     pub extent: Option<String>,
-    /// How far the thread runs, from the end it starts at. Not with `up_to`.
+    /// How far the thread runs, from where it starts (the end it starts at, or `offset` in from it).
+    /// Not with `up_to`.
     #[serde(default)]
     pub length: Option<LengthExpr>,
+    /// How far in from the end it starts at (`from`) the thread starts, leaving that much of the face
+    /// plain; `length` and `up_to` are measured from there. 0 or more, shorter than the face; not
+    /// with `tip: start` or a taper pipe thread. Default: 0, the thread starts at that end.
+    #[serde(default)]
+    pub offset: Option<LengthExpr>,
     #[serde(default)]
     pub up_to: Option<ThreadUpTo>,
     /// A point near the end of the face the thread starts at, in mm. Default: the face's only free

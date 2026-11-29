@@ -384,8 +384,8 @@ distance from the root), from the root (in `(S − e)/ρ` near it, from 64 times
 root's own gap from the support) to the toe, two boxes joined by the branch's point where they
 meet (proved to rounding, strictly inside both boxes' regions, each of which holds one root
 only), the last joined to the foot's own box the same way (`FootBlend::prove_chain`); and the
-corner's rise `(n₁ × n₂)·e′` keeps one sign over every such piece, so the corner read at the
-stations stays an inside corner between them. The chord's net (sagitta 0) is proved: on
+corner's rise `(n₁ × n₂)·e′` keeps one sign over every piece of the joint (its own pieces,
+`FootBlend::prove_rise`), so the corner read at the stations stays an inside corner between them. The chord's net (sagitta 0) is proved: on
 each span between two stations it is the cubic Hermite through the feet and their rates, and its
 distance from the section is bounded by the Hermite remainder `h⁴/16 · max |a_4|` from the feet's
 Taylor series enclosed over the span (`FootBlend::feet_series`, solved order by order from the

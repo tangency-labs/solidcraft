@@ -143,6 +143,23 @@ APP="$WORK/SolidCraft.app"
 DMG="$DIST/solidcraft-$VERSION-macos-$ARCH.dmg"
 CLI_ZIP="$DIST/solidcraft-cli-$VERSION-macos-$ARCH.zip"
 
+# The architecture name the app's symbol index uses, matching `std::env::consts::ARCH`.
+arch_of() {
+  case "$1" in
+    aarch64-apple-darwin) echo aarch64 ;;
+    x86_64-apple-darwin) echo x86_64 ;;
+    *) echo "unknown target $1" >&2; return 1 ;;
+  esac
+}
+
+# The crash symbol index for one target: the app ships stripped, so this is where its frame names
+# live (docs/crash-reports.md, xtask/src/symbols.rs). Written from the unstripped binary; strip
+# does not move addresses.
+write_symbols() {
+  local target="$1"
+  (cd "$ROOT" && cargo xtask symbols "$CARGO_TARGET_DIR/$target/release/solidcraft" --out "$CARGO_TARGET_DIR/$target/release/solidcraft.sym.gz")
+}
+
 if [ -n "$BUILD_ONLY" ]; then
   case "$BUILD_ONLY" in
     aarch64-apple-darwin | x86_64-apple-darwin) ;;
@@ -150,6 +167,7 @@ if [ -n "$BUILD_ONLY" ]; then
   esac
   echo "==> SolidCraft $VERSION for macOS ($BUILD_ONLY, build only)"
   (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli -p solidcraft-quicklook --target "$BUILD_ONLY")
+  write_symbols "$BUILD_ONLY"
   exit 0
 fi
 
@@ -158,6 +176,7 @@ if [ "$SKIP_BUILD" = 0 ]; then
   args=()
   for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
   (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli -p solidcraft-quicklook "${args[@]}")
+  for t in "${TARGETS[@]}"; do write_symbols "$t"; done
 fi
 
 rm -rf "$WORK"
@@ -170,6 +189,13 @@ for bin in solidcraft solidcraft-cli solidcraft-thumbnail-extension solidcraft-p
   lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
   lipo -info "$WORK/bin/$bin"
 done
+# Both programs ship without their symbol tables, as on Linux (packaging/linux/package.sh): about
+# 104 MB of each architecture for the app, 86 MB for the CLI, which kept its Python wheels over
+# PyPI's 100 MB limit. The app's frame names are in the symbol indexes written above instead
+# (docs/crash-reports.md). Stripped here, before anything is signed, so every copy carries the same
+# signed bytes.
+strip "$WORK/bin/solidcraft" "$WORK/bin/solidcraft-cli"
+codesign --force --sign - --timestamp=none "$WORK/bin/solidcraft-cli" # runnable here (Apple silicon) until signed for good below
 
 # ---- SolidCraft.app ----------------------------------------------------------------------------
 echo "==> assembling $APP"
@@ -182,6 +208,11 @@ cp "$WORK/bin/solidcraft-cli" "$APP/Contents/MacOS/solidcraft-cli"
 # Keep compiled resources so packaging also works on runners with older Xcode versions.
 cp "$ROOT/assets/icons/app/macos/exports/Assets.car" "$APP/Contents/Resources/Assets.car"
 cp "$ROOT/assets/icons/app/macos/exports/icon.icns" "$APP/Contents/Resources/SolidCraft.icns"
+# The crash symbol indexes, one per architecture, beside the stripped app (docs/crash-reports.md).
+if [ "$ARCH" = universal ]; then archs=(aarch64 x86_64); else archs=("$(arch_of "${TARGETS[0]}")"); fi
+for arch in "${archs[@]}"; do
+  cp "$CARGO_TARGET_DIR/${arch}-apple-darwin/release/solidcraft.sym.gz" "$APP/Contents/Resources/SolidCraft-$arch.sym.gz"
+done
 mkdir -p "$APP/Contents/Resources/Licenses"
 copy_docs "$APP/Contents/Resources/Licenses"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" "$ROOT/assets/platforms/macos/Info.plist.in" >"$APP/Contents/Info.plist"
