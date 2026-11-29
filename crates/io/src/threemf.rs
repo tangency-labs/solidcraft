@@ -603,12 +603,7 @@ fn read_entry(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, idx: usize, name: &str, 
 
 fn attrs(e: &BytesStart) -> HashMap<String, String> {
     let mut m = HashMap::new();
-    // Track qualified names in a set rather than scanning all earlier
-    // attributes on every read. Keep the first value of each qualified name.
-    let mut names = std::collections::HashSet::new();
-    let mut attributes = e.attributes();
-    attributes.with_checks(false);
-    for a in attributes.flatten().filter(|a| names.insert(a.key)) {
+    for a in e.attributes().flatten() {
         let k = String::from_utf8_lossy(a.key.local_name().as_ref()).to_string();
         let v = a
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
@@ -1360,6 +1355,16 @@ pub(crate) mod tests {
         for i in 0..256 {
             assert_eq!(a.get(&format!("extra{i}")), Some(&i.to_string()));
         }
+    }
+
+    #[test]
+    fn malformed_attribute_does_not_make_later_duplicate_valid() {
+        let mut reader = Reader::from_str(r#"<vertex x=12 x="5" y="0" z="0"/>"#);
+        let Event::Empty(e) = reader.read_event().unwrap() else { panic!("expected empty vertex") };
+        let a = attrs(&e);
+        assert_eq!(a.get("x"), None);
+        assert_eq!(a.get("y").map(String::as_str), Some("0"));
+        assert_eq!(a.get("z").map(String::as_str), Some("0"));
     }
 
     #[test]
