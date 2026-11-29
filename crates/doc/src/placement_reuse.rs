@@ -739,6 +739,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
 /// Assembly records do not feed any of the feature kinds accepted by `local_geometry`.
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
+        load_warnings: _,
         newer_file: _,
         render,
         format,
