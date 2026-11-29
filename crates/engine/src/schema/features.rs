@@ -166,8 +166,9 @@ pub struct ExtrudeParams {
     /// Two Sides: the second side runs through everything in the way instead of `distance2`.
     #[serde(default)]
     pub through_all2: Option<bool>,
-    /// Two Sides: the second side extrudes up to this face, vertex or point (To Object for the
-    /// second side) instead of `distance2`.
+    /// Two Sides: the second side extrudes up to this vertex, point or face parallel to the
+    /// sketch (To Object for the second side) instead of `distance2`. A curved or slanted face is
+    /// not supported yet and is refused.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ToPoint")]
     pub to2: Option<ToPoint>,

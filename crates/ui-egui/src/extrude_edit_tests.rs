@@ -1141,6 +1141,9 @@ fn the_extrude_arrow_passes_faces_beside_the_profile_and_in_a_free_drag() {
     let mut h = cut_into_block();
     // The other block's underside at -7.777 is not under the square.
     assert_eq!(hold_arrow_at(&mut h, json!({"world":[5,5,-7.75]})), None);
+    // Its box, seen along the arrow, misses the square: its faces are never looked at.
+    let faced = crate::extrude_face_snap::bodies_faced();
+    assert!(faced.iter().any(|b| b == "Block") && !faced.iter().any(|b| b == "Beside"), "{faced:?}");
     assert!((dialog_distance(&h) - 7.777).abs() > 1e-6, "{}", dialog_distance(&h));
     let_go(&mut h);
     hold_free_drag_key(&mut h);
