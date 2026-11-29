@@ -296,6 +296,9 @@ struct FaceJet {
     l: f64,
     m: f64,
     nn: f64,
+    /// The jet of an edge support: its base is singular across the fan, so the curvature
+    /// toward the centre is the curve's ([`edge_curvature_toward_ball`]).
+    edge: bool,
 }
 
 /// `D[i][j]` of an evaluation, `Vec3::UNDEF` where it is missing.
@@ -372,7 +375,82 @@ fn face_jet_at(k: &Kernel, surface: &Surface, uv: Point2, centre: Vec3) -> Resul
         l: suu.dot(n),
         m: suv.dot(n),
         nn: svv.dot(n),
+        edge: false,
     }))
+}
+
+/// The jet of `surface` at `uv` for the ball `centre`: [`face_jet_at`], or for an edge support
+/// (an offset over a base singular across the fan, so no jet at its pole) the pipe's jet moved
+/// in onto the edge. The pipe's point at `uv` is the centre, so its normal points from the edge
+/// to the centre whatever the offset's sign.
+fn support_jet(k: &Kernel, surface: &Surface, uv: Point2, centre: Vec3) -> Result<Option<FaceJet>> {
+    let crate::surface::surface::SurfaceKind::OffsetSurface(off) = surface.kind() else {
+        return face_jet_at(k, surface, uv, centre);
+    };
+    if !partial_vanishes(k, surface, uv)? {
+        return face_jet_at(k, surface, uv, centre);
+    }
+    let foot = surface.evaluate_point(k, uv)?;
+    let Some(p) = face_jet_at(k, off.base_surface(), uv, centre * 2.0 - foot)? else {
+        return Ok(None);
+    };
+    let d = off.offset_distance().abs();
+    let su = p.su - p.nu * d;
+    let sv = p.sv - p.nv * d;
+    let suu = p.suu - p.nuu * d;
+    let suv = p.suv - p.nuv * d;
+    let svv = p.svv - p.nvv * d;
+    let n = p.n;
+    Ok(Some(FaceJet {
+        s: p.s - n * d,
+        su,
+        sv,
+        suu,
+        suv,
+        svv,
+        n,
+        nu: p.nu,
+        nv: p.nv,
+        nuu: p.nuu,
+        nuv: p.nuv,
+        nvv: p.nvv,
+        e: su.dot(su),
+        f: su.dot(sv),
+        g: sv.dot(sv),
+        l: suu.dot(n),
+        m: suv.dot(n),
+        nn: svv.dot(n),
+        edge: true,
+    }))
+}
+
+/// The ratio at which the solver takes a base with one first partial vanishing as singular
+/// (`fillet_standard_solver/p2.rs`, the foot's test); the same test gates the edge jet.
+const SINGULAR_PARTIAL_RATIO: f64 = 10000.0;
+
+/// Whether one of the offset's own first partials at `uv` vanishes against the other: an edge
+/// support's base is singular across its fan, its `sv` rounding noise.
+fn partial_vanishes(k: &Kernel, surface: &Surface, uv: Point2) -> Result<bool> {
+    let flags = EvaluateFlags {
+        u_side: Side::Left,
+        v_side: Side::Left,
+        only_upper_half: true,
+        non_zero_tangents: false,
+    };
+    let d = surface.evaluate(k, uv, 1, 1, flags)?;
+    let su = d_at(&d, 1, 0).max_dimension();
+    let sv = d_at(&d, 0, 1).max_dimension();
+    Ok(su > SINGULAR_PARTIAL_RATIO * sv || sv > SINGULAR_PARTIAL_RATIO * su)
+}
+
+/// The curvature toward the centre of an edge jet along its curve: `sv` vanishes there, so
+/// [`largest_curvature_toward_ball`] would divide by zero.
+fn edge_curvature_toward_ball(j: &FaceJet) -> f64 {
+    if j.e >= j.g {
+        j.l / j.e
+    } else {
+        j.nn / j.g
+    }
 }
 
 /// `sm_LargestCurvatureTowardBall`: the largest root `k` of
@@ -524,7 +602,7 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
         } else {
             on.get(rail).copied().unwrap_or(Point3::UNDEF)
         };
-        let Some(jet) = face_jet_at(k, acting, uv, own)? else {
+        let Some(jet) = support_jet(k, acting, uv, own)? else {
             return Ok(station);
         };
         // a ball's radius is the solver's there (the law's, or its constant), for both faces
@@ -557,7 +635,11 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let focal = 1.0e-6;
     station.enclosed = BIG_DOUBLE;
     for (jet, &offset) in jets.iter().zip(&offsets) {
-        let kk = largest_curvature_toward_ball(jet);
+        let kk = if jet.edge {
+            edge_curvature_toward_ball(jet)
+        } else {
+            largest_curvature_toward_ball(jet)
+        };
         let margin = 1.0 - offset * kk;
         if margin < station.enclosed {
             station.enclosed = margin;
@@ -1356,6 +1438,83 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         ];
         assert!(solve4(&s, &[1.0; 4]).is_none());
+    }
+
+    /// The support of a circle of radius 7 at z 10 over the fan from `normals`, and its pipe.
+    fn circle_support(k: &Kernel, normals: [Vec3; 2]) -> (Surface, Surface) {
+        use crate::blend::edge_support::edge_support;
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent1d::Extent1d;
+        use crate::surface::offset_surface::SS_UNKNOWN;
+
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical_circle(k, &frame, 7.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = Extent1d::from_min_max(0.0, 360.0);
+        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0)
+            .unwrap()
+            .unwrap();
+        let base = e.surface.clone();
+        let pipe: Surface =
+            OffsetSurface::new(k, e.offset, base.clone_for_evaluation().unwrap(), false, SS_UNKNOWN)
+                .unwrap()
+                .into();
+        (base, pipe)
+    }
+
+    /// The tube angle (radians) of an edge jet's normal about the circle of radius 7 at z 10.
+    fn tube_angle(j: &FaceJet) -> f64 {
+        let planar = Vec3::new(j.s.x, j.s.y, 0.0).unitize().unwrap();
+        let n_radial = j.n.dot(planar);
+        j.n.z.atan2(n_radial)
+    }
+
+    /// An edge support's jet at fan parameters 0.25, 0.5 and 0.75 (u its middle) lies on its
+    /// circle, its normal is the pipe's, and its curvature toward the centre is `-cos(a) / 7`.
+    #[test]
+    fn an_edge_support_s_jet_lies_on_its_circle_with_the_pipe_s_normal() {
+        let k = Kernel::default();
+        let (base, pipe) = circle_support(&k, [Vec3::Z, Vec3::X]);
+        let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
+        let u = 0.5 * (domain.min().x + domain.max().x);
+        for fraction in [0.25, 0.5, 0.75] {
+            let v = domain.min().y + fraction * (domain.max().y - domain.min().y);
+            let uv = Point2::new(u, v);
+            let centre = pipe.evaluate_point(&k, uv).unwrap();
+            let jet = support_jet(&k, &base, uv, centre).unwrap().unwrap();
+            assert!(jet.edge);
+            assert!(((jet.s.x * jet.s.x + jet.s.y * jet.s.y).sqrt() - 7.0).abs() < 1e-9);
+            assert!((jet.s.z - 10.0).abs() < 1e-9);
+            assert!(((centre - jet.s) - jet.n * 10.0).length() < 1e-9);
+            let kk = edge_curvature_toward_ball(&jet);
+            assert!((kk + tube_angle(&jet).cos() / 7.0).abs() < 1e-9);
+            assert!(1.0 - 10.0 * kk > 0.0);
+        }
+    }
+
+    /// A fan bending toward the ball by 30 degrees (tube angles 90 to 120) has its middle at 105
+    /// degrees, so its margin is `1 + 10 cos(105) / 7`.
+    #[test]
+    fn an_edge_bending_toward_the_ball_leaves_a_smaller_margin() {
+        let k = Kernel::default();
+        let bend = Vec3::new(-0.5, 0.0, 3.0_f64.sqrt() / 2.0);
+        let (base, pipe) = circle_support(&k, [Vec3::Z, bend]);
+        let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
+        let uv = Point2::new(
+            0.5 * (domain.min().x + domain.max().x),
+            0.5 * (domain.min().y + domain.max().y),
+        );
+        let centre = pipe.evaluate_point(&k, uv).unwrap();
+        let jet = support_jet(&k, &base, uv, centre).unwrap().unwrap();
+        let a = tube_angle(&jet);
+        assert!((a - 105.0_f64.to_radians()).abs() < 1e-9);
+        let kk = edge_curvature_toward_ball(&jet);
+        assert!((kk + a.cos() / 7.0).abs() < 1e-9);
+        let margin = 1.0 - 10.0 * kk;
+        assert!((margin - (1.0 + 10.0 * 105.0_f64.to_radians().cos() / 7.0)).abs() < 1e-9);
+        assert!(margin > 0.0);
     }
 
     /// The wall of the cylinder of `radius` about `(cx, cy)`, 15 tall along z, its circle
