@@ -577,7 +577,9 @@ fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, acces
 /// entry carries the finish, and the shader shades that entry's faces with the studio, as the
 /// modelling viewport does. The entry a colour and a finish make is the entry they are drawn in:
 /// the same colour with another finish gets an entry of its own, so two bodies of the same
-/// colour with different finishes do not share one.
+/// colour with different finishes do not share one. At the palette's cap no entry of its own is
+/// made: the face is drawn with the entry its colour already has, and no entry's finish is
+/// written.
 pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
     // Per body, its colours' stable entries (by part), and the stable palette they make.
@@ -633,9 +635,17 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                         None => {
                             let palette = Arc::make_mut(&mut sc.palette);
                             let i = palette.own_entry(rgba);
-                            palette.set_material(i, Material::of(surface));
-                            finished.insert(key, i);
-                            i
+                            match i {
+                                Some(i) => {
+                                    palette.set_material(i, Material::of(surface));
+                                    finished.insert(key, i);
+                                    i
+                                }
+                                // The palette is full: the face is drawn with the entry its
+                                // colour already has, as `intern` does, and no other entry's
+                                // finish is written.
+                                None => sc.color(rgba),
+                            }
                         }
                     },
                 },
