@@ -84,6 +84,7 @@ use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{max2, min2, EFF_ZERO, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
+use crate::nurbs::b_spline_curve::p3::bounded_scale;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BoundingBoxRequest, LocationType};
 use crate::surface::plane::p2::PlaneOwner;
@@ -391,7 +392,18 @@ fn section_touching_a_rim(
         .max(plane.position().origin().max_dimension())
         + near;
     let lens = near - d;
-    if !(lens > 0.0 && far > d && within_contact_tol(lens, contact_tol_3d(k), size)) {
+    // The hyperbola's vertex lies on the generator through the touch, below the rim by
+    // `lens` across the axis and `lens / |slope|` along it: `lens / sin(a)` from the touch,
+    // the farthest any of its points between the rim's two crossings lies from the face
+    // (#24264: a wall of slope 1e-3 a hair inside its rim put the vertex 1e-3 below it,
+    // and 1e-5 inside a wall of slope 1 put it 1.4e-5 off). Only a vertex within the
+    // contact tolerance of the touch is the touch.
+    let off = lens * det::hypot(1.0, slope) / slope.abs();
+    if !(lens > 0.0
+        && far > d
+        && off.is_finite()
+        && within_contact_tol(off, contact_tol_3d(k), size))
+    {
         return Ok(None);
     }
     // the touch, from the axis
@@ -436,20 +448,53 @@ fn section_touching_a_rim(
         -1.0
     };
     let apex = origin + apex_h * axis;
+    let (a, b) = (d / slope.abs(), d);
     let curve = Curve::from(crate::curve::hyperbola::Hyperbola::new(
         apex - distance * normal,
         sigma * axis,
         axis.cross(normal).unitize_or_z(),
         u_range,
-        d / slope.abs(),
-        d,
+        a,
+        b,
         3,
     ));
+    let pieces = plane.trim_curve_to_plane_domain(k, other_domain, &curve, tol)?;
+    for piece in &pieces {
+        if !resolves_its_vertex(piece.natural_interval(), u_range, a, b) {
+            return Ok(None);
+        }
+    }
     let mut out = SurfaceIntersection::default();
-    for piece in plane.trim_curve_to_plane_domain(k, other_domain, &curve, tol)? {
+    for piece in pieces {
         add(&mut out, piece, TsectCurveType::Crossing);
     }
     Ok(Some(out))
+}
+
+/// Not upstream (#24264): whether the piece over `piece` (within `u_range`) of the
+/// hyperbola `(a cosh u, b sinh u)` passes the radius test of `AssertValid` (13 on its
+/// trims, 14 on the curve): its smallest radius of curvature, `(a^2 sinh^2 u +
+/// b^2 cosh^2 u)^(3/2) / (a b)` at the `u` nearest the vertex, above a ten-thousandth of
+/// its average speed, the diagonal of its box over the length of `piece`
+/// ([`bounded_scale`], read as [`BSplineCurve::split_sharp_ends`] reads it). The radius at
+/// the vertex is `b^2 / a`, `d tan(a)` of the cone, while the speed grows to `a sinh u`
+/// along the axis: a slender wall (slope 1e-3, radius 0.004) cut over its height reads as
+/// a kink, which the general intersector's pieces do not.
+fn resolves_its_vertex(piece: Extent1d, u_range: Extent1d, a: f64, b: f64) -> bool {
+    let (u0, u1) = (piece.min(), piece.max());
+    let slack = EFF_ZERO * (1.0 + u_range.min().abs().max(u_range.max().abs()));
+    if !(u0 < u1 && u0 >= u_range.min() - slack && u1 <= u_range.max() + slack) {
+        return false;
+    }
+    let nearest = u0.max(0.0).min(u1);
+    let farthest = u0.abs().max(u1.abs());
+    let along = a * (det::cosh(farthest) - det::cosh(nearest));
+    let across = b * (det::sinh(u1) - det::sinh(u0));
+    let (tol, _) = bounded_scale(det::hypot(along, across), u1 - u0);
+    let (sh, ch) = (det::sinh(nearest), det::cosh(nearest));
+    let speed_sq = a * a * sh * sh + b * b * ch * ch;
+    let radius = speed_sq * sqrt(speed_sq) / (a * b);
+    radius.is_finite() && tol.is_finite() && radius > tol
 }
 
 fn add_plane_line(

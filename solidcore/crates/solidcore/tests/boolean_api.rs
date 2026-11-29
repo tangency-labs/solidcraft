@@ -14,6 +14,7 @@ use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boo
 use solidcore::curve::curve::Curve;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
+use solidcore::geom::tol::contact_tol_3d;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
@@ -2807,6 +2808,211 @@ fn a_cut_whose_tool_corner_lies_on_a_rim_leaves_a_valid_body() {
     ] {
         if let Err(e) = cone_wall_cut_by_square(r) {
             failed.push(e);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// How [`cut_at_a_rim`] writes its tool's square: from `FRAC_1_SQRT_2` on the 45 degree
+/// ray (as [`cone_wall_cut_by_square`]), or from the cosine and sine of an angle in
+/// degrees, whose last bits differ.
+#[derive(Debug, Clone, Copy)]
+enum RimSquare {
+    Halves,
+    Turned(f64),
+}
+
+/// A through cut of `wall` (a body round Z whose rim nearest the axis, of radius `rim`,
+/// lies at `rim_z`) by a 3 mm square prism standing on Z from `z.0` to `z.1`, one corner at
+/// radius `corner_r` on the ray of `square`, one side along that ray and the other square
+/// to it: tangent to the circle of radius `corner_r`, so a `corner_r` a hair under `rim`
+/// dips a lens that deep into the rim. `Ok(None)` is a refusal; an invalid body is an
+/// error; `Ok(Some(v))` is the volume of a valid result.
+fn cut_at_a_rim(
+    k: &mut Kernel,
+    wall: Brep,
+    corner_r: f64,
+    square: RimSquare,
+    z: (f64, f64),
+) -> Result<Option<f64>, String> {
+    let seg = |a: [f64; 3], b: [f64; 3]| {
+        Curve::from(
+            solidcore::primitive::api_curves::create_line_segment(Point3::from(a), Point3::from(b))
+                .unwrap(),
+        )
+    };
+    let ray = match square {
+        RimSquare::Halves => (
+            std::f64::consts::FRAC_1_SQRT_2,
+            std::f64::consts::FRAC_1_SQRT_2,
+        ),
+        RimSquare::Turned(deg) => (det::cos(deg.to_radians()), det::sin(deg.to_radians())),
+    };
+    let across = (-ray.1, ray.0);
+    let c = (corner_r * ray.0, corner_r * ray.1);
+    let q = [
+        c,
+        (c.0 + 3.0 * ray.0, c.1 + 3.0 * ray.1),
+        (
+            c.0 + 3.0 * (ray.0 + across.0),
+            c.1 + 3.0 * (ray.1 + across.1),
+        ),
+        (c.0 + 3.0 * across.0, c.1 + 3.0 * across.1),
+    ];
+    let sides: Vec<Curve> = q
+        .iter()
+        .zip(q.iter().cycle().skip(1))
+        .map(|(a, b)| seg([a.0, a.1, z.0], [b.0, b.1, z.0]))
+        .collect();
+    let srefs: Vec<_> = sides.iter().map(Some).collect();
+    let tool = create_linear_sweep(k, &srefs, Vec3::Z, z.1 - z.0, true).unwrap();
+    let Ok(mut out) = boolean_difference(k, wall, tool) else {
+        return Ok(None);
+    };
+    let lines = check_brep(k, &mut out, CheckLevel::Level2).unwrap().lines();
+    if !lines.is_empty() {
+        return Err(format!("{lines:?}"));
+    }
+    let store = AttributeStore::new();
+    let key_of = |_| ObjectKey(0);
+    let attrs = PropertyAttributes {
+        store: &store,
+        key_of: &key_of,
+    };
+    Ok(Some(brep_volume(k, &mut out, 1e-7, &attrs).unwrap()))
+}
+
+/// The corner radii [`cut_at_a_rim`] reads round a rim of radius `rim`: a hair inside it,
+/// from a third of the contact tolerance down to a millionth of it (the band where the
+/// rim reads the plane as touching it), on it (the plane tangent to the rim), and a hair
+/// outside it.
+fn radii_round_a_rim(k: &Kernel, rim: f64) -> Vec<f64> {
+    let tol = contact_tol_3d(k);
+    let mut radii: Vec<f64> = [0.3, 0.1, 0.03, 0.01, 3e-3, 1e-3, 3e-4, 1e-4, 1e-5]
+        .iter()
+        .map(|f| rim - f * tol)
+        .collect();
+    radii.extend([rim, rim + 1e-4 * tol]);
+    radii
+}
+
+/// The revolve about Z of the profile `(r, z)` (closed), over `sweep` degrees.
+fn revolved(k: &mut Kernel, profile: &[(f64, f64)], sweep: f64) -> Brep {
+    let segs: Vec<Curve> = profile
+        .iter()
+        .zip(profile.iter().cycle().skip(1))
+        .map(|(a, b)| {
+            Curve::from(
+                solidcore::primitive::api_curves::create_line_segment(
+                    Point3::new(a.0, 0.0, a.1),
+                    Point3::new(b.0, 0.0, b.1),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let refs: Vec<_> = segs.iter().map(Some).collect();
+    create_rotational_sweep(k, &refs, Point3::ZERO, Vec3::Z, sweep, true).unwrap()
+}
+
+/// The cone walls of [`cone_wall_cut_by_square`] at other slopes `s = dr/dz`, the
+/// revolve of (4,0) (12,8/s) (12,8/s+1) (4,1): every one is 1 thick along Z over r in
+/// [4, 12], so its volume is 128 pi (Pappus: area 8, centroid radius 8) and a square of
+/// area 9 cut through it leaves 128 pi - 9, the lens under its rim aside (its area is under
+/// 1e-7). Each radius round the rim, each way of writing the square, leaves that valid
+/// body. A cut whose plane comes within the contact tolerance of the rim reads the
+/// section as one hyperbola through the touch only where its vertex lies within that
+/// tolerance of the touch (`lens / sin(a)` off it), and only where the hyperbola's
+/// smallest radius of curvature clears the checker's radius rule; and the radial order
+/// at the edge reads the faces past the contact band, or at the edge point itself where
+/// no step past the band fits the wall (a slope of 0.01 is 4.6e-3 thick there).
+fn cone_walls_cut_at_their_rims(slopes: &[f64]) {
+    let mut failed = Vec::new();
+    for &s in slopes {
+        let hz = 8.0 / s;
+        let profile = [(4.0, 0.0), (12.0, hz), (12.0, hz + 1.0), (4.0, 1.0)];
+        let want = 128.0 * PI - 9.0;
+        let radii = radii_round_a_rim(&Kernel::default(), 4.0);
+        for square in [RimSquare::Halves, RimSquare::Turned(45.0)] {
+            for &r in &radii {
+                let mut k = Kernel::default();
+                let wall = revolved(&mut k, &profile, 360.0);
+                match cut_at_a_rim(&mut k, wall, r, square, (-1.0, hz + 2.0)) {
+                    Ok(Some(v)) if (v - want).abs() <= VOLUME_REL_TOL * want => {}
+                    Ok(v) => failed.push(format!(
+                        "s = {s}, r = {r}, {square:?}: {v:?} against {want}"
+                    )),
+                    Err(e) => failed.push(format!("s = {s}, r = {r}, {square:?}: {e}")),
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn a_cut_at_the_rim_of_a_wall_sloping_one_to_one_leaves_a_valid_body() {
+    cone_walls_cut_at_their_rims(&[1.0]);
+}
+
+#[test]
+fn a_cut_at_the_rim_of_a_slender_wall_leaves_a_valid_body() {
+    cone_walls_cut_at_their_rims(&[0.01]);
+}
+
+#[test]
+fn a_cut_at_the_rim_of_a_steep_wall_leaves_a_valid_body() {
+    cone_walls_cut_at_their_rims(&[10.0, 100.0]);
+}
+
+#[test]
+fn a_cut_at_the_rim_of_a_flat_wall_leaves_a_valid_body() {
+    cone_walls_cut_at_their_rims(&[1000.0]);
+}
+
+/// A wall of slope dr/dz 1e-3, the revolve of (4,0) (4.008,8) (5.008,8) (5,0): a section
+/// through its rim is a hyperbola of vertex radius `d tan(a)` = 0.004 that rises 8 over
+/// 0.25 across, which the checker's radius rule reads as a kink (its tolerance, a
+/// ten-thousandth of the average speed, is 0.0127). The cut keeps the general section,
+/// which the base cut into valid bodies: each radius round the rim is a valid body or a
+/// refusal, never an invalid body.
+#[test]
+fn a_cut_at_the_rim_of_a_nearly_cylindrical_wall_is_never_an_invalid_body() {
+    let profile = [(4.0, 0.0), (4.008, 8.0), (5.008, 8.0), (5.0, 0.0)];
+    let mut failed = Vec::new();
+    for square in [RimSquare::Halves, RimSquare::Turned(45.0)] {
+        for r in radii_round_a_rim(&Kernel::default(), 4.0) {
+            let mut k = Kernel::default();
+            let wall = revolved(&mut k, &profile, 360.0);
+            if let Err(e) = cut_at_a_rim(&mut k, wall, r, square, (-1.0, 10.0)) {
+                failed.push(format!("r = {r}, {square:?}: {e}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Cones the sweeps above do not make: a solid frustum narrowing up Z, given as base
+/// radius 12 and top radius 4 (a negative half angle), cut at its top rim; and a solid
+/// cone whose apex the tool's side plane passes through, or within 1e-9 of. None is an
+/// invalid body.
+#[test]
+fn a_cut_at_the_rim_or_apex_of_a_solid_cone_is_never_an_invalid_body() {
+    let mut failed = Vec::new();
+    for square in [RimSquare::Halves, RimSquare::Turned(200.0)] {
+        for r in radii_round_a_rim(&Kernel::default(), 4.0) {
+            let mut k = Kernel::default();
+            let frustum = api::create_cone(&mut k, Point3::ZERO, 12.0, 4.0, 8.0).unwrap();
+            if let Err(e) = cut_at_a_rim(&mut k, frustum, r, square, (-1.0, 10.0)) {
+                failed.push(format!("frustum, r = {r}, {square:?}: {e}"));
+            }
+        }
+        for r in [0.0, 1e-9, -1e-9] {
+            let mut k = Kernel::default();
+            let cone = api::create_cone(&mut k, Point3::ZERO, 4.0, 0.0, 8.0).unwrap();
+            if let Err(e) = cut_at_a_rim(&mut k, cone, r, square, (-1.0, 10.0)) {
+                failed.push(format!("apex, r = {r}, {square:?}: {e}"));
+            }
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
