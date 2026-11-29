@@ -210,6 +210,7 @@ const ANSWERING: &[&str] = &[
     "history",
     "check",
     "check_local",
+    "face_flat_corners",
     "check_owned",
     "check_stitched",
     "make_cylinder",
@@ -232,6 +233,8 @@ const ANSWERING: &[&str] = &[
     "loft_to_point",
     "loft_to_point_through",
     "screw_sweep",
+    "screw_sweep_faces",
+    "screw_section_holds_axis",
     "screw_sweep_radial",
     "screw_sweep_with_options",
 ];
@@ -365,6 +368,7 @@ fn every_entry_point_answers() {
     says("check", a.check(CheckLevel::All));
     says("check_stitched", a.check_stitched(CheckLevel::All));
     says("check_local", a.check_local(&[0], &[0], CheckLevel::All));
+    says("face_flat_corners", a.face_flat_corners(0));
     says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
     says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
     says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));
@@ -391,6 +395,8 @@ fn every_entry_point_answers() {
     // The base twice, at one height: its own refusal.
     says("loft_to_point_through", Brep::loft_to_point_through(&[lines.clone(), lines.clone()], p(5.0, 5.0, 12.0), &[0.0, 0.5, 1.0]));
     says("screw_sweep", Brep::screw_sweep(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+    says("screw_sweep_faces", Brep::screw_sweep_faces(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+    says("screw_section_holds_axis", Brep::screw_section_holds_axis(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0)));
     says("screw_sweep_radial", Brep::screw_sweep_radial(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, &[(0.0, 0.0), (1.0, 0.0)], 0.01));
     says(
         "screw_sweep_with_options",
