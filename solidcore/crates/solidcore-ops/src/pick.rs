@@ -451,8 +451,10 @@ fn surface_of(record: &Record, face: usize) -> Option<solidcore::eval::Surface> 
 /// tolerance and a ten-millionth of the body's size, are the same pick (a vertex: all its
 /// edges), their faces together. Of the faces there, one the extrusion does not run along
 /// ([`solidcore::eval::sweep_along::runs_along`]) ends it ([`EdgeEnd::Face`]); several that
-/// are flat and meet at an angle ([`solidcore::eval::sweep_along::planes_meet_at_angle`]) are
-/// [`EdgeEnd::Both`]; otherwise the pick is [`EdgeEnd::NotEdge`].
+/// are flat and do not all meet smoothly at the picked edges
+/// ([`crate::tangent::edges_smooth_ordered`] at
+/// [`solidcore::eval::sweep_along::SMOOTH_ANGLE`]) are [`EdgeEnd::Both`];
+/// otherwise the pick is [`EdgeEnd::NotEdge`].
 ///
 /// The record must be a B-rep; callers holding mesh bodies must reject them before this call.
 ///
@@ -496,36 +498,62 @@ pub fn edge_end(
     }
     let slack = same_place_slack(&body, record.tolerance)?;
     let mut at = faces_of(record, nearest);
+    let mut picked = vec![nearest];
     for &(other, dist) in &distances {
         if other == nearest {
             continue;
         }
         if as_near(dist, d, slack) {
             at.extend(faces_of(record, other));
+            picked.push(other);
         } else if not_clearly_farther(dist, d) && !faces_of(record, other).is_subset(&at) {
             return Ok(EdgeEnd::NotEdge);
         }
     }
-    let mut ends = Vec::new();
+    let mut ends = std::collections::BTreeSet::new();
     for &f in &at {
         if !runs_along(f)? {
-            ends.push(f);
+            ends.insert(f);
         }
     }
-    Ok(match ends.as_slice() {
-        [only] => EdgeEnd::Face(*only),
-        [] => EdgeEnd::NotEdge,
-        many => {
-            let surfaces: Option<Vec<_>> = many.iter().map(|&f| surface_of(record, f)).collect();
-            let angled = surfaces
-                .and_then(|s| solidcore::eval::sweep_along::planes_meet_at_angle(&s))
-                .unwrap_or(false);
-            if angled {
-                EdgeEnd::Both
-            } else {
-                EdgeEnd::NotEdge
-            }
-        }
+    if ends.len() == 1 {
+        return Ok(ends
+            .first()
+            .map_or(EdgeEnd::NotEdge, |&only| EdgeEnd::Face(only)));
+    }
+    let flat = |f: &usize| {
+        matches!(
+            surface_of(record, *f),
+            Some(
+                solidcore::eval::Surface::Plane { .. }
+                    | solidcore::eval::Surface::PlaneThrough { .. }
+            )
+        )
+    };
+    if ends.is_empty() || !ends.iter().all(flat) {
+        return Ok(EdgeEnd::NotEdge);
+    }
+    // Flat faces that meet smoothly at the picked edges are one surface; any two that do not,
+    // or that meet at no picked edge, leave no face to choose.
+    let between: Vec<usize> = picked
+        .into_iter()
+        .filter(|&e| faces_of(record, e).is_subset(&ends))
+        .collect();
+    let joined: std::collections::BTreeSet<usize> =
+        between.iter().flat_map(|&e| faces_of(record, e)).collect();
+    let smooth = joined == ends
+        && crate::tangent::edges_smooth_ordered(
+            &body,
+            &order,
+            &between,
+            solidcore::eval::sweep_along::SMOOTH_ANGLE,
+        )?
+        .into_iter()
+        .all(|s| s == Some(true));
+    Ok(if smooth {
+        EdgeEnd::NotEdge
+    } else {
+        EdgeEnd::Both
     })
 }
 
