@@ -252,6 +252,14 @@ pub use gltf_in::PlanPlace;
 pub use gltf_in::glb_container;
 pub use gltf_in::is_gltf_path;
 pub use gltf_in::read_gltf;
+mod ifc_in;
+pub use ifc_in::IfcBodies;
+pub use ifc_in::IfcImport;
+pub use ifc_in::IfcSolid;
+pub use ifc_in::is_ifc_path;
+pub use ifc_in::read_ifc;
+mod ifc_out;
+pub use ifc_out::export_ifc;
 mod kicad_in;
 pub use kicad_in::DEFAULT_BOARD_COLOR;
 pub use kicad_in::KicadBoard;
@@ -1056,6 +1064,9 @@ pub enum Format {
     /// FreeCAD `.FCStd`: named so that `file.export` can say why it is not written yet (cadmpeg
     /// cannot write a new FreeCAD file; [`cadmpeg_export`] refuses it).
     FreeCad,
+    /// IFC of the given schema version ([`export_ifc`]); written from the document, which holds
+    /// the building model.
+    Ifc(solidcraft_ifc::IfcVersion),
 }
 
 impl Format {
@@ -1078,6 +1089,10 @@ impl Format {
             "usd" | "usda" | "usdc" | "usdz" => Format::Usd,
             "3dm" => Format::Rhino,
             "fcstd" => Format::FreeCad,
+            // `.ifc` alone means IFC4, the version most tools read.
+            "ifc" | "ifc4" => Format::Ifc(solidcraft_ifc::IfcVersion::Ifc4),
+            "ifc2x3" => Format::Ifc(solidcraft_ifc::IfcVersion::Ifc2x3),
+            "ifc4x3" => Format::Ifc(solidcraft_ifc::IfcVersion::Ifc4x3),
             e if e == "json" || is_design_ext(e) => Format::Design,
             _ => return Err(IoError::Format(ext)),
         })
@@ -2069,6 +2084,7 @@ pub fn export_with_parts_noted(
         Format::Usd => return Err(IoError::Format("usd (the file's extension picks its encoding; use file.export)".into())),
         Format::Rhino => return Err(IoError::Format("3dm (written from the design by cadmpeg; use file.export)".into())),
         Format::FreeCad => return Err(IoError::Invalid(native_cad::FREECAD_REFUSED.into())),
+        Format::Ifc(_) => return Err(IoError::Format("ifc (its elements come from the design; use file.export)".into())),
     };
     Ok((bytes, notes))
 }

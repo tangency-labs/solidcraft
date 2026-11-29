@@ -601,6 +601,9 @@ pub(crate) struct Placed {
     pub components: usize,
     /// The rigid group holding its contents together, with how many occurrences it holds.
     pub rigid_group: Option<(u64, usize)>,
+    /// Those components, in the order of the plan's slots (an import that puts further bodies
+    /// into them, an IFC file's solids, finds each by its slot).
+    pub slots: Vec<u64>,
 }
 
 /// The component an import makes: named `name`, in the active component at its origin.
@@ -763,7 +766,7 @@ pub(crate) fn add_into_component(
     let layered: Vec<(&str, &str)> = built_names.iter().zip(layers).filter_map(|(name, layer)| Some((name.as_deref()?, layer.as_deref()?))).collect();
     put_in_folders(s, id, &layered)?;
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
-    Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), rigid_group }))
+    Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), rigid_group, slots: comps }))
 }
 
 /// Put each of the feature's bodies named in `layered` into the group its layer names in its
@@ -884,7 +887,7 @@ pub(crate) fn add_design(s: &mut Session, design: &solidcraft_io::NativeDesign, 
     let (top, top_occ) = new_component(s, name)?;
     let made = add_design_in(s, design, top)?;
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
-    Ok((made, Placed { component: top, occurrence: top_occ, name, components: 0, rigid_group: None }))
+    Ok((made, Placed { component: top, occurrence: top_occ, name, components: 0, rigid_group: None, slots: Vec::new() }))
 }
 
 /// Add a design rebuilt from a file (as [`add_design`] does) inside component `top`, which

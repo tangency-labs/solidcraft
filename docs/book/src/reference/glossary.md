@@ -508,6 +508,50 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint) and not a fixed browser *folder*.
 
+### IFC
+
+An open file format for building models that records each building element's class, place in the
+building, materials and properties as well as its shape.
+
+A design opened from an IFC file keeps that building model beside its bodies, and exporting the
+design writes it back. Compare *IFC element*.
+
+- **In SolidCraft:** `doc.open` of a `.ifc` file and its `representation` key (`mesh` or `brep`);
+  `file.export` with `format` `ifc`, `ifc2x3` or `ifc4x3`; `ifc.model`, `ifc.element` and
+  `ifc.property.set`; the `ifc` and `ifc_proxy_ids` design-file keys.
+- **Don't use:** BIM file, BIM model (for the file).
+- **Elsewhere:** Industry Foundation Classes, ISO 16739; IFC2X3, IFC4 and IFC4X3 are its schema
+  versions.
+- **For translators:** an abbreviation; keep "IFC" as written.
+
+### IFC element
+
+One object of a building model, such as a wall, slab, door or window, with its class, its GlobalId
+and the bodies that show its shape.
+
+An element may have no body, when its bodies are deleted, and a body that no element shows is
+exported as a building element proxy.
+
+- **In SolidCraft:** `ifc.element` (found by `body` or `id`, the GlobalId); the `elements` of
+  `ifc.model`; `ifc.property.set`.
+- **Don't use:** object, entity, component (for an element).
+- **Elsewhere:** building element, IfcElement, IfcProduct.
+- **For translators:** not a sketch entity and not a component of the design.
+
+### IFC quantity
+
+A measured value that a building model records for an element: a length, area, volume, mass or
+count.
+
+The values come from the file; SolidCraft does not compute them from the bodies. Compare
+*quantity*.
+
+- **In SolidCraft:** the `quantities` (in mm, mm², mm³ and g) and `quantity_sets` of an
+  `ifc.element` reply.
+- **Don't use:** quantity (alone), property (for a quantity).
+- **Elsewhere:** base quantity, quantity set, Qto, IfcElementQuantity.
+- **For translators:** not a bill of materials quantity.
+
 ### interleaved grooves
 
 The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
@@ -519,7 +563,6 @@ of the thread then advancing that many pitches.
 - **Elsewhere:** number of starts, multi-start thread, multiple-start thread, number of leads.
 - **For translators:** a count of grooves wound together; not the turns of one groove along the
   thread, and not the end the thread starts from.
-
 ### item number
 
 The number that names a row of a bill of materials, the one a parts list and a balloon show.
@@ -854,6 +897,17 @@ at Z = 0, with the centre of mass over the origin; the design itself does not mo
 - **Elsewhere:** place on face, lay flat, bed face.
 - **For translators:** the face the part stands on while it prints, not the printer's bed.
 
+### property set
+
+A named group of properties, each a name and a true or false, number or text value, that a
+building model attaches to an element.
+
+- **In SolidCraft:** the `properties` of an `ifc.element` reply (`{set: {property: value}}`);
+  `ifc.property.set` and its `set`, `name` and `value` keys.
+- **Don't use:** parameter set, attributes (for a property set).
+- **Elsewhere:** Pset, IfcPropertySet.
+- **For translators:** not a design parameter and not a part property of a component.
+
 ### quantity
 
 What one placement of a component means in a bill of materials: a number of pieces or a length.
@@ -1040,6 +1094,18 @@ boundary.
 - **Don't use:** pole, singular point.
 - **Elsewhere:** extraordinary vertex, irregular vertex.
 - **For translators:** not a star shape or a rating star.
+
+### storey
+
+A level of a building, at its elevation, that the elements on it belong to.
+
+An IFC file's storeys open as components that hold their elements' bodies.
+
+- **In SolidCraft:** the `storeys` (with `elevation` in mm) of `ifc.model`; the `storey` of an
+  `ifc.element` reply.
+- **Don't use:** floor, story (for a storey).
+- **Elsewhere:** level, floor, IfcBuildingStorey.
+- **For translators:** a level of a building, not a narrative; British spelling.
 
 ### stroke
 

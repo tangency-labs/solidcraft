@@ -5618,10 +5618,14 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         plugin_data,
         linked_bodies_left_out,
         container_generator,
+        ifc,
+        ifc_proxy_ids,
     } = a;
     *plugin_data == b.plugin_data
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
+        && *ifc == b.ifc
+        && *ifc_proxy_ids == b.ifc_proxy_ids
         && *render == b.render
         && *format == b.format
         && *format_pending == b.format_pending

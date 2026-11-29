@@ -429,8 +429,9 @@ pub struct ExportParams {
     /// The file to write. A multi-file plugin writes a zip for a .zip ending, otherwise a folder.
     #[serde(default)]
     pub path: Option<String>,
-    /// The format: stl, stla, obj, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
-    /// or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
+    /// The format: stl, stla, obj, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf, json,
+    /// ifc (IFC4), ifc2x3 or ifc4x3, or a file name whose extension names it (a `.xml` path alone
+    /// is not MJCF), or an installed
     /// exporter plugin as `plugin_id.entry` (`plugin.list`'s `exporters`). Default: from the path's
     /// extension; an extension SolidCraft does not write goes to the exporter plugin that claims it.
     #[serde(default)]
@@ -442,12 +443,12 @@ pub struct ExportParams {
     /// Multi-file plugin folder output only: allow replacement of existing files (default false).
     #[serde(default)]
     pub overwrite: Option<bool>,
-    /// The bodies to export, by name. Default: every body. Design JSON, URDF and MJCF export the
+    /// The bodies to export, by name. Default: every body. Design JSON, URDF, MJCF and IFC export the
     /// complete design, so they refuse a list.
     #[serde(default)]
     pub bodies: Option<StringList>,
     /// How closely the mesh follows curved faces (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and
-    /// SDF). Default: standard.
+    /// SDF and IFC). Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
     /// Instead of `quality`, for the same formats: one chord tolerance for every body, in mm,
@@ -829,7 +830,7 @@ pub struct ExportResult {
     pub bytes: usize,
     /// The format written: Step, StlBinary, ThreeMf or Obj (and for `file.export` and
     /// `file.save_mesh` also StlAscii or ThreeMfTagged, and for `file.export` also Design, Glb, Usd
-    /// and Rhino).
+    /// and Rhino, Ifc2x3, Ifc4 or Ifc4x3).
     pub format: String,
     /// OBJ only: every file written, the material library first and the mesh file last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -844,6 +845,8 @@ pub struct ExportResult {
     /// or chord tolerance (and each edge whose sampling stopped off it), led by its body's name.
     /// With `lay_on_print_faces`, also one for each body that has a print face but was written
     /// as it lies.
+    /// IFC4 and IFC4X3 also report a native B-rep that had to fall back to a mesh; expected
+    /// IFC2X3 tessellation and bodies already stored as meshes are not warnings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -1137,7 +1140,11 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             ],
             "description": "KiCad board only: the board substrate's colour, \"#rrggbb\" or [r, g, b] with values 0-255",
         },
-        "representation": {"type": "string", "description": "KiCad board only: mesh (the board as a mesh body). A B-rep board is not supported yet and is refused"},
+        "representation": {
+            "type": "string",
+            "enum": ["mesh", "brep"],
+            "description": "IFC: mesh (default) or brep (supported elements as exact solids, others as meshes). KiCad: mesh only; a B-rep board is not supported yet and is refused",
+        },
     }) else {
         return Map::new();
     };
@@ -1174,10 +1181,11 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 /// earlier release), a `.dxf` or `.svg` drawing (a new, unsaved design with an XY sketch, with
 /// the units and defaults of `sketch.insert_dxf` and `sketch.insert_svg`), a STEP, IGES,
 /// FreeCAD, Rhino, 3MF, STL, OBJ or glTF file (a new design holding the file as a component
-/// named after it, as `file.insert_step` and `file.insert_mesh` make), or a `.ply`, `.pcd`,
-/// `.e57`, `.xyz`, `.pts` or `.asc` point cloud (a new design holding it, as `pointcloud.insert`
-/// makes). The open design is replaced, unless it is not empty: the window opens the file in a
-/// tab of its own then, and with `new_tab` it always does.
+/// named after it, as `file.insert_step` and `file.insert_mesh` make), an IFC file (a new design
+/// holding its elements as bodies under its storeys' components, and its building model), or a
+/// `.ply`, `.pcd`, `.e57`, `.xyz`, `.pts` or `.asc` point cloud (a new design holding it, as
+/// `pointcloud.insert` makes). The open design is replaced, unless it is not empty: the window
+/// opens the file in a tab of its own then, and with `new_tab` it always does.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OpenParams {
@@ -1228,6 +1236,12 @@ pub struct OpenParams {
     /// box is centred on X and Y with its base on Z = 0. Default: false.
     #[serde(default)]
     pub origin: Option<bool>,
+    /// For an IFC file (refused for any other but a KiCad board): mesh makes every element a
+    /// mesh body; brep makes an element that is one straight extrusion (a wall, a slab, a beam)
+    /// an exact solid with its openings cut, and every other a mesh body. Default: mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_representation_schema")]
+    pub representation: Option<String>,
     /// For a design: saving to its own file is refused (`file.save_as` keeps the changes
     /// elsewhere). Default: false.
     #[serde(default)]
@@ -1301,10 +1315,6 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_color_schema")]
     pub color: Option<Value>,
-    /// For a KiCad board only (ignored for other files): `mesh`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "kicad_representation_schema")]
-    pub representation: Option<String>,
     /// The desktop app only (ignored elsewhere): open the file as a design in a new tab at this
     /// place among the tabs (0 the first, past the last at the end), never in place of the design
     /// shown; a design already open shows its tab instead. Given with `new_tab`, the place wins.
@@ -1570,6 +1580,9 @@ pub struct OpenedFile {
     /// A KiCad PCB whose substrate came in as a solid rather than a mesh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_solid: Option<bool>,
+    /// An IFC file only: its building model, which the design keeps (see `ifc.model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ifc: Option<super::ifc::IfcOpened>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

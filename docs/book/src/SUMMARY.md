@@ -44,6 +44,7 @@
 - [Reference tests](dev/oracle.md)
 - [Features](dev/features.md)
 - [STEP import](dev/step-import.md)
+- [IFC import and export](dev/ifc.md)
 
 # Reference
 

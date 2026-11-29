@@ -24,6 +24,8 @@ pub enum ImportTarget {
     Brep,
     /// A KiCad board read as a design of its own (`doc.open`).
     Kicad,
+    /// An IFC building model read as a design of its own, with its elements' data (`doc.open`).
+    Ifc,
     /// Mesh read as a MeshImport feature (`doc.open` / `file.insert_mesh`).
     Mesh,
     /// A reference scan, separate from model bodies (`doc.open` / `pointcloud.insert`).
@@ -212,6 +214,20 @@ const KICAD_IMPORT: &[OptionSpec] = &[
     OptionSpec { param: "representation", label: "Board", kind: OptionKind::Choice { choices: &[("brep", "Solid"), ("mesh", "Mesh")], default: 0 } },
 ];
 
+/// An IFC file's import options (see `doc.open`): what its elements are made as.
+const IFC_IMPORT: &[OptionSpec] = &[OptionSpec {
+    param: "representation",
+    label: "Elements",
+    kind: OptionKind::Choice { choices: &[("mesh", "Mesh bodies"), ("brep", "Solids where possible")], default: 0 },
+}];
+
+/// IFC4 is the `ifc` format value; the other schema versions have their own (see `file.export`).
+const IFC_SCHEMA: OptionSpec = OptionSpec {
+    param: "format",
+    label: "Schema",
+    kind: OptionKind::Choice { choices: &[("ifc", "IFC4"), ("ifc2x3", "IFC2x3"), ("ifc4x3", "IFC4.3")], default: 0 },
+};
+
 /// Binary is the `stl` format value, ASCII is `stla` (see `file.export`).
 const STL_ENCODING: OptionSpec =
     OptionSpec { param: "format", label: "Encoding", kind: OptionKind::Choice { choices: &[("stl", "Binary"), ("stla", "ASCII")], default: 0 } };
@@ -320,6 +336,14 @@ pub static FORMATS: &[FormatSpec] = &[
         role: Role::Artifact,
         import: Some(ImportSpec { target: ImportTarget::Kicad, options: KICAD_IMPORT, native_only: false }),
         export: None,
+    },
+    FormatSpec {
+        id: "ifc",
+        label: "IFC",
+        extensions: &["ifc"],
+        role: Role::Artifact,
+        import: Some(ImportSpec { target: ImportTarget::Ifc, options: IFC_IMPORT, native_only: false }),
+        export: Some(ExportSpec { command: "file.export", format: None, options: &[IFC_SCHEMA], scope: ExportScope::Design, lossless: false }),
     },
     FormatSpec {
         id: "stl",
@@ -538,7 +562,9 @@ pub fn open_extensions(native: bool) -> Vec<&'static str> {
 /// The extensions Start › Import offers: foreign CAD files, boards, meshes and scans. Designs open
 /// with Open, and sketch drawings go into a sketch with Insert. Without duplicates, in table order.
 pub fn import_extensions(native: bool) -> Vec<&'static str> {
-    extensions_where(native, |target| matches!(target, ImportTarget::Brep | ImportTarget::Kicad | ImportTarget::Mesh | ImportTarget::PointCloud))
+    extensions_where(native, |target| {
+        matches!(target, ImportTarget::Brep | ImportTarget::Ifc | ImportTarget::Kicad | ImportTarget::Mesh | ImportTarget::PointCloud)
+    })
 }
 
 /// The extensions of the importing rows whose target `keep` takes, each once, in table order.
@@ -578,6 +604,7 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
             ImportTarget::Kicad => add(f.label, f.extensions),
             // An OpenUSD scene is read as meshes, but it is its own kind of file to most people.
             ImportTarget::Mesh if f.id == "usd" => add(f.label, f.extensions),
+            ImportTarget::Ifc => add(f.label, f.extensions),
             ImportTarget::Mesh => add("Mesh (3MF, STL, OBJ, glTF)", f.extensions),
             ImportTarget::PointCloud => add("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)", f.extensions),
             ImportTarget::Sketch => add("Sketch drawings (DXF, SVG)", f.extensions),
@@ -638,6 +665,10 @@ mod tests {
         for e in with_target(ImportTarget::Kicad) {
             assert!(crate::is_kicad_path(&format!("board.{e}")), "is_kicad_path misses .{e}");
         }
+        assert_eq!(with_target(ImportTarget::Ifc), ["ifc"]);
+        assert!(crate::is_ifc_path("House.IFC") && !crate::is_ifc_path("house.ifc.step"));
+        assert!(import_extensions(true).contains(&"ifc"));
+        assert!(import_extensions(false).contains(&"ifc"));
         for e in with_target(ImportTarget::Mesh) {
             assert!(crate::is_mesh_path(&format!("part.{e}")), "is_mesh_path misses .{e}");
         }
@@ -755,6 +786,7 @@ mod tests {
         assert_eq!(find("Mesh (3MF, STL, OBJ, glTF)"), vec!["stl", "3mf", "obj", "glb", "gltf"]);
         assert_eq!(find("OpenUSD"), vec!["usd", "usda", "usdc", "usdz"]);
         assert_eq!(find("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)"), vec!["ply", "pcd", "e57", "xyz", "pts", "asc"]);
+        assert_eq!(find("IFC"), vec!["ifc"]);
         assert_eq!(find("Sketch drawings (DXF, SVG)"), vec!["dxf", "svg"]);
         assert!(import_filters(false).iter().all(|(l, _)| *l != "FreeCAD and Rhino"));
     }
@@ -774,13 +806,13 @@ mod tests {
     #[test]
     fn import_extensions_are_the_foreign_cad_mesh_and_scan_files() {
         let import = import_extensions(true);
-        for e in ["step", "igs", "fcstd", "3dm", "kicad_pcb", "stl", "usdz", "ply"] {
+        for e in ["step", "igs", "fcstd", "3dm", "ifc", "kicad_pcb", "stl", "usdz", "ply"] {
             assert!(import.contains(&e), "{e} missing from {import:?}");
         }
         for e in ["sc", "solidcraft", "json", "dxf", "svg"] {
             assert!(!import.contains(&e), "{e} is not imported: {import:?}");
         }
-        let foreign = [ImportTarget::Brep, ImportTarget::Kicad, ImportTarget::Mesh, ImportTarget::PointCloud];
+        let foreign = [ImportTarget::Brep, ImportTarget::Ifc, ImportTarget::Kicad, ImportTarget::Mesh, ImportTarget::PointCloud];
         for f in importable(true).filter(|f| f.import.as_ref().is_some_and(|i| foreign.contains(&i.target))) {
             assert!(f.extensions.iter().all(|e| import.contains(e)), "{} missing", f.id);
         }

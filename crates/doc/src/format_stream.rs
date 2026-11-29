@@ -44,7 +44,8 @@ pub(crate) fn validate_raw_streaming(s: &str) -> Result<()> {
             let mut anchor_visited = 1usize;
             while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
                 match key.0.as_ref() {
-                    "metadata" | "drawings" => {
+                    // IFC properties and quantities are not design coordinates.
+                    "metadata" | "drawings" | "ifc" => {
                         map.next_value::<IgnoredAny>()?;
                     }
                     "user_materials" => {

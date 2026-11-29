@@ -5058,7 +5058,9 @@ fn batch_steps_may_name_tools() {
 /// by the same source, and the path says which files it opens (#21320).
 #[test]
 fn open_takes_the_kicad_board_options_of_doc_open() {
-    let mut s = server();
+    let mut headless = Headless::default();
+    headless.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    let mut s = Server::new(Box::new(headless));
     let listed = call(&mut s, 1, "tools/list", json!({}));
     let open = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "open").unwrap().clone();
     let properties = &open["inputSchema"]["properties"];
@@ -5097,6 +5099,9 @@ fn open_takes_the_kicad_board_options_of_doc_open() {
     // A bad option is the command's error, not a silently dropped argument.
     let bad = raw_tool(&mut s, "open", json!({"path": path, "copper": "gold"}));
     assert_eq!(bad["result"]["isError"], true, "{bad}");
+    let brep = raw_tool(&mut s, "open", json!({"path": path, "representation": "brep"}));
+    assert_eq!(brep["result"]["isError"], true, "{brep}");
+    assert!(brep.to_string().contains("not supported yet: B-rep KiCad imports"), "{brep}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
