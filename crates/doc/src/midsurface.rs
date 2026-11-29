@@ -979,7 +979,7 @@ fn competing_area(pieces: &[Region2], contact: f64, tol: f64, slack: f64) -> std
         let wide = contact <= 0.0
             || round <= 0.0
             || 2.0 * a / round > contact
-            || ms::eroded(std::slice::from_ref(r), contact, slack).map_err(|e| e.to_string())?.iter().map(Region2::area).sum::<f64>() > tol * tol;
+            || ms::eroded(std::slice::from_ref(r), contact, slack).map_err(|e| e.to_string())?.iter().any(|left| left.area() > 0.0);
         if wide {
             area += a;
         }
@@ -1054,6 +1054,31 @@ fn edge_inside(
     })
 }
 
+/// The kernel's exact ray from `o` along `d` ([`Query::ray`]) to `reach`, and the face it could
+/// not test when it cannot answer that far: then the meetings it answers on a shorter ray, the
+/// longest of twelve halvings between nothing and `reach` (a face that blocks before the untested
+/// one is still found). Exact either way: the meetings given are all there are on the ray they
+/// were asked for.
+fn ray_answered(q: &Query, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+    match q.ray(o, d, accept, reach) {
+        Ok(hits) => (hits, None),
+        Err(untested) => {
+            let (mut answered, mut refused, mut hits) = (0.0, reach, Vec::new());
+            for _ in 0..12 {
+                let mid = 0.5 * (answered + refused);
+                match q.ray(o, d, accept, mid) {
+                    Ok(h) => {
+                        hits = h;
+                        answered = mid;
+                    }
+                    Err(_) => refused = mid,
+                }
+            }
+            (hits, Some(untested))
+        }
+    }
+}
+
 /// The pair of `a` (face `faces[0]`) and `b`, or `None` when they share no area. The sheet covers
 /// what the two faces' outlines share, less the openings through both (a hole); an opening in one
 /// face only (a boss's foot, a blind pocket), or in both with material between, is filled over
@@ -1075,8 +1100,12 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
         // asked. The partner stands where the kernel measures it from this point: faces parallel
         // within the angular tolerance stand off by more than `gap` far along the wall.
         let here = facing_planes(&OutwardPlane { point: on_a, outward: array(a.out) }, &outward(b)).ok().flatten().map_or(gap, |f| f.thickness);
-        let hits = q.ray(vec3(on_a), -a.out, tol.max(1e-6), here)?;
-        Ok(hits.iter().find(|(s, f, _)| *s > tol && *s < here - tol && *f != faces[0] && *f != faces[1]).map(|(s, f, _)| (*s, *f)))
+        // A face found before one the kernel could not test is still a blocker.
+        let (hits, untested) = ray_answered(q, vec3(on_a), -a.out, tol.max(1e-6), here);
+        match hits.iter().find(|(s, f, _)| *s > tol && *s < here - tol && *f != faces[0] && *f != faces[1]) {
+            Some((s, f, _)) => Ok(Some((*s, *f))),
+            None => untested.map_or(Ok(None), Err),
+        }
     };
     let mut notes = Vec::new();
     let outline = boolean(&[filled(&a.region)], &[filled(&b_in_a)], BoolOp::Intersect)?;
@@ -1206,7 +1235,11 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // Read as the outlines are read below (a traced intersection edge, which has no tangent to
     // evaluate, is read too), at the sag they are read at.
     let sag = (body.size() * 1e-4).max(1e-4);
-    let (Some(edge_a), Some(edge_b)) = (outline_points(q, faces[0], sag), outline_points(q, faces[1], sag)) else { return Ok(Drafted::NoWall) };
+    // An edge the kernel cannot read leaves the candidate unchecked (the scan records it against
+    // both faces), not passed over.
+    let outline_of =
+        |f: usize| outline_points(q, f, sag).ok_or_else(|| DocError::Invalid(format!("midsurface: {what}: face {f}'s edges could not be read")));
+    let (edge_a, edge_b) = (outline_of(faces[0])?, outline_of(faces[1])?);
     let range = |points: &[[f64; 3]]| -> Result<(f64, f64)> {
         let t = thick(points)?;
         Ok((t.iter().copied().fold(f64::INFINITY, f64::min), t.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
@@ -1258,17 +1291,13 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         // neither way finds one.
         let mut untested = None;
         for way in [vec3(d.bisector.outward), -vec3(d.bisector.outward)] {
-            // Only as far as the faces, half the wall either way.
-            let hits = match q.ray(vec3(on), way, tol.max(1e-6), half) {
-                Ok(h) => h,
-                Err(f) => {
-                    untested = untested.or(Some(f));
-                    continue;
-                }
-            };
+            // Only as far as the faces, half the wall either way; a face found before one the
+            // kernel could not test is still the answer.
+            let (hits, refused) = ray_answered(q, vec3(on), way, tol.max(1e-6), half);
             if let Some((s, f, _)) = hits.iter().find(|(s, f, _)| *s > tol && *s < half - tol && !faces.contains(f)) {
                 return Ok(Ok(Some((*s, *f))));
             }
+            untested = untested.or(refused);
         }
         Ok(untested.map_or(Ok(None), Err))
     };
@@ -1310,8 +1339,13 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         // have their own faces in between, and air.
         // When a face could not be tested, whether the two bound one wall is not known: the
         // candidate is unchecked (the scan records it against both faces), not too steep.
-        let biggest = outline.iter().max_by(|x, y| x.area().total_cmp(&y.area()));
-        if let Some(r) = biggest {
+        // Probed where both faces have material (their openings left out), so a blind pocket in
+        // one of them, whose floor lies between, does not hide the steep wall round it; where
+        // they share no material at all, in their outlines.
+        let material = boolean(std::slice::from_ref(&ra), std::slice::from_ref(&rb), BoolOp::Intersect)?;
+        let largest = |rs: &[Region2]| rs.iter().max_by(|x, y| x.area().total_cmp(&y.area())).cloned();
+        let biggest = largest(&material).filter(|r| r.area() > tol * tol).or_else(|| largest(&outline));
+        if let Some(r) = &biggest {
             match between(r.interior_point())? {
                 Ok(Some(_)) => return Ok(Drafted::NoWall),
                 Ok(None) => {}
@@ -2675,6 +2709,23 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_wider_than_the_contact_slack_counts_however_little_wearing_leaves() {
+        // A square 0.104 on a side against a contact slack of 0.1 (twice its area over the length
+        // round it is 0.052: narrow on average): worn down, 0.004 x 0.004 = 0.000016 is left,
+        // less than tol squared (0.0001), but something is: the square counts, all of it.
+        let square = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(0.104, 0.0), Vec2::new(0.104, 0.104), Vec2::new(0.0, 0.104)]),
+            holes: vec![],
+        };
+        let area = competing_area(std::slice::from_ref(&square), 0.1, 0.01, 1e-6).unwrap();
+        assert!((area - 0.104 * 0.104).abs() < 1e-12, "{area}");
+        // A strip 0.09 wide (under 0.92 x 0.1) wears away: it does not count.
+        let strip =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 0.09), Vec2::new(0.0, 0.09)]), holes: vec![] };
+        assert_eq!(competing_area(&[strip], 0.1, 0.01, 1e-6).unwrap(), 0.0);
+    }
+
+    #[test]
     fn two_pairs_the_region_boolean_cannot_compare_are_left_for_a_decision() {
         // A stand-in pair whose region has 9000 corners, past the region boolean's 8192
         // segments: the comparison is refused, and both pairs need a decision; the analysis goes on.
@@ -3574,6 +3625,36 @@ mod tests {
             assert!(wall.draft == 0.0 && wall.thickness < 3.0, "{wall:?}");
             assert!(wall.notes.iter().any(|n| n.starts_with("unchecked") || n.starts_with("blocked")), "{ring_y}: {:?}", wall.notes);
         }
+    }
+
+    #[test]
+    fn a_blind_pocket_under_the_probe_does_not_hide_a_steep_wall() {
+        // The 15 degree wedge with a pocket 1 deep in its bottom face (x 8 to 12, z 18 to 22)
+        // where the middle of what the two outlines share lies (x = 10, z = 20). The probe goes
+        // where both faces have material, beside the pocket: nothing between, so the wall is
+        // still too steep, not passed over as two faces with something between them.
+        let body = solidcraft_kernel::boolean(&wedge(20.0, 15.0), &cuboid([8.0, 0.0, 18.0], [12.0, 1.0, 22.0]), BoolOp::Cut).unwrap().unwrap();
+        let a = analyze(&body, &opts(10.0)).unwrap();
+        let bottom = face_at(&body, [2.0, 0.0, 2.0]).unwrap();
+        let reason = a.leftovers.iter().find(|l| l.face == bottom).map(|l| l.reason.clone());
+        assert!(matches!(reason, Some(Reason::Steep { draft, .. }) if (draft - 15.0).abs() < 1e-9), "{reason:?}");
+    }
+
+    #[test]
+    fn a_blocker_nearer_than_a_face_the_ray_cannot_test_is_still_found() {
+        // The 3 degree wedge 20 long (bisector at y = 1.261 at x = 10, top face at 2.524), with a
+        // box-shaped void from y = 1.4 to 1.6 there and, on the same side further out, a ring-shaped
+        // void (a torus, major 0.3, minor 0.08, at y = 2.1: 1.72 to 2.48). The ray up from the
+        // bisector meets the box's floor 0.14 out, before it reaches the torus's box: the pair
+        // is blocked by it, not unchecked for the torus.
+        let ring = solidcraft_kernel::torus(Vec3::new(10.0, 2.1, 20.0), 0.3, 0.08).unwrap();
+        let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+        let body = cut(&cut(&wedge(20.0, 3.0), &ring), &cuboid([9.0, 1.4, 19.0], [11.0, 1.6, 21.0]));
+        let a = analyze(&body, &opts(10.0)).unwrap();
+        let wall = a.pairs.iter().find(|p| (p.draft - 3.0).abs() < 1e-9 && p.faces.contains(&face_at(&body, [2.0, 0.0, 2.0]).unwrap()));
+        let notes = wall.map(|p| p.notes.clone()).unwrap_or_default();
+        assert!(notes.iter().any(|n| n.starts_with("blocked: face")), "{:?}", a.pairs);
+        assert!(!notes.iter().any(|n| n.starts_with("unchecked")), "{notes:?}");
     }
 
     #[test]

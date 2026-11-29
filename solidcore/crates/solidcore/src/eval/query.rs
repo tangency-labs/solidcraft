@@ -883,7 +883,11 @@ fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
     match surface {
         Surface::Spline { points, .. } => of(points.iter().flatten().copied()),
         Surface::RationalSpline { homogeneous, .. } => {
-            if !homogeneous.iter().flatten().all(|h| h[3] > 0.0) {
+            if !homogeneous
+                .iter()
+                .flatten()
+                .all(|h| h[3].is_finite() && h[3] > 0.0)
+            {
                 return None;
             }
             of(homogeneous
@@ -1202,6 +1206,18 @@ mod tests {
             ],
         };
         assert_eq!(enclosing_box(&unweighted), None);
+        // A weight that is no finite number (its point would read as the origin) gives no box.
+        for bad in [f64::INFINITY, f64::NAN] {
+            let malformed = Surface::RationalSpline {
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: vec![0., 0., 1., 1.],
+                homogeneous: vec![
+                    vec![[0., 0., 0., 1.], [0., 4., 2., bad]],
+                    vec![[6., 0., 0., 2.], [3., 2., 1., 1.]],
+                ],
+            };
+            assert_eq!(enclosing_box(&malformed), None, "{bad}");
+        }
         let torus = Surface::Torus {
             frame: Frame {
                 origin: [1., 2., 3.],
