@@ -1152,6 +1152,18 @@ impl OffsetSurface {
         self.with_extension(|ext| self.point_with(k, ext, uv))
     }
 
+    /// The base surface's point at `uv`, extended past its domain as the offset is, with no
+    /// offset applied.
+    pub fn base_point_extending(&mut self, k: &Kernel, uv: Point2) -> Result<Point3> {
+        let r = self.with_extension(|ext| {
+            let (base, _) = self.nested_base(OP_POINT)?;
+            let (surface, uv) = self.surface_in_use(k, ext, base, uv)?;
+            surface.evaluate_point(k, uv)
+        });
+        self.fold_pending_extension();
+        r
+    }
+
     /// [`OffsetSurface::evaluate_point`], storing an extension it makes in
     /// `m_pExtendedSurface` (upstream's `const` cast).
     ///
@@ -1478,8 +1490,15 @@ impl OffsetSurface {
     }
 
     /// The body of [`OffsetSurface::evaluate_point`] with the extension of the call.
-    fn point_with(&self, k: &Kernel, ext: &mut Extension<'_>, uv: Point2) -> Result<Point3> {
-        let (base, offset_distance) = self.nested_base(OP_POINT)?;
+    /// The surface `uv` is evaluated on, with `uv` on it: the base or its extension, as
+    /// [`OffsetSurface::select_surface`] picks it.
+    fn surface_in_use<'s>(
+        &self,
+        k: &Kernel,
+        ext: &'s mut Extension<'_>,
+        base: &'s Surface,
+        uv: Point2,
+    ) -> Result<(&'s Surface, Point2)> {
         let (use_ext, uv, _domain) = self.select_surface(k, ext, base, uv)?;
         let surface = if use_ext {
             ext.current().ok_or_else(|| {
@@ -1495,6 +1514,12 @@ impl OffsetSurface {
         } else {
             base
         };
+        Ok((surface, uv))
+    }
+
+    fn point_with(&self, k: &Kernel, ext: &mut Extension<'_>, uv: Point2) -> Result<Point3> {
+        let (base, offset_distance) = self.nested_base(OP_POINT)?;
+        let (surface, uv) = self.surface_in_use(k, ext, base, uv)?;
 
         // Optimization for zero offset distance
         if offset_distance == 0.0 {
