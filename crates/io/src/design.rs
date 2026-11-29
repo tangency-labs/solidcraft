@@ -2335,6 +2335,28 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
         }
 
+        /// Each working-tree record names its file and length, so the bytes of one changed file can
+        /// never read as the next record: two working trees whose records run together into the same
+        /// bytes still have two digests, and so do a deleted file and one that holds `deleted`.
+        #[test]
+        fn working_tree_records_never_run_together() {
+            let root = repo("records");
+            write(&root, "crates/kernel/a.bin", "a");
+            write(&root, "crates/kernel/b.bin", "b");
+            commit(&root, "data");
+            write(&root, "crates/kernel/a.bin", "xworking crates/kernel/b.bin\ny");
+            let one = build_script::evaluation_source(&root).expect("a digest");
+            write(&root, "crates/kernel/a.bin", "x");
+            write(&root, "crates/kernel/b.bin", "y");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(one.as_str()), "one file's bytes are not the next record");
+            write(&root, "crates/kernel/b.bin", "b");
+            fs::remove_file(root.join("crates/kernel/a.bin")).unwrap();
+            let deleted = build_script::evaluation_source(&root).expect("a digest");
+            write(&root, "crates/kernel/a.bin", "deleted\n");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(deleted.as_str()), "a deleted file is not one that says so");
+            let _ = fs::remove_dir_all(&root);
+        }
+
         /// The display crates derive plans, and plans are not cached: a change there keeps the model
         /// cache, while a change to a crate that computes the bodies moves it.
         #[test]

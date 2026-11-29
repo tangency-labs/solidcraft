@@ -212,7 +212,12 @@ fn blobs(root: &Path, ids: &[&str]) -> Option<Vec<Vec<u8>>> {
     let mut stdin = child.stdin.take()?;
     let input = ids.join("\n") + "\n";
     // Written from another thread: git answers while it reads, and a full pipe would stop both.
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    // A thread the system refuses leaves the digest to the disk fallback, not a failed build.
+    let Ok(writer) = std::thread::Builder::new().spawn(move || stdin.write_all(input.as_bytes())) else {
+        // The refused closure took git's input with it, so git sees its end and exits.
+        let _ = child.wait();
+        return None;
+    };
     let out = child.wait_with_output().ok()?;
     writer.join().ok()?.ok()?;
     if !out.status.success() {
@@ -357,16 +362,21 @@ fn working_changes(root: &Path, digest: &mut Sha256) -> Option<()> {
                 continue;
             }
         }
-        digest.update(format!("working {path}\n"));
+        // Each record names its length, so one file's bytes can never read as the next record.
         match now {
-            Some(bytes) => digest.update(hashed_content(&path, bytes)),
-            None => digest.update(b"deleted\n"),
+            Some(bytes) => {
+                let code = hashed_content(&path, bytes);
+                digest.update(format!("working {path} {}\n", code.len()));
+                digest.update(code);
+            }
+            None => digest.update(format!("deleted {path}\n")),
         }
     }
     for file in untracked.split(|&b| b == 0).filter(|f| !f.is_empty()) {
         let path = String::from_utf8_lossy(file);
-        digest.update(format!("untracked {path}\n"));
-        digest.update(hashed_content(&path, std::fs::read(root.join(path.as_ref())).unwrap_or_default()));
+        let code = hashed_content(&path, std::fs::read(root.join(path.as_ref())).unwrap_or_default());
+        digest.update(format!("untracked {path} {}\n", code.len()));
+        digest.update(code);
     }
     Some(())
 }
