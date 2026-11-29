@@ -248,7 +248,12 @@ pub fn study_tracks(s: &Session, key: &str, id_first: bool) -> Result<(u64, Stri
                 let kept = short.split(' ').next().and_then(|n| n.parse::<f64>().ok()).is_some_and(|y| (y - x).abs() <= 1e-9 * x.abs().max(1.0));
                 if kept { short } else { format!("{x} {unit}") }
             };
-            let points = k.points.iter().map(|(st, v)| (st.round().clamp(0.0, f64::from(m.steps)) as u32, value(*v))).collect();
+            let points = k
+                .points
+                .iter()
+                .enumerate()
+                .map(|(i, (st, v))| (st.round().clamp(0.0, f64::from(m.steps)) as u32, k.expr(i).map(str::to_string).unwrap_or_else(|| value(*v))))
+                .collect();
             Some(Track { joint, index: k.index, points })
         })
         .collect();
@@ -352,7 +357,7 @@ pub fn column_parts(c: &str) -> (&str, &str) {
 /// The value a table cell edit sends: suppress columns take booleans, parameters expressions.
 pub fn cell_value(column: &str, text: &str) -> Value {
     match column_parts(column).0 {
-        "suppress" | "suppress_folder" => match text.trim().to_ascii_lowercase().as_str() {
+        "suppress" | "suppress_joint" | "suppress_folder" => match text.trim().to_ascii_lowercase().as_str() {
             "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
             "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
             _ => json!(text),
@@ -1538,5 +1543,46 @@ mod tests {
         assert_eq!(p["keys"][0]["points"], json!([[0, "0 deg"], [30, "90 deg"]]));
         assert!(study_params(&s, "S", None, "x", &tracks).is_err());
         assert!(study_params(&s, "S", None, "10", &[]).is_err());
+    }
+
+    #[test]
+    fn study_tracks_keeps_parametric_expressions_through_round_trip() {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            s.execute("component.activate", &json!({"component": "root"})).unwrap();
+            s.execute("component.create", &json!({ "name": name })).unwrap();
+            s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        s.execute("parameters.add", &json!({"name": "stroke", "expression": "15 mm"})).unwrap();
+        s.execute("parameters.add", &json!({"name": "swing", "expression": "45 deg"})).unwrap();
+        s.execute(
+            "joint.create",
+            &json!({"type": "cylindrical", "name": "Cyl", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
+        )
+        .unwrap();
+        s.execute(
+            "motion.study",
+            &json!({
+                "name": "Parametric",
+                "steps": 20,
+                "keys": [
+                    {"joint": "Cyl", "index": 0, "points": [[0, 0], [20, "swing"]]},
+                    {"joint": "Cyl", "index": 1, "points": [[0, 0], [20, "stroke"]]}
+                ]
+            }),
+        )
+        .unwrap();
+        let (id, name, steps, tracks) = study_tracks(&s, "Parametric", false).unwrap();
+        assert_eq!(tracks[0].points[1].1, "swing");
+        assert_eq!(tracks[1].points[1].1, "stroke");
+        let p = study_params(&s, &name, Some(&id.to_string()), &steps, &tracks).unwrap();
+        s.execute("motion.study", &p).unwrap();
+        s.execute("parameters.change", &json!({"name": "swing", "expression": "90 deg"})).unwrap();
+        s.execute("parameters.change", &json!({"name": "stroke", "expression": "30 mm"})).unwrap();
+        let listed = s.execute("motion.list", &json!({})).unwrap();
+        assert_eq!(listed["studies"][0]["keys"][0]["points"][1][1], json!(90.0));
+        assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "swing"]));
+        assert_eq!(listed["studies"][0]["keys"][1]["points"][1][1], json!(30.0));
+        assert_eq!(listed["studies"][0]["keys"][1]["expressions"], json!([null, "stroke"]));
     }
 }

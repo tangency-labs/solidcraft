@@ -1345,6 +1345,10 @@ pub(super) fn sheet_eval(
             bend_relief_shape,
             corners,
             offset,
+            start_setback,
+            end_setback,
+            start_extension,
+            end_extension,
         } if surface_flange_sheet(st, body, f, edges).is_some() => {
             if corners.len() > 2000 {
                 return Err(DocError::Invalid("at most 2000 flange corner choices are supported".into()));
@@ -1372,6 +1376,16 @@ pub(super) fn sheet_eval(
             let offset = match offset {
                 Some(e) => val(vals, e, Kind::Length)?,
                 None => 0.0,
+            };
+            let length = |e: &Option<crate::Expr>| -> Result<f64> {
+                match e {
+                    Some(e) => val(vals, e, Kind::Length),
+                    None => Ok(0.0),
+                }
+            };
+            let ends = crate::sheet_surface_features::FlangeEnds {
+                setback: (length(start_setback)?, length(end_setback)?),
+                extension: (length(start_extension)?, length(end_extension)?),
             };
             // Each edge's own height and angle, else the feature's, and the stretches it bends in:
             // the whole edge, or each run of its segments (see `segment_runs`). Every segment is
@@ -1453,7 +1467,7 @@ pub(super) fn sheet_eval(
             let mut square = Vec::with_capacity(picks.len());
             for (k, (edge, runs)) in picks.into_iter().enumerate() {
                 // One bend for each run: a split edge's butt where its runs meet.
-                let (joints, sides) = sk.flanges_on(edge, &runs, rr, position, offset, from).map_err(named(k))?;
+                let (joints, sides) = sk.flanges_on(edge, &runs, rr, position, offset, ends, from).map_err(named(k))?;
                 square.push(sides);
                 if let Some((relief, size)) = own {
                     for &joint in &joints {
@@ -2140,21 +2154,32 @@ pub(super) fn surface_prism_cut(
                     if out.bores.iter().any(|b| b.panel == p) {
                         return Ok(Vec::new());
                     }
-                    let Ok((kept, parted)) = crate::sheet_surface_cuts::left_of_panel(&out, p, std::slice::from_ref(&mapped), tol) else {
+                    let Ok((kept, origins, parted)) = crate::sheet_surface_cuts::left_of_panel(&out, p, std::slice::from_ref(&mapped), tol) else {
                         return Ok(Vec::new());
                     };
-                    let Some(panel) = out.sheet.panels.get_mut(p) else { return Ok(Vec::new()) };
-                    panel.region = kept;
+                    out.set_panel_region(p, kept, origins)?;
                     out.loose.extend(parted.into_iter().map(|region| crate::Loose { panel: p, region }));
                     continue;
                 }
+                let mut origins = out.panel_origins(p);
                 let Some(panel) = out.sheet.panels.get_mut(p) else { return Ok(Vec::new()) };
                 if !crate::sheet_surface::holds_clear(&panel.region, &Region2 { outer: mapped.outer.clone(), holes: Vec::new() }) {
                     return Ok(Vec::new());
                 }
                 let hole = mapped.outer.ccw().reversed();
+                if sheet::FlatWork::new().charge_history(
+                    hole.segs
+                        .len()
+                        .checked_mul(std::mem::size_of::<Option<Vec<crate::sheet_surface::ConvertedEdge>>>())
+                        .and_then(|n| n.checked_add(std::mem::size_of::<Vec<Option<Vec<crate::sheet_surface::ConvertedEdge>>>>())),
+                ) {
+                    origins.holes.push(vec![None; hole.segs.len()]);
+                } else {
+                    origins = crate::sheet_surface::RegionOrigins::default();
+                }
                 panel.region.holes.push(hole.clone());
                 let holder = panel.name.clone();
+                out.remember_panel_origins(p, origins);
                 out.loose.extend(mapped.holes.iter().map(|h| crate::Loose { panel: p, region: Region2 { outer: h.ccw(), holes: Vec::new() } }));
                 // Its walls are named after the curves of the cut's profiles they lie on, read in the
                 // sketch's plane, which is parallel to the panel (the cut goes square through both),
@@ -2364,6 +2389,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                     }
                 }
             }
+            let mut origins = out.panel_origins(p);
             let Some(panel) = out.sheet.panels.get_mut(p) else { return Ok(Vec::new()) };
             if across {
                 let circle = Region2 { outer: Loop2::circle(Vec2::new(b.x, b.y), radius), holes: Vec::new() };
@@ -2378,7 +2404,20 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                         drill_role: Some(format!("{role}:side:0")),
                     });
                 }
+                if sheet::FlatWork::new().charge_history(
+                    circle
+                        .outer
+                        .segs
+                        .len()
+                        .checked_mul(std::mem::size_of::<Option<Vec<crate::sheet_surface::ConvertedEdge>>>())
+                        .and_then(|n| n.checked_add(std::mem::size_of::<Vec<Option<Vec<crate::sheet_surface::ConvertedEdge>>>>())),
+                ) {
+                    origins.holes.push(vec![None; circle.outer.segs.len()]);
+                } else {
+                    origins = crate::sheet_surface::RegionOrigins::default();
+                }
                 panel.region.holes.push(circle.outer.ccw().reversed());
+                out.remember_panel_origins(p, origins);
             } else {
                 // Through the panel's material only, a hair past it where it runs out of it.
                 let source = role.as_ref().map(|role| crate::sheet::BoreSource { feature: f.id, role: role.clone() });
@@ -2429,7 +2468,8 @@ pub(super) fn surface_sheet_join(
         }
         let Some((panels, _)) = sk.pieces_in_space() else { continue };
         let Ok(dev) = sk.develop() else { continue };
-        let Ok(pieces) = crate::sheet_surface::pieces(&dev, &mut sheet::FlatWork::new()) else { continue };
+        let Ok(pieces) = crate::sheet_surface::pieces(&dev, &[], &[], &mut sheet::FlatWork::new()) else { continue };
+        let pieces = pieces.geometry;
         let t = sk.thickness;
         let tol = 1e-7;
         // Each region into the one panel it is one sheet thick in, touches and joins, apart from
@@ -2474,11 +2514,25 @@ pub(super) fn surface_sheet_join(
                 break;
             }
             let Some((p, mapped)) = found else { break };
-            let Some(panel) = out.sheet.panels.get_mut(p) else { return Ok(Vec::new()) };
-            let grown =
-                kernel::planar_regions_boolean(std::slice::from_ref(&panel.region), std::slice::from_ref(&mapped), kernel::BoolOp::Union, 1e-7)?;
-            let Ok([one]) = <[Region2; 1]>::try_from(grown) else { return Ok(Vec::new()) };
-            panel.region = one;
+            let origins = out.panel_origins(p);
+            let Some(panel) = out.sheet.panels.get(p) else { return Ok(Vec::new()) };
+            let grown = crate::sheet_surface::compose_regions(
+                kernel::planar_regions_boolean_with_history(
+                    std::slice::from_ref(&panel.region),
+                    std::slice::from_ref(&mapped),
+                    kernel::BoolOp::Union,
+                    1e-7,
+                )?,
+                &[origins],
+                &[],
+                &mut crate::sheet::FlatWork::new(),
+            );
+            let Ok([(one, origins)]) =
+                <[(Region2, crate::sheet_surface::RegionOrigins); 1]>::try_from(grown.geometry.into_iter().zip(grown.origins).collect::<Vec<_>>())
+            else {
+                return Ok(Vec::new());
+            };
+            out.set_panel_region(p, one, origins)?;
             placed += 1;
         }
         if placed == 0 {
@@ -3343,6 +3397,9 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
     for (p, recipe, _, _) in made {
         let Some(key) = keys.get(p).cloned() else { continue };
         if let Some(panel) = sk.sheet.panels.get_mut(p) {
+            if let Some(boundary) = sk.converted_boundaries.remove(&panel.name) {
+                sk.converted_boundaries.insert(key.clone(), boundary);
+            }
             panel.name.clone_from(&key);
         }
         sk.recipes.retain(|(k, _)| *k != key);
