@@ -108,7 +108,6 @@ mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
 mod native;
-pub mod network;
 mod numbered;
 mod offset;
 mod offset_backend;
@@ -185,6 +184,7 @@ mod sweep_path;
 mod sweep_rails_tests;
 pub mod tab_slot;
 mod tangent_edge;
+mod text;
 #[cfg(test)]
 mod thin_face_tests;
 #[cfg(test)]
@@ -275,6 +275,7 @@ pub use boundary_network::BoundaryCurve;
 pub use boundary_network::CurveSource;
 pub use boundary_network::MAX_CHAIN_CURVES;
 pub use boundary_network::MAX_EDGE_PICKS;
+pub use boundary_network::MAX_NETWORK_CURVES;
 pub use boundary_network::boundary_join;
 pub use boundary_network::boundary_surface;
 pub use bridge::Frame;

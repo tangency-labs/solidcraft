@@ -512,6 +512,126 @@ fn sheets_apart_or_overlapping_are_refused() {
     assert_eq!(site(&[&lower, &sunk], 1, [0.0, 0.0, 2.0]), Err(SpotRefusal::SheetsOverlap { sheet: 0 }));
 }
 
+/// The spot as built on a site found: the site's frame and thicknesses, diameter `D`.
+fn on_site(s: &SpotSite, style: SpotStyle) -> SpotWeld {
+    SpotWeld { at: s.at, normal: s.normal, thicknesses: s.sheets.iter().map(|x| x.thickness).collect(), diameter: D, style }
+}
+
+/// As found, sheets 0.5 apart build with a notice naming the gap: the far marks lie on the far
+/// sheet's real face (z = 3), the picked marks on the picked face (z = 0), and a ball sits in the
+/// middle of the gap (z = 1.75).
+#[test]
+fn sheets_apart_build_as_found_with_the_gap_named_and_the_marks_on_the_real_faces() {
+    let lower = sheet(0.0, 1.5);
+    let apart = sheet(2.0, 1.0);
+    let found = spot_site_as_found(&[&lower, &apart], 0, face_at(&lower, [0.0; 3]), [0.0; 3], D).unwrap();
+    let [SpotNotice::Gap { sheet: 1, gap }] = found.notices[..] else {
+        panic!("{:?}", found.notices);
+    };
+    assert!((gap - 0.5).abs() < 1e-9, "gap {gap}");
+    assert!(found.fit.gaps.len() == 1 && found.fit.upper.is_none(), "{:?}", found.fit);
+    for piece in spot_weld_fitted(&on_site(&found.site, STYLES[0]), &found.fit).unwrap() {
+        check(&piece.body, "marks across a gap");
+        let (lo, hi) = extent(&piece.body);
+        match piece.side {
+            SpotSide::Lower => assert!(hi <= 1e-9, "{hi}"),
+            SpotSide::Upper => assert!(lo >= 3.0 - 1e-9, "{lo}"),
+            SpotSide::Through => panic!("no pin in this style"),
+        }
+    }
+    let got = spot_weld_fitted(&on_site(&found.site, SpotLook::MarksSmallBall.style()), &found.fit).unwrap();
+    let ball = got.iter().find(|p| p.side == SpotSide::Through).expect("a ball");
+    let (lo, hi) = extent(&ball.body);
+    assert!(((lo + hi) / 2.0 - 1.75).abs() < 1e-6, "ball from {lo} to {hi}");
+}
+
+/// As found, sheets that overlap by 0.5 build with a notice naming the overlap; the far marks lie
+/// on the far sheet's real face (z = 2). Gaps not one per faying face are bad input. A sheet whose
+/// outer face lies inside the first sheet (#23629 review: [0.25, 1.25] in [0, 1.5]) is refused as
+/// an overlap, and a fit that puts it there is bad input, not a piece too thin.
+#[test]
+fn sheets_overlapping_build_as_found_with_the_overlap_named() {
+    let lower = sheet(0.0, 1.5);
+    let sunk = sheet(1.0, 1.0);
+    let found = spot_site_as_found(&[&lower, &sunk], 0, face_at(&lower, [0.0; 3]), [0.0; 3], D).unwrap();
+    let [SpotNotice::Overlap { sheet: 1, overlap }] = found.notices[..] else {
+        panic!("{:?}", found.notices);
+    };
+    assert!((overlap - 0.5).abs() < 1e-9, "overlap {overlap}");
+    let spot = on_site(&found.site, STYLES[0]);
+    for piece in spot_weld_fitted(&spot, &found.fit).unwrap() {
+        let (lo, _) = extent(&piece.body);
+        if piece.side == SpotSide::Upper {
+            assert!((2.0 - 1e-9..=2.0 + 1e-6).contains(&lo), "{lo}");
+        }
+    }
+    let wrong = SpotFit { gaps: vec![0.0, 0.0], upper: None };
+    assert!(matches!(spot_weld_fitted(&spot, &wrong), Err(SpotRefusal::Invalid(_))));
+    let buried = sheet(0.25, 1.0);
+    let face = face_at(&lower, [0.0; 3]);
+    assert!(matches!(spot_site_as_found(&[&lower, &buried], 0, face, [0.0; 3], D), Err(SpotRefusal::SheetsOverlap { sheet: 1 })));
+    let inside = SpotFit { gaps: vec![-1.25], upper: None };
+    let Err(SpotRefusal::Invalid(why)) = spot_weld_fitted(&spot, &inside) else {
+        panic!("a fit with the outer face inside the first sheet");
+    };
+    assert!(why.contains("inside the first sheet"), "{why}");
+}
+
+/// As found, a sheet tilted 5° builds with a notice for each of its tilted faces, 5° each; the far
+/// marks lie on its tilted outer face, the same rings as on the picked face, tilted. A curved face
+/// is still refused, naming the curved spot as the fix.
+#[test]
+fn a_tilted_sheet_builds_as_found_with_its_marks_on_the_tilted_face() {
+    let lower = sheet(0.0, 1.5);
+    let tilted = block([-20.0, -20.0, 1.5], [40.0, 40.0, 1.0]);
+    let tilted = transform_matrix(&tilted, affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap()).unwrap();
+    let found = spot_site_as_found(&[&lower, &tilted], 0, face_at(&lower, [0.0; 3]), [0.0; 3], D).unwrap();
+    assert_eq!(found.notices.len(), 2, "{:?}", found.notices);
+    for notice in &found.notices {
+        let SpotNotice::Tilted { sheet: 1, angle, .. } = *notice else {
+            panic!("{notice:?}");
+        };
+        assert!((angle - 5f64.to_radians()).abs() < 1e-9, "{angle}");
+    }
+    let (_, n) = found.fit.upper.expect("the outer face is tilted");
+    assert!(near(n, [5f64.to_radians().sin(), 0.0, 5f64.to_radians().cos()]), "{n:?}");
+    let got = spot_weld_fitted(&on_site(&found.site, STYLES[0]), &found.fit).unwrap();
+    let edge = |side| got.iter().find(|p| p.side == side && p.zone == SpotZone::Edge).expect("an edge ring");
+    let (up, down) = (edge(SpotSide::Upper), edge(SpotSide::Lower));
+    check(&up.body, "tilted edge ring");
+    close(volume(&up.body), volume(&down.body), "tilted edge ring");
+    let (lo, hi) = extent(&up.body);
+    assert!(hi - lo >= 1.05 * D * 5f64.to_radians().sin(), "{lo} {hi}");
+    let ball = solidcraft_kernel::profiles::ball([0.0, 0.0, 10.0], 5.0, None).unwrap();
+    assert_eq!(spot_site_as_found(&[&ball, &lower], 0, 0, [0.0, 0.0, 15.0], D), Err(SpotRefusal::FaceNotFlat { sheet: 0, face: 0 }));
+}
+
+/// As found, a sheet tilted 60° whose lower face's edge lies 3 from where the line crosses that
+/// face, along the face, and 1.5 from the line itself: the room is the line's (#23629 review), so a
+/// spot of 5 is refused naming 3, and one of 2.9 is taken with a room of 1.5. Both its faces are
+/// named tilted by 60°.
+#[test]
+fn a_tilted_face_s_room_is_measured_from_the_line() {
+    let lower = sheet(0.0, 1.5);
+    let steep = block([-10.0, -10.0, 1.5], [13.0, 20.0, 0.2]);
+    let steep = transform_matrix(&steep, affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 60f64.to_radians()).unwrap()).unwrap();
+    let face = face_at(&lower, [0.0; 3]);
+    let got = spot_site_as_found(&[&lower, &steep], 0, face, [0.0; 3], D);
+    let Err(SpotRefusal::PastFaceEdge { sheet: 1, fits, .. }) = got else {
+        panic!("{got:?}");
+    };
+    assert!((fits - 3.0).abs() < 1e-6, "fits {fits}");
+    let found = spot_site_as_found(&[&lower, &steep], 0, face, [0.0; 3], 2.9).unwrap();
+    assert!((found.site.room - 1.5).abs() < 1e-6, "room {}", found.site.room);
+    assert_eq!(found.notices.len(), 2, "{:?}", found.notices);
+    for notice in &found.notices {
+        let SpotNotice::Tilted { sheet: 1, angle, .. } = *notice else {
+            panic!("{notice:?}");
+        };
+        assert!((angle - 60f64.to_radians()).abs() < 1e-9, "{angle}");
+    }
+}
+
 /// A listed sheet the line does not reach is missed; one on the outer side of the picked face means
 /// the face is not an outer face of the stack.
 #[test]

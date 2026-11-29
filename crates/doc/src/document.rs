@@ -5518,6 +5518,9 @@ pub fn is_counted_body_name(name: &str) -> bool {
 /// The document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
+    /// Repairs made while opening this design, reported by `doc.open`; never saved.
+    #[serde(skip)]
+    pub load_warnings: Vec<String>,
     /// Set when a newer SolidCraft saved the file this came from: what to tell the user, and what
     /// this build couldn't read and keeps for the next save ([`crate::newer_file`]).
     #[serde(skip)]
@@ -5984,6 +5987,7 @@ impl Document {
 
     pub fn new(name: &str) -> Self {
         Document {
+            load_warnings: Vec::new(),
             newer_file: None,
             render: Default::default(),
             format: default_format(),
