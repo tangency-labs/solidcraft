@@ -321,7 +321,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
                 state.entries = entries;
                 state.ready = Some(requested);
             }
-            Err(e) if e == BROWSER_LIMIT => state.error = Some(solidcraft_ui_text::tr(BROWSER_LIMIT).to_owned()),
+            Err(e) if e == BROWSER_LIMIT => state.error = Some(solidcraft_ui_text::tr_by_id(BROWSER_LIMIT).to_owned()),
             Err(e) => state.error = Some(e),
         }
         state.version = state.version.wrapping_add(1);
