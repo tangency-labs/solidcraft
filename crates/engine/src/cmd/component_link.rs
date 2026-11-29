@@ -5081,7 +5081,7 @@ mod tests {
         let parent = dir.join("parent.sc");
         let mut source = Session::default();
         run(&mut source, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
-        source.doc.name = "Repaired part".into();
+        source.doc_mut().name = "Repaired part".into();
         let mut sketch = Sketch::new();
         for n in 1..=15 {
             sketch.add_point(solidcore_record::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
@@ -5105,7 +5105,7 @@ mod tests {
             sketch.curves[line].spline_handle_of = Some("s1".into());
         }
         source
-            .doc
+            .doc_mut()
             .add_feature(FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Sketch3"))
             .unwrap();
         let mut data = serde_json::to_value(&source.doc).unwrap();
