@@ -23,6 +23,8 @@ craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
 solidcraft-profile = { path = "crates/profile" }
 solidcraft-develop = { path = "crates/develop" }
+# IFC (ISO 16739): the building model a file holds, its reader and writer
+solidcraft-ifc = { path = "crates/ifc" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }

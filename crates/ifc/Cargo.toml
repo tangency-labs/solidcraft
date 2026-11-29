@@ -1,0 +1,17 @@
+[package]
+name = "solidcraft-ifc"
+description = "IFC (ISO 16739) for SolidCraft: the building model a file holds, its reader and writer for IFC2X3, IFC4 and IFC4X3, and the bodies its elements are shown as"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+solidcore-record = { workspace = true }
+solidcraft-kernel = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
