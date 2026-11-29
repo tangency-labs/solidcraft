@@ -10435,8 +10435,8 @@ fn a_command_check_that_panics_refuses_the_command() {
 /// sizes alone made them M30, M6 and another size than M39.
 #[test]
 fn second_choice_metric_threads_are_known_by_name() {
-    use solidcore_record::threads::{FitRule, ThreadSide};
     use solidcraft_doc::thread_forms::ThreadItem;
+    use solidcraft_kernel::threads::{FitRule, ThreadSide};
     for (name, dia, pitch) in [("M3.5", 3.5, 0.6), ("M7", 7.0, 1.0), ("M33", 33.0, 3.5), ("M39", 39.0, 4.0), ("M45", 45.0, 4.5), ("M64", 64.0, 6.0)] {
         let thread = solidcraft_doc::read_thread(name).unwrap();
         assert_eq!((thread.major_diameter, thread.pitch), (dia, pitch), "{name}");

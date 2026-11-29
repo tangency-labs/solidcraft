@@ -2529,7 +2529,7 @@ fn a_tapped_hole_given_a_clearance_size_takes_only_a_drill_the_thread_takes() {
 /// the same.
 #[test]
 fn a_tapped_hole_of_a_size_only_the_catalogue_lists_drills_the_handbooks_drill() {
-    use solidcore_record::threads::{DrillClass, DrillTable, TapDrillFrom};
+    use solidcraft_kernel::threads::{DrillClass, DrillTable, TapDrillFrom};
     // The kernel's handbook drill for classes 1B and 2B that leaves nearest 75% of thread (mm).
     let handbook = |designation: &str| -> f64 {
         let table = TapDrillFrom::Table { table: DrillTable::Handbook };

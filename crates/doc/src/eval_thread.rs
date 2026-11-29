@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::thread_forms::{self as forms, ScrewThread, SteepFlank, ThreadGroove, ThreadGroup, ThreadHand, ThreadItem, ThreadTip};
-use solidcore_record::threads::TipStandard;
+use solidcraft_kernel::threads::TipStandard;
 
 /// A cosmetic thread: on which cylinder, its thread, and the threaded part of the axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -6359,9 +6359,9 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
             target_bodies.push(body.name.clone().into());
         }
     }
-    use solidcore_record::threads::ThreadProfile;
     use solidcraft_doc::thread_forms::{SteepFlank, ThreadHand, ThreadItem, ThreadTip};
     use solidcraft_kernel::threads as kernel_threads;
+    use solidcraft_kernel::threads::ThreadProfile;
     // The designation, kept as given: the thread service reads it, with a class it writes after the
     // size (`1/4-20 UNC-2A`). The tolerance class may be given as `class` instead.
     let designation = str_(p, "designation").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());

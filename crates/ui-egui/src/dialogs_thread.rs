@@ -18,11 +18,11 @@ use std::rc::Rc;
 use std::thread::LocalKey;
 
 use serde_json::{Value, json};
-use solidcore_record::threads::{CatalogueItem, CustomProfile, ThreadGroup, ThreadItem, ThreadProfile, ThreadSide, ThreadUnit, TipStandard};
 use solidcraft_engine::doc::thread_forms::{self as threads, ClassLimitsMm, ScrewThread, SteepFlank, ThreadHand, ThreadTip};
 use solidcraft_engine::doc::{Document, Expr, Feature, FeatureKind, ThreadLimit, ThreadRunout};
 use solidcraft_engine::{Sel, Session};
 use solidcraft_kernel::threads as kernel_threads;
+use solidcraft_kernel::threads::{CatalogueItem, CustomProfile, ThreadGroup, ThreadItem, ThreadProfile, ThreadSide, ThreadUnit, TipStandard};
 
 use crate::dialogs::{Dialog, HoleOpts, Kind, combo, edge_sel, face_sel, form_row, object_point, plane_sel, put, set_object_accepting};
 use crate::selection::{Accept, EDGES, FACES, PLANES, SelInput};

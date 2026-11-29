@@ -8,9 +8,11 @@
 //! cuts it, the groove and face diameter of a modelled thread, and a custom thread's designation.
 //! The Hole and Thread tools read their threads here.
 
-use solidcore_record::threads::{
-    CatalogueItem, CatalogueThread, ClassLimits, CustomProfile, DefaultDrill, FitRule, TapDrill, ThreadClass, ThreadGroove, ThreadItem,
-    ThreadRefusal, ThreadSide,
+/// The thread record's values and refusals, named here so that app code reaches them through the
+/// kernel and not through solidcore (docs/design/kernel-layer.md §3).
+pub use solidcore_record::threads::{
+    CatalogueItem, CatalogueThread, ClassLimits, CustomProfile, DefaultDrill, DrillClass, DrillTable, FitRule, TapDrill, TapDrillFrom, ThreadClass,
+    ThreadDimensions, ThreadFamily, ThreadGroove, ThreadGroup, ThreadItem, ThreadProfile, ThreadRefusal, ThreadSide, ThreadUnit, TipStandard,
 };
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::threads::Threads;

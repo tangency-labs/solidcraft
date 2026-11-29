@@ -327,16 +327,16 @@ pub enum ThreadHand {
 }
 
 /// A series of the thread catalogue, by its key (`iso_metric_coarse`, `unc`): an item of the
-/// thread service's catalogue (`solidcore_record::threads::ThreadItem`). Its schema is the
+/// thread service's catalogue (`solidcraft_kernel::threads::ThreadItem`). Its schema is the
 /// service's own list ([`solidcraft_kernel::threads::items`]): every item's key, in the
 /// catalogue's order, under the catalogue's name for it, the last a custom thread off the
 /// standards' lists.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(transparent)]
-pub struct ThreadSeries(pub solidcore_record::threads::ThreadItem);
+pub struct ThreadSeries(pub solidcraft_kernel::threads::ThreadItem);
 
-impl From<solidcore_record::threads::ThreadItem> for ThreadSeries {
-    fn from(item: solidcore_record::threads::ThreadItem) -> Self {
+impl From<solidcraft_kernel::threads::ThreadItem> for ThreadSeries {
+    fn from(item: solidcraft_kernel::threads::ThreadItem) -> Self {
         ThreadSeries(item)
     }
 }
