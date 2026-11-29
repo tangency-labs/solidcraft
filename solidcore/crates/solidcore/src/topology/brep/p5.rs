@@ -1029,6 +1029,15 @@ fn apply_vertex_join(
         curve,
         interval,
     } = join;
+    let survivor_ref = (env.key_of)(crate::error::EntityRef::Edge(survivor));
+    let removed_ref = (env.key_of)(crate::error::EntityRef::Edge(deleted));
+    crate::geom::object::report_boundary_edit(
+        env.context.as_deref_mut(),
+        crate::geom::object::BoundaryEdit::BeginJoin {
+            survivor: survivor_ref,
+            removed: removed_ref,
+        },
+    );
     if let Some(curve) = curve {
         set_joined_edge_curve(k, b, survivor, None, true, Some(env))?;
         set_joined_edge_curve(k, b, survivor, Some(curve), true, Some(env))?;
@@ -1052,6 +1061,13 @@ fn apply_vertex_join(
             get_or_create_uv_trim_curve(k, b, eu)?;
         }
     }
+    crate::geom::object::report_boundary_edit(
+        env.context.as_deref_mut(),
+        crate::geom::object::BoundaryEdit::CommitJoin {
+            survivor: survivor_ref,
+            removed: removed_ref,
+        },
+    );
     Ok(survivor)
 }
 
@@ -1874,6 +1890,11 @@ fn glue_with_notification_identity(
     for vu in vertex::vertexuses(b, deleted)? {
         remove_vertexuse(b, deleted, vu)?;
         post_insert_vertexuse(b, survivor, vu)?;
+        // The vertex use now sits on `survivor`'s point rather than `deleted`'s, so its
+        // cached vertex/edge and vertex/face gaps are stale (#21432).
+        let use_ = b.vertexuse_mut(vu)?;
+        use_.vertex_edge_gap.reset();
+        use_.vertex_face_gap.reset();
     }
     remove_owned_vertex(b, deleted);
     destroy_topology_record(b, crate::error::EntityRef::Vertex(deleted))?;
@@ -2712,6 +2733,28 @@ pub fn remove_topological_edges_and_vertices(
     remove_topological_with_notifications(k, b, keep_edges, keep_vertices, None)
 }
 
+/// Not upstream (#23441): [`remove_topological_edges_and_vertices`] where two faces on one cone,
+/// torus or surface of revolution with a planar generator cover each other past their own sweeps
+/// (`Caches::cover_across_sweeps`), so the split between two pieces of one such surface, each a
+/// part of its turn (a cone in two halves along a generator), comes out. For a caller that knows
+/// the edges it lets go are such splits: the blend corner's Roll-over at a cusp. Every other
+/// removal keeps upstream's cover, within the covering surface's own sweep.
+///
+/// # Errors
+///
+/// Those of [`remove_topological_edges_and_vertices`].
+pub fn remove_splits_of_one_sweep(
+    k: &mut Kernel,
+    b: &mut Brep,
+    keep_edges: Option<&[EdgeId]>,
+    keep_vertices: Option<&[VertexId]>,
+) -> Result<()> {
+    let was = k.caches.cover_across_sweeps.replace(true);
+    let r = remove_topological_edges_and_vertices(k, b, keep_edges, keep_vertices);
+    k.caches.cover_across_sweeps.set(was);
+    r
+}
+
 /// Removes topological entities using the actual edit-notification environment.
 pub fn remove_topological_with_notifications(
     k: &mut Kernel,
@@ -3223,6 +3266,32 @@ pub(crate) fn stitch_and_orient_open(
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
 ) -> Result<()> {
     stitch_and_orient_searching(k, b, options, identity, None, false)
+}
+
+/// Stitches a linear sweep whose walls and caps are built from identical profile curves: matches
+/// vertices and edges strictly within `b.tolerance()` without squeezing profile edges or splitting
+/// edges at nearby vertices.
+pub(crate) fn stitch_and_orient_exact_sweep(
+    k: &mut Kernel,
+    b: &mut Brep,
+    identity: Option<crate::query::brep::BrepIdentity<'_>>,
+) -> Result<()> {
+    k.check_cancelled(OP)?;
+    let raises = StitchRaises::before(b);
+    let tol = if b.tolerance() > 0.0 {
+        b.tolerance().min(100.0 * ZONE_TOL_3D)
+    } else {
+        initial_stitch_tolerance(b.tolerance(), -0.1)
+    };
+    let outcome = super::p4::stitch_faces_exact_sweep(k, b, tol, identity)?;
+    let lamina = outcome.lamina_edges as usize;
+    let covered = raises.covered(k, b)?;
+    let joined = raises.joined(b);
+    plain_edit(k, b, |k, b, env| {
+        orient_trimmed_surfaces(k, b, Some(env), true, lamina > 0, None)?;
+        Ok(())
+    })?;
+    keep_stitch_raises(k, b, &covered, &joined)
 }
 
 /// The stitch passes and the orientation; with `second_pass`, a second pass at the larger
@@ -3750,6 +3819,15 @@ fn transform_in(
     }) {
         turn_to_nurbs(k, b, notifications.as_deref_mut())?;
     }
+    // #19910: a rigid move rounds every control point it moves, so a tolerance proved to cover
+    // a trim can fall short of it after the move by that rounding; the trims as they are
+    // before the move, to raise each edge that needs it after
+    // ([`crate::topology::edgeuse::p3::cover_moved_trims`])
+    let trims_before = if scale.is_none_or(|s| s.approx_eq(Vec3::new(1.0, 1.0, 1.0))) {
+        crate::topology::edgeuse::p3::trims_before_move(k, b, &brep_edges(b)?)?
+    } else {
+        None
+    };
     let vertices = brep_vertices(b)?;
     for &vertex in &vertices {
         let mut point = b.vertex(vertex)?.point;
@@ -3862,6 +3940,9 @@ fn transform_in(
                 use_.edge_ccw_edge_gap = crate::heal::gap::EdgeEdgeGap::new();
             }
         }
+    }
+    if let Some(before) = trims_before {
+        crate::topology::edgeuse::p3::cover_moved_trims(k, b, &before, placement.matrix())?;
     }
     // WR-507 (#1520): a scale of 1 (a rotation or reflection) is no scale, and a scale s
     // keeps each tolerance at least its own times s; upstream sets every one to the body

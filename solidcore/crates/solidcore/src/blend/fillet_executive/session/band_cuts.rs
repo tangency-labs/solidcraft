@@ -48,6 +48,7 @@ use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{rad_to_deg, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::query::brep::BrepQuery;
@@ -265,6 +266,7 @@ fn edges_crossing_plane(
                 continue;
             }
         }
+        k.work_counters.add_band_edge_solve();
         let solutions = plane.global_curve_intersect(
             k,
             [
@@ -288,15 +290,56 @@ fn edges_crossing_plane(
     Ok(crossings)
 }
 
+/// Where the body's edges cross a station's plane ([`edges_crossing_plane`]), found the
+/// first time they are asked for and kept for the station's other radii: a section whose
+/// middle lies in the part is judged without them.
+#[derive(Debug)]
+struct PlaneCrossings {
+    /// The station's point on the blended edge.
+    origin: Point3,
+    /// The edge's unit direction there.
+    normal: Vec3,
+    /// The crossings, once found.
+    found: Option<Vec<Point3>>,
+}
+
+impl PlaneCrossings {
+    /// The crossings of the plane through `origin` square to `normal`, not found yet.
+    fn new(origin: Point3, normal: Vec3) -> Self {
+        Self {
+            origin,
+            normal,
+            found: None,
+        }
+    }
+
+    /// The crossings.
+    ///
+    /// # Errors
+    /// Those of [`edges_crossing_plane`].
+    fn points(&mut self, k: &Kernel, body: &Brep, cache: &BandCutCache) -> Result<&[Point3]> {
+        let found = match self.found.take() {
+            Some(found) => found,
+            None => edges_crossing_plane(k, body, cache, self.origin, self.normal)?,
+        };
+        Ok(self.found.insert(found))
+    }
+}
+
 /// `sm_KeepsMaterialBehind`: whether the part keeps material behind the section of a
 /// convex blend at a station, the region between the section and the ball's centre
 /// `centre` (the ball's sector between the rails for a round, the triangle of the centre
 /// and the rails for a chamfer's `chord`).
 ///
-/// Kept where a body edge crosses the station's plane inside that region (`crossings`),
-/// or the section (as an exact curve) crosses a face's surface inside the face. With
-/// neither, one point of the section classified against the body says whether it lies
-/// inside the part; outside, the blend takes all of the part between its rails there.
+/// Kept where the section's middle lies in the part or on its boundary, a body edge
+/// crosses the station's plane inside that region (`crossings`), or the section (as an
+/// exact curve) crosses a face's surface inside the face. With none of these the section is
+/// wholly outside the part: the blend takes all of the part between its rails there.
+///
+/// Any one of the three answers alone, so the order is only of cost (the fork classifies
+/// the middle last). The middle is one classification and answers wherever the blend does
+/// not reach through the part; the other two intersect the body's edges and faces, so they
+/// run only where the middle is in a void.
 fn keeps_material_behind(
     k: &Kernel,
     body: &mut Brep,
@@ -304,7 +347,7 @@ fn keeps_material_behind(
     centre: Point3,
     rails: [Point3; 2],
     chord: bool,
-    crossings: &[Point3],
+    crossings: &mut PlaneCrossings,
 ) -> Result<bool> {
     let [rail1, rail2] = rails;
     let a = rail1 - centre;
@@ -315,8 +358,47 @@ fn keeps_material_behind(
     if !(det > EFF_ZERO * aa * bb) {
         return Ok(true); // rails opposite or together: no region to judge
     }
+
+    // the section as an exact curve (the chord, or the circle's arc from the first rail to the
+    // second the short way), and its middle
+    let (section, middle) = if chord {
+        let line = Line::create_line_segment(3, rail1, rail2, None)?;
+        (Curve::from(line), (rail1 + rail2) * 0.5)
+    } else {
+        let rho = aa.sqrt();
+        let e1 = a / rho;
+        let e2 = (b - a * (ab / aa)).unitize()?;
+        let phi = det::atan2(b.dot(e2), b.dot(e1));
+        let circle = Ellipse::new_circle(
+            k,
+            centre,
+            e1,
+            e2,
+            Extent1d::from_min_max(0.0, rad_to_deg(phi)),
+            rho,
+            &EllipseOptions {
+                dim: 3,
+                ..EllipseOptions::default()
+            },
+        )?;
+        let middle = centre + e1 * (rho * det::cos(0.5 * phi)) + e2 * (rho * det::sin(0.5 * phi));
+        (Curve::from(circle), middle)
+    };
+    let zone = brep_zone_tol_3d(k, body, SmallTopoType::default());
+    let class = cache.query.point_3d_classify(k, body, middle, zone, true)?;
+    if class.point_class() != PointClassType::Region {
+        return Ok(true);
+    }
+    if let Some(EntityRef::Region(region)) = class.object() {
+        if body.region(region)?.is_void() == 0 {
+            return Ok(true);
+        }
+    }
+
+    // the middle is outside the part: it keeps material only where the section, or the region
+    // behind it, meets the part elsewhere
     let tol = 1.0e-9 * r2.sqrt();
-    for &crossing in crossings {
+    for &crossing in crossings.points(k, body, cache)? {
         let x = crossing - centre;
         let (xa, xb) = (x.dot(a), x.dot(b));
         let alpha = (xa * bb - xb * ab) / det;
@@ -333,35 +415,8 @@ fn keeps_material_behind(
             return Ok(true);
         }
     }
-
-    // the section as an exact curve: the chord, or the circle's arc from the first rail to the
-    // second the short way
-    let (section, middle) = if chord {
-        let line = Line::create_line_segment(3, rail1, rail2, None)?;
-        (Curve::from(line), (rail1 + rail2) * 0.5)
-    } else {
-        let rho = aa.sqrt();
-        let e1 = a / rho;
-        let e2 = (b - a * (ab / aa)).unitize()?;
-        let phi = b.dot(e2).atan2(b.dot(e1));
-        let circle = Ellipse::new_circle(
-            k,
-            centre,
-            e1,
-            e2,
-            Extent1d::from_min_max(0.0, rad_to_deg(phi)),
-            rho,
-            &EllipseOptions {
-                dim: 3,
-                ..EllipseOptions::default()
-            },
-        )?;
-        let middle = centre + e1 * (rho * (0.5 * phi).cos()) + e2 * (rho * (0.5 * phi).sin());
-        (Curve::from(circle), middle)
-    };
     let interval = section.natural_interval();
     let ends = body.tolerance();
-    let zone = brep_zone_tol_3d(k, body, SmallTopoType::default());
     let sec_box = section
         .calculate_bounding_box(
             k,
@@ -382,6 +437,7 @@ fn keeps_material_behind(
             }
         }
         let f = face.id;
+        k.work_counters.add_band_face_solve();
         // the crossings inside the face's surface's domain, judged after the borrow ends
         let mut on_face: Vec<Point2> = Vec::new();
         {
@@ -435,16 +491,7 @@ fn keeps_material_behind(
             }
         }
     }
-    // no crossing: the section between its rails is wholly in the part or wholly outside it
-    let class = cache.query.point_3d_classify(k, body, middle, zone, true)?;
-    if class.point_class() != PointClassType::Region {
-        return Ok(true);
-    }
-    if let Some(EntityRef::Region(region)) = class.object() {
-        if body.region(region)?.is_void() == 0 {
-            return Ok(true);
-        }
-    }
+    // no crossing, and its middle outside the part: the section is wholly outside it
     Ok(false)
 }
 
@@ -564,10 +611,9 @@ fn keeps(
 /// What `keeps` judges at a section: material kept behind it (`sm_KeepsMaterialBehind`,
 /// with the body's edges crossing the station's plane), or (WR-707, not the fork's) the
 /// section not breaking through the part (`section_breaks_through`).
-#[derive(Clone, Copy)]
 enum Judge<'a> {
     /// `sm_KeepsMaterialBehind` with these plane crossings.
-    KeepsMaterial(&'a [Point3]),
+    KeepsMaterial(&'a mut PlaneCrossings),
     /// `section_breaks_through` false, with these faces.
     StaysInside(&'a ThroughFaces),
 }
@@ -585,6 +631,16 @@ struct ThroughFaces {
     /// blended edge and whose span holds every stretch of the blended edge the station
     /// lies in where the section meets the part alike ([`Band::events`]).
     usable: Vec<bool>,
+}
+
+impl ThroughFaces {
+    /// Whether a meet with face `f` can be what makes a section break through: a face that is
+    /// judged and that the blend does not reach. A piece breaks through only between two
+    /// judged meets that are not both on faces the blend reaches, so one of the two is on
+    /// such a face.
+    fn decides(&self, f: FaceId) -> bool {
+        !self.skip.contains(&f) && !self.reached.contains(&f)
+    }
 }
 
 /// A section's shape between its rails (`section_breaks_through`).
@@ -646,9 +702,9 @@ fn least_on_arc(a: f64, b: f64, c: f64, t0: f64, t1: f64) -> f64 {
             x.min(y)
         }
     };
-    let f = |t: f64| a + b * t.cos() + c * t.sin();
+    let f = |t: f64| a + b * det::cos(t) + c * det::sin(t);
     let mut least = lesser(f(t0), f(t1));
-    let at = (-c).atan2(-b);
+    let at = det::atan2(-c, -b);
     let turn = 2.0 * std::f64::consts::PI;
     for t in [at - turn, at, at + turn] {
         if t > t0 && t < t1 {
@@ -952,7 +1008,7 @@ impl ConcaveFill {
             } => {
                 let angle = |q: Point3| {
                     let v = q - centre;
-                    v.dot(e2).atan2(v.dot(e1))
+                    det::atan2(v.dot(e2), v.dot(e1))
                 };
                 let (a0, a1) = (angle(q0), angle(q1));
                 let (t0, t1) = (a0.min(a1), a0.max(a1));
@@ -1057,7 +1113,7 @@ impl Band {
         let rho = aa.sqrt();
         let e1 = a / rho;
         let e2 = (b - a * (ab / aa)).unitize().ok()?;
-        let phi = b.dot(e2).atan2(b.dot(e1));
+        let phi = det::atan2(b.dot(e2), b.dot(e1));
         Some(Self {
             shape: SectionShape::Arc {
                 centre,
@@ -1134,8 +1190,8 @@ impl Band {
                 if radial(middle) - reach - rho > tol {
                     return true;
                 }
-                let m = e1 * (0.5 * self.phi).cos() + e2 * (0.5 * self.phi).sin();
-                let floor = rho * (0.5 * self.phi).cos();
+                let m = e1 * det::cos(0.5 * self.phi) + e2 * det::sin(0.5 * self.phi);
+                let floor = rho * det::cos(0.5 * self.phi);
                 all_above(&|c| floor - self.across(c - centre).dot(m), tol)
             }
             SectionShape::Chord => {
@@ -1167,7 +1223,7 @@ impl Band {
             return false;
         };
         let v = self.across(x - centre);
-        let theta = v.dot(e2).atan2(v.dot(e1));
+        let theta = det::atan2(v.dot(e2), v.dot(e1));
         let slack = tol / rho;
         theta >= -slack && theta <= self.phi + slack
     }
@@ -1351,9 +1407,10 @@ impl Band {
                     }
                     return true;
                 }
-                let at_angle = |theta: f64| centre + (e1 * theta.cos() + e2 * theta.sin()) * rho;
+                let at_angle =
+                    |theta: f64| centre + (e1 * det::cos(theta) + e2 * det::sin(theta)) * rho;
                 let pi = std::f64::consts::PI;
-                let turn = c.atan2(b);
+                let turn = det::atan2(c, b);
                 for theta in [0.0, self.phi, turn - pi, turn, turn + pi] {
                     if theta >= 0.0 && theta <= self.phi {
                         out.push(onto(at_angle(theta)));
@@ -1450,6 +1507,11 @@ fn band_with_events(
 /// along the section (a thin rib across a slot), is not behind a wall: the blend runs past
 /// the islands and is trimmed to their faces.
 ///
+/// Only a meet with a judged face the blend does not reach can end such a piece
+/// ([`ThroughFaces::decides`]), so those faces are intersected first, and the others (the
+/// two blended faces, which the section is tangent to, among them) only where one of those
+/// is met.
+///
 /// So a piece outside the part that reaches a rail is not a break-through: there the
 /// blend runs off its face (over a cliff, into a hole or an opening) and is trimmed to the
 /// faces it runs onto. Nor is a piece through a hole or an opening in a blended face: its
@@ -1480,7 +1542,7 @@ fn section_breaks_through(
         let rho = aa.sqrt();
         let e1 = a / rho;
         let e2 = (b - a * (ab / aa)).unitize()?;
-        let phi = b.dot(e2).atan2(b.dot(e1));
+        let phi = det::atan2(b.dot(e2), b.dot(e1));
         shape = SectionShape::Arc {
             centre,
             e1,
@@ -1516,74 +1578,24 @@ fn section_breaks_through(
         )
         .ok()
         .and_then(|b| b.normal);
-    // where the section meets the boundary of face `f`: its parameter, whether it crosses
-    // `f` inside it (not on its boundary), whether `f` is judged and whether the blend
-    // reaches `f`
+    let near = cache.faces.iter().enumerate().filter(|(_, face)| {
+        !matches!((&face.bbox, &sec_box), (Some(f_box), Some(s_box)) if f_box.are_disjoint(s_box, ends))
+    });
+    let (deciding, others): (Vec<_>, Vec<_>) = near.partition(|(_, face)| faces.decides(face.id));
+    // where the section meets the boundary of a face
     let mut meets: Vec<Meet> = Vec::new();
-    for face in &cache.faces {
-        if let (Some(f_box), Some(s_box)) = (&face.bbox, &sec_box) {
-            if f_box.are_disjoint(s_box, ends) {
-                continue;
-            }
-        }
-        let f = face.id;
-        let mut on_face: Vec<(f64, Point2)> = Vec::new();
-        {
-            let solutions = cache
-                .query
-                .face_caches()
-                .with_services(k, &mut *body, |services| {
-                    face.surface
-                        .global_curve_intersect_with_context::<CacheObject>(
-                            k,
-                            [None, Some(CacheObject::Surface(f))],
-                            None,
-                            services,
-                            &face.domain,
-                            &section,
-                            &interval,
-                            ends,
-                        )
-                })?;
-            for sol in solutions.as_slice() {
-                let [t, u, v, ..] = sol.start.parameters;
-                let at = section.evaluate_point(k, t)?;
-                if at.distance(rail1) <= ends || at.distance(rail2) <= ends {
-                    continue; // the section's own ends, on the blended faces
-                }
-                on_face.push((t, Point2::new(u, v)));
-            }
-        }
-        for (t, uv) in on_face {
-            let mut class = PointClassification::<EntityRef>::new(zone);
-            cache.query.face_caches().point_classify(
-                k,
-                body,
-                f,
-                uv,
-                &mut class,
-                crate::query::face::p2::PointClassifyOptions {
-                    src_zone_tol_3d: zone,
-                    do_boundary_intersections: true,
-                    use_uv_classification: true,
-                    ..crate::query::face::p2::PointClassifyOptions::default()
-                },
+    for faces_met in [deciding, others] {
+        for (order, face) in faces_met {
+            section_meets(
+                k, body, cache, &section, rails, zone, faces, order, face, &mut meets,
             )?;
-            let inside = match class.point_class() {
-                PointClassType::Unknown => continue, // outside the face
-                PointClassType::Face => true,
-                _ => false, // on the face's boundary
-            };
-            meets.push(Meet {
-                t,
-                face: f,
-                inside,
-                judged: !faces.skip.contains(&f),
-                reached: faces.reached.contains(&f),
-            });
+        }
+        if meets.is_empty() {
+            return Ok(false); // no face that decides is met
         }
     }
-    meets.sort_by(|x, y| x.t.total_cmp(&y.t));
+    // along the section, and at one parameter in the order of the faces
+    meets.sort_by(|x, y| x.t.total_cmp(&y.t).then(x.order.cmp(&y.order)));
     // the bounds of the section's pieces: its rails and the meets between them; piece `i`
     // runs from `at[i]` to `at[i + 1]`, so meet `j` ends piece `j` and starts piece `j + 1`
     let mut at = Vec::with_capacity(meets.len() + 2);
@@ -1628,6 +1640,90 @@ fn section_breaks_through(
         }
     }
     Ok(false)
+}
+
+/// Where `section`, between its `rails`, meets the boundary of `face` (the `order`-th of the
+/// part), onto `meets` (`section_breaks_through`): each crossing of the face's surface that
+/// is not at a rail and not outside the face, with whether it is inside the face (not on its
+/// boundary).
+///
+/// # Errors
+/// Those of the intersection, the evaluations and the classification.
+#[allow(clippy::too_many_arguments)]
+fn section_meets(
+    k: &Kernel,
+    body: &mut Brep,
+    cache: &BandCutCache,
+    section: &Curve,
+    rails: [Point3; 2],
+    zone: f64,
+    faces: &ThroughFaces,
+    order: usize,
+    face: &CachedFace,
+    meets: &mut Vec<Meet>,
+) -> Result<()> {
+    let [rail1, rail2] = rails;
+    let interval = section.natural_interval();
+    let ends = body.tolerance();
+    let f = face.id;
+    k.work_counters.add_band_face_solve();
+    let mut on_face: Vec<(f64, Point2)> = Vec::new();
+    {
+        let solutions = cache
+            .query
+            .face_caches()
+            .with_services(k, &mut *body, |services| {
+                face.surface
+                    .global_curve_intersect_with_context::<CacheObject>(
+                        k,
+                        [None, Some(CacheObject::Surface(f))],
+                        None,
+                        services,
+                        &face.domain,
+                        section,
+                        &interval,
+                        ends,
+                    )
+            })?;
+        for sol in solutions.as_slice() {
+            let [t, u, v, ..] = sol.start.parameters;
+            let at = section.evaluate_point(k, t)?;
+            if at.distance(rail1) <= ends || at.distance(rail2) <= ends {
+                continue; // the section's own ends, on the blended faces
+            }
+            on_face.push((t, Point2::new(u, v)));
+        }
+    }
+    for (t, uv) in on_face {
+        let mut class = PointClassification::<EntityRef>::new(zone);
+        cache.query.face_caches().point_classify(
+            k,
+            body,
+            f,
+            uv,
+            &mut class,
+            crate::query::face::p2::PointClassifyOptions {
+                src_zone_tol_3d: zone,
+                do_boundary_intersections: true,
+                use_uv_classification: true,
+                ..crate::query::face::p2::PointClassifyOptions::default()
+            },
+        )?;
+        let inside = match class.point_class() {
+            PointClassType::Unknown => continue, // outside the face
+            PointClassType::Face => true,
+            _ => false, // on the face's boundary
+        };
+        meets.push(Meet {
+            t,
+            order,
+            face: f,
+            inside,
+            judged: !faces.skip.contains(&f),
+            reached: faces.reached.contains(&f),
+        });
+    }
+    Ok(())
 }
 
 /// The pieces of a section between the points where it meets the part's boundary
@@ -1711,6 +1807,8 @@ enum Piece {
 struct Meet {
     /// The section's parameter there.
     t: f64,
+    /// The face's place among the part's faces.
+    order: usize,
     /// The face.
     face: FaceId,
     /// Inside the face, not on its boundary.
@@ -1749,7 +1847,7 @@ fn point_in_material(
 /// would, the largest size that keeps the part whole. `None` where it does not cut.
 ///
 /// At the middles of 32 equal steps of the edge (as [`super::ball_regular::ball_is_regular`]),
-/// with the body's edges crossing each section's plane found once. A section where no
+/// with the body's edges crossing a section's plane found at most once. A section where no
 /// material lies behind the blend's section is a cut where sections either side of its run
 /// along the edge keep material. The limit is then found at each cutting section by
 /// bisection on the ball's radius, least over the sections. A constant ball only.
@@ -1801,7 +1899,7 @@ pub(crate) fn band_cuts_the_part_cached(
     // each section: its parameter, plane crossings and section found near, and whether it keeps
     // material behind it (0), takes all of the part between the rails (1), or is not judged (2)
     let mut ts: Vec<f64> = Vec::new();
-    let mut all_crossings: Vec<Vec<Point3>> = Vec::new();
+    let mut all_crossings: Vec<PlaneCrossings> = Vec::new();
     let mut nears: Vec<Option<TsectPnt>> = Vec::new();
     let mut states: Vec<u8> = Vec::new();
     let mut near: Option<TsectPnt> = None;
@@ -1816,13 +1914,13 @@ pub(crate) fn band_cuts_the_part_cached(
             ));
         };
         if !(tangent.length() > EFF_ZERO) {
-            all_crossings.push(Vec::new());
+            all_crossings.push(PlaneCrossings::new(point, tangent));
             nears.push(None);
             states.push(2);
             continue;
         }
         let normal = tangent.unitize()?;
-        let crossings = edges_crossing_plane(k, target, cache, point, normal)?;
+        let mut crossings = PlaneCrossings::new(point, normal);
         let judged = keeps(
             k,
             target,
@@ -1833,7 +1931,7 @@ pub(crate) fn band_cuts_the_part_cached(
             own,
             t,
             0.0,
-            Judge::KeepsMaterial(&crossings),
+            Judge::KeepsMaterial(&mut crossings),
             &mut near,
         )?;
         all_crossings.push(crossings);
@@ -1872,7 +1970,9 @@ pub(crate) fn band_cuts_the_part_cached(
                 continue;
             }
             let t = ts.get(m).copied().unwrap_or(0.0);
-            let crossings = all_crossings.get(m).map_or(&[][..], Vec::as_slice);
+            let Some(crossings) = all_crossings.get_mut(m) else {
+                continue;
+            };
             // the largest radius that keeps material behind its section here
             let mut at = nears.get(m).cloned().flatten();
             let radius = own;
@@ -1946,7 +2046,8 @@ pub(crate) fn band_cuts_the_part_cached(
 /// stretch is judged and the judgement is exact there; faces at the blended edge's ends (the
 /// corners trim the blend there) are not judged. The limit at each crossing section is found
 /// as the cut's is (halving from the ball's radius, then 40 bisections), least over the
-/// sections. A constant ball only. `None` where no section breaks through.
+/// sections. A constant ball only. `None` where no section breaks through, which needs no
+/// section where the part has no face to break through ([`ThroughFaces::decides`]).
 ///
 /// # Errors
 ///
@@ -2012,6 +2113,10 @@ pub(crate) fn band_breaks_through_the_part_cached(
         Some(c) => c,
         None => cache_slot.insert(BandCutCache::new(k, target)?),
     };
+    // no face a break-through could be through: no section needs judging
+    if !cache.faces.iter().any(|face| faces.decides(face.id)) {
+        return Ok(None);
+    }
     // the 32 steps; and where the band is known in closed form, one station inside each
     // stretch between its events, where the section meets the part alike all along, so
     // that every stretch is judged (a fill counts only there)
@@ -2127,6 +2232,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
 #[cfg(test)]
 mod tests {
     use super::{least_on_arc, segment_enters_triangle, Band, ConcaveFill, SectionShape};
+    use crate::math::det;
     use crate::math::{Point3, Vec3};
     use crate::topology::FaceId;
 
@@ -2159,7 +2265,7 @@ mod tests {
         };
         let tol = 1e-6;
         assert!(fill(dir).covers(&band, &[-50.0, 50.0], 0.0, tol));
-        let (c, s) = (1e-6_f64.cos(), 1e-6_f64.sin());
+        let (c, s) = (det::cos(1e-6_f64), det::sin(1e-6_f64));
         let skew = Vec3::new(c * dir.x - s * dir.y, s * dir.x + c * dir.y, 0.0);
         assert!(!fill(skew).covers(&band, &[-50.0, 50.0], 0.0, tol));
     }

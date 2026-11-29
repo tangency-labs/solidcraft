@@ -5,8 +5,8 @@
 //!
 //! Supported: planes, and cylinders, cones, spheres and tori whether stored as analytic records,
 //! rigidly placed revolutions of lines and circles or spline patches (recognised to 1e-9 relative
-//! and then trimmed and intersected in their own chart). Other spline and rigidly placed revolution
-//! faces are freeform:
+//! and then trimmed and intersected in their own chart; a ball corner is its patch on its label's
+//! sphere). Other spline and rigidly placed revolution faces are freeform:
 //! unless [`Options::freeform`] is set they are listed in [`Drawing::unsupported`], their
 //! silhouettes are not drawn and anything they could hide is reported uncertain.
 //!
@@ -42,6 +42,7 @@ pub(crate) mod surface;
 mod trim;
 mod vec;
 
+use crate::math::det;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::Serialize;
@@ -174,6 +175,9 @@ struct FaceData {
     hi: Vec3,
     /// Neither a plane nor a recognised quadric or torus.
     freeform: bool,
+    /// The record face's [`body::Face::bound`]: how far `surface` may lie from the face's
+    /// definition.
+    bound: f64,
 }
 
 /// A body prepared once and shared by all of its placements.
@@ -287,6 +291,10 @@ pub fn prepare_cancellable(
     if !(1..=MAX_TRIM_SAMPLES).contains(&opts.trim_samples) {
         return Err(HlrError::Invalid("trim samples"));
     }
+    // A bound is a distance: a negative or non-finite one says nothing.
+    if !b.faces.iter().all(|f| f.bound >= 0. && f.bound.is_finite()) {
+        return Err(HlrError::Invalid("face bound"));
+    }
     // Work on the body moved to its own centre: rounding in ray and inversion formulas grows
     // with the coordinates, and a part may be modelled far from the origin (W05a finding 7).
     let offset = anchor(b);
@@ -335,11 +343,16 @@ pub fn prepare_cancellable(
             return Err(HlrError::Cancelled);
         }
         let mut surface = S3::of_face(f)?;
-        // A flat spline patch is a plane: trimmed and intersected as one.
-        if let Some(plane) = surface.flat(1e-9) {
-            surface = plane;
-        }
-        let analytic = surface.analytic(1e-9);
+        let analytic = match surface::ball_sphere(f)? {
+            Some(sphere) => sphere,
+            None => {
+                // A flat spline patch is a plane: trimmed and intersected as one.
+                if let Some(plane) = surface.flat(1e-9) {
+                    surface = plane;
+                }
+                surface.analytic(1e-9)
+            }
+        };
         // Trim and intersect recognised spline surfaces in their own analytic chart.
         if matches!(surface, S3::Nurbs(_)) {
             let axis = match analytic {
@@ -419,6 +432,7 @@ pub fn prepare_cancellable(
             lo,
             hi,
             freeform,
+            bound: f.bound,
         });
     }
     for (ei, (c, acc)) in curves.into_iter().enumerate() {
@@ -796,6 +810,9 @@ struct Track<'a> {
     source: Source,
     acc: CurveAccuracy,
     own: Vec<usize>,
+    /// How far the surface a silhouette was traced on may lie from its faces' definition (the
+    /// largest [`body::Face::bound`] of the set); 0 for an edge, which is its own curve.
+    bound: f64,
     /// Own-face hits closer than this are the curve's own surface: a sampled silhouette's
     /// chord lies up to its deviation inside the surface, and a ray tangent there leaves it
     /// again after about sqrt(2 * radius * deviation).
@@ -821,6 +838,9 @@ struct Ctx<'a> {
     scale: f64,
     /// World boxes of placements, screen min/max and depth min.
     boxes: Vec<([f64; 2], [f64; 2], f64)>,
+    /// Screen-space uniform grid over `boxes` for large scenes, so visibility rays test only
+    /// overlapping placements instead of linearly scanning the entire scene (#20484).
+    placement_index: Option<PlacementIndex>,
     // Totals over all workers. Each worker adds its share as it goes, so a budget holds for
     // the whole call and the sums do not depend on which thread did what.
     rays: AtomicUsize,
@@ -994,6 +1014,8 @@ fn context<'a>(
     } else {
         (whi - wlo).len().max(1e-6)
     };
+    let eps_other = 1e-12 * scale;
+    let placement_index = PlacementIndex::new(&boxes, eps_other);
     Ok(Ctx {
         defs,
         scene,
@@ -1002,9 +1024,10 @@ fn context<'a>(
         // Hits on other bodies closer than rounding are ignored, the rest up to eps_own are
         // uncertain: the work is done in a frame at the scene's centre, so rounding is about
         // 1e-16 of the coordinates, far below 1e-12 of the scene.
-        eps_other: 1e-12 * scale,
+        eps_other,
         scale,
         boxes,
+        placement_index,
         rays: AtomicUsize::new(0),
         surface_tests: AtomicUsize::new(0),
         transitions: AtomicUsize::new(0),
@@ -1115,7 +1138,7 @@ pub fn hidden_lines_on(
         )?;
         let n = sets
             .iter()
-            .flat_map(|(_, _, sils)| sils)
+            .flat_map(|(_, _, _, sils)| sils)
             .fold(0usize, |n, s| n.saturating_add(s.ranges.len()))
             .saturating_mul(placements);
         if curves.fetch_add(n, Ordering::Relaxed).saturating_add(n) > opts.max_tracks {
@@ -1157,6 +1180,7 @@ pub fn hidden_lines_on(
                 },
                 acc: e.acc,
                 own: e.faces.clone(),
+                bound: 0.,
                 // Skip the ray's own start on its faces: rounding grows with the coordinates
                 // (1e-9 of the scene), the margin with the faces themselves (1e-6 of their
                 // size), never with the whole scene, so small parts in large scenes keep their
@@ -1196,7 +1220,7 @@ pub fn hidden_lines_on(
                 });
             }
         }
-        for (fi, size, sils) in traced.get(&key(p)).into_iter().flatten().flatten() {
+        for (fi, size, bound, sils) in traced.get(&key(p)).into_iter().flatten().flatten() {
             let Some(f) = def.faces.get(*fi) else {
                 continue;
             };
@@ -1210,6 +1234,7 @@ pub fn hidden_lines_on(
                         source: Source::Silhouette { face: *fi },
                         acc: s.acc,
                         own: f.group.clone(),
+                        bound: *bound,
                         own_eps: match s.acc {
                             CurveAccuracy::Sampled {
                                 max_sample_deviation_mm: dev,
@@ -1293,6 +1318,7 @@ pub fn hidden_lines_on(
             .ok_or(HlrError::Invalid("placement"))?;
         for piece in &mut l.pieces {
             let (geometry, accuracy) = piece_geometry(t, piece, p, view);
+            let accuracy = widened(accuracy, t.bound);
             piece.geometry = geometry.into_iter().map(|g| shift_seg(g, shift)).collect();
             piece.accuracy = accuracy;
             piece.points = piece.points.iter().map(|q| shifted(*q)).collect();
@@ -1361,7 +1387,7 @@ pub fn silhouettes(
     };
     let sets = body_silhouettes(def, placed.local_dir(view.d), opts, &ctx)?;
     let mut out = Vec::new();
-    for (face, _, sils) in &sets {
+    for (face, _, bound, sils) in &sets {
         for s in sils {
             for r in &s.ranges {
                 if out.len() >= opts.max_tracks {
@@ -1374,6 +1400,7 @@ pub fn silhouettes(
                     source: Source::Silhouette { face: *face },
                     acc: s.acc,
                     own: Vec::new(),
+                    bound: *bound,
                     own_eps: 0.,
                     samples: Vec::new(),
                     sags: Vec::new(),
@@ -1394,6 +1421,7 @@ pub fn silhouettes(
                     sag,
                 };
                 let (geometry, accuracy) = piece_geometry(&track, &piece, placed, view);
+                let accuracy = widened(accuracy, track.bound);
                 out.push(Silhouette {
                     face: *face,
                     geometry: geometry.into_iter().map(|g| shift_seg(g, shift)).collect(),
@@ -1420,7 +1448,7 @@ fn body_silhouettes(
     dl: Vec3,
     opts: &Options,
     ctx: &Ctx,
-) -> Result<Vec<(usize, f64, Vec<silhouette::Sil>)>, HlrError> {
+) -> Result<Vec<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
     let supported: Vec<bool> = def
         .faces
         .iter()
@@ -1471,6 +1499,11 @@ fn body_silhouettes(
             .filter_map(|j| def.faces.get(*j))
             .map(|m| (m.hi - m.lo).len())
             .fold(0., f64::max);
+        let bound = members
+            .iter()
+            .filter_map(|j| def.faces.get(*j))
+            .map(|m| m.bound)
+            .fold(0., f64::max);
         let mut sils = Vec::new();
         // Once cancellation is seen the tracing stops and its partial curves are dropped, even
         // if the callback would answer false later.
@@ -1485,7 +1518,7 @@ fn body_silhouettes(
         if stopped.get() {
             return Err(HlrError::Cancelled);
         }
-        out.push((fi, size, sils));
+        out.push((fi, size, bound, sils));
     }
     Ok(out)
 }
@@ -1730,6 +1763,70 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
     let p = scene
         .get(t.placement)
         .ok_or(HlrError::Invalid("placement"))?;
+    // Two screen places closer than the coverage tolerance are already one place (`cover`).
+    // A cut just short of a silhouette turn stays above the parameter and 3D merge, because
+    // the screen gap is only the square of that parameter gap. Consecutive pieces that small
+    // are one run. A run whose own screen box is still within the tolerance joins a neighbour
+    // of the same visibility, or, when that would flip visibility, the piece before it (else the
+    // piece after it) runs on over it, so the pieces still meet end to end and no end moves by
+    // more than that box, not by one tolerance per piece. A
+    // run that is larger than the tolerance is kept, and so is a track of only such pieces:
+    // that is a short edge.
+    let tol = 1e-7 + 1e-9 * scale;
+    // The box includes an arc's extremes, so a fold whose ends meet is not small. A non-finite
+    // box is not small.
+    let screen_span = |range: [f64; 2]| {
+        let (lo, hi) = screen_box(c, range, p, view);
+        let d = det::hypot(hi[0] - lo[0], hi[1] - lo[1]);
+        d.is_finite().then_some(d)
+    };
+    let tiny = |range: [f64; 2]| screen_span(range).is_some_and(|d| d <= tol);
+    if !pieces.is_empty() && !pieces.iter().all(|piece| tiny(piece.t)) {
+        let mut merged: Vec<Piece> = Vec::new();
+        let mut pending: Option<f64> = None;
+        let mut rest = pieces.into_iter().peekable();
+        while let Some(mut piece) = rest.next() {
+            if let Some(t0) = pending.take() {
+                piece.t[0] = t0.min(piece.t[0]);
+            }
+            if !tiny(piece.t) {
+                merged.push(piece);
+                continue;
+            }
+            let mut run = Vec::new();
+            run.push(piece);
+            while rest.peek().is_some_and(|next| tiny(next.t)) {
+                if let Some(next) = rest.next() {
+                    run.push(next);
+                }
+            }
+            let (Some(first), Some(last)) = (run.first(), run.last()) else {
+                continue;
+            };
+            let span = [first.t[0], last.t[1]];
+            let vis = first.visibility;
+            let one_vis = run.iter().all(|item| item.visibility == vis);
+            if !tiny(span) {
+                merged.extend(run);
+                continue;
+            }
+            if one_vis && merged.last().is_some_and(|prev| prev.visibility == vis) {
+                if let Some(prev) = merged.last_mut() {
+                    prev.t[0] = prev.t[0].min(span[0]);
+                    prev.t[1] = prev.t[1].max(span[1]);
+                }
+            } else if one_vis && rest.peek().is_some_and(|next| next.visibility == vis) {
+                pending = Some(span[0]);
+            } else if let Some(prev) = merged.last_mut() {
+                // Left out: the neighbour before it runs on over it, so the pieces still meet end
+                // to end, with at most the run's own box (inside the tolerance) painted by it.
+                prev.t[1] = prev.t[1].max(span[1]);
+            } else {
+                pending = Some(span[0]);
+            }
+        }
+        pieces = merged;
+    }
     for piece in &mut pieces {
         let mut pts = vec![view.screen(p.apply(c.at(piece.t[0])))];
         pts.extend(
@@ -1863,7 +1960,7 @@ fn screen_box(c: &C3, r: [f64; 2], p: &Placement, view: &View) -> ([f64; 2], [f6
                 };
                 // The peaks at base + k pi from the first one past the part's start, wherever
                 // its angles are counted from.
-                let (base, pi) = (vk.atan2(uk), std::f64::consts::PI);
+                let (base, pi) = (det::atan2(vk, uk), std::f64::consts::PI);
                 let first = ((r[0] - base) / pi).ceil();
                 for k in 0..8 {
                     let t = base + (first + k as f64) * pi;
@@ -2008,7 +2105,7 @@ fn depth_bound(c: &C3, r: [f64; 2], p: &Placement, d: Vec3) -> f64 {
             o, x, y, r: rad, ..
         } => {
             let dl = p.local_dir(d);
-            depth(*o) + (rad[0] * x.dot(dl)).hypot(rad[1] * y.dot(dl))
+            depth(*o) + det::hypot(rad[0] * x.dot(dl), rad[1] * y.dot(dl))
         }
         C3::Spline {
             degree,
@@ -2068,7 +2165,7 @@ fn box_gap(a: [f64; 2], b: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> f64 {
     let to_box = |p: [f64; 2]| {
         let dx = (lo[0] - p[0]).max(p[0] - hi[0]).max(0.);
         let dy = (lo[1] - p[1]).max(p[1] - hi[1]).max(0.);
-        dx.hypot(dy)
+        det::hypot(dx, dy)
     };
     let corner_gap = corners
         .iter()
@@ -2151,6 +2248,32 @@ fn shift_seg(g: Seg2, d: [f64; 2]) -> Seg2 {
     }
 }
 
+/// `accuracy` of a curve drawn on a surface that may lie `bound` from what its face is, widened
+/// by `bound`: each point drawn is the image of a point of that surface, and the face's point at
+/// the same parameters is within `bound` of it, so the curve lies within its deviation plus
+/// `bound` of the face's own image. For an outline that bounds how far the line lies from the
+/// face's image, not from the face's own outline, which a bound on positions alone does not
+/// place. An exact curve on such a surface is bounded by `bound`; nothing changes where `bound`
+/// is 0.
+fn widened(accuracy: CurveAccuracy, bound: f64) -> CurveAccuracy {
+    if !(bound > 0.) {
+        return accuracy;
+    }
+    match accuracy {
+        CurveAccuracy::Analytic => CurveAccuracy::Bounded {
+            max_deviation_mm: bound,
+        },
+        CurveAccuracy::Bounded { max_deviation_mm } => CurveAccuracy::Bounded {
+            max_deviation_mm: max_deviation_mm + bound,
+        },
+        CurveAccuracy::Sampled {
+            max_sample_deviation_mm,
+        } => CurveAccuracy::Sampled {
+            max_sample_deviation_mm: max_sample_deviation_mm + bound,
+        },
+    }
+}
+
 /// A piece's screen geometry: a line for a straight source, exact conic arcs for a circle or
 /// ellipse (an orthographic projection is affine, so it maps them to ellipses exactly), chords
 /// between its exact points otherwise.
@@ -2208,7 +2331,7 @@ fn piece_geometry(
                     return x;
                 }
                 let w = c.at(x) - o;
-                w.dot(v).atan2(w.dot(u))
+                det::atan2(w.dot(v), w.dot(u))
             };
             // The angle turned from the piece's start to its end: the way it turns, certified
             // all along it (C3::turn_sign; a piece that turns back, or one that cannot be
@@ -2242,7 +2365,7 @@ fn piece_geometry(
             let pieces = ((a1 - a0).abs() / std::f64::consts::FRAC_PI_2)
                 .ceil()
                 .max(1.) as usize;
-            let at = |a: f64| o + u * a.cos() + v * a.sin();
+            let at = |a: f64| o + u * det::cos(a) + v * det::sin(a);
             let mut out = Vec::new();
             for k in 0..pieces {
                 let (b0, b1) = (
@@ -2250,13 +2373,13 @@ fn piece_geometry(
                     a0 + (a1 - a0) * (k + 1) as f64 / pieces as f64,
                 );
                 let (m, h) = (0.5 * (b0 + b1), 0.5 * (b1 - b0));
-                let w = h.cos();
+                let w = det::cos(h);
                 if w <= 1e-12 {
                     return chords();
                 }
                 out.push(Seg2::Conic {
                     a: s(at(b0)),
-                    apex: s(o + (u * m.cos() + v * m.sin()) / w),
+                    apex: s(o + (u * det::cos(m) + v * det::sin(m)) / w),
                     b: s(at(b1)),
                     w,
                 });
@@ -2376,7 +2499,7 @@ fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<usize, HlrError> {
     // coincident run starts or ends, one side differs and the meeting is kept.
     // The end (0 or 1) of a segment that fraction `f` along it lies at, to rounding.
     let end_at = |s: &Seg, f: f64| {
-        let len = (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]);
+        let len = det::hypot(s.b[0] - s.a[0], s.b[1] - s.a[1]);
         if f * len <= tol {
             Some(0.)
         } else if (1. - f) * len <= tol {
@@ -2753,7 +2876,7 @@ fn cover(lines: &mut [Line], tol: f64, step: f64, ctx: &Ctx) -> Result<(), HlrEr
                         return Err(HlrError::Cancelled);
                     }
                 }
-                let k = ((a[0] - b[0]).hypot(a[1] - b[1]) / step)
+                let k = (det::hypot(a[0] - b[0], a[1] - b[1]) / step)
                     .ceil()
                     .clamp(1., 1e6) as usize;
                 covered = covered
@@ -2804,7 +2927,7 @@ fn point_segment(q: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     } else {
         0.
     };
-    (a[0] + t * ex - q[0]).hypot(a[1] + t * ey - q[1])
+    det::hypot(a[0] + t * ex - q[0], a[1] + t * ey - q[1])
 }
 
 /// Smallest distance between two screen segments that do not cross.
@@ -2945,6 +3068,91 @@ fn classify_point(
     state
 }
 
+/// Placed bodies' screen boxes on a uniform grid, so each visibility ray tests only the placements
+/// whose screen box reaches it (plus any large placement spanning many cells).
+struct PlacementIndex {
+    lo: [f64; 2],
+    hi: [f64; 2],
+    cell: [f64; 2],
+    n: usize,
+    buckets: Vec<Vec<usize>>,
+    large: Vec<usize>,
+}
+
+impl PlacementIndex {
+    /// Builds a screen-space grid when there are enough placements to beat a linear scan.
+    fn new(boxes: &[([f64; 2], [f64; 2], f64)], pad: f64) -> Option<PlacementIndex> {
+        if boxes.len() <= 16 {
+            return None;
+        }
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for (slo, shi, _) in boxes {
+            lo = [lo[0].min(slo[0]), lo[1].min(slo[1])];
+            hi = [hi[0].max(shi[0]), hi[1].max(shi[1])];
+        }
+        if !(lo[0].is_finite() && lo[1].is_finite() && hi[0].is_finite() && hi[1].is_finite()) {
+            return None;
+        }
+        let n = ((boxes.len() as f64).sqrt().ceil() as usize).clamp(1, 256);
+        let cell = [
+            ((hi[0] - lo[0]) / n as f64).max(1e-12),
+            ((hi[1] - lo[1]) / n as f64).max(1e-12),
+        ];
+        let mut index = PlacementIndex {
+            lo,
+            hi,
+            cell,
+            n,
+            buckets: vec![Vec::new(); n * n],
+            large: Vec::new(),
+        };
+        // Twice the ray's AABB pad guards against cell-boundary rounding; each candidate is still
+        // checked against its exact box.
+        let grow = 2. * pad;
+        let mut entries = 0usize;
+        for (qi, (slo, shi, _)) in boxes.iter().enumerate() {
+            let a = index.cell_of([slo[0] - grow, slo[1] - grow]);
+            let b = index.cell_of([shi[0] + grow, shi[1] + grow]);
+            let span =
+                (b[0].saturating_sub(a[0]) + 1).saturating_mul(b[1].saturating_sub(a[1]) + 1);
+            if span > 64 || entries.saturating_add(span) > 2_000_000 {
+                index.large.push(qi);
+                continue;
+            }
+            entries = entries.saturating_add(span);
+            for y in a[1]..=b[1] {
+                for x in a[0]..=b[0] {
+                    if let Some(bucket) = index.buckets.get_mut(y * n + x) {
+                        bucket.push(qi);
+                    }
+                }
+            }
+        }
+        Some(index)
+    }
+
+    fn cell_of(&self, p: [f64; 2]) -> [usize; 2] {
+        let f = |k: usize| {
+            vec::clamp_to(
+                ((vec::at(p, k) - vec::at(self.lo, k)) / vec::at(self.cell, k)).floor(),
+                0.,
+                (self.n - 1) as f64,
+            ) as usize
+        };
+        [f(0), f(1)]
+    }
+
+    /// Candidate placement indices whose screen box may contain `screen` (each at most once).
+    fn candidates(&self, screen: [f64; 2]) -> (&[usize], &[usize]) {
+        let c = self.cell_of(screen);
+        let bucket: &[usize] = self
+            .buckets
+            .get(c[1] * self.n + c[0])
+            .map_or(&[], Vec::as_slice);
+        (bucket, self.large.as_slice())
+    }
+}
+
 /// [`classify_point`], counting the surface ray tests in `tests`.
 fn classify_point_counted(
     ctx: &Ctx,
@@ -2959,62 +3167,130 @@ fn classify_point_counted(
     let toward = -ctx.view.d;
     let mut uncertain = false;
     let mut hits: Vec<Hit> = Vec::new();
-    for (qi, q) in ctx.scene.iter().enumerate() {
-        let Some((slo, shi, dmin)) = ctx.boxes.get(qi) else {
-            continue;
-        };
-        let pad = ctx.eps_other;
-        if screen[0] < slo[0] - pad
-            || screen[0] > shi[0] + pad
-            || screen[1] < slo[1] - pad
-            || screen[1] > shi[1] + pad
-            || *dmin > depth
-        {
-            continue;
-        }
-        let Some(def) = ctx.defs.get(q.body) else {
-            continue;
-        };
-        let (p0, dl) = (q.local(world), q.local_dir(toward));
-        for (fi, f) in def.faces.iter().enumerate() {
-            let is_own = qi == placement && own.contains(&fi);
-            let Some([l0, l1]) = slab(p0, dl, f.lo, f.hi) else {
-                continue;
+    let hidden = {
+        let mut check = |qi: usize| -> bool {
+            let Some(q) = ctx.scene.get(qi) else {
+                return false;
             };
-            let eps = if is_own { own_eps } else { ctx.eps_other };
-            let range = [l0.max(eps), l1];
-            if !(range[1] >= range[0]) {
-                continue;
+            let Some((slo, shi, dmin)) = ctx.boxes.get(qi) else {
+                return false;
+            };
+            let pad = ctx.eps_other;
+            if screen[0] < slo[0] - pad
+                || screen[0] > shi[0] + pad
+                || screen[1] < slo[1] - pad
+                || screen[1] > shi[1] + pad
+                || *dmin > depth
+            {
+                return false;
             }
-            *tests += 1;
-            hits.clear();
-            f.surface.ray_as(&f.analytic, p0, dl, range, &mut hits);
-            for h in &hits {
-                let p = f.surface.point(h.uv);
-                let tol = 2. * f.trim.chord_error + 1e-7 * (f.hi - f.lo).len();
-                // A hit on the boundary is uncertain on either side of it, so the parity test is
-                // left out there: its cost grows with the boundary around the hit, all of a
-                // circle when bodies in line along the view meet each other on their circles.
-                if f.trim.near(p, tol) {
-                    uncertain = true;
+            let Some(def) = ctx.defs.get(q.body) else {
+                return false;
+            };
+            let (p0, dl) = (q.local(world), q.local_dir(toward));
+            for (fi, f) in def.faces.iter().enumerate() {
+                let is_own = qi == placement && own.contains(&fi);
+                let Some([l0, l1]) = slab(p0, dl, f.lo, f.hi) else {
+                    continue;
+                };
+                let eps = if is_own { own_eps } else { ctx.eps_other };
+                let range = [l0.max(eps), l1];
+                if !(range[1] >= range[0]) {
                     continue;
                 }
-                match f.trim.contains(h.uv) {
-                    None => uncertain = true,
-                    Some(inside) => {
-                        // An unsupported freeform face never hides anything for certain.
-                        let unsure = f.freeform && !ctx.freeform;
-                        if inside && (unsure || h.grazing || (!is_own && h.lam < ctx.eps_own)) {
+                *tests += 1;
+                hits.clear();
+                f.surface.ray_as(&f.analytic, p0, dl, range, &mut hits);
+                // A face drawn from a surface within ε of what it is crosses the ray within
+                // ε / |n · d| of a hit on that surface, to first order; `None` where there is no
+                // normal to cross along, and nothing is known of the face.
+                let margin_of = |h: &Hit| -> Option<f64> {
+                    if !(f.bound > 0.) {
+                        return Some(0.);
+                    }
+                    let c = f.surface.normal(h.uv)?.dot(dl).abs();
+                    (c > 0.).then(|| f.bound / c)
+                };
+                // The ray's point at `lam`, its signed distance from the surface along the normal
+                // at the surface's point nearest it from `h`; `None` where there is no normal.
+                let side = |lam: f64, h: &Hit| -> Option<f64> {
+                    let q = p0 + dl * lam;
+                    let uv = f.surface.inverse(q, Some(h.uv))?;
+                    Some((q - f.surface.point(uv)).dot(f.surface.normal(uv)?))
+                };
+                // Hits nearer the point than `start` are its own surface or rounding.
+                let start = if is_own { own_eps } else { ctx.eps_own };
+                for h in &hits {
+                    let p = f.surface.point(h.uv);
+                    // Closer than its margin to the face's boundary, or to `start`, the hit
+                    // decides nothing: the face itself may pass on either side of the point, or
+                    // miss the ray. A ray within ε of a face's surface that never crosses it is
+                    // not seen here.
+                    let Some(margin) = margin_of(h) else {
+                        uncertain = true;
+                        continue;
+                    };
+                    // The face, within ε of its surface, crosses the ray between two of its
+                    // points only where those lie more than ε from the surface on its two sides.
+                    // They are measured twice the margin before the hit (not before `start`) and
+                    // after it, whatever the surface's shape between: a ray that passes it less
+                    // than ε deep, between two crossings or near one where first order fails, has
+                    // a point within ε of it there, and the face may miss the ray.
+                    if margin > 0. {
+                        let before = side((h.lam - 2. * margin).max(start), h);
+                        let after = side(h.lam + 2. * margin, h);
+                        let crosses = before.zip(after).is_some_and(|(a, b)| {
+                            a.abs() > f.bound && b.abs() > f.bound && (a < 0.) != (b < 0.)
+                        });
+                        if !crosses {
                             uncertain = true;
-                        } else if inside {
-                            return Visibility::Hidden;
+                            continue;
+                        }
+                    }
+                    let tol = 2. * f.trim.chord_error + 1e-7 * (f.hi - f.lo).len() + margin;
+                    // A hit on the boundary is uncertain on either side of it, so the parity test
+                    // is left out there: its cost grows with the boundary around the hit, all of a
+                    // circle when bodies in line along the view meet each other on their circles.
+                    if f.trim.near(p, tol) {
+                        uncertain = true;
+                        continue;
+                    }
+                    match f.trim.contains(h.uv) {
+                        None => uncertain = true,
+                        Some(inside) => {
+                            // An unsupported freeform face never hides anything for certain.
+                            let unsure = f.freeform && !ctx.freeform;
+                            if inside && (unsure || h.grazing || h.lam < start + margin) {
+                                uncertain = true;
+                            } else if inside {
+                                return true;
+                            }
                         }
                     }
                 }
             }
+            false
+        };
+        match &ctx.placement_index {
+            Some(index) if screen[0].is_finite() && screen[1].is_finite() => {
+                let pad = ctx.eps_other;
+                if screen[0] >= index.lo[0] - pad
+                    && screen[0] <= index.hi[0] + pad
+                    && screen[1] >= index.lo[1] - pad
+                    && screen[1] <= index.hi[1] + pad
+                {
+                    let (bucket, large) = index.candidates(screen);
+                    bucket.iter().chain(large.iter()).any(|&qi| check(qi))
+                } else {
+                    false
+                }
+            }
+            _ => (0..ctx.scene.len()).any(check),
         }
-    }
-    if uncertain {
+    };
+    if hidden {
+        Visibility::Hidden
+    } else if uncertain {
         Visibility::Uncertain
     } else {
         Visibility::Visible

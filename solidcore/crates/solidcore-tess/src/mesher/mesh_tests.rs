@@ -17,6 +17,7 @@ use solidcore::Vec3;
 use crate::vec::VecExt as _;
 
 use super::{Lenient, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
+use solidcore::math::det;
 
 fn record(body: &solidcore_ops::Body) -> brep::Brep {
     body.to_record().expect("the body's record").0
@@ -29,7 +30,7 @@ fn sunk_ball() -> (brep::Brep, f64) {
     let plate = make_box([-30.0, -30.0, -10.0], [60.0, 60.0, 10.0]).expect("plate");
     let ball = make_sphere([0.0, 0.0, 19.9], 20.0).expect("ball");
     let joined = boolean(plate, ball, BooleanOp::Union).expect("join").expect("a body");
-    (record(&joined), (2.0 * 60f64.powi(2) + 49.9f64.powi(2)).sqrt())
+    (record(&joined), (2.0 * det::powi(60f64, 2) + det::powi(49.9f64, 2)).sqrt())
 }
 
 fn sub(a: P, b: P) -> [f64; 3] {
@@ -49,7 +50,7 @@ fn length(a: [f64; 3]) -> f64 {
 fn smallest_angle([a, b, c]: [P; 3]) -> f64 {
     let at = |o: P, x: P, y: P| {
         let (u, v) = (sub(x, o), sub(y, o));
-        length(cross(u, v)).atan2(dot(u, v)).to_degrees()
+        det::atan2(length(cross(u, v)), dot(u, v)).to_degrees()
     };
     at(a, b, c).min(at(b, c, a)).min(at(c, a, b))
 }
@@ -108,7 +109,7 @@ fn a_sphere_on_the_mesh_path_keeps_its_angle_at_its_poles() {
 #[test]
 fn a_torus_on_the_mesh_path_keeps_its_angle() {
     let b = record(&make_torus([0.0; 3], 20.0, 5.0).expect("torus"));
-    let _ = shaped_in_3d(&b, (50f64.powi(2) * 2.0 + 10f64.powi(2)).sqrt(), "torus");
+    let _ = shaped_in_3d(&b, (det::powi(50f64, 2) * 2.0 + det::powi(10f64, 2)).sqrt(), "torus");
 }
 
 /// A box with its top edges rounded: the fillets are strips a few sides wide, curved across
@@ -117,6 +118,27 @@ fn a_torus_on_the_mesh_path_keeps_its_angle() {
 fn rounded_edges_on_the_mesh_path_keep_their_angle() {
     let name = "box_with_filleted_top";
     let _ = shaped_in_3d(&crate::fixtures::fixture(name), crate::fixtures::size_of(name), name);
+}
+
+/// Shaping at the edge budget can keep a complete mesh with poor angles.
+/// Required trim crossings must still be resolved. Either refusal keeps both
+/// incident faces on the same unchanged boundary.
+#[test]
+fn an_edge_at_the_node_budget_keeps_its_existing_boundary() {
+    let b = record(&make_box([0.0; 3], [10.0; 3]).expect("box"));
+    let edge = b.edges.iter().position(|e| matches!(e.curve, brep::Curve::Line { .. })).unwrap();
+    let mut nodes = edges::sample_edge(&b, edge, &size::Rules::new(0.01, 20.0, None), 100.0).unwrap();
+    let [lo, hi] = b.edges[edge].interval;
+    let ts: Vec<_> = (1..edges::MAX_EDGE_NODES).map(|i| lo + (hi - lo) * i as f64 / edges::MAX_EDGE_NODES as f64).collect();
+    let (last, fill) = ts.split_last().unwrap();
+    assert!(edges::insert_at(&b, edge, &mut nodes, fill).unwrap());
+    let before = nodes.params.clone();
+    assert_eq!(before.len(), edges::MAX_EDGE_NODES);
+    assert!(edges::insert_at(&b, edge, &mut nodes, fill).unwrap(), "existing parameters cost no nodes");
+    assert!(!edges::insert_at(&b, edge, &mut nodes, &[*last]).unwrap());
+    assert_eq!(nodes.params, before);
+    assert!(edges::insert_crossings(&b, edge, &mut nodes, &[*last]).is_err());
+    assert_eq!(nodes.params, before);
 }
 
 /// Two faces of one edge split the same side in a round: each gives its fraction in its own
@@ -211,10 +233,10 @@ fn a_ring_bounded_by_a_slit_loop_follows_its_boundary_on_the_mesh_path() {
     // the outer circle cuts off it, plus the segment each chord of the inner circle cuts off the
     // hole (r² (θ − sin θ) / 2 for a chord c of a circle of radius r, θ = 2 asin(c / 2r)).
     let segment = |r: f64, c: f64| {
-        let theta = 2.0 * (c / (2.0 * r)).min(1.0).asin();
-        0.5 * r * r * (theta - theta.sin())
+        let theta = 2.0 * det::asin((c / (2.0 * r)).min(1.0));
+        0.5 * r * r * (theta - det::sin(theta))
     };
-    let annulus = std::f64::consts::PI * (15.0f64.powi(2) - 10.0f64.powi(2));
+    let annulus = std::f64::consts::PI * (det::powi(15.0f64, 2) - det::powi(10.0f64, 2));
     let (mut bounded, mut slit) = (annulus, 0.0);
     for (&(i, j), &uses) in &sides {
         let c = length(sub(m.positions[i as usize], m.positions[j as usize]));
@@ -364,7 +386,7 @@ fn chords_moved_by_the_shaping_rounds_are_untangled_on_the_mesh_path() {
 #[test]
 fn a_box_on_the_mesh_path_keeps_its_angle_and_its_side() {
     let b = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
-    let size = (20f64.powi(2) + 10f64.powi(2) + 5f64.powi(2)).sqrt();
+    let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
     let spec = MeshSpec { chord: 0.01, size: Some(2.0), min_angle: 25.0 };
     let (plan, stats) = meshed(&b, &spec, size, None);
     assert!(stats.over_tolerance.is_empty(), "{:?}", stats.over_tolerance);
@@ -439,7 +461,7 @@ fn a_sliver_narrower_than_its_pole_reach_meshes_on_the_mesh_path() {
 #[test]
 fn a_cylinder_wall_on_the_mesh_path_is_shaped() {
     let b = record(&make_cylinder([0.0; 3], 10.0, 20.0).expect("cylinder"));
-    let size = (20f64.powi(2) * 2.0 + 20f64.powi(2)).sqrt();
+    let size = (det::powi(20f64, 2) * 2.0 + det::powi(20f64, 2)).sqrt();
     let spec = MeshSpec { chord: 0.01, size: Some(2.0), min_angle: 25.0 };
     let (plan, stats) = meshed(&b, &spec, size, None);
     let (m, refused) = plan.evaluate();
@@ -452,6 +474,34 @@ fn a_cylinder_wall_on_the_mesh_path_is_shaped() {
     assert_nothing_folds(&m, "cylinder");
     let (w, _) = plan.welded().unwrap();
     assert_closed(&w, "cylinder");
+}
+
+/// The axial span is shorter than the imported vertex tolerance. Both circular
+/// rims are real boundaries and the cylinder has finite volume.
+#[test]
+fn a_short_cylinder_keeps_both_rims_when_its_vertices_have_a_larger_tolerance() {
+    let height = 0.00044;
+    let mut body = record(&make_cylinder([0.0; 3], 0.65, height).expect("cylinder"));
+    for vertex in &mut body.vertices {
+        vertex.tolerance = 0.0018;
+    }
+    let wall = body.faces.iter().position(|f| matches!(f.surface, brep::Surface::Cylinder { .. })).expect("cylinder wall");
+    let middle = body.faces[wall].domain.map(|[lo, hi]| lo.midpoint(hi));
+    let prepared = super::prepare(&body, 0.01, None, Purpose::Display, &[]).expect("cylinder boundaries");
+    // The cylinder's NURBS runs from one rim to the other along v, even within the boundary's pole tolerance.
+    assert!(!prepared.evals[wall].pole(middle, 1, prepared.boundaries[wall].reach), "the axial generator has two distinct ends");
+    let (plan, _) = meshed(&body, &MeshSpec::chord(0.01), 2.0, None);
+    let (mesh, refused) = plan.welded().expect("welded cylinder");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(!mesh.triangles.is_empty(), "a solid cylinder needs triangles");
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &i in mesh.triangles.iter().flatten() {
+        let z = mesh.positions[i as usize].z;
+        lo = lo.min(z);
+        hi = hi.max(z);
+    }
+    assert!(lo.abs() < height * 1e-9 && (hi - height).abs() < height * 1e-9, "triangle heights {lo}..{hi}, expected 0..{height}");
+    assert_closed(&mesh, "short cylinder");
 }
 
 /// The kernel rig's `booleans/2928-join-cap-touching-lips-with-offset-walls`, its body `Base` as
@@ -521,7 +571,7 @@ fn a_sliver_narrower_than_the_chord_is_not_split_without_end_on_the_mesh_path() 
 #[test]
 fn a_size_function_gives_shorter_sides_where_it_asks() {
     let b = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
-    let size = (20f64.powi(2) + 10f64.powi(2) + 5f64.powi(2)).sqrt();
+    let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
     let spec = MeshSpec { chord: 0.01, size: Some(2.0), min_angle: 25.0 };
     let centre = P::new(10.0, 5.0, 5.0);
     let near = |p: P, r: f64| length(sub(p, centre)) < r;
@@ -566,7 +616,7 @@ fn the_mesh_path_gives_one_plan_on_any_number_of_threads() {
         plate = boolean(plate, hole, BooleanOp::Subtract).expect("cut").expect("a body");
     }
     let b = record(&plate);
-    let size = (2.0 * 40f64.powi(2) + 10f64.powi(2)).sqrt();
+    let size = (2.0 * det::powi(40f64, 2) + det::powi(10f64, 2)).sqrt();
     let spec = MeshSpec { chord: 0.02, size: Some(3.0), min_angle: 25.0 };
     let on = |threads: usize| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(8 << 20).build().expect("a pool");

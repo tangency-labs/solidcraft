@@ -1655,6 +1655,19 @@ fn rust_output(input: &Inputs) -> RResult<Output> {
         .as_ref()
         .map(|fixture| build(&mut kernel, fixture, input.tolerance, NAMESPACE_FOREIGN))
         .transpose()?;
+    // (a probe's input, for the result's soundness: capture off, nothing). Named only where
+    // the call promises a finished solid of a solid: a shell, or a merged and stitched
+    // offset of the whole body (no shell faces kept); a member call left unmerged, unstitched
+    // or keeping shell faces hands back pieces, not a solid (#13685)
+    let promises_solid = match input.operation {
+        Operation::StaticShell | Operation::ApiShell => true,
+        _ => {
+            input.config.merge_results
+                && !input.config.skip_stitch_merge
+                && input.faces.is_empty()
+        }
+    };
+    crate::soundness::input(source.as_ref().filter(|_| promises_solid));
     let mut records = solidcore::topology::topology::NotifyRecords::new();
     let mut attributes = AttributeStore::default();
     if let Some(brep) = source.as_mut() {
@@ -1788,6 +1801,10 @@ fn rust_output(input: &Inputs) -> RResult<Output> {
         .and_then(OffsetExecutive::offset_brep)
         .map(rust_result_projection)
         .transpose()?;
+    // (a probe's copies of the bodies the projections read: capture off, none)
+    if let Some(b) = exec.as_ref().and_then(OffsetExecutive::offset_brep) {
+        crate::dump::body(&kernel, "executive_offset", b);
+    }
     // A consumed source that comes back as the result (a Difference assigns its
     // result to the inset's primary operand, the original) keeps the source's
     // identity: native lifetime/origin 2 (`result == source`). Any other result is
@@ -2070,6 +2087,7 @@ fn generated(rng: &mut Rng) -> Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore::math::det;
 
     /// tangency-labs/solidcraft#18634: the `review_box_translated_*_null` rows' 1e-3 box
     /// at (1e6, 1e6, 1e6) was refused by its constructor (status 1001), as main's
@@ -3240,10 +3258,10 @@ mod tests {
     /// `(n + 64) eps` of the upper total.
     fn half_pipe_angular_integral(arc: f64) -> (f64, f64) {
         use std::f64::consts::PI;
-        let w = |y: f64| PI - 2.0 * (y / HALF_PIPE_R).asin();
+        let w = |y: f64| PI - 2.0 * det::asin(y / HALF_PIPE_R);
         let f = |z: f64| w(1.0 + arc - (arc * arc - z * z).sqrt());
         // as `arc_end` in the generator
-        let ze = arc * 45.0_f64.to_radians().sin();
+        let ze = arc * det::sin(45.0_f64.to_radians());
         let n: u32 = 1 << 20;
         let z = |i: u32| {
             if i == n {
