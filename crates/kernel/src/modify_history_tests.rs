@@ -327,6 +327,7 @@ fn offset_moves_a_face() {
     // Into the body by its whole height: nothing is left behind the face.
     let e = crate::offset_faces(&b, &[top], -20.0).unwrap_err();
     assert!(e.to_string().contains("no room"), "{e}");
+    assert!(e.to_string().contains("the face moves in too far"), "{e}");
 }
 
 #[test]

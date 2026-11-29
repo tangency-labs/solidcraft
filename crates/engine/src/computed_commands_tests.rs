@@ -467,6 +467,64 @@ fn cancelling_after_a_parameter_was_added_keeps_the_parameter() {
     assert_editor_volume(&mut session, 6024.0);
 }
 
+/// #9223: a redo step holds the parameters the design had when the step was taken, which a later
+/// undo can take away again. The editor's Cancel rewrites the step with the design's own state,
+/// so a later Redo restores the design and not the editor's temporary rollback.
+#[test]
+fn a_redo_after_an_undone_parameter_restores_the_designs_own_state() {
+    let (mut session, source, original, _commands) = extrusion_editor();
+    session.execute("parameters.add", &json!({"name": "len", "expression": "20 mm"})).unwrap();
+    session.execute("parameters.add", &json!({"name": "width", "expression": "5 mm"})).unwrap();
+    // Undoing the second parameter takes it away: the redo step holds both of them.
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!session.doc.params.iter().any(|param| param.name == "width"), "undoing the parameter takes it away");
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    assert_editor_volume(&mut session, 6024.0);
+    // The redo brings the parameter back, and the design with it: the design's own timeline, not
+    // the editor's temporary rollback.
+    session.execute("edit.redo", &json!({})).unwrap();
+    assert!(session.doc.params.iter().any(|param| param.name == "width"), "the redo brings the parameter back");
+    assert_editor_volume(&mut session, 6024.0);
+}
+
+/// A design with three features, a feature editor open at the middle of them: the user rolled the
+/// marker back and forward again before the editor opened, and each of those rolls is an undoable
+/// step of its own.
+fn rolled_editor() -> (Session, Session, Session) {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
+    session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+    session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+    // The user's own rolls: each one saves the design it started from as an undo step.
+    session.execute("timeline.roll_to", &json!({"position":2})).unwrap();
+    session.execute("timeline.roll_to", &json!({})).unwrap();
+    let original = session.scratch();
+    // The editor opens at the middle, the way the window opens it: the temporary rollback does
+    // not create an undo step.
+    let undo = std::mem::take(&mut session.undo);
+    session.execute("timeline.roll_to", &json!({"position":2})).unwrap();
+    session.undo = undo;
+    let source = session.scratch();
+    (session, source, original)
+}
+
+/// #9223: a step the user made before the editor opened is the user's own. The editor's Cancel
+/// rewrites only the steps the editor session recorded, so undoing returns to the position the
+/// user rolled to, and not to the end of the design.
+#[test]
+fn a_users_own_rollback_step_survives_an_editors_cancel() {
+    let (mut session, source, original) = rolled_editor();
+    // A parameter added while the editor is open is not part of the edit being cancelled.
+    session.execute("parameters.add", &json!({"name": "len", "expression": "20 mm"})).unwrap();
+    session.restore_editor(&source, original).unwrap_or_else(|error| panic!("the editor refused the cancel: {error}"));
+    // Undoing the parameter takes it away.
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!session.doc.params.iter().any(|param| param.name == "len"), "undoing the parameter takes it away");
+    // Undoing again returns to the step the user made: the design rolled back to the middle.
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.doc.marker, Some(2), "undoing returns to the position the user rolled to");
+}
+
 /// #9223: the parameters the design gained while the feature editor was open are not part of
 /// the editor's edit: the history keeps them, so undoing a visibility change made while the
 /// editor was open does not take the parameter away.
