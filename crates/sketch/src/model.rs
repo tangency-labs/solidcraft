@@ -2535,6 +2535,20 @@ impl Sketch {
         Ok(())
     }
 
+    /// Discard damaged tangent data on load while keeping points and remapping constraints.
+    pub fn discard_spline_handles_on_load(&mut self, id: &str) {
+        let removed: Vec<_> =
+            self.curves.iter().enumerate().filter(|(_, curve)| curve.spline_handle_of.as_deref() == Some(id)).map(|(index, _)| index).collect();
+        self.drop_curves(&removed);
+        for curve in &mut self.curves {
+            if curve.id == id
+                && let CurveKind::Spline { handles, .. } = &mut curve.kind
+            {
+                handles.clear();
+            }
+        }
+    }
+
     /// Refuse malformed persisted spline guides before they reach sketch evaluation.
     pub fn validate_spline_handles(&self) -> Result<()> {
         let mut work = 0usize;

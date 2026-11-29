@@ -2304,7 +2304,7 @@ fn opened_design(
             not_understood: file.not_understood.clone(),
             notice: file.notice(),
         }),
-        warnings: opened_warnings(s.doc.newer_file.as_ref().map(|file| file.warnings()), linked),
+        warnings: opened_warnings(s.doc.newer_file.as_ref().map(|file| file.warnings()), s.doc.load_warnings.iter().cloned().chain(linked).collect()),
         signature: s.provenance.as_ref().map(signature_report),
         param_warnings: Vec::new(),
     }))

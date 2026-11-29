@@ -633,6 +633,63 @@ pub(crate) fn check_raw(v: &Value, version: u32) -> Result<Vec<(usize, usize)>> 
     validate_wires(v, version)
 }
 
+/// Restore display guides without changing tangent points. A failed candidate loses only
+/// its tangent data; the normal validators still check the remaining sketch strictly.
+fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> Vec<String> {
+    use solidcraft_sketch::CurveKind;
+    let splines: Vec<_> = sketch
+        .curves
+        .iter()
+        .filter_map(|curve| {
+            if let CurveKind::Spline { pts, handles, .. } = &curve.kind { Some((curve.id.clone(), pts.clone(), handles.clone())) } else { None }
+        })
+        .collect();
+    let mut notes = Vec::new();
+    for (id, pts, handles) in splines {
+        if handles.is_empty() && !sketch.curves.iter().any(|curve| curve.spline_handle_of.as_deref() == Some(&id)) {
+            continue;
+        }
+        // Isolate this spline so an unrelated broken spline cannot invalidate its repair.
+        let mut candidate = sketch.clone();
+        candidate.curves.retain(|curve| curve.id == id || curve.spline_handle_of.as_deref() == Some(&id));
+        let mut missing = Vec::new();
+        for (&a, &b) in pts.iter().zip(&handles) {
+            if !candidate.curves.iter().any(|curve| {
+                curve.spline_handle_of.as_deref() == Some(&id)
+                    && matches!(curve.kind, CurveKind::Line { a: x, b: y } if (x == a && y == b) || (x == b && y == a))
+            }) {
+                missing.push((a, b));
+            }
+        }
+        let mut added = Vec::new();
+        let repair = (|| -> std::result::Result<(), solidcraft_sketch::SketchError> {
+            for &(a, b) in &missing {
+                // Allocate against the entire sketch, including other curves and constraints.
+                let fresh = sketch.fresh("h")?;
+                let index = candidate.add_line_pts(a, b, Some(&fresh))?;
+                if let Some(line) = candidate.curves.get_mut(index) {
+                    line.construction = true;
+                    line.spline_handle_of = Some(id.clone());
+                    added.push(line.clone());
+                }
+            }
+            candidate.validate_spline_handles()
+        })();
+        if repair.is_ok() && sketch.curves.len().saturating_add(added.len()) <= solidcraft_sketch::CEILING_CURVES {
+            if !added.is_empty() {
+                let count = added.len();
+                sketch.curves.extend(added);
+                let noun = if count == 1 { "line; it was" } else { "lines; they were" };
+                notes.push(format!("spline {id} was missing {count} tangent {noun} restored"));
+            }
+        } else {
+            sketch.discard_spline_handles_on_load(&id);
+            notes.push(format!("spline {id} had invalid tangent handles; its handles and tangent lines were removed, leaving a fit-point spline"));
+        }
+    }
+    notes
+}
+
 /// Bound top-level record lists before format upgrades run, so crafted older designs with
 /// oversized feature, parameter, component, occurrence or folder lists fail in O(1).
 fn validate_top_level_counts(value: &Value) -> Result<()> {
@@ -799,6 +856,13 @@ pub(crate) fn decode(
             && sketch.validate_wires().is_ok()
         {
             sketch.prune_wire_constraints();
+        }
+    }
+    for feature in &mut d.features {
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            for note in repair_spline_handles(sketch) {
+                d.load_warnings.push(format!("{}: {note}", feature.name));
+            }
         }
     }
     for feature in &d.features {
@@ -1498,6 +1562,80 @@ fn normalise(d: &mut Document, unit_words: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use solidcraft_geom::prelude::*;
+
+    fn tangent_line_fixture() -> (Document, solidcraft_sketch::Sketch) {
+        use solidcraft_sketch::{CurveKind, Sketch};
+        let mut sketch = Sketch::new();
+        // Keep the issue's point ordering and line orientation, using synthetic coordinates.
+        for n in 1..=15 {
+            sketch.add_point(Vec2::new(n as f64, (n * n) as f64), None).unwrap();
+        }
+        sketch
+            .add_curve(
+                CurveKind::Spline {
+                    pts: vec![9, 8, 3, 4, 5, 6],
+                    handles: vec![10, 11, 15, 12, 13, 14],
+                    degree: 3,
+                    control: false,
+                    periodic: false,
+                    nurbs: None,
+                },
+                Some("s1"),
+            )
+            .unwrap();
+        for (n, a, b) in [(1, 9, 10), (2, 8, 11), (3, 3, 15), (4, 4, 12), (5, 5, 13), (6, 14, 6)] {
+            let line = sketch.add_line_pts(a, b, Some(&format!("h{n}"))).unwrap();
+            sketch.curves[line].construction = true;
+            sketch.curves[line].spline_handle_of = Some("s1".into());
+        }
+        let mut doc = Document::new("Tangent repair");
+        doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: sketch.clone() }, Some("Sketch3"))
+            .unwrap();
+        (doc, sketch)
+    }
+
+    #[test]
+    fn loading_restores_a_missing_spline_tangent_line_without_changing_the_curve() {
+        use solidcraft_sketch::CurveKind;
+        let (doc, expected) = tangent_line_fixture();
+        let mut json = serde_json::to_value(doc).unwrap();
+        json["features"][0]["sketch"]["curves"].as_array_mut().unwrap().retain(|c| c["id"] != "h3");
+        let loaded = read(&json.to_string()).unwrap();
+        assert_eq!(loaded.load_warnings, ["Sketch3: spline s1 was missing 1 tangent line; it was restored"]);
+        let crate::FeatureKind::Sketch { sketch, .. } = &loaded.features[0].kind else { panic!("sketch") };
+        sketch.validate_spline_handles().unwrap();
+        assert!(
+            sketch
+                .curves
+                .iter()
+                .any(|c| c.construction && c.spline_handle_of.as_deref() == Some("s1") && matches!(c.kind, CurveKind::Line { a: 3, b: 15 }))
+        );
+        let sample = |sketch: &solidcraft_sketch::Sketch, t| {
+            let CurveKind::Spline { pts, handles, .. } = &sketch.curves[0].kind else { panic!("spline") };
+            let pts: Vec<_> = pts.iter().map(|p| sketch.point(*p).unwrap()).collect();
+            let handles: Vec<_> = handles.iter().map(|p| sketch.point(*p).unwrap()).collect();
+            solidcraft_sketch::spline_point_with_handles(&pts, &handles, false, t)
+        };
+        for n in 0..=100 {
+            assert_eq!(sample(sketch, n as f64 / 100.0), sample(&expected, n as f64 / 100.0));
+        }
+        assert!(read(&serde_json::to_string(&loaded).unwrap()).unwrap().load_warnings.is_empty());
+    }
+
+    #[test]
+    fn loading_discards_unrepairable_spline_handles() {
+        let (doc, _) = tangent_line_fixture();
+        for handles in [vec![10, 11, 99, 12, 13, 14], vec![10, 11, 10, 12, 13, 14], vec![10, 11]] {
+            let mut json = serde_json::to_value(&doc).unwrap();
+            json["features"][0]["sketch"]["curves"][0]["handles"] = serde_json::json!(handles);
+            let loaded = read(&json.to_string()).unwrap();
+            assert!(loaded.load_warnings[0].starts_with("Sketch3: spline s1 had invalid tangent handles"));
+            let crate::FeatureKind::Sketch { sketch, .. } = &loaded.features[0].kind else { panic!("sketch") };
+            sketch.validate_spline_handles().unwrap();
+            assert!(matches!(&sketch.curves[0].kind, solidcraft_sketch::CurveKind::Spline { handles, .. } if handles.is_empty()));
+            assert!(sketch.curves.iter().all(|c| c.spline_handle_of.is_none()));
+        }
+    }
 
     #[test]
     fn captured_sketch_reference_placements_reject_damaged_metadata() {
