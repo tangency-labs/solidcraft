@@ -2232,13 +2232,13 @@ fn a_double_click_after_a_slow_click_edits_instead_of_renaming() {
     assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(id, _)| id == feature)), "the second double-click edits too");
 }
 
-/// #16677: a component's row carries the colour the component was given, and with Component
+/// #16677: a component's row is marked with the colour the component was given, and with Component
 /// Colors on every component's row carries the colour the 3D view tints its bodies with.
 #[test]
 fn component_rows_carry_the_identification_colour() {
     let (mut h, component, _) = crate::test_support::component_box();
     h.settle();
-    let swatch = |h: &Harness| component_swatch(&h.app, component);
+    let bar = |h: &Harness| component_colour_bar(&h.app, component);
     // Automatic Component Color, the way back from a colour of its own, waits until there is one.
     let automatic_offered = |h: &Harness| {
         crate::context_menu::items(&h.app, &Target::Component { id: component })
@@ -2248,28 +2248,28 @@ fn component_rows_carry_the_identification_colour() {
             .map(|item| item.enabled)
     };
     assert_eq!(automatic_offered(&h), Some(false), "nothing to put back yet");
-    assert_eq!(swatch(&h), None, "a component left on its automatic colour keeps the tree plain");
-    assert_eq!(component_swatch(&h.app, 0), None, "the design row is no component");
+    assert_eq!(bar(&h), None, "a component left on its automatic colour keeps the tree plain");
+    assert_eq!(component_colour_bar(&h.app, 0), None, "the design row is no component");
     h.app.run("component.set_color", json!({"component": component, "color": [12, 34, 56]})).unwrap();
-    assert_eq!(swatch(&h), Some(Color32::from_rgb(12, 34, 56)), "its own colour marks the row");
+    assert_eq!(bar(&h), Some(Color32::from_rgb(12, 34, 56)), "its own colour marks the row");
     assert_eq!(automatic_offered(&h), Some(true), "and now it can be put back");
     h.app.run("component.set_color", json!({"component": component})).unwrap();
-    assert_eq!(swatch(&h), None, "the automatic colour again, so the row is plain again");
+    assert_eq!(bar(&h), None, "the automatic colour again, so the row is plain again");
     h.app.run("inspect.colored_components", json!({"enabled": true})).unwrap();
     let [r, g, b] = h.app.session.doc.component_identification_color(component);
-    assert_eq!(swatch(&h), Some(Color32::from_rgb(r, g, b)), "Component Colors marks every component");
-    assert_eq!(component_swatch(&h.app, 0), None, "still not the design row");
+    assert_eq!(bar(&h), Some(Color32::from_rgb(r, g, b)), "Component Colors marks every component");
+    assert_eq!(component_colour_bar(&h.app, 0), None, "still not the design row");
     h.app.run("inspect.colored_components", json!({"enabled": false})).unwrap();
-    assert_eq!(swatch(&h), None);
+    assert_eq!(bar(&h), None);
     // Preferences › Interface keeps the plain rows for whoever wants them (#16677).
     h.app.run("component.set_color", json!({"component": component, "color": [12, 34, 56]})).unwrap();
     assert_eq!(h.call("ui.prefs", json!({"browser_component_colors": false}))["ok"], true);
-    assert_eq!(swatch(&h), None, "the preference takes the colours off the rows");
+    assert_eq!(bar(&h), None, "the preference takes the colours off the rows");
     h.app.run("inspect.colored_components", json!({"enabled": true})).unwrap();
-    assert_eq!(swatch(&h), None, "Component Colors does not put them back");
+    assert_eq!(bar(&h), None, "Component Colors does not put them back");
     h.app.run("inspect.colored_components", json!({"enabled": false})).unwrap();
     assert_eq!(h.call("ui.prefs", json!({"browser_component_colors": true}))["ok"], true);
-    assert_eq!(swatch(&h), Some(Color32::from_rgb(12, 34, 56)), "and back on, the colour returns");
+    assert_eq!(bar(&h), Some(Color32::from_rgb(12, 34, 56)), "and back on, the colour returns");
     // The tree draws with the colour in place: the component's row is still there.
     h.settle();
     let rows = drawn_rows();

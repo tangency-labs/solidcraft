@@ -1893,9 +1893,10 @@ fn component_name(app: &SolveApp, id: u64) -> String {
 /// given, or, while Component Colors is on, the automatic colour the 3D view tints its bodies
 /// with. None for the design row, for a component left on its automatic colour while the switch
 /// is off, and while the Browser's component colours are turned off in Preferences
-/// (`browser_component_colors`, #16677). The Render workspace keeps the slot for the appearance
-/// swatch, which its rows draw in place of the icon.
-fn component_swatch(app: &SolveApp, component: u64) -> Option<Color32> {
+/// (`browser_component_colors`, #16677). The row draws it as a bar down its left edge, left of
+/// every control it has, so it marks the row without crowding the select button, the icon or the
+/// name; the appearance swatch the Render workspace draws in place of the icon keeps its own slot.
+fn component_colour_bar(app: &SolveApp, component: u64) -> Option<Color32> {
     if component == 0 || !app.preferences.browser_component_colors || crate::render_workspace::active(app) {
         return None;
     }
@@ -1943,7 +1944,7 @@ fn component_rows_inner(
     let appearance = crate::render_workspace::scene::decoration(app, bodies);
     // A search never matches the design itself: it is the matches' parent, dimmed.
     let searching = app.tree.search.on();
-    let swatch = appearance.swatch.or_else(|| component_swatch(app, id));
+    let colour_bar = component_colour_bar(app, id);
     let row = Row {
         depth,
         fold: Some(open),
@@ -1957,7 +1958,8 @@ fn component_rows_inner(
         radio: Some(active),
         badges,
         icon_badge: link.as_ref().map(|link| link.icon_badge()),
-        swatch,
+        swatch: appearance.swatch,
+        colour_bar,
         secondary: &appearance.name,
         count: &appearance.count,
         // The design holds everything the tree lists.
@@ -2133,14 +2135,15 @@ fn occurrence_rows_inner(
     } else {
         crate::render_workspace::scene::Decoration::default()
     };
-    let swatch = appearance.swatch.or_else(|| component_swatch(app, placement.component));
+    let colour_bar = component_colour_bar(app, placement.component);
     let row = Row {
         depth,
         fold: folds.then_some(open),
         eye: Some(own_visible),
         icon: "component",
         label: &placement.label,
-        swatch,
+        swatch: appearance.swatch,
+        colour_bar,
         secondary: &appearance.name,
         count: &appearance.count,
         name: true,
