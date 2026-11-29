@@ -716,8 +716,23 @@ impl Writer {
             "blend_edges": serde_json::to_value(&st.blend_edges).ok()?, "fitted": serde_json::to_value(&st.fitted).ok()?,
             "tapered": serde_json::to_value(&st.tapered).ok()?,
             "pattern_left_out": serde_json::to_value(&st.pattern_left_out).ok()?,
-            "feature_bodies": serde_json::to_value(&st.feature_bodies).ok()?,
         });
+        // Only record `feature_bodies` entries that are not already implied by `b.feature == fid`
+        // (i.e. modifying features like Combine/Shell/Fillet/Move, or features whose bodies were
+        // later consumed), keeping pure body-creating states compact.
+        let extra_feature_bodies: BTreeMap<u64, &Vec<String>> = st
+            .feature_bodies
+            .iter()
+            .filter(|(fid, names)| {
+                let mut created = st.bodies.iter().filter(|b| b.feature == **fid && !b.envelope).map(|b| b.name.as_str());
+                let same = names.iter().all(|n| created.next() == Some(n.as_str())) && created.next().is_none();
+                !same
+            })
+            .map(|(fid, names)| (*fid, names))
+            .collect();
+        if !extra_feature_bodies.is_empty() {
+            r["feature_bodies"] = serde_json::to_value(&extra_feature_bodies).ok()?;
+        }
         // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;

@@ -937,7 +937,13 @@ pub fn list_row_colored(ui: &mut Ui, key: &str, text: &str, color: egui::Color32
 
     let indent = t.space_12 + 2.0;
     let sub_width = (text_width - indent).max(1.0);
-    let (head_galley, tail_galley) = if let Some((head, tail)) = text.split_once(" · ") {
+    // Split at a single ` · ` suffix (e.g. `RectangularPattern1 · Feature (6 bodies)` or
+    // `Body1 · missing`), leaving compound path labels (`Tube 1: A · (0,0,0) → B · (0,0,400)`)
+    // intact in a single wrapped galley.
+    let (head_galley, tail_galley) = if !text.contains(" → ")
+        && text.matches(" · ").count() == 1
+        && let Some((head, tail)) = text.split_once(" · ")
+    {
         (
             ui.painter().layout(head.to_owned(), font.clone(), color, text_width),
             Some(ui.painter().layout(tail.to_owned(), font.clone(), color, sub_width)),
