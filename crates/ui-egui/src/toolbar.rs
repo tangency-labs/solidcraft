@@ -2874,6 +2874,9 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     {
         return true;
     }
+    if app.viewport.ink_move.take().is_some() {
+        return true;
+    }
     if crate::select_other::is_open(app) {
         crate::select_other::close(app);
     } else if !app.preferences.escape_closes_analyses && app.tool.as_ref().is_some_and(|t| t.cmd == "inspect.curvature_comb") {
@@ -3005,6 +3008,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let popup_owner = egui::Popup::is_any_open(ctx)
         || ui_kit::Menu::any_open(ctx)
         || crate::dialogs_save_mesh::popup_open(ctx)
+        || crate::opacity_menu::asking(app)
         || crate::hole_presets::name_prompt_open(ctx, app.dialog.as_ref())
         || crate::personal_sheet_rules::name_prompt_open(ctx, app.dialog.as_ref());
     let inline_editor = crate::dim_view::editing();
@@ -3242,11 +3246,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 app.last_escape = Some(now);
                 // Not while a tool is still out (its first Esc only ended a chain): this press
                 // puts it down, and the next quick one finishes.
-                if again
+                if !repeat
+                    && app.viewport.ink_move.is_none()
                     && !(crate::viewport_status::enabled(app) && crate::viewport_status::owns_escape(app))
                     && app.tool.is_none()
                     && app.dialog.is_none()
                     && let Some(sketch) = crate::workspace::focused_sketch(app)
+                    && (again || (app.preferences.escape_twice_finishes_sketch && crate::brush_3d::editing(app)))
                 {
                     app.last_escape = None;
                     // A sketch left blank is taken away instead, in one undo step, so no empty
@@ -3254,7 +3260,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     let blank = app.session.doc.sketch(sketch).is_ok_and(crate::sketch_palette::is_blank);
                     let depth = app.session.undo.len();
                     app.finish_sketch();
-                    if blank && app.session.active_sketch.is_none() && app.run("timeline.delete", json!({ "feature": sketch })).is_ok() {
+                    if blank
+                        && app.session.active_sketch.is_none()
+                        && app.session.doc.feature(sketch).is_some()
+                        && app.run("timeline.delete", json!({ "feature": sketch })).is_ok()
+                    {
                         app.session.undo.truncate(depth + 1);
                     }
                     continue;
@@ -7221,6 +7231,7 @@ mod fill_width_tests {
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":1600,"height":900}));
         crate::toolbar_custom::remove(&mut h.app, "MODEL", "sketch.create");
+        crate::toolbar_custom::remove(&mut h.app, "MODEL", "sketch.brush_3d");
         assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "sketch.create").is_none());
         h.frames(3);
         assert!(crate::scenario::handle_at("button:sketch.create").is_none(), "New Sketch is no longer a full button");

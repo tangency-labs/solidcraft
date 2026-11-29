@@ -1189,7 +1189,7 @@ mod web {
                 },
                 "download_open" => {
                     if self.app.session.forms_prototype.is_some() {
-                        self.app.set_status(self.app.tr("forms.prototype.finish_before_save").to_owned(), true);
+                        self.app.set_status(solidcraft_ui_egui::tr!(self.app, "forms.prototype.finish_before_save").to_owned(), true);
                         return;
                     }
                     let d = &self.app.session.doc;
@@ -1300,15 +1300,16 @@ mod web {
             let Some(pending) = self.form_restoring.as_ref() else { return };
             let (done, total) = pending.opening.progress();
             let mut cancel = false;
-            let _ = ui_kit::Window::new(egui::Id::unique("sc_browser_form_recovery"), "restore", self.app.tr("file_load.opening"))
-                .required()
-                .show_body(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("{done} / {total}"));
+            let _ =
+                ui_kit::Window::new(egui::Id::unique("sc_browser_form_recovery"), "restore", solidcraft_ui_egui::tr!(self.app, "file_load.opening"))
+                    .required()
+                    .show_body(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("{done} / {total}"));
+                        });
+                        cancel = ui_kit::button(ui, solidcraft_ui_egui::tr!(self.app, "ui.cancel"), ui_kit::Button::Normal).clicked();
                     });
-                    cancel = ui_kit::button(ui, self.app.tr("ui.cancel"), ui_kit::Button::Normal).clicked();
-                });
             let Some(mut pending) = self.form_restoring.take() else { return };
             if cancel {
                 return;

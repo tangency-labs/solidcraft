@@ -2248,6 +2248,51 @@ fn the_browser_lists_one_body_per_placement() {
     assert_eq!(body_rows, 2, "a body row per placement: {rows:?}");
 }
 
+/// A body dropped on the row of a component placed twice, or on that placement's Bodies folder,
+/// moves into the component, placed by that placement, so it stays where it is in the world: the
+/// move refuses a component placed more than once unless the drop names the placement.
+#[test]
+fn a_body_dropped_on_a_placements_row_moves_into_its_component() {
+    for on_folder in [false, true] {
+        let (mut h, component, _) = crate::test_support::component_box();
+        h.app.preferences.browser_components_open = true;
+        if on_folder {
+            h.app.preferences.browser_bodies_folders = crate::prefs::BodiesFolders::Always;
+        }
+        let second = h.app.run("occurrence.copy", json!({"component": "Block", "translate": [0, 40, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,40],"operation":"new_body","body_name":"Loose"})).unwrap();
+        h.settle();
+        let centre = |h: &mut Harness, body: &str| {
+            h.app.session.selection = vec![Sel::Body { name: body.into() }];
+            let c = crate::viewport::selection_bounds(&h.app).unwrap().center();
+            h.app.session.selection.clear();
+            [c.x, c.y, c.z]
+        };
+        let before = centre(&mut h, "Loose");
+        let owners = [ContentOwner::BROWSER];
+        for _ in 0..3 {
+            semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
+        }
+        let row = semantic_occurrence_at(ContentOwner::BROWSER, second);
+        let to = if on_folder {
+            let rows = semantic_content::output(ContentOwner::BROWSER).rows;
+            rows.iter().find(|(name, rect, ..)| name == "Bodies" && rect.min.y > row.y).map(|(_, rect, ..)| rect.center()).unwrap()
+        } else {
+            row
+        };
+        let from = semantic_at(ContentOwner::BROWSER, "Loose");
+        semantic_drag_start(&mut h, &owners, from);
+        semantic_frame(&mut h, &owners, vec![egui::Event::PointerMoved(to)], egui::Modifiers::NONE);
+        semantic_frame(&mut h, &owners, vec![semantic_button(to, egui::PointerButton::Primary, false, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        let state = h.app.session.model.state();
+        let moved = state.bodies.iter().find(|b| b.name == "Loose").map(|b| h.app.session.doc.model_body_component(b));
+        assert_eq!(moved, Some(component), "dropped on the Bodies folder: {on_folder}");
+        let placed = h.app.session.occurrence_bodies(&[second], false).unwrap();
+        let kept = placed.iter().any(|body| centre(&mut h, body).iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert!(kept, "seen through the placement it was dropped on, the body is where it was: {placed:?}");
+    }
+}
+
 /// Frames until the link badges' answer is back.
 fn link_answer(h: &mut Harness) {
     h.frames(1);

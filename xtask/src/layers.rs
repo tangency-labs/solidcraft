@@ -77,6 +77,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // App-agnostic plugin contracts and the component runtime (RFC 0002 §6b).
     ("craft-plugin", Class::Shared),
     ("craft-plugin-wasm", Class::Shared),
+    // the one embedded script runtime: Rhai in a sandbox, app-agnostic like craft-plugin (docs/design/scripting.md)
+    ("craft-script", Class::Shared),
     // the sRGB transfer rule and the surface-analysis palette, read by the renderer and the theme (#13291)
     ("color", Class::Shared),
     // palette-role icon SVG parsing shared by the renderer and plugin validation (no UI toolkit)
@@ -237,7 +239,17 @@ pub enum Violation {
         via: String,
         dep: String,
     },
+    /// A crate other than [`SCRIPT_CRATE`] uses a script engine directly.
+    ScriptEngineOutsideScript {
+        krate: String,
+        dep: String,
+    },
 }
+
+/// The one crate that may use Rhai (docs/design/scripting.md, section 1).
+pub const SCRIPT_CRATE: &str = "craft-script";
+/// Embedded script engines: only [`SCRIPT_CRATE`] may depend on one.
+pub const SCRIPT_ENGINES: &[&str] = &["rhai"];
 
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -264,7 +276,16 @@ impl std::fmt::Display for Violation {
                 write!(f, "{krate}: shared crate must depend only on other shared crates, solidcore and external crates, not workspace crate {dep}")
             }
             Violation::PluginDependsOnSolidCraft { krate, via, dep } => {
-                write!(f, "{krate}: plugin host reaches SolidCraft crate `{dep}` through {via}; plugin crates must be app-agnostic (RFC 0002 §6b)")
+                write!(
+                    f,
+                    "{krate}: reaches SolidCraft crate `{dep}` through {via}; plugin and script crates must be app-agnostic (RFC 0002 §6b, docs/design/scripting.md)"
+                )
+            }
+            Violation::ScriptEngineOutsideScript { krate, dep } => {
+                write!(
+                    f,
+                    "{krate} depends on `{dep}`; only {SCRIPT_CRATE} (crates/script) may embed a script engine: build on its Profile and Runtime (docs/design/scripting.md)"
+                )
             }
         }
     }
@@ -334,6 +355,7 @@ fn check_with(crates: &[Crate], classify: impl Fn(&str) -> Option<Class>) -> Vec
     }
     out.extend(ui_reached_below_l5(crates, &classify));
     out.extend(plugin_reaches_solidcraft(crates));
+    out.extend(script_engine_outside_script(crates));
     out.sort_by_key(|v| v.to_string());
     out.dedup();
     out
@@ -344,7 +366,7 @@ fn check_with(crates: &[Crate], classify: impl Fn(&str) -> Option<Class>) -> Vec
 fn plugin_reaches_solidcraft(crates: &[Crate]) -> Vec<Violation> {
     let by_name: std::collections::HashMap<&str, &Crate> = crates.iter().map(|c| (c.name.as_str(), c)).collect();
     let mut out = Vec::new();
-    for c in crates.iter().filter(|c| matches!(c.name.as_str(), "craft-plugin" | "craft-plugin-wasm")) {
+    for c in crates.iter().filter(|c| matches!(c.name.as_str(), "craft-plugin" | "craft-plugin-wasm" | "craft-script")) {
         let (mut seen, mut todo) = (std::collections::BTreeSet::new(), vec![c.name.as_str()]);
         while let Some(name) = todo.pop() {
             let Some(k) = by_name.get(name) else { continue };
@@ -359,6 +381,21 @@ fn plugin_reaches_solidcraft(crates: &[Crate]) -> Vec<Violation> {
         }
     }
     out
+}
+
+/// One script runtime: no crate but [`SCRIPT_CRATE`] depends on a script engine, in any
+/// dependency kind (a test's engine would be a second one too).
+fn script_engine_outside_script(crates: &[Crate]) -> Vec<Violation> {
+    crates
+        .iter()
+        .filter(|c| c.name != SCRIPT_CRATE)
+        .flat_map(|c| {
+            c.deps
+                .iter()
+                .filter(|d| SCRIPT_ENGINES.contains(&d.name.as_str()))
+                .map(|d| Violation::ScriptEngineOutsideScript { krate: c.name.clone(), dep: d.name.clone() })
+        })
+        .collect()
 }
 
 /// The dependencies `c` builds with (normal and build, not dev), itself left out.
@@ -892,6 +929,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_the_script_crate_embeds_a_script_engine() {
+        assert_eq!(classify("craft-script"), Some(Class::Shared));
+        assert!(check(&[c("craft-script", &[("rhai", Normal, false)])]).is_empty());
+        for krate in ["solidcraft-engine", "craft-plugin", "solidcraft-ui-egui"] {
+            for kind in [Normal, Dev, Build] {
+                for workspace in [false, true] {
+                    let v = check(&[c(krate, &[("rhai", kind, workspace)])]);
+                    assert!(
+                        v.iter().any(|v| matches!(v, Violation::ScriptEngineOutsideScript { krate: k, dep } if k == krate && dep == "rhai")),
+                        "{krate} [{kind:?}]"
+                    );
+                }
+            }
+        }
+        // The script crate is app-agnostic too.
+        let v = check(&[c("craft-script", &[("solidcraft-engine", Normal, true)])]);
+        assert!(v.iter().any(|v| matches!(v, Violation::PluginDependsOnSolidCraft { krate, .. } if krate == "craft-script")));
     }
 
     #[test]

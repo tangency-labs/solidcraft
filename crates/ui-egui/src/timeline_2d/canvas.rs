@@ -1638,8 +1638,11 @@ fn paint_pinned_left(
 
         // Determine component visibility (matches Browser component/occurrence visibility)
         let first_path = app.session.doc.first_path(cid);
-        let bodies = crate::browser::bodies_of_component(app, cid);
-        let is_visible = if cid != 0 && !first_path.is_empty() {
+        // A placed component's eye follows its placement: its bodies are needed only for the
+        // root (or a component never placed), not for every row on every frame.
+        let placed = cid != 0 && !first_path.is_empty();
+        let bodies = if placed { Vec::new() } else { crate::browser::bodies_of_component(app, cid) };
+        let is_visible = if placed {
             !app.session.occurrence_hidden(&first_path)
         } else {
             bodies.is_empty() || bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b))

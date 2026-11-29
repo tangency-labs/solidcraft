@@ -1011,7 +1011,7 @@ fn dragging_a_sketch_onto_a_part_moves_it_when_another_is_named_like_its_id() {
     let other = h.app.run("sketch.create", json!({"name":"Other","plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.finish_sketch();
     h.app.run("timeline.rename", json!({"feature": other, "name": dragged.to_string()})).unwrap();
-    super::apply_drop(&mut h.app, super::DropAction::Component { to: component, folder: "sketches", keys: vec![dragged.to_string()] });
+    super::apply_drop(&mut h.app, super::DropAction::Component { to: component, folder: "sketches", keys: vec![dragged.to_string()], path: None });
     assert_eq!(h.app.session.doc.feature(dragged).unwrap().component, component);
     assert_eq!(h.app.session.doc.feature(other).unwrap().component, 0);
 }
