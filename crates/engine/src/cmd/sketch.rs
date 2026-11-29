@@ -4365,7 +4365,11 @@ fn symmetry_lines(sk: &mut Sketch, a: usize, b: usize, l: usize, cmd: &str) -> R
     let mut before = sk.clone();
     let id = add_c(sk, ConstraintKind::SymmetricLines { a, b, l })?;
     // Already mirrored lines can both be fixed, leaving no geometry for the ordered solve to move.
-    if residual_of(sk, &id).is_some_and(|r| r > solidcraft_sketch::CONSISTENT) {
+    // The residual is an absolute distance: for a short segment it is judged against the
+    // segment's own length, so a sub-micron line is not taken for mirrored while it is turned.
+    let scale = [a, b].iter().filter_map(|&i| line_pts(sk, i)).map(|(p, q)| p.dist(q)).fold(f64::INFINITY, f64::min);
+    let tolerance = solidcraft_sketch::CONSISTENT.min(1e-9 * scale);
+    if residual_of(sk, &id).is_some_and(|r| r > tolerance) {
         let rep = solve(&mut before);
         let b_locked = ent_locked(sk, &rep, Ent::Curve(b));
         let seed = if b_locked && ent_locked(sk, &rep, Ent::Curve(a)) {

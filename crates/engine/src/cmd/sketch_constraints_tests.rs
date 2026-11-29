@@ -1025,7 +1025,7 @@ fn line_symmetry_aligns_perpendicular_segments_without_collapsing_them() {
 /// at any scale: it turns onto the mirror of the support's direction instead of being projected.
 #[test]
 fn line_symmetry_keeps_the_length_of_a_nearly_perpendicular_segment_at_any_scale() {
-    for scale in [1e-3, 1.0, 1000.0] {
+    for scale in [1e-6, 1e-3, 1.0, 1000.0] {
         for deg in [0.0f64, 1.0, 30.0, 60.0, 89.0, 89.99, 89.9999, 89.99999, 90.0] {
             let mut s = new_sketch();
             run(&mut s, "sketch.line", json!({"points": [[-3.0 * scale, 0.0], [-3.0 * scale, 10.0 * scale]], "ids": ["l"]}));
@@ -1045,6 +1045,44 @@ fn line_symmetry_keeps_the_length_of_a_nearly_perpendicular_segment_at_any_scale
             }
         }
     }
+}
+
+/// The mirrored segment keeps its own length when the source line is turned after the symmetry
+/// exists, by a parameter or by moving its end, as it does when the source was turned first.
+#[test]
+fn line_symmetry_keeps_the_mirrored_length_when_the_source_turns_later() {
+    let build = |dimensioned: bool| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-3, 10]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 0], [3, 10]], "ids": ["r"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "l.start"}));
+        if dimensioned {
+            run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "length", "value": 10}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l"], "type": "angle", "value": "ang = 90 deg"}));
+        }
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+        s
+    };
+    // l turns about (-3, 0), so r's support passes (3, 0) along the unit vector `u`. r's midpoint (3, 5)
+    // lands at t = 5 * u.y on it and r keeps its length 10, so its ends sit at t = 5 * u.y -/+ 5.
+    let check = |s: &Session, u: Vec2, what: &str| {
+        let (a, b) = line_ends(&sketch(s), "r");
+        assert!((a.dist(b) - 10.0).abs() <= 1e-9 * 10.0, "{what}: length 10 became {}", a.dist(b));
+        let at = |t: f64| Vec2::new(3.0, 0.0) + u * t;
+        let (lo, hi) = (at(5.0 * u.y - 5.0), at(5.0 * u.y + 5.0));
+        assert!(a.dist(lo) < 1e-6 && b.dist(hi) < 1e-6, "{what}: {a:?} to {b:?}, expected {lo:?} to {hi:?}");
+    };
+    for deg in [30.0f64, 89.0, 89.9, 179.0] {
+        let mut s = build(true);
+        run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
+        let t = deg.to_radians();
+        check(&s, Vec2::new(-t.cos(), t.sin()), &format!("ang {deg}"));
+    }
+    // Without the dimensions l is free to follow its dragged end.
+    let mut s = build(false);
+    run(&mut s, "sketch.move_point", json!({"point": "l.end", "to": [-13, 0.2]}));
+    let u = Vec2::new(10.0, 0.2).normalized().unwrap();
+    check(&s, u, "l.end moved");
 }
 
 #[test]

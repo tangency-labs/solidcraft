@@ -2837,8 +2837,104 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
     (blocks, reads_constant)
 }
 
-#[cfg(not(test))]
+/// Where a solve keeps the length of the second line of a line symmetry. The constraint's rows
+/// are only the distances of that line's ends from the mirrored support, so the solver's smallest
+/// step slides the ends by projection and the line keeps `len * cos(turn)` when the support
+/// turns (a parameter change, a moved end of the source line). The line has a length of its
+/// own: after a solve it is put back to the length it had, about its midpoint or about an end
+/// that stays, wherever every constraint still holds with it so.
 fn solve_from(
+    sk: &mut Sketch,
+    hold: &Hold,
+    reference: Option<&[Vec2]>,
+    analysis: Analysis,
+    old_values: Option<&[Option<f64>]>,
+    budget: &mut Budget,
+) -> SolveReport {
+    let lengths = mirrored_line_lengths(sk);
+    let report = solve_from_seeded(sk, hold, reference, analysis, old_values, budget);
+    if report.ok() && !lengths.is_empty() {
+        keep_mirrored_lengths(sk, hold, &lengths);
+    }
+    report
+}
+
+/// The ends and length of each line that takes the place of a mirror image (`b` of a line
+/// symmetry) before a solve.
+fn mirrored_line_lengths(sk: &Sketch) -> Vec<MirroredLine> {
+    let mut out: Vec<MirroredLine> = Vec::new();
+    for c in sk.constraints.iter().filter(|c| !c.driven) {
+        if let ConstraintKind::SymmetricLines { a, b, l } = c.kind
+            && let Some(CurveKind::Line { a: p, b: q }) = sk.curves.get(b).map(|c| &c.kind)
+            && let Some(len) = sk.point(*p).zip(sk.point(*q)).map(|(x, y)| x.dist(y))
+            && len > 0.0
+            && !out.iter().any(|m| (m.p, m.q) == (*p, *q))
+        {
+            out.push(MirroredLine { p: *p, q: *q, len, source: a, axis: l });
+        }
+    }
+    out
+}
+
+/// The ends of a line that takes the place of a mirror image, its length before the solve, and
+/// the source line and the axis it mirrors.
+struct MirroredLine {
+    p: usize,
+    q: usize,
+    len: f64,
+    source: usize,
+    axis: usize,
+}
+
+fn keep_mirrored_lengths(sk: &mut Sketch, hold: &Hold, lengths: &[MirroredLine]) {
+    let held = held_points(sk, hold);
+    for &MirroredLine { p, q, len, source, axis } in lengths {
+        let Some((p0, q0)) = sk.point(p).zip(sk.point(q)) else { continue };
+        // Along the mirrored support itself: the solved line has only its perpendicular offset
+        // to the support, so its own direction is only as exact as that offset over its length.
+        let line = |i: usize| match sk.curves.get(i).map(|c| &c.kind) {
+            Some(CurveKind::Line { a, b }) => sk.point(*a).zip(sk.point(*b)),
+            _ => None,
+        };
+        let mirrored = line(source).zip(line(axis)).and_then(|((a0, a1), (o, e))| {
+            let axis = (e - o).normalized()?;
+            (axis * (2.0 * (a1 - a0).dot(axis)) - (a1 - a0)).normalized()
+        });
+        let Some(direction) = mirrored.map(|d| if d.dot(q0 - p0) < 0.0 { d * -1.0 } else { d }).or_else(|| (q0 - p0).normalized()) else { continue };
+        if (p0.dist(q0) - len).abs() <= 1e-9 * len || held.get(p).copied().unwrap_or(false) && held.get(q).copied().unwrap_or(false) {
+            continue;
+        }
+        let mid = (p0 + q0) * 0.5;
+        let (p_held, q_held) = (held.get(p).copied().unwrap_or(false), held.get(q).copied().unwrap_or(false));
+        let candidates = [
+            (!p_held && !q_held).then(|| (mid - direction * (len * 0.5), mid + direction * (len * 0.5))),
+            (!q_held).then(|| (p0, p0 + direction * len)),
+            (!p_held).then(|| (q0 - direction * len, q0)),
+        ];
+        let slack = 1e-9 * len;
+        let before: Vec<Option<f64>> = (0..sk.constraints.len()).map(|ci| constraint_residual(sk, ci)).collect();
+        for (np, nq) in candidates.into_iter().flatten() {
+            let mut trial = sk.clone();
+            if let Some(x) = trial.points.get_mut(p) {
+                x.pos = np;
+            }
+            if let Some(x) = trial.points.get_mut(q) {
+                x.pos = nq;
+            }
+            let holds = before.iter().enumerate().all(|(ci, was)| match (was, constraint_residual(&trial, ci)) {
+                (Some(was), Some(now)) => now <= was + slack,
+                _ => true,
+            });
+            if holds {
+                *sk = trial;
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn solve_from_seeded(
     sk: &mut Sketch,
     hold: &Hold,
     reference: Option<&[Vec2]>,
@@ -2856,7 +2952,7 @@ fn solve_from(
 /// one solves. Which constraints a failed solve leaves violated depends on where the iteration
 /// stopped; the seed may only narrow it.
 #[cfg(test)]
-fn solve_from(
+fn solve_from_seeded(
     sk: &mut Sketch,
     hold: &Hold,
     reference: Option<&[Vec2]>,
