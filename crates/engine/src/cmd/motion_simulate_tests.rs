@@ -563,18 +563,22 @@ fn a_constant_motor_accelerates_the_arm_by_torque_over_inertia() {
     let m = arm_mass(&mut s);
     let inertia = arm_inertia(m);
     let torque = 0.05;
+    // The light arm turns several times, past 100 rad/s: a finer step keeps the integration
+    // error well below the tolerance, which grows with the angle turned.
     let r = run(
         &mut s,
         "motion.simulate",
-        json!({"duration": 0.2, "output_interval": 0.02, "gravity": [0, 0, 0],
+        json!({"duration": 0.2, "step": 1e-4, "output_interval": 0.02, "gravity": [0, 0, 0],
                "forces": [{"type": "motor", "joint": "Arm hinge", "effort": {"type": "constant", "value": torque}}]}),
     );
     for smp in r["samples"].as_array().unwrap() {
         let t = num(&smp["time"]);
         let angle = 0.5 * torque / inertia * t * t;
-        assert!((joint_value(smp, 0) - angle.to_degrees()).abs() < 1e-5, "t={t}: {}", smp["joints"]);
+        let tol = 1e-5_f64.max(1e-6 * angle.to_degrees());
+        assert!((joint_value(smp, 0) - angle.to_degrees()).abs() < tol, "t={t}: {}", smp["joints"]);
         // The work the motor put in is its torque times the angle turned, in J.
-        assert!((num(&smp["energy"]["input"]) - torque * angle).abs() < 1e-6, "t={t}: {}", smp["energy"]);
+        let work = torque * angle;
+        assert!((num(&smp["energy"]["input"]) - work).abs() < 1e-6_f64.max(1e-6 * work), "t={t}: {}", smp["energy"]);
         assert!(smp.get("drives").is_none() && smp.get("reactions").is_none(), "{smp}");
     }
     assert!(r["summary"]["joints"].as_array().map(Vec::len) == Some(1) && r["summary"].get("drives").is_none(), "{}", r["summary"]);
@@ -657,13 +661,14 @@ fn a_load_balances_gravity_or_turns_the_arm() {
     let r = run(
         &mut s,
         "motion.simulate",
-        json!({"duration": 0.2, "output_interval": 0.05, "gravity": [0, 0, 0],
+        json!({"duration": 0.2, "step": 1e-4, "output_interval": 0.05, "gravity": [0, 0, 0],
                "forces": [{"type": "load", "occurrence": "Arm", "torque": [0, torque, 0]}]}),
     );
     for smp in r["samples"].as_array().unwrap() {
         let t = num(&smp["time"]);
         let angle = 0.5 * torque / arm_inertia(m) * t * t;
-        assert!((joint_value(smp, 0) - angle.to_degrees()).abs() < 1e-5, "t={t}: {}", smp["joints"]);
+        let tol = 1e-5_f64.max(1e-6 * angle.to_degrees());
+        assert!((joint_value(smp, 0) - angle.to_degrees()).abs() < tol, "t={t}: {}", smp["joints"]);
     }
 }
 
@@ -690,11 +695,14 @@ fn the_adaptive_integrator_keeps_the_pendulum_period() {
 fn joint_dynamics_damp_the_joint_only_when_asked_and_limits_warn_drives() {
     let mut s = Session::default();
     arm(&mut s);
-    let inertia = arm_inertia(arm_mass(&mut s));
+    let m = arm_mass(&mut s);
+    let inertia = arm_inertia(m);
     let motor = json!({"duration": 0.5, "output_interval": 0.05, "gravity": [0, 0, 0],
         "forces": [{"type": "motor", "joint": "Arm hinge", "effort": {"type": "constant", "value": 0.05}}]});
     let before = run(&mut s, "motion.simulate", motor.clone());
-    run(&mut s, "joint.dynamics", json!({"joint": "Arm hinge", "damping": 0.05, "effort": 0.01, "velocity": 0.5}));
+    // An effort limit of half gravity's torque on the level arm, which the ramp below needs at its start.
+    let effort_limit = m * G_SI * 0.05 / 2.0;
+    run(&mut s, "joint.dynamics", json!({"joint": "Arm hinge", "damping": 0.05, "effort": effort_limit, "velocity": 0.5}));
     // Without the flag the joint dynamics change nothing, and a run without drives has no limit warnings.
     assert_eq!(run(&mut s, "motion.simulate", motor.clone()), before);
     let r = run(&mut s, "motion.simulate", with(motor, json!({"use_joint_dynamics": true})));
@@ -705,7 +713,7 @@ fn joint_dynamics_damp_the_joint_only_when_asked_and_limits_warn_drives() {
         let angle = tau / c * (t - inertia / c * (1.0 - (-c * t / inertia).exp()));
         assert!((joint_value(smp, 0) - angle.to_degrees()).abs() < 1e-4, "t={t}: {}", smp["joints"]);
     }
-    // A ramp that needs more than 0.01 N·m and 0.5 rad/s is allowed, with a warning for each.
+    // A ramp that needs more than that effort and 0.5 rad/s is allowed, with a warning for each.
     let r = ramp_run(&mut s, json!({}));
     let warnings = r["warnings"].to_string();
     assert!(warnings.contains("effort limit") && warnings.contains("velocity limit"), "{warnings}");
