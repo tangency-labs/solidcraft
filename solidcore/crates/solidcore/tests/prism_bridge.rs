@@ -1,5 +1,5 @@
 //! Walls cut back to the line touching both (`prism::bridge`): two rounds, rounds of different
-//! radius and apart, a corner beside a round, a face below the line, each filled flat
+//! radius and apart, a corner beside a round or crossing it, a face below the line, each filled flat
 //! (`prism::fill`) to its closed-form area; and the refusals.
 #![allow(
     clippy::unwrap_used,
@@ -160,6 +160,42 @@ fn a_corner_beside_a_round_is_bridged_from_the_corner() {
     assert!((filled(&b) - want).abs() < 1e-6, "{} != {want}", filled(&b));
 }
 
+/// The same plate end beside a rod of radius 6 at (3, 0), which it crosses at (0, ±√27): the
+/// walls meet at the crossing nearest the line, (0, √27), not at the line's point nearest the
+/// centre; either order. Filled: the 3 × 6 strip under y = 6 less the disc's part in it.
+#[test]
+fn a_corner_crossing_a_round_is_bridged_down_to_the_crossing_nearest_the_line() {
+    let end = Seg2::Line {
+        a: p(0.0, 6.0),
+        b: p(0.0, -8.0),
+    };
+    let rod = round(3.0, 0.0, 6.0);
+    let root = p(0.0, 27f64.sqrt());
+    let k = Kernel::default();
+    let b = bridge(&k, &end, &rod, UP, 0.0).unwrap();
+    assert!(
+        near(b.toes[0], p(0.0, 6.0)) && near(b.toes[1], p(3.0, 6.0)),
+        "{:?}",
+        b.toes
+    );
+    assert!(
+        matches!(b.left[..], [Seg2::Line { a, b: e }] if near(a, p(0.0, 6.0)) && near(e, root)),
+        "{b:?}"
+    );
+    assert!(near(b.right[b.right.len() - 1].end(), root), "{b:?}");
+    assert!((b.depth - (6.0 - root.y)).abs() < 1e-9, "{b:?}");
+    // ∫ (6 - sqrt(36 - u²)) du from u = -3 to 0
+    let under = 3.0 * 27f64.sqrt() / 2.0 + 18.0 * det::asin(0.5);
+    let want = 18.0 - under;
+    assert!((filled(&b) - want).abs() < 1e-6, "{} != {want}", filled(&b));
+    let swapped = bridge(&k, &rod, &end, UP, 0.0).unwrap();
+    assert!(
+        near(swapped.left[swapped.left.len() - 1].end(), root)
+            && near(swapped.right[swapped.right.len() - 1].end(), root),
+        "{swapped:?}"
+    );
+}
+
 /// The face 1 below the line touching two rods of radius 5: each wall cut where it crosses
 /// y = 4 on the root's side, at x = ∓2; the fill is the part under y = 4.
 #[test]
@@ -225,4 +261,11 @@ fn a_bridge_the_walls_cannot_take_is_refused() {
         bridge(&k, &round(-4.0, 0.0, 5.0), &round(4.0, 0.0, 5.0), UP, 0.0),
         Err(SolidError::InvalidInput { .. })
     ));
+    // an up direction that is not finite
+    for up in [Vec2::new(f64::NAN, 1.0), Vec2::new(f64::INFINITY, 1.0)] {
+        assert!(matches!(
+            bridge(&k, &round(-5.0, 0.0, 5.0), &round(5.0, 0.0, 5.0), up, 0.0),
+            Err(SolidError::InvalidInput { .. })
+        ));
+    }
 }

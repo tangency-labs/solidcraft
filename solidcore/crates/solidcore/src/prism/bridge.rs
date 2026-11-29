@@ -25,7 +25,8 @@
 //! it; of those, the one whose `n` is nearest `up`.
 //!
 //! The root: for two arcs, the circles' nearest points along the line between their centres;
-//! for a line and an arc, the line's point nearest the centre and the circle's point towards it.
+//! for a line and an arc, where the line crosses the arc (the crossing nearest the touching line),
+//! else the line's point nearest the centre and the circle's point towards it.
 //! Each must lie on its own wall. Walls nearer than `eps` meet there (a closed channel: both walls
 //! end at one point); apart, each ends at its own nearest point (an open channel, its far side for
 //! the fill to close).
@@ -75,7 +76,7 @@ enum Toucher {
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a wall that is not one line or one arc, both lines, circles
-/// that overlap, an `up` of no length, a `below` that is negative or not finite;
+/// that overlap, an `up` of no length or not finite, a `below` that is negative or not finite;
 /// [`FillFailure::NoTouchingLine`] where no line touches both walls from that side, or their
 /// nearest points are not on the walls; [`FillFailure::FaceBelowRoot`] for a `below` that reaches
 /// a wall's root, its fit the deepest that builds.
@@ -85,6 +86,12 @@ pub fn bridge(k: &Kernel, left: &Seg2, right: &Seg2, up: Vec2, below: f64) -> Re
         return Err(SolidError::invalid_input(
             OP,
             "below must be finite and not negative",
+        ));
+    }
+    if !(up.x.is_finite() && up.y.is_finite()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the up direction must be finite",
         ));
     }
     let up = up
@@ -123,7 +130,7 @@ pub fn bridge(k: &Kernel, left: &Seg2, right: &Seg2, up: Vec2, below: f64) -> Re
     }
     let no_line = || Failure::new(OP, Reason::Fill(FillFailure::NoTouchingLine)).into_error();
     let (n, h) = touching(left, right, up, eps).ok_or_else(no_line)?;
-    let [root_l, root_r] = nearest(left, right, eps).ok_or_else(no_line)?;
+    let [root_l, root_r] = nearest(left, right, n, eps).ok_or_else(no_line)?;
     let depth = (h - n.dot(root_l)).max(h - n.dot(root_r));
     // the toes: where each wall touches the line, or crosses it lowered by `below`
     let level = h - below;
@@ -283,7 +290,8 @@ fn touching(left: &Seg2, right: &Seg2, up: Vec2, eps: f64) -> Option<(Vec2, f64)
             };
             for (n, h) in candidates {
                 let facing = n.dot(up);
-                if facing <= 0.0 {
+                let faces_up = facing > 0.0;
+                if !faces_up {
                     continue;
                 }
                 let (rl, rr) = (reach(left, n), reach(right, n));
@@ -318,8 +326,9 @@ fn on_arc_towards(
 }
 
 /// Where the walls meet or come nearest: the left wall's point, then the right's (one point
-/// where they are within `eps`).
-fn nearest(left: &Seg2, right: &Seg2, eps: f64) -> Option<[Point2; 2]> {
+/// where they are within `eps`). A line crossing an arc meets it at the crossing nearest the
+/// touching line (highest along `n`), the first point going down where the walls close.
+fn nearest(left: &Seg2, right: &Seg2, n: Vec2, eps: f64) -> Option<[Point2; 2]> {
     let [a, b] = match (*left, *right) {
         (
             Seg2::Arc {
@@ -347,6 +356,9 @@ fn nearest(left: &Seg2, right: &Seg2, eps: f64) -> Option<[Point2; 2]> {
                 sweep,
             },
         ) => {
+            if let Some(x) = highest_crossing(a, b, center, radius, start, sweep, n, eps) {
+                return Some([x, x]);
+            }
             let p = nearest_on_line(a, b, center);
             [p, on_arc_towards(center, radius, start, sweep, p, eps)?]
         }
@@ -359,12 +371,51 @@ fn nearest(left: &Seg2, right: &Seg2, eps: f64) -> Option<[Point2; 2]> {
             },
             Seg2::Line { a, b },
         ) => {
+            if let Some(x) = highest_crossing(a, b, center, radius, start, sweep, n, eps) {
+                return Some([x, x]);
+            }
             let p = nearest_on_line(a, b, center);
             [on_arc_towards(center, radius, start, sweep, p, eps)?, p]
         }
         _ => return None,
     };
     Some(if a.distance(b) <= eps { [a, a] } else { [a, b] })
+}
+
+/// Where the line from `a` to `b` crosses the arc (on both, within `eps`), the crossing
+/// highest along `n`; `None` where they do not cross (apart, or touching: the nearest points
+/// give those).
+#[allow(clippy::too_many_arguments)]
+fn highest_crossing(
+    a: Point2,
+    b: Point2,
+    center: Point2,
+    radius: f64,
+    start: f64,
+    sweep: f64,
+    n: Vec2,
+    eps: f64,
+) -> Option<Point2> {
+    // |a + d t - c|² = r²: (d · d) t² + 2 (d · f) t + (f · f - r²) = 0, f = a - c
+    let d = b - a;
+    let f = a - center;
+    let (qa, qb, qc) = (
+        d.length_squared(),
+        d.dot(f),
+        f.length_squared() - radius * radius,
+    );
+    let disc = qb * qb - qa * qc;
+    if !(qa > 0.0 && disc > 0.0) {
+        return None;
+    }
+    let root = disc.sqrt();
+    let slack = eps / qa.sqrt();
+    [(-qb - root) / qa, (-qb + root) / qa]
+        .into_iter()
+        .filter(|t| *t >= -slack && *t <= 1.0 + slack)
+        .map(|t| a + d * t.clamp(0.0, 1.0))
+        .filter(|&x| on_arc_towards(center, radius, start, sweep, x, eps).is_some())
+        .max_by(|x, y| n.dot(*x).total_cmp(&n.dot(*y)))
 }
 
 /// The point of the line from `a` to `b` nearest `p`.
