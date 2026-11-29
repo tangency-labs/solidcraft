@@ -9579,6 +9579,66 @@ fn a_short_ridge_end_rounds_and_chamfers_past_twice_its_length() {
     }
 }
 
+/// A chamfer chain running onto a single-branch degenerate tangent cusp between two
+/// tangent fillets builds cleanly in both orientations (cusp at start or end of the edge).
+#[test]
+fn chamfer_chain_ending_at_single_branch_tangent_cusp_builds_both_hands() {
+    all_fixes();
+    for (y_face, label) in [(0.0_f64, "front"), (20.0_f64, "back")] {
+        let body = make_box([0.0; 3], [20.0, 20.0, 20.0]).unwrap();
+        let top_right = edge_at(&body, [20.0, 10.0, 20.0]);
+        blend(
+            &body,
+            Blend::Chamfer,
+            &[top_right],
+            &[6.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+
+        let vertical = edge_at(&body, [20.0, y_face, 7.0]);
+        blend(
+            &body,
+            Blend::Round,
+            &[vertical],
+            &[1.5],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+
+        let bevel_wall = edge_at(&body, [20.0, 10.0, 14.0]);
+        blend(
+            &body,
+            Blend::Round,
+            &[bevel_wall],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+
+        let before = volume(&body);
+        let seed = edge_at(&body, [16.25, y_face, 17.75]);
+        let chain = tangent_chain(&body, None, &[seed], &[], 2.0_f64.to_radians()).unwrap();
+        assert_eq!(chain.members.len(), 3, "{label}: {chain:?}");
+
+        blend(
+            &body,
+            Blend::Chamfer,
+            &chain.members,
+            &[0.4],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        body.check_solid().unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+        assert!(volume(&body) < before, "{label}");
+    }
+}
+
 /// The plate of the kernel case `22151-fillet-wing-cusps-tangent-chain-r2` (#22151): the body
 /// its blend takes, followed back through the copies and tags to a body the entry gives. A
 /// plate outlined by a centre arc R 25, wings R 15 at x = +-45 and tangent lines, extruded 20
@@ -9663,6 +9723,236 @@ fn a_wing_through_its_cusps_rolls_over_alike_on_either_side() {
             );
             assert!(!mixed, "a Mixed corner's face");
         }
+    }
+}
+
+fn auto_turn_options() -> BlendOptions {
+    BlendOptions {
+        turn: Turn::Auto,
+        ..BlendOptions::default()
+    }
+}
+
+/// Exact Steiner volume of a `60 x 40 x 20` box rounded by `r = 4` on all 12 edges.
+fn rounded_60_40_20_box_volume() -> f64 {
+    let (x, y, z, r) = (52.0, 32.0, 12.0, 4.0);
+    x * y * z
+        + 2.0 * r * (x * y + y * z + z * x)
+        + PI * r * r * (x + y + z)
+        + (4.0 / 3.0) * PI * r * r * r
+}
+
+fn max_edge_tolerance(body: &Body) -> f64 {
+    let (_, brep) = kernel_copy(body);
+    brep.edges()
+        .iter()
+        .map(|(_, rec)| rec.tolerance)
+        .fold(0.0_f64, f64::max)
+}
+
+/// 11 of 12 edge midpoints of a `60 x 40 x 20` box at `[x0, 0, 0]`: leaves the vertical edge at
+/// `(x0, 0, 10)` sharp so two vertices have 2 rounded edges (forcing `FilletSession` under
+/// `Turn::Auto`) and six vertices have 3 rounded edges (building 6 `BallPatch` corners).
+fn eleven_box_edge_midpoints(x0: f64) -> [[f64; 3]; 11] {
+    [
+        [x0 + 30.0, 0.0, 20.0],
+        [x0 + 60.0, 20.0, 20.0],
+        [x0 + 30.0, 40.0, 20.0],
+        [x0, 20.0, 20.0],
+        [x0 + 30.0, 0.0, 0.0],
+        [x0 + 60.0, 20.0, 0.0],
+        [x0 + 30.0, 40.0, 0.0],
+        [x0, 20.0, 0.0],
+        [x0 + 60.0, 0.0, 10.0],
+        [x0 + 60.0, 40.0, 10.0],
+        [x0, 40.0, 10.0],
+    ]
+}
+
+fn fillet_box_all_12_auto(x0: f64) -> Body {
+    let body = make_box([x0, 0.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let edges: Vec<usize> = (0..12).collect();
+    blend_with(
+        &body,
+        Blend::Round,
+        &edges,
+        &[4.0],
+        &[],
+        Corners::Filled,
+        auto_turn_options(),
+    )
+    .unwrap();
+    body
+}
+
+fn fillet_box_11_edges_auto(x0: f64) -> Body {
+    let body = make_box([x0, 0.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let pts = eleven_box_edge_midpoints(x0);
+    let edges = solidcore_ops::pick::edges(&body, &pts, 1e-3)
+        .unwrap()
+        .unwrap();
+    assert_eq!(edges.len(), 11);
+    blend_with(
+        &body,
+        Blend::Round,
+        &edges,
+        &[4.0],
+        &[],
+        Corners::Filled,
+        auto_turn_options(),
+    )
+    .unwrap();
+    body
+}
+
+fn fillet_box_2_adjacent_auto(x0: f64) -> Body {
+    let body = make_box([x0, 0.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let pts = [[x0 + 30.0, 0.0, 20.0], [x0 + 60.0, 20.0, 20.0]];
+    let edges = solidcore_ops::pick::edges(&body, &pts, 1e-3)
+        .unwrap()
+        .unwrap();
+    assert_eq!(edges.len(), 2);
+    blend_with(
+        &body,
+        Blend::Round,
+        &edges,
+        &[4.0],
+        &[],
+        Corners::Filled,
+        auto_turn_options(),
+    )
+    .unwrap();
+    body
+}
+
+/// #22467: planar rounds with 1-round open ends / 3-round corners (all 12 edges of a box) under
+/// `Turn::Auto` and `Corners::Filled` at `x = 2000` match `x = 0` in validity, counts, Steiner
+/// volume, and edge tolerances.
+#[test]
+fn far_origin_fillet_auto_box_matches_origin_geometry() {
+    all_fixes();
+
+    let origin = fillet_box_all_12_auto(0.0);
+    let far = fillet_box_all_12_auto(2000.0);
+
+    let r_origin = origin.check(CheckLevel::All).unwrap();
+    let r_far = far.check(CheckLevel::All).unwrap();
+    assert!(r_origin.is_valid(), "origin fillet: {r_origin}");
+    assert!(r_far.is_valid(), "far fillet: {r_far}");
+    assert_eq!(far.solid_count().unwrap(), 1);
+    assert_eq!(far.counts().unwrap(), origin.counts().unwrap());
+
+    let expected = rounded_60_40_20_box_volume();
+    let v_origin = volume(&origin);
+    let v_far = volume(&far);
+    assert!(
+        (v_origin - expected).abs() < 1e-4,
+        "origin volume {v_origin} vs expected {expected}",
+    );
+    assert!(
+        (v_far - expected).abs() < 1e-4,
+        "far volume {v_far} vs expected {expected}",
+    );
+    assert!(
+        (v_far - v_origin).abs() < 1e-5,
+        "far volume {v_far} drifted from origin {v_origin}",
+    );
+
+    let tol_origin = max_edge_tolerance(&origin);
+    let tol_far = max_edge_tolerance(&far);
+    assert!(
+        tol_far <= tol_origin * 2.0 + 1e-6,
+        "far max edge tolerance {tol_far:e} grew far above origin {tol_origin:e}",
+    );
+}
+
+/// #22467: blends requiring `FilletSession` + `stitch_and_orient` (11 of 12 box edges with
+/// 2-edge `Turn::Auto` corners + 6 `BallPatch` corners, or 2 adjacent edges) centre far-origin
+/// rational curve/surface enclosures and close `BallPatch`/iso trims cleanly at `x = 2000` without
+/// volume drift or edge-tolerance blowup.
+#[test]
+fn far_origin_fillet_session_auto_matches_origin_geometry() {
+    all_fixes();
+
+    for (label, build) in [
+        (
+            "11 edges (6 ball corners + 2 auto turns)",
+            fillet_box_11_edges_auto as fn(f64) -> Body,
+        ),
+        (
+            "2 adjacent edges (auto swept turn)",
+            fillet_box_2_adjacent_auto as fn(f64) -> Body,
+        ),
+    ] {
+        let origin = build(0.0);
+        let far = build(2000.0);
+
+        let r_origin = origin.check(CheckLevel::All).unwrap();
+        let r_far = far.check(CheckLevel::All).unwrap();
+        assert!(r_origin.is_valid(), "{label} origin: {r_origin}");
+        assert!(r_far.is_valid(), "{label} far: {r_far}");
+        assert_eq!(far.solid_count().unwrap(), 1, "{label}");
+        assert_eq!(far.counts().unwrap(), origin.counts().unwrap(), "{label}");
+
+        let v_origin = volume(&origin);
+        let v_far = volume(&far);
+        assert!(
+            (v_far - v_origin).abs() < 1e-4,
+            "{label}: far volume {v_far} drifted from origin {v_origin}",
+        );
+
+        let tol_origin = max_edge_tolerance(&origin);
+        let tol_far = max_edge_tolerance(&far);
+        assert!(
+            tol_far <= tol_origin * 2.0 + 1e-6,
+            "{label}: far max edge tolerance {tol_far:e} grew far above origin {tol_origin:e}",
+        );
+    }
+}
+
+/// #22467: release timing check that far-origin (`x = 2000`) `Turn::Auto` fillets stay within
+/// a small constant factor of origin (`x = 0`) runtime.
+#[test]
+#[ignore = "release timing benchmark: run with `cargo test --release -p solidcore-ops --test ops blend::far_origin_fillet_auto_matches_origin_geometry_and_runtime -- --ignored --nocapture`"]
+fn far_origin_fillet_auto_matches_origin_geometry_and_runtime() {
+    all_fixes();
+
+    let measure = |iters: usize, f: fn(f64) -> Body, x0: f64| -> f64 {
+        let _ = f(x0);
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = f(x0);
+        }
+        t0.elapsed().as_secs_f64() * 1e3 / (iters as f64)
+    };
+
+    for (label, iters, build) in [
+        (
+            "12-edge box (Turn::Auto, exact_round)",
+            5,
+            fillet_box_all_12_auto as fn(f64) -> Body,
+        ),
+        (
+            "11-edge box (Turn::Auto, FilletSession + 6 BallPatch)",
+            3,
+            fillet_box_11_edges_auto as fn(f64) -> Body,
+        ),
+        (
+            "2-edge box (Turn::Auto, FilletSession swept turn)",
+            5,
+            fillet_box_2_adjacent_auto as fn(f64) -> Body,
+        ),
+    ] {
+        let origin_ms = measure(iters, build, 0.0);
+        let far_ms = measure(iters, build, 2000.0);
+        let ratio = far_ms / origin_ms.max(1e-6);
+        eprintln!(
+            "[#22467 bench] {label}: x=0 {origin_ms:.2} ms, x=2000 {far_ms:.2} ms (ratio {ratio:.2}x)",
+        );
+        assert!(
+            far_ms <= origin_ms * 3.0 + 5.0,
+            "{label}: far-origin ({far_ms:.2} ms) was {ratio:.2}x slower than origin ({origin_ms:.2} ms)",
+        );
     }
 }
 
@@ -9999,5 +10289,180 @@ fn a_round_under_a_corner_round_is_valid_away_from_the_origin() {
             (far_volume - near_volume).abs() <= 1e-9 * near_volume,
             "r {second}: {far_volume} away, {near_volume} at the origin"
         );
+    }
+}
+
+/// A square pocket 40 x 40 x 5 in a plate 90 x 90 x 8 with a round boss of radius 5 standing
+/// on its floor, `gap` from the wall on the side `(dx, dy)` (a unit step along x or y), and
+/// the pocket's floor loop and the boss's foot rounded `r`. The boss is a cylinder (its seam at
+/// +x), or with `seam` an extruded circle whose seam is turned `seam` radians from the side's
+/// direction (the touch's direction at gap 2 r).
+fn pocket_with_boss_rounded(
+    dx: f64,
+    dy: f64,
+    gap: f64,
+    r: f64,
+    seam: Option<f64>,
+) -> Result<Body, Error> {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    let plate = make_box([-45.0, -45.0, 0.0], [90.0, 90.0, 8.0]).unwrap();
+    let pocket = make_box([-20.0, -20.0, 3.0], [40.0, 40.0, 8.0]).unwrap();
+    let pocketed = boolean(plate, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let at = 20.0 - gap - 5.0;
+    let (cx, cy) = (dx * at, dy * at);
+    let boss = match seam {
+        None => make_cylinder([cx, cy, 2.0], 5.0, 6.0).unwrap(),
+        Some(e) => {
+            let angle = dy.atan2(dx) + e;
+            let circle = Curve::Arc {
+                center: [cx, cy, 2.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [angle.cos(), angle.sin(), 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: 2.0 * PI,
+            };
+            extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                6.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        }
+    };
+    let body = boolean(pocketed, boss, BooleanOp::Union).unwrap().unwrap();
+    let edges = [
+        edge_at(&body, [20.0, 0.0, 3.0]),
+        edge_at(&body, [-20.0, 0.0, 3.0]),
+        edge_at(&body, [0.0, 20.0, 3.0]),
+        edge_at(&body, [0.0, -20.0, 3.0]),
+        edge_at(&body, [cx - 5.0 * dy, cy + 5.0 * dx, 3.0]),
+    ];
+    blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)?;
+    Ok(body)
+}
+
+/// Issue 23835: the pocket floor's round and the boss foot's round, of one radius r with the boss
+/// 2 r from a wall, touch at the one point on the floor between them, which is then a vertex the
+/// floor's boundary passes twice. The boss on each of the four sides puts that point at the foot
+/// circle's seam vertex, at its parameter middle or between: each side builds, the same body.
+///
+/// The volume: the plate less the pocket, `90 x 90 x 8 - 40 x 40 x 5`; the boss above the floor,
+/// `25 pi 5`; the floor loop's rounds, the section `A = r^2 (1 - pi/4)` along each 40 long wall,
+/// mitred at the four sharp upright corners, where the two strips overlap by
+/// `r^3 (5/3 - pi/2)` (the integral over the height of the square of the strip's width); the
+/// foot's round, `A` turned about the boss's axis (Pappus: its first moment about the boss's wall
+/// is `r^3 (5/6 - pi/4)`), `2 pi (5 A + r^3 (5/6 - pi/4))`. The two rounds share only the point
+/// where they touch.
+///
+/// Measured near the touch, gap `2 r + d`: at `d = 1e-5` the rails miss by `d` and meet at their
+/// nearest point; at `d = -1e-5` they cross twice, `2 sqrt(2 (r + 5) |d|)` apart, and the rounds
+/// overlap in a lens of about `(4/3) sqrt(2 (r + 5) |d|) |d| r`, under 2e-7, far inside the 1e-9
+/// relative bound, so the same closed form grades all three. (At `d = -3e-5`, still under the
+/// solvers' tolerance of 4e-5, a few placements are refused where the rails are imprinted on the
+/// floor: a known limit, not graded here.) The cylinder's seam is at +x: on the +x side it is the
+/// touch itself, and at the overlap it lies between the two crossings. With the seam turned a
+/// little off the touch, 1e-5 to 1e-3 rad (6e-5 to 6e-3 along the boss's rail), the touch lies
+/// next to the seam vertex: within two tolerances of it the touch is the seam vertex, farther it
+/// splits the rail. Each body is checked at every level: the two vertices at the touch are one,
+/// and the lens leaves no face or edge coinciding with another (Face 32, 33, 34 run at level 2).
+#[test]
+fn a_boss_round_touching_the_pocket_floor_round_builds_on_every_side() {
+    // (r, d, the side, the seam's turn off the touch)
+    type Case = (f64, f64, (f64, f64), Option<f64>);
+    all_fixes();
+    let sides = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+    let mut cases: Vec<Case> = Vec::new();
+    for r in [1.0, 0.5] {
+        for d in [0.0, 1e-5, -1e-5] {
+            for side in sides {
+                cases.push((r, d, side, None));
+            }
+        }
+    }
+    for e in [1e-5, -1e-5, 1e-4, -1e-4, 1e-3, -1e-3] {
+        for side in [(1.0, 0.0), (-1.0, 0.0)] {
+            cases.push((1.0, 0.0, side, Some(e)));
+        }
+    }
+    for (r, d, (dx, dy), seam) in cases {
+        let a = r * r * (1.0 - PI / 4.0);
+        let expected = 90.0 * 90.0 * 8.0 - 40.0 * 40.0 * 5.0 + 125.0 * PI + 160.0 * a
+            - 4.0 * det::powi(r, 3) * (5.0 / 3.0 - PI / 2.0)
+            + 2.0 * PI * (5.0 * a + det::powi(r, 3) * (5.0 / 6.0 - PI / 4.0));
+        let case = format!("r {r}, gap 2 r + {d:e}, side ({dx}, {dy}), seam {seam:?}");
+        let body = pocket_with_boss_rounded(dx, dy, 2.0 * r + d, r, seam)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(body.solid_count().unwrap(), 1, "{case}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let actual = volume(&body);
+        assert!(
+            rel(actual, expected) < 1e-9,
+            "{case}: {actual} != {expected}"
+        );
+    }
+}
+
+#[test]
+fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    // a quarter turn about z, `q` times
+    let turn = |q: usize, p: [f64; 3]| -> [f64; 3] {
+        let (mut x, mut y) = (p[0], p[1]);
+        for _ in 0..q {
+            (x, y) = (-y, x);
+        }
+        [x, y, p[2]]
+    };
+    let boxed = |q: usize, lo: [f64; 3], hi: [f64; 3]| {
+        let (a, b) = (turn(q, lo), turn(q, hi));
+        make_box(
+            [a[0].min(b[0]), a[1].min(b[1]), lo[2]],
+            [(a[0] - b[0]).abs(), (a[1] - b[1]).abs(), hi[2] - lo[2]],
+        )
+        .unwrap()
+    };
+    let (rho, a) = (0.2, 1.0 - PI / 4.0);
+    for q in 0..4 {
+        for rb in [0.1, 0.0999] {
+            let case = format!("turn {q}, boss round {rb}");
+            let wall = boxed(q, [9.0, -50.0, -20.0], [10.0, 0.0, 0.0]);
+            let plate = boxed(q, [0.0, 0.0, -20.0], [10.0, 1.0, 0.0]);
+            let mut b = boolean(wall, plate, BooleanOp::Union).unwrap().unwrap();
+            let c = turn(q, [9.2, 0.5, 0.0]);
+            let boss = make_cylinder([c[0], c[1], -0.5], rho, 1.5).unwrap();
+            b = boolean(b, boss, BooleanOp::Union).unwrap().unwrap();
+            let edges = [
+                edge_at(&b, turn(q, [10.0, -25.0, 0.0])),
+                edge_at(&b, turn(q, [9.0, -25.0, 0.0])),
+                edge_at(&b, turn(q, [9.2, 0.7, 0.0])),
+            ];
+            blend(
+                &b,
+                Blend::Round,
+                &edges,
+                &[0.5, 0.5, rb],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let want = 1200.0 + PI * rho * rho - a * 0.25 * 101.0
+                + 2.0 * PI * (rho * a * rb * rb + det::powi(rb, 3) * (5.0 / 6.0 - PI / 4.0));
+            let got = b.volume(1e-11).unwrap();
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "{case}: {got} vs closed form {want}"
+            );
+        }
     }
 }

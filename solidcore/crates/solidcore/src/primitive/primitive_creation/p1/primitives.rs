@@ -159,6 +159,26 @@ fn create_face(k: &mut Kernel, b: &mut Brep, surface: Surface, domain: Extent2d)
     create_face_id(k, b, surface, domain).map(|_| ())
 }
 
+fn create_face_strict(
+    k: &mut Kernel,
+    b: &mut Brep,
+    surface: Surface,
+    domain: Extent2d,
+) -> Result<()> {
+    with_face_env(k, b, |k, b, fenv| {
+        crate::topology::brep::p8::create_face_in_region_from_surface_strict(
+            k,
+            b,
+            None,
+            Some(surface),
+            &domain,
+            fenv,
+        )
+        .map(|made| made.face)
+    })
+    .map(|_| ())
+}
+
 fn stitch(k: &mut Kernel, b: &mut Brep) -> Result<()> {
     stitch_with_keys(k, b, &crate::topology::loopuse::notify_ref)
 }
@@ -335,6 +355,22 @@ fn stitch_faces_of(
         Some(outside) => stitch_and_orient_one_solid(k, b, &options, identity, outside),
         None => stitch_and_orient_with_identity(k, b, &options, identity),
     }
+}
+
+/// Stitches a capped linear sweep whose walls and caps share identical profile curves strictly
+/// within `b.tolerance()`, without squeezing short profile edges or splitting edges at nearby
+/// vertices.
+fn stitch_exact_sweep(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    use crate::query::brep::BrepIdentity;
+    use crate::topology::brep::p5::stitch_and_orient_exact_sweep;
+    let keys = |object| {
+        crate::topology::brep::p2::caller_cache_key(&crate::topology::loopuse::notify_ref, object)
+    };
+    let identity = Some(BrepIdentity {
+        keys: &keys,
+        ..BrepIdentity::default()
+    });
+    stitch_and_orient_exact_sweep(k, b, identity)
 }
 
 /// Stitches the walls of an uncapped sweep, whose lamina edges are the profile's two
@@ -1470,13 +1506,27 @@ impl PrimitiveCreation {
                     let ends = curve.ends(k)?;
                     let tangent = (ends.end - ends.start).unitize_or_z();
                     if tangent.dot(sweep_dir).abs() < EFF_ZERO {
-                        Some(Surface::from(Plane::new(
-                            ends.start,
-                            tangent,
-                            sweep_dir,
-                            Vec2::new((ends.end - ends.start).length(), distance),
-                            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
-                        )))
+                        let len = (ends.end - ends.start).length();
+                        let tol = brep.tolerance();
+                        // Keep the underlying plane's natural UV patch wider than 2 * tol so
+                        // `assert_valid` does not reject a narrow wall in `(tol, 2 * tol]` as
+                        // having coincident opposite iso-boundaries; trim the face to `[0, u_max]`.
+                        let (scale_x, u_max) = if tol > 0.0 && len > 0.0 && len <= 2.0 * tol {
+                            let sx = 10.0 * tol;
+                            (sx, len / sx)
+                        } else {
+                            (len, 1.0)
+                        };
+                        Some((
+                            Surface::from(Plane::new(
+                                ends.start,
+                                tangent,
+                                sweep_dir,
+                                Vec2::new(scale_x, distance),
+                                &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+                            )),
+                            Extent2d::from_bounds(0.0, 0.0, u_max, 1.0),
+                        ))
                     } else {
                         None
                     }
@@ -1539,7 +1589,7 @@ impl PrimitiveCreation {
                 } else {
                     None
                 };
-                let Some(surface) = surface else {
+                let Some((surface, domain)) = surface else {
                     let copy = curve.copy(k)?;
                     let mut extrusion = SurfOfExtrusion::create_canonical(k, copy, sweep_dir)?;
                     extrusion.adjust_step_uv_domain(k, &analytic_domain)?;
@@ -1547,8 +1597,7 @@ impl PrimitiveCreation {
                     extrusion_face(k, brep, &extrusion, domain)?;
                     continue;
                 };
-                let domain = surface.natural_uv_domain_with_nurb(k)?;
-                create_face(k, brep, surface, domain)?;
+                create_face_strict(k, brep, surface, domain)?;
             }
             if cap_ends {
                 planar_faces(k, brep, self.region(), &curves, brep.tolerance())?;
@@ -1568,7 +1617,11 @@ impl PrimitiveCreation {
                 } else {
                     None
                 };
-                stitch_solid(k, brep, outside)?;
+                if outside.is_some() {
+                    stitch_solid(k, brep, outside)?;
+                } else {
+                    stitch_exact_sweep(k, brep)?;
+                }
             } else {
                 // the profile's two copies stay open: the walls are a sheet
                 stitch_open(k, brep)?;

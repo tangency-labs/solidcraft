@@ -429,7 +429,12 @@ fn designs_from_before_bend_edges_open_as_recognize_of_the_plate() {
     // An older design keeps the numbering of the pieces it was saved with (#3902), and the order
     // of the pieces it splits bodies into (#21552).
     let mut same = solidcraft_doc::Document::clone(&s.doc);
-    same.features.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order) = (true, true));
+    // Its features with saved face names resolve a bare name by the piece its point lies on
+    // (format pending plain-face-names).
+    same.features.iter_mut().for_each(|f| {
+        (f.kernel_piece_order, f.least_face_piece_order) = (true, true);
+        f.plain_face_names = !f.face_names.is_empty();
+    });
     // Its rules' hem gaps were inner radii: doubled, they are the same hems (format pending
     // sheet-hem-gap).
     same.sheet.rules.iter_mut().for_each(|r| r.hem_gap = format!("2 * ({})", r.hem_gap));
