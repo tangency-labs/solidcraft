@@ -1540,9 +1540,11 @@ impl SolveApp {
         app
     }
 
-    /// Translate text using the active language preference.
-    pub fn tr(&self, msg: solidcraft_ui_text::Msg) -> &'static str {
-        solidcraft_ui_text::Locale::for_language(&self.preferences.language).tr(msg)
+    /// Translate text using the active language preference: a checked message, `tr!(app, "id")`.
+    /// A string id (`app.tr("ui.x")`, from before `tr!`) still reads as [`Self::tr_by_id`] does,
+    /// so older branches keep compiling; new code writes `tr!` (see `solidcraft_ui_text::Key`).
+    pub fn tr<'a>(&self, msg: impl solidcraft_ui_text::Key<'a>) -> &'a str {
+        msg.read(solidcraft_ui_text::Locale::for_language(&self.preferences.language))
     }
 
     /// The message with the id `id` in the active language, for an id built at run time. An id
