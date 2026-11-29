@@ -4831,6 +4831,42 @@ fn a_patterns_join_makes_one_body_of_the_copies_that_touch() {
     assert!(error.is_err(), "{error:?}");
 }
 
+/// A pattern or mirror of a plate and a boss joined onto it: each copied boss joins its own copied
+/// plate. Before, every copy of the boss was joined to the original plate, so a copy that didn't
+/// touch it was left out (or floated as a body of its own) and the copied plate had no boss.
+#[test]
+fn a_copied_join_lands_on_the_copy_of_its_own_body() {
+    let plate_and_boss = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate", "name": "PlateBox"}));
+        run(
+            s,
+            "solid.box",
+            json!({"corner": [4, 2, 5], "length": 4, "width": 4, "height": 3, "operation": "join", "targets": ["Plate"], "name": "Boss"}),
+        );
+    };
+    let one = 20.0 * 10.0 * 5.0 + 4.0 * 4.0 * 3.0;
+    let copies = [
+        (
+            "rectangular pattern",
+            "solid.pattern.rectangular",
+            json!({"features": ["PlateBox", "Boss"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40}),
+        ),
+        ("mirror", "solid.mirror", json!({"features": ["PlateBox", "Boss"], "plane": {"origin": [-10, 0, 0], "normal": [1, 0, 0]}})),
+    ];
+    for (what, id, params) in copies {
+        let mut s = Session::default();
+        plate_and_boss(&mut s);
+        run(&mut s, id, params);
+        let names = body_names(&s);
+        let want = if id == "solid.mirror" { 2 } else { 3 };
+        assert_eq!(names.len(), want, "{what}: a body per plate, no loose boss: {names:?}");
+        for name in &names {
+            let v = s.model.state().bodies.iter().find(|b| &b.name == name).and_then(|b| solidcraft_kernel::measure(&b.body).ok()).map(|m| m.volume);
+            assert!(v.is_some_and(|v| rel(v, one) < 1e-6), "{what}: {name} is a plate with its boss: {v:?} vs {one}");
+        }
+    }
+}
+
 /// Regression (#21548): deleting sibling occurrences of a component whose body was patterned and
 /// then mirrored must not break the mirror when `mirror_copy_frame` migrates the pattern copy
 /// between the root and the now-single-placed component (and adding a sibling occurrence back
