@@ -206,17 +206,13 @@ fn preview(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State, width: f32)
                     from_menu: false,
                 });
             }
-            ui_kit::navigation_context(&response, |ui| {
-                for (key, enabled) in [("left", index > 0), ("right", index + 1 < app.preferences.navigation_bar.slots.len()), ("remove", true)] {
-                    let label = format!("navbar.custom.{key}");
-                    let mut item = ui_kit::NavigationMenuRow::new(key, app.tr(&label), "");
-                    item.enabled = enabled;
-                    if item.show(ui).clicked() {
-                        edit(app, state, index, key);
-                        ui.close();
-                    }
-                }
-            });
+            let items: Vec<_> = [("left", index > 0), ("right", index + 1 < app.preferences.navigation_bar.slots.len()), ("remove", true)]
+                .into_iter()
+                .map(|(key, enabled)| ui_kit::Item::action(key, app.tr(&format!("navbar.custom.{key}")), "").on_if(enabled))
+                .collect();
+            if let Some(picked) = ui_kit::Menu::context_items(&response, &items) {
+                edit(app, state, index, &picked.id);
+            }
         }
     }
     slot_count(app, ui, stage, bar.rect);
@@ -283,7 +279,7 @@ fn drop_on_preview(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State, tar
                 ui_kit::NavigationButton {
                     id: slot.id,
                     label: app.tr(slot.label),
-                    icon: slot.current_icon(app.ui.visual_style),
+                    icon: slot.current_icon(crate::navigation_slots::value(&app.ui, slot)),
                     selected: false,
                     kind: slot.kind,
                     labels: false,
@@ -322,7 +318,7 @@ fn inspector(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         return;
     };
     inspector_header(app, ui, state, index, slot);
-    if slot.id == "visual_style" {
+    if !slot.value_icons.is_empty() {
         let mut selected = usize::from(app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconOnly);
         segments(ui, "shows", &mut selected, &["navbar.custom.icon_value", "navbar.custom.icon_only"], |index| {
             app.preferences
@@ -364,7 +360,7 @@ fn inspector_header(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State, in
     ui.scope_builder(egui::UiBuilder::new().max_rect(name).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         if !slot.icon.is_empty() && name.width() >= t.form_icon_size {
             let (icon, _) = ui.allocate_exact_size(vec2(t.form_icon_size, t.form_icon_size), Sense::hover());
-            crate::icons::paint_ink(ui.painter(), icon, slot.current_icon(app.ui.visual_style), t.form_dim);
+            crate::icons::paint_ink(ui.painter(), icon, slot.current_icon(crate::navigation_slots::value(&app.ui, slot)), t.form_dim);
         }
         ui_kit::text(ui, app.tr(slot.label), ui_kit::Text::NameCell(true));
     });
@@ -445,7 +441,13 @@ fn available(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                     continue;
                 }
                 let dragging = egui::DragAndDrop::payload::<Drag>(ui.ctx()).is_some_and(|payload| payload.from_menu && payload.id.slot == slot.id);
-                let (tile, add) = ui_kit::navigation_tile(ui, slot.id, app.tr(slot.label), slot.current_icon(app.ui.visual_style), dragging);
+                let (tile, add) = ui_kit::navigation_tile(
+                    ui,
+                    slot.id,
+                    app.tr(slot.label),
+                    slot.current_icon(crate::navigation_slots::value(&app.ui, slot)),
+                    dragging,
+                );
                 let tile = tile.backing_on_hover_text(&caption);
                 scenario::publish_target(&format!("prefs:navbar:tile:{}", slot.id), tile.rect);
                 scenario::publish_target(&format!("prefs:navbar:add:{}", slot.id), add.rect);

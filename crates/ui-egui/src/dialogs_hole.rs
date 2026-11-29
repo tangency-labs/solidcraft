@@ -52,39 +52,74 @@ pub(crate) fn clearance_table_diameter(opts: &HoleOpts) -> Option<f64> {
     solidcraft_engine::cmd::clearance_diameter(&opts.clearance_size, fit)
 }
 
-/// The cap screw heads a clearance counterbore can be sized to: (label id, the command's `head`;
-/// none for a counterbore typed by hand).
-pub(crate) const SCREW_HEADS: [(&str, Option<&str>); 3] =
-    [("None", None), ("ui.head_socket", Some("ISO 4762")), ("ui.head_button", Some("ISO 7380-1"))];
+/// The screw heads a clearance counterbore or countersink can be sized to: (label id, the
+/// command's `head`; none for a recess typed by hand). New heads go at the end: presets keep a
+/// head by its place here.
+pub(crate) const SCREW_HEADS: [(&str, Option<&str>); 4] =
+    [("None", None), ("ui.head_socket", Some("ISO 4762")), ("ui.head_button", Some("ISO 7380-1")), ("ui.head_countersunk", Some("ISO 10642"))];
 
-/// The counterbore the options' screw head makes for their bolt size, with the command's
-/// default gap: (diameter, depth) as the counterbore fields take them. None without a head, or
-/// for a size the head's standard does not have.
-pub(crate) fn head_counterbore_texts(opts: &HoleOpts) -> Option<(String, String)> {
-    let standard = SCREW_HEADS.get(opts.head)?.1?;
-    let (d, h) = solidcraft_engine::cmd::head_counterbore(standard, &opts.clearance_size)?;
-    Some((format!("{d} mm"), format!("{h} mm")))
+/// The Hole Type a head's recess is (the dialog's: 1 counterbore, 2 countersink): a countersunk
+/// head sits in a countersink, a cap screw's in a counterbore.
+pub(crate) fn head_hole_kind(standard: &str) -> usize {
+    if standard == "ISO 10642" { 2 } else { 1 }
 }
 
-/// Why a clearance counterbore's head gives no counterbore: the head's standard has no head for
-/// the bolt size. None when it does, or without a head.
-pub(crate) fn head_problem(opts: &HoleOpts) -> Option<String> {
-    let standard = SCREW_HEADS.get(opts.head)?.1?;
-    head_counterbore_texts(opts)
+/// The options' screw head, if it is one for a hole of Hole Type `kind`.
+fn head_for(opts: &HoleOpts, kind: usize) -> Option<&'static str> {
+    SCREW_HEADS.get(opts.head)?.1.filter(|standard| head_hole_kind(standard) == kind)
+}
+
+/// The recess the options' screw head makes for their bolt size in a hole of Hole Type `kind`,
+/// with the command's default gap, as the dialog's fields take it: a counterbore's diameter and
+/// depth, or a countersink's diameter and angle. None without a head of that kind, or for a size
+/// the head's standard does not have.
+pub(crate) fn head_texts(opts: &HoleOpts, kind: usize) -> Option<(String, String)> {
+    let standard = head_for(opts, kind)?;
+    match kind {
+        2 => solidcraft_engine::cmd::head_countersink(standard, &opts.clearance_size).map(|d| (format!("{d} mm"), "90 deg".to_string())),
+        _ => solidcraft_engine::cmd::head_counterbore(standard, &opts.clearance_size).map(|(d, h)| (format!("{d} mm"), format!("{h} mm"))),
+    }
+}
+
+/// The counterbore the options' screw head makes for their bolt size, with the command's
+/// default gap: (diameter, depth) as the counterbore fields take them. None without a cap screw
+/// head, or for a size the head's standard does not have.
+pub(crate) fn head_counterbore_texts(opts: &HoleOpts) -> Option<(String, String)> {
+    head_texts(opts, 1)
+}
+
+/// Why a clearance recess's head gives no recess in a hole of Hole Type `kind`: the head's
+/// standard has no head for the bolt size. None when it does, or without a head of that kind.
+pub(crate) fn head_problem_for(opts: &HoleOpts, kind: usize) -> Option<String> {
+    let standard = head_for(opts, kind)?;
+    head_texts(opts, kind)
         .is_none()
         .then(|| solidcraft_ui_text::format("hole.no_head", &[("standard", standard), ("size", opts.clearance_size.trim())]))
 }
 
-/// A clearance counterbore's Head row: the cap screw head it seats (ISO 4762 socket head or
-/// ISO 7380-1 button head). A new head or bolt size fills the counterbore's diameter and depth
-/// with the head's and its gap, which stay editable; OK then sends `head`, and the diameter or
-/// depth only when they were changed.
-pub(crate) fn head_row(ui: &mut egui::Ui, opts: &mut HoleOpts, cb_diameter: &mut String, cb_depth: &mut String) {
+/// [`head_problem_for`] a counterbore.
+pub(crate) fn head_problem(opts: &HoleOpts) -> Option<String> {
+    head_problem_for(opts, 1)
+}
+
+/// A clearance recess's Head row, for a hole of Hole Type `kind`: a counterbore lists the cap
+/// screw heads it seats (ISO 4762 socket head, ISO 7380-1 button head), a countersink the
+/// countersunk head (ISO 10642). A new head or bolt size fills the recess's fields (`top`, the
+/// diameter, and `second`, the counterbore's depth or the countersink's angle) with the head's and
+/// its gap, which stay editable; OK then sends `head`, and a field only when it was changed. A head
+/// of the other Hole Type (chosen before the type changed) counts as none.
+pub(crate) fn head_row(ui: &mut egui::Ui, opts: &mut HoleOpts, kind: usize, top: &mut String, second: &mut String) {
+    // The heads this Hole Type lists, by their place in `SCREW_HEADS`: None first.
+    let listed: Vec<usize> =
+        (0..SCREW_HEADS.len()).filter(|i| SCREW_HEADS.get(*i).and_then(|h| h.1).is_none_or(|s| head_hole_kind(s) == kind)).collect();
+    if !listed.contains(&opts.head) {
+        opts.head = 0;
+    }
     crate::dialogs::form_row(ui, "ui.screw_head", |ui| {
-        let labels: Vec<&str> = SCREW_HEADS.iter().map(|h| h.0).collect();
-        let mut selected = opts.head.min(SCREW_HEADS.len() - 1);
+        let labels: Vec<&str> = listed.iter().filter_map(|i| SCREW_HEADS.get(*i).map(|h| h.0)).collect();
+        let mut selected = listed.iter().position(|i| *i == opts.head).unwrap_or(0);
         crate::dialogs::combo(ui, "hole_screw_head", &labels, &mut selected);
-        opts.head = selected;
+        opts.head = listed.get(selected).copied().unwrap_or(0);
     });
     if opts.head == 0 {
         opts.head_filled = None;
@@ -92,13 +127,13 @@ pub(crate) fn head_row(ui: &mut egui::Ui, opts: &mut HoleOpts, cb_diameter: &mut
     }
     let key = (opts.head, opts.clearance_size.trim().to_string());
     if opts.head_filled.as_ref() != Some(&key) {
-        if let Some((d, h)) = head_counterbore_texts(opts) {
-            *cb_diameter = d;
-            *cb_depth = h;
+        if let Some((d, h)) = head_texts(opts, kind) {
+            *top = d;
+            *second = h;
         }
         opts.head_filled = Some(key);
     }
-    if let Some(problem) = head_problem(opts) {
+    if let Some(problem) = head_problem_for(opts, kind) {
         crate::dialogs::form_row(ui, "", |ui| {
             ui.label(egui::RichText::new(problem).color(Tokens::get().warning));
         });
@@ -176,7 +211,12 @@ pub(crate) fn dims(kind: usize, opts: &HoleOpts, to_object: bool) -> Vec<Dim> {
 
 /// Tapped bores use the engine's catalogued cut-tap drill, including Unified and parallel pipe sizes.
 /// A custom draft with an error must not illustrate its stale, last valid designation.
-pub(crate) fn bore_diameter(diameter: &str, opts: &HoleOpts, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) -> Option<f64> {
+pub(crate) fn bore_diameter(
+    doc: &solidcraft_engine::doc::Document,
+    diameter: &str,
+    opts: &HoleOpts,
+    eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
+) -> Option<f64> {
     if opts.clearance {
         match opts.clearance_diameter.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
             Some(d) => eval(d, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0),
@@ -188,7 +228,7 @@ pub(crate) fn bore_diameter(diameter: &str, opts: &HoleOpts, eval: &dyn Fn(&str,
         }
         match opts.drill.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
             Some(drill) => eval(drill, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0),
-            None => solidcraft_engine::doc::parse_tapped_thread(&opts.thread).map(|size| size.tap_drill),
+            None => crate::dialogs_thread::tapped_size(doc, &opts.thread).ok().map(|size| size.tap_drill),
         }
     } else {
         eval(diameter, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0)
@@ -228,7 +268,14 @@ pub(crate) enum Choice {
 
 /// A small section of the hole the form would make with `choice` picked, without its sizes:
 /// what a dropdown option shows while hovered, so its name need not be known to pick it.
-pub(crate) fn preview(ui: &mut egui::Ui, form: &Kind, to_object: bool, choice: Choice, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) {
+pub(crate) fn preview(
+    doc: &solidcraft_engine::doc::Document,
+    ui: &mut egui::Ui,
+    form: &Kind,
+    to_object: bool,
+    choice: Choice,
+    eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
+) {
     let mut k = form.clone();
     let mut to_object = to_object;
     let Kind::Hole { kind, opts, .. } = &mut k else { return };
@@ -244,7 +291,7 @@ pub(crate) fn preview(ui: &mut egui::Ui, form: &Kind, to_object: bool, choice: C
         }
         Choice::Angled(on) => opts.angled = on,
     }
-    let Some(s) = section(&k, to_object, eval) else { return };
+    let Some(s) = section(doc, &k, to_object, eval) else { return };
     let t = Tokens::get();
     let (r, _) = ui.allocate_exact_size(vec2(t.form_label_width, t.control_height * 3.5), egui::Sense::hover());
     // `paint` keeps the right of its picture for dimensions; with none, the material fills `r`.
@@ -254,13 +301,13 @@ pub(crate) fn preview(ui: &mut egui::Ui, form: &Kind, to_object: bool, choice: C
 }
 
 /// What the form's hole looks like, for its picture.
-fn section(k: &Kind, to_object: bool, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) -> Option<Section> {
+fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) -> Option<Section> {
     let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = k else { return None };
     let kind = *kind;
     let len = |e: &str| eval(e, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0);
     let angle = |e: &str, lo: f64, hi: f64, or: f64| eval(e, ValueKind::Angle).filter(|v| v.is_finite()).map_or(or, |v| (v / 2.0).clamp(lo, hi));
     let top = if kind == 2 { cs_diameter.as_str() } else { cb_diameter.as_str() };
-    let bore = bore_diameter(diameter, opts, eval);
+    let bore = bore_diameter(doc, diameter, opts, eval);
     let ratio = match (bore, len(top)) {
         (Some(d), Some(t)) if kind != 0 => (d / t).clamp(0.3, 0.8) as f32,
         _ if kind != 0 => 0.55,
@@ -300,8 +347,14 @@ fn section(k: &Kind, to_object: bool, eval: &dyn Fn(&str, ValueKind) -> Option<f
 
 /// The section and its sizes (`ui_kit::figure_rows`): the picture in the label column, the
 /// fields beside it. Returns whether Enter was accepted in a field.
-pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Kind, to_object: bool, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) -> bool {
-    let Some(section) = section(k, to_object, eval) else { return false };
+pub(crate) fn rows(
+    doc: &solidcraft_engine::doc::Document,
+    ui: &mut egui::Ui,
+    k: &mut Kind,
+    to_object: bool,
+    eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
+) -> bool {
+    let Some(section) = section(doc, k, to_object, eval) else { return false };
     let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = k else { return false };
     let kind = *kind;
     let dims = dims(kind, opts, to_object);
@@ -627,17 +680,21 @@ mod tests {
     fn tapped_section_uses_the_current_nominal_size_and_pitch() {
         let mut opts = HoleOpts { tapped: true, thread: "M8".into(), ..HoleOpts::default() };
         let stale_diameter = |_: &str, _: ValueKind| Some(4.0);
-        assert_eq!(bore_diameter("4 mm", &opts, &stale_diameter), Some(6.8));
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter), Some(6.8));
         opts.thread = "M8x1.2".into();
-        assert_eq!(bore_diameter("4 mm", &opts, &stale_diameter), Some(6.8));
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter), Some(6.8));
         for (designation, drill) in [("G 1/4", 11.75), ("Rp 1/4", 11.4), ("1/4-20 UNC", 5.1054)] {
             opts.thread = designation.into();
-            assert_eq!(bore_diameter("4 mm", &opts, &stale_diameter), Some(drill), "{designation}");
+            assert_eq!(
+                bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter),
+                Some(drill),
+                "{designation}"
+            );
         }
         opts.thread = "invalid".into();
-        assert_eq!(bore_diameter("4 mm", &opts, &stale_diameter), None);
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter), None);
         opts.tapped = false;
-        assert_eq!(bore_diameter("4 mm", &opts, &stale_diameter), Some(4.0));
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter), Some(4.0));
     }
 
     /// A clearance counterbore's head fills the counterbore with the command's own numbers, and
@@ -652,31 +709,67 @@ mod tests {
         assert_eq!(head_counterbore_texts(&opts), Some(("8 mm".to_string(), "4.5 mm".to_string())));
         assert_eq!(head_problem(&opts), None);
         opts.head = 2;
-        opts.clearance_size = "M2".into();
+        opts.clearance_size = "M14".into();
         assert_eq!(head_counterbore_texts(&opts), None);
         let problem = head_problem(&opts).unwrap_or_default();
-        assert!(problem.contains("ISO 7380-1") && problem.contains("M2"), "{problem}");
+        assert!(problem.contains("ISO 7380-1") && problem.contains("M14"), "{problem}");
+    }
+
+    /// #17728: a countersunk head fills a countersink (Ø and 90°), and each Hole Type sees only
+    /// its own heads: a countersunk head gives a counterbore nothing, a socket head a countersink.
+    #[test]
+    fn countersunk_head_fills_the_countersink_only() {
+        crate::i18n::install();
+        let countersunk = SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 10642")).unwrap();
+        let mut opts = HoleOpts { clearance: true, clearance_size: "M6".into(), head: countersunk, ..HoleOpts::default() };
+        assert_eq!(head_texts(&opts, 2), Some(("14.44 mm".to_string(), "90 deg".to_string())));
+        assert_eq!((head_counterbore_texts(&opts), head_problem(&opts)), (None, None), "not a counterbore's head");
+        opts.clearance_size = "M1.6".into();
+        assert_eq!(head_texts(&opts, 2), None);
+        let problem = head_problem_for(&opts, 2).unwrap_or_default();
+        assert!(problem.contains("ISO 10642") && problem.contains("M1.6"), "{problem}");
+        opts.head = 1;
+        assert_eq!((head_texts(&opts, 2), head_problem_for(&opts, 2)), (None, None), "a socket head gives a countersink nothing");
+    }
+
+    #[test]
+    fn new_clearance_counterbore_follows_the_bolt_size() {
+        crate::i18n::install();
+        let app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let mut form = crate::dialogs::Dialog::for_command(&app, "solid.hole").unwrap().kind;
+        let ctx = crate::fonts::test_context();
+        let mut counterbore_for = |size: &str| {
+            let Kind::Hole { kind, opts, cb_diameter, cb_depth, .. } = &mut form else { panic!("expected Hole") };
+            *kind = 1;
+            opts.clearance = true;
+            opts.clearance_size = size.into();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| head_row(ui, opts, *kind, cb_diameter, cb_depth));
+            output.textures_delta.clear();
+            (cb_diameter.clone(), cb_depth.clone())
+        };
+        assert_eq!(counterbore_for("M3"), ("6.5 mm".to_string(), "3.5 mm".to_string()));
+        assert_eq!(counterbore_for("M5"), ("9.5 mm".to_string(), "5.5 mm".to_string()));
     }
 
     #[test]
     fn clearance_section_uses_the_table_or_the_typed_diameter() {
         let mut opts = HoleOpts { clearance: true, clearance_size: "M4".into(), ..HoleOpts::default() };
         let stale_diameter = |_: &str, _: ValueKind| Some(9.0);
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), Some(4.5), "M4 normal fit");
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(4.5), "M4 normal fit");
         opts.clearance_fit = 0;
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), Some(4.3), "M4 close fit");
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(4.3), "M4 close fit");
         opts.clearance_fit = 2;
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), Some(4.8), "M4 loose fit");
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(4.8), "M4 loose fit");
         opts.clearance_size = "M64".into();
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), Some(74.0));
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(74.0));
         opts.clearance_size = "M7".into();
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), None, "no M7 in ISO 273");
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), None, "no M7 in ISO 273");
         opts.clearance_size = "M4".into();
         opts.clearance_diameter = Some("4.6 mm".into());
         let typed = |e: &str, _: ValueKind| if e == "4.6 mm" { Some(4.6) } else { None };
-        assert_eq!(bore_diameter("9 mm", &opts, &typed), Some(4.6), "a typed diameter wins");
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &typed), Some(4.6), "a typed diameter wins");
         opts.clearance = false;
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), Some(9.0));
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(9.0));
     }
 
     #[test]
@@ -706,7 +799,7 @@ mod tests {
             let mut size = egui::Vec2::ZERO;
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 let before = ui.min_rect();
-                preview(ui, &form, false, choice, &|_, _| Some(10.0));
+                preview(&solidcraft_engine::doc::Document::new("preview"), ui, &form, false, choice, &|_, _| Some(10.0));
                 size = ui.min_rect().size() - before.size();
             });
             // egui hands back a texture delta this test never uploads; epaint panics when one is
@@ -746,7 +839,9 @@ mod tests {
                     egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 20.0, 700.0))), ..Default::default() },
                     |ui| {
                         ui.set_width(width);
-                        crate::ui_kit::scope(ui, |ui| rows(ui, &mut kind, false, &|_, _| Some(10.0)));
+                        crate::ui_kit::scope(ui, |ui| {
+                            rows(&solidcraft_engine::doc::Document::new("preview"), ui, &mut kind, false, &|_, _| Some(10.0))
+                        });
                     },
                 );
                 output.textures_delta.clear();

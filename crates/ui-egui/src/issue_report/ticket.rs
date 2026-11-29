@@ -91,6 +91,87 @@ pub fn system(app: &SolveApp, ctx: Option<&egui::Context>) -> (serde_json::Map<S
     (f, s)
 }
 
+/// The system info of a report about a crash: the graphics of the run that crashed, from its
+/// crash report, in place of this run's. After a crash at startup this run is often safe mode on
+/// the software renderer, which says nothing about the GPU that failed. This run's graphics stay,
+/// as `reported_from`. Unchanged when the crash report names no renderer.
+pub fn crashed_system(report: &Value, fields: &mut serde_json::Map<String, Value>, text: &mut String) {
+    let Some(environment) = report.get("system").and_then(|s| s.get("environment")).and_then(Value::as_str).filter(|e| !e.trim().is_empty()) else {
+        return;
+    };
+    let environment = super::limited(environment, 500);
+    let version = report.get("app").and_then(|a| a.get("version")).and_then(Value::as_str).unwrap_or_default();
+    let mut from = serde_json::Map::new();
+    for key in ["renderer", "gpu", "graphics_api"] {
+        if let Some(v) = fields.remove(key) {
+            from.insert(key.into(), v);
+        }
+    }
+    let mut failed = json!({ "environment": environment });
+    if !version.is_empty() {
+        failed["version"] = json!(super::limited(version, 100));
+    }
+    // The text's graphics lines become the crashed run's; this run's go on a labelled line.
+    let (renderer_line, api_line) = match solidcraft_engine::crash::graphics(&environment) {
+        Some(g) => {
+            let api = g.api_id().unwrap_or(g.api.as_str()).to_string();
+            let renderer = if g.device_type.as_deref() == Some("Cpu") { "CPU" } else { "GPU" };
+            let gpu = match &g.device_type {
+                Some(t) => format!("{} ({}, {t})", g.adapter, g.api),
+                None => g.adapter.clone(),
+            };
+            let mut line = format!("Renderer: {renderer}, {gpu}");
+            if let Some(d) = &g.driver {
+                fields.insert("driver".into(), json!(super::limited(d, 200)));
+                line.push_str(&format!(", driver {d}"));
+            }
+            fields.insert("renderer".into(), json!(renderer));
+            fields.insert("gpu".into(), json!(gpu));
+            fields.insert("graphics_api".into(), json!(api));
+            failed["graphics_api"] = json!(api);
+            failed["gpu"] = json!(g.adapter);
+            (format!("{line} (the run that crashed)"), Some(format!("Graphics API: {api} (the run that crashed)")))
+        }
+        None => (format!("{environment} (the run that crashed)"), None),
+    };
+    fields.insert("crashed_run".into(), failed);
+    let mut lines: Vec<String> = Vec::new();
+    let mut placed = false;
+    for line in text.lines() {
+        if line.starts_with("Renderer:") || line.starts_with("Graphics API:") {
+            if !placed {
+                lines.push(renderer_line.clone());
+                lines.extend(api_line.clone());
+                placed = true;
+            }
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    if !placed {
+        lines.push(renderer_line);
+        lines.extend(api_line);
+    }
+    if !from.is_empty() {
+        let said: Vec<&str> = ["renderer", "gpu", "graphics_api"].iter().filter_map(|k| from.get(*k).and_then(Value::as_str)).collect();
+        lines.push(format!("Reported from: {}", said.join(", ")));
+        fields.insert("reported_from".into(), Value::Object(from));
+    }
+    *text = lines.join("\n");
+    text.push('\n');
+}
+
+/// The crashed run's own log lines, home folder as `~`: found by the run (`run`: its process and
+/// start) the crash report names, in the logs kept from earlier runs (`log_file::run_tail_in`).
+fn crashed_log_lines(report: &Value) -> Option<Vec<String>> {
+    let run = report.get("run")?;
+    let pid = u32::try_from(run.get("pid")?.as_u64()?).ok()?;
+    let start = run.get("start")?.as_str()?;
+    let lines = crate::log_file::run_tail_in(crate::log_file::dir()?, pid, start, LOG_LINES, LOG_BYTES)?;
+    let home = super::home_text();
+    Some(lines.iter().map(|l| clean(l, home.as_deref(), 2000)).collect())
+}
+
 /// `s` as a report carries it: at most `limit` bytes, the home folder as `~`.
 fn clean(s: &str, home: Option<&str>, limit: usize) -> String {
     let s = super::limited(s, limit);
@@ -273,15 +354,18 @@ fn design_for(app: &SolveApp, crash: Option<&Value>) -> DesignChoice {
         {
             let name: String = entry.name.chars().filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).take(80).collect();
             let name = format!("{}.sc", if name.trim().is_empty() { "recovered" } else { name.trim() });
-            let bytes = solidcraft_engine::io::write_design(&doc);
-            return (
-                Some((name, bytes)),
-                Some("report.design_from_recovery"),
-                Some("the design kept for recovery when the last run ended, not opened"),
-            );
+            // A container, as the design's own file is: it carries binary data a JSON design can't.
+            if let Ok(bytes) = solidcraft_engine::io::write_design_container(&doc) {
+                return (
+                    Some((name, bytes)),
+                    Some("report.design_from_recovery"),
+                    Some("the design kept for recovery when the last run ended, not opened"),
+                );
+            }
         }
     }
-    (Some((design_name(app), solidcraft_engine::io::write_design(&app.session.doc))), None, None)
+    // A container, as the design's own file is: it carries binary data a JSON design can't.
+    (solidcraft_engine::io::write_design_container(&app.session.doc).ok().map(|bytes| (design_name(app), bytes)), None, None)
 }
 
 /// A failed importer reads a separate file; its error does not require the open design.
@@ -340,7 +424,17 @@ pub fn evidence(
         Some(r) => crash_steps(r),
         None => app.issue_report.steps.iter().cloned().collect(),
     };
-    let (system_fields, system_text) = system(app, ctx);
+    let (mut system_fields, mut system_text) = system(app, ctx);
+    if let Some(r) = &report {
+        crashed_system(r, &mut system_fields, &mut system_text);
+    }
+    // About a crash: the crashed run's own log, which may be several starts back by now; none when
+    // the logs kept no longer have it (never another run's in its place). A report from before
+    // reports named their run gets the end of this run's and the run before's, as it did.
+    let log = match &report {
+        Some(r) if r.get("run").is_some() => crashed_log_lines(r).unwrap_or_default(),
+        _ => log_lines(app),
+    };
     payload::Evidence {
         system: system_text,
         system_fields,
@@ -349,7 +443,7 @@ pub fn evidence(
         session,
         failing,
         steps,
-        log: log_lines(app),
+        log,
         screenshot: None,
         design,
         design_from,
@@ -359,7 +453,7 @@ pub fn evidence(
 
 /// The failed operation a draft was made for: its command and parameters as the command API
 /// took them, and its error.
-fn failing_of(draft: &Draft) -> Option<payload::Failing> {
+fn failing_of(app: &SolveApp, draft: &Draft) -> Option<payload::Failing> {
     if let Some((id, json)) = &draft.crash {
         let v: Value = serde_json::from_str(json).unwrap_or_default();
         let command = v.get("command").and_then(|c| c.get("command")).and_then(Value::as_str).map(str::to_string);
@@ -374,11 +468,22 @@ fn failing_of(draft: &Draft) -> Option<payload::Failing> {
             _ => None,
         };
         let code = (!kind.is_empty()).then(|| format!("{kind} ({id})"));
-        return Some(payload::Failing { command, params, error, origin, code });
+        return Some(payload::Failing { command, params, error, origin, code, failure_code: None });
     }
     let super::Origin::View { error: Some(error) } = &draft.origin else { return None };
     let (command, params) = draft.failed_command.clone().map_or((None, None), |(c, p)| (Some(c), Some(p)));
-    Some(payload::Failing { command, params, error: error.clone(), origin: None, code: None })
+    // The kernel call the error was made from, by its stable code: as a failed command or a
+    // preview gave it, else as a feature of the timeline that fails with this error keeps it.
+    let failure_code = solidcraft_engine::failure_code_of(error).or_else(|| {
+        let error = error.trim();
+        app.session
+            .model
+            .results
+            .iter()
+            .find(|r| r.error.as_deref().is_some_and(|e| !e.is_empty() && error.contains(e)))
+            .and_then(|r| r.error_code.clone())
+    });
+    Some(payload::Failing { command, params, error: error.clone(), origin: None, code: None, failure_code })
 }
 
 /// The description a failed operation's report starts with: what failed, how, and a line
@@ -437,7 +542,7 @@ pub fn outgoing(draft: &Draft, ticket: &TicketDraft) -> payload::Outgoing {
 
 /// The form for a draft, pre-filled with what the app knows.
 pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>) -> TicketDraft {
-    let failing = failing_of(draft);
+    let failing = failing_of(app, draft);
     let evidence = evidence(app, ctx, failing.clone(), draft.crash.clone());
     let label = draft.title_prefix.trim_end_matches(": ").to_string();
     let (title, description) = match &failing {
@@ -448,7 +553,7 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
         _ => (draft.title.clone(), draft.description.clone()),
     };
     let mut form = payload::Form { app: api::DEFAULT_APP.into(), title, description, kind: payload::Kind::Bug };
-    // The crash report, like the design, is the person's to tick: never ticked to start with.
+    // The crash report's details start ticked (the person can untick them); the design never does.
     let mut ticks = payload::Ticks::default();
     if let Some(ask) = &draft.agent {
         // What the agent asked for, but the design and crash report stay the person's to tick.
@@ -601,9 +706,17 @@ pub fn without_unanswered(description: &str) -> String {
 /// What the dialog shows instead of the form once Send was pressed.
 enum Phase {
     Form,
-    Sending { done: usize, total: usize },
+    Sending {
+        done: usize,
+        total: usize,
+    },
     Opened(String),
-    Error { why: String, kept: bool },
+    /// The same report was sent a few minutes ago: its page, offered instead of a second one.
+    AlreadySent(String),
+    Error {
+        why: String,
+        kept: bool,
+    },
 }
 
 fn phase(app: &SolveApp, id: u64) -> Phase {
@@ -615,6 +728,7 @@ fn phase(app: &SolveApp, id: u64) -> Phase {
     }
     match &app.tickets.outcome {
         Some(Outcome::Opened(url)) => Phase::Opened(url.clone()),
+        Some(Outcome::AlreadySent(url)) => Phase::AlreadySent(url.clone()),
         Some(Outcome::Queued(why)) => Phase::Error { why: why.clone(), kept: true },
         Some(Outcome::Failed(why)) => Phase::Error { why: why.clone(), kept: false },
         _ => Phase::Form,
@@ -656,6 +770,16 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
         Phase::Opened(url) => {
             ui_kit::text(ui, tr("report.thanks"), ui_kit::Text::Heading("report.thanks"));
             note(ui, "report.opened", tr("report.opened"));
+            link_with_copy(ui, &url);
+            let r = ui_kit::button(ui, tr("report.open_again"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("report:open_again", r.rect);
+            if r.clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+        Phase::AlreadySent(url) => {
+            ui_kit::text(ui, tr("report.already_sent_title"), ui_kit::Text::Heading("report.already_sent_title"));
+            note(ui, "report.already_sent", tr("report.already_sent"));
             link_with_copy(ui, &url);
             let r = ui_kit::button(ui, tr("report.open_again"), ui_kit::Button::Normal);
             crate::scenario::publish_target("report:open_again", r.rect);
@@ -784,7 +908,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     if retake {
         // Retake brings the whole report up to date, not only its picture; what was typed and
         // ticked stays.
-        ticket.evidence = evidence(app, Some(ctx), failing_of(draft), draft.crash.clone());
+        ticket.evidence = evidence(app, Some(ctx), failing_of(app, draft), draft.crash.clone());
     }
     if github {
         // The public GitHub draft, as before tickets: same answers.

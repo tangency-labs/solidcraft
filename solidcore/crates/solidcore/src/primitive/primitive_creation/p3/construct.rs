@@ -19,9 +19,15 @@
 //! Not upstream (WR-404, tangency-labs/solidcore#411): the curve sweep's caps
 //! come from the side faces at the sweep's ends (`sweep_end_curves`), not the first
 //! and last `count` side faces.
+//! Not upstream (T-2272): the curve sweep joins each run of a profile's consecutive
+//! collinear lines into one line before joining the profile (`join_collinear_lines`), so
+//! the face swept from the run has one knot span across it, not one per line with the
+//! parameter speed jumping between them.
 //! Not upstream (tangency-labs/solidcore#2192, WR-675): a sweep along a closed path
 //! whose end sections lie on its start sections (`sweep_ends_coincide`) is not capped,
 //! so the stitch joins its side faces' end edges to their start edges.
+//! Not upstream: an exact path sweep whose face boundary is only approximately
+//! singular refuses, and the closed path is built piece by piece at the true offset.
 //! Not upstream (the SolidCraft fork's tangency-labs/smlib 5d3939e, WR-523, #1450):
 //! [`PrimitiveCreation::create_curve_sweep_with_placements`] reports the rigid motions
 //! carrying the profile onto the first, middle and last sections.
@@ -32,6 +38,13 @@
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
 //! joining. Parallel sections with coherent winding retain their correspondence.
+//! Not upstream: [`PrimitiveCreation::create_skin_from_faces_traced`] takes how the skin
+//! leaves its end sections ([`SkinEnd`]); a free end is the skin as it always was, a square
+//! one is skinned by [`crate::sweep::skin_ends`].
+//! Not upstream (#11759): a layer's skin whose control lines across the sections turn back
+//! on themselves (the chord-length parameters follow sections that widen by a jump) gets
+//! knots across the sections (`refined_across_sections`), so the check accepts its net;
+//! the surface is unchanged, and a skin whose net does not turn back is built as before.
 //! **Statuses pass on** (WR-662; SolidCraft change, tangency-labs/smlib c8f6a31): the
 //! statuses upstream drops here are returned (`SER`).
 
@@ -43,6 +56,8 @@ use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::CurvePropertyType;
 use crate::curve::curve::p7::PropertyAnalysisOptions;
 use crate::curve::curve::Curve;
+use crate::error::primitive::PrimitiveFailure;
+use crate::error::sweep::SweepFailure;
 use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::tol::ZONE_TOL_3D;
@@ -53,12 +68,14 @@ use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::{p1::PrimitiveCreation, SweepOptions};
 use crate::surface::procedural_sweep::ProceduralSweep;
+use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
 use crate::surface::surface::{
     p2::{BlendEndType, CurvatureType, DerivSurfDefinition},
     Surface,
 };
+use crate::sweep::skin_ends::{end_tangents_of, skinned_surface_with_end_tangents, SkinEnd};
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
-use crate::topology::{BrepId, EdgeuseId, FaceId};
+use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
 
 use super::skin_sources::{layer_sources, LoopSpans, NotTraced, Segment, SkinSources, SkinTrace};
 
@@ -109,9 +126,9 @@ fn linear_section_centroid(
         .iter()
         .all(|v| v.is_finite())
     {
-        return Err(SolidError::primitive_failed(
+        return Err(SolidError::primitive(
             OP,
-            "a section centroid is non-finite",
+            PrimitiveFailure::SectionNotFinite,
         ));
     }
     Ok(Some(centroid))
@@ -199,9 +216,9 @@ fn align_section_loop(
         let domain = joined.natural_interval();
         let range = domain.max() - domain.min();
         if !range.is_finite() || range <= 0.0 {
-            return Err(SolidError::primitive_failed(
+            return Err(SolidError::primitive(
                 OP,
-                "a section loop has no finite parameter interval",
+                PrimitiveFailure::SectionLoopNoInterval,
             ));
         }
         let (knots, _) = joined.knots(None)?;
@@ -217,9 +234,9 @@ fn align_section_loop(
             }
         }
         if !score.is_finite() {
-            return Err(SolidError::primitive_failed(
+            return Err(SolidError::primitive(
                 OP,
-                "section correspondence has a non-finite distance",
+                PrimitiveFailure::SectionNotFinite,
             ));
         }
         if score < best_score {
@@ -249,12 +266,25 @@ pub(super) fn target(primitive: &PrimitiveCreation, brep: BrepId) -> Result<Regi
         brep,
         primitive
             .region()
-            .ok_or_else(|| SolidError::primitive_missing(OP, "the target region"))?,
+            .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoRegion))?,
     ))
 }
-fn face_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
+/// The surface of a section face of the caller's skin
+/// ([`PrimitiveFailure::FaceWithoutSurface`] without one).
+fn section_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
     crate::topology::face::p2::surface(a.brep(face.0)?, face.1)?
-        .ok_or_else(|| SolidError::primitive_missing(OP, "the face's surface"))
+        .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::FaceWithoutSurface))
+}
+
+/// The surface of a side face the sweep made: each is made on its swept surface, so one
+/// without a surface is the kernel's fault.
+fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
+    crate::topology::face::p2::surface(a.brep(face.0)?, face.1)?.ok_or_else(|| {
+        SolidError::primitive_broken_link(
+            OP,
+            "a side face the sweep made has no surface, though each is made on its swept surface",
+        )
+    })
 }
 
 /// Not upstream: section faces that are planes, three or more, all parallel to the first
@@ -286,7 +316,7 @@ impl SectionPlanes {
         }
         let mut planes = Vec::new();
         for &face in faces {
-            match face_surface(a, face)?.kind() {
+            match section_surface(a, face)?.kind() {
                 SurfaceKind::Plane(p) => {
                     let (point, normal, _) = p.is_planar();
                     planes.push((point, normal));
@@ -486,7 +516,15 @@ impl PrimitiveCreation {
         new_faces: &mut Vec<FaceId>,
     ) -> Result<()> {
         self.create_skin_from_faces_traced(
-            a, brep, faces, profiles, approx_tol, degree, new_faces, None,
+            a,
+            brep,
+            faces,
+            profiles,
+            approx_tol,
+            degree,
+            [SkinEnd::Free; 2],
+            new_faces,
+            None,
         )
     }
 
@@ -495,10 +533,18 @@ impl PrimitiveCreation {
     /// [`super::skin_sources`], tangency-labs/solidcore#3139). The faces and surfaces are
     /// those `create_skin_from_faces` makes; the trace adds no failure.
     ///
+    /// `ends` says how the skin leaves its first section and arrives at its last (not
+    /// upstream). With both [`SkinEnd::Free`] the skin is `create_skin_from_faces`'s; a
+    /// [`SkinEnd::Square`] end leaves square to its section's plane
+    /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
+    ///
     /// # Errors
     ///
-    /// Those of [`PrimitiveCreation::create_skin_from_faces`].
-    #[allow(clippy::too_many_arguments)] // upstream's arguments and the trace
+    /// Those of [`PrimitiveCreation::create_skin_from_faces`]; for a square end, those of
+    /// [`crate::sweep::skin_ends::end_tangents_of`] (sections that are not planar faces, an
+    /// end with no side to leave to) and of
+    /// [`crate::sweep::skin_ends::skin_with_end_tangents`].
+    #[allow(clippy::too_many_arguments)] // upstream's arguments, the ends and the trace
     pub fn create_skin_from_faces_traced(
         &mut self,
         a: &mut impl PrimitiveAccess,
@@ -507,6 +553,7 @@ impl PrimitiveCreation {
         profiles: &[BSplineCurve],
         approx_tol: f64,
         degree: usize,
+        ends: [SkinEnd; 2],
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -521,16 +568,18 @@ impl PrimitiveCreation {
         let mut untraced: Option<NotTraced> = None;
         let mut previous_section: Option<(Point3, Vec3)> = None;
         let mut previous_loops: Vec<BSplineCurve> = Vec::new();
+        // (the ends: each section's plane as its faces give it, before any turning)
+        let mut section_planes: Vec<Option<(Point3, Vec3)>> = Vec::new();
         for (i, &face) in faces.iter().enumerate() {
             let domain = crate::topology::face::p2::uv_domain(a.brep(face.0)?, face.1)?;
-            let normal = face_surface(a, face)?.evaluate_normal(
+            let normal = section_surface(a, face)?.evaluate_normal(
                 a.kernel(brep)?,
                 domain.evaluate(0.5, 0.5),
                 Side::Left,
                 Side::Left,
             )?;
             let planar = matches!(
-                face_surface(a, face)?.kind(),
+                section_surface(a, face)?.kind(),
                 crate::surface::surface::SurfaceKind::Plane(_)
             );
             let composites = a.face_composites_with_edges(face)?;
@@ -550,6 +599,7 @@ impl PrimitiveCreation {
             } else {
                 None
             };
+            section_planes.push(section);
             let mut reverse = false;
             let mut align = false;
             if let (Some((point, previous_normal)), Some((centroid, normal))) =
@@ -570,9 +620,12 @@ impl PrimitiveCreation {
             if i == 0 {
                 layer_count = composites.len();
             } else if layer_count != composites.len() {
-                return Err(SolidError::primitive_failed(
+                return Err(SolidError::primitive(
                     OP,
-                    "the faces have different numbers of layers",
+                    PrimitiveFailure::SectionLayersDiffer {
+                        first: layer_count,
+                        this: composites.len(),
+                    },
                 ));
             }
             let mut current_loops = Vec::new();
@@ -617,8 +670,25 @@ impl PrimitiveCreation {
         // (the trace: where each section's knots went, when asked; the surface is the same
         // either way)
         let want_maps = trace.is_some() && untraced.is_none();
+        // Not upstream: the directions square ends leave along, every layer alike. Free ends
+        // ask nothing of the sections.
+        let end_tangents = if ends == [SkinEnd::Free; 2] {
+            [None, None]
+        } else {
+            end_tangents_of(&section_planes, ends, a.brep(brep)?.tolerance())?
+        };
         // Each layer's skin at chord-length parameters, as upstream.
         let skin = |k: &crate::kernel::Kernel, curves: &[BSplineCurve], params: Option<&[f64]>| {
+            if end_tangents.iter().any(Option::is_some) {
+                return skinned_surface_with_end_tangents(
+                    curves,
+                    end_tangents,
+                    degree,
+                    approx_tol,
+                    params,
+                    want_maps,
+                );
+            }
             BSplineSurface::create_skinned_surface_mapped(
                 k,
                 curves,
@@ -671,6 +741,13 @@ impl PrimitiveCreation {
             Ok(Some(again)) => surfaces = again,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(None) | Err(_) => {}
+        }
+        // Not upstream: a skin whose net turns back across the sections is refined there
+        // (#11759).
+        for (surface, _) in &mut surfaces {
+            if let Some(refined) = refined_across_sections(surface)? {
+                *surface = refined;
+            }
         }
         let mut traced: Vec<(FaceId, Vec<usize>)> = Vec::new();
         let mut made = Vec::new();
@@ -862,7 +939,7 @@ impl PrimitiveCreation {
         self.init_entity_maps();
         side_faces.clear();
         if profiles.is_empty() {
-            return Err(SolidError::primitive_failed(OP, "no profiles to sweep"));
+            return Err(SolidError::primitive(OP, PrimitiveFailure::NoProfiles));
         }
         // SolidCraft fork (5d3939e): a scaled sweep's sections are no rigid images of the
         // profile.
@@ -904,7 +981,10 @@ impl PrimitiveCreation {
             let mut closed_sections = options.cap_ends
                 && !composites.composites.is_empty()
                 && path_leaves_its_start(&prepared.path, a.brep(brep)?.tolerance())?;
-            for (index, mut composite) in composites.composites.into_iter().enumerate() {
+            let tolerance = a.brep(brep)?.tolerance();
+            let closed_path = path_returns_to_its_start(&prepared.path, tolerance)?;
+            for (index, composite) in composites.composites.into_iter().enumerate() {
+                let mut composite = join_collinear_lines(composite, tolerance)?;
                 let profile = composite.make_composite_nurb()?;
                 let want_placements = index == 0 && opt_placements.is_some();
                 // (not upstream) an upright sweep's up direction, turned into the space the
@@ -934,6 +1014,7 @@ impl PrimitiveCreation {
                     .filter(|(exact, _)| exact.bound() <= ZONE_TOL_3D),
                     _ => None,
                 };
+                let definition_is_exact = exact.is_some();
                 let (net, definition) = if let Some((exact, built)) = exact {
                     (built, Some(exact))
                 } else {
@@ -945,6 +1026,9 @@ impl PrimitiveCreation {
                     };
                     (net, fitted)
                 };
+                // Only a closed path is refused below: the piece-by-piece sweep that takes over
+                // there is for closed paths. An open or fitted sweep keeps its previous result.
+                let refuse_near_singular = closed_path && definition_is_exact;
                 // Compare complete sections before the surface is split into faces.
                 // A closed sweep's individual path pieces need not close on themselves.
                 if closed_sections {
@@ -963,6 +1047,18 @@ impl PrimitiveCreation {
                 let domain = surface.natural_uv_domain_if_built();
                 let mut made = Vec::new();
                 ignore_status(a.surface_faces(brep, surface, domain, &mut made))?;
+                // a corner arc whose inner radius is inside the approximation tolerance
+                // leaves a boundary close to a point. Surface test 5 refuses that, and moving
+                // the straight walls onto the bend's centre changes the volume. Refuse here;
+                // the exact piece sweep keeps the true offset.
+                if refuse_near_singular {
+                    let near = a.with_primitive_brep(brep, |k, model| {
+                        boundary_only_approximately_singular(k, model, &made)
+                    })?;
+                    if near {
+                        return Err(SolidError::sweep(OP, SweepFailure::SweptWallNearlySingular));
+                    }
+                }
                 let first = side_faces.len();
                 side_faces.extend(made);
                 groups.push(first..side_faces.len());
@@ -1006,6 +1102,138 @@ impl PrimitiveCreation {
         a.kernel_mut(brep)?.context.set_doing_boolean(previous);
         result
     }
+}
+
+/// The ends of segment `s` as it runs in its composite (its sense applied) when its curve is
+/// a straight line: a non-rational degree-1 B-spline with two control points. `None` for any
+/// other curve.
+fn straight_segment(
+    s: &crate::curve::composite_curve::CompositeCurveSegment,
+) -> Result<Option<(Point3, Point3)>> {
+    let crate::curve::curve::CurveKind::BSpline(b) = s.curve.kind() else {
+        return Ok(None);
+    };
+    if b.degree()? != 1 || b.is_rational()? {
+        return Ok(None);
+    }
+    let [p, q] = b.control_points()? else {
+        return Ok(None);
+    };
+    let (p, q) = (Point3::new(p.x, p.y, p.z), Point3::new(q.x, q.y, q.z));
+    Ok(Some(if s.same_sense { (p, q) } else { (q, p) }))
+}
+
+/// Whether the line from `start` to `end` passes within `tol` of every point of `joints`,
+/// each lying strictly between the two ends along it: the polyline through them is that line
+/// to `tol`, running one way.
+fn joints_on_line(start: Point3, end: Point3, joints: &[Point3], tol: f64) -> bool {
+    let d = end - start;
+    let len2 = d.dot(d);
+    if !(len2.is_finite() && len2 > 0.0) {
+        return false;
+    }
+    joints.iter().all(|&j| {
+        let along = (j - start).dot(d);
+        let off = (j - start) - d * (along / len2);
+        along > 0.0 && along < len2 && off.length() <= tol
+    })
+}
+
+/// (not upstream, T-2272) `composite` with each run of consecutive straight segments that
+/// lie on one line (every joint within `tol` of the line through the run's ends, the run
+/// going one way) replaced by that one line segment. The joined profile
+/// ([`CompositeCurve::make_composite_nurb`]) gives every segment one knot span whatever its
+/// length, and the sweep makes a face only where the profile turns a corner, so a run of
+/// collinear lines would be one face whose parameter speed jumps at every hidden knot: smooth
+/// in space, creased in its own UV, and a trim crossing a crease is fitted with a near-kink.
+/// One line has one span and no crease. The shape is the same to `tol` (the joints are the
+/// polyline's only departure from the line). A run is not joined across a closed composite's
+/// seam. The composite is returned as it was when nothing joins.
+///
+/// # Errors
+///
+/// Those of the segments' B-spline queries, the line construction and
+/// [`CompositeCurve::with_curves`].
+fn join_collinear_lines(composite: CompositeCurve, tol: f64) -> Result<CompositeCurve> {
+    let segments = composite.segments();
+    let mut straight = Vec::new();
+    for s in segments {
+        straight.push(straight_segment(s)?);
+    }
+    // runs[i]: the segments from i up to (not including) the run's end
+    let mut curves = Vec::new();
+    let mut senses = Vec::new();
+    let mut gaps = Vec::new();
+    let mut joined_any = false;
+    let mut i = 0;
+    while let Some(first) = segments.get(i) {
+        let mut end = i + 1;
+        if let Some(Some((start, mut last))) = straight.get(i).copied() {
+            let mut joints = Vec::new();
+            while let Some(Some((next_start, next_end))) = straight.get(end).copied() {
+                let mut trial = joints.clone();
+                trial.push(last);
+                if next_start.distance(last) > tol || !joints_on_line(start, next_end, &trial, tol)
+                {
+                    break;
+                }
+                joints = trial;
+                last = next_end;
+                end += 1;
+            }
+            if end > i + 1 {
+                joined_any = true;
+                let line = BSplineCurve::create_line_segment(composite.dim(), start, last)?;
+                curves.push(Curve::from(line));
+                senses.push(true);
+                gaps.push(segments.get(end - 1).map_or(0.0, |s| s.gap_end));
+                i = end;
+                continue;
+            }
+        }
+        curves.push(first.curve.clone());
+        senses.push(first.same_sense);
+        gaps.push(first.gap_end);
+        i = end;
+    }
+    if !joined_any {
+        return Ok(composite);
+    }
+    CompositeCurve::with_curves(
+        composite.dim(),
+        curves,
+        composite.is_closed(),
+        Some(&senses),
+        Some(&gaps),
+    )
+}
+
+/// Whether the path's end point lies within `tol` of its start point.
+fn path_returns_to_its_start(path: &BSplineCurve, tol: f64) -> Result<bool> {
+    let (lo, hi) = path.nurb_ref()?.param_bounds();
+    let start = path.evaluate_point(lo)?;
+    let end = path.evaluate_point(hi)?;
+    let distance = start.distance(end);
+    Ok(distance.is_finite() && distance <= tol)
+}
+
+/// Whether a face of an exact path sweep fails surface test 5: a natural boundary is
+/// approximately singular and not exactly singular (`assert_test_surface5`).
+fn boundary_only_approximately_singular(
+    k: &crate::kernel::Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+) -> Result<bool> {
+    for &face in faces {
+        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+            continue;
+        };
+        let sing = surface.get_singularities(k, false, false)?;
+        if sing.approx_singular.wrapping_sub(sing.singular) != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The rigid motions carrying the profile as given onto the sweep's sections placed
@@ -1073,7 +1301,7 @@ fn sweep_end_curves(
         let mut spans = Vec::new();
         for &face in side_faces.get(group.clone()).unwrap_or_default() {
             let domain =
-                face_surface(a, (brep, face))?.natural_uv_domain_with_nurb(a.kernel(brep)?)?;
+                side_surface(a, (brep, face))?.natural_uv_domain_with_nurb(a.kernel(brep)?)?;
             let span = if translational {
                 (domain.min().y, domain.max().y)
             } else {
@@ -1088,7 +1316,7 @@ fn sweep_end_curves(
             .fold(f64::NEG_INFINITY, f64::max);
         let tol = EFF_ZERO_SQRT * (1.0 + first.abs().max(last.abs()));
         for &(face, (low, high)) in &spans {
-            let surface = face_surface(a, (brep, face))?;
+            let surface = side_surface(a, (brep, face))?;
             for (at, keep, out) in [
                 (low, low - first <= tol, &mut starts),
                 (high, last - high <= tol, &mut ends),
@@ -1403,6 +1631,65 @@ fn sweep_ends_coincide(
     Ok(bound.is_finite() && bound <= tol)
 }
 
+/// How many times [`refined_across_sections`] halves every span at most. Three halvings of a
+/// span bound the extra control points; the check still judges the refined skin without
+/// any tolerance adjusted, as `refine_control_net` in `sweep/skin_planar_g1.rs` does for the
+/// planar G1 skin.
+const REFINE_ACROSS_SECTIONS: usize = 3;
+
+/// `surface`, a layer's skin (its sections U isoparameters), with a knot at the middle of
+/// every span across the sections, up to [`REFINE_ACROSS_SECTIONS`] times, while one of its
+/// control lines across the sections turns back on itself ([`turns_back_across_sections`]);
+/// `None` where none does, or for a ruled skin, whose net is the skin. The chord-length
+/// parameters follow the sections' outer points: where the sections widen by a jump, a line
+/// of control points straight along the loft (a point every section has) can step past the
+/// next and back, though the skin runs on, and the check refuses the net (#11759). Knot
+/// insertion keeps the surface and brings the net to it, as the planar G1 skin refines its
+/// own along the sections.
+fn refined_across_sections(surface: &BSplineSurface) -> Result<Option<BSplineSurface>> {
+    if surface.degree(SurfParamType::U) < 2 {
+        return Ok(None);
+    }
+    let mut refined: Option<BSplineSurface> = None;
+    for _ in 0..REFINE_ACROSS_SECTIONS {
+        let current = refined.as_ref().unwrap_or(surface);
+        if !turns_back_across_sections(current)? {
+            break;
+        }
+        let (knots, _) = current.knots(SurfParamType::U, None)?;
+        let midpoints: Vec<f64> = knots
+            .windows(2)
+            .filter_map(|pair| {
+                let &[a, b] = pair else { return None };
+                let mid = a + (b - a) * 0.5;
+                (a < mid && mid < b).then_some(mid)
+            })
+            .collect();
+        let mut next = current.clone();
+        next.insert_knots(SurfParamType::U, &midpoints)?;
+        refined = Some(next);
+    }
+    Ok(refined)
+}
+
+/// Whether a control line of `surface` across the sections (U, one for each V index) turns
+/// back on itself as test #5 of the check reads a net
+/// ([`grid_has_non_monotonic_points_to_rounding`]): each line as both columns of a grid two
+/// points wide, whose rows do not move, so only the line's own turns count.
+fn turns_back_across_sections(surface: &BSplineSurface) -> Result<bool> {
+    let net = surface.control_point_net()?;
+    for v in 0..net.v_count {
+        let line: Vec<Point3> = (0..net.u_count)
+            .filter_map(|u| net.points.get(u.checked_mul(net.v_count)?.checked_add(v)?))
+            .flat_map(|&p| [p, p])
+            .collect();
+        if grid_has_non_monotonic_points_to_rounding(&line, 2, false, false)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Each of `faces`' V interval: its surface's natural domain across the sections
 /// (`None` when one cannot be read; the trace then reports it, the skin is unchanged).
 fn face_v_intervals(
@@ -1448,6 +1735,47 @@ mod tests {
             trim: None,
         })
         .unwrap()
+    }
+
+    /// The near-singular refusal is for a closed path only: a path returns to its start
+    /// when its end point lies within the tolerance of its start point, and an open path
+    /// (a line, an arc, a loop with a gap) does not.
+    #[test]
+    fn a_path_returns_to_its_start_only_when_it_closes() {
+        let tol = 1e-6;
+        let square = |gap: f64| {
+            let points = [
+                Vec3::ZERO,
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(10.0, 10.0, 0.0),
+                Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(0.0, gap, 0.0),
+            ];
+            canonical(
+                1,
+                &points,
+                &[2, 1, 1, 1, 2],
+                &[0.0, 0.25, 0.5, 0.75, 1.0],
+                None,
+            )
+        };
+        assert!(path_returns_to_its_start(&square(0.0), tol).unwrap());
+        assert!(path_returns_to_its_start(&square(1e-7), tol).unwrap());
+        assert!(!path_returns_to_its_start(&square(1e-3), tol).unwrap());
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let points = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let arc = canonical(
+            2,
+            &points,
+            &[3, 3],
+            &[0.0, 1.0],
+            Some(&[1.0, half, 1.0][..]),
+        );
+        assert!(!path_returns_to_its_start(&arc, tol).unwrap());
     }
 
     /// A review case on #17100: a closed path whose parameter dwells near its start. The
