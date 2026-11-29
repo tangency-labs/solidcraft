@@ -1221,7 +1221,7 @@ fn issue_22576_round_wires_that_overlap_build_their_union() {
         z: 0.0,
         radius: 2.0,
     };
-    let area = 12.0 * PI - 16.0 * 0.25f64.acos() + 15f64.sqrt();
+    let area = 12.0 * PI - 16.0 * det::acos(0.25) + 15f64.sqrt();
     let want = TAU * 20.0 * area;
     for tol in [1e-3, 1e-4, 1e-5, 1e-6] {
         let mut b = screw_sweep(&mut k, &m.curves(), O, Z, 1.0, 3.0, tol).unwrap();
@@ -1264,7 +1264,7 @@ fn issue_22576_every_trimmed_wall_reports_its_profile_curve() {
         let uv = Point2::new(dom.u_interval().mid(), dom.v_interval().mid());
         let p = sweep.definition().evaluate_definition_point(uv).unwrap();
         let (r_a, r_b) = (corners[curve].0, corners[(curve + 1) % corners.len()].0);
-        let r = p.x.hypot(p.y);
+        let r = det::hypot(p.x, p.y);
         assert!(
             r >= r_a.min(r_b) - 1e-9 && r <= r_a.max(r_b) + 1e-9,
             "curve {curve}: radius {r}"
