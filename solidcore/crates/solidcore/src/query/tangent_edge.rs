@@ -160,11 +160,15 @@
 //! `max over the arc of u . k` is bounded twice: from below by the arc's two ends (their
 //! enclosures' lower ends), or by `|k_p|` (`k_p` the projection of `k` on the arc's plane)
 //! where `k_p`'s direction is proved inside the arc; from above by `|k|` unless `k_p`'s
-//! direction is proved outside the arc, and then by the two ends. A piece whose lower bound
-//! times `d` is at least 1 is a fold; one whose upper bound times `d` is below 1 is regular;
-//! any other is halved, at most `MAX_TUBE_HALVINGS` times and to at most `MAX_TUBE_PIECES`
-//! pieces an edge, and is undecided past them. A piece whose normals or speed are not proved
-//! non-zero has no bound and is halved likewise. Where the normals are within rounding of one
+//! direction is proved outside the arc, and then by the two ends (never past `|k|`). A piece
+//! whose lower bound times `d` is at least 1 is a fold; one whose upper bound times `d` is below
+//! 1 is regular; any other is halved, at most `MAX_TUBE_HALVINGS` times and to at most
+//! `MAX_TUBE_PIECES` pieces an edge, and is undecided past them. `u . k <= |k|` for every unit
+//! `u`, so the upper bound `|k|` needs no normals: a piece whose normals are not proved non-zero
+//! over it (their enclosures too wide, as a ball's net, of high degree along a B-spline edge,
+//! leaves them over a piece of a span) keeps it, with no lower bound, and is regular where
+//! `d |k| < 1`. A piece whose speed is not proved non-zero has no bound and is halved likewise.
+//! Where the normals are within rounding of one
 //! line (`1 - g^2`, `g = u_a . u_c`, not proved positive), the arc is short only if `g` is proved
 //! positive: then its ends plus `|k| sqrt(1 - g^2)` bound it from above; else (the normals near
 //! opposite, the arc near a half circle) only `|k|` does. The normals are the face uses' on
@@ -2772,11 +2776,17 @@ fn tube_bounds(
     // k = (c'' - (c'' . c') c' / |c'|^2) / |c'|^2
     let along = dot(c2, c1) / speed2;
     let kv = scale(sub3(c2, scale(c1, along)), one / speed2);
-    let fa = pair.a.f(s).ok()?;
-    let fc = pair.c.f(s).ok()?;
+    let kmag = norm(kv);
+    // every unit u has u . k <= |k|, on the net's arc and on a blend's definition's alike: that
+    // upper bound needs no normals, so a piece whose normals are not enclosed tightly enough
+    // to be proved non-zero keeps it, with no lower bound (module docs)
+    let unbounded_below = Some((f64::NEG_INFINITY, kmag.hi));
+    let (Ok(fa), Ok(fc)) = (pair.a.f(s), pair.c.f(s)) else {
+        return unbounded_below;
+    };
     let (na, nc) = (norm(fa), norm(fc));
     if !na.is_positive() || !nc.is_positive() {
-        return None;
+        return unbounded_below;
     }
     let ua = scale(fa, sigma / na);
     let uc = scale(fc, sigma / nc);
@@ -2785,25 +2795,25 @@ fn tube_bounds(
     let det = one - g * g;
     let ends_lo = ea.lo.max(ec.lo);
     let ends_hi = ea.hi.max(ec.hi);
-    let kmag = norm(kv);
     // a blend's definition arc lies within `widen / |k|` of its net's (module docs)
     let widen = if margin > 0.0 {
         let half = (one + g) * Ivl::from(0.5);
         if !half.is_positive() {
-            return None;
+            return unbounded_below;
         }
         let w = half.sqrt() - Ivl::from(margin);
         if !w.is_positive() {
-            return None;
+            return unbounded_below;
         }
         (Ivl::from(2.0 * margin) / w * Ivl::from(kmag.hi)).hi
     } else {
         0.0
     };
+    // and no upper bound is past |k|
     let widened = |(lo, hi): (f64, f64)| {
         Some((
             (Ivl::from(lo) - Ivl::from(widen)).lo,
-            (Ivl::from(hi) + Ivl::from(widen)).hi,
+            (Ivl::from(hi) + Ivl::from(widen)).hi.min(kmag.hi),
         ))
     };
     if !det.is_positive() {
@@ -2813,7 +2823,7 @@ fn tube_bounds(
             return widened((ends_lo, (Ivl::from(ends_hi.max(0.0)) + rest).hi));
         }
         // the normals near opposite: the arc is near a half circle, and may hold k's direction
-        return widened((ends_lo, kmag.hi.max(ends_hi)));
+        return widened((ends_lo, kmag.hi));
     }
     // k_p = alpha u_a + beta u_c, its direction inside the arc where both are positive
     let alpha = (ea - g * ec) / det;
