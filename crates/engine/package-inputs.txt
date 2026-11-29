@@ -231,4 +231,6 @@ assets/render/starter/materials/exports/SURF-048/normal_open_gl.png
 assets/render/starter/materials/exports/SURF-048/roughness.png
 assets/render/starter/materials/manifest.json
 assets/render/starter/materials/source/recipes.json
+docs/plugin-examples/dusk/plugin.json
+docs/plugin-examples/panorama/plugin.json
 examples/acceptance/sensor_enclosure.json

@@ -1,6 +1,5 @@
-//! Original SolidCraft mark, shared by desktop, packaging and CLI: the borderless mark, five
-//! faces with transparent gaps between them, drawn from the macOS icon's
-//! `assets/icons/app/macos/source/SolidCraft.icon/Assets/03-solid-blue-cutout.svg`.
+//! Application mark: five faces with transparent gaps, shared by desktop, packaging and CLI.
+//! Geometry and colours are supplied here without reading application environment variables.
 type P = (f32, f32);
 
 /// One face in that SVG's units: its outline, and its linear gradient from one point and

@@ -65,6 +65,7 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) -> Result<(), String> {
 /// SolidCraft's look (its icon masters and tools, fonts, theme files and glyph drawing code) and
 /// the app's own marker and navigation cube drawing code.
 const COLLECTED_OUTSIDE_ASSETS: &[&str] = &[
+    "crates/color/inputs/palette.toml",
     "crates/look/icons/",
     "crates/look/fonts/",
     "crates/look/themes/",

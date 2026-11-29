@@ -41,5 +41,6 @@ mutants.out*/
 /crates/doc/embedded/
 /crates/engine/embedded/
 /crates/io/embedded/
+/crates/kernel/embedded/
 /crates/mcp/embedded/
 /crates/ui-egui/embedded/
