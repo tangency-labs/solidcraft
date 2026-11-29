@@ -4,5 +4,20 @@
   },
   "de": {
     "ui.joint_offset_axes_hint": "X und Y: wo der Ursprung von Komponente 1 vom Ursprung von Komponente 2 aus liegt, entlang Welt-X und -Y (die Pfeile). Z: entlang der Achse der Verbindung."
+  },
+  "ar": {
+    "ui.joint_offset_axes_hint": "X وY: موضع أصل المكوّن 1 بالنسبة إلى أصل المكوّن 2، على طول محوري X وY العالميين (الأسهم). Z: على طول محور الوصلة."
+  },
+  "he": {
+    "ui.joint_offset_axes_hint": "X ו-Y: היכן נמצאת נקודת הראשית של רכיב 1 ביחס לזו של רכיב 2, לאורך X ו-Y של העולם (החצים). Z: לאורך ציר המפרק."
+  },
+  "ja": {
+    "ui.joint_offset_axes_hint": "X と Y: コンポーネント 1 の原点がコンポーネント 2 の原点からどこにあるか（ワールド X・Y 方向、矢印）。Z: ジョイントの軸方向。"
+  },
+  "vi": {
+    "ui.joint_offset_axes_hint": "X và Y: vị trí gốc của Thành phần 1 so với gốc của Thành phần 2, theo trục X và Y của thế giới (các mũi tên). Z: dọc theo trục của khớp."
+  },
+  "zh": {
+    "ui.joint_offset_axes_hint": "X 和 Y：组件 1 的原点相对组件 2 原点的位置，沿世界 X 和 Y 方向（箭头）。Z：沿关节的轴。"
   }
 }
