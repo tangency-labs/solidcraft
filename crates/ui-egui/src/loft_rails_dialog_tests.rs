@@ -531,6 +531,7 @@ fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
     h.frames(3);
     let d = h.app.dialog.as_mut().unwrap();
     assert!(picks.iter().all(|p| crate::dialogs::fits(d.inputs[0].accept, p)), "the sections input takes faces");
+    assert!(!crate::dialogs::snaps_to_points(d.inputs[0].accept), "a click on a face picks the face, not a hole's place on it");
     d.inputs[0].items = picks;
     let Kind::Loft { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     *operation = 0;

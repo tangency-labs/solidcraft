@@ -3094,8 +3094,9 @@ fn is_wire_point(s: &Session, sel: &Sel) -> bool {
 }
 
 /// Does an input take face places that snap to sketch points on the face (the Single hole's)?
+/// Not one that takes profiles: a loft's faces and sketch points are sections, each as picked.
 pub(crate) fn snaps_to_points(accept: Accept) -> bool {
-    accept & selection::POINTS != 0 && accept & PLANAR_FACES != 0
+    accept & selection::POINTS != 0 && accept & PLANAR_FACES != 0 && accept & PROFILES == 0
 }
 
 /// Which of a sketch's points a face place snaps to (the Single hole's): the points of geometry
@@ -7934,7 +7935,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             ("solid.pattern.circular", p)
         }
         Kind::Loft { operation, rail_fit } => {
-            need(0, "profiles of two or more sketches")?;
+            need(0, "profiles of two or more sketches, or flat faces of bodies")?;
             // Sections follow the picks. Profiles picked one after another in one sketch are one
             // section, such as both halves of a split outline (#11720); a later return to that
             // sketch is a section of its own, so a loft can go there and back (#8221). A sketch
