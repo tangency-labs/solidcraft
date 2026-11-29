@@ -364,10 +364,14 @@ pub fn fixup_curve_knots(c: &mut Curve, tol2d: f64) {
 pub fn drop_empty_basis(c: &mut Curve) -> bool {
     let p = c.degree();
     let (u, pw) = (c.knots(), c.cpts());
+    // `m = n + p + 1`, checked: a degree near `usize::MAX` fits no knots
+    if pw.len().checked_add(p).and_then(|k| k.checked_add(1)) != Some(u.len()) {
+        return false;
+    }
+    // below `pw.len()`, `j + p + 1` is below `u.len()`
     let empty = |j: usize| matches!((u.get(j), u.get(j + p + 1)), (Some(a), Some(b)) if a == b);
-    let fits = u.len() == pw.len() + p + 1;
     let domain = matches!((u.get(p), u.get(pw.len())), (Some(a), Some(b)) if a < b);
-    if !(fits && domain && (0..pw.len()).any(empty)) {
+    if !(domain && (0..pw.len()).any(empty)) {
         return false;
     }
     let kept: Vec<CPoint> = (0..pw.len())
@@ -2891,7 +2895,7 @@ mod tests {
             [
                 47.906_649_484_272_99,
                 4.989_743_878_930_806,
-                0.707_106_781_186_547_6,
+                std::f64::consts::FRAC_1_SQRT_2,
             ],
             [69.153_398_447_429_95, 8.459_728_485_269_135, 1.0],
             [
