@@ -951,6 +951,32 @@ mod tests {
     use crate::test_support::{key, pointer};
 
     #[test]
+    fn a_large_row_draws_its_label_badge_and_description_lines_at_its_own_height() {
+        let ctx = crate::test_support::context();
+        let detail = ItemDetail { lines: vec!["First line".into(), "Second line".into()], badge: Some("Current".into()), ramp: None };
+        let items = [Item::action("big", "Large", "").key("current").detail(detail), Item::action("small", "Small", "")];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            Menu::items(ui, egui::Id::new("large-row-test"), &items, false);
+        });
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        for text in ["Large", "Current", "First line", "Second line", "Small"] {
+            assert!(texts.iter().any(|t| t == text), "{text} is drawn: {texts:?}");
+        }
+        let t = Tokens::get();
+        let height = Menu::height(&items) - Menu::frame().total_margin().sum().y;
+        assert_eq!(height, ItemDetail::row_height(2) + t.control_height + t.space_2, "a large row is taller than a compact one");
+        assert!(ItemDetail::row_height(2) > t.control_height + t.space_2);
+    }
+
+    #[test]
     fn checkable_menu_rows_keep_their_icon_in_both_states() {
         const HOST: TextureId = TextureId::User(7);
         let ctx = crate::test_support::context();

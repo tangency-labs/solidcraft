@@ -5443,6 +5443,9 @@ mod workspace_menu_tests {
         let menu = Menu::level_rect(&h.ctx, egui::Id::unique("sc_context_menu"), 0).unwrap();
         let width = menu.width() - Menu::frame().total_margin().sum().x;
         assert!(rows.iter().all(|row| (row.width() - width).abs() <= 1.0), "workspace rows use the shared measured menu width");
+        // Each workspace is a large row with its description and tabs, not a compact list row.
+        let large = crate::ui_kit::ItemDetail::row_height(2);
+        assert!(rows.iter().all(|row| (row.height() - large).abs() <= 0.5), "workspace rows are large rows: {rows:?}");
         assert_eq!(items(&h.app, &Target::Workspace).len(), 3, "only the workspaces there are");
         assert!(rect_of("workspace:menu:animation").is_none(), "a planned workspace has no row");
         h.step(&json!({"click":{"handle":"workspace:menu:render"}})).unwrap();
