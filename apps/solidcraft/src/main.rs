@@ -378,7 +378,7 @@ impl eframe::App for App {
         // The file chooser that opened is not the desktop's own: the user has to be told (#10159).
         #[cfg(target_os = "linux")]
         if let Some(reason) = desktop_chooser::take_reason() {
-            let text = self.solve.tr(reason).to_string();
+            let text = self.solve.tr_by_id(reason).to_string();
             self.solve.set_status(text, false);
         }
         self.dialog_folder.design(self.solve.session.path.as_deref());
@@ -1156,7 +1156,7 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
             for (_, exts) in &plugins {
                 everything.extend(exts.iter().map(String::as_str).filter(|e| !io::formats::open_extensions(true).contains(e)));
             }
-            dialog = dialog.add_filter(solidcraft_ui_text::tr("file.open.drawing_filter"), &case_variants(&everything));
+            dialog = dialog.add_filter(solidcraft_ui_egui::tr!("file.open.drawing_filter"), &case_variants(&everything));
             for (label, exts) in io::formats::import_filters(true) {
                 dialog = dialog.add_filter(label, &case_variants(&exts));
             }
@@ -2251,7 +2251,7 @@ fn main() -> eframe::Result {
         let cleared_background = after_loss && !app.preferences.background_shader.is_empty();
         if cleared_background {
             let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-            notes.push(language.format("prefs.background_shader_after_loss", &[("name", &app.preferences.background_shader)]));
+            notes.push(solidcraft_ui_egui::tr!(language, "prefs.background_shader_after_loss", name = &app.preferences.background_shader));
             app.preferences.background_shader.clear();
         }
         // After a crash: the design files the crashed run had open (its unsaved ones are recovered
@@ -2604,8 +2604,9 @@ fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuC
         let environment = std::env::var("WGPU_ADAPTER_NAME").ok();
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
         startup::configure_adapter(setup, cpu, environment, adapter);
-        // egui-wgpu's own request, lowered only for an adapter below its limits, and with the
-        // adapter's own sample counts (`window_device_request`).
+        // egui-wgpu's own request, lowered only for an adapter below its limits, with the
+        // adapter's own sample counts and 32-bit float depth with stencil where offered
+        // (`window_device_request`).
         let base = setup.device_descriptor.clone();
         setup.device_descriptor = std::sync::Arc::new(move |adapter| solidcraft_viewport_gpu::window_device_request(adapter, base(adapter)));
     }
@@ -3015,6 +3016,86 @@ mod prefs_writer_tests {
         assert!(b.0.app.quit_requested);
     }
 
+    /// #23624: the Assistant tools reach the real per-tab Assistant through the app's own handler:
+    /// they list and read it, a prompt that cannot start an agent is refused and taken back, and the
+    /// person's message box is left alone.
+    #[test]
+    fn assistant_mcp_tools_reach_the_real_ui_and_leave_the_composer_alone() {
+        use serde_json::{Value, json};
+        struct Desktop(solidcraft_ui_egui::scenario::Harness);
+        impl solidcraft_mcp::Backend for Desktop {
+            fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+                let reply = self.0.call(method, params);
+                if reply["ok"] == true {
+                    Ok(reply["result"].clone())
+                } else {
+                    Err(reply["error"].as_str().unwrap_or("unexpected control reply").into())
+                }
+            }
+            fn has_ui(&self) -> bool {
+                true
+            }
+            fn describe(&self) -> String {
+                "in-process desktop UI harness".into()
+            }
+        }
+        let text = |reply: &Value| reply["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        let mut b = Desktop(solidcraft_ui_egui::scenario::Harness::new());
+        b.0.app.preferences.ai_features = true;
+        b.0.app.agent_chat.input = "a half-written message".into();
+
+        let list = solidcraft_mcp::call_tool(&mut b, "assistant_list", &json!({}));
+        assert_ne!(list["isError"], true, "{list}");
+        let listed: Value = serde_json::from_str(&text(&list)).unwrap();
+        assert_eq!(listed["tabs"].as_array().map(Vec::len), Some(1), "{listed}");
+        assert_eq!(listed["tabs"][0]["document"], json!(b.0.app.session.document_id));
+
+        let read = solidcraft_mcp::call_tool(&mut b, "assistant_read", &json!({"include_model_summary": true}));
+        assert_ne!(read["isError"], true, "{read}");
+        let read: Value = serde_json::from_str(&text(&read)).unwrap();
+        assert_eq!((read["items"].clone(), read["failures"].clone()), (json!([]), json!([])), "{read}");
+        assert_eq!((read["model"]["bodies_count"].as_u64(), read["model"]["features_count"].as_u64()), (Some(0), Some(0)), "{read}");
+
+        let wait = solidcraft_mcp::call_tool(&mut b, "assistant_wait", &json!({"timeout_ms": 5_000, "summary_only": true}));
+        assert_ne!(wait["isError"], true, "{wait}");
+        let waited: Value = serde_json::from_str(&text(&wait)).unwrap();
+        assert_eq!(
+            (waited["timed_out"].as_bool(), waited["closed"].as_bool(), waited["items"].clone()),
+            (Some(false), Some(false), json!([])),
+            "{waited}"
+        );
+        assert_eq!(waited["model"]["features_count"], 0, "{waited}");
+
+        // No agent is installed or configured here: the start fails, so nothing was sent.
+        let sent = solidcraft_mcp::call_tool(&mut b, "assistant_send", &json!({"prompt": "Add a 5 mm hole"}));
+        assert_eq!(sent["isError"], true, "{sent}");
+        assert!(text(&sent).contains("nothing was sent"), "{sent}");
+        assert_eq!(b.0.app.agent_chat.input, "a half-written message");
+        assert!(!b.0.app.agent_chat.items.iter().any(|i| matches!(i, solidcraft_ui_egui::agent_chat::Item::User { .. })));
+
+        let stop = solidcraft_mcp::call_tool(&mut b, "assistant_stop", &json!({}));
+        assert_ne!(stop["isError"], true, "{stop}");
+        let reset = solidcraft_mcp::call_tool(&mut b, "assistant_reset", &json!({}));
+        assert_ne!(reset["isError"], true, "{reset}");
+        let reset_val: Value = serde_json::from_str(&text(&reset)).unwrap();
+        assert_eq!(reset_val["reset"], true, "{reset_val}");
+        assert_eq!(b.0.app.agent_chat.input, "a half-written message");
+        // With the Assistant off, all six say so.
+        b.0.app.preferences.ai_features = false;
+        for (tool, args) in [
+            ("assistant_list", json!({})),
+            ("assistant_read", json!({})),
+            ("assistant_send", json!({"prompt": "x"})),
+            ("assistant_stop", json!({})),
+            ("assistant_reset", json!({})),
+            ("assistant_wait", json!({})),
+        ] {
+            let reply = solidcraft_mcp::call_tool(&mut b, tool, &args);
+            assert_eq!(reply["isError"], true, "{tool}: {reply}");
+            assert!(text(&reply).contains("turned off"), "{tool}: {reply}");
+        }
+    }
+
     use super::PrefsWriter;
     use solidcraft_ui_egui::prefs::{NavigatorStyle, STORAGE_KEY};
     use std::collections::HashMap;
@@ -3410,8 +3491,9 @@ mod viewport_tests {
 mod msaa_tests {
     /// The window's setup is eframe's own: wgpu's adapter choice, instance flags and present
     /// mode, and wgpu's backends except on Windows, where Automatic is D3D12 alone. The user's
-    /// choice of API names the backends. The device request is
-    /// egui-wgpu's with `window_device_request`'s two targeted changes (tested in viewport-gpu).
+    /// choice of API names the backends. The device request is egui-wgpu's with
+    /// `window_device_request`'s targeted changes (limits clamping, adapter sample counts, and
+    /// 32-bit float depth with stencil where offered; tested in viewport-gpu).
     #[test]
     fn the_window_uses_eframes_own_wgpu_setup() {
         let stock = eframe::egui_wgpu::WgpuConfiguration::default();

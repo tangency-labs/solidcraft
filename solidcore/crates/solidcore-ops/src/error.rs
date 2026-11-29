@@ -277,6 +277,17 @@ pub enum Error {
         /// The certified bound of their distance.
         gap: f64,
     },
+    /// A boundary surface (`crate::network::boundary_surface`) the kernel refuses, naming its
+    /// curves.
+    Boundary(solidcore::nurbs::network::NetworkSurfaceRefusal),
+    /// A curve of a boundary surface (`crate::network::boundary_surface`) the kernel cannot
+    /// make: the curve as the caller gave it, and why.
+    BoundarySource {
+        /// The curve.
+        curve: solidcore::nurbs::network::CurveId,
+        /// Why it cannot be made.
+        problem: solidcore::nurbs::network::sources::SourceRefusal,
+    },
     /// A change to a curve that would move it farther than the tolerance asked (a knot
     /// removed, its degree lowered): the kernel's certified bound of how far it would move.
     PastTolerance {
@@ -617,6 +628,8 @@ impl Error {
             Error::BoundaryGap { .. } => "BoundaryGap",
             Error::NoCrossing { .. } => "NoCrossing",
             Error::NetworkGap { .. } => "NetworkGap",
+            Error::Boundary(_) => "Boundary",
+            Error::BoundarySource { .. } => "BoundarySource",
             Error::PastTolerance { .. } => "PastTolerance",
             Error::TooFar { .. } => "TooFar",
             Error::OffsetPastTolerance { .. } => "OffsetPastTolerance",
@@ -1251,6 +1264,11 @@ impl std::fmt::Display for Error {
             Error::NetworkGap { u, v, gap } => write!(
                 f,
                 "the network's u-curve {u} and v-curve {v} are up to {gap} apart where they cross"
+            ),
+            Error::Boundary(r) => write!(f, "the boundary surface is refused: {r:?}"),
+            Error::BoundarySource { curve, problem } => write!(
+                f,
+                "a curve of the boundary surface cannot be made: {curve:?}: {problem:?}"
             ),
             Error::PastTolerance { bound } => {
                 write!(f, "the change would move the curve by up to {bound}")

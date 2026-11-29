@@ -3,9 +3,15 @@
 //! Piegl and Tiller, The NURBS Book §§2, 5.2, 5.5 and 9.2. Ordered LU
 //! reduction and first-maximum pivot ownership retain the authoring operator's
 //! arithmetic. Basis evaluation and Boehm insertion reuse the existing evaluator.
+//!
+//! [`Monotone`] is a monotone piecewise cubic through increasing data, for reparameterising
+//! curves (the curve-network surface's, [`crate::nurbs::network`]): Fritsch and Carlson,
+//! "Monotone piecewise cubic interpolation", SIAM J. Numer. Anal. 17 (1980), with the weighted
+//! harmonic-mean slopes of Fritsch and Butland (1984).
 use crate::error::nurbs::NurbsFailure;
 use crate::eval::pcurve::find_span;
 use crate::eval::plan::basis::{local_basis_array, Side};
+use crate::math::Vec3;
 use crate::{Result, SolidError};
 
 /// Most basis functions in a densely factored interpolation space.
@@ -79,6 +85,50 @@ impl Linear for [f64; 4] {
     }
     fn finite(self) -> bool {
         self.into_iter().all(f64::is_finite)
+    }
+}
+
+/// Numbers carried by the spline space, as its raw components `[x, 0, 0, 0]`.
+impl Linear for f64 {
+    fn zero() -> Self {
+        0.0
+    }
+    fn plus(self, other: Self) -> Self {
+        self + other
+    }
+    fn times(self, scalar: f64) -> Self {
+        self * scalar
+    }
+    fn to_h(self) -> [f64; 4] {
+        [self, 0.0, 0.0, 0.0]
+    }
+    fn from_h([x, ..]: [f64; 4]) -> Self {
+        x
+    }
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
+}
+
+/// Points carried by the spline space, as its raw components `[x, y, z, 0]`.
+impl Linear for Vec3 {
+    fn zero() -> Self {
+        Vec3::ZERO
+    }
+    fn plus(self, other: Self) -> Self {
+        self + other
+    }
+    fn times(self, scalar: f64) -> Self {
+        self * scalar
+    }
+    fn to_h(self) -> [f64; 4] {
+        [self.x, self.y, self.z, 0.0]
+    }
+    fn from_h([x, y, z, _]: [f64; 4]) -> Self {
+        Vec3::new(x, y, z)
+    }
+    fn finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
 }
 
@@ -364,6 +414,18 @@ impl Interpolant {
         Interpolant::new(Space::with_breaks(3, &breaks)?, conds)
     }
 
+    /// The complete cubic spline interpolant of a space with simple knots at `breaks`: values at
+    /// the breaks and first derivatives at both ends of the domain (NURBS Book §9.2.2, end
+    /// derivatives given). `space` must have as many basis functions as there are breaks and two
+    /// more, as a cubic space with those breaks does.
+    pub fn complete(space: Space, breaks: &[f64]) -> Result<Interpolant> {
+        let [a, b] = space.domain();
+        let mut conds: Vec<Cond> = breaks.iter().map(|&t| Cond { t, der: 0 }).collect();
+        conds.push(Cond { t: a, der: 1 });
+        conds.push(Cond { t: b, der: 1 });
+        Interpolant::new(space, conds)
+    }
+
     /// Space retained by the factored interpolation operator.
     pub fn space(&self) -> &Space {
         &self.space
@@ -573,6 +635,55 @@ pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> Result<Vec<T>> 
     Ok(h.into_iter().map(T::from_h).collect())
 }
 
+/// The tensor-product interpolant of the data `f(k, l)`, condition `k` of `along` and condition
+/// `l` of `across`: `along` applied to each column of data (fixed `l`), then `across` to each
+/// row of the control values found (fixed control index along). The net is `net[a][b]`, `a`
+/// along and `b` across. Interpolation is linear in the data, so the order of the two steps
+/// does not change the net (up to rounding).
+pub fn tensor_fit<T: Linear>(
+    along: &Interpolant,
+    across: &Interpolant,
+    mut f: impl FnMut(usize, usize) -> T,
+) -> Result<Vec<Vec<T>>> {
+    let (ns, nt) = (along.conds().len(), across.conds().len());
+    let mut cols: Vec<Vec<T>> = Vec::new();
+    for l in 0..nt {
+        let data: Vec<T> = (0..ns).map(|k| f(k, l)).collect();
+        cols.push(along.fit(&data)?);
+    }
+    let mut net = Vec::new();
+    for a in 0..along.space().count() {
+        let data = cols
+            .iter()
+            .map(|c| {
+                c.get(a)
+                    .copied()
+                    .ok_or_else(|| SolidError::nurbs(OP, NurbsFailure::Index))
+            })
+            .collect::<Result<Vec<T>>>()?;
+        net.push(across.fit(&data)?);
+    }
+    Ok(net)
+}
+
+/// A tensor-product net evaluated from precomputed basis functions: `Σ N_k M_l net[i + k][j +
+/// l]` for `n = (i, N)` along and `m = (j, M)` across, as [`Space::basis`] returns them (values
+/// or derivatives). Entries outside the net count as zero.
+pub fn contract<T: Linear>(net: &[Vec<T>], n: &(usize, Vec<f64>), m: &(usize, Vec<f64>)) -> T {
+    let mut sum = T::zero();
+    for (k, nk) in n.1.iter().enumerate() {
+        let Some(col) = net.get(n.0 + k) else {
+            continue;
+        };
+        for (l, ml) in m.1.iter().enumerate() {
+            if let Some(p) = col.get(m.0 + l) {
+                sum = sum.plus(p.times(nk * ml));
+            }
+        }
+    }
+    sum
+}
+
 /// A Bézier piece's control values one degree higher, the same polynomial (NURBS Book eq. 5.36):
 /// `Qᵢ = (i/(p+1))·Pᵢ₋₁ + (1 − i/(p+1))·Pᵢ`.
 fn elevate_bezier<T: Linear>(pts: &[T]) -> Vec<T> {
@@ -589,6 +700,118 @@ fn elevate_bezier<T: Linear>(pts: &[T]) -> Vec<T> {
             prev.plus(at(i).times(1.0 - a))
         })
         .collect()
+}
+
+/// A monotone piecewise cubic Hermite function through `(x_k, y_k)`, both strictly increasing
+/// (Fritsch and Carlson): slopes are the weighted harmonic means of the neighbouring secants
+/// (Fritsch and Butland), the secant at the ends. Its slope is positive everywhere, and through
+/// two points it is the straight line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Monotone {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    m: Vec<f64>,
+}
+
+impl Monotone {
+    /// The monotone cubic through `(x, y)`.
+    ///
+    /// # Errors
+    ///
+    /// [`NurbsFailure::Input`] for fewer than two points, counts that differ, or values that
+    /// are not finite or do not increase strictly; [`NurbsFailure::Numerical`] for points so
+    /// close together that a slope is not a finite number.
+    pub fn new(x: Vec<f64>, y: Vec<f64>) -> Result<Monotone> {
+        let n = x.len();
+        if n < 2 || y.len() != n {
+            return refuse(NurbsFailure::Input);
+        }
+        let increasing = |v: &[f64]| {
+            v.iter().all(|t| t.is_finite()) && v.windows(2).all(|w| matches!(w, [a, b] if a < b))
+        };
+        if !increasing(&x) || !increasing(&y) {
+            return refuse(NurbsFailure::Input);
+        }
+        let h: Vec<f64> = x
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] => Some(b - a),
+                _ => None,
+            })
+            .collect();
+        let d: Vec<f64> = y
+            .windows(2)
+            .zip(&h)
+            .filter_map(|(w, h)| match w {
+                [a, b] => Some((b - a) / h),
+                _ => None,
+            })
+            .collect();
+        let mut m = Vec::new();
+        m.push(d.first().copied().unwrap_or(0.0));
+        for ((hh, dd), _) in h.windows(2).zip(d.windows(2)).zip(1..n - 1) {
+            if let ([h0, h1], [d0, d1]) = (hh, dd) {
+                let (w1, w2) = (2.0 * h1 + h0, h1 + 2.0 * h0);
+                m.push((w1 + w2) / (w1 / d0 + w2 / d1));
+            }
+        }
+        m.push(d.last().copied().unwrap_or(0.0));
+        // Finite points can still give a secant that overflows (a rise over a width below
+        // the smallest normal number), and then no slope is a number.
+        if !h.iter().chain(&d).chain(&m).all(|c| c.is_finite()) {
+            return refuse(NurbsFailure::Numerical);
+        }
+        Ok(Monotone { x, y, m })
+    }
+
+    /// The value and the first two derivatives at `t` (clamped to the points' range).
+    pub fn eval(&self, t: f64) -> [f64; 3] {
+        let n = self.x.len();
+        let (Some(&lo), Some(&hi)) = (self.x.first(), self.x.last()) else {
+            return [0.0; 3];
+        };
+        // held to [lo, hi], a NaN left one (an if-chain: the panic-site check reads named
+        // bounds of `clamp` as unproven)
+        let t = if t < lo {
+            lo
+        } else if t > hi {
+            hi
+        } else {
+            t
+        };
+        let k = self
+            .x
+            .partition_point(|x| *x <= t)
+            .saturating_sub(1)
+            .min(n.saturating_sub(2));
+        let g = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
+        let (x0, x1, y0, y1, m0, m1) = (
+            g(&self.x, k),
+            g(&self.x, k + 1),
+            g(&self.y, k),
+            g(&self.y, k + 1),
+            g(&self.m, k),
+            g(&self.m, k + 1),
+        );
+        let h = x1 - x0;
+        let s = (t - x0) / h;
+        let (s2, s3) = (s * s, s * s * s);
+        let value = (2.0 * s3 - 3.0 * s2 + 1.0) * y0
+            + (s3 - 2.0 * s2 + s) * h * m0
+            + (-2.0 * s3 + 3.0 * s2) * y1
+            + (s3 - s2) * h * m1;
+        let d1 = ((6.0 * s2 - 6.0 * s) * y0
+            + (3.0 * s2 - 4.0 * s + 1.0) * h * m0
+            + (-6.0 * s2 + 6.0 * s) * y1
+            + (3.0 * s2 - 2.0 * s) * h * m1)
+            / h;
+        let d2 = ((12.0 * s - 6.0) * y0
+            + (6.0 * s - 4.0) * h * m0
+            + (-12.0 * s + 6.0) * y1
+            + (6.0 * s - 2.0) * h * m1)
+            / (h * h);
+        [value, d1, d2]
+    }
 }
 
 #[cfg(test)]
@@ -620,6 +843,40 @@ mod tests {
             assert!((p[0] - expected).abs() < 1e-12);
             assert!((p[1] - 2. * expected).abs() < 1e-12);
             assert!((p[2] + expected).abs() < 1e-12);
+        }
+    }
+
+    /// A bicubic polynomial lies in every tensor-product cubic space, so the complete
+    /// interpolants of its values and end derivatives give it back, with its derivatives.
+    #[test]
+    fn tensor_fit_of_complete_interpolants_reproduces_a_bicubic() {
+        let f = |u: f64, v: f64| 1.0 + 2.0 * u - v * v + 3.0 * u * u * u * v + u * v * v * v;
+        let fu = |u: f64, v: f64| 2.0 + 9.0 * u * u * v + v * v * v;
+        let fv = |u: f64, v: f64| -2.0 * v + 3.0 * u * u * u + 3.0 * u * v * v;
+        let fuv = |u: f64, v: f64| 9.0 * u * u + 3.0 * v * v;
+        let (ub, vb) = ([0.0, 0.25, 0.6, 1.0], [0.0, 0.5, 1.0]);
+        let iu = Interpolant::complete(Space::with_breaks(3, &ub).unwrap(), &ub).unwrap();
+        let iv = Interpolant::complete(Space::with_breaks(3, &vb).unwrap(), &vb).unwrap();
+        let (cu, cv) = (iu.conds().to_vec(), iv.conds().to_vec());
+        let net = tensor_fit(&iu, &iv, |k, l| {
+            let (c, d) = (cu[k], cv[l]);
+            match (c.der, d.der) {
+                (0, 0) => f(c.t, d.t),
+                (1, 0) => fu(c.t, d.t),
+                (0, _) => fv(c.t, d.t),
+                _ => fuv(c.t, d.t),
+            }
+        })
+        .unwrap();
+        for (u, v) in [(0.1, 0.9), (0.5, 0.3), (0.95, 0.05)] {
+            let n0 = iu.space().basis(u, 0).unwrap();
+            let n1 = iu.space().basis(u, 1).unwrap();
+            let m0 = iv.space().basis(v, 0).unwrap();
+            let m1 = iv.space().basis(v, 1).unwrap();
+            assert!((contract(&net, &n0, &m0) - f(u, v)).abs() < 1e-12);
+            assert!((contract(&net, &n1, &m0) - fu(u, v)).abs() < 1e-12);
+            assert!((contract(&net, &n0, &m1) - fv(u, v)).abs() < 1e-12);
+            assert!((contract(&net, &n1, &m1) - fuv(u, v)).abs() < 1e-12);
         }
     }
 
@@ -832,5 +1089,38 @@ mod tests {
         band.add(0, 0, 4.);
         band.add(usize::MAX, usize::MAX, 1.);
         assert_eq!(band.solve(vec![4.]).unwrap(), vec![1.]);
+    }
+
+    fn close_to(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-10
+    }
+
+    #[test]
+    fn monotone_cubic_is_monotone_and_straight_through_two_points() {
+        let m = Monotone::new(vec![0.0, 0.3, 0.5, 1.0], vec![0.0, 0.05, 0.9, 1.0]).unwrap();
+        let mut last = -1.0;
+        for k in 0..=200 {
+            let [y, d, _] = m.eval(f64::from(k) / 200.0);
+            assert!(y >= last && d >= 0.0, "{k}");
+            last = y;
+        }
+        assert!(close_to(m.eval(0.3)[0], 0.05) && close_to(m.eval(0.5)[0], 0.9));
+        let line = Monotone::new(vec![0.0, 1.0], vec![2.0, 4.0]).unwrap();
+        assert!(
+            close_to(line.eval(0.25)[0], 2.5)
+                && close_to(line.eval(0.7)[1], 2.0)
+                && close_to(line.eval(0.7)[2], 0.0)
+        );
+        assert!(Monotone::new(vec![0.0, 0.0], vec![0.0, 1.0]).is_err());
+        assert!(Monotone::new(vec![0.0, 1.0], vec![1.0, 0.0]).is_err());
+        assert!(Monotone::new(vec![0.0, f64::NAN], vec![0.0, 1.0]).is_err());
+        // A width below the smallest normal number: each point is finite and increases, but
+        // the secant 1 / 1e-310 overflows. Refused, not a cubic whose value is NaN at its ends.
+        let tiny = Monotone::new(vec![0.0, 1e-310], vec![0.0, 1.0]);
+        assert!(
+            tiny.as_ref()
+                .is_err_and(|e| matches!(e.nurbs_failure(), Some(NurbsFailure::Numerical))),
+            "{tiny:?}"
+        );
     }
 }
