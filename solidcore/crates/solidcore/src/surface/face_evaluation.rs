@@ -119,6 +119,17 @@ pub fn normal(k: &Kernel, f: &FaceSurface, uv: [f64; 2]) -> Result<Vec3> {
     })
 }
 
+/// The point of the face's surface nearest `p`, searched from the middle of the face's parameter
+/// box ([`face_domain`]): [`nearest`] seeded at its centre.
+///
+/// # Errors
+///
+/// As [`nearest`].
+pub fn nearest_from_middle(k: &Kernel, f: &FaceSurface, p: Point3) -> Result<Nearest> {
+    let [[u0, u1], [v0, v1]] = face_domain(f);
+    nearest(k, f, p, [0.5 * (u0 + u1), 0.5 * (v0 + v1)])
+}
+
 /// The point of the face's surface nearest `p`, from the guess `guess` (the face's (u, v)), within
 /// the face's parameter box (module docs).
 ///

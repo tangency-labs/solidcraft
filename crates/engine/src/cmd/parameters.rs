@@ -852,8 +852,26 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn complete(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "parameters.complete";
-    let text = str_(p, "prefix").unwrap_or("");
+    reply("parameters.complete", completions(&completion_rows(s), str_(p, "prefix").unwrap_or("")))
+}
+
+/// What `parameters.complete` answers for each of `prefixes`, with the design's parameters listed
+/// once for them all. The expression boxes ask for every name and then for each unit's first
+/// letter: listing the parameters for each of those fourteen prefixes took 140 ms on a design of
+/// thousands of features, on the frame a feature window opened.
+pub fn parameter_completions(s: &Session, prefixes: &[String]) -> Vec<Value> {
+    let rows = completion_rows(s);
+    prefixes.iter().filter_map(|prefix| reply("parameters.complete", completions(&rows, prefix)).ok()).collect()
+}
+
+/// The design's parameters as [`completions`] reads them, with the sketches' driven values.
+fn completion_rows(s: &Session) -> Vec<solidcraft_doc::ParamRow> {
+    let live_driven = s.model.state().driven_params();
+    s.doc.param_rows_with(Some(&live_driven))
+}
+
+/// What `parameters.complete` answers for `text` (the text before the cursor).
+fn completions(all: &[solidcraft_doc::ParamRow], text: &str) -> ExprCompletions {
     // The identifier being typed: trailing letters, digits and underscores.
     let word: String = text.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
     let lower = word.to_ascii_lowercase();
@@ -865,8 +883,7 @@ fn complete(s: &mut Session, p: &Value) -> Result<Value> {
     let contains = |n: &str| word.is_empty() || n.to_ascii_lowercase().contains(&lower);
     let within = |n: &str| contains(n) || solidcraft_doc::name_words_match(n, &word);
     let mut out: Vec<Completion> = Vec::new();
-    let live_driven = s.model.state().driven_params();
-    let mut rows: Vec<solidcraft_doc::ParamRow> = s.doc.param_rows_with(Some(&live_driven)).into_iter().filter(|r| within(&r.name)).collect();
+    let mut rows: Vec<&solidcraft_doc::ParamRow> = all.iter().filter(|r| within(&r.name)).collect();
     // Names that start with the word, then names that contain it, then names matched only by
     // the starts of their words; within each, favourites, then user parameters, then the others.
     rows.sort_by_key(|r| (!starts(&r.name), !contains(&r.name), !r.favorite, r.source != "user"));
@@ -880,7 +897,7 @@ fn complete(s: &mut Session, p: &Value) -> Result<Value> {
         if !r.comment.is_empty() {
             detail.push_str(&format!(" — {}", r.comment));
         }
-        out.push(Completion { text: r.name, kind: CompletionKind::Parameter, detail });
+        out.push(Completion { text: r.name.clone(), kind: CompletionKind::Parameter, detail });
     }
     for (f, sig) in expr::FUNCTIONS {
         if starts(f) {
@@ -895,7 +912,7 @@ fn complete(s: &mut Session, p: &Value) -> Result<Value> {
             out.push(Completion { text: u.to_string(), kind: CompletionKind::Unit, detail: EvalKind::from(*k).word().to_string() });
         }
     }
-    reply(cmd, ExprCompletions { word, suggestions: out, param_warnings: Vec::new() })
+    ExprCompletions { word, suggestions: out, param_warnings: Vec::new() }
 }
 
 #[cfg(test)]

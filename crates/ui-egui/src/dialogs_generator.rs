@@ -51,7 +51,7 @@ fn row_line(r: &Resolved) -> Option<String> {
             None => parts.push(row.source.clone()),
         }
     }
-    parts.push(solidcraft_ui_text::tr(&format!("ui.generator.status.{}", row.status)).to_string());
+    parts.push(solidcraft_ui_text::tr_by_id(&format!("ui.generator.status.{}", row.status)).to_string());
     if !row.note.is_empty() {
         parts.push(row.note.clone());
     }
@@ -71,33 +71,33 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gen) -> bool {
     let packages = k.packages.get_or_insert_with(|| installed::list().0);
     if packages.is_empty() {
         let folder = installed::dir().map(|d| d.display().to_string()).unwrap_or_default();
-        text(ui, &app.tr("ui.generator.none").replace("{folder}", &folder), Text::Hint("generator_none"));
+        text(ui, &tr!(app, "ui.generator.none", folder = &folder), Text::Hint("generator_none"));
         return false;
     }
     k.package = k.package.min(packages.len().saturating_sub(1));
     let names: Vec<&str> = packages.iter().map(|p| p.package.name.as_str()).collect();
-    choice_row(ui, app.tr("ui.generator.generator"), "generator_package", &mut k.package, &names);
+    choice_row(ui, tr!(app, "ui.generator.generator"), "generator_package", &mut k.package, &names);
     let Some(chosen) = packages.get(k.package) else { return false };
     let g: &Package = &chosen.package;
     if !g.description.is_empty() {
         text(ui, &g.description, Text::Note("generator_description"));
     }
-    let (enter, _) = text_row(ui, app.tr("ui.generator.code"), &mut k.code, app.tr("ui.generator.code_hint"));
+    let (enter, _) = text_row(ui, tr!(app, "ui.generator.code"), &mut k.code, tr!(app, "ui.generator.code_hint"));
     let stale = !matches!(&k.reading, Some((i, c, _)) if *i == k.package && *c == k.code);
     if stale {
         k.reading = Some((k.package, k.code.clone(), g.parse(&k.code)));
     }
     if k.code.trim().is_empty() {
-        text(ui, app.tr("ui.generator.type_a_code"), Text::Hint("generator_type_a_code"));
+        text(ui, tr!(app, "ui.generator.type_a_code"), Text::Hint("generator_type_a_code"));
         return enter;
     }
     match k.reading.as_ref().map(|r| &r.2) {
         Some(Ok(r)) => {
             if r.code != k.code.trim() {
-                value_row(ui, app.tr("ui.generator.written_as"), &r.code);
+                value_row(ui, tr!(app, "ui.generator.written_as"), &r.code);
             }
             if let Some(t) = g.templates.get(r.template) {
-                value_row(ui, app.tr("ui.generator.template"), t.template.source());
+                value_row(ui, tr!(app, "ui.generator.template"), t.template.source());
             }
             // A choice field can be changed here: the code is written again from the fields.
             let mut edited: Option<(String, String)> = None;
@@ -132,24 +132,24 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gen) -> bool {
                 }
             }
             if let Some(row) = &r.configuration {
-                value_row(ui, app.tr("ui.generator.configuration"), row);
+                value_row(ui, tr!(app, "ui.generator.configuration"), row);
             }
             if !r.parameters.is_empty() {
                 let line = r.parameters.iter().map(|(n, v)| format!("{n} = {v}")).collect::<Vec<_>>().join(", ");
-                value_row(ui, app.tr("ui.generator.parameters"), &line);
+                value_row(ui, tr!(app, "ui.generator.parameters"), &line);
             }
             if let Some(d) = &r.description {
-                value_row(ui, app.tr("ui.generator.makes"), d);
+                value_row(ui, tr!(app, "ui.generator.makes"), d);
             }
             if let Some(line) = row_line(r) {
-                value_row(ui, app.tr("ui.generator.source"), &line);
+                value_row(ui, tr!(app, "ui.generator.source"), &line);
             }
             for w in &r.warnings {
                 text(ui, w, Text::Note("generator_warning"));
             }
         }
         Some(Err(Refusal { kind, message })) => {
-            let why = if *kind == RefusalKind::NotModelled { app.tr("ui.generator.not_modelled") } else { app.tr("ui.generator.refused") };
+            let why = if *kind == RefusalKind::NotModelled { tr!(app, "ui.generator.not_modelled") } else { tr!(app, "ui.generator.refused") };
             text(ui, &format!("{why} {message}"), Text::Error("generator_refused"));
         }
         None => {}
@@ -158,10 +158,10 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut Gen) -> bool {
 }
 
 pub fn commands(app: &SolveApp, k: &Gen) -> Result<Vec<(String, Json)>, String> {
-    let Some(chosen) = k.packages.as_ref().and_then(|l| l.get(k.package)) else { return Err(app.tr("ui.generator.pick").into()) };
+    let Some(chosen) = k.packages.as_ref().and_then(|l| l.get(k.package)) else { return Err(tr!(app, "ui.generator.pick").into()) };
     let code = k.code.trim();
     if code.is_empty() {
-        return Err(app.tr("ui.generator.type_a_code").into());
+        return Err(tr!(app, "ui.generator.type_a_code").into());
     }
     chosen.package.parse(code).map_err(|r| r.message)?;
     Ok(vec![("generator.insert".into(), json!({"generator": chosen.path.to_string_lossy(), "code": code}))])

@@ -119,7 +119,7 @@ fn changing_package_refreshes_the_resolution_in_the_selection_frame() {
         };
         frame(Vec::new());
         frame(Vec::new());
-        let label = app.tr("ui.generator.generator");
+        let label = tr!(app, "ui.generator.generator");
         let trigger = solidcraft_ui_registry::handle_at(&format!("dialog:{label}")).unwrap();
         let click = |pos| {
             vec![

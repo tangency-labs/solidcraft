@@ -2325,6 +2325,18 @@ fn nest_shells(
                 None => split_link(brep.shell(rays.other)?.region)?,
             }
         };
+        // Not upstream (tangency-labs/solidcore#3432): the shell lay in the region being
+        // split, so it goes to one of its two halves. A ray that meets the inner shell from
+        // inside reports the inner shell's region; any other answer means the point is
+        // outside it, in the other half. Taking the reported region as it is moved a shell
+        // into a third region when the ray crossed that region and met an inner-shell face
+        // shared with it (a box merged flush onto another), making a solid lump a void.
+        let inner_region = split_link(brep.shell(rays.inner)?.region)?;
+        let found = if found == inner_region {
+            found
+        } else {
+            split_link(brep.shell(rays.other)?.region)?
+        };
         let old = split_link(brep.shell(shell_id)?.region)?;
         // skip the move when they are the same: it might break 'the region's 1st
         // shell is the outer shell' rule

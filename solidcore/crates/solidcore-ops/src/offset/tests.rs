@@ -860,6 +860,121 @@ fn a_dome_inset_by_its_radius_or_more_stays_solid() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// A neck lofted (degree 1) from a 4 x 4 square to a circle r 2, 16 above it, each square side
+/// ruled to a quarter of the circle, standing on the top of a cylinder r 20, 60 high (its seam
+/// turned 0.6131 rad, as SolidCraft's are) and of a 60 x 40 x 25 block, shelled closed with a
+/// 2.4 wall (#22790). The neck lies between the planes x = -2 and x = 2, 4 apart, so it holds
+/// no cavity and stays solid. On the block the neck is 5 of 11 faces and came off as a
+/// feature; on the cylinder it is 5 of 8, more than half, so it was never tried and the
+/// shell was refused for its folding offset.
+///
+/// The neck: a section at height t is (1 - t) L + t A, so its area is (1 - t)^2 16 +
+/// t^2 4 pi + t (1 - t) times the loop integral of L x A'. Over one side, L = (2, 4s - 2) and A
+/// the rational quarter circle (weight cos 45 degrees on its middle point), that integral is
+/// 4 times the integral of A's x, (sqrt2 + 1) pi / 2 - 2. So the neck is 64 pi (2 + sqrt2) / 3.
+/// The voids: pi 17.6^2 55.2 and 55.2 x 35.2 x 20.2.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and the seam's turn, not ops geometry
+fn a_thin_lofted_neck_stays_solid_on_a_cylinder_as_on_a_block() {
+    all_fixes();
+    let corner = |i: usize, z: f64| {
+        let [x, y] = [[2.0, -2.0], [2.0, 2.0], [-2.0, 2.0], [-2.0, -2.0]][i % 4];
+        [x, y, z]
+    };
+    let neck = |z: f64| {
+        let square = (0..4)
+            .map(|i| crate::sweep::Curve::Line {
+                start: corner(i, z),
+                end: corner(i + 1, z),
+            })
+            .collect::<Vec<_>>();
+        let circle = (0..4u8)
+            .map(|i| crate::sweep::Curve::Arc {
+                center: [0.0, 0.0, z + 16.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 2.0,
+                start: f64::from(i) * PI / 2.0 - PI / 4.0,
+                end: f64::from(i + 1) * PI / 2.0 - PI / 4.0,
+            })
+            .collect::<Vec<_>>();
+        crate::sweep::loft(&[square, circle], 1, true).unwrap()
+    };
+    let neck_volume = 64.0 * PI * (2.0 + 2f64.sqrt()) / 3.0;
+    assert!(rel(volume(&neck(60.0)), neck_volume) < 1e-9);
+    let (s, c) = det::sin_cos(0.6131_f64);
+    let cylinder = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    cylinder
+        .transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+    for (base, z, whole, void) in [
+        (
+            cylinder,
+            60.0,
+            PI * 400.0 * 60.0,
+            PI * det::powi(17.6_f64, 2) * 55.2,
+        ),
+        (block, 25.0, 60_000.0, 55.2 * 35.2 * 20.2),
+    ] {
+        let b = crate::boolean::boolean(base, neck(z), crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        assert!(rel(volume(&b), whole + neck_volume) < 1e-9, "{z}");
+        shell(&b, &order(&b), &[], -2.4).unwrap_or_else(|e| panic!("{z}: {e:?}"));
+        let want = whole + neck_volume - void;
+        assert!(rel(volume(&b), want) < 1e-9, "{z}: {} {want}", volume(&b));
+        assert!(b.is_manifold_solid().unwrap(), "{z}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{z}");
+    }
+}
+
+/// The neck of the test above flaring out again, past its circle r 2 at 10 high, to a 12 x 12
+/// square 16 high, on the same cylinder (#22790). Its 9 faces are more than half the body's
+/// 12, and no two planes square to the cylinder's top and 4.8 apart hold it, so it is no
+/// feature the wall fills: the shell is refused for the neck's folding offset, as before, and
+/// the body is left as it was.
+#[test]
+fn a_lofted_neck_flaring_wider_than_twice_the_wall_on_a_cylinder_is_refused() {
+    all_fixes();
+    let square = |h: f64, z: f64| {
+        let p = [[h, -h, z], [h, h, z], [-h, h, z], [-h, -h, z]];
+        (0..4)
+            .map(|i| crate::sweep::Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect::<Vec<_>>()
+    };
+    let circle = (0..4u8)
+        .map(|i| crate::sweep::Curve::Arc {
+            center: [0.0, 0.0, 70.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 2.0,
+            start: f64::from(i) * PI / 2.0 - PI / 4.0,
+            end: f64::from(i + 1) * PI / 2.0 - PI / 4.0,
+        })
+        .collect::<Vec<_>>();
+    let neck =
+        crate::sweep::loft(&[square(2.0, 60.0), circle, square(6.0, 76.0)], 1, true).unwrap();
+    let base = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let b = crate::boolean::boolean(base, neck, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let before = volume(&b);
+    match shell(&b, &order(&b), &[], -2.4) {
+        Err(Error::WallFolds { .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
 /// A 1200 x 2400 cylinder (r 600) with a 140 x 140 boss (r 70) on its top whose side touches
 /// the top's rim from inside (its axis 530 from the cylinder's: 530 + 70 = 600), shelled
 /// closed with a 72 wall (stress corpus S6050, S0837). The boss's side offset by 72 passes its
@@ -5111,4 +5226,201 @@ fn a_hole_by_its_faces_edge_shells_to_its_closed_form() {
     let cavity = 58.0 * 38.0 * 23.0 - (PI * 3.4 * 3.4 - disc_segment(3.4, 1.4 + gap)) * 10.0;
     let want = 60000.0 - PI * 2.4 * 2.4 * 10.0 - cavity;
     shells_to(&b, &[], 1.0, want, "hole 0.00001 from the edge");
+}
+
+/// The ball of radius 5 about the origin less the cylinder of radius 3 along z (a napkin ring),
+/// grown by `distance` with rounded convex edges and merged, as SolidCraft #23493 calls it.
+fn grown_napkin_ring(distance: f64) -> (Body, [usize; 3], crate::Result<()>) {
+    use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -6.0], 3.0, 12.0).unwrap();
+    let ring = crate::boolean::boolean(ball, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let counts = ring.counts().unwrap();
+    let grown = session::with_body("SmApiOffsetBrepFull", &ring, |k, b| {
+        let expect = crate::body::Expect::of(k, b)?;
+        let options = OffsetOptions {
+            distance,
+            extend_convex_edges: false,
+            merge_results: true,
+        };
+        match offset_brep_simple(k, b, options) {
+            Ok(made) => super::replace(k, b, made, expect),
+            Err(e) => Ok(Err(super::status(e, &super::in_list(b)))),
+        }
+    })
+    .and_then(|r| r);
+    (ring, counts, grown)
+}
+
+/// The largest tolerance of `b`'s faces, edges and vertices: how far each of its faces and
+/// edges may lie from where its geometry puts it.
+fn largest_tolerance(b: &Body) -> f64 {
+    use solidcore::topology::{edge, face, vertex};
+    let all = session::read_body("tolerances", b, |_, b| {
+        let mut out = Vec::new();
+        for &f in b.face_list() {
+            out.push(face::p2::tolerance(b, f)?);
+        }
+        for &e in b.edge_list() {
+            out.push(edge::tolerance(b, e)?);
+        }
+        for &v in b.vertex_list() {
+            out.push(vertex::tolerance(b, v)?);
+        }
+        Ok(out)
+    })
+    .unwrap();
+    all.into_iter().fold(b.tolerance().unwrap(), f64::max)
+}
+
+/// SolidCraft #23493 (B1): the napkin ring grown by 1. Its rims are the circles of radius 3 at
+/// z = +-4, and the tube of radius 1 about each is part of a ring torus (1 < 3), which cannot
+/// fold, so the offset builds. The ring is revolved about z, and a point's nearest point of it
+/// lies in its own meridian half-plane, so the grown ring is the solid revolved from the
+/// meridian section S = {r >= 3, r^2 + z^2 <= 25} grown by the disc of radius 1: S, the band
+/// 2 <= r <= 3 along the hole, the band 5 <= rho <= 6 along the ball (rho^2 = r^2 + z^2,
+/// |z| <= rho 4/5), and at each rim (3, +-4) the sector of the unit disc between the two
+/// outward normals (-1, 0) and (3, +-4) / 5, the angle pi - t0 with t0 = atan(4 / 3). By Pappus
+/// the volume is 2 pi M, M the section's first moment about the axis: 128/3 (S) + 20 (hole
+/// band, 8 (3^2 - 2^2) / 2) + 728/15 (ball band, (6^3 - 5^3) / 3 2 sin t0) + 2 (3/2 (pi - t0) -
+/// 4/15) (sectors) = 332/3 + 3 (pi - t0). Each face's area is 2 pi times its meridian arc's
+/// first moment:
+/// - the ball's, the sphere of radius 6 for |z| <= 4.8: 2 pi 6 9.6;
+/// - the hole's, the cylinder of radius 2 for |z| <= 4: 2 pi 2 8;
+/// - each rim's tube, the arc of radius 1 about (3, +-4) from (2, +-4) to (3.6, +-4.8):
+///   2 pi (3 (pi - t0) - 4/5).
+///
+/// Each area is measured within its relative accuracy, and each face lies within `e`, the
+/// body's largest tolerance, of its exact surface, so to first order in `e` its area is within
+/// `e (L + |2H| A)`: `L` the length of its boundary between two faces (a seam moves both sides
+/// alike), `|2H|` a bound of twice its mean curvature (1/3 on the sphere of radius 6, 1/2 on
+/// the cylinder of radius 2, 1 + 1/2 on a tube, whose principal curvatures are 1 and
+/// cos(phi) / (3 + cos(phi)), at most 1/2 in size). The volume is within `e` times the area.
+///
+/// Topology: each face of the ring (the sphere's and the cylinder's, each with its seam) is
+/// moved onto its offset, and each rim gets a tube between them, also with its seam: 4 faces,
+/// 8 edges (the 4 circles between the faces and the 4 seams) and 4 vertices (one on each
+/// circle, where the seams meet it); V - E + F = 0, as for any closed surface of genus 1.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_napkin_ring_grows_by_its_rims_ring_tori() {
+    all_fixes();
+    let (grown, ring_counts, made) = grown_napkin_ring(1.0);
+    made.unwrap();
+    assert_eq!(ring_counts, [2, 4, 2]);
+    assert_eq!(grown.counts().unwrap(), [4, 8, 4]);
+    assert!(grown.is_manifold_solid().unwrap());
+    assert_eq!(grown.solid_count().unwrap(), 1);
+    grown.check_solid().unwrap();
+    let report = grown.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    let e = largest_tolerance(&grown);
+    let turn = PI - det::atan2(4.0, 3.0);
+    let tube = 2.0 * PI * (3.0 * turn - 0.8);
+    let (wide, narrow) = (2.0 * PI * 3.6, 2.0 * PI * 2.0);
+    let o = order(&grown);
+    // each face by its box: the sphere reaches r = 6, the cylinder stays within r = 2 and
+    // |z| = 4, each tube between z = 4 and 5 on its side
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    let faces: [(&str, usize, f64, f64, f64); 4] = [
+        (
+            "sphere",
+            face(&grown, &o, |bx| near(bx.max().x, 6.0)),
+            2.0 * PI * 6.0 * 9.6,
+            2.0 * wide,
+            1.0 / 3.0,
+        ),
+        (
+            "cylinder",
+            face(&grown, &o, |bx| {
+                near(bx.max().x, 2.0) && near(bx.max().z, 4.0)
+            }),
+            2.0 * PI * 2.0 * 8.0,
+            2.0 * narrow,
+            0.5,
+        ),
+        (
+            "upper tube",
+            face(&grown, &o, |bx| {
+                near(bx.min().z, 4.0) && near(bx.max().z, 5.0)
+            }),
+            tube,
+            wide + narrow,
+            1.5,
+        ),
+        (
+            "lower tube",
+            face(&grown, &o, |bx| {
+                near(bx.min().z, -5.0) && near(bx.max().z, -4.0)
+            }),
+            tube,
+            wide + narrow,
+            1.5,
+        ),
+    ];
+    let mut seen: Vec<usize> = faces.iter().map(|f| f.1).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), 4, "four different faces");
+    let mut want_area = 0.0;
+    for (name, at, want, boundary, curved) in faces {
+        let measured = grown.face_area(&o, at, 1e-8).unwrap();
+        let bound = 1e-8 * want + e * (boundary + curved * want);
+        assert!(
+            (measured - want).abs() <= bound,
+            "{name}: {measured} vs {want} within {bound} (e {e})"
+        );
+        want_area += want;
+    }
+    let want_volume = 2.0 * PI * (332.0 / 3.0 + 3.0 * turn);
+    let measured = volume(&grown);
+    let bound = 1e-8 * want_volume + e * want_area;
+    assert!(
+        (measured - want_volume).abs() <= bound,
+        "volume {measured} vs {want_volume} within {bound} (e {e})"
+    );
+}
+
+/// The certificate itself on the napkin ring's rims (#23493): the tube of radius `d` faces the
+/// arc of normals from the hole's, toward the axis, to the ball's, and the rim's curvature
+/// vector points at the axis with length 1/3, so `max u . k` over the arc is 1/3: the tube is
+/// regular below `d = 3` and folds past it. At 2.9 it is proved regular from `d |k| < 1` alone;
+/// at 3.5 it folds, so it is never proved regular (whether the loose normals let the fold be
+/// proved or leave it not certified).
+#[test]
+fn the_napkin_rings_rim_tubes_are_regular_short_of_its_radius_only() {
+    use solidcore::query::tangent_edge::{tube_regularity, TubeRegularity};
+    use solidcore::topology::edgeuse::p1 as eu1;
+    all_fixes();
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -6.0], 3.0, 12.0).unwrap();
+    let ring = crate::boolean::boolean(ball, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    for (d, regular) in [(2.9, true), (3.5, false)] {
+        let verdicts = session::with_body("tube_regularity", &ring, |k, b| {
+            let mut out = Vec::new();
+            for e in b.edge_list().to_vec() {
+                let Some(eu) = eu1::primary_edgeuse(b, e)? else {
+                    continue;
+                };
+                let Some(other) = eu1::radial(b, eu)? else {
+                    continue;
+                };
+                // a rim is between the two faces; a seam has one face on both sides
+                if eu1::face(b, eu)? != eu1::face(b, other)? {
+                    out.push(tube_regularity(k, b, eu, d, true)?);
+                }
+            }
+            Ok(Some(out))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(verdicts.len(), 2, "the two rims");
+        for v in verdicts {
+            assert_eq!(v == TubeRegularity::Regular, regular, "d {d}: {v:?}");
+        }
+    }
 }
