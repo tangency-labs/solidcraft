@@ -141,17 +141,22 @@ struct Station {
     flip: bool,
 }
 
-/// Where across each toe edge the section is read: near both ends and in the middle.
-const STATIONS: [f64; 3] = [0.125, 0.5, 0.875];
+/// Where along a toe edge `length` long the section is read (fractions of it): twice the
+/// tolerance in from each end, so both walls are proved to reach its ends within the zone
+/// (CodeRabbit on #24094), and in the middle.
+fn stations(length: f64, tol: f64) -> [f64; 3] {
+    let end = (2.0 * tol / length).min(0.5);
+    [end, 0.5, 1.0 - end]
+}
 
 /// The weld that fills the groove between the two picks all along a joint of lines and arcs, as
 /// `options` asks.
 ///
 /// The joint is the first pick's toe: the edges its groove faces share with its outer faces, one
 /// after another from one end to the other (by their vertices), each one line or one arc
-/// ([`edge_path`], [`edge_circle`]), all within the tolerance of the plane square to the joint through its start.
-/// Across each toe edge, at an eighth of its length from each end and in its middle, the section
-/// is read in the plane square to the edge: its origin on the toe, `x` across the joint (square
+/// ([`edge_path`], [`edge_circle`]), all within the tolerance of the plane square to the joint
+/// through its start. Across each toe edge, twice the tolerance in from each end and in its
+/// middle, the section is read in the plane square to the edge: its origin on the toe, `x` across the joint (square
 /// to the plane of the toe, from the first part to the second), `y` along the outer face's
 /// outward normal on a line, out from the axis on an arc. Each part's groove faces give their
 /// lines and arcs there ([`revolved_face_section`]): a plane only where it is square to the cut
@@ -207,11 +212,18 @@ pub fn bent_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Res
             return Err(BentRefusal::ToeNotFlat { edge: t.edge });
         }
     }
-    // the section across each toe edge: the same everywhere
+    // the section across each toe edge: the same everywhere, so both walls reach each toe edge's
+    // ends within the zone.
+    // shortcut: between those readings a face is taken to run whole (a hole or notch inside a
+    // flange or the bend is not seen); a kernel check of each face's extent along its toe edge if
+    // one comes up.
     let mut sections: Vec<Station> = Vec::with_capacity(toe.len());
     for t in &toe {
-        let mut read: Vec<Station> = Vec::with_capacity(STATIONS.len());
-        for f in STATIONS {
+        let Some(length) = t.seg.length().filter(|&l| l > 4.0 * tol) else {
+            return Err(BentRefusal::NoSection { part: JointPart::Left, edge: t.edge });
+        };
+        let mut read: Vec<Station> = Vec::with_capacity(3);
+        for f in stations(length, tol) {
             read.push(station(picks, t, f, across, tol)?);
         }
         let mid = read.swap_remove(1);
