@@ -424,6 +424,16 @@ impl Documents {
         self.slots.iter_mut().filter_map(Option::as_mut)
     }
 
+    /// The tab at `index` when it is not the shown one.
+    pub(crate) fn slot(&self, index: usize) -> Option<&DocSlot> {
+        self.slots.get(index).and_then(Option::as_ref)
+    }
+
+    /// [`Self::slot`], to change.
+    pub(crate) fn slot_mut(&mut self, index: usize) -> Option<&mut DocSlot> {
+        self.slots.get_mut(index).and_then(Option::as_mut)
+    }
+
     /// The background slot (a tab not shown) holding the design with `uid`.
     pub(crate) fn background_slot_mut(&mut self, uid: u64) -> Option<&mut DocSlot> {
         self.slots.iter_mut().flatten().find(|slot| slot.session.uid == uid)
@@ -1729,6 +1739,16 @@ pub fn view_collapse(app: &mut SolveApp, collapsed: bool) {
 
 fn views_of(app: &SolveApp, design: usize) -> Option<&ViewSet> {
     if design == app.docs.active { Some(&app.docs.views) } else { app.docs.slots.get(design)?.as_ref().map(|slot| &slot.views) }
+}
+
+/// The window's device was replaced (`SolveApp::device_replaced`): every view of the shown design,
+/// the one on screen and the tiles beside it, builds and uploads its scenes again. Other designs'
+/// views upload again when shown (`switch_to`).
+pub(crate) fn forget_view_uploads(app: &mut SolveApp) {
+    app.viewport.invalidate_view_uploads();
+    for look in app.docs.navigation.values_mut() {
+        look.scenes = Default::default();
+    }
 }
 
 /// Live root-window slots across all designs. Closed views retain their camera/navigation,
@@ -3250,7 +3270,7 @@ fn tab_menu(text: &TabMenuText) -> Vec<crate::ui_kit::Item> {
         tab_menu_item("ui.duplicateTab", &text.duplicate, "", ""),
         tab_menu_item("ui.saveTab", &text.save, "Ctrl+S", ""),
         tab_menu_item("ui.saveTabAs", &text.save_as, &text.save_as_key, ""),
-        tab_menu_item("ui.closeTab", "Close", "Ctrl+W", ""),
+        tab_menu_item("ui.closeTab", "ui.close", "Ctrl+W", ""),
         tab_menu_rules(tab_menu_item("ui.closeOtherTabs", "Close Other Tabs", "", ""), &["needs_others"]),
         tab_menu_item("ui.closeAllTabs", "Close All Tabs", "", ""),
     ]
@@ -5082,6 +5102,26 @@ mod tests {
             assert!(Arc::ptr_eq(expected, &actual));
         }
         assert_eq!(app.viewport.upload_keys_for_test(), [0; 4], "reopening regenerates every consumed upload");
+    }
+
+    /// A replaced graphics device holds nothing the views uploaded: the view on screen and the
+    /// tiles beside it all build and upload their scenes again.
+    #[test]
+    fn a_replaced_device_uploads_every_shown_view_again() {
+        let mut app = app();
+        let root = app.docs.views.active().id;
+        let tile = view_duplicate(&mut app, root).unwrap();
+        let mut shown = ViewLook::from_ui(&app.ui);
+        let _ = shown.scenes.mark_uploaded_for_test(41);
+        shown.scenes.swap(&mut app.viewport);
+        let mut beside = ViewLook::from_ui(&app.ui);
+        let _ = beside.scenes.mark_uploaded_for_test(42);
+        app.docs.navigation.insert(tile, beside);
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [41; 3]);
+        app.device_replaced();
+        assert_eq!(app.viewport.upload_keys_for_test()[..3], [0; 3], "the view on screen uploads again");
+        assert_eq!(app.docs.navigation[&tile].scenes.upload_keys_for_test(), [0; 4], "the tile uploads again");
+        assert!(app.viewport.gpu_preparing, "the view says it is being prepared until the new pipelines are in");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
