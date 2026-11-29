@@ -5,10 +5,9 @@
 //! axes are parallel and nearer than their radii together over a shared stretch, and are two holes
 //! otherwise. Directions are compared as unit vectors; lengths in the model's units.
 
+use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::vector3d::Vec3;
 
-/// How near a unit direction may be to another's, as `1 - |cos|`, for the two to be along one line.
-const PARALLEL: f64 = 1.0e-7;
 /// How far apart, relative to `1 + radius`, two axes may be and still be one.
 const COAXIAL: f64 = 1.0e-4;
 /// How far, relative to `1 + radius`, stretches of an axis must overlap to share one.
@@ -43,32 +42,25 @@ pub enum Relation {
     RunTogether,
 }
 
-/// Whether the directions `a` and `b` lie along one line (either sense), to a relative
-/// `1 - |cos|` of `tolerance`. Neither need be unit; a zero one is along nothing.
-#[must_use]
-pub fn along_one_line(a: Vec3, b: Vec3, tolerance: f64) -> bool {
-    let (Some((_, a)), Some((_, b))) = (a.length_and_unit(), b.length_and_unit()) else {
-        return false;
-    };
-    a.dot(b).abs() > 1.0 - tolerance
-}
+/// How far from parallel, in degrees, two axes may be and still be one line: about the
+/// `1 - |cos|` of `1e-7` the bores' axes are compared to ([`Vec3::is_parallel_to`]).
+pub const PARALLEL_DEG: f64 = 0.0256;
 
-/// `1.0` where the directions `a` and `b` point the same way (or at right angles), `-1.0` where
-/// they point against each other. Neither need be unit.
+/// `Some(1.0)` where the directions `a` and `b` are parallel to [`PARALLEL_DEG`] and point the
+/// same way, `Some(-1.0)` where they point against each other, `None` where they are not parallel
+/// or either is zero ([`Vec3::parallel_sense`]).
 #[must_use]
-pub fn sense(a: Vec3, b: Vec3) -> f64 {
-    if a.dot(b) >= 0.0 {
-        1.0
-    } else {
-        -1.0
+pub fn along(a: Vec3, b: Vec3) -> Option<f64> {
+    match a.parallel_sense(b, PARALLEL_DEG) {
+        (true, Some(anti)) => Some(if anti { -1.0 } else { 1.0 }),
+        _ => None,
     }
 }
 
-/// How far `p` is from the line through `origin` along the unit `axis`.
+/// How far `p` is from the line through `origin` along `axis` ([`line_point_distance`]).
 #[must_use]
-pub fn distance_from_axis(origin: Vec3, axis: Vec3, p: Vec3) -> f64 {
-    let v = p - origin;
-    (v - axis * v.dot(axis)).length()
+pub fn across(origin: Vec3, axis: Vec3, p: Vec3) -> f64 {
+    line_point_distance(origin, axis, p).0
 }
 
 /// The range `[low, high]` of `bore`'s stretch along its own axis from its origin, `None` for a
@@ -94,12 +86,10 @@ fn share_a_stretch(a: &Bore, b: &Bore) -> bool {
 /// How the bores `a` and `b` stand to each other.
 #[must_use]
 pub fn relate(a: &Bore, b: &Bore) -> Relation {
-    if !along_one_line(a.axis, b.axis, PARALLEL) {
+    if !a.axis.is_parallel_to(b.axis, PARALLEL_DEG) {
         return Relation::Apart;
     }
-    let v = b.origin - a.origin;
-    let across = v - a.axis * v.dot(a.axis);
-    let apart = across.length();
+    let apart = across(a.origin, a.axis, b.origin);
     if apart <= COAXIAL * (1.0 + a.radius) {
         // One axis. A through bore and a blind one are two holes (the blind one is drilled in the
         // other's bore), as are blind ones with no stretch in common (from opposite faces).
@@ -211,9 +201,8 @@ mod tests {
             ends: None,
         };
         assert_eq!(relate(&bore(0.0, 3.0, None), &slanted), Relation::Apart);
-        assert!(along_one_line(Z, -Z, 1e-9));
-        assert!(!along_one_line(Z, slanted.axis, 1e-6));
-        assert_eq!(sense(Z, -Z), -1.0);
-        assert_eq!(sense(Z, Z), 1.0);
+        assert!(Z.is_parallel_to(-Z, PARALLEL_DEG));
+        assert!(!Z.is_parallel_to(slanted.axis, PARALLEL_DEG));
+        assert_eq!(line_point_distance(slanted.origin, Z, Z * 5.0).0, 1.0);
     }
 }

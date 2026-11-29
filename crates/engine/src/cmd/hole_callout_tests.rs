@@ -1088,6 +1088,19 @@ fn many_blind_copies_read_in_a_pattern_of_two_hundred() {
 
 #[test]
 fn through_copies_whose_rims_are_not_circles_count() {
+    // Radial through holes in an R20 cylinder of axis Z, turned about it: each copy is the same cut
+    // turned about the cylinder's own axis. Three at 120 degrees are three bores; four at 90 degrees
+    // are two, as the copies at 0 and 180 are one coaxial bore and so are those at 90 and 270.
+    for (count, expected) in [(3, "3× Ø6.00 THRU"), (4, "2× Ø6.00 THRU")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50}));
+        run(&mut s, "solid.hole", json!({"position": [20, 0, 25], "diameter": 6, "name": "Radial"}));
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Radial"], "axis": "Z", "count": count}));
+        let c = callout(&mut s, "Radial");
+        assert_eq!(c["status"], "resolved", "{count}: {c}");
+        assert_eq!(lines(&c), [expected], "{count}: {c}");
+        assert!(c["callout"]["unlike"].is_null(), "{count}: {c}");
+    }
     // A radial through hole in an R20 cylinder of axis Z: both rims lie on the cylinder, so neither is
     // a circle. Three copies 15 apart along Z (more than the diameter 6) are three bores.
     let mut s = Session::default();
@@ -1188,6 +1201,90 @@ fn counterbores_that_run_together_or_break_out_are_not_whole_holes() {
 }
 
 #[test]
+fn countersinks_that_run_together_or_break_out_are_not_whole_holes() {
+    // A Ø6.6 hole 15 deep with a Ø11 x 90° countersink from the top of a 100 x 60 x 40 block.
+    let part = |spacing: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 40, "name": "Block"}));
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [15, 30, 40], "diameter": 6.6, "depth": 15, "type": "countersink", "cs_diameter": 11, "cs_angle": "90 deg", "name": "CS"}),
+        );
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["CS"], "dir1": [1, 0, 0], "count1": 2, "spacing1": spacing}));
+        s
+    };
+    // At 12 nothing touches: the countersinks (Ø11) are 12 - 11 = 1 apart.
+    let mut s = part(12.0);
+    let c = callout(&mut s, "CS");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["2× Ø6.60 ↧ 15.00", "⌵ Ø11.00 × 90°"]);
+    assert!(c["callout"]["unlike"].is_null(), "{c}");
+    // At 9 the countersinks overlap by 11 - 9 = 2 at the top, the holes (9 > 6.6) do not: air
+    // between them at the top, material lower down. One recess, no two holes.
+    let mut s = part(9.0);
+    assert!(!solid_at(&s, 19.5, 30.0, 39.9));
+    assert!(solid_at(&s, 19.5, 30.0, 38.0));
+    let c = callout(&mut s, "CS");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.contains("run into each other")), "{c}");
+    // At 81.5 the copy at x = 96.5 has its hole inside the block (96.5 + 3.3 = 99.8 < 100) but its
+    // countersink (96.5 + 5.5 = 102) through the block's end: it is notched, so it is not alike.
+    let mut s = part(81.5);
+    assert!(!solid_at(&s, 99.9, 30.0, 39.9));
+    assert!(solid_at(&s, 99.9, 30.0, 30.0));
+    let c = callout(&mut s, "CS");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["Ø6.60 ↧ 15.00", "⌵ Ø11.00 × 90°"]);
+    assert_eq!(c["callout"]["unlike"], 1, "{c}");
+}
+
+#[test]
+fn a_through_copy_notched_by_an_end_not_along_its_axis_is_unlike() {
+    // A plate 8 thick (y 0..30) whose end slopes, seen from the side, from x = `bottom` at z = 0 to
+    // x = `top` at z = 8; a Ø6 through hole at x = -40 and its copy 85.5 along at x = 45.5, which
+    // spans x 42.5..48.5. The end is at most at x = 48, so the copy's far side is past it at every
+    // height and its near side (42.5 < 43) in the plate: it notches the end over the plate's whole
+    // thickness, its wall open from top to bottom with no edge along its axis. Either way the end
+    // slopes, the copy is no Ø6 hole.
+    for (bottom, top) in [(48, 43), (43, 48)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"}));
+        run(&mut s, "sketch.line", json!({"points": [[-50, 0], [bottom, 0], [top, 8], [-50, 8]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 30, "name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [-40, 15, 8], "diameter": 6, "name": "H"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 85.5}));
+        for z in [0.2, 4.0, 7.8] {
+            assert!(!solid_at(&s, 48.55, 15.0, z), "{bottom} {top} {z}");
+        }
+        assert!(solid_at(&s, 42.4, 15.0, if bottom > top { 7.8 } else { 0.2 }), "{bottom} {top}");
+        let c = callout(&mut s, "H");
+        assert_eq!(c["status"], "resolved", "{bottom} {top}: {c}");
+        assert_eq!(lines(&c), ["Ø6.00 THRU"], "{bottom} {top}: {c}");
+        assert_eq!(c["callout"]["unlike"], 1, "{bottom} {top}: {c}");
+    }
+    // A round end: a cylinder of radius 3.5 along Y, its axis at x = 50, z = 4, joined to the end of
+    // a 100 x 30 x 8 plate, reaches x = 53.5 at most. The copy at -40 + 92 = 52 spans 49..55: past the
+    // round end at every height (55 > 53.5), its near side (49 < 50) in the plate.
+    let mut s = Session::default();
+    plate_with_hole(&mut s);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3.5, "height": 30, "axis": [0, 1, 0], "base": [50, 0, 4], "operation": "join", "targets": ["Plate"]}),
+    );
+    assert!(solid_at(&s, 53.0, 15.0, 4.0));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 92}));
+    assert!(!solid_at(&s, 53.0, 15.0, 4.0));
+    assert!(solid_at(&s, 48.9, 15.0, 4.0));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "resolved", "{c}");
+    assert_eq!(lines(&c), ["Ø6.00 THRU"], "{c}");
+    assert_eq!(c["callout"]["unlike"], 1, "{c}");
+}
+
+#[test]
 fn copies_tangent_to_the_hole_read_one_way_across_the_tolerance_band() {
     // Two Ø6 bores 6 apart touch along a line. Within 1e-6 of that (relative) they run into each
     // other and are refused for it; 1e-5 past it they are two holes.
@@ -1244,15 +1341,20 @@ fn blind_copies_in_a_torus_read_their_depth_from_the_tube() {
     // axis is 20.0 + 1.1896 from the torus's axis (the square root of 20^2 + 7^2 = 21.1896) and meets
     // the tube at z = sqrt(6^2 - 1.1896^2) = 5.8809: the copy is drilled 4 below that, to 1.8809 (the
     // floor of the copy is there in the model). Both are 4 deep below their own start faces.
-    let mut s = Session::default();
-    run(&mut s, "solid.torus", json!({"major": 20, "minor": 6, "center": [0, 0, 0], "body_name": "Ring"}));
-    run(&mut s, "solid.hole", json!({"position": [20, 0, 6], "diameter": 3, "depth": 4, "direction": [0, 0, -1], "name": "Tor"}));
-    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Tor"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 7}));
-    assert!(solid_at(&s, 20.0, 7.0, 1.85));
-    assert!(!solid_at(&s, 20.0, 7.0, 1.95));
-    let c = callout(&mut s, "Tor");
-    assert_eq!(c["status"], "resolved", "{c}");
-    assert_eq!(lines(&c), ["2× Ø3.00 ↧ 4.00"], "{c}");
+    // Moved 5 or 9 along Y in place of 7, the same working gives the floor 4 below the tube there.
+    for k in [5.0_f64, 7.0, 9.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.torus", json!({"major": 20, "minor": 6, "center": [0, 0, 0], "body_name": "Ring"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 0, 6], "diameter": 3, "depth": 4, "direction": [0, 0, -1], "name": "Tor"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Tor"], "dir1": [0, 1, 0], "count1": 2, "spacing1": k}));
+        let off = (400.0 + k * k).sqrt() - 20.0;
+        let floor = (36.0 - off * off).sqrt() - 4.0;
+        assert!(solid_at(&s, 20.0, k, floor - 0.05), "moved {k}");
+        assert!(!solid_at(&s, 20.0, k, floor + 0.05), "moved {k}");
+        let c = callout(&mut s, "Tor");
+        assert_eq!(c["status"], "resolved", "moved {k}: {c}");
+        assert_eq!(lines(&c), ["2× Ø3.00 ↧ 4.00"], "moved {k}: {c}");
+    }
 }
 
 #[test]
