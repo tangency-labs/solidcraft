@@ -830,6 +830,15 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     if descends(current, name) {
         return Some(Match::Piece);
     }
+    // The blend of an edge whose second side was split since (`F4:blend(A|B#[…])`): the older
+    // form wrote that side's qualifier at the end of the name (`F4:blend:A|B#[…]`), where it made
+    // the face a piece of the blend of the whole sides, so a name saved as that blend still finds
+    // it (#14977). A qualifier on the first side never ended the name, and still finds nothing.
+    if crate::naming::blend_sides(current).is_some_and(|(a, _)| crate::naming::strip_piece(a) == a)
+        && crate::naming::blend_stem(current).as_deref() == Some(name)
+    {
+        return Some(Match::Piece);
+    }
     // The named piece, told apart by the faces around it: they still bound this piece, directly or
     // through a blend that replaced the edge it shared with them (`F4:blend:A|B` rounds the edge
     // between A and B, and is named after it, so it still tells them apart). Or the face it was a
