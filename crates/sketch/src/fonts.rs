@@ -11,6 +11,7 @@ use crate::model::{Result, SketchError};
 pub mod fallback;
 
 static DEFAULT_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/liberation-sans/LiberationSans-Regular.ttf"));
+static DRAWING_SYMBOL_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf"));
 
 /// Family name of the built-in font (also what an empty or absent font name means).
 pub const DEFAULT_FONT_FAMILY: &str = "Liberation Sans";
@@ -54,7 +55,7 @@ pub struct FontData {
 
 #[derive(Clone)]
 enum FontBytes {
-    Builtin,
+    Builtin(&'static [u8]),
     /// The file read, and its bytes.
     File(PathBuf, Arc<Vec<u8>>),
 }
@@ -62,7 +63,7 @@ enum FontBytes {
 impl FontData {
     pub fn bytes(&self) -> &[u8] {
         match &self.bytes {
-            FontBytes::Builtin => DEFAULT_FONT,
+            FontBytes::Builtin(bytes) => bytes,
             FontBytes::File(_, b) => b.as_slice(),
         }
     }
@@ -70,10 +71,15 @@ impl FontData {
     /// The file the face was read from; None for the built-in font.
     pub fn path(&self) -> Option<&Path> {
         match &self.bytes {
-            FontBytes::Builtin => None,
+            FontBytes::Builtin(_) => None,
             FontBytes::File(path, _) => Some(path),
         }
     }
+}
+
+/// The bundled paper fallback for depth, counterbore and countersink symbols.
+pub(crate) fn drawing_symbols() -> FontData {
+    FontData { bytes: FontBytes::Builtin(DRAWING_SYMBOL_FONT), index: 0, weight: None }
 }
 
 /// The font a text names: `None`, an empty name or the built-in family give the built-in
@@ -82,7 +88,7 @@ impl FontData {
 pub fn font_data(name: Option<&str>) -> Result<FontData> {
     let name = name.map(str::trim).unwrap_or("");
     if name.is_empty() || normalize(name) == normalize(DEFAULT_FONT_FAMILY) {
-        return Ok(FontData { bytes: FontBytes::Builtin, index: 0, weight: None });
+        return Ok(FontData { bytes: FontBytes::Builtin(DEFAULT_FONT), index: 0, weight: None });
     }
     if too_long(name) {
         return Err(SketchError::Invalid("the font name is too long".into()));

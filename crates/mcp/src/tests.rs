@@ -745,6 +745,31 @@ fn export_tool_passes_the_mesh_quality_and_chord() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `export` passes `lay_on_print_faces` to `file.export`, called directly and as a batch step
+/// (#23642): an agent had to use `execute` to export a part laid on its print face.
+#[test]
+fn export_tool_lays_bodies_on_their_print_faces() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 5, "body_name": "Block"}}));
+    tool(&mut s, "execute", json!({"command": "body.print_face", "params": {"body": "Block", "point": [20, 5, 2.5]}}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-print-face-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let r = tool(&mut s, "export", json!({"path": at("laid.stl"), "lay_on_print_faces": true}));
+    assert_eq!(r["print_faces"], json!(["Block"]), "{r}");
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": {"path": at("laid.3mf"), "lay_on_print_faces": true}}]}));
+    assert_eq!(r["completed"], 1, "{r}");
+    assert_eq!(r["results"][0]["print_faces"], json!(["Block"]), "a batch step lays it too: {r}");
+    // Without it the body is written as it lies, as before.
+    let r = tool(&mut s, "export", json!({"path": at("as-is.stl")}));
+    assert!(r.get("print_faces").is_none_or(|p| p.as_array().is_some_and(Vec::is_empty)), "{r}");
+    // file.export refuses it for a format that isn't printed.
+    let r = raw_tool(&mut s, "export", json!({"path": at("part.step"), "lay_on_print_faces": true}));
+    assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `format` accepts every format the extension does: iges, igs and stp were refused (#11806).
 #[test]
 fn export_tool_format_argument_accepts_iges() {
@@ -3850,6 +3875,7 @@ fn bridged_rollback_batch_refuses_commands_that_can_switch_design_tabs() {
         (json!({"command": "open", "params": {"path": "another.sc", "new_tab": true}}), "doc.open"),
         (json!({"id": "file.import", "params": {"path": "another.part"}}), "file.import"),
         (json!({"command": "document.activate", "params": {"document_id": "another"}}), "document.activate"),
+        (json!({"command": "document.close", "params": {"document_id": "current"}}), "document.close"),
         (json!({"id": "file.new", "params": {"new_tab": true}}), "file.new"),
         (json!({"command": "new_design", "params": {"new_tab": true}}), "file.new"),
     ] {
@@ -6740,6 +6766,89 @@ fn structured_results_keep_notes_and_existing_keys() {
     let mut image = json!({"content": [{"type": "image", "data": "AA==", "mimeType": "image/png"}, {"type": "text", "text": "{\"width\": 4}"}]});
     crate::server::structure(&mut image);
     assert_eq!(image["structuredContent"], json!({"result": {"width": 4}}), "an image's text block is its reply");
+}
+
+fn core_server() -> Server {
+    Server::new(Box::new(Headless::default())).with_options(crate::Options { core_tools: true, ..Default::default() })
+}
+
+/// The core listing has the command search and call pair and the session tools, nothing else;
+/// every other tool still answers by name, and the full listing has the pair too.
+#[test]
+fn core_listing_is_short_and_reaches_every_tool() {
+    let mut s = core_server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, crate::CORE_TOOLS, "in the order the full list has them");
+    let all = tool_definitions();
+    let size = |t: &[Value]| serde_json::to_string(t).unwrap().len();
+    assert!(size(tools) * 3 < size(&all), "core {} bytes, all {}", size(tools), size(&all));
+    for name in crate::CORE_TOOLS {
+        assert!(all.iter().any(|t| t["name"] == *name), "`{name}` is in the full listing too");
+    }
+    // A tool left out of the listing answers as before.
+    tool(&mut s, "new_design", json!({}));
+    assert!(tool(&mut s, "list_commands", json!({"filter": "solid.box", "compact": true})).as_array().is_some_and(|c| !c.is_empty()));
+
+    let init = call(&mut s, 2, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+    let text = init["result"]["instructions"].as_str().unwrap();
+    assert!(text.contains("find_commands") && !text.contains("list_commands"), "{text}");
+    let init = call(&mut server(), 2, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("list_commands"), "the full listing keeps its instructions");
+}
+
+/// The core instructions name only tools the core listing has (or batch steps), and real commands.
+#[test]
+fn core_instructions_name_only_listed_tools() {
+    let mut s = core_server();
+    let init = call(&mut s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+    let text = init["result"]["instructions"].as_str().unwrap().to_owned();
+    let ident = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.');
+    let named: Vec<&str> =
+        text.split('`').skip(1).step_by(2).map(|span| span.split_once(" {").map_or(span, |(head, _)| head)).filter(|w| ident(w)).collect();
+    for must in ["find_commands", "call_command", "batch", "measure", "skill_reference", "solid.box"] {
+        assert!(named.contains(&must), "{named:?}");
+    }
+    // `save` and `set_parameter` are named as batch steps, which they can be.
+    for name in named {
+        let known = if name.contains('.') {
+            solidcraft_engine::find_command(name).is_some()
+        } else {
+            crate::CORE_TOOLS.contains(&name) || ["save", "set_parameter"].contains(&name)
+        };
+        assert!(known, "the core instructions name `{name}`, which the core listing doesn't have");
+    }
+}
+
+/// `call_command` runs a command once its params fit the schema, refuses them naming the field
+/// otherwise (nothing runs), and works as a batch step; `find_commands` finds what it runs.
+#[test]
+fn call_command_checks_params_then_runs() {
+    let mut s = core_server();
+    let found = tool(&mut s, "find_commands", json!({"query": "box", "limit": 3}));
+    assert_eq!(found["matches"][0]["id"], "solid.box", "{found}");
+    assert!(found["matches"][0]["input"].as_str().unwrap().contains("length: LengthExpr"), "{found}");
+
+    let made = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 10, "width": 20, "height": 30}}));
+    assert_eq!(made["created_bodies"], json!(["Body1"]), "{made}");
+    let typo = raw_tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"lenght": 10, "width": 20, "height": 30}}));
+    assert_eq!(typo["result"]["isError"], true, "{typo}");
+    let why = typo["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(why.contains("lenght") && why.contains("find_commands"), "{why}");
+    let unknown = raw_tool(&mut s, "call_command", json!({"id": "solid.boxx", "params": {}}));
+    assert_eq!(unknown["result"]["isError"], true, "{unknown}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 1, "the refused calls ran nothing");
+
+    let stepped = tool(
+        &mut s,
+        "batch",
+        json!({"commands": [{"command": "call_command", "params": {"id": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]}}}]}),
+    );
+    assert!(stepped["error"].is_null(), "{stepped}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 2);
+    let refused = raw_tool(&mut s, "batch", json!({"commands": [{"command": "find_commands", "params": {"query": "box"}}]}));
+    assert!(refused.to_string().contains("call it on its own"), "{refused}");
 }
 
 #[test]
