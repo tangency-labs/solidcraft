@@ -276,6 +276,8 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         )
         .unwrap();
     doc.feature_mut(id).unwrap().component = part;
+    let unrelated = doc.add_component(Some("Unconnected"), 0).unwrap();
+    blocks_with_cuts(&mut doc, unrelated, 8, 0);
     let mut model = Model::new();
     model.evaluate(&doc);
     let state = model.state();
@@ -319,6 +321,11 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         }
     });
     assert_eq!(work.joint_faces, 1, "pose-only samples must not remeasure unchanged faces: {work:?}");
+    let warm = counted(|| {
+        let solution = joints::solve(&doc, &state);
+        assert!(solution.errors.is_empty() && solution.conflicts.is_empty());
+    });
+    assert_eq!(warm.feature_searches, 0, "finding cached joint frames must not search the timeline for every body");
 
     // Editing geometry creates a fresh measurement without changing a retained snapshot.
     let FeatureKind::Cylinder { height, .. } = &mut doc.feature_mut(id).unwrap().kind else { panic!("cylinder") };
@@ -3808,9 +3815,9 @@ fn profiles_apart_past_one_tools_shells_cut_in_groups() {
 }
 
 #[test]
-fn more_profiles_apart_than_one_record_holds_join_into_several_tools() {
-    // 1100 boxes apart, each one shell: more than one body's record takes, so they come out as
-    // two tools, each of at most that many shells, together all the boxes' faces.
+fn more_profiles_apart_than_one_tool_holds_join_into_several_tools() {
+    // 1100 boxes apart, each one shell: more than one tool of profiles apart holds, so they come
+    // out as two tools, each of at most that many shells, together all the boxes' faces.
     let tools: Vec<crate::lineage::Traced> = (0..1100)
         .map(|i| {
             let (x, y) = (3.0 * (i % 40) as f64, 3.0 * (i / 40) as f64);
@@ -3818,8 +3825,10 @@ fn more_profiles_apart_than_one_record_holds_join_into_several_tools() {
         })
         .collect();
     let bodies: Vec<kernel::Body> = tools.iter().map(|t| t.body.clone()).collect();
-    let one = kernel::join_apart(&bodies).map(|_| ()).map_err(|e| e.to_string());
-    assert!(one.as_ref().is_err_and(|e| e.contains("shell count")), "{one:?}");
+    // The kernel builds a body of all 1,100 apart shells: the cap of 1,024 shells holds a record
+    // that comes from outside the kernel, not one the kernel builds itself (#23997).
+    let one = kernel::join_apart(&bodies).map(|joined| joined.map(|b| b.record().shells.len()));
+    assert_eq!(one, Ok(Some(1100)));
     let joined = super::join_apart_tools(tools).unwrap();
     let shells: Vec<usize> = joined.iter().map(|t| t.body.record().shells.len()).collect();
     assert_eq!(shells, vec![550, 550]);

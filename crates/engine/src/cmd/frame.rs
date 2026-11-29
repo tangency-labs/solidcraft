@@ -91,7 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     )),
     CommandSpec::new("frame.trim", "Trim/Extend", crate::checked!("frame.trim", trim)).contract(&TRIM_CONTRACT).output(output_schema_for::<FeatureResult>).at("WELDMENTS", "MODIFY").icon("frame_trim").enabled(not_in_sketch).params(concat!(
         "members: [member…] (the members to trim or extend: each a member's body name, or {feature: the frame member feature (name or id), line: its line's id}); ",
-        "to: [target…] (or one target: what each member's end is trimmed or extended to: a member (its body name, or {member, side?: right|left|top|bottom of its profile; default the side the trimmed member meets}): a butt joint against that side, worked out from its line and profile so it follows edits; or {plane: XY|XZ|YZ|a construction plane|{origin, normal}|{face: [x,y,z]} a planar face}, or {plane_ref} a plane as the design saves it, as Edit Feature keeps it); ",
+        "to: [target…] (or one target: what each member's end is trimmed or extended to: a member (its body name, or {member, side?: right|left|top|bottom of its profile; default the side the trimmed member meets}): a butt joint against that side, worked out from its line and profile so it follows edits; or {plane: XY|XZ|YZ|a construction plane|{origin, normal}|{face: [x,y,z]} a planar face}, or {plane_ref} a plane as the design saves it, as Edit Feature keeps it; or {point: a point reference as `construct` reads it: {vertex: [x,y,z]}, {sketch, point}, {construct_point: name}, the origin…}: the end cut square to the member through the point; or {line: a line reference: {edge: [x,y,z]}, {sketch, curve} a sketch line, {axis: name}…}: the end cut in the plane through the line nearest square to the member, a line along the member refused; points and lines as saved ({type, …}) too, as Edit Feature keeps them); ",
         "end?: auto|start|end (which end of each member moves; default auto: for each target the end nearer it); gap?: length expr (the weld gap between each end and its target, default 0, at most 1 m). ",
         "Each member's end that meets a target is rebuilt flat against it (a slanted face cuts it at a slant); a member keeps its body and name. Members changed by later features are refused as members or member targets; use a planar face target for a modified body. Every member must meet a target, and two targets may not move the same end. Returns the feature and the bodies it changed"
     )),
@@ -397,6 +397,17 @@ fn is_point(g: &GeoRef) -> bool {
     match g {
         GeoRef::Origin | GeoRef::Vertex { .. } | GeoRef::ConstructPoint { .. } | GeoRef::SketchPoint { .. } | GeoRef::Snap { .. } => true,
         GeoRef::Datum { datum } => datum.item == DatumItem::O,
+        _ => false,
+    }
+}
+
+/// `to[i].line` is a line: a model edge, a sketch curve, a construction or world axis, or a
+/// component's X, Y or Z. Whether an edge or curve is straight is found when the trim is
+/// evaluated.
+fn is_line(g: &GeoRef) -> bool {
+    match g {
+        GeoRef::Edge { .. } | GeoRef::SketchCurve { .. } | GeoRef::Axis { .. } | GeoRef::World { .. } => true,
+        GeoRef::Datum { datum } => matches!(datum.item, DatumItem::X | DatumItem::Y | DatumItem::Z),
         _ => false,
     }
 }
@@ -1164,6 +1175,21 @@ fn trim_target(s: &Session, v: &Value, cmd: &str, faces: &mut Vec<solidcraft_doc
             };
             Ok(TrimTarget::Plane { plane })
         }
+        // A point or a line, saved as a construction reference so it is found again.
+        Value::Object(o) if o.contains_key("point") => {
+            let g = super::construct::geo(s, o.get("point"), cmd, "to.point")?;
+            if !is_point(&g) {
+                return Err(bad(cmd, "`to.point` must be a point: a vertex, a sketch point, a construction point, a snap point or the origin"));
+            }
+            Ok(TrimTarget::Point { point: solidcraft_doc::ObjectRef(g) })
+        }
+        Value::Object(o) if o.contains_key("line") => {
+            let g = super::construct::geo(s, o.get("line"), cmd, "to.line")?;
+            if !is_line(&g) {
+                return Err(bad(cmd, "`to.line` must be a straight line: a model edge, a sketch line or an axis"));
+            }
+            Ok(TrimTarget::Line { line: solidcraft_doc::ObjectRef(g) })
+        }
         Value::Object(o) if o.contains_key("member") => {
             let member = member_ref(s, o.get("member").unwrap_or(&Value::Null), cmd)?;
             let side: Option<Side> = match o.get("side") {
@@ -1195,7 +1221,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             a.iter().map(|v| trim_target(s, v, cmd, &mut faces)).collect::<Result<Vec<_>>>()?
         }
         Some(v @ (Value::String(_) | Value::Object(_))) => vec![trim_target(s, v, cmd, &mut faces)?],
-        _ => return Err(bad(cmd, format!("`to` must list 1…{} targets (members or {{plane}})", frame::MAX_TRIM_TARGETS))),
+        _ => return Err(bad(cmd, format!("`to` must list 1…{} targets (members, {{plane}}, {{point}} or {{line}})", frame::MAX_TRIM_TARGETS))),
     };
     let end: TrimEnd = match p.get("end") {
         None | Some(Value::Null) => TrimEnd::Auto,

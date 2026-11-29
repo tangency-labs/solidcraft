@@ -40,7 +40,7 @@ mod silhouette;
 mod spline;
 pub(crate) mod surface;
 mod trim;
-mod vec;
+pub(crate) mod vec;
 
 use crate::math::det;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
