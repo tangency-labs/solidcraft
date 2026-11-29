@@ -701,17 +701,12 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
         self.open_pending(event_loop);
         let now = Instant::now();
         let mut paint_here: Vec<ViewportId> = Vec::new();
-        let mut next: Option<Instant> = None;
         for (id, viewport) in self.shared.borrow().viewports.iter() {
             let Some(window) = &viewport.window else { continue };
             match due_repaint(viewport.repaint_at, now, paints_without_redraw_request(window.is_visible(), window.is_minimized())) {
                 DueRepaint::PaintInLoop => paint_here.push(*id),
                 DueRepaint::AskWindow => window.request_redraw(),
-                DueRepaint::Wait => {
-                    if let Some(at) = viewport.repaint_at {
-                        next = Some(next.map_or(at, |n| n.min(at)));
-                    }
-                }
+                DueRepaint::Wait => {}
             }
         }
         for id in paint_here {
@@ -726,8 +721,23 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
             {
                 viewport.repaint_at = Some(at.max(after + HIDDEN_WINDOW_REPAINT_INTERVAL));
             }
-            if let Some(at) = viewport.repaint_at {
-                next = Some(next.map_or(at, |n| n.min(at)));
+        }
+        // A pass sets the deadline of every viewport it showed, not only its own, so collect
+        // every deadline again after the paints.
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        for viewport in self.shared.borrow().viewports.values() {
+            let Some(window) = &viewport.window else { continue };
+            match due_repaint(viewport.repaint_at, now, paints_without_redraw_request(window.is_visible(), window.is_minimized())) {
+                // A window the window system will not ask for is painted by the next pass; wake
+                // for it at once.
+                DueRepaint::PaintInLoop => next = Some(now),
+                DueRepaint::AskWindow => window.request_redraw(),
+                DueRepaint::Wait => {
+                    if let Some(at) = viewport.repaint_at {
+                        next = Some(next.map_or(at, |n| n.min(at)));
+                    }
+                }
             }
         }
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
