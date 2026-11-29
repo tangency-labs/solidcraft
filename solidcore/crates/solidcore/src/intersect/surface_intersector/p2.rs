@@ -979,6 +979,14 @@ impl SurfaceIntersector<'_> {
             return Ok(());
         }
 
+        // A run of points at an end of the trace that all lie within the tolerance of that end
+        // makes spans too short to be curves of their own (their control points coincide): the
+        // run becomes one span when that span passes the trace's accuracy test.
+        let (pnts, run_deviation, run_angle) = self.collapse_end_runs(k, pnts)?;
+        let Some(first) = pnts.first() else {
+            return Ok(());
+        };
+
         // knot and control point arrays
         let mut knots = vec![first.curve_parameter];
         let mut ctrl_3d = vec![first.crv_pos()];
@@ -988,8 +996,8 @@ impl SurfaceIntersector<'_> {
         ];
 
         // init curve statistics
-        let mut max_deviation = first.deviation;
-        let mut max_angle = first.tangent_plane_angle_rad;
+        let mut max_deviation = first.deviation.max(run_deviation);
+        let mut max_angle = first.tangent_plane_angle_rad.max(run_angle);
         let mut curve_type = if first.point_type == IntersectionPointType::TangentCurve {
             TsectCurveType::Tangent
         } else {
@@ -1102,6 +1110,85 @@ impl SurfaceIntersector<'_> {
         }
         out.curve_types.push(curve_type);
         Ok(())
+    }
+
+    /// Not upstream: the points of `pnts` with each run of two or more points that lie within
+    /// `this_approx_tol_3d` of the start (or of the end) of the trace dropped, when the span that
+    /// replaces the run passes [`SurfaceIntersector::span_keeps_accuracy`] (otherwise the run
+    /// stays). A dropped point lies within the tolerance of the retained end, which is an end of
+    /// the span, so it lies within the tolerance of the span. The second and third results are the
+    /// largest deviation and tangent plane angle of the dropped points, and the distance of each
+    /// from the retained end joins the deviation.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SurfaceIntersector::span_keeps_accuracy`].
+    fn collapse_end_runs(
+        &self,
+        k: &Kernel,
+        pnts: Vec<TsectPnt>,
+    ) -> Result<(Vec<TsectPnt>, f64, f64)> {
+        let tol = self.this_approx_tol_3d;
+        let (mut deviation, mut angle) = (0.0_f64, 0.0_f64);
+        let n = pnts.len();
+        if n < 4 {
+            return Ok((pnts, deviation, angle));
+        }
+        let near = |a: &TsectPnt, b: &TsectPnt| a.crv_pos().closer_than(tol, b.crv_pos());
+        // The start: pnts[1..=j] within the tolerance of pnts[0], replaced by pnts[0] -> pnts[j+1].
+        let mut start = 0;
+        if let Some(first) = pnts.first() {
+            while pnts.get(start + 1).is_some_and(|p| near(first, p)) {
+                start += 1;
+            }
+        }
+        // The end: pnts[m+1..=n-2] within the tolerance of pnts[n-1], replaced by pnts[m] -> pnts[n-1].
+        let mut end = n - 1;
+        if let Some(last) = pnts.last() {
+            while end > 0 && pnts.get(end - 1).is_some_and(|p| near(last, p)) {
+                end -= 1;
+            }
+        }
+        // `start` and `end` are the first and last points the runs leave out. The ends stay.
+        let mut keep_from = 0;
+        let mut keep_to = n - 1;
+        if start >= 2 && start + 1 < n {
+            if let (Some(a), Some(b)) = (pnts.first(), pnts.get(start + 1)) {
+                if self.span_keeps_accuracy(k, a, b)? {
+                    keep_from = start;
+                }
+            }
+        }
+        if n - 1 - end >= 2 && end > keep_from + 1 {
+            if let (Some(a), Some(b)) = (pnts.get(end - 1), pnts.last()) {
+                if self.span_keeps_accuracy(k, a, b)? {
+                    keep_to = end;
+                }
+            }
+        }
+        let first = pnts.first().cloned();
+        let last = pnts.last().cloned();
+        let mut kept = Vec::with_capacity(n);
+        for (i, p) in pnts.into_iter().enumerate() {
+            let dropped_start = keep_from > 0 && i >= 1 && i <= keep_from;
+            let dropped_end = keep_to < n - 1 && i >= keep_to && i < n - 1;
+            if dropped_start || dropped_end {
+                let anchor = if dropped_start {
+                    first.as_ref()
+                } else {
+                    last.as_ref()
+                };
+                if let Some(anchor) = anchor {
+                    deviation = deviation
+                        .max(p.deviation)
+                        .max(p.crv_pos().distance(anchor.crv_pos()));
+                    angle = angle.max(p.tangent_plane_angle_rad);
+                }
+            } else {
+                kept.push(p);
+            }
+        }
+        Ok((kept, deviation, angle))
     }
 
     /// The point values at the offset surface / offset surface / plane intersection
