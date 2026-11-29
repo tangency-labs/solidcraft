@@ -1595,17 +1595,17 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
             prefixes.push(first);
         }
     }
-    for prefix in prefixes {
-        if let Ok(v) = app.session.execute("parameters.complete", &json!({ "prefix": prefix })) {
-            for s in v["suggestions"].as_array().into_iter().flatten() {
-                let text = s["text"].as_str().unwrap_or_default().to_string();
-                if !text.is_empty() && !all.iter().any(|x| x.text == text) {
-                    all.push(Suggestion {
-                        text,
-                        kind: s["kind"].as_str().unwrap_or_default().into(),
-                        detail: s["detail"].as_str().unwrap_or_default().into(),
-                    });
-                }
+    // The first of each text is kept: a set, as the list holds up to 200 names a prefix.
+    let mut seen = std::collections::HashSet::new();
+    for v in solidcraft_engine::parameter_completions(&app.session, &prefixes) {
+        for s in v["suggestions"].as_array().into_iter().flatten() {
+            let text = s["text"].as_str().unwrap_or_default().to_string();
+            if !text.is_empty() && seen.insert(text.clone()) {
+                all.push(Suggestion {
+                    text,
+                    kind: s["kind"].as_str().unwrap_or_default().into(),
+                    detail: s["detail"].as_str().unwrap_or_default().into(),
+                });
             }
         }
     }
