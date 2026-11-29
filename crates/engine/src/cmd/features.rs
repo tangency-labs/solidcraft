@@ -261,6 +261,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names] | components: [names]; ",
+            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
             "dir1: [x,y,z]; ",
             "count1; ",
             "spacing1; ",
@@ -284,6 +285,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names] | components: [names]; ",
+            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
             "axis: X|Y|Z | construction axis name (followed when edited) | {origin, dir} (origin coordinates may be length expressions; the pattern follows them) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); ",
             "count; ",
             "angle? (default 360 deg; partial arcs include both ends); ",
@@ -298,6 +300,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names]; ",
+            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
             "path_sketch: sketch; ",
             "path: [curve ids in order]; ",
             "path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves, starting at the chain's end nearest the first point, or a closed chain at its point nearest the first point); ",
@@ -469,7 +472,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body?; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only)",
+            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body?; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve; a direction along the face all the way along a 3D curve is refused)",
         ),
     CommandSpec::new("solid.split_body", "Split Body", crate::checked!("solid.split_body", split_body)).begins_edit()
         .at("SOLID", "MODIFY")
@@ -1992,6 +1995,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         symmetric_offset,
         through_all,
         second_follows_first: false,
+        through_all_to_corner: through_all,
         taper,
         taper2,
         corner,
@@ -3841,10 +3845,22 @@ fn finish_pattern(
     if join && !(comps.is_empty() && paths.is_empty()) {
         return Err(bad("pattern", "`join` joins bodies: a pattern of components places occurrences, which are not joined"));
     }
+    let body_name_template = match p.get("body_name_template") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(template)) if !template.trim().is_empty() => Some(template.clone()),
+        Some(_) => return Err(bad("pattern", "body_name_template must be a nonempty string")),
+    };
+    if body_name_template.is_some() && (bodies.is_empty() || !comps.is_empty() || !paths.is_empty() || join) {
+        return Err(bad("pattern", "body_name_template requires separate body copies (join: false)"));
+    }
+    if body_name_template.is_some() && p.get("body_names").is_some_and(|v| !v.is_null()) {
+        return Err(bad("pattern", "give either body_names or body_name_template, not both"));
+    }
     if comps.is_empty() && paths.is_empty() {
         let copied = bodies.clone();
         let sources = features.clone();
         let kind = FeatureKind::Pattern {
+            body_name_template,
             features,
             pattern,
             bodies: bodies.into_iter().map(BodyName).collect(),
@@ -3886,7 +3902,16 @@ fn finish_pattern(
         let mut reply = add_feature(
             s,
             p,
-            FeatureKind::Pattern { features, pattern, bodies: Vec::new(), placements: Vec::new(), components, occurrences: Vec::new(), join: false },
+            FeatureKind::Pattern {
+                body_name_template: None,
+                features,
+                pattern,
+                bodies: Vec::new(),
+                placements: Vec::new(),
+                components,
+                occurrences: Vec::new(),
+                join: false,
+            },
         )?;
         let made = s
             .doc
@@ -4868,9 +4893,34 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             tool: Some(solidcraft_doc::FaceAt { body: BodyName(tb), point: Position(point) }),
             sketch: None,
             loops: false,
+            wires: Vec::new(),
+            direction: None,
         }
     } else if p.get("sketch").is_some_and(|v| !v.is_null()) {
         let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
+        let wires: Vec<String> = match p.get("wires").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(Value::String(w)) => vec![w.clone()],
+            Some(v) => {
+                let list = v.as_array().filter(|a| a.len() <= 1000).ok_or_else(|| bad(cmd, "`wires` must list 3D curve ids"))?;
+                list.iter()
+                    .map(|x| x.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`wires` must list 3D curve ids")))
+                    .collect::<Result<_>>()?
+            }
+        };
+        if let Some(missing) = wires.iter().find(|w| super::sketch_store::read(&s.doc, sketch).is_ok_and(|sk| sk.wire_index(w).is_none())) {
+            return Err(bad(cmd, format!("the sketch has no 3D curve `{missing}`")));
+        }
+        let direction = match p.get("direction").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
+                if !(d.len() > 1e-12) {
+                    return Err(bad(cmd, "`direction` must not be zero"));
+                }
+                Some(Dir(d))
+            }
+        };
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
             body: picked.body.clone().map(BodyName),
@@ -4878,6 +4928,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             tool: None,
             sketch: Some(SketchId(sketch)),
             loops: bool_(p, "loops").unwrap_or(false),
+            wires,
+            direction,
         }
     } else {
         let plane = plane_param(s, p.get("plane"), cmd)?;
@@ -4888,6 +4940,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             tool: None,
             sketch: None,
             loops: false,
+            wires: Vec::new(),
+            direction: None,
         }
     };
     add_face_feature(&picked, s, p, kind)
@@ -5262,6 +5316,9 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         _ => None,
     };
     let thread = str_(p, "thread").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    // The size the tapped thread comes to now: a text parameter or expression evaluated, a
+    // designation as written.
+    let evaluated_thread = thread.as_deref().map(|t| s.doc.eval_thread_designation(t, &s.doc.param_values().0));
     // The series the tapped thread is of: its key or the catalogue's name for it (blank: left
     // out). The designation must name a thread of it.
     let series = match str_(p, "series").map(str::trim).filter(|t| !t.is_empty()) {
@@ -5280,8 +5337,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         return Err(bad(cmd, "`hand` needs `thread` (a tapped hole)"));
     }
     // The tapped thread as the thread service reads it (one with an internal side), of the series
-    // asked for.
-    let tapped = match &thread {
+    // asked for: the size the thread comes to now.
+    let tapped = match &evaluated_thread {
         Some(t) => {
             let tapped = super::threads::tapped_thread(t).map_err(|e| bad(cmd, e))?;
             if let Some(asked) = series {
@@ -5411,6 +5468,10 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if matches!(p.get("diameter"), Some(Value::Number(_))) && expr(p, "diameter").is_none() {
         return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
     }
+    // A drill left to a thread given as a text parameter or expression follows the size the
+    // thread comes to on every rebuild; a drill given, or a literal size's, stays as saved.
+    let auto_thread_diameter =
+        expr(p, "diameter").is_none() && str_(p, "clearance").is_none() && thread.as_deref().is_some_and(|t| solidcraft_doc::read_thread(t).is_err());
     let diameter = match (expr(p, "diameter"), &tapped, str_(p, "clearance")) {
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
@@ -5563,6 +5624,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             to: to.map(FacePick),
             references,
             old_surface_start,
+            auto_thread_diameter,
             hardware,
         },
     )
@@ -6241,6 +6303,9 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     // The designation, kept as given: the thread service reads it, with a class it writes after the
     // size (`1/4-20 UNC-2A`). The tolerance class may be given as `class` instead.
     let designation = str_(p, "designation").map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    // The size the designation comes to now: a text parameter or expression evaluated, a
+    // designation as written.
+    let evaluated_designation = designation.as_deref().map(|text| s.doc.eval_thread_designation(text, &s.doc.param_values().0));
     let class = str_(p, "class").map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
     if class.is_some() && designation.is_none() {
         return Err(bad(cmd, "`class` needs `designation` (the size it is a class of)"));
@@ -6260,7 +6325,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The thread the designation names, as the thread service reads it, of the series asked for,
     // and with no other class written in it than `class`.
-    let named = match &designation {
+    let named = match &evaluated_designation {
         Some(t) => {
             let thread = super::threads::read_thread(t).map_err(|e| bad(cmd, e))?;
             if let Some(asked) = asked {

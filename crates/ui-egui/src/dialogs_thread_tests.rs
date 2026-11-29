@@ -1491,3 +1491,31 @@ fn a_custom_thread_is_made_from_its_profile_diameter_and_pitch() {
     let p = params(&h)["params"].clone();
     assert_eq!((&p["series"], &p["designation"]), (&json!("custom"), &json!("Custom 8x1x90")), "{p}");
 }
+
+#[test]
+fn thread_dialog_sends_the_original_expression_and_leaves_validation_to_the_command() {
+    for source in ["size_name", "size_name + ''"] {
+        let mut h = shaft();
+        h.app.run("parameters.add", json!({"name":"size_name","expression":"M8","unit":"text"})).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Thread { designation, suggested, .. } = &mut d.kind else { panic!("expected Thread") };
+        *designation = source.into();
+        *suggested = None;
+        for commands in [
+            crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(),
+            apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(),
+        ] {
+            assert_eq!(commands[0].1["designation"], source);
+        }
+        h.app.run("parameters.change", json!({"name":"size_name","expression":"unknown_size"})).unwrap();
+        for commands in [
+            crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(),
+            apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(),
+        ] {
+            assert_eq!(commands[0].1["designation"], source);
+            let error = h.app.session.execute(&commands[0].0, &commands[0].1).unwrap_err().to_string();
+            // The thread service's refusal of the size the parameter comes to.
+            assert!(error.contains("unknown thread `unknown_size`"), "{error}");
+        }
+    }
+}

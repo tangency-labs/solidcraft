@@ -1760,7 +1760,7 @@ impl Dialog {
         d.sync_thread(s);
         d.sync_material(s);
         d.advance();
-        // As-built opens on Components until they hold two components (#21842).
+        // As-built opens on Components until they hold exactly two components (#21842, #23704).
         if crate::dialogs_assembly::as_built_wants_components(s, &d) {
             d.active = 0;
         }
@@ -8643,8 +8643,9 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     if let Some(error) = crate::dialogs_thread::hole_thread_error(opts) {
                         return Err(error.to_string());
                     }
-                    // A thread the thread service reads, of a hole's side; the refusal is the document's.
-                    crate::dialogs_thread::check_hole_thread(&opts.thread)?;
+                    // A thread the thread service reads, of a hole's side (a text parameter or
+                    // expression by the size it comes to now); the refusal is the document's.
+                    crate::dialogs_thread::tapped_size(&s.doc, &opts.thread)?;
                     params["thread"] = json!(opts.thread.trim());
                     if let Some(class) = crate::dialogs_thread::hole_class_param(&opts.thread, opts.thread_class.as_deref()) {
                         params["thread_class"] = class;
@@ -10360,6 +10361,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             // made at the thread's size.
             face_as_drawn: _,
             old_surface_start: _,
+            auto_thread_diameter,
             // A hole with hardware is edited in the Hardware window (above).
             hardware: _,
         } => {
@@ -10377,11 +10379,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     opts.hand = *hand;
                     opts.modeled = *modeled;
                     opts.ease_out = crate::dialogs_thread::Ease::of(ease_out);
-                    // A saved drill other than the thread service's for the size stays the hole's
-                    // (an older design's d - P metric drill among them).
-                    let saved = s.doc.eval(diameter, ValueKind::Length).ok();
-                    let service = crate::dialogs_thread::default_drill(th);
-                    if saved.zip(service).is_none_or(|(a, b)| (a - b).abs() > 1e-9) {
+                    // A drill left to a thread given as a text parameter or expression follows the
+                    // size it comes to on rebuild; any other saved drill is the hole's own, even one
+                    // equal to the thread service's drill for the size (an older design's d - P
+                    // metric drill among them).
+                    if !auto_thread_diameter {
                         opts.drill = Some(diameter.to_string());
                     }
                 }

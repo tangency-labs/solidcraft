@@ -1187,6 +1187,9 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
+    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
+    #[serde(default)]
+    pub body_name_template: Option<String>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1376,6 +1379,9 @@ fn rectangular_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
+    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
+    #[serde(default)]
+    pub body_name_template: Option<String>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1599,6 +1605,9 @@ fn path_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_required)]
 pub struct PatternPathParams {
+    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
+    #[serde(default)]
+    pub body_name_template: Option<String>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -2079,7 +2088,11 @@ pub struct ThreadParams {
     /// thread off the standards' lists (series `custom`): `Custom <d>x<P>x<angle>` in mm and
     /// degrees for a V (ISO 68-1's V at 20 to 90°), or `Custom <symbol><d>x<P>` in mm for `Tr`
     /// (30°), `Acme` (29°), `S` (3°/30° buttress), `Butt` (7°/45° buttress) or `Square`, in any
-    /// case: "Custom 10x1.5x60", "Custom Tr20x2.5". Blank text is the same as left out. Default: the size of the series
+    /// case: "Custom 10x1.5x60", "Custom Tr20x2.5". Blank text is the same as left out.
+    /// Also accepts a text parameter name or a text expression, as in sketch.text
+    /// (`size_name` or `'M' + number(size, 0)`). A designation the thread service reads takes
+    /// precedence. The expression is saved and evaluated on every rebuild, including configuration
+    /// changes; an unknown evaluated designation is refused with its evaluated text. Default: the size of the series
     /// that fits the face, from its catalogue sizes: a shaft the size whose major diameter is
     /// nearest, a hole the size whose major diameter it is (a 12 mm hole is M12), else the size
     /// whose drill is nearest; past the series' largest size, the sizes its family lists beyond it

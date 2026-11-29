@@ -59,6 +59,20 @@ designation says besides its size is the service's reading too:
 - a tolerance class after the size: `1/4-20 UNC-2A`, `M8x1-6g`, `1/2-10 ACME-2G`;
 - a trailing `LH`: a left-hand thread.
 
+**Sizes from parameters.** `solid.thread` also accepts a text parameter or text expression
+in `designation`, using the same text expressions as `sketch.text`. For example, add
+`size_name` with `parameters.add`, `unit: "text"`, and `expression: "M5"`, then pass
+`designation: "size_name"`. The thread keeps the expression and evaluates it on every
+rebuild. Changing the parameter to `M6`, including through a configuration row, changes
+the thread to M6. Expressions such as `"'M' + number(size, 0)"` work too. A literal
+such as `"M8x1"` keeps its existing meaning. An unknown evaluated size is refused with
+the evaluated text in the existing error message. The cylindrical face must still fit
+the selected size.
+
+Tapped holes accept the same text expressions in their `thread` field. Their thread
+designation always follows the evaluated size when parameters or configurations change.
+The bore follows it only when neither `diameter` nor `clearance` was given.
+
 A Thread's designation names a thread of its series; a tapped hole's, a thread with an internal
 side. A designation the service doesn't read is refused with its reason.
 

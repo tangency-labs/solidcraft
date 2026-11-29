@@ -396,6 +396,20 @@ impl HoleThreadDraft {
     }
 }
 
+/// The size a thread's designation comes to now: a text parameter or expression evaluated with the
+/// design's parameters; a designation the thread service reads stays as written.
+pub(crate) fn evaluated_designation(doc: &Document, source: &str) -> String {
+    doc.eval_thread_designation(source, &doc.param_values().0)
+}
+
+/// The tapped thread a hole's designation comes to now ([`evaluated_designation`]), as the thread
+/// service reads it for a hole, or the refusal the document gives it.
+pub(crate) fn tapped_size(doc: &Document, source: &str) -> Result<ScrewThread, String> {
+    let name = evaluated_designation(doc, source);
+    check_hole_thread(&name)?;
+    threads::read_thread(&name)
+}
+
 /// A tapped hole's thread rows in the Hole dialog: the series (those with internal threads, Custom
 /// among them), the size, the diameter and pitch of a size off the series' lists, the designation,
 /// the class and the drill: the service's for the size, or one typed among those the service
@@ -408,8 +422,9 @@ impl HoleThreadDraft {
 pub(crate) fn hole_rows(ui: &mut egui::Ui, doc: &Document, opts: &mut HoleOpts) -> bool {
     let before = opts.thread.clone();
     let designation_id = ui.make_persistent_id("hole_thread_designation");
-    // The designation names its series; while one is being typed, the series chosen last stays.
-    if let Some(t) = thread(&opts.thread) {
+    // The designation names its series (a text parameter or expression by the size it comes to
+    // now); while one is being typed, the series chosen last stays.
+    if let Some(t) = thread(&evaluated_designation(doc, &opts.thread)) {
         opts.thread_series = t.series;
     }
     let mut series = opts.thread_series;
@@ -419,7 +434,7 @@ pub(crate) fn hole_rows(ui: &mut egui::Ui, doc: &Document, opts: &mut HoleOpts) 
         opts.custom_rows = None;
         if threads::is_custom(series) {
             // A custom thread is made from its rows, which start at the size chosen before.
-            let mut rows = CustomRows::for_face(thread(&opts.thread).map(|t| t.major_diameter));
+            let mut rows = CustomRows::for_face(thread(&evaluated_designation(doc, &opts.thread)).map(|t| t.major_diameter));
             opts.thread = rows.compose(doc).unwrap_or_default();
             opts.custom_rows = Some(rows);
         } else if let Some(first) = sizes(series, true).first() {
@@ -440,12 +455,18 @@ pub(crate) fn hole_rows(ui: &mut egui::Ui, doc: &Document, opts: &mut HoleOpts) 
     }
     let hint = if custom { tr("thread.custom_hint") } else { "M5, M5x0.5, 1/4-20 UNC" };
     let response = form_row(ui, "Designation", |ui| crate::ui_kit::cell_editor(ui, designation_id, &mut opts.thread, hint, false));
-    if response.changed() && opts.custom_thread.is_some() {
-        opts.custom_thread = Some(HoleThreadDraft::new(&opts.thread));
+    if response.changed() {
+        if evaluated_designation(doc, &opts.thread) != opts.thread {
+            // A text parameter or expression is no custom size being typed.
+            opts.custom_thread = None;
+        } else if opts.custom_thread.is_some() {
+            opts.custom_thread = Some(HoleThreadDraft::new(&opts.thread));
+        }
     }
-    // The thread the designation names now, as a hole's; none while a row of a custom size or of
-    // the Custom series is wrong.
-    let hole = thread(&opts.thread).filter(|t| t.takes_side(true) && hole_thread_error(opts).is_none());
+    // The thread the designation names now (a text parameter or expression by the size it comes
+    // to), as a hole's; none while a row of a custom size or of the Custom series is wrong.
+    let evaluated = evaluated_designation(doc, &opts.thread);
+    let hole = thread(&evaluated).filter(|t| t.takes_side(true) && hole_thread_error(opts).is_none());
     cosmetic_only_note(ui, opts.thread_series, opts.modeled);
     // The class shown: one the designation writes after the size (`1/4-20 UNC-2B`), which is the
     // thread's, else the Class row's.
@@ -471,7 +492,7 @@ pub(crate) fn hole_rows(ui: &mut egui::Ui, doc: &Document, opts: &mut HoleOpts) 
         opts.drill = None;
     }
     let mut drill_enter = false;
-    let drilled = hole.as_ref().and_then(|_| drill(&opts.thread, class.as_deref()));
+    let drilled = hole.as_ref().and_then(|_| drill(&evaluated, class.as_deref()));
     let default = drilled.map(|d| drill_label(d.mm, d.inch));
     form_row(ui, "Tap drill diameter", |ui| match (&hole, drilled.zip(default)) {
         (Some(_), Some((d, default))) => {
@@ -500,7 +521,7 @@ pub(crate) fn hole_rows(ui: &mut egui::Ui, doc: &Document, opts: &mut HoleOpts) 
 /// A tapped hole's Thread data section, under the last of its thread's input rows (the Hand,
 /// Modeled and End rows the Hole dialog draws after [`hole_rows`]).
 pub(crate) fn hole_data_section(ui: &mut egui::Ui, doc: &Document, opts: &HoleOpts) {
-    data_section(ui, doc, &opts.thread, true);
+    data_section(ui, doc, &evaluated_designation(doc, &opts.thread), true);
 }
 
 /// A tapped hole's Size row for a series that lists sizes ([`sizes`] in a hole): the series' sizes
@@ -514,15 +535,22 @@ fn size_rows(ui: &mut egui::Ui, doc: &Document, series: ThreadItem, opts: &mut H
     if !custom_sizes {
         opts.custom_thread = None;
     }
-    let read = thread(&opts.thread).map(|t| t.designation);
-    let at = listed.iter().position(|s| s == opts.thread.trim() || Some(s.as_str()) == read.as_deref());
+    // A text parameter or expression shows the size it comes to now, and is no custom size.
+    let evaluated = evaluated_designation(doc, &opts.thread);
+    let expression = evaluated != opts.thread;
+    if expression {
+        opts.custom_thread = None;
+    }
+    let read = thread(&evaluated).map(|t| t.designation);
+    let at = listed.iter().position(|s| s == evaluated.trim() || Some(s.as_str()) == read.as_deref());
     if custom_sizes
+        && !expression
         && (opts.custom_thread.as_ref().is_some_and(|draft| draft.source != opts.thread) || (opts.custom_thread.is_none() && at.is_none()))
     {
         opts.custom_thread = Some(HoleThreadDraft::new(&opts.thread));
     }
     form_row(ui, "Size", |ui| {
-        let typed = opts.thread.trim().to_string();
+        let typed = evaluated.trim().to_string();
         let custom = custom_sizes.then_some(opts.custom_thread.is_some());
         let (labels, mut selected, first) = size_labels(&listed, &typed, read.as_deref(), custom);
         let shown = selected;
@@ -538,7 +566,7 @@ fn size_rows(ui: &mut egui::Ui, doc: &Document, series: ThreadItem, opts: &mut H
             }
         }
     });
-    if let Some(t) = thread(&opts.thread).filter(|t| t.group == ThreadGroup::Pipe && hole_thread_error(opts).is_none()) {
+    if let Some(t) = thread(&evaluated_designation(doc, &opts.thread)).filter(|t| t.group == ThreadGroup::Pipe && hole_thread_error(opts).is_none()) {
         form_row(ui, "Thread diameter", |ui| {
             ui.label(match t.included_angle {
                 Some(angle) => format!("{:.3} mm, {angle}°", t.major_diameter),
@@ -1011,8 +1039,9 @@ pub(crate) fn rows(
     let internal = side.internal;
     let mut enter = false;
     let mut reset = false;
-    // A designation names its series: a size of another series typed, or one saved, shows it.
-    if let Some(t) = thread(designation)
+    // A designation names its series: a size of another series typed, or one saved, shows it (a
+    // text parameter or expression by the size it comes to now).
+    if let Some(t) = thread(&evaluated_designation(doc, designation))
         && t.series != o.series
     {
         o.series = t.series;
@@ -1026,7 +1055,10 @@ pub(crate) fn rows(
             *suggested = None;
             o.custom = None;
         } else {
-            reset |= change_series(designation, suggested, series, internal);
+            // Another series' size takes the place of the size the designation comes to now.
+            let mut evaluated = evaluated_designation(doc, designation);
+            reset |= change_series(&mut evaluated, suggested, series, internal);
+            *designation = evaluated;
         }
         o.series = series;
         // A class is its series' standard's: another series starts with none.
@@ -1061,7 +1093,14 @@ pub(crate) fn rows(
         enter |= custom_rows(ui, doc, designation, suggested, &mut o.custom, side.diameter);
         tr("thread.custom_hint").to_string()
     } else {
-        size_row(ui, s, internal, designation, suggested);
+        // The size list shows the size the designation comes to now; a size chosen from it takes
+        // the place of a text parameter or expression.
+        let mut evaluated = evaluated_designation(doc, designation);
+        let before = evaluated.clone();
+        size_row(ui, s, internal, &mut evaluated, suggested);
+        if evaluated != before {
+            *designation = evaluated;
+        }
         solidcraft_ui_text::format("thread.fits_the_face", &[("example", &example(s, internal == Some(true)))])
     };
     let (submitted, changed) = text_row(ui, "Designation", designation, &hint);
@@ -1075,7 +1114,7 @@ pub(crate) fn rows(
     cosmetic_only_note(ui, s, *modeled);
     if let Some(internal) = internal.filter(|_| !custom) {
         let had_class = o.class.is_some();
-        class_rows(ui, designation, &mut o.class, internal);
+        class_rows(ui, &evaluated_designation(doc, designation), &mut o.class, internal);
         // A class is a class of the size shown: choosing one keeps that size, no longer the face's
         // automatic one (the command takes a class only with its size).
         if o.class.is_some() && !had_class && suggested.as_deref() == Some(designation.as_str()) {
@@ -1142,7 +1181,7 @@ pub(crate) fn rows(
             crate::ui_kit::checkbox_grid(ui, &mut [("Run to the hole's bottom", &mut o.to_bottom)], 2);
         }
     });
-    data_section(ui, doc, designation, internal.unwrap_or(false));
+    data_section(ui, doc, &evaluated_designation(doc, designation), internal.unwrap_or(false));
     (enter, reset)
 }
 
