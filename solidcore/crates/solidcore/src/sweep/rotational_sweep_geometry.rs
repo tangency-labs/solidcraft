@@ -67,6 +67,11 @@
 //!   [`cover_axis_chords`] covers that chord. A plain revolve leaves the scale
 //!   unset: on-axis tests use `eps` and side curves use `start_curve_tol`.
 //!   The walls are not moved. Not upstream.
+//! - **A plane covering its trims' control points.** The plane a line square to the axis
+//!   sweeps is upstream's square of 1.1 times the far vertex's radius, grown to 1.1 times
+//!   the farthest control point of its surface of revolution where one lies outside it, so
+//!   that the plane's drop of each trim arc stays its exact control point projection
+//!   (tangency-labs/solidcore#3382). Not upstream.
 //! - **Recursion.** None.
 
 use crate::curve::curve::p8::CurveIntersectOptions;
@@ -464,6 +469,27 @@ fn check_edge_on_axis(
         ));
     }
     Ok(true)
+}
+
+/// The farthest coordinate of `surface`'s control points about `center` along `x` and along
+/// `y`, each in lengths of that vector (not upstream, tangency-labs/solidcore#3382): for the
+/// surface swept by a line square to the axis, with `x` from the axis to its far vertex, the
+/// far vertex is at 1 and an arc's middle control point beyond it.
+///
+/// # Errors
+///
+/// Those of [`BSplineSurface::control_point_net`].
+fn control_reach(surface: &BSplineSurface, center: Point3, x: Vec3, y: Vec3) -> Result<f64> {
+    let (xx, yy) = (x.dot(x), y.dot(y));
+    Ok(surface
+        .control_point_net()?
+        .points
+        .iter()
+        .map(|&p| {
+            let d = p - center;
+            (d.dot(x) / xx).abs().max((d.dot(y) / yy).abs())
+        })
+        .fold(0.0, f64::max))
 }
 
 /// `sm_CreateRotSrf`: the B-spline surface of revolution of `curve` (which must be of
@@ -1031,8 +1057,18 @@ impl RotationalSweepGeometry {
 
             let mut y_vect = z_dir.cross(x_vect);
 
-            x_vect = 1.1 * x_vect;
-            y_vect = 1.1 * y_vect;
+            // Not upstream (tangency-labs/solidcore#3382): the plane's drop of a trim arc is
+            // its control points projected, exact only while none is clamped to the plane's
+            // domain. An arc of up to 91 degrees has its middle control point at its radius over
+            // the cosine of half its angle, outside the square of 1.1 times the far vertex's
+            // radius at 120 degrees (two arcs of 60): the drop was then fitted at the edge's
+            // tolerance, and the face's area off by that much. Where a control point of the
+            // surface the plane is trimmed by lies outside that square, the square is 1.1 times
+            // the farthest one's coordinate along its sides; otherwise it is upstream's.
+            let reach = control_reach(&surf_to_trim, rot_center, x_vect, y_vect)?;
+            let swell = if reach > 1.1 { 1.1 * reach } else { 1.1 };
+            x_vect = swell * x_vect;
+            y_vect = swell * y_vect;
 
             // The 4 corners of the plane (swollen a bit to avoid numerics)
             let plane_uv00 = rot_center - x_vect - y_vect;
