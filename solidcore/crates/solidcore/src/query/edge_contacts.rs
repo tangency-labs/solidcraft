@@ -16,7 +16,7 @@
 //! and is passed over; a query that fails is the caller's error, never taken for no contact.
 
 use crate::error::EntityRef;
-use crate::geom::tol::ANG_TOL_RAD;
+use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType, ANG_TOL_RAD};
 use crate::intersect::api_intersectors::curve_plane_parameters;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
@@ -372,8 +372,11 @@ fn side_by_side(
 /// leaves the space beside it open: where the run's points, moved `10 tol` along the unit `air`
 /// (an entry's own, into its open corner or over its flush joint), lie outside `body`, not in its
 /// material nor on its boundary. The moved run is cut where it meets `body`'s faces
-/// ([`face_hits`] along it) and each piece is tested at its middle ([`BrepClassifier`] at
-/// `tol`); pieces no longer than `tol` are dropped and touching ones joined. All of `[0, 1]`
+/// ([`face_hits`] along it) and each piece is tested at its middle ([`BrepClassifier`]), both at
+/// `body`'s own zone tolerance ([`brep_zone_tol_3d`]): a point that close to a face is a hit, so
+/// no piece between two cuts holds one and its middle speaks for all of it. `tol` sets the step
+/// off the run and the shortest piece kept; pieces no longer than `tol` are dropped and touching
+/// ones joined. All of `[0, 1]`
 /// when `body` keeps clear. For a caller cutting a contact found between two bodies where a
 /// third one stands on it.
 ///
@@ -394,9 +397,10 @@ pub fn open_stretches(
             "a tolerance that is not finite and positive",
         ));
     }
-    let air = air
-        .unitize()
-        .map_err(|_| SolidError::invalid_input(OP, "an air direction of no length"))?;
+    // (scaled: a finite direction of any size, its square past the floating range included)
+    let (_, air) = air
+        .length_and_unit()
+        .ok_or_else(|| SolidError::invalid_input(OP, "an air direction of no length"))?;
     let step = air * (10.0 * tol);
     let [p0, p1] = run.map(|p| p + step);
     let along = Vec3::between(p0, p1);
@@ -410,6 +414,7 @@ pub fn open_stretches(
         }
     }
     cuts.sort_by(f64::total_cmp);
+    let zone = brep_zone_tol_3d(k, body, SmallTopoType::NormalSize);
     let mut classifier = BrepClassifier::of_brep(body);
     let mut out: Vec<[f64; 2]> = Vec::new();
     for w in cuts.windows(2) {
@@ -419,7 +424,7 @@ pub fn open_stretches(
         if (t1 - t0) * length <= tol {
             continue;
         }
-        let pc = classifier.point_3d_classify(k, lerp(p0, p1, 0.5 * (t0 + t1)), tol, true)?;
+        let pc = classifier.point_3d_classify(k, lerp(p0, p1, 0.5 * (t0 + t1)), zone, true)?;
         let open = match (pc.point_class(), pc.object()) {
             (PointClassType::Region, Some(EntityRef::Region(r))) => {
                 !region_material(classifier.brep(), r)?

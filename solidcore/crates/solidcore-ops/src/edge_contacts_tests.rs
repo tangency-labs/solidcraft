@@ -4,7 +4,8 @@
 //! long edge; a plate leaning on its edge; faces at two heights not flush; a pair at the edge of
 //! the reach found in neither order; faces meeting at an angle on one edge not flush; each
 //! contact's air direction, and a third part standing on a corner or lying over a butt joint
-//! cutting its run.
+//! cutting its run; a run passing a body closer than the tolerance asked but clear of it kept
+//! whole; an air direction of any finite size.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,7 +15,7 @@
 )]
 
 use super::*;
-use crate::body::make_box;
+use crate::body::{make_box, make_sphere};
 use crate::boolean::{boolean, BooleanOp};
 use solidcore::query::edge_contacts::FacePlane;
 use solidcore::Point3;
@@ -378,4 +379,30 @@ fn a_part_lying_over_a_butt_joint_cuts_it_from_above() {
         cover.open_stretches(top.run, top.air, 0.0),
         Err(Error::Argument)
     ));
+}
+
+#[test]
+fn a_run_passing_a_body_clear_of_it_is_open_however_close_the_tolerance_asked() {
+    // CodeRabbit's case on #24184: a unit sphere, tol 0.01, the run moved 0.1 along +z passes
+    // it 0.005 off at x = 0, closer than tol but clear of the sphere: open all along.
+    let sphere = make_sphere([0.0, 0.0, 0.0], 1.0).unwrap();
+    let run = [[-10.0, 1.005, -0.1], [10.0, 1.005, -0.1]];
+    let open = sphere.open_stretches(run, [0.0, 0.0, 1.0], 0.01).unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    close(open[0].t[0], 0.0);
+    close(open[0].t[1], 1.0);
+}
+
+#[test]
+fn an_air_direction_counts_for_its_way_only_whatever_its_size() {
+    let (_, _, plate) = wall_and_plate();
+    let run = [[-60.0, 10.0, 0.0], [60.0, 10.0, 0.0]];
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let unit = plate.open_stretches(run, [0.0, h, h], TOL).unwrap();
+    let huge = plate.open_stretches(run, [0.0, 1e200, 1e200], TOL).unwrap();
+    assert_eq!((unit.len(), huge.len()), (2, 2), "{unit:?} {huge:?}");
+    for (u, v) in unit.iter().zip(&huge) {
+        close(u.t[0], v.t[0]);
+        close(u.t[1], v.t[1]);
+    }
 }
