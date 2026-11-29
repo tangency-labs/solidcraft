@@ -181,6 +181,14 @@ pub struct Caches {
     /// other cover keeps upstream's, within the covering surface's own sweep. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_across_sweeps: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#23831): whether a face whose surface is not
+    /// analytic (a cove refitted as a B-spline) may be taken out by an analytic face it lies
+    /// on, the analytic surface covering it (`topology::edge::is_topological`); the analytic
+    /// face is then the only one that may cover. Set only while
+    /// [`crate::topology::brep::p5::remove_splits_of_one_surface`] takes out the splits a blend
+    /// asks for; every other removal keeps upstream's, both faces analytic. A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) cover_spline_by_analytic: Cell<bool>,
 }
 
 impl Default for Caches {
@@ -193,6 +201,7 @@ impl Default for Caches {
             hold_trim_raise: false,
             refit_raising_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
+            cover_spline_by_analytic: Cell::new(false),
         }
     }
 }
@@ -206,6 +215,7 @@ impl Caches {
             hold_trim_raise: self.hold_trim_raise,
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
+            cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             ..Self::default()
         };
     }
