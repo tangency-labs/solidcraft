@@ -435,7 +435,7 @@ impl Harness {
     /// wheel input before using its coordinates; window actions and navigation stay put.
     /// A feature card's scrolling body is revealed the same way, as a user scrolls to a row
     /// below what the card shows, while the body still has content that way, and so is a
-    /// sketch palette option scrolled under the palette's pinned footer.
+    /// sketch palette option scrolled out of the palette's options area.
     fn reveal_widget(&mut self, text: &str, near: Option<&str>) -> Result<[f64; 2], String> {
         let find = |h: &Self| match near {
             Some(label) => h.widget_near(text, label),
@@ -450,10 +450,16 @@ impl Harness {
             if menu_action && crate::ui_kit::Menu::contains_point(&self.ctx, at) {
                 return Ok(point);
             }
-            // The sketch palette's options scroll under its pinned footer the same way, but only
-            // rows within the options' own content count, not other cards above or below them.
+            // The sketch palette's options scroll the same way (under its pinned footer, or above
+            // the area). A widget counts as scrolled-out option content when it lies in the options'
+            // columns, inside the palette's card when that is known, and within the scrolled-out
+            // content's height above or below the visible area.
             let palette = || {
+                let card = rect_of("sketch_palette:outer");
                 rect_of("sketch_palette:options").filter(|body| {
+                    if card.is_some_and(|card| !card.contains(at)) {
+                        return false;
+                    }
                     let scroll = count_of("sketch_palette:options:scroll_y").unwrap_or(0.0);
                     let below = count_of("sketch_palette:options:content_height").unwrap_or(0.0) - scroll - f64::from(body.height());
                     let (y, top, bottom) = (f64::from(at.y), f64::from(body.top()), f64::from(body.bottom()));
