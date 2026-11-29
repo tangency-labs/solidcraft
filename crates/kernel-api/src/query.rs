@@ -105,6 +105,10 @@ pub trait Queries: Backend {
     /// the first face it cannot meet exactly (a torus, a spline, a revolution or a blend) and may
     /// reach as the error.
     fn query_ray(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize>;
+    /// As `query_ray`, but answering what it can: the meetings with every face the ray meets
+    /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
+    /// meeting given is certain; the untested face could come before it.
+    fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
 
     /// A body face's exact surface, in the kernel's own form.
     type FaceSurface: std::fmt::Debug;

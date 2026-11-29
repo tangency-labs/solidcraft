@@ -387,23 +387,48 @@ impl Query {
         accept: f64,
         reach: f64,
     ) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        match self.ray_known(o, d, accept, reach) {
+            (_, Some(f)) => Err(f),
+            (out, None) => Ok(out),
+        }
+    }
+
+    /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
+    /// exactly (or rules out by its box), nearest first, and the first face it can neither meet
+    /// exactly nor rule out, if any. The meetings are exact and complete for the faces they cover;
+    /// with a face left untested, one of its meetings could come before any of them. A caller
+    /// that only needs to know whether some face lies on the ray (a blocker) can take a meeting
+    /// it is given as certain, and the untested face as an unknown.
+    #[must_use]
+    pub fn ray_known(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let Some(d) = d.normalized() else {
-            return Ok(Vec::new());
+            return (Vec::new(), None);
         };
         // No distance lies past `accept` and within `reach` (a NaN bound holds none either).
         if reach.is_nan() || accept.is_nan() || reach <= accept {
-            return Ok(Vec::new());
+            return (Vec::new(), None);
         }
         let mut out = Vec::new();
+        let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
-            let surface = face.surface.as_ref().ok_or(f)?;
+            let Some(surface) = face.surface.as_ref() else {
+                untested = untested.or(Some(f));
+                continue;
+            };
             let Some(met) = ray_surface(surface, o, d) else {
                 // Not met exactly: a face whose whole surface lies in a box the ray passes clear
-                // of is not met at all; any other is refused.
+                // of is not met at all; any other is left untested.
                 match enclosing_box(surface) {
-                    Some((lo, hi)) if !ray_reaches_box(o, d, lo, hi, accept, reach) => continue,
-                    _ => return Err(f),
+                    Some((lo, hi)) if !ray_reaches_box(o, d, lo, hi, accept, reach) => {}
+                    _ => untested = untested.or(Some(f)),
                 }
+                continue;
             };
             for s in met {
                 let q = o + d * s;
@@ -413,7 +438,7 @@ impl Query {
             }
         }
         out.sort_by(|x, y| x.0.total_cmp(&y.0));
-        Ok(out)
+        (out, untested)
     }
 
     /// Whether `uv` lies inside face `f`, decided on its pcurves themselves by the even–odd rule

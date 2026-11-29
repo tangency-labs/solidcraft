@@ -672,8 +672,10 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     let mut unchecked: Vec<Option<String>> = vec![None; n];
     let mut beyond: Option<f64> = None;
     // Records, for faces `f` and `g`, a face looking back `gap` away that made no pair: tilted
-    // `steep` degrees apart, past the largest draft, when that is why.
-    let mut missed = |f: usize, g: usize, gap: f64, steep: Option<f64>| {
+    // `steep` degrees apart, past the largest draft, when that is why. Only a wall some thickness
+    // limit could take (`fits`: not one past the largest draft, whatever its thickness) counts
+    // toward `beyond`, which keeps a suggested limit short of it.
+    let mut missed = |f: usize, g: usize, gap: f64, steep: Option<f64>, fits: bool| {
         if let Some(draft) = steep {
             for slot in [f, g] {
                 if let Some(near) = nearest.get_mut(slot)
@@ -684,7 +686,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             }
             return;
         }
-        if gap > opts.max_thickness + tol {
+        if fits && gap > opts.max_thickness + tol {
             nearer(&mut beyond, gap);
         }
         for slot in [f, g] {
@@ -718,8 +720,10 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
                     // two faces, and the scan goes on: the rest of the body is still analysed.
                     match drafted_pair(&look, [f, g], a, b, &d) {
                         Ok(Drafted::Pair(p)) => pairs.push(*p),
-                        Ok(Drafted::Missed(gap)) => missed(f, g, gap, None),
-                        Ok(Drafted::Steep { draft, gap }) => missed(f, g, gap, Some(draft)),
+                        // Too thick and past the largest draft: said as too thick, but no
+                        // thickness limit could take it.
+                        Ok(Drafted::Missed(gap)) => missed(f, g, gap, None, d.draft_degrees <= MAX_DRAFT_DEGREES),
+                        Ok(Drafted::Steep { draft, gap }) => missed(f, g, gap, Some(draft), false),
                         Ok(Drafted::NoWall) => {}
                         Err(e) => {
                             for slot in [f, g] {
@@ -736,13 +740,13 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             };
             let gap = facing.thickness;
             if gap < opts.min_thickness - tol || gap > opts.max_thickness + tol {
-                missed(f, g, gap, None);
+                missed(f, g, gap, None, true);
                 continue;
             }
             let mid = OutwardPlane { point: facing.mid_point, outward: facing.toward_first };
             match pair_of(&look, [f, g], a, b, gap, mid)? {
                 Some(p) => pairs.push(p),
-                None => missed(f, g, gap, None),
+                None => missed(f, g, gap, None, true),
             }
         }
     }
@@ -755,12 +759,12 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             let facing = facing_cylinders(&a.cylinder, &b.cylinder).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
             let Some(facing) = facing else { continue };
             if facing.thickness < opts.min_thickness - tol || facing.thickness > opts.max_thickness + tol {
-                missed(f, g, facing.thickness, None);
+                missed(f, g, facing.thickness, None, true);
                 continue;
             }
             match round_pair(&look, &rounds, [f, g], a, b, facing.thickness, facing.mid_radius)? {
                 Some(p) => pairs.push(p),
-                None => missed(f, g, facing.thickness, None),
+                None => missed(f, g, facing.thickness, None, true),
             }
         }
     }
@@ -1054,29 +1058,11 @@ fn edge_inside(
     })
 }
 
-/// The kernel's exact ray from `o` along `d` ([`Query::ray`]) to `reach`, and the face it could
-/// not test when it cannot answer that far: then the meetings it answers on a shorter ray, the
-/// longest of twelve halvings between nothing and `reach` (a face that blocks before the untested
-/// one is still found). Exact either way: the meetings given are all there are on the ray they
-/// were asked for.
+/// The kernel's exact ray from `o` along `d` to `reach` ([`Query::ray_known`]): the meetings
+/// with every face it meets exactly, nearest first, and the first face it could not test, if any.
+/// A face met is certain, whatever face was left untested (a torus whose box holds the start).
 fn ray_answered(q: &Query, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
-    match q.ray(o, d, accept, reach) {
-        Ok(hits) => (hits, None),
-        Err(untested) => {
-            let (mut answered, mut refused, mut hits) = (0.0, reach, Vec::new());
-            for _ in 0..12 {
-                let mid = 0.5 * (answered + refused);
-                match q.ray(o, d, accept, mid) {
-                    Ok(h) => {
-                        hits = h;
-                        answered = mid;
-                    }
-                    Err(_) => refused = mid,
-                }
-            }
-            (hits, Some(untested))
-        }
-    }
+    q.ray_known(o, d, accept, reach)
 }
 
 /// The pair of `a` (face `faces[0]`) and `b`, or `None` when they share no area. The sheet covers
@@ -3655,6 +3641,37 @@ mod tests {
         let notes = wall.map(|p| p.notes.clone()).unwrap_or_default();
         assert!(notes.iter().any(|n| n.starts_with("blocked: face")), "{:?}", a.pairs);
         assert!(!notes.iter().any(|n| n.starts_with("unchecked")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_blocker_is_found_when_the_probe_starts_inside_an_untested_faces_box() {
+        // The 3 degree wedge 20 long (bisector at y = 1.261 at x = 10, z = 20) with a ring-shaped
+        // void (a torus, major 0.3, minor 0.08, round z at (10, 1.261, 20.3)) whose box holds the
+        // probe's start but which the probe ray (at z = 20) never meets, and a box-shaped void
+        // below the bisector from y = 0.3 to 0.6. Every ray from the probe reaches the torus's box,
+        // so none is fully answered; the ray down still meets the box's top face, a certain
+        // blocker: the pair is blocked, not unchecked.
+        let ring = solidcraft_kernel::torus(Vec3::new(10.0, 1.261, 20.3), 0.3, 0.08).unwrap();
+        let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+        let body = cut(&cut(&wedge(20.0, 3.0), &ring), &cuboid([9.0, 0.3, 19.0], [11.0, 0.6, 21.0]));
+        let a = analyze(&body, &opts(10.0)).unwrap();
+        let wall = a.pairs.iter().find(|p| (p.draft - 3.0).abs() < 1e-9 && p.faces.contains(&face_at(&body, [2.0, 0.0, 2.0]).unwrap()));
+        let notes = wall.map(|p| p.notes.clone()).unwrap_or_default();
+        assert!(notes.iter().any(|n| n.starts_with("blocked: face")), "{:?}", a.pairs);
+        assert!(!notes.iter().any(|n| n.starts_with("unchecked")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_steep_wall_too_thick_for_the_limit_does_not_hold_the_suggested_limit_down() {
+        // A 4 mm plate beside the 15 degree wedge 20 long (2 to 7.4 thick), analysed up to 5:
+        // the wedge's sides are too thick there and steep anywhere, so no limit could take
+        // them, and the thinnest wall left out is the wedge's own ends, 20 apart (it was 7.4).
+        // The suggested limit is the plate's, 4 x 1.5 = 6, not halfway to 7.4 (5.7).
+        let body = union(&wedge(20.0, 15.0), &cuboid([40.0, 0.0, 0.0], [80.0, 4.0, 40.0]));
+        let a = analyze(&body, &opts(5.0)).unwrap();
+        assert!(a.beyond.is_some_and(|t| (t - 20.0).abs() < 1e-9), "{:?}", a.beyond);
+        let c = thickness_clusters(&a);
+        assert!(c.len() == 1 && (c[0].suggested_limit - 6.0).abs() < 1e-9, "{c:?}");
     }
 
     #[test]

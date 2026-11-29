@@ -220,6 +220,27 @@ impl<'a> Query<'a> {
                 .collect()
         })
     }
+
+    /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
+    /// exactly or rules out by its box, nearest first, and the first face it can do neither for,
+    /// if any ([`k::Query::ray_known`]). A meeting given is certain; the untested face is an
+    /// unknown that could come before it.
+    #[must_use]
+    pub fn ray_known(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        let (hits, untested) = self.inner.ray_known(vec3(o), vec3(d), accept, reach);
+        (
+            hits.into_iter()
+                .map(|(s, f, q)| (s, f, record_vec3(q)))
+                .collect(),
+            untested,
+        )
+    }
 }
 
 #[cfg(test)]

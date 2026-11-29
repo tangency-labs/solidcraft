@@ -131,6 +131,14 @@ impl<'a> Query<'a> {
     pub fn ray(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
         kernel().query_ray(&self.form, o, d, accept, reach)
     }
+
+    /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
+    /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
+    /// meeting given is certain; the untested face could come before it.
+    #[must_use]
+    pub fn ray_known(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        kernel().query_ray_known(&self.form, o, d, accept, reach)
+    }
 }
 
 /// A body face's exact surface, in the kernel's own form: the point of it nearest a given point.

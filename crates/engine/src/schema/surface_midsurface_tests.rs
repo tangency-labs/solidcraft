@@ -291,7 +291,9 @@ fn the_acceptance_bulkhead_pairs_its_drafted_walls_and_reports_its_lofts() {
     // Only real decisions wait: the pad against the web bay it stands in (two thicknesses over the
     // pad's footprint), and the web bay under the lofted fairing (a freeform face over it cannot
     // be ruled out exactly).
-    let review: Vec<&Value> = pairs.iter().filter(|p| !high(p)).collect();
+    let confidence = |p: &&Value| p.get("confidence").and_then(Value::as_str).map(str::to_string);
+    assert!(pairs.iter().all(|p| matches!(confidence(&p).as_deref(), Some("high" | "review"))), "{pairs:?}");
+    let review: Vec<&Value> = pairs.iter().filter(|p| confidence(p).as_deref() == Some("review")).collect();
     assert_eq!(review.len(), 3, "{review:?}");
     let notes = |p: &Value| {
         p.get("notes")
