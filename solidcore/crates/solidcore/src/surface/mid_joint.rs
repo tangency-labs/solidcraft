@@ -233,17 +233,20 @@ pub struct Ellipse3 {
 /// crosses a flat wall's halfway plane (the edge of the hole the sheet carries).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlaneCylinder {
-    /// The plane runs along the axis (within the angular tolerance): the lines it cuts the
-    /// cylinder in, two, or one where it touches the cylinder (within the zone tolerance).
+    /// The plane runs along the axis (the normal at right angles to it to working precision,
+    /// [`EFF_ZERO`](crate::math::EFF_ZERO): a line tilted by any more leaves the cylinder): the
+    /// lines it cuts the cylinder in, two, or one where it touches the cylinder (within the zone
+    /// tolerance).
     Lines(Vec<Line3>),
-    /// The plane crosses the axis: an ellipse whose minor semi-axis is the radius and whose
-    /// major one is the radius over the cosine of the angle between the plane's normal and the
-    /// axis. `square`: the plane is square to the axis within the angular tolerance, and the
-    /// ellipse a circle of the radius.
+    /// The plane crosses the axis: the exact ellipse, whose minor semi-axis is the radius and
+    /// whose major one is the radius over the cosine of the angle between the plane's normal and
+    /// the axis. `square`: the two semi-axes differ by no more than the zone tolerance, so the
+    /// circle of the radius about the centre lies within the zone tolerance of the ellipse
+    /// everywhere (the most they part is that difference); a circle-only joint may be made on it.
     Ellipse {
         /// The curve.
         ellipse: Ellipse3,
-        /// Whether the plane is square to the axis (the curve is a circle).
+        /// Whether the curve is a circle of the radius within the zone tolerance.
         square: bool,
     },
 }
@@ -252,17 +255,19 @@ pub enum PlaneCylinder {
 /// `axis`. `None` when the plane runs along the axis farther from it than the radius (and the
 /// zone tolerance).
 ///
-/// Along the axis (the normal `n` and the unit axis `a` at right angles, within the angular
-/// tolerance), the plane lies `d` from the axis and cuts the cylinder in the lines along `a`
-/// through its foot on the plane moved `±√(r² − d²)` along `a × n`. Across it, the axis meets
-/// the plane at the centre; the minor semi-axis `r` runs along `a × n` (any direction in the
-/// plane when it is square) and the major one `r / |a · n|` along `n × (a × n)`: a point
-/// `x·m + y·M` from the centre lies `√(x² + (a · n)² y²)` from the axis, `r` on the ellipse.
+/// Along the axis (the normal `n` and the unit axis `a` at right angles to working precision),
+/// the plane lies `d` from the axis and cuts the cylinder in the lines along `a` through its foot
+/// on the plane moved `±r·√((1 − d/r)(1 + d/r))` along `a × n` (`√(r² − d²)`, without squaring
+/// `r`). Across it, the axis meets the plane at the centre; the minor semi-axis `r` runs along
+/// `a × n` (any direction in the plane when the two are parallel to working precision) and the
+/// major one `r / |a · n|` along `n × (a × n)`: a point `x·m + y·M` from the centre lies
+/// `√(x² + (a · n)² y²)` from the axis, `r` on the ellipse. A plane tilted within the angular
+/// tolerance still gets its exact ellipse: the tolerance does not turn a section into another.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a plane, axis or radius that is not finite, a radius that is
-/// not positive, a normal or axis of zero length, or a crossing so shallow that the ellipse
-/// overflows.
+/// not positive, a normal or axis of zero length, lines or an ellipse that cannot be placed in
+/// finite numbers (a crossing so shallow that the ellipse overflows).
 pub fn plane_meets_cylinder(
     kernel: &Kernel,
     plane: &OutwardPlane,
@@ -287,9 +292,8 @@ pub fn plane_meets_cylinder(
     }
     let (n, a) = (plane.outward.unitize()?, axis.unitize()?);
     let cosine = a.dot(n);
-    let sine = det::sin(kernel.tolerances.ang_tol_rad());
     let zone = kernel.tolerances.zone_tol_3d;
-    if cosine.abs() <= sine {
+    if cosine.abs() <= crate::math::EFF_ZERO {
         // Along the axis: the axis's direction in the plane, and the way across it there.
         let along = (a - (n * cosine)).unitize()?;
         let across = along.cross(n).unitize()?;
@@ -298,28 +302,40 @@ pub fn plane_meets_cylinder(
             return Ok(None);
         }
         let foot = axis_point - (n * d);
-        if d.abs() >= radius - zone {
-            return Ok(Some(PlaneCylinder::Lines(vec![Line3 {
+        let lines: Vec<Line3> = if d.abs() >= radius - zone {
+            vec![Line3 {
                 point: foot,
                 direction: along,
-            }])));
+            }]
+        } else {
+            // √(r² − d²) as r·√((1 − q)(1 + q)), q = d / r in (−1, 1): no square of r to
+            // overflow.
+            let q = d / radius;
+            let half = radius * ((1.0 - q) * (1.0 + q)).sqrt();
+            [half, -half]
+                .into_iter()
+                .map(|s| Line3 {
+                    point: foot + (across * s),
+                    direction: along,
+                })
+                .collect()
+        };
+        if !lines.iter().all(|l| finite(l.point)) {
+            return Err(bad(
+                "the lines the plane cuts the cylinder in cannot be placed in finite numbers",
+            ));
         }
-        let half = (radius * radius - d * d).sqrt();
-        let lines = [half, -half]
-            .into_iter()
-            .map(|s| Line3 {
-                point: foot + (across * s),
-                direction: along,
-            })
-            .collect();
         return Ok(Some(PlaneCylinder::Lines(lines)));
     }
     // The axis meets the plane at the centre.
     let t = plane.point.distance_along(axis_point, n) / cosine;
     let centre = axis_point + (a * t);
-    let square = a.cross(n).length() <= sine;
-    let (minor, major) = if square {
-        // Any direction in the plane: one at right angles to the normal, and the next.
+    // The exact ellipse whatever the tilt: the minor semi-axis along a × n, the major across it.
+    // Only when a × n has no direction to working precision (the plane square to the axis), any
+    // direction in the plane will do, and the ellipse is the circle.
+    let (minor, major) = if let Ok(m) = a.cross(n).unitize() {
+        (m * radius, n.cross(m) * (radius / cosine.abs()))
+    } else {
         let other = if n.x.abs() < 0.9 {
             Vec3::new(1.0, 0.0, 0.0)
         } else {
@@ -327,15 +343,15 @@ pub fn plane_meets_cylinder(
         };
         let m = n.cross(other).unitize()?;
         (m * radius, n.cross(m) * radius)
-    } else {
-        let m = a.cross(n).unitize()?;
-        (m * radius, n.cross(m) * (radius / cosine.abs()))
     };
     if !(finite(centre) && finite(major)) {
         return Err(bad(
             "the plane crosses the cylinder too shallowly to place the ellipse",
         ));
     }
+    // The circle of the radius parts from the ellipse by at most major − minor (on the major
+    // axis): a circle within the zone tolerance when that is no more.
+    let square = major.length() - radius <= zone;
     Ok(Some(PlaneCylinder::Ellipse {
         ellipse: Ellipse3 {
             centre,
@@ -377,10 +393,12 @@ pub fn ellipse_in_frame(frame: &Frame, ellipse: &Ellipse3) -> Result<[Conic2; 4]
             reason: "the ellipse must be finite",
         });
     }
+    // Checks the frame, too.
     let c = in_frame(frame, ellipse.centre)?;
-    // A vector's coordinates: those of its tip set at the frame's origin.
-    let read = |v: Vec3| in_frame(frame, frame.origin + v);
-    let (u, mut v) = (read(ellipse.major)?, read(ellipse.minor)?);
+    // A vector's coordinates: its components along the frame's axes, read directly (adding it to
+    // a distant origin first would round a short vector away).
+    let read = |v: Vec3| [v.dot(frame.x), v.dot(frame.y)];
+    let (u, mut v) = (read(ellipse.major), read(ellipse.minor));
     let turn = u[0] * v[1] - u[1] * v[0];
     let size = (u[0].abs() + u[1].abs()).max(v[0].abs() + v[1].abs());
     if !turn.is_finite() || turn.abs() <= size * size * 1e-12 {
@@ -417,8 +435,8 @@ pub fn ellipse_in_frame(frame: &Frame, ellipse: &Ellipse3) -> Result<[Conic2; 4]
 /// within the angular tolerance.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a point, plane or axis that is not finite, or a normal or
-/// axis of zero length.
+/// [`SolidError::InvalidInput`] for a point, plane or axis that is not finite, a normal or
+/// axis of zero length, or a distance too large to represent.
 pub fn along_axis_to_plane(
     kernel: &Kernel,
     plane: &OutwardPlane,
@@ -436,16 +454,26 @@ pub fn along_axis_to_plane(
     if cosine.abs() <= det::sin(kernel.tolerances.ang_tol_rad()) {
         return Ok(None);
     }
-    Ok(Some(plane.point.distance_along(point, n) / cosine))
+    let distance = plane.point.distance_along(point, n) / cosine;
+    if !distance.is_finite() {
+        return Err(SolidError::InvalidInput {
+            operation: ALONG,
+            reason: "the distance along the axis to the plane is too large to represent",
+        });
+    }
+    Ok(Some(distance))
 }
 
 /// `point` moved straight out from (or in toward) the axis through `axis_point` along `axis`
 /// onto the cylinder of `radius` about it: the same place along the axis and the same angle
-/// round it.
+/// round it. The point moves only across the axis, by its radial offset `p − a ((p − o) · a)`
+/// read from the point itself: no foot on the axis is rebuilt, so a reference point far along the
+/// axis does not round the point's own place along it away.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a point, axis or radius that is not finite, a radius that is
-/// not positive, an axis of zero length, or a point on the axis (no way out from it).
+/// not positive, an axis of zero length, a point on the axis (no way out from it), or a result
+/// that cannot be placed in finite numbers.
 pub fn onto_cylinder(axis_point: Point3, axis: Vec3, radius: f64, point: Point3) -> Result<Point3> {
     let bad = |reason| SolidError::InvalidInput {
         operation: ONTO,
@@ -458,11 +486,16 @@ pub fn onto_cylinder(axis_point: Point3, axis: Vec3, radius: f64, point: Point3)
         return Err(bad("the radius must be positive"));
     }
     let a = axis.unitize()?;
-    let foot = axis_point + (a * point.distance_along(axis_point, a));
-    let out = (point - foot)
+    let rel = point - axis_point;
+    let radial = rel - (a * rel.dot(a));
+    let out = radial
         .unitize()
         .map_err(|_| bad("the point lies on the axis"))?;
-    Ok(foot + (out * radius))
+    let moved = point + (out * (radius - radial.length()));
+    if !finite(moved) {
+        return Err(bad("the point moved onto the cylinder is not finite"));
+    }
+    Ok(moved)
 }
 
 #[cfg(test)]
@@ -859,5 +892,142 @@ mod tests {
         assert!((p - v(5.4, 7.2, 4.0)).length() < 1e-12, "{p:?}");
         assert!(onto_cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 9.0, v(0.0, 0.0, 4.0)).is_err());
         assert!(onto_cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), -1.0, v(1.0, 0.0, 4.0)).is_err());
+    }
+
+    #[test]
+    fn a_plane_tilted_within_the_angular_tolerance_still_meets_a_cylinder_in_its_exact_ellipse() {
+        // Under a 5 degree angular tolerance. The plane through the origin with normal
+        // (20, 0, 1) / √401 is tilted about 2.9 degrees off the z axis: not along it, so no lines
+        // (a line along the plane at that tilt leaves the cylinder). The radius-1 cylinder about
+        // z meets it in the ellipse of semi-axes 1 and 1 / cos = √401.
+        let mut k = kernel();
+        k.tolerances.ang_tol_deg = 5.0;
+        let rib = plane(v(0.0, 0.0, 0.0), v(20.0, 0.0, 1.0));
+        let Some(PlaneCylinder::Ellipse { ellipse, square }) =
+            plane_meets_cylinder(&k, &rib, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1.0).unwrap()
+        else {
+            panic!("no ellipse");
+        };
+        assert!(!square);
+        assert!((ellipse.minor.length() - 1.0).abs() < 1e-12, "{ellipse:?}");
+        assert!(
+            (ellipse.major.length() - 401f64.sqrt()).abs() < 401f64.sqrt() * 1e-12,
+            "{ellipse:?}"
+        );
+        let n = rib.outward.unitize().unwrap();
+        for p in [
+            ellipse.centre + ellipse.major,
+            ellipse.centre - ellipse.major,
+            ellipse.centre + ellipse.minor,
+            ellipse.centre - ellipse.minor,
+        ] {
+            assert!((off_z(p) - 1.0).abs() < 1e-12, "{p:?}");
+            assert!(p.distance_along(rib.point, n).abs() < 1e-12, "{p:?}");
+        }
+        // A cut 1 in 20 off square to a radius-10 cylinder, within the angular tolerance too, is
+        // the ellipse of semi-axes 10 and 10 √401 / 20, no circle of 10.
+        let skew = plane(v(0.0, 0.0, 2.0), v(0.0, 1.0, 20.0));
+        let Some(PlaneCylinder::Ellipse { ellipse, square }) =
+            plane_meets_cylinder(&k, &skew, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0).unwrap()
+        else {
+            panic!("no ellipse");
+        };
+        assert!(!square);
+        assert!((ellipse.minor.length() - 10.0).abs() < 1e-12, "{ellipse:?}");
+        assert!(
+            (ellipse.major.length() - 401f64.sqrt() / 2.0).abs() < 1e-12,
+            "{ellipse:?}"
+        );
+        // 1 in 10,000 off square: the semi-axes 10 and 10 √(1 + 10^-8) differ by about 5e-8,
+        // within the zone tolerance: a circle.
+        let nearly = plane(v(0.0, 0.0, 2.0), v(0.0, 1e-4, 1.0));
+        let met = plane_meets_cylinder(&k, &nearly, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 10.0);
+        assert!(
+            matches!(
+                met.unwrap(),
+                Some(PlaneCylinder::Ellipse { square: true, .. })
+            ),
+            "nearly square"
+        );
+    }
+
+    #[test]
+    fn a_huge_radius_gives_finite_lines_along_the_axis() {
+        // r = 1e155 (r² overflows): the plane x = 0 through the z axis cuts it in the lines
+        // through (0, ±1e155, 0) along z.
+        let k = kernel();
+        let rib = plane(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0));
+        let Some(PlaneCylinder::Lines(lines)) =
+            plane_meets_cylinder(&k, &rib, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1e155).unwrap()
+        else {
+            panic!("no lines");
+        };
+        let mut ys: Vec<f64> = lines.iter().map(|l| l.point.y).collect();
+        ys.sort_by(f64::total_cmp);
+        assert_eq!(ys, vec![-1e155, 1e155], "{lines:?}");
+        assert!(lines.iter().all(|l| finite(l.point) && l.point.x == 0.0));
+        // Radius 9 still gives the lines through (0, ±9).
+        let Some(PlaneCylinder::Lines(lines)) =
+            plane_meets_cylinder(&k, &rib, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 9.0).unwrap()
+        else {
+            panic!("no lines");
+        };
+        let mut ys: Vec<f64> = lines.iter().map(|l| l.point.y).collect();
+        ys.sort_by(f64::total_cmp);
+        assert_eq!(ys, vec![-9.0, 9.0], "{lines:?}");
+    }
+
+    #[test]
+    fn an_ellipse_far_from_the_origin_reads_as_the_same_quarters() {
+        // A unit circle about a frame origin at (2^53, 0, 0) (where 2^53 + 1 rounds to 2^53)
+        // reads as the same four quarters as the unit circle about the origin.
+        let far = det::powi(2.0_f64, 53);
+        let at = |x: f64| {
+            let frame = Frame {
+                origin: v(x, 0.0, 0.0),
+                x: v(1.0, 0.0, 0.0),
+                y: v(0.0, 1.0, 0.0),
+            };
+            let circle = Ellipse3 {
+                centre: v(x, 0.0, 0.0),
+                major: v(1.0, 0.0, 0.0),
+                minor: v(0.0, 1.0, 0.0),
+            };
+            ellipse_in_frame(&frame, &circle).unwrap()
+        };
+        let (near_origin, far_off) = (at(0.0), at(far));
+        assert_eq!(near_origin, far_off);
+        assert_eq!(far_off[0].a, [1.0, 0.0]);
+        assert_eq!(far_off[0].b, [0.0, 1.0]);
+        assert_eq!(far_off[0].apex, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_distance_along_the_axis_too_large_to_represent_is_refused() {
+        // From z = -1e308 to the plane z = 1e308 along z: 2e308, past the largest float.
+        let k = kernel();
+        let high = plane(v(0.0, 0.0, 1e308), v(0.0, 0.0, 1.0));
+        let low = v(0.0, 0.0, -1e308);
+        assert!(along_axis_to_plane(&k, &high, low, v(0.0, 0.0, 1.0)).is_err());
+        // An axis along the plane is still None, and a finite crossing Some.
+        assert_eq!(
+            along_axis_to_plane(&k, &high, low, v(1.0, 0.0, 0.0)).unwrap(),
+            None
+        );
+        assert_eq!(
+            along_axis_to_plane(&k, &high, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0)).unwrap(),
+            Some(1e308)
+        );
+    }
+
+    #[test]
+    fn a_point_is_moved_onto_a_cylinder_whatever_point_of_the_axis_is_given() {
+        // The z axis through (0, 0, 0) and through (0, 0, -1e16) (where 1e16 + 1 rounds to
+        // 1e16): (6, 8, 1) is 10 from it, and on radius 9 is (5.4, 7.2, 1) either way.
+        for z in [0.0, -1e16] {
+            let p = onto_cylinder(v(0.0, 0.0, z), v(0.0, 0.0, 1.0), 9.0, v(6.0, 8.0, 1.0)).unwrap();
+            assert!((p - v(5.4, 7.2, 1.0)).length() < 1e-12, "{z}: {p:?}");
+            assert_eq!(p.z, 1.0, "{z}: {p:?}");
+        }
     }
 }

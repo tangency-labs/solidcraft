@@ -104,6 +104,11 @@ pub struct Pair {
     /// that holds the edge point, or is the face the ray met, is the joint (a tube through a
     /// ring), no step and no blockage.
     marks: Vec<(Mark, String)>,
+    /// The `stepped` and `blocked` notes a round wall joined to this one on a circle explains,
+    /// each with that round pair's faces: dropped from `notes` because the joint accounts for
+    /// them, and said again by [`report_chosen`] for a build that leaves the round wall out or
+    /// does not make the joint.
+    explained: Vec<([usize; 2], String)>,
     /// The exact points of the edges of the slanted bores the sheet carries: the wall's own
     /// boundary, never something between its faces.
     bore_points: Vec<[f64; 3]>,
@@ -202,15 +207,18 @@ pub struct Analysis {
     /// largest thickness looked for: the thinnest wall the analysis saw but left out. A suggested
     /// limit stays short of it.
     pub beyond: Option<f64>,
-    /// Where a flat wall meets a round one (an edge of the body between their faces), each pair
-    /// of walls once: whether their sheets are joined, and how, or why not.
+    /// Where a flat wall meets a round one, or two round walls meet (an edge of the body between
+    /// their faces), each pair of walls once: whether their sheets are joined, and how, or why
+    /// not.
     pub joints: Vec<Joint>,
 }
 
-/// Where a flat wall meets a round wall, as [`Analysis::joints`] and the build read it.
+/// Where a flat wall meets a round wall, or two round walls meet, as [`Analysis::joints`] and the
+/// build read it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Joint {
-    /// The flat wall's pair and the round wall's, as indices into the pairs read.
+    /// The flat wall's pair and the round wall's, as indices into the pairs read; for two round
+    /// walls, their two pairs, the lower index first.
     pub pairs: [usize; 2],
     /// How their sheets meet.
     pub kind: JointKind,
@@ -242,8 +250,9 @@ struct RoundEnd {
     distance: f64,
 }
 
-/// The joints between the flat and the round walls of `pairs`, read on the body's edges between
-/// their faces, and the ends of the round sheets that the circle joints carry to their planes.
+/// The joints between the flat and the round walls of `pairs`, and between two round walls,
+/// read on the body's edges between their faces, and the ends of the round sheets that the
+/// circle joints carry to their planes.
 /// The kernel decides every geometric question: whether the faces meet tangentially, where the
 /// halfway plane meets the halfway cylinder, how far an end lies from it.
 fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<RoundEnd>) {
@@ -258,7 +267,6 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
             for (fi, pf) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none() && p.faces.contains(&flat_face)) {
                 for (ri, pr) in pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(&round_face)) {
                     let (Some(round), Wall::Round { axis_point, axis, inner, outer }) = (&pr.round, pr.wall) else { continue };
-                    let known = joints.iter().position(|j| j.pairs == [fi, ri]);
                     // The kernel decides whether the two faces meet tangentially along the edge.
                     let tangent = middle.is_some_and(|m| smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true)));
                     let radius = 0.5 * (inner + outer);
@@ -294,24 +302,46 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
                             ends.push(RoundEnd { round: ri, at, distance: distance.abs() });
                         }
                     }
-                    match known {
-                        // A joint read on several edges keeps the first reading, unless a later
-                        // edge finds the faces at an angle where the first found them tangent.
-                        Some(k) => {
-                            if let Some(j) = joints.get_mut(k)
-                                && j.kind == JointKind::Tangent
-                                && kind != JointKind::Tangent
-                            {
-                                j.kind = kind;
-                            }
-                        }
-                        None => joints.push(Joint { pairs: [fi, ri], kind }),
-                    }
+                    record(&mut joints, [fi, ri], kind);
                 }
+            }
+        }
+        // Two round walls meeting on this edge (a branch pipe on a tube): not joined yet, and
+        // said so, each two walls once (the lower index first). Pairs sharing a face are one wall
+        // split along it (a tube's outside cut in two by a ring), not two walls meeting.
+        if fa == fb {
+            continue;
+        }
+        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fa)) {
+            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fb)) {
+                if ia == ib || pa.faces.iter().any(|f| pb.faces.contains(f)) {
+                    continue;
+                }
+                // The kernel decides whether the two faces meet tangentially along the edge.
+                let tangent = middle.is_some_and(|m| smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true)));
+                let kind = if tangent {
+                    JointKind::Tangent
+                } else {
+                    JointKind::Open("two round walls meet (the joint is a curve on both round sheets): not joined yet".to_string())
+                };
+                record(&mut joints, [ia.min(ib), ia.max(ib)], kind);
             }
         }
     }
     (joints, ends)
+}
+
+/// Records the joint of `pairs` read on one edge. A joint read on several edges keeps the first
+/// reading, unless a later edge finds the faces at an angle where the first found them tangent.
+fn record(joints: &mut Vec<Joint>, pairs: [usize; 2], kind: JointKind) {
+    match joints.iter_mut().find(|j| j.pairs == pairs) {
+        Some(j) => {
+            if j.kind == JointKind::Tangent && kind != JointKind::Tangent {
+                j.kind = kind;
+            }
+        }
+        None => joints.push(Joint { pairs, kind }),
+    }
 }
 
 /// What every pairing step looks at: the body, a query on its record, the options and the
@@ -677,6 +707,7 @@ fn round_pair(
         filled_over: 0.0,
         filled: Vec::new(),
         marks: Vec::new(),
+        explained: Vec::new(),
         bore_points: Vec::new(),
         mid: OutwardPlane { point: a.cylinder.axis_point, outward: a.cylinder.axis },
         frame: Plane::XY,
@@ -835,27 +866,32 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             continue;
         }
         let walls: Vec<(Wall, [usize; 2])> = joined.iter().filter_map(|r| pairs.get(*r)).map(|r| (r.wall, r.faces)).collect();
-        let held = |at: [f64; 3]| -> Result<bool> {
-            for (wall, _) in &walls {
+        // The faces of the joined round wall that holds the point, if one does.
+        let holder = |at: [f64; 3]| -> Result<Option<[usize; 2]>> {
+            for (wall, faces) in &walls {
                 if ms::wall_holds(wall, &[at], tol * 100.0).map_err(ops_err(&format!("the joints of pair {flat}")))? {
-                    return Ok(true);
+                    return Ok(Some(*faces));
                 }
             }
-            Ok(false)
+            Ok(None)
         };
         let Some(p) = pairs.get(flat) else { continue };
         let mut kept = Vec::new();
         let mut dropped: Vec<String> = Vec::new();
+        // The notes dropped, with the round wall whose joint accounts for each: a build without
+        // that joint says them again.
+        let mut explained_by: Vec<([usize; 2], String)> = Vec::new();
         let mut recheck = false;
         for (mark, note) in &p.marks {
-            let explained = match mark {
-                Mark::Step(at) => held(*at)?,
-                Mark::EdgeBlock(at) => held(*at)?,
-                Mark::FaceBlock(f) => walls.iter().any(|(_, faces)| faces.contains(f)),
+            let by = match mark {
+                Mark::Step(at) => holder(*at)?,
+                Mark::EdgeBlock(at) => holder(*at)?,
+                Mark::FaceBlock(f) => walls.iter().find(|(_, faces)| faces.contains(f)).map(|(_, faces)| *faces),
             };
-            if explained {
+            if let Some(by) = by {
                 recheck |= !matches!(mark, Mark::Step(_));
                 dropped.push(note.clone());
+                explained_by.push((by, note.clone()));
             } else {
                 kept.push((*mark, note.clone()));
             }
@@ -867,7 +903,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
         if recheck && let Some(a) = p.faces.first().and_then(|f| flats.get(*f)).and_then(Option::as_ref) {
             let mut pool = Vec::new();
             for s in &samples {
-                if !p.bore_points.contains(s) && !held(*s)? {
+                if !p.bore_points.contains(s) && holder(*s)?.is_none() {
                     pool.push(*s);
                 }
             }
@@ -875,6 +911,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
         }
         let Some(p) = pairs.get_mut(flat) else { continue };
         p.notes.retain(|n| !dropped.contains(n));
+        p.explained.extend(explained_by);
         if let Some((at, note)) = found {
             kept.push((Mark::EdgeBlock(at), note.clone()));
             p.notes.push(note);
@@ -1084,12 +1121,16 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
         planar_regions_boolean(x, y, op, slack)
             .map_err(|e| DocError::Invalid(format!("midsurface: overlap of faces {} and {}: {e}", faces[0], faces[1])))
     };
-    // The first face (not the pair's own) the kernel's exact ray from `a`'s plane at `p` (in its
-    // frame) meets before the partner: its depth and index, or the face it could not test.
-    let between = |p: Vec2| -> std::result::Result<Option<(f64, usize)>, usize> {
+    // The first face (not the pair's own, nor one of `skip`: the slanted bores' own faces, the
+    // wall's boundary) the kernel's exact ray from `a`'s plane at `p` (in its frame) meets before
+    // the partner: its depth and index, or the face it could not test.
+    let between = |p: Vec2, skip: &[usize]| -> std::result::Result<Option<(f64, usize)>, usize> {
         let Ok(on_a) = ms::from_frame(&frame_of(&a.plane), [p.x, p.y]) else { return Ok(None) };
         let hits = q.ray(vec3(on_a), -a.out, tol.max(1e-6))?;
-        Ok(hits.iter().find(|(s, f, _)| *s > tol && *s < gap - tol && *f != faces[0] && *f != faces[1]).map(|(s, f, _)| (*s, *f)))
+        Ok(hits
+            .iter()
+            .find(|(s, f, _)| *s > tol && *s < gap - tol && *f != faces[0] && *f != faces[1] && !skip.contains(f))
+            .map(|(s, f, _)| (*s, *f)))
     };
     let mut notes = Vec::new();
     let outline = boolean(&[filled(&a.region)], &[filled(&b_in_a)], BoolOp::Intersect)?;
@@ -1104,18 +1145,40 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     // A straight bore through the wall at a slant opens the two faces in two ellipses side by
     // side: what they share is not the hole the halfway plane has. The bore's own section there
     // (the exact ellipse the kernel finds) is cut out instead, and the openings it explains are
-    // no openings filled over.
+    // no openings filled over. A steep bore's two mouths may share nothing at all (a radius-1
+    // bore at 60 degrees through 4 mm opens the faces about 6.9 apart, each mouth 4 long): the
+    // bore is found from the faces it borders, not from its mouths.
     let mut through = Vec::new();
     let mut marks: Vec<(Mark, String)> = Vec::new();
+    // Points inside the faces' openings a slanted bore explains (those openings are closed, and
+    // the bore's section cut out instead).
     let mut bored: Vec<Vec2> = Vec::new();
     // The exact points of the edges of the slanted bores cut out: the wall's own boundary.
     let mut bore_points: Vec<[f64; 3]> = Vec::new();
+    // The faces of the slanted bores cut out: the wall's own boundary, never between its faces.
+    let mut bore_faces: Vec<usize> = Vec::new();
     let mut sections: Vec<Region2> = Vec::new();
-    for r in mouths {
-        let bore = slanted_bore(look, faces, a, &mid, &r);
-        let cut = bore.as_ref().map_or(&r, |(section, _)| section);
-        // A bore's own edges (its seam) run between the faces: no step in it.
-        let own: Vec<[f64; 3]> = bore.as_ref().map(|(_, gs)| gs.iter().filter_map(|g| edge_points(q, *g)).flatten().collect()).unwrap_or_default();
+    let (bores, unplaced) = slanted_bores(look, faces, a, b, &mid);
+    for g in unplaced {
+        notes.push(format!(
+            "unchecked: the bore of face {g} through faces {} and {} could not be placed exactly in their halfway plane; its openings are filled over",
+            faces[0], faces[1]
+        ));
+    }
+    // A bore's own edges' exact points (its seam runs between the faces: no step in it).
+    let own_points = |gs: &[usize]| -> Vec<[f64; 3]> { gs.iter().filter_map(|g| edge_points(q, *g)).flatten().collect() };
+    let step_note = |at: [f64; 3]| {
+        format!(
+            "stepped: an opening through faces {} and {} narrows between them (an edge of the body at ({:.3}, {:.3}, {:.3})); it is filled over, not cut out",
+            faces[0], faces[1], at[0], at[1], at[2]
+        )
+    };
+    for r in &mouths {
+        // The one bore behind the mouth (its section's centre in it), if just one.
+        let behind: Vec<&Bore> = bores.iter().filter(|x| r.contains(x.centre)).collect();
+        let bore = if let [one] = behind.as_slice() { Some(*one) } else { None };
+        let cut = bore.map_or(r, |x| &x.section);
+        let own = bore.map(|x| own_points(&x.faces)).unwrap_or_default();
         let others: Vec<[f64; 3]>;
         let pool = if own.is_empty() {
             samples
@@ -1123,29 +1186,56 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
             others = samples.iter().filter(|s| !own.contains(s)).copied().collect();
             others.as_slice()
         };
-        match between(r.interior_point()) {
+        match between(r.interior_point(), &[]) {
             Ok(None) => match edge_between(pool, a, &mid, gap, std::slice::from_ref(cut), tol * 100.0) {
                 None => {
-                    if let Some((section, _)) = bore {
+                    if let Some(x) = bore {
                         bored.push(r.interior_point());
-                        sections.push(section.clone());
-                        through.push(section);
+                        sections.push(x.section.clone());
+                        through.push(x.section.clone());
                         bore_points.extend(own);
+                        bore_faces.extend(&x.faces);
                     } else {
-                        through.push(r);
+                        through.push(r.clone());
                     }
                 }
                 Some(at) => {
-                    let note = format!(
-                        "stepped: an opening through faces {} and {} narrows between them (an edge of the body at ({:.3}, {:.3}, {:.3})); it is filled over, not cut out",
-                        faces[0], faces[1], at[0], at[1], at[2]
-                    );
+                    let note = step_note(at);
                     marks.push((Mark::Step(at), note.clone()));
                     notes.push(note);
                 }
             },
             Ok(Some(_)) => {}
             Err(f) => notes.push(format!("unchecked: face {f} could not be tested exactly for whether an opening goes through; it is filled over")),
+        }
+    }
+    // Steep bores: no mouth shares their section's centre, and it lies within the wall. Nothing
+    // but the bore itself between the faces there, and no edge of the body inside its section
+    // between them: a hole, cut out as its section.
+    for x in bores.iter().filter(|x| !mouths.iter().any(|r| r.contains(x.centre)) && outline.iter().any(|o| o.contains(x.centre))) {
+        let own = own_points(&x.faces);
+        let pool: Vec<[f64; 3]> = samples.iter().filter(|s| !own.contains(s)).copied().collect();
+        match between(x.centre, &x.faces) {
+            Ok(None) => match edge_between(&pool, a, &mid, gap, std::slice::from_ref(&x.section), tol * 100.0) {
+                None => {
+                    bored.extend(x.mouths);
+                    sections.push(x.section.clone());
+                    through.push(x.section.clone());
+                    bore_points.extend(own);
+                    bore_faces.extend(&x.faces);
+                }
+                Some(at) => {
+                    let note = step_note(at);
+                    marks.push((Mark::Step(at), note.clone()));
+                    notes.push(note);
+                }
+            },
+            // Something else lies between the faces in the bore: its openings are filled over
+            // (and counted as such).
+            Ok(Some(_)) => {}
+            Err(f) => {
+                notes.push(format!("unchecked: face {f} could not be tested exactly for whether a slanted bore goes through; it is filled over"))
+            }
         }
     }
     let shared = if through.is_empty() || outline.is_empty() { outline } else { boolean(&outline, &through, BoolOp::Cut)? };
@@ -1185,7 +1275,7 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     let biggest = shared.iter().max_by(|x, y| x.area().total_cmp(&y.area()));
     let mut blocked = false;
     if let Some(r) = biggest {
-        match between(r.interior_point()) {
+        match between(r.interior_point(), &bore_faces) {
             Ok(Some((s, f))) => {
                 blocked = true;
                 let note = format!("blocked: face {f} lies {s:.3} mm below face {} before the partner is reached", faces[0]);
@@ -1229,6 +1319,7 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
         filled_over,
         filled: filled_regions,
         marks,
+        explained: Vec::new(),
         bore_points,
         mid,
         frame: a.plane,
@@ -1266,45 +1357,75 @@ fn neighbours(q: &Query, f: usize) -> Vec<usize> {
     out
 }
 
-/// The bore of a straight hole through the flat pair `faces` at a slant, behind the mouth `r`
-/// (what the two faces' openings share, in `a`'s frame): a cylinder face bordering both faces
-/// that crosses the halfway plane `mid` in an ellipse (the kernel's exact section, not a circle:
-/// a bore square to the wall opens both faces in its own section) whose centre lies in the mouth.
-/// That section as a region in `a`'s frame (four exact conic quarters), and the bore's faces (one
-/// cylinder may be split in several). `None` when no such bore, or more than one, lies behind it.
-fn slanted_bore(look: &Look, faces: [usize; 2], a: &Flat, mid: &OutwardPlane, r: &Region2) -> Option<(Region2, Vec<usize>)> {
+/// A straight bore through a flat pair at a slant ([`slanted_bores`]), read in the first face's
+/// frame.
+struct Bore {
+    /// Its section in the halfway plane: four exact conic quarters.
+    section: Region2,
+    /// The section's centre, on the bore's axis.
+    centre: Vec2,
+    /// The bore's faces (one cylinder may be split in several).
+    faces: Vec<usize>,
+    /// The centres of its mouths in the two faces (where its axis crosses their planes): each
+    /// lies in the opening the bore makes in that face.
+    mouths: [Vec2; 2],
+}
+
+/// The bores of straight holes through the flat pair `faces` (first face `a`, second `b`) at a
+/// slant: each a cylinder face bordering both faces, its material away from its axis, that
+/// crosses the halfway plane `mid` in an ellipse (the kernel's exact section, not a circle: a
+/// bore square to the wall opens both faces in its own section). Found from the faces they
+/// border, whether or not their two mouths share
+/// anything. Also the cylinder faces bordering both whose section could not be placed: a
+/// refusal to say, never taken for no bore.
+fn slanted_bores(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, mid: &OutwardPlane) -> (Vec<Bore>, Vec<usize>) {
     let Look { body, q, tol, .. } = *look;
     let frame = frame_of(&a.plane);
     let second = neighbours(q, faces[1]);
-    let mut found: Option<(Region2, [f64; 2], Vec<usize>)> = None;
+    let mut found: Vec<Bore> = Vec::new();
+    let mut unplaced = Vec::new();
+    // Where the bore's axis crosses `plane`, in `a`'s frame.
+    let centre_in = |plane: &OutwardPlane, c: &CylinderFace| -> Option<Vec2> {
+        let Ok(Some(PlaneCylinder::Ellipse { ellipse, .. })) = plane_meets_cylinder(plane, c.axis_point, c.axis, c.radius) else { return None };
+        ms::in_frame(&frame, ellipse.centre).ok().map(|[u, v]| Vec2::new(u, v))
+    };
     for g in neighbours(q, faces[0]).into_iter().filter(|g| second.contains(g) && !faces.contains(g)) {
         let Some(bore) = round_face(body, q, g, tol) else { continue };
         let c = bore.cylinder;
-        let Ok(Some(PlaneCylinder::Ellipse { ellipse, square: false })) = plane_meets_cylinder(mid, c.axis_point, c.axis, c.radius) else { continue };
-        let Ok(centre) = ms::in_frame(&frame, ellipse.centre) else { continue };
-        if !r.contains(Vec2::new(centre[0], centre[1])) {
+        // A bore's material lies away from its axis (the kernel decided it): a slanted round
+        // outline of the wall, its material toward the axis, is no hole.
+        if c.material_toward_axis {
             continue;
         }
-        match &mut found {
-            // The same cylinder split in faces: the same section.
-            Some((_, at, list)) if near([at[0], at[1], 0.0], [centre[0], centre[1], 0.0], tol * 100.0) => list.push(g),
-            Some(_) => return None,
-            None => {
-                let quarters = ellipse_in_frame(&frame, &ellipse).ok()?;
-                let segs = quarters
-                    .iter()
-                    .map(|k| Seg2::Conic {
-                        a: Vec2::new(k.a[0], k.a[1]),
-                        apex: Vec2::new(k.apex[0], k.apex[1]),
-                        b: Vec2::new(k.b[0], k.b[1]),
-                        w: k.w,
-                    })
-                    .collect();
-                found = Some((Region2 { outer: Loop2 { segs }, holes: Vec::new() }, centre, vec![g]));
+        let ellipse = match plane_meets_cylinder(mid, c.axis_point, c.axis, c.radius) {
+            Ok(Some(PlaneCylinder::Ellipse { ellipse, square: false })) => ellipse,
+            Err(_) => {
+                unplaced.push(g);
+                continue;
             }
+            Ok(_) => continue,
+        };
+        let Ok([u, v]) = ms::in_frame(&frame, ellipse.centre) else {
+            unplaced.push(g);
+            continue;
+        };
+        let centre = Vec2::new(u, v);
+        // The same cylinder split in faces: the same section.
+        if let Some(x) = found.iter_mut().find(|x| near([x.centre.x, x.centre.y, 0.0], [u, v, 0.0], tol * 100.0)) {
+            x.faces.push(g);
+            continue;
         }
+        let (Ok(quarters), Some(ma), Some(mb)) = (ellipse_in_frame(&frame, &ellipse), centre_in(&outward(a), &c), centre_in(&outward(b), &c)) else {
+            unplaced.push(g);
+            continue;
+        };
+        let segs = quarters
+            .iter()
+            .map(|k| Seg2::Conic { a: Vec2::new(k.a[0], k.a[1]), apex: Vec2::new(k.apex[0], k.apex[1]), b: Vec2::new(k.b[0], k.b[1]), w: k.w })
+            .collect();
+        found.push(Bore { section: Region2 { outer: Loop2 { segs }, holes: Vec::new() }, centre, faces: vec![g], mouths: [ma, mb] });
     }
-    found.map(|(section, _, list)| (section, list))
+    (found, unplaced)
 }
 
 /// A mid-sheet: the part of the plane halfway between a pair of faces that the pair shares, as a
@@ -1394,7 +1515,9 @@ struct Joined {
 /// Flat pair `p`'s shared regions ended on each of `circles`, on the side the flat wall lies:
 /// a plate a tube stands on (or a ring round a tube) reaches in to the circle from outside
 /// (`(shared ∪ disc(outer)) − disc(radius)`), the floor of a bore (a cup's bottom) out to it
-/// from inside (`(shared ∩ disc(inner)) ∪ disc(radius)`). What the faces left open of the round
+/// from inside (`(shared ∩ disc(inner)) ∪ (disc(radius) − disc(inner))`: only the ring from the
+/// floor's rim at the bore out to the circle is added, so holes in the floor stay open). What
+/// the faces left open of the round
 /// wall's foot (its opening, the ring the tube stands on, the tube's own wall through a ring's
 /// opening) is the joint's, not an opening filled over. Exact region booleans (the kernel's).
 fn joined(p: &Pair, circles: &[JointCircle], tol: f64) -> Result<Joined> {
@@ -1422,7 +1545,10 @@ fn joined(p: &Pair, circles: &[JointCircle], tol: f64) -> Result<Joined> {
             }
         } else if area(&regions(&shared, &[disc(c.inner)], BoolOp::Intersect)?) > tol * tol {
             let within = regions(&shared, &[disc(c.inner)], BoolOp::Intersect)?;
-            shared = regions(&within, &[disc(c.radius)], BoolOp::Union)?;
+            // The ring between the floor's rim (the bore, `inner`) and the circle: the floor's
+            // own holes are left as they are.
+            let rim = Region2 { outer: Loop2::circle(c.centre, c.radius), holes: vec![Loop2::circle(c.centre, c.inner).reversed()] };
+            shared = regions(&within, std::slice::from_ref(&rim), BoolOp::Union)?;
             if !filled.is_empty() {
                 filled = regions(&filled, &[disc(c.inner)], BoolOp::Intersect)?;
             }
@@ -1440,13 +1566,16 @@ fn joined(p: &Pair, circles: &[JointCircle], tol: f64) -> Result<Joined> {
     Ok(Joined { shared, filled_over, rounds })
 }
 
-/// Whether loop `lp` runs whole round `c`: arcs about it alone (within `slack`), of radii from
-/// `inner` to `outer`, turning once in all (a comparison of the loop's own numbers, no geometry).
+/// Whether loop `lp` runs whole round `c`: arcs about it alone (their stored centres agreeing
+/// with `c` within `slack` in each coordinate), of stored radii from `inner` to `outer`, turning
+/// once in all (a comparison of the loop's own numbers, no distance or other geometry).
 fn round_about(lp: &Loop2, c: Vec2, inner: f64, outer: f64, slack: f64) -> bool {
     let mut turn = 0.0;
     for s in &lp.segs {
         match s {
-            Seg2::Arc { center, radius, sweep, .. } if center.dist(c) <= slack && *radius >= inner - slack && *radius <= outer + slack => {
+            Seg2::Arc { center, radius, sweep, .. }
+                if (center.x - c.x).abs() <= slack && (center.y - c.y).abs() <= slack && *radius >= inner - slack && *radius <= outer + slack =>
+            {
                 turn += sweep.abs();
             }
             _ => return false,
@@ -1714,7 +1843,7 @@ pub fn sheets_with(body: &Body, pairs: &[Pair], build: &Build) -> Result<Vec<She
         }
     }
     // Never silent: a flat wall meeting a round one at an angle that is not joined keeps its own
-    // edge there, and says why.
+    // edge there, and says why; so does the first of two round walls that meet.
     for j in &joints {
         let [flat, round] = j.pairs;
         let why = match &j.kind {
@@ -1969,6 +2098,24 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
         // A face the exact tests could not read: nothing found between is no proof of nothing.
         for note in p.notes.iter().filter(|n| n.starts_with("unchecked")) {
             out.push(format!("the sheet of faces {:?} was built, but {note}", p.faces));
+        }
+        // A step or blockage the joint with a round wall accounts for: said again when this build
+        // leaves that round wall out, or does not make the joint (the flat sheet says so, or the
+        // round sheet's end could not be carried to a flat wall).
+        for (by, note) in &p.explained {
+            let not_made = format!("a joint with the round wall of faces {by:?} was not made");
+            let round_built = sheets
+                .iter()
+                .any(|s| s.faces == *by && !s.collapsed && !s.notes.iter().any(|n| n.starts_with("a joint with a flat wall was not made")));
+            let flat_says_not = sheets.iter().any(|s| s.faces == p.faces && s.notes.iter().any(|n| n.starts_with(&not_made)));
+            if round_built && !flat_says_not {
+                continue;
+            }
+            let how = if note.starts_with("stepped") { "was built over a bore:" } else { "was built though it is" };
+            out.push(format!(
+                "the sheet of faces {:?} {how} {note} (the joint with the round wall of faces {by:?} that accounts for it is not made)",
+                p.faces
+            ));
         }
     }
     let c = completeness(analysis, &built);
@@ -3191,6 +3338,14 @@ mod tests {
         assert!((total - expected).abs() < expected * 1e-4, "{total} against {expected}");
         let notes = report(&a, &s);
         assert!(!notes.iter().any(|n| n.contains("a joint") || n.contains("filled over")), "{notes:?}");
+        // The ring's step (the tube's wall between its faces) is the joint's while the tube is
+        // built with it, and said again when the ring is built without the tube.
+        let ring = flat[0];
+        assert!(!ring.explained.is_empty(), "{ring:?}");
+        assert!(!notes.iter().any(|n| n.contains("that accounts for it is not made")), "{notes:?}");
+        let alone = sheets(&part, std::slice::from_ref(ring)).unwrap();
+        let notes = report_chosen(&a, std::slice::from_ref(ring), &alone);
+        assert!(notes.iter().any(|n| n.contains("that accounts for it is not made")), "{notes:?}");
     }
 
     #[test]
@@ -3206,6 +3361,22 @@ mod tests {
         let total = sheet_area(&s);
         assert!((total - expected).abs() < expected * 1e-4, "{total} against {expected} {:?} {:?}", a.pairs, a.joints);
         assert!(!report(&a, &s).iter().any(|n| n.contains("a joint")), "{:?}", report(&a, &s));
+        // The bottom's sheet reaches radius 19 and no farther.
+        let floor = s.iter().find(|x| x.body.is_none()).unwrap_or_else(|| panic!("{s:?}"));
+        assert!(round_about(&floor.outline, Vec2::new(0.0, 0.0), 19.0, 19.0, 1e-6), "{floor:?}");
+        // A hole of radius 2 through the bottom, 8 off the axis, stays open: the bottom's sheet
+        // is 361 pi - 4 pi = 357 pi, the whole 1839 pi.
+        let hole =
+            extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::new(8.0, 0.0), 2.0), holes: vec![] }], -1.0, 3.0).unwrap().pop().unwrap();
+        let holed = cut(&part, &hole);
+        let a = analyze(&holed, &opts(5.0)).unwrap();
+        let s = sheets(&holed, &confident(&a)).unwrap();
+        let floor = s.iter().find(|x| x.body.is_none()).unwrap_or_else(|| panic!("{s:?}"));
+        assert_eq!(floor.holes.len(), 1, "{floor:?}");
+        assert!(round_about(&floor.holes[0], Vec2::new(8.0, 0.0), 2.0, 2.0, 1e-6), "{floor:?}");
+        let expected = 1839.0 * PI;
+        let total = sheet_area(&s);
+        assert!((total - expected).abs() < expected * 1e-4, "{total} against {expected} {:?} {:?}", a.pairs, a.joints);
     }
 
     #[test]
@@ -3236,6 +3407,53 @@ mod tests {
         let a = analyze(&square, &opts(5.0)).unwrap();
         let m = solidcraft_kernel::measure(&surface_body(&sheets(&square, &confident(&a)).unwrap()).unwrap()).unwrap();
         assert!((m.area - (1200.0 - 9.0 * PI)).abs() < 0.05, "{m:?}");
+    }
+
+    #[test]
+    fn a_steep_bore_whose_mouths_share_nothing_is_still_carried_as_its_ellipse() {
+        // A plate 40 x 30 x 4 with a bore of radius 1 through (20, 15, 2), its axis tilted 60
+        // degrees from z: each face's mouth is an ellipse 4 long (2 / cos 60) whose centres lie
+        // 2 tan 60 = 3.46 either side of (20, 15), so the two mouths share nothing. The halfway
+        // plane z = 2 cuts the bore in the ellipse of semi-axes 1 and 1 / cos 60 = 2: the sheet
+        // is 1200 - 2 pi, one hole, nothing filled over.
+        let (s60, c60) = (3f64.sqrt() / 2.0, 0.5);
+        let axis = Vec3::new(s60, 0.0, c60);
+        let drill = solidcraft_kernel::cylinder(Vec3::new(20.0, 15.0, 2.0) - axis * 10.0, axis, 1.0, 20.0).unwrap();
+        let part = cut(&block(40.0, 30.0, 4.0), &drill);
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let flat: Vec<&Pair> = a.pairs.iter().filter(|p| !p.is_round()).collect();
+        assert_eq!(flat.len(), 1, "{:?}", a.pairs);
+        let expected = 1200.0 - 2.0 * PI;
+        assert!((flat[0].overlap_area - expected).abs() < 1e-6, "{} against {expected}: {:?}", flat[0].overlap_area, flat[0]);
+        assert_eq!(flat[0].filled_over, 0.0, "{:?}", flat[0]);
+        assert_eq!(flat[0].confidence, Confidence::High, "{:?}", flat[0]);
+        let s = sheets(&part, &confident(&a)).unwrap();
+        assert_eq!(s.iter().map(|x| x.holes.len()).sum::<usize>(), 1, "{s:?}");
+        let m = solidcraft_kernel::measure(&surface_body(&s).unwrap()).unwrap();
+        assert!((m.area - expected).abs() < expected * 1e-5, "{} against {expected}", m.area);
+    }
+
+    #[test]
+    fn two_round_walls_meeting_are_reported_not_joined() {
+        // A tube of radii 8 and 10 along z (z 0..40) and a branch of radii 3 and 5 along x out to
+        // x = 30 at z = 20: the branch's outside starts at x = 8.5 inside the tube's wall (its
+        // end disc lies within radii 8.5 to 9.9) and ends on the tube's outside; its bore runs on
+        // through the wall into the tube's bore. Two round walls meeting: not joined yet, and
+        // said so in the analysis.
+        let branch_axis = Vec3::new(1.0, 0.0, 0.0);
+        let outer = solidcraft_kernel::cylinder(Vec3::new(8.5, 0.0, 20.0), branch_axis, 5.0, 21.5).unwrap();
+        let inner = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, 20.0), branch_axis, 3.0, 31.0).unwrap();
+        let part = cut(&union(&tube(8.0, 10.0, 0.0, 40.0), &outer), &inner);
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let round: Vec<usize> = a.pairs.iter().enumerate().filter(|(_, p)| p.is_round()).map(|(i, _)| i).collect();
+        assert!(round.len() >= 2, "{:?}", a.pairs);
+        let meeting = a
+            .joints
+            .iter()
+            .filter(|j| round.contains(&j.pairs[0]) && round.contains(&j.pairs[1]) && j.pairs[0] < j.pairs[1])
+            .filter(|j| matches!(&j.kind, JointKind::Open(why) if why.contains("two round walls meet")))
+            .count();
+        assert!(meeting >= 1, "{:?} {:?}", a.joints, a.pairs);
     }
 
     #[test]

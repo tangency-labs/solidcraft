@@ -34,13 +34,15 @@ pub struct Ellipse {
 /// Where a plane meets a cylinder ([`plane_meets_cylinder`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaneCylinder {
-    /// The plane runs along the axis: the lines it cuts the cylinder in (one where it touches).
+    /// The plane runs along the axis (to working precision): the lines it cuts the cylinder in
+    /// (one where it touches).
     Lines(Vec<Line>),
-    /// The plane crosses the axis: an ellipse, a circle of the radius when `square`.
+    /// The plane crosses the axis: the exact ellipse, whatever the tilt.
     Ellipse {
         /// The curve.
         ellipse: Ellipse,
-        /// Whether the plane is square to the axis.
+        /// Whether the ellipse is a circle of the radius within the zone tolerance (its two
+        /// semi-axes differ by no more): only then may a circle-only joint be made on it.
         square: bool,
     },
 }
