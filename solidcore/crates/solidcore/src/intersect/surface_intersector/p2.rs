@@ -1131,7 +1131,7 @@ impl SurfaceIntersector<'_> {
     /// and only at a singular end: `compute_point_values` does not give a singular point the
     /// surfaces' crossing direction, so the trace's tangents there need not follow its chords,
     /// and spans far shorter than the tolerance between them fold (a hole touching the floor of
-    /// a swept groove: the BSpline check refused their coincident control points and tiny radius
+    /// a swept groove: the B-spline check refused their coincident control points and tiny radius
     /// of curvature). A crossing or tangent point's tangent is the surfaces' own, and the short
     /// spans it ends are the trace's: they stay, exactly as traced.
     ///
