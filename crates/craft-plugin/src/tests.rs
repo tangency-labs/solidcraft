@@ -2227,6 +2227,290 @@ fn workspace_count_limit_allows_the_boundary_and_refuses_excess() {
     assert!(matches!(parse(&value), Err(HostError::LimitExceeded { .. })));
 }
 
+fn page_manifest() -> Value {
+    let mut value = workspace_manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "page@0.1"]);
+    value["runtime"]["entries"].as_array_mut().unwrap().push(json!({"name":"pick", "effect":"read"}));
+    value["runtime"]["pages"] = json!([{"id":"plan", "workspace":"cam", "on_select":"pick"}]);
+    value
+}
+
+fn page_refusal(value: &Value) -> String {
+    match parse(value) {
+        Err(HostError::InvalidManifest { field, reason }) if field == "runtime.pages" => reason,
+        other => panic!("{value}: {other:?}"),
+    }
+}
+
+#[test]
+fn page_declarations_validate_and_round_trip() {
+    let parsed = parse(&page_manifest()).unwrap();
+    let runtime = parsed.runtime.unwrap();
+    assert_eq!(runtime.pages, vec![page::PageSpec { id: "plan".into(), workspace: "cam".into(), on_select: Some("pick".into()) }]);
+    let encoded = serde_json::to_value(&runtime).unwrap();
+    assert_eq!(encoded["pages"], json!([{"id":"plan", "workspace":"cam", "on_select":"pick"}]));
+    assert_eq!(serde_json::from_value::<RuntimeManifest>(encoded).unwrap().pages, runtime.pages);
+    // `on_select` is optional and either effect of command entry serves; a plugin without pages
+    // writes no `pages` key, so its manifest reads and writes as before.
+    let mut value = page_manifest();
+    value["runtime"]["pages"][0].as_object_mut().unwrap().remove("on_select");
+    assert_eq!(parse(&value).unwrap().runtime.unwrap().pages[0].on_select, None);
+    value["runtime"]["pages"][0]["on_select"] = json!("make");
+    assert!(parse(&value).is_ok());
+    let plain = parse(&workspace_manifest()).unwrap().runtime.unwrap();
+    assert!(plain.pages.is_empty() && serde_json::to_value(&plain).unwrap().get("pages").is_none());
+    // One page on each of the two workspaces a plugin may have.
+    let mut two = page_manifest();
+    let mut workspace = two["runtime"]["ui"]["workspaces"][0].clone();
+    workspace["id"] = json!("plot");
+    two["runtime"]["ui"]["workspaces"].as_array_mut().unwrap().push(workspace);
+    two["runtime"]["pages"].as_array_mut().unwrap().push(json!({"id":"site", "workspace":"plot"}));
+    assert_eq!(parse(&two).unwrap().runtime.unwrap().pages.len(), page::MAX_PAGES);
+    // A request round-trips through its JSON form.
+    let request: page::SetLayer = serde_json::from_value(json!({"page":"plan", "name":"rooms", "role":"series-1", "z":2, "items":[
+        {"id":"kitchen", "kind":"polygon", "outline":[0, 0, 4000, 0, 4000, 3000], "holes":[[10, 10, 20, 10, 20, 20]], "label":"Kitchen"},
+        {"id":"door", "kind":"arc", "center":[0, 0], "radius":800, "start_deg":0, "sweep_deg":-90, "style":"dashed", "width_mm":0.5},
+        {"id":"name", "kind":"text", "at":[2000, 1500], "text":"Kitchen", "height_mm":200, "align":"center", "baseline":"middle"}
+    ]}))
+    .unwrap();
+    request.validate().unwrap();
+    assert_eq!(serde_json::from_value::<page::SetLayer>(serde_json::to_value(&request).unwrap()).unwrap(), request);
+    assert_eq!(request.points(), 3 + 3 + 1 + 1);
+}
+
+#[test]
+fn a_page_needs_page_capability_ui_and_a_declared_workspace_and_entry() {
+    let mut value = page_manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+    assert!(page_refusal(&value).contains("page@0.1"));
+    value["optional_capabilities"] = json!(["page@0.1"]);
+    assert!(page_refusal(&value).contains("not in optional_capabilities"));
+    // Without ui@0.1 the page rule speaks first, and without runtime.ui there is no workspace.
+    let mut value = page_manifest();
+    value["capabilities"] = json!(["commands@0.2", "page@0.1"]);
+    assert!(page_refusal(&value).contains("ui@0.1"));
+    value["runtime"].as_object_mut().unwrap().remove("ui");
+    assert!(page_refusal(&value).contains("runtime.ui.workspaces"));
+    let mut value = page_manifest();
+    value["runtime"]["pages"][0]["workspace"] = json!("missing");
+    assert!(page_refusal(&value).contains("does not declare"));
+    let mut value = page_manifest();
+    value["runtime"]["pages"].as_array_mut().unwrap().push(json!({"id":"second", "workspace":"cam"}));
+    assert!(page_refusal(&value).contains("more than one page"));
+    value["runtime"]["pages"].as_array_mut().unwrap().push(json!({"id":"third", "workspace":"cam"}));
+    assert!(page_refusal(&value).contains("declares 3 pages"));
+    let mut value = page_manifest();
+    value["runtime"]["pages"].as_array_mut().unwrap().push(json!({"id":"plan", "workspace":"cam"}));
+    assert!(page_refusal(&value).contains("declared more than once"));
+    for bad in ["Plan", "-plan", "plan-", "", "plan_view", &"p".repeat(65)] {
+        let mut value = page_manifest();
+        value["runtime"]["pages"][0]["id"] = json!(bad);
+        assert!(page_refusal(&value).contains("not a valid id"), "{bad:?}");
+    }
+    let mut value = page_manifest();
+    value["runtime"]["pages"][0]["on_select"] = json!("missing");
+    assert!(page_refusal(&value).contains("declared command entry"));
+    let mut value = page_manifest();
+    value["runtime"]["pages"][0]["unknown"] = json!(true);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field == "manifest"));
+    // An importer's entries are all importers, so no entry of it can be `on_select`: it has no
+    // workspace to show a page in.
+    let mut value = importer();
+    value["capabilities"] = json!(["formats@0.2", "ui@0.1", "page@0.1"]);
+    value["runtime"]["ui"] = page_manifest()["runtime"]["ui"].clone();
+    value["runtime"]["pages"] = json!([{"id":"plan", "workspace":"cam", "on_select":"convert"}]);
+    assert!(parse(&value).is_err());
+    value["runtime"].as_object_mut().unwrap().remove("ui");
+    assert!(page_refusal(&value).contains("runtime.ui.workspaces"));
+}
+
+/// A screen plugin draws its own frames and declares no panels, and a page belongs to a workspace
+/// of `runtime.ui`: one runtime never declares both, whatever capabilities and workspace it adds.
+#[test]
+fn a_screen_plugin_declares_no_page() {
+    for capabilities in [json!(["screen@0.1", "page@0.1"]), json!(["screen@0.1", "ui@0.1", "page@0.1"])] {
+        let mut value = screen_manifest();
+        value["capabilities"] = capabilities;
+        value["runtime"]["pages"] = json!([{"id":"plan", "workspace":"cam"}]);
+        assert!(page_refusal(&value).contains("a screen plugin shows no pages"));
+        value["runtime"]["ui"] = page_manifest()["runtime"]["ui"].clone();
+        assert!(page_refusal(&value).contains("a screen plugin shows no pages"));
+    }
+}
+
+#[test]
+fn page_capability_is_served_and_a_newer_one_is_refused_with_the_plain_message() {
+    let caps = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    assert!(check_capabilities(&caps(&["commands@0.2", "ui@0.1", "page@0.1"]), "Craft").is_ok());
+    let refused = |list: &[&str]| match check_capabilities(&caps(list), "Craft") {
+        Err(HostError::UnsupportedCapability { reason, .. }) => reason,
+        other => panic!("{list:?}: {other:?}"),
+    };
+    assert_eq!(refused(&["page@0.2"]), "needs page 0.2; update Craft or the plugin");
+    assert!(refused(&["page@0.0"]).ends_with("this version of Craft runs page 0.1; update the plugin"));
+    // In a manifest the capability is reported before the `pages` field a newer version may change.
+    let mut value = page_manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "page@0.2"]);
+    value["runtime"]["pages"][0]["future_field"] = json!(1);
+    assert!(
+        matches!(parse(&value), Err(HostError::UnsupportedCapability { reason, .. }) if reason == "needs page 0.2; update the app or the plugin")
+    );
+}
+
+#[test]
+fn page_layers_refuse_input_just_over_each_limit() {
+    use page::{Item, PolylineItem, SetLayer};
+    let layer = |items: Value| serde_json::from_value::<SetLayer>(json!({"page":"plan", "name":"rooms", "items":items})).unwrap();
+    let one = |item: Value| layer(json!([item]));
+    let line = |id: String, pairs: usize| {
+        Item::Polyline(PolylineItem { id, role: None, label: None, width_mm: None, style: None, points: vec![0.0; pairs * 2], closed: None })
+    };
+    // A limit is a typed refusal naming the limit, what was asked and where.
+    let over = |request: &SetLayer, words: &[&str]| match request.validate() {
+        Err(HostError::LimitExceeded { limit }) => assert!(words.iter().all(|word| limit.contains(word)), "{limit} lacks {words:?}"),
+        other => panic!("{words:?}: {other:?}"),
+    };
+    let bad = |request: &SetLayer, at: &str| match request.validate() {
+        Err(HostError::InvalidInput { field, .. }) => assert_eq!(field, at),
+        other => panic!("{at}: {other:?}"),
+    };
+    let ok = |request: &SetLayer| request.validate().unwrap();
+
+    // Items per layer.
+    let mut request = layer(json!([]));
+    ok(&request);
+    request.items = (0..page::MAX_ITEMS_PER_LAYER).map(|n| line(format!("i{n}"), 2)).collect();
+    ok(&request);
+    request.items.push(line("last".into(), 2));
+    over(&request, &["items per layer", "\"rooms\"", "100001", "at most 100000"]);
+    // Points per item: a polyline of 65,536 points, then 65,537.
+    request.items = vec![line("long".into(), page::MAX_POINTS_PER_ITEM)];
+    ok(&request);
+    request.items = vec![line("long".into(), page::MAX_POINTS_PER_ITEM + 1)];
+    over(&request, &["points per item", "\"long\"", "65537", "at most 65536"]);
+    // Points per page: 64 full items are the whole budget; one circle more is its 4,194,305th point.
+    request.items = (0..64).map(|n| line(format!("i{n}"), page::MAX_POINTS_PER_ITEM)).collect();
+    assert_eq!(request.points(), page::MAX_POINTS_PER_PAGE);
+    ok(&request);
+    request.items.push(serde_json::from_value(json!({"id":"dot", "kind":"circle", "center":[0, 0], "radius":1})).unwrap());
+    over(&request, &["points per page", "\"plan\"", "4194305", "at most 4194304"]);
+    drop(request);
+    assert!(page::check_page_points("plan", page::MAX_POINTS_PER_PAGE).is_ok());
+    assert!(matches!(page::check_page_points("plan", page::MAX_POINTS_PER_PAGE + 1), Err(HostError::LimitExceeded { .. })));
+    // Layers per page, which the app checks against the layers a page already holds.
+    assert!(page::check_layer_count("plan", page::MAX_LAYERS).is_ok());
+    match page::check_layer_count("plan", page::MAX_LAYERS + 1) {
+        Err(HostError::LimitExceeded { limit }) => assert_eq!(limit, "layers per page: page \"plan\" asks for 65, at most 64"),
+        other => panic!("{other:?}"),
+    }
+    assert!(page::check_layer_items("rooms", page::MAX_ITEMS_PER_LAYER).is_ok());
+    assert!(page::check_layer_items("rooms", page::MAX_ITEMS_PER_LAYER + 1).is_err());
+
+    // Points come in pairs, a polyline has two and a polygon three.
+    bad(&one(json!({"id":"p", "kind":"polyline", "points":[0, 0, 1]})), "items.0.points");
+    bad(&one(json!({"id":"p", "kind":"polyline", "points":[0, 0]})), "items.0.points");
+    ok(&one(json!({"id":"p", "kind":"polyline", "points":[0, 0, 1, 1]})));
+    bad(&one(json!({"id":"p", "kind":"polygon", "outline":[0, 0, 1, 0]})), "items.0.outline");
+    ok(&one(json!({"id":"p", "kind":"polygon", "outline":[0, 0, 1, 0, 1, 1]})));
+    bad(&one(json!({"id":"p", "kind":"polygon", "outline":[0, 0, 1, 0, 1, 1], "holes":[[0, 0, 1, 0, 1]]})), "items.0.holes.0");
+    // Every hole holds three points, so the hole count is bounded by the point count first; the
+    // count is still refused before any hole is read.
+    let mut holes = one(json!({"id":"p", "kind":"polygon", "outline":[0, 0, 1, 0, 1, 1]}));
+    if let Some(Item::Polygon(polygon)) = holes.items.first_mut() {
+        polygon.holes = vec![Vec::new(); page::MAX_HOLES_PER_POLYGON + 1];
+    }
+    over(&holes, &["holes per polygon", "65537"]);
+    // Coordinates and radii.
+    ok(&one(json!({"id":"p", "kind":"polyline", "points":[-100000, 0, 100000, 0]})));
+    over(&one(json!({"id":"p", "kind":"polyline", "points":[0, 0, 100000.001, 0]})), &["coordinate", "\"p\"", "100000.001 mm"]);
+    over(&one(json!({"id":"p", "kind":"circle", "center":[0, -100000.001], "radius":1})), &["coordinate", "center"]);
+    ok(&one(json!({"id":"c", "kind":"circle", "center":[0, 0], "radius":100000})));
+    over(&one(json!({"id":"c", "kind":"circle", "center":[0, 0], "radius":100000.001})), &["radius", "\"c\""]);
+    bad(&one(json!({"id":"c", "kind":"circle", "center":[0, 0], "radius":0})), "items.0.radius");
+    bad(&one(json!({"id":"c", "kind":"circle", "center":[0, 0], "radius":-1})), "items.0.radius");
+    for broken in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut request = one(json!({"id":"p", "kind":"polyline", "points":[0, 0, 1, 1]}));
+        if let Some(Item::Polyline(item)) = request.items.first_mut() {
+            item.points[3] = broken;
+        }
+        bad(&request, "items.0.points");
+        let mut request = one(json!({"id":"a", "kind":"arc", "center":[0, 0], "radius":1, "start_deg":0, "sweep_deg":90}));
+        if let Some(Item::Arc(item)) = request.items.first_mut() {
+            item.start_deg = broken;
+        }
+        bad(&request, "items.0.start_deg");
+        let mut request = one(json!({"id":"c", "kind":"circle", "center":[0, 0], "radius":1, "width_mm":1}));
+        if let Some(Item::Circle(item)) = request.items.first_mut() {
+            item.width_mm = Some(broken);
+        }
+        bad(&request, "items.0.width_mm");
+    }
+    // Line width.
+    let width = |width: f64| one(json!({"id":"p", "kind":"polyline", "points":[0, 0, 1, 1], "width_mm":width}));
+    ok(&width(page::MAX_WIDTH_MM));
+    ok(&width(0.001));
+    bad(&width(0.0), "items.0.width_mm");
+    over(&width(10.000001), &["line width", "10.000001 mm", "at most 10 mm"]);
+    // Arc sweep: above 0 and at most a whole turn, either way.
+    let sweep = |sweep: f64| one(json!({"id":"a", "kind":"arc", "center":[0, 0], "radius":1, "start_deg":45, "sweep_deg":sweep}));
+    ok(&sweep(360.0));
+    ok(&sweep(-360.0));
+    ok(&sweep(0.0001));
+    bad(&sweep(0.0), "items.0.sweep_deg");
+    over(&sweep(360.0001), &["arc sweep", "360.0001 degrees"]);
+    over(&sweep(-360.0001), &["arc sweep", "-360.0001 degrees"]);
+    // Text: bytes, not characters, and a cap height from 0.01 to 1,000 mm.
+    let text = |text: &str, height: f64| one(json!({"id":"t", "kind":"text", "at":[0, 0], "text":text, "height_mm":height}));
+    ok(&text(&"a".repeat(page::MAX_TEXT_BYTES), 1.0));
+    ok(&text(&"é".repeat(page::MAX_TEXT_BYTES / 2), 1.0));
+    over(&text(&"a".repeat(page::MAX_TEXT_BYTES + 1), 1.0), &["text", "4001 bytes", "at most 4000 bytes"]);
+    over(&text(&"é".repeat(page::MAX_TEXT_BYTES / 2 + 1), 1.0), &["4002 bytes"]);
+    bad(&text("", 1.0), "items.0.text");
+    bad(&text("two\nlines", 1.0), "items.0.text");
+    ok(&text("A", page::MAX_TEXT_HEIGHT_MM));
+    ok(&text("A", page::MIN_TEXT_HEIGHT_MM));
+    over(&text("A", 1000.1), &["text height", "1000.1 mm"]);
+    bad(&text("A", 0.0099), "items.0.height_mm");
+    // Ids: valid and unique in the layer, for the page, the layer and every item.
+    bad(
+        &layer(json!([{"id":"a", "kind":"circle", "center":[0, 0], "radius":1}, {"id":"a", "kind":"circle", "center":[0, 0], "radius":2}])),
+        "items.1.id",
+    );
+    bad(&one(json!({"id":"Kitchen", "kind":"circle", "center":[0, 0], "radius":1})), "items.0.id");
+    let mut named = layer(json!([]));
+    named.name = "Rooms".into();
+    bad(&named, "name");
+    named.name = "rooms".into();
+    named.page = "plan_view".into();
+    bad(&named, "page");
+    // Labels: at most 240 printable characters.
+    let label = |label: &str| one(json!({"id":"c", "kind":"circle", "center":[0, 0], "radius":1, "label":label}));
+    ok(&label(&"ä".repeat(page::MAX_LABEL_CHARS)));
+    over(&label(&"ä".repeat(page::MAX_LABEL_CHARS + 1)), &["label", "241 characters"]);
+    bad(&label(" "), "items.0.label");
+    bad(&label("tab\there"), "items.0.label");
+    // z, and `append` leaves the layer's own fields as they are.
+    let z = |z: i32| serde_json::from_value::<SetLayer>(json!({"page":"plan", "name":"rooms", "z":z, "items":[]})).unwrap();
+    ok(&z(page::MAX_Z));
+    ok(&z(-page::MAX_Z));
+    over(&z(1001), &["z", "\"rooms\"", "1001"]);
+    over(&z(-1001), &["z", "-1001"]);
+    ok(&serde_json::from_value::<SetLayer>(json!({"page":"plan", "name":"rooms", "append":true, "items":[]})).unwrap());
+    bad(&serde_json::from_value::<SetLayer>(json!({"page":"plan", "name":"rooms", "append":true, "role":"dim", "items":[]})).unwrap(), "append");
+    // Unknown roles, kinds and fields never parse.
+    for unknown in [
+        json!({"page":"plan", "name":"rooms", "role":"pink", "items":[]}),
+        json!({"page":"plan", "name":"rooms", "colour":"dim", "items":[]}),
+        json!({"page":"plan", "name":"rooms", "items":[{"id":"s", "kind":"square", "center":[0, 0]}]}),
+        json!({"page":"plan", "name":"rooms", "items":[{"id":"c", "kind":"circle", "center":[0, 0], "radius":1, "colour":"red"}]}),
+        json!({"page":"plan", "name":"rooms", "items":[{"id":"c", "kind":"circle", "center":[0, 0], "radius":1, "role":"series-9"}]}),
+        json!({"page":"plan", "name":"rooms", "items":[{"id":"t", "kind":"text", "at":[0, 0], "text":"A", "height_mm":1, "width_mm":1}]}),
+        json!({"page":"plan", "name":"rooms", "z":1.5, "items":[]}),
+    ] {
+        assert!(serde_json::from_value::<SetLayer>(unknown.clone()).is_err(), "{unknown}");
+    }
+}
+
 #[test]
 fn slot_declarations_support_custom_labels_and_model_group_flags() {
     let mut value = manifest();

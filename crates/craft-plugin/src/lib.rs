@@ -1077,6 +1077,13 @@ impl RuntimeManifest {
             return Err(invalid("runtime.module", "must be one lowercase .wasm file name"));
         }
         if let Some(screen) = &self.screen {
+            // A page belongs to a workspace of `ui`, and a screen draws its own frames in no panel.
+            if !self.pages.is_empty() {
+                return Err(invalid(
+                    "runtime.pages",
+                    "a screen plugin shows no pages: a page belongs to a workspace of runtime.ui, and a screen declares no panels",
+                ));
+            }
             // A screen runs no entries and no app commands: it only draws what it is asked to.
             if !self.entries.is_empty() || !self.commands.is_empty() || self.ui.is_some() || !self.listeners.is_empty() {
                 return Err(invalid("runtime.screen", "a screen plugin declares no entries, commands, panels or listeners"));
@@ -1170,6 +1177,7 @@ impl RuntimeManifest {
             }
             ui.validate(self)?;
         }
+        page::validate_pages(self)?;
         self.permissions.validate()?;
         self.limits.validate()?;
         if self.is_importer() {
@@ -1650,6 +1658,12 @@ pub fn parse_manifest_with_layouts(
         && !granted.iter().any(|capability| capability.starts_with("design@"))
     {
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
+    }
+    // A page is a contract the plugin relies on, never a fallback: it is a required capability.
+    if manifest.runtime.as_ref().is_some_and(|runtime| !runtime.pages.is_empty())
+        && !["page@", "ui@"].iter().all(|name| manifest.capabilities.iter().any(|capability| capability.starts_with(name)))
+    {
+        return Err(invalid("runtime.pages", "pages require capabilities page@0.1 and ui@0.1 in capabilities, not in optional_capabilities"));
     }
     check_storage(&manifest)?;
     check_screens(&manifest)?;
