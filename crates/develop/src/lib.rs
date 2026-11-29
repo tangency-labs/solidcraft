@@ -166,7 +166,7 @@ pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, 
     solidcraft_kernel::develop::fold(sheet, dev, roots).map_err(DevelopError::from)
 }
 
-/// Shared compile-time input: `crates/develop/inputs/skills/solidcraft-sheetmetal/reference.md`.
-pub const SHEETMETAL_REFERENCE: &str = include_str!("../inputs/skills/solidcraft-sheetmetal/reference.md");
-/// Path for file-based readers of `crates/develop/inputs/skills/solidcraft-sheetmetal/reference.md`.
-pub const SHEETMETAL_REFERENCE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/skills/solidcraft-sheetmetal/reference.md");
+/// Shared compile-time input: `skills/solidcraft-sheetmetal/reference.md`.
+pub const SHEETMETAL_REFERENCE: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/reference.md"));
+/// Path for file-based readers of `skills/solidcraft-sheetmetal/reference.md`.
+pub const SHEETMETAL_REFERENCE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills/solidcraft-sheetmetal/reference.md");
