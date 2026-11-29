@@ -516,6 +516,89 @@ pub(crate) fn adds_nothing_to_brep_box(k: &Kernel, b: &Brep, f: FaceId) -> Resul
     Ok(has_curve && surface_is_planar(k, b, f, &surface, EFF_ZERO)?)
 }
 
+/// The loose box of an edge's curve, as the B-rep's edge pass asks for it.
+const EDGE_LOOSE_BOX: crate::nurbs::b_spline_curve::BoundingBoxRequest =
+    crate::nurbs::b_spline_curve::BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+
+/// Grows `brep_bbox` by what the tight box of the cone or cylinder face `f` holds outside
+/// it, without solving the tight boxes of the face's edges: `true` when done, `false` (and
+/// `brep_bbox` as it was) when `f` is not a cone face whose edges all have curves, or when
+/// the cone's check falls back, so that the caller solves the face (#23166's holes).
+///
+/// `brep_bbox` must hold every vertex of the B-rep and, for each edge, its tight box or a
+/// loose box of its curve, as the vertex and edge passes of
+/// [`crate::query::brep::calculate_tight_bounding_box`] leave it. For such a face,
+/// [`calculate_tight_bounding_box_into`] is its vertices and its edges' tight boxes, which
+/// `brep_bbox` holds already (an edge's tight box lies in its curve's loose box, with its
+/// vertices), and the candidate points of [`cone_tight_box_complete`] that classify inside
+/// the face (#22664: a linear coordinate on a ruling is affine, so its extremes over the
+/// face lie on the face's edges, its UV domain's ends or the apex). Those candidates are
+/// tested here against `brep_bbox`: a point inside it adds nothing to it, and a point
+/// outside it is classified as the face's own box would classify it. The face's axial
+/// levels are read from its vertices and its edges' loose boxes, not their tight boxes;
+/// for a rim square to the cone's axis that is the same level, as its control points lie
+/// in its plane. Each candidate is a point of the surface, added only when it classifies
+/// inside the face, so the box holds no point the face does not reach.
+///
+/// # Errors
+///
+/// Those of [`check_face_coordinates`], the face's edges and vertices, the edges' loose
+/// boxes, and [`cone_tight_box_complete`]'s conversions and point classifications.
+pub(crate) fn cone_face_into_brep_box(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    brep_bbox: &mut Extent3d,
+) -> Result<bool> {
+    let b = lb.get();
+    check_face_coordinates(k, b, f, OP_TIGHT)?;
+    if !matches!(face_surface(b, f, OP_TIGHT)?.kind(), SurfaceKind::Cone(_)) {
+        return Ok(false);
+    }
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(false);
+    }
+    let mut levels = Extent3d::new();
+    for v in face_vertices(b, f, false, None)? {
+        levels.add_point(b.vertex(v)?.point);
+    }
+    for e in edges {
+        if b.edge(e)?.curve.is_none() {
+            return Ok(false);
+        }
+        if let Some(loose) = qe::calculate_bounding_box(k, b, e, EDGE_LOOSE_BOX, false)?.normal {
+            levels = levels.union(&loose);
+        }
+    }
+    // (a copy that keeps the owning face: the point classifications may edit the B-rep)
+    let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(false);
+    };
+    let face_zone_tol_3d = zone_tol3d(k, b.face(f)?.tolerance);
+    let uv_domain = b.face(f)?.uv_domain;
+    let mut grown = *brep_bbox;
+    if !cone_tight_box_complete(
+        k,
+        lb,
+        f,
+        cone,
+        &uv_domain,
+        face_zone_tol_3d,
+        &levels,
+        &mut grown,
+    )? {
+        return Ok(false);
+    }
+    *brep_bbox = grown;
+    Ok(true)
+}
+
 /// [`calculate_tight_bounding_box`] into the caller's `face_bbox` (`rFaceBBox`), for
 /// callers that ignore the status: as upstream, the box of the vertices and edges is
 /// written before the surface's part is computed, so a failure there leaves that box;
@@ -631,6 +714,7 @@ pub fn calculate_tight_bounding_box_into(
     let uv_domain = b.face(f)?.uv_domain;
     if all_edges_boxed {
         if let SurfaceKind::Cone(cone) = surface.kind() {
+            let levels = face_bbox;
             if cone_tight_box_complete(
                 k,
                 lb,
@@ -638,6 +722,7 @@ pub fn calculate_tight_bounding_box_into(
                 cone,
                 &uv_domain,
                 face_zone_tol_3d,
+                &levels,
                 &mut face_bbox,
             )? {
                 *out = face_bbox;
@@ -736,9 +821,13 @@ fn is_empty_box(e: &Extent3d) -> bool {
 /// or seam), or at the cone's apex (#22664).
 ///
 /// Checks only the finite set of analytic candidate points on the UV domain ends (and the
-/// apex) that would enlarge `face_bbox`, classifying each against the face's trim. Returns
-/// `Ok(true)` when `face_bbox` is complete, or `Ok(false)` to fall back to
-/// [`face_directed_max`] when a required conversion or classification fails.
+/// apex) that would enlarge `face_bbox`, classifying each against the face's trim. The
+/// face's own axial levels are read from `levels`, a box of the face's vertices and edges
+/// (the face's box so far, or with the edges' loose boxes in
+/// [`cone_face_into_brep_box`]). Returns `Ok(true)` when `face_bbox` is complete, or
+/// `Ok(false)` to fall back to [`face_directed_max`] when a required conversion or
+/// classification fails.
+#[allow(clippy::too_many_arguments)] // the face, its cone and domain, and the two boxes
 fn cone_tight_box_complete(
     k: &Kernel,
     lb: &mut LazyBrep<'_>,
@@ -746,6 +835,7 @@ fn cone_tight_box_complete(
     cone: &crate::surface::cone::Cone,
     uv_domain: &Extent2d,
     face_zone_tol_3d: f64,
+    levels: &Extent3d,
     face_bbox: &mut Extent3d,
 ) -> Result<bool> {
     let step_a = match ignored(cone.convert_uv_from_nurbs_to_step(k, uv_domain.min()))? {
@@ -827,7 +917,7 @@ fn cone_tight_box_complete(
         let a = rx.dot(dir);
         let b = ry.dot(dir);
         if a * a + b * b > 0.0 {
-            let base = b.atan2(a).to_degrees();
+            let base = det::atan2(b, a).to_degrees();
             for shift in [0.0, 180.0] {
                 let mut deg = base + shift;
                 // Normalize into [u_lo, u_lo + 360).
@@ -840,11 +930,11 @@ fn cone_tight_box_complete(
     }
 
     // Candidate v-levels: the UV domain ends plus the face's own axial extent from
-    // `face_bbox` (covers seam-straddling loops whose UV closing segment lies at the
+    // `levels` (covers seam-straddling loops whose UV closing segment lies at the
     // loop's v-bounds strictly inside [v_lo, v_hi]).
     let origin = cone.rev.position.origin();
     let z_axis = cone.rev.position.z_axis();
-    let (bmin, bmax) = (face_bbox.min(), face_bbox.max());
+    let (bmin, bmax) = (levels.min(), levels.max());
     let mut v_box_lo = f64::INFINITY;
     let mut v_box_hi = f64::NEG_INFINITY;
     for &x in &[bmin.x, bmax.x] {
@@ -883,7 +973,7 @@ fn cone_tight_box_complete(
         };
         if !apex.is_cylinder {
             let v_apex =
-                -cone.base_radius / (cone.semi_angle_deg * std::f64::consts::PI / 180.0).tan();
+                -cone.base_radius / det::tan(cone.semi_angle_deg * std::f64::consts::PI / 180.0);
             if !v_apex.is_finite() {
                 return Ok(false);
             }
@@ -5876,9 +5966,9 @@ mod tests {
             create_cone, create_cylinder, create_partial_cone, create_partial_cylinder,
         };
         let mut k = Kernel::default();
-        let c30 = (30.0_f64.to_radians()).cos();
-        let s30 = (30.0_f64.to_radians()).sin();
-        let c120 = (120.0_f64.to_radians()).cos();
+        let c30 = det::cos(30.0_f64.to_radians());
+        let s30 = det::sin(30.0_f64.to_radians());
+        let c120 = det::cos(120.0_f64.to_radians());
         let cases: [(&str, Brep, [f64; 6]); 5] = [
             (
                 "full cone with apex",

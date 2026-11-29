@@ -2,6 +2,7 @@
 //! `examples/regressions/` (each script's description says what went wrong).
 
 use serde_json::{Value, json};
+use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use std::path::Path;
 
@@ -113,6 +114,81 @@ fn a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds() {
     // The body's volume with the cut: what the 360° cut leaves of the part.
     let volume = volume(&s, "Body1");
     assert!((volume - 8854.30886576782).abs() < 1e-6, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #4704: a 360° revolve joined to a body revolved a whole turn in the same plane about another
+/// axis (two sectors of one disc, each turned about a different diameter) failed SMLib's check
+/// ("an edge tolerance over 1 mm"): the tool's seam was turned away from the plane as for #18039,
+/// but the body's seam is on surfaces about another axis, so the turn put the tool's seam across
+/// the body's sphere instead of away from a seam. The tool is turned only when the body's seam is
+/// on a surface about the tool's own axis, and the join builds. Both solids are bounded by the
+/// disc's sphere and by cones through its centre, so the union is r³/3 times the solid angle the
+/// two cover: 6298.80 mm³. The design is the owner's (`revolve-360-join-other-axis.sc`).
+#[test]
+fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #4704 (review): the body the whole turn joins is placed by an offset, turned in the sketch
+/// plane about the disc's centre so that the axis it was revolved about (`l3`) is shown on the
+/// tool's (`l2`). The body's record keeps its own frame: the tool's axis and plane are compared
+/// with its seams there, as the join meets it, and the join builds. In the body's frame the two
+/// solids cover the polar angles 0 to 137.54° about `l3`, the angle between `l3` and `l1`:
+/// (2π r³/3)(1 - cos 137.54°) = 7108.13 mm³.
+#[test]
+fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
+    let turn = 12.499_387_360_011_395_f64.atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.atan2(-9.304_772_414_970_133);
+    s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
+    s.refresh();
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 7108.13).abs() < 0.01, "{volume}");
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #4704 (review): the same placed body, the tool revolved about `l3`, the axis the body was
+/// revolved about in its own frame, though it is shown on `l2`. The tool's axis is the body's in
+/// the numbers of the sketch but not in the body's frame, where the join meets it: there the two
+/// solids lie as in the unplaced test above, about two axes 48.67° apart, and the tool's seam
+/// stays where it is. Compared as drawn, the body would hold a seam in the plane on a surface
+/// about the tool's axis, the tool's seam would be turned across the body's sphere, and SMLib's
+/// check would refuse the join ("an edge tolerance over 1 mm"). The union covers the same solid
+/// angle as there: 6298.80 mm³.
+#[test]
+fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    // The angle from `l3` to `l2` in the sketch (XY), from their saved ends.
+    let turn = 12.499_387_360_011_395_f64.atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.atan2(-9.304_772_414_970_133);
+    s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
+    s.refresh();
+    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l3", "operation": "join", "profiles": [2], "sketch": 1}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
+    let volume = volume(&s, "Body1");
+    assert!((volume - 6298.80).abs() < 0.01, "{volume}");
     let body = s.model.state().body("Body1").unwrap().body.clone();
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
@@ -1379,6 +1455,47 @@ fn combine_of_a_piece_a_cut_used_to_split_off_takes_the_body_it_is_part_of() {
     }
 }
 
+/// A circular pattern of cylinder `T` (radius 0.5, beside cylinder `M`) of six makes copies `T (2)`
+/// … `T (6)`. Combine joins copies that are there. A copy the pattern no longer makes (its count was
+/// lowered) is skipped with a warning that says so, when the seed `T` is listed beside it, so the
+/// design still rebuilds; listed without its seed it is an unknown body.
+#[test]
+fn combine_skips_a_missing_numbered_copy_with_a_truthful_warning() {
+    let setup = || {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 0.5, "height": 1, "base": [0, 0, 0], "body_name": "M"})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 0.5, "height": 1, "base": [0.4, 0, 0], "operation": "new", "body_name": "T"})).unwrap();
+        s.execute("solid.pattern.circular", &json!({"bodies": ["T"], "axis": "Z", "count": 6})).unwrap();
+        s
+    };
+    let join = |s: &mut Session, tools: Value| s.execute("solid.combine", &json!({"target": "M", "tools": tools, "operation": "join"}));
+    let last_warning = |s: &Session| s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+
+    let mut s = setup();
+    join(&mut s, json!(["T (2)", "T (6)"])).unwrap();
+    assert!(!last_warning(&s).contains("not there any more"), "{}", last_warning(&s));
+
+    // Seed listed, copies gone: builds, and the warning does not claim they are part of `T`.
+    let mut s = setup();
+    join(&mut s, json!(["T", "T (7)", "T (9)"])).unwrap();
+    let w = last_warning(&s);
+    assert!(w.contains("`T (7)` is not there any more; skipped"), "{w}");
+    assert!(w.contains("`T (9)` is not there any more; skipped"), "{w}");
+    assert!(!w.contains("is part of"), "{w}");
+
+    // Copies that exist are joined while the missing ones are skipped.
+    let mut s = setup();
+    join(&mut s, json!(["T", "T (2)", "T (9)"])).unwrap();
+    let w = last_warning(&s);
+    assert!(w.contains("`T (9)` is not there any more; skipped"), "{w}");
+
+    // No seed in the list: an unknown body, as before.
+    for tools in [json!(["T (9)"]), json!(["T (2)", "T (7)"])] {
+        let r = join(&mut setup(), tools);
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("unknown body")), "{r:?}");
+    }
+}
+
 /// A triangular prism and a thin slab sharing their bottom plane, the prism's edge in that plane
 /// lying in the slab's end face, the slab's corners rounded nearly to half its width (so its flat
 /// end is narrower than the prism).
@@ -2340,13 +2457,38 @@ fn outer_top_fillet_after_the_inner_round_builds_one_closed_body() {
 /// the side of `inside` with `chain: false`, which gives a fit spline of 97 points (the small arch)
 /// or 193 (the large ones), and closed with two short lines between the ends. `last` is the
 /// offset's last point.
-fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, last: &str) -> [(&'static str, Value); 6] {
+/// An arch closed by its 1 mm offset toward `inside`, as #15701's scripts drew it. The offset is
+/// given as the spline through the nodes that script's Offset made, `divisions` uniform spans of
+/// each piece of the arch at the exact 1 mm normal (16 for the small arch, 97 nodes; 32 for the
+/// large ones, 193): the sections the loft was reported on, whatever node count Offset picks now.
+fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize) -> [(&'static str, Value); 6] {
+    use solidcore_record::Vec2;
+    let mut sketch = solidcraft_sketch::Sketch::new();
+    let points: Vec<usize> =
+        arch.as_array().unwrap().iter().map(|p| sketch.add_point(Vec2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap()), None).unwrap()).collect();
+    let spline = solidcraft_sketch::CurveKind::Spline { pts: points, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let source = sketch.add_curve(spline, None).unwrap();
+    let pieces = sketch.exact_segs(source).unwrap();
+    let inside = Vec2::new(inside[0].as_f64().unwrap(), inside[1].as_f64().unwrap());
+    let normal_point = |seg: &solidcore_record::Seg2, t: f64, d: f64| seg.point_at(t) + seg.derivative(t).normalized().unwrap().perp() * d;
+    // The side `inside` lies on, as Offset's `side` picks it: nearer the offset crown.
+    let crown = &pieces[pieces.len() / 2];
+    let d = if normal_point(crown, 0.0, 1.0).dist(inside) < normal_point(crown, 0.0, -1.0).dist(inside) { 1.0 } else { -1.0 };
+    let mut nodes = vec![normal_point(&pieces[0], 0.0, d)];
+    for piece in &pieces {
+        for i in 1..=divisions {
+            nodes.push(normal_point(piece, i as f64 / divisions as f64, d));
+        }
+    }
+    let nodes: Vec<[f64; 2]> = nodes.iter().map(|p| [p.x, p.y]).collect();
+    let count = arch.as_array().unwrap().len();
+    let (first, last) = (format!("p{}", count + 1), format!("p{}", count + nodes.len()));
     [
         ("sketch.create", json!({"plane": "YZ", "offset": x, "name": name})),
         ("sketch.spline.fit_point", json!({"points": arch})),
-        ("sketch.offset", json!({"curves": ["s1"], "distance": 1, "side": inside, "chain": false})),
-        ("sketch.line", json!({"points": ["p1", "p8"]})),
-        ("sketch.line", json!({"points": ["p7", last]})),
+        ("sketch.spline.fit_point", json!({"points": nodes})),
+        ("sketch.line", json!({"points": ["p1", first]})),
+        ("sketch.line", json!({"points": [format!("p{count}"), last]})),
         ("sketch.finish", json!({})),
     ]
 }
@@ -2364,9 +2506,9 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, last: &str) -> [(
 #[test]
 fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_legs() {
     use solidcore_record::Vec3;
-    let small = offset_arch("Q1", 1.0, json!([[-10, -18], [-9, -12], [-6, -6], [0, -4], [6, -6], [9, -12], [10, -18]]), json!([0, -12]), "p104");
-    let high = offset_arch("Q2", 80.0, json!([[-60, -18], [-58, 0], [-45, 18], [0, 28], [45, 18], [58, 0], [60, -18]]), json!([0, 0]), "p200");
-    let low = offset_arch("Q3", 196.0, json!([[-50, -18], [-49, -8], [-38, 4], [0, 10], [38, 4], [49, -8], [50, -18]]), json!([0, -5]), "p200");
+    let small = offset_arch("Q1", 1.0, json!([[-10, -18], [-9, -12], [-6, -6], [0, -4], [6, -6], [9, -12], [10, -18]]), json!([0, -12]), 16);
+    let high = offset_arch("Q2", 80.0, json!([[-60, -18], [-58, 0], [-45, 18], [0, 28], [45, 18], [58, 0], [60, -18]]), json!([0, 0]), 32);
+    let low = offset_arch("Q3", 196.0, json!([[-50, -18], [-49, -8], [-38, 4], [0, 10], [38, 4], [49, -8], [50, -18]]), json!([0, -5]), 32);
     let trim = [
         ("sketch.create", json!({"plane": "XZ", "name": "RimTrim"})),
         ("sketch.spline.fit_point", json!({"points": [[-5, 15.5], [45, 8], [90, 3], [140, 8], [200, 15.5]]})),

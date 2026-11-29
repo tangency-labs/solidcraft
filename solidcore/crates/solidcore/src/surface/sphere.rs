@@ -87,8 +87,9 @@
 //!   upstream: a failure leaves the default-constructed `SmPoint3d`
 //!   ([`Vec3::UNDEF`], assuming the failing call does not write it).
 //! - **`GlobalSurfaceIntersect`.** The special cases switch on the other surface's
-//!   kind (plane, cone, sphere, surface of revolution); the fallback
-//!   `SmSurface::GlobalSurfaceIntersect` runs on the [`Surface`] holding the sphere
+//!   kind (plane, cone, sphere, surface of revolution); not upstream, a cylinder takes
+//!   the cone's case, as the cylinder's own dispatch does with the sphere second; the
+//!   fallback `SmSurface::GlobalSurfaceIntersect` runs on the [`Surface`] holding the sphere
 //!   ([`Sphere::global_surface_intersect_with`] takes it from the caller;
 //!   [`Sphere::global_surface_intersect`] wraps an unowned copy). `DropPointFast`
 //!   through [`SurfaceKind::Sphere`] runs the inherited body with the sphere's
@@ -98,7 +99,13 @@
 //!   written).
 //! - **Cone intersection.** The cone's iso circle through a point
 //!   (`SmCone::CreateIsoCircleFromPoint`) is [`Cone::create_iso_circle_from_point`];
-//!   the cone is taken without owner (its zone tolerance finds no face).
+//!   the cone is taken without owner (its zone tolerance finds no face). Not upstream:
+//!   where the cone's straight boundary touches the sphere's great circle (one point of
+//!   `smgu_LineCoPlanarCircleIntersect`), its circles are `Tangent`, not `Crossing`, as
+//!   the general intersector types that contact. Also not upstream: on a sphere closed about
+//!   its axis, a whole circle of the cone starts where it crosses the sphere's seam
+//!   (`seam_start_axes`), as the sphere's own iso circles do; upstream starts it
+//!   at the cone's x axis, which left a vertex of its own on a face's rim.
 //! - **Small circles** (WR-79, #396, #2412): `IntersectWithPlane` and
 //!   `IntersectWithSphere` return a touching point only when the intersection circle's
 //!   own radius is within the tolerance. Upstream returns one whenever the gap to
@@ -1089,8 +1096,10 @@ impl Sphere {
                 need_nurb_intersection = more;
                 *out = found;
             }
-            // (an SmCylinder is not SmCone_TYPE: the default branch)
-            SurfaceKind::Cone(c) if c.type_code() == crate::surface::surface::p2::CONE_TYPE => {
+            // (not upstream: a cylinder too. An SmCylinder is not SmCone_TYPE there and
+            // goes to the general intersection, though the cylinder's own dispatch takes
+            // this case, so the order of the two surfaces chose the result.)
+            SurfaceKind::Cone(c) => {
                 need_nurb_intersection = self.intersect_with_cone_into(
                     k,
                     uv_domain,
@@ -1131,7 +1140,6 @@ impl Sphere {
             SurfaceKind::BSpline(_)
             | SurfaceKind::ProceduralBlend(_)
             | SurfaceKind::BallPatch(_)
-            | SurfaceKind::Cone(_)
             | SurfaceKind::Torus(_)
             | SurfaceKind::SurfOfExtrusion(_)
             | SurfaceKind::CurveBounded(_)
@@ -1888,7 +1896,8 @@ impl Sphere {
     /// `other_uv_domain` (`IntersectWithCone`), and whether the general intersector is
     /// needed (when the sphere centre is not on the cone's axis): the circles of the
     /// cone through the points where the cone's straight boundary meets the sphere's
-    /// great circle, trimmed to this sphere. A cone farther than the sphere's reach
+    /// great circle, trimmed to this sphere, `Tangent` where the boundary touches that
+    /// circle and `Crossing` where it crosses it. A cone farther than the sphere's reach
     /// (or enclosing it) gives nothing. The tolerance is `approx_tol_3d`, else
     /// `SM_EFF_ZERO_SQRT`.
     ///
@@ -2036,6 +2045,7 @@ impl Sphere {
             self.radius,
             tol,
         )?;
+        let tangent = line_int.len() == 1;
 
         // for every ConeLine/SphereCircle intersection
         for t in line_int {
@@ -2067,13 +2077,22 @@ impl Sphere {
                     // get Curve's analytic interval
                     let step_ivl = circle.step_interval();
                     let circle_position = circle.position;
+                    let (x_axis, y_axis) = if step_ivl.min() == 0.0 && step_ivl.max() == 360.0 {
+                        self.seam_start_axes(
+                            circle_position.origin(),
+                            circle_position.x_axis(),
+                            circle_position.y_axis(),
+                        )
+                    } else {
+                        (circle_position.x_axis(), circle_position.y_axis())
+                    };
 
                     // trim circle segment to Sphere
                     let trimmed = self.create_trimmed_circle_segments(
                         k,
                         circle_position.origin(),
-                        circle_position.x_axis(),
-                        circle_position.y_axis(),
+                        x_axis,
+                        y_axis,
                         &step_ivl,
                         tol,
                     )?;
@@ -2103,8 +2122,70 @@ impl Sphere {
         // set associated output for each trimmed intersection curve
         Self::associate_outputs(k, out)?;
 
+        // (not upstream) the line touches the great circle where it has one point on it
+        // (`line_coplanar_circle_intersect` merges the two crossings into one there): the
+        // cone touches the sphere along the circle through it, a tangent curve
+        if tangent {
+            for ty in &mut out.curve_types {
+                if *ty == TsectCurveType::Crossing {
+                    *ty = TsectCurveType::Tangent;
+                }
+            }
+        }
+
         // all done
         Ok(false)
+    }
+
+    /// The axes `(x, y)` of the whole circle about `center` with axes `x_axis` and `y_axis`,
+    /// turned in its plane to start where it crosses this sphere's seam, when the sphere is
+    /// closed about its axis and the circle crosses the seam's half plane (not upstream). A
+    /// whole circle is one edge from its start round to it, so a start off the seam left a
+    /// vertex of its own on the face's rim, besides the two where the circle crosses the
+    /// face's seam edge; the sphere's own iso circles start on the seam. Otherwise the axes
+    /// as given.
+    fn seam_start_axes(&self, center: Point3, x_axis: Vec3, y_axis: Vec3) -> (Vec3, Vec3) {
+        let unchanged = (x_axis, y_axis);
+        if !self.is_closed_u() {
+            return unchanged;
+        }
+        // the seam's half plane: the sphere's axis and the direction of its least sweep angle
+        let origin = self.base.position.origin();
+        let z_axis = self.base.position.z_axis();
+        let u_rad = deg2rad(self.base.anal_uv_domain.min().x);
+        let seam = det::cos(u_rad) * self.base.position.x_axis()
+            + det::sin(u_rad) * self.base.position.y_axis();
+        let normal = seam.cross(z_axis);
+        // the circle's points c + r (cos t x + sin t y) on that plane:
+        // a cos t + b sin t = -m / r
+        let radius_sq = self.radius * self.radius - (center - origin).length_squared();
+        if radius_sq <= 0.0 {
+            return unchanged;
+        }
+        let radius = sqrt(radius_sq);
+        let (a, b, m) = (
+            normal.dot(x_axis),
+            normal.dot(y_axis),
+            normal.dot(center - origin),
+        );
+        let reach = det::hypot(a, b) * radius;
+        if reach <= m.abs() {
+            return unchanged;
+        }
+        let phase = det::atan2(b, a);
+        let spread = det::acos(-m / reach);
+        let crossing = [phase - spread, phase + spread].into_iter().find(|&t| {
+            let p = center + radius * (det::cos(t) * x_axis + det::sin(t) * y_axis);
+            seam.dot(p - origin) > 0.0
+        });
+        let Some(t) = crossing else {
+            return unchanged;
+        };
+        let (cos_t, sin_t) = (det::cos(t), det::sin(t));
+        (
+            cos_t * x_axis + sin_t * y_axis,
+            cos_t * y_axis - sin_t * x_axis,
+        )
     }
 
     // ---- recognition ----------------------------------------------------------------

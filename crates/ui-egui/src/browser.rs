@@ -198,6 +198,20 @@ pub(crate) fn reveal_construction(app: &mut SolveApp, id: u64) {
     }
     let (component, sel) = (f.component, solidcraft_engine::browser_find::construction_sel(f));
     let _ = app.run("select.set", json!({ "items": [sel] }));
+    // With the Construction folder hidden ("Hide the Construction folder"), the History lists it:
+    // in the Browser, or in its own panel, as Find in History goes.
+    if folder_hidden_by_preference(app, "construction") {
+        app.tree.reveal_construction = None;
+        if app.preferences.history_in_browser {
+            reveal_in_history(app, id);
+        } else {
+            app.ui.show_timeline = true;
+            crate::timeline_left::reveal_feature(app, id);
+            request_timeline_reveal(app, id);
+            reveal_shared_panel(app, "history");
+        }
+        return;
+    }
     app.ui.show_browser = true;
     reveal_shared_panel(app, "browser");
     app.tree.reveal = None;
@@ -540,9 +554,12 @@ fn find_group(app: &SolveApp, id: u64) -> Option<&solidcraft_engine::doc::Browse
 /// World bodies of a component picked in the tree. The root is the whole design; a nested
 /// component is its own placement, including bodies inside it.
 pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
-    let present: Vec<String> = crate::open_meshing::session_world(&app.session).bodies.iter().map(|b| b.name.clone()).collect();
-    let mut names = if id == 0 {
-        present.clone()
+    let world = crate::open_meshing::session_world(&app.session);
+    // Sets, not lists: the root of a design of thousands of bodies otherwise compared every name
+    // with every other, twice, each time a row asked.
+    let present: std::collections::HashSet<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
+    let names: Vec<String> = if id == 0 {
+        world.bodies.iter().map(|b| b.name.clone()).collect()
     } else {
         let mut names = Vec::new();
         let path = app.session.doc.first_path(id);
@@ -554,14 +571,8 @@ pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
         names.extend(crate::context_menu::component_bodies(app, id));
         names
     };
-    names.retain(|n| present.contains(n) && !app.session.body_removed_later(n));
-    let mut kept = Vec::new();
-    for name in names {
-        if !kept.contains(&name) {
-            kept.push(name);
-        }
-    }
-    kept
+    let mut seen = std::collections::HashSet::new();
+    names.into_iter().filter(|n| present.contains(n.as_str()) && !app.session.body_removed_later(n) && seen.insert(n.clone())).collect()
 }
 
 /// A component row's visibility control acts on the whole Browser multi-selection if the
@@ -569,15 +580,8 @@ pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
 pub(crate) fn selected_component_bodies(app: &SolveApp, clicked: u64) -> Vec<String> {
     let selected = &app.tree.picked_components;
     let ids = if clicked != 0 && selected.contains(&clicked) && selected.len() > 1 { selected.clone() } else { vec![clicked] };
-    let mut bodies = Vec::new();
-    for id in ids {
-        for name in bodies_of_component(app, id) {
-            if !bodies.contains(&name) {
-                bodies.push(name);
-            }
-        }
-    }
-    bodies
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter().flat_map(|id| bodies_of_component(app, id)).filter(|name| seen.insert(name.clone())).collect()
 }
 
 /// A placement row's visibility control also acts on the selected occurrences when the
@@ -1716,13 +1720,21 @@ pub(crate) fn magnifier(app: &mut SolveApp) {
 /// The Browser's view options, as on/off rows of its panel's ⋯ menu: (action id, label id, on).
 /// Each is a saved setting, off by default.
 pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, bool)> {
-    vec![("fold-other-components", "prefs.browser_fold_other_components", app.preferences.browser_fold_other_components)]
+    vec![
+        ("hide-sketches-folder", "prefs.browser_hide_sketches_folder", app.preferences.browser_hide_sketches_folder),
+        ("hide-construction-folder", "prefs.browser_hide_construction_folder", app.preferences.browser_hide_construction_folder),
+        ("history-without-folder", "prefs.browser_history_without_folder", app.preferences.browser_history_without_folder),
+        ("fold-other-components", "prefs.browser_fold_other_components", app.preferences.browser_fold_other_components),
+    ]
 }
 
 /// A row of the Browser panel's header or ⋯ menu: the search's magnifier, or one of
 /// [`menu_toggles`], which turns its setting over.
 pub(crate) fn menu_action(app: &mut SolveApp, action: &str) -> Result<(), String> {
     let setting = match action {
+        "hide-sketches-folder" => "browser_hide_sketches_folder",
+        "hide-construction-folder" => "browser_hide_construction_folder",
+        "history-without-folder" => "browser_history_without_folder",
         "fold-other-components" => "browser_fold_other_components",
         _ => {
             magnifier(app);
@@ -2148,7 +2160,7 @@ fn component_rows_inner(
         acts.menu = Some((p, Target::Component { id }));
     }
     if let Some((d, _, source)) = r.dropped_as::<ItemDrag>() {
-        acts.drop_from(source, DropAction::Component { to: id, folder: d.folder, keys: d.keys.clone() });
+        acts.drop_from(source, DropAction::Component { to: id, folder: d.folder, keys: d.keys.clone(), path: None });
     } else if let Some((d, _, source)) = r.dropped_as::<PlacementDrag>() {
         let occurrence = d.path.last().copied().unwrap_or(0);
         acts.drop_from(source, DropAction::Reparent { occurrence, path: d.path.clone(), parent: id, parent_path: None });
@@ -2372,7 +2384,7 @@ fn occurrence_rows_inner(
         acts.menu = Some((p, Target::Occurrence { path: path.to_vec() }));
     }
     if let Some((d, _, source)) = r.dropped_as::<ItemDrag>() {
-        acts.drop_from(source, DropAction::Component { to: placement.component, folder: d.folder, keys: d.keys.clone() });
+        acts.drop_from(source, DropAction::Component { to: placement.component, folder: d.folder, keys: d.keys.clone(), path: Some(path.to_vec()) });
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
         let dragged = d.path.last().copied().unwrap_or(0);
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
@@ -3386,6 +3398,18 @@ fn folder_static(folder: &str) -> &'static str {
 /// under the component or placement row (Preferences › Interface › Bodies folders, #4217).
 /// `scope` is that row's tree key (`c{id}`, `o:{path}`) and `bodies` how many items the folder
 /// holds. The design's own folder always stays, and so does a hidden one: its eye is the way back.
+/// Whether this folder is left out because "Hide the Sketches folder" or "Hide the Construction
+/// folder" is on: the History lists those items. A search still lists the folder, so an item can be
+/// found by name.
+fn folder_hidden_by_preference(app: &SolveApp, folder: &str) -> bool {
+    let hidden = match folder {
+        "sketches" => app.preferences.browser_hide_sketches_folder,
+        "construction" => app.preferences.browser_hide_construction_folder,
+        _ => false,
+    };
+    hidden && !app.tree.search.on()
+}
+
 fn bodies_folded(app: &SolveApp, comp: u64, scope: &str, bodies: usize) -> bool {
     use crate::prefs::BodiesFolders;
     if comp == 0 || bodies == 0 || app.session.folder_hidden(&format!("{scope}/bodies")) {
@@ -3416,6 +3440,10 @@ fn folder_rows_at(
     }
     // A search lists the folders that hold a match (`folder_level` lists the matches).
     let searching = app.tree.search.on();
+    // A folder hidden by its own eye stays listed, so that eye can show its items again.
+    if folder_hidden_by_preference(app, folder) && !app.session.folder_hidden(&data.key) {
+        return;
+    }
     if app.tree.search.hits().is_some_and(|h| !h.folder(path.unwrap_or(&[]), folder)) {
         return;
     }
@@ -3495,7 +3523,7 @@ fn folder_rows_at(
                         order: order_before(&data.top_order, &d.entries(), None),
                     }
                 } else {
-                    DropAction::Component { to: comp, folder: d.folder, keys: d.keys.clone() }
+                    DropAction::Component { to: comp, folder: d.folder, keys: d.keys.clone(), path: path.map(<[u64]>::to_vec) }
                 },
             );
         }
@@ -4014,11 +4042,13 @@ enum DropAction {
         groups: Vec<u64>,
         order: Vec<BrowserEntry>,
     },
-    /// Into another component (bodies and sketches).
+    /// Into another component (bodies and sketches), dropped on the row of the placement `path`:
+    /// that placement places the bodies, which a component placed more than once needs.
     Component {
         to: u64,
         folder: &'static str,
         keys: Vec<String>,
+        path: Option<Vec<u64>>,
     },
     /// A placement moved into another component (or the design, `parent` 0).
     Reparent {
@@ -4057,9 +4087,15 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
             let order: Vec<Value> = order.iter().map(entry_json).collect();
             let _ = app.run("browser.order", json!({ "component": comp, "folder": folder, "order": order }));
         }
-        DropAction::Component { to, folder, keys } => {
+        DropAction::Component { to, folder, keys, path } => {
             let _ = match folder {
-                "bodies" => app.run("component.move_bodies", json!({ "bodies": keys, "component": to })),
+                "bodies" => {
+                    let mut params = json!({ "bodies": keys, "component": to });
+                    if let Some(path) = path {
+                        params["component_path"] = json!(path);
+                    }
+                    app.run("component.move_bodies", params)
+                }
                 "sketches" => {
                     // Ids, as numbers: a string is a sketch's name first, and a sketch may be named like another one's id.
                     let ids: Vec<u64> = keys.iter().filter_map(|k| k.parse().ok()).collect();
