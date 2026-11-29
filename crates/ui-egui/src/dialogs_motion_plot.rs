@@ -268,7 +268,7 @@ fn collision_rows(
     };
     let token = app.session.design_token();
     let check = study.as_ref().ok().map(|st| (st.clone(), among));
-    let key = key_of(&(&check, &token.document_id, &token.revision));
+    let key = key_of((&check, &token.document_id, &token.revision));
     if a.collisions.as_ref().is_some_and(|(k, _)| *k != key) {
         a.collisions = None;
     }
@@ -452,7 +452,7 @@ fn plot_rows(
         });
         let token = s.design_token();
         let params = study.clone().and_then(|st| plot_params(s, what, &st, &a.duration, inputs).map(|p| (st, p)));
-        let key = key_of(&(&params, &token.document_id, &token.revision));
+        let key = key_of((&params, &token.document_id, &token.revision));
         if a.plot.as_ref().is_none_or(|(k, _)| *k != key) {
             let r = params.and_then(|(st, mut p)| {
                 let mut sc = s.scratch();
