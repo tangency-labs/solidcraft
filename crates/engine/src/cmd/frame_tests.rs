@@ -1088,6 +1088,35 @@ fn a_sketch_and_extrude_on_a_moving_tube_keep_their_faces_when_the_frame_is_resi
     assert!(rel(grown, tubes) < 1e-3, "{grown} vs {tubes}");
 }
 
+/// Edit Feature keeps how a Frame Member names its faces (#23812): one made now keeps `section_face_order` and its
+/// tubes' own names when a setting changes, and one of an older design keeps neither, so its stored names keep their
+/// meaning.
+#[test]
+fn edit_feature_keeps_a_frame_members_face_naming() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": tube(), "corner": "mitre", "name": "Member1"}));
+    let mut older = as_older_design(&s);
+    let marked = |s: &Session| s.doc.find_feature("Member1").unwrap().section_face_order;
+    // Each tube's names after its own line (`F2:l1:face:0`), or the shared kernel names (`F2:face:0`).
+    let own_names = |s: &mut Session| {
+        built(s).1.values().flatten().all(|n| n.strip_prefix("F2:").is_some_and(|r| !r.starts_with("face:") && !r.starts_with("corner_")))
+    };
+    assert!(marked(&s) && own_names(&mut s));
+    assert!(!marked(&older) && !own_names(&mut older));
+    for s in [&mut s, &mut older] {
+        run(s, "timeline.edit", json!({"feature": "Member1", "set": {"corner": "butt"}}));
+        assert_eq!(errors(s), Vec::<(String, String)>::new());
+    }
+    assert!(marked(&s) && own_names(&mut s));
+    assert!(!marked(&older) && !own_names(&mut older));
+    // Saved and opened again, each keeps it.
+    for (s, mark) in [(&s, true), (&older, false)] {
+        let reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        assert_eq!(marked(&reopened), mark);
+    }
+}
+
 /// A frame member given whole to `timeline.add` without `section_face_order` (a replay of a design an older
 /// build made, as in #23812) keeps the kernel's face numbering, which the face names stored with it mean: a sketch
 /// on one of its tubes still finds its face, and the tubes' faces keep their names.
