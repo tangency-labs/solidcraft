@@ -109,7 +109,7 @@ impl Extend<Vec3> for Aabb3 {
 
 /// The display mesh is solidcore-tess's: one type from the kernel's tessellation to the viewport,
 /// with nothing converted on the way. Its geometry here is [`MeshGeom`].
-pub use solidcore_tess::Mesh;
+pub use solidcore_tess::{Mesh, MeshBufferLimits};
 
 /// A triangle with its bounding box, as [`find_close_pair`] takes them.
 pub type BoxedTriangle = ([Vec3; 3], Aabb3);
@@ -784,7 +784,8 @@ impl MeshGeom for Mesh {
     }
 
     fn raycast(&self, o: Vec3, dir: Vec3) -> Option<(f64, usize)> {
-        self.pick_ray(o, dir, solidcore_tess::RaycastStart::SkipSelfHit)?.nearest()
+        let frame = RayFrame::new(o, dir)?;
+        frame.nearest(self.triangle_indices().iter().map(|t| self.tri(t)))
     }
 
     fn inside_index(&self) -> InsideIndex<'_> {
@@ -863,6 +864,8 @@ fn smooth_seam(mesh: &Mesh, i: usize, cos: f64) -> bool {
     sample.iter().all(|&q| matches!((normal_near(*a, q), normal_near(*b, q)), (Some(na), Some(nb)) if na.dot(nb) > cos))
 }
 
+pub(crate) use solidcraft_kernel_services::forms_view_queries::RayFrame;
+
 /// Point-in-mesh queries in bulk: for each of `Mesh::contains`'s three ray directions, the
 /// triangles binned on a grid in the plane square to it, so a ray tests only the triangles
 /// whose shadow covers its cell. Answers exactly as `Mesh::contains` does.
@@ -918,6 +921,9 @@ impl InsideIndex<'_> {
 /// opposite signs; a ray exactly on the edge's line is put on one side by the edge's endpoints
 /// in lexicographic order, the same for both. A triangle the ray runs along is not crossed.
 fn ray_crosses(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
+    if !ray_meets_triangle_bounds(a, b, c, o, dir) {
+        return false;
+    }
     let side = |p: Vec3, q: Vec3| {
         let v = dir.dot((p - o).cross(q - o));
         if v != 0.0 { v > 0.0 } else { (p.x, p.y, p.z) < (q.x, q.y, q.z) }
@@ -929,4 +935,15 @@ fn ray_crosses(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
     }
     let s = side(a, b);
     side(b, c) == s && side(c, a) == s && (a - o).dot(normal) / along > 0.0
+}
+
+/// Certify a possible crossing before using signed volumes. Subtracting a distant ray origin
+/// can hide almost-point triangles' edge differences: cancellation then gives three agreeing
+/// side signs for a ray nowhere near the triangle. Intersect the triangle's three coordinate
+/// slabs, rounding each subtraction and division outwards, so this guard excludes only rays
+/// that cannot reach its box. No triangle-size tolerance discards genuine small triangles;
+/// the half-open edge ownership above still decides shared-edge and shared-vertex crossings.
+fn ray_meets_triangle_bounds(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> bool {
+    let coordinates = |p: Vec3| [p.x, p.y, p.z];
+    solidcraft_kernel_services::ray_tensor::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
 }

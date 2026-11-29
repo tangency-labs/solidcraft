@@ -17,6 +17,7 @@
 //! | [`OffsetFailure::ExactCurveUncut`]     | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::FaceCloses`]          | `SM_ERR` (#19904, solidcore-native)       |
 //! | [`OffsetFailure::FaceMoveEmpty`]       | `SM_ERR_INVALID_INPUT` (the face move's)  |
+//! | [`OffsetFailure::FaceMoveSurfacesUnmatched`] | `SM_ERR_INVALID_INPUT` (the face move's) |
 //! | [`OffsetFailure::FacesApart`]          | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::FacesMoveRefused`], [`OffsetFailure::BlendSectionNotFound`], [`OffsetFailure::MoveCollapses`] | `SM_ERR` (the face move's) |
 //! | [`OffsetFailure::Failed`]              | `SM_ERR`                                  |
@@ -28,6 +29,7 @@
 //! | [`OffsetFailure::LoopGapUncertified`]  | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::LoopsCross`]          | `SM_ERR_BAD_INTERSECTIONS` (WR-345)       |
 //! | [`OffsetFailure::LooseTangentEdge`]    | `SM_ERR` (WR-530, solidcore-native)       |
+//! | [`OffsetFailure::ExtendedCurveOffDomain`] | `SM_ERR` (#21743, solidcore-native)    |
 //! | [`OffsetFailure::Missing`]             | `SM_ERR_NULL_POINTER`                     |
 //! | [`OffsetFailure::PastSide`]            | `SM_ERR` (#18564, solidcore-native)       |
 //! | [`OffsetFailure::PeriodicBranchAmbiguous`] | `SM_ERR` (solidcore-native)            |
@@ -240,6 +242,17 @@ pub enum OffsetFailure {
     /// `TrimExtendedEdge` looks for a cut: no trim interval, so the edge is not extended or
     /// mated.
     ExtendedEdgeUntrimmed,
+    /// The UV trim curve `ExtendTrimEdges` extends along an offset edge has the middle of
+    /// its own interval outside the domain of the offset face's extended surface, `outside`
+    /// from it: the curve is in another surface's parameters, so no piece of it lies on the
+    /// extended surface and the edge cannot be extended along it (a lift there would run
+    /// along the domain's boundary, where the surface clamps, not over the curve; #21743).
+    ExtendedCurveOffDomain {
+        /// The edge, of the operation's input, where the handle names one.
+        edge: Option<EdgeId>,
+        /// How far the curve's midpoint lies outside the extended domain, in parameters.
+        outside: f64,
+    },
     /// The offset surface of `face`, offset by `distance`, collapses (onto its spine or past
     /// it: a round offset by its radius or more) in an extended offset, which builds every
     /// face it offsets (only an inset that extends convex edges leaves such a face out and
@@ -297,6 +310,14 @@ pub enum OffsetFailure {
         faces: usize,
         /// The distance it was given.
         distance: f64,
+    },
+    /// A move of faces onto new surfaces was given no face, or not one surface for each
+    /// face.
+    FaceMoveSurfacesUnmatched {
+        /// How many faces it was given.
+        faces: usize,
+        /// How many surfaces it was given.
+        surfaces: usize,
     },
     /// In a local operation, the new surfaces of `face` and of its neighbour across an
     /// edge meet nowhere near the edge, so no extension of either makes them meet there
@@ -676,6 +697,11 @@ pub enum OffsetFailure {
     /// material exactly twice the distance away (a square boss inset by half its width):
     /// the material between them has no offset left, a change of topology the offset does not
     /// make. `largest` is half the narrowest such width: the largest wall that fits (#18239).
+    /// Also an unmerged inset where the two insets have crossed, the material between the
+    /// faces thinner than twice the distance (a floor under a blind hole: the inset has a
+    /// through-hole there, which the unmerged offset, keeping the input's topology, does not
+    /// build); `largest` is then half that thickness, the largest wall at which they do not
+    /// cross (#21674).
     WallsMeetAcross {
         /// A face of the narrowest such pair.
         face: FaceId,
@@ -838,6 +864,7 @@ impl OffsetFailure {
                 .map(EntityRef::Edge)
                 .or_else(|| face.map(EntityRef::Face)),
             Self::LooseTangentEdge { edge, .. }
+            | Self::ExtendedCurveOffDomain { edge, .. }
             | Self::EdgeHasNoCurve { edge }
             | Self::CurveKindUnsupported { edge, .. }
             | Self::EdgeuseHasNoUvTrim { edge } => edge.map(EntityRef::Edge),
@@ -860,6 +887,7 @@ impl OffsetFailure {
             Self::FacesMoveRefused { .. }
             | Self::FollowedBlendIncomplete
             | Self::FaceMoveEmpty { .. }
+            | Self::FaceMoveSurfacesUnmatched { .. }
             | Self::VertexNotGiven
             | Self::EdgeuseNotGiven
             | Self::VertexCurveNotArc
@@ -963,6 +991,7 @@ impl OffsetFailure {
                 | Self::FaceHasNoOuterFaceuse { .. }
                 | Self::MoveCollapses { .. }
                 | Self::FaceMoveEmpty { .. }
+                | Self::FaceMoveSurfacesUnmatched { .. }
                 | Self::VertexNotGiven
                 | Self::EdgeuseNotGiven
                 | Self::CurveKindUnsupported { .. }
@@ -1020,6 +1049,7 @@ impl OffsetFailure {
             | Self::FaceHasNoOuterFaceuse { .. }
             | Self::FaceHasNoSurface { .. }
             | Self::FaceMoveEmpty { .. }
+            | Self::FaceMoveSurfacesUnmatched { .. }
             | Self::FacesApart { .. }
             | Self::FacesMoveRefused { .. }
             | Self::FaceuseHasNoFace { .. }
@@ -1037,6 +1067,7 @@ impl OffsetFailure {
             | Self::LoopGapUncertified { .. }
             | Self::LoopsCross { .. }
             | Self::LooseTangentEdge { .. }
+            | Self::ExtendedCurveOffDomain { .. }
             | Self::MoveCollapses { .. }
             | Self::NotCertified { .. }
             | Self::OffsetBaseKindUnsupported { .. }
@@ -1115,6 +1146,7 @@ impl OffsetFailure {
             | Self::FaceHasNoOuterFaceuse { .. }
             | Self::FaceHasNoSurface { .. }
             | Self::FaceMoveEmpty { .. }
+            | Self::FaceMoveSurfacesUnmatched { .. }
             | Self::FacesApart { .. }
             | Self::FacesMoveRefused { .. }
             | Self::FaceuseHasNoFace { .. }
@@ -1132,6 +1164,7 @@ impl OffsetFailure {
             | Self::LoopGapUncertified { .. }
             | Self::LoopsCross { .. }
             | Self::LooseTangentEdge { .. }
+            | Self::ExtendedCurveOffDomain { .. }
             | Self::Missing(_)
             | Self::MoveCollapses { .. }
             | Self::NotCertified { .. }
@@ -1223,6 +1256,7 @@ impl OffsetFailure {
             | Self::LoopGapPassLimit { .. }
             | Self::LoopGapUncertified { .. }
             | Self::LooseTangentEdge { .. }
+            | Self::ExtendedCurveOffDomain { .. }
             | Self::MoveCollapses { .. }
             | Self::NotCertified { .. }
             | Self::OffsetBaseKindUnsupported { .. }
@@ -1253,6 +1287,7 @@ impl OffsetFailure {
             }
             Self::EdgeVanishes { .. } => SM_ERR_OFFSET_EDGE_VANISHES,
             Self::FaceMoveEmpty { .. }
+            | Self::FaceMoveSurfacesUnmatched { .. }
             | Self::InvalidValue(_)
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellLeavesNoCavity { .. }
@@ -1283,6 +1318,7 @@ impl OffsetFailure {
             | Self::LaminaEdgeOtherSide
             | Self::LoopGapUncertified { .. }
             | Self::LooseTangentEdge { .. }
+            | Self::ExtendedCurveOffDomain { .. }
             | Self::OffsetBaseKindUnsupported { .. }
             | Self::PastSide { .. }
             | Self::PeriodicBranchAmbiguous
@@ -1323,6 +1359,7 @@ impl OffsetFailure {
             | Self::FaceHasNoOuterFaceuse { .. }
             | Self::FaceHasNoSurface { .. }
             | Self::FaceMoveEmpty { .. }
+            | Self::FaceMoveSurfacesUnmatched { .. }
             | Self::FaceuseHasNoFace { .. }
             | Self::FaceuseHasNoMate { .. }
             | Self::FaceuseHasNoShell { .. }
@@ -1655,6 +1692,13 @@ impl core::fmt::Display for OffsetFailure {
                 "more than one surface-surface intersection branch claims the same periodic \
                  boundary event, so the branch through that event is ambiguous",
             ),
+            Self::ExtendedCurveOffDomain { edge, outside } => write!(
+                f,
+                "the UV curve extended along the offset of {} has its midpoint {outside:e} \
+                 outside the extended surface's domain: it is not in that surface's parameters, \
+                 so the edge is not extended",
+                edge.map_or_else(|| "an edge".to_owned(), |e| format!("edge {}", e.index()))
+            ),
             Self::LooseTangentEdge {
                 edge,
                 max_drop_to_surf,
@@ -1741,6 +1785,11 @@ impl core::fmt::Display for OffsetFailure {
                 f,
                 "invalid input: a face move needs a face and a nonzero distance ({faces} faces, \
                  distance {distance})"
+            ),
+            Self::FaceMoveSurfacesUnmatched { faces, surfaces } => write!(
+                f,
+                "invalid input: faces moved onto surfaces need a face and one surface each \r
+                 ({faces} faces, {surfaces} surfaces)"
             ),
             Self::VertexNotGiven => f.write_str("invalid input: the vertex offset was given no vertex"),
             Self::EdgeuseNotGiven => f.write_str(
@@ -2265,6 +2314,16 @@ mod tests {
             ),
             (
                 O::ExactCurveUncut,
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::ExtendedCurveOffDomain {
+                    edge: None,
+                    outside: 12.5,
+                },
                 ErrorKind::Unsupported,
                 false,
                 false,
@@ -2806,6 +2865,7 @@ mod tests {
                 O::FaceHasNoOuterFaceuse { .. } => "FaceHasNoOuterFaceuse",
                 O::FaceHasNoSurface { .. } => "FaceHasNoSurface",
                 O::FaceMoveEmpty { .. } => "FaceMoveEmpty",
+                O::FaceMoveSurfacesUnmatched { .. } => "FaceMoveSurfacesUnmatched",
                 O::FacesApart { .. } => "FacesApart",
                 O::FacesMoveRefused { .. } => "FacesMoveRefused",
                 O::FaceuseHasNoFace { .. } => "FaceuseHasNoFace",
@@ -2826,6 +2886,7 @@ mod tests {
                 O::LoopGapUncertified { .. } => "LoopGapUncertified",
                 O::LoopsCross { .. } => "LoopsCross",
                 O::LooseTangentEdge { .. } => "LooseTangentEdge",
+                O::ExtendedCurveOffDomain { .. } => "ExtendedCurveOffDomain",
                 O::Missing(_) => "Missing",
                 O::MoveCollapses { .. } => "MoveCollapses",
                 O::NotCertified { .. } => "NotCertified",
@@ -3105,6 +3166,19 @@ mod tests {
             assert_eq!(e.entity(), entity, "{cause:?}");
             assert!(!e.is_defect(), "{cause:?}");
         }
+        // a solidcore-native refusal (#21743) replaced no status: it is not an upstream
+        // status, but reports `SM_ERR` to the comparison and names its edge
+        let cause = OffsetFailure::ExtendedCurveOffDomain {
+            edge: Some(edge),
+            outside: 12.5,
+        };
+        assert!(!cause.replaces_upstream_status(), "{cause:?}");
+        assert!(!cause.is_phrase() && !cause.is_defect(), "{cause:?}");
+        let e = SolidError::offset("offset::op", cause);
+        assert_eq!(e.upstream_status(), None, "{cause:?}");
+        assert_eq!(e.sm_status(), Some(SM_ERR), "{cause:?}");
+        assert_eq!(e.entity(), Some(EntityRef::Edge(edge)), "{cause:?}");
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{cause:?}");
         // a site that kept another status keeps it through `with_status`
         let e = Failure::new("offset::op", OffsetFailure::FaceHasNoOuterFaceuse { face })
             .with_status(SM_ERR_INVALID_INPUT)
