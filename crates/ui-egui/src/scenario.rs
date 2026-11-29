@@ -201,6 +201,11 @@ impl Harness {
             was_unfocused: false,
             cam_mark: None,
         };
+        // In this crate's tests a plugin call's time limit reads a stopped clock, also on the worker
+        // that runs a listener: a busy machine must not stop a test's plugin. Fuel and memory still
+        // do. No test here is about the time limit; the engine's and the runtime's tests are.
+        #[cfg(test)]
+        h.app.session.plugin_state.set_time_limit_clock_stopped(true);
         WIDTHS.with(|m| m.borrow_mut().clear());
         h.install();
         h.ctx.enable_accesskit();
@@ -426,6 +431,7 @@ impl Harness {
         let out = match handle(&mut self.app, &self.ctx, &req) {
             Outcome::Done(v) => v,
             Outcome::Screenshot { .. } => json!({"ok": true, "result": null}),
+            Outcome::Deferred => json!({"ok": false, "error": "deferred request requires call_queued"}),
         };
         self.settle();
         out

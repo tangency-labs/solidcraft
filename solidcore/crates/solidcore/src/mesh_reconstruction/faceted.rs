@@ -76,10 +76,13 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> Result<Brep> {
                     if groups.get(u).copied().flatten().is_some() {
                         continue;
                     }
-                    let coplanar = triangle(mesh, u)?.iter().all(|&v| {
-                        point(mesh, v).is_ok_and(|p| (n.dot(p) - distance).abs() <= COPLANAR)
-                    });
-                    if coplanar {
+                    let [p, q, r] = triangle(mesh, u)?;
+                    let (p, q, r) = (point(mesh, p)?, point(mesh, q)?, point(mesh, r)?);
+                    let coplanar = [p, q, r]
+                        .iter()
+                        .all(|v| (n.dot(*v) - distance).abs() <= COPLANAR);
+                    // A coplanar neighbour facing the other way is the far side of a fold.
+                    if coplanar && (q - p).cross(r - p).dot(n) > 0. {
                         *groups
                             .get_mut(u)
                             .ok_or_else(|| invalid("missing facet group"))? = Some(group);

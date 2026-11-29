@@ -29,8 +29,15 @@ struct App {
     interactive: bool,
     forms: Vec<(String, Value)>,
     messages: Vec<(craft_plugin::LogLevel, String)>,
+    /// Run the call's time limit on the wall clock, as the app does. Off: the clock stands still,
+    /// so how busy the machine is cannot change a test's result; fuel, memory and call counts
+    /// still stop a plugin. Only the tests of the time limit itself turn it on.
+    real_clock: bool,
 }
 impl PluginHost for App {
+    fn time_limit_clock_stopped(&self) -> bool {
+        !self.real_clock
+    }
     fn open_form(&mut self, entry: &str, params: &Value) -> Result<()> {
         if !self.interactive {
             return Err(HostError::InteractiveRequired { entry: entry.into() });
@@ -897,12 +904,34 @@ fn guest_deadline_stops_a_loop_without_host_calls() {
     let limits = &mut request.runtime.as_mut().unwrap().limits;
     limits.fuel = u64::MAX;
     limits.deadline_ms = 1;
-    let mut app = App::default();
+    let mut app = App { real_clock: true, ..Default::default() };
     assert_eq!(
         run(&mut app, &request, &component("(loop br 0)"), "make", &json!({})).unwrap_err(),
         HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 }
     );
     assert_eq!((app.commits, app.rollbacks), (0, 1));
+}
+
+/// The time limit is the wall clock the guest holds the thread for, so a machine that gives the
+/// guest too little of a processor can stop a plugin that did little work. A test that is not
+/// about the time limit stops the clock and passes however busy the machine is.
+#[test]
+fn a_stopped_clock_gives_the_time_limit_no_say_but_a_running_one_stops_the_same_plugin() {
+    let mut request = manifest();
+    let limits = &mut request.runtime.as_mut().unwrap().limits;
+    limits.fuel = 1 << 40;
+    limits.deadline_ms = 1;
+    // 20 million counted steps are far more than 1 ms of guest time at either compiler tier.
+    let busy = component(
+        "call $box (loop $w i32.const 4004 i32.const 4004 i32.load i32.const 1 i32.add i32.store \
+         i32.const 4004 i32.load i32.const 20000000 i32.lt_u br_if $w)",
+    );
+    let mut app = App::default();
+    run(&mut app, &request, &busy, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits, app.rollbacks), (1, 1, 0));
+    let mut app = App { real_clock: true, ..Default::default() };
+    assert_eq!(run(&mut app, &request, &busy, "make", &json!({})).unwrap_err(), HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
+    assert_eq!((app.value, app.commits, app.rollbacks), (0, 0, 1));
 }
 
 #[test]
@@ -1222,6 +1251,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         max_calls: Limits::default().host_calls,
         log_bytes: 0,
         deadline: GuestDeadline::new(5000),
+        stopped_at: None,
         import: None,
         panels: None,
     }
@@ -1931,6 +1961,11 @@ fn import_with(component: &[u8], manifest: &Manifest, path: PathBuf, input_folde
     let request = crate::ImportRequest { path, input_folder };
     crate::run_import(App::default(), manifest, component, "convert", &json!({}), &request).1
 }
+/// [`import`] with the time limit on the wall clock, for the tests of the time limit itself.
+fn import_on_the_wall_clock(manifest: &Manifest, path: PathBuf, input_folder: bool) -> Result<crate::Imported> {
+    let request = crate::ImportRequest { path, input_folder };
+    crate::run_import(App { real_clock: true, ..Default::default() }, manifest, &importer_component(), "convert", &json!({}), &request).1
+}
 fn import_folder(files: &[(&str, &[u8])]) -> PathBuf {
     let root = std::env::temp_dir().join(format!("craft-plugin-import-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&root).unwrap();
@@ -2139,7 +2174,10 @@ fn an_importer_trap_or_runaway_loop_fails_that_one_call_and_the_next_call_works(
     let mut slow = importer_manifest(false);
     let limits = &mut slow.runtime.as_mut().unwrap().limits;
     (limits.fuel, limits.deadline_ms) = (1 << 40, 50);
-    assert_eq!(import(&slow, root.join("loop.smp"), false).unwrap_err(), HostError::Exhausted { limit: "deadline_ms".into(), allowed: 50 });
+    assert_eq!(
+        import_on_the_wall_clock(&slow, root.join("loop.smp"), false).unwrap_err(),
+        HostError::Exhausted { limit: "deadline_ms".into(), allowed: 50 }
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 /// Runs `check` with every compile on this thread made by `tier`'s compiler, bypassing the cache.
@@ -2173,7 +2211,7 @@ fn fuel_memory_the_deadline_and_cancel_stop_plugins_under_both_compilers() {
             let mut slow = importer_manifest(false);
             let limits = &mut slow.runtime.as_mut().unwrap().limits;
             (limits.fuel, limits.deadline_ms) = (1 << 40, 50);
-            let deadline = import(&slow, root.join("loop.smp"), false).unwrap_err();
+            let deadline = import_on_the_wall_clock(&slow, root.join("loop.smp"), false).unwrap_err();
             assert_eq!(deadline, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 50 }, "{tier:?}");
             std::fs::remove_dir_all(root).unwrap();
             let mut cancelled = App { cancelled: true, ..Default::default() };
@@ -2764,7 +2802,7 @@ fn a_long_job_runs_under_the_job_deadline_instead_of_the_command_limits() {
         "(loop $more call $box i32.const 4000 i32.const 4000 i32.load i32.const 1 i32.add i32.store \
          i32.const 4000 i32.load i32.const 300 i32.lt_u br_if $more)",
     );
-    let mut app = App::default();
+    let mut app = App { real_clock: true, ..Default::default() };
     assert_eq!(run(&mut app, &job(false), &many, "make", &json!({})).unwrap_err(), HostError::Exhausted { limit: "host_calls".into(), allowed: 256 });
     assert_eq!(app.value, 0, "the command's calls are rolled back");
     run(&mut app, &job(true), &many, "make", &json!({})).unwrap();

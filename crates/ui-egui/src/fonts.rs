@@ -347,6 +347,18 @@ pub fn is_chinese_font_name(file_name: &str) -> bool {
     CHINESE_FONT_KEYWORDS.iter().any(|k| name.contains(k))
 }
 
+/// Whether a font file name looks like an Arabic fallback face.
+pub fn is_arabic_font_name(file_name: &str) -> bool {
+    let name = file_name.to_ascii_lowercase();
+    ["arabic", "naskh", "kufi", "kacst", "amiri", "scheherazade"].iter().any(|k| name.contains(k))
+}
+
+/// Whether a font file name looks like a Hebrew fallback face.
+pub fn is_hebrew_font_name(file_name: &str) -> bool {
+    let name = file_name.to_ascii_lowercase();
+    ["hebrew", "frank", "david", "miriam", "heebo", "rubik", "assistant"].iter().any(|k| name.contains(k))
+}
+
 /// Whether the first face in `bytes` draws `c`: some candidates (an older Arial, a trimmed
 /// DejaVu) may lack the script they are listed for.
 #[cfg(not(target_arch = "wasm32"))]
@@ -525,8 +537,7 @@ fn system_fallbacks() -> &'static SystemFonts {
         let hangul = first_candidate(fallback::HANGUL);
         let lao = lao_font();
         let thai = first_candidate(fallback::THAI);
-        let hebrew =
-            fallback::candidate_files(fallback::HEBREW).find_map(|path| try_read_font(std::path::Path::new(path)).filter(|bytes| covers(bytes, 'א')));
+        let hebrew = hebrew_font();
         let arabic = arabic_font();
         let georgian = fallback::candidate_files(fallback::GEORGIAN)
             .find_map(|path| try_read_font(std::path::Path::new(path)).filter(|bytes| covers(bytes, 'ა')));
@@ -644,7 +655,7 @@ fn find_system_chinese_font() -> Option<Vec<u8>> {
     if let Some(bytes) = first_candidate(fallback::SIMPLIFIED_CHINESE) {
         return Some(bytes);
     }
-    find_chinese_font_in(&chinese_font_dirs())
+    find_chinese_font_in(&system_font_dirs())
 }
 
 /// A character only fonts covering simplified Chinese draw: 设 (as in 设置, "settings"), boxed in
@@ -658,11 +669,10 @@ fn draws_simplified_chinese(bytes: &[u8]) -> bool {
     ttf_parser::Face::parse(bytes, 0).is_ok_and(|face| face.glyph_index(SIMPLIFIED_CHINESE_PROBE).is_some())
 }
 
-/// The system and per-user font folders searched for a Chinese font when no candidate path has
-/// one, on every desktop system (#3376: Linux and Windows searched only the fixed paths, so a
-/// Japanese CJK font drew the Chinese UI alone and its simplified characters showed as boxes).
+/// The system and per-user font folders searched when no candidate path has a script fallback,
+/// on every desktop system (#3376, #12670: covers distro layouts like openSUSE, Flatpak, and per-user installs).
 #[cfg(not(target_arch = "wasm32"))]
-fn chinese_font_dirs() -> Vec<std::path::PathBuf> {
+fn system_font_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -705,14 +715,54 @@ fn find_chinese_font_in(dirs: &[std::path::PathBuf]) -> Option<Vec<u8>> {
     dirs.iter().find_map(|dir| scan_dir_for_font_where(dir, 3, is_chinese_font_name, draws_simplified_chinese))
 }
 
-/// The first Arabic font in `CRAFT_FONTS_DIR` (`NotoSansArabic-Regular.ttf`) or the candidate
-/// paths that draws Arabic.
+/// The first font in `dirs` (searched three folders deep) with an Arabic font's name that draws Arabic.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_arabic_font_in(dirs: &[std::path::PathBuf]) -> Option<Vec<u8>> {
+    dirs.iter().find_map(|dir| scan_dir_for_font_where(dir, 3, is_arabic_font_name, draws_arabic))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn draws_arabic(bytes: &[u8]) -> bool {
+    covers(bytes, 'ب')
+}
+
+/// The first Arabic font in `CRAFT_FONTS_DIR`, `SOLIDCRAFT_FONT_DIRS`, the fixed candidate paths,
+/// or a scan of [`system_font_dirs`] that draws Arabic (#12670).
 #[cfg(not(target_arch = "wasm32"))]
 fn arabic_font() -> Option<Vec<u8>> {
-    let pack = std::env::var("CRAFT_FONTS_DIR").ok().map(|dir| std::path::PathBuf::from(dir).join("NotoSansArabic-Regular.ttf"));
-    pack.into_iter()
-        .chain(fallback::candidate_files(fallback::ARABIC).map(std::path::PathBuf::from))
-        .find_map(|path| try_read_font(&path).filter(|bytes| covers(bytes, 'ب')))
+    let pack = std::env::var_os("CRAFT_FONTS_DIR").into_iter().flat_map(|dir| {
+        let base = std::path::PathBuf::from(dir);
+        [base.join("NotoSansArabic-Regular.ttf"), base.join("NotoSansArabic[wdth,wght].ttf")]
+    });
+    pack.chain(fallback::candidate_files(fallback::ARABIC).map(std::path::PathBuf::from))
+        .find_map(|path| try_read_font(&path).filter(|bytes| draws_arabic(bytes)))
+        .or_else(|| find_arabic_font_in(&solidcraft_engine::sketch::font_override_dirs()))
+        .or_else(|| find_arabic_font_in(&system_font_dirs()))
+}
+
+/// The first font in `dirs` (searched three folders deep) with a Hebrew font's name that draws Hebrew.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_hebrew_font_in(dirs: &[std::path::PathBuf]) -> Option<Vec<u8>> {
+    dirs.iter().find_map(|dir| scan_dir_for_font_where(dir, 3, is_hebrew_font_name, draws_hebrew))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn draws_hebrew(bytes: &[u8]) -> bool {
+    covers(bytes, 'א')
+}
+
+/// The first Hebrew font in `CRAFT_FONTS_DIR`, `SOLIDCRAFT_FONT_DIRS`, the fixed candidate paths,
+/// or a scan of [`system_font_dirs`] that draws Hebrew (#12670).
+#[cfg(not(target_arch = "wasm32"))]
+fn hebrew_font() -> Option<Vec<u8>> {
+    let pack = std::env::var_os("CRAFT_FONTS_DIR").into_iter().flat_map(|dir| {
+        let base = std::path::PathBuf::from(dir);
+        [base.join("NotoSansHebrew-Regular.ttf"), base.join("NotoSansHebrew[wdth,wght].ttf")]
+    });
+    pack.chain(fallback::candidate_files(fallback::HEBREW).map(std::path::PathBuf::from))
+        .find_map(|path| try_read_font(&path).filter(|bytes| draws_hebrew(bytes)))
+        .or_else(|| find_hebrew_font_in(&solidcraft_engine::sketch::font_override_dirs()))
+        .or_else(|| find_hebrew_font_in(&system_font_dirs()))
 }
 
 /// The first Lao font in `CRAFT_FONTS_DIR`, Windows per-user fonts, or the candidate
@@ -808,7 +858,7 @@ mod tests {
     #[test]
     fn chinese_font_folders_include_flatpak_host_fonts() {
         for dir in ["/run/host/fonts", "/run/host/user-fonts"] {
-            assert!(chinese_font_dirs().contains(&std::path::PathBuf::from(dir)), "missing {dir}");
+            assert!(system_font_dirs().contains(&std::path::PathBuf::from(dir)), "missing {dir}");
         }
     }
 
@@ -1426,6 +1476,32 @@ mod tests {
         // …but it doesn't draw simplified Chinese, so it isn't taken as the Chinese fallback.
         assert_eq!(find_chinese_font_in(std::slice::from_ref(&folder.0)), None);
         assert_eq!(find_chinese_font_in(&[folder.0.join("missing")]), None);
+    }
+
+    #[test]
+    fn arabic_and_hebrew_folder_scans_check_names_and_glyph_coverage() {
+        for name in ["NotoSansArabic-Regular.ttf", "NotoNaskhArabic-Regular.ttf", "KacstOne.ttf"] {
+            assert!(is_arabic_font_name(name), "{name} should match Arabic keywords");
+        }
+        assert!(!is_arabic_font_name("DejaVuSans.ttf"));
+        for name in ["NotoSansHebrew-Regular.ttf", "NotoSansHebrew[wdth,wght].ttf", "FrankRuhlLibre.ttf"] {
+            assert!(is_hebrew_font_name(name), "{name} should match Hebrew keywords");
+        }
+        assert!(!is_hebrew_font_name("BIZUDPGothic-Regular.ttf"));
+
+        // Non-covering font bytes under an Arabic/Hebrew filename must be rejected even when found.
+        let folder = FontFolder::new("bidi-scan");
+        let truetype = folder.0.join("truetype").join("noto");
+        std::fs::create_dir_all(&truetype).unwrap();
+        let non_bidi = japanese_font_bytes();
+        std::fs::write(truetype.join("NotoSansArabic-Regular.ttf"), &non_bidi).unwrap();
+        std::fs::write(truetype.join("NotoSansHebrew-Regular.ttf"), &non_bidi).unwrap();
+        assert_eq!(scan_dir_for_font_where(&folder.0, 3, is_arabic_font_name, |_| true), Some(non_bidi.clone()));
+        assert_eq!(find_arabic_font_in(std::slice::from_ref(&folder.0)), None);
+        assert_eq!(scan_dir_for_font_where(&folder.0, 3, is_hebrew_font_name, |_| true), Some(non_bidi));
+        assert_eq!(find_hebrew_font_in(std::slice::from_ref(&folder.0)), None);
+        assert_eq!(find_arabic_font_in(&[folder.0.join("missing")]), None);
+        assert_eq!(find_hebrew_font_in(&[folder.0.join("missing")]), None);
     }
 
     #[test]

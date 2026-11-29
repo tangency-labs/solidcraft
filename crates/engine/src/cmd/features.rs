@@ -2051,6 +2051,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         through_all,
         second_follows_first: false,
         through_all_to_corner: through_all,
+        through_all_by_direction: false,
         taper,
         taper2,
         corner,
@@ -2062,6 +2063,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to2: to2.and_then(vec3).map(FacePick),
         to_offset2,
         from_level: false,
+        from_curved_level: false,
         picked_placements: Vec::new(),
         one_sided_direction: None,
         to_ref,
@@ -3249,7 +3251,7 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // Where the one tool goes against the target (#23542).
-    let placement = super::joints::constraint::combine_placement(s, p, tools.len(), cmd)?;
+    let placement = super::joints::constraint::combine_placement(s, p, &target, &tools, cmd)?;
     let mut out = add_feature(
         s,
         p,

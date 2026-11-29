@@ -344,14 +344,22 @@ pub fn toggle_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
 fn toggle_pressed(ctx: &egui::Context, keys: &[String]) -> bool {
     let typing = ctx.egui_wants_keyboard_input();
     ctx.input_mut(|input| {
+        // One per key event, in order: AltGr held on Windows is Ctrl+Alt (#23867).
+        let mut chords = crate::keymap::chord_keys(input).into_iter();
         let mut pressed = false;
         input.events.retain(|event| {
-            if let egui::Event::Key { key, modifiers, pressed: true, repeat, .. } = event {
-                if typing && !modifiers.command && !modifiers.ctrl && !modifiers.alt {
+            if !matches!(event, egui::Event::Key { .. }) {
+                return true;
+            }
+            let Some(chord) = chords.next() else { return true };
+            if chord.pressed {
+                // In a text field AltGr types (AltGr+Q is `@`): judge that by egui's own modifiers.
+                let raw = chord.raw;
+                if typing && !raw.command && !raw.ctrl && !raw.alt {
                     return true;
                 }
-                if keys.contains(&crate::keymap::key_name(*key, *modifiers)) {
-                    pressed |= !repeat;
+                if keys.contains(&crate::keymap::key_name(chord.key, chord.modifiers)) {
+                    pressed |= !chord.repeat;
                     return false;
                 }
             }
@@ -1433,6 +1441,13 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                             };
                             ui.label(RichText::new(count).color(Tokens::get().text_dim).size(Tokens::get().font_small));
                         }
+                        if let Some(usage) = chat.usage.filter(|u| !u.is_empty()) {
+                            let (short, tip) = format_usage(usage);
+                            let readout = ui
+                                .label(RichText::new(short).color(Tokens::get().text_dim).size(Tokens::get().font_small))
+                                .backing_on_hover_text(tip);
+                            solidcraft_ui_registry::publish_rect("agent_chat:usage", readout.rect);
+                        }
                     },
                 );
             });
@@ -1449,6 +1464,50 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
         chat.actions.push(PanelAction::StartPick { at: caret(ui.ctx()) });
     }
     ComposerOutcome { height: composer.inner, send_clicked, stop_clicked, enter, steer, esc }
+}
+
+/// Compact human-readable token count (`850`, `12.4k`, `200k`, `1.2M`).
+#[cfg(not(target_arch = "wasm32"))]
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if n.is_multiple_of(1_000_000) || m >= 100.0 { format!("{m:.0}M") } else { format!("{m:.1}M") }
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        if n.is_multiple_of(1_000) || k >= 100.0 { format!("{k:.0}k") } else { format!("{k:.1}k") }
+    } else {
+        n.to_string()
+    }
+}
+
+/// Compact token/context readout and detailed hover tooltip for the composer footer.
+#[cfg(not(target_arch = "wasm32"))]
+fn format_usage(usage: backend::Usage) -> (String, String) {
+    let short = match (usage.input_tokens, usage.output_tokens, usage.context_window) {
+        (Some(inp), Some(out), Some(win)) if win > 0 => {
+            format!("{} / {} ({} out)", format_tokens(inp), format_tokens(win), format_tokens(out))
+        }
+        (Some(inp), None, Some(win)) if win > 0 => {
+            let pct = (inp.saturating_mul(100) / win).min(100);
+            format!("{} / {} ({pct}%)", format_tokens(inp), format_tokens(win))
+        }
+        (Some(inp), Some(out), _) => format!("{} in · {} out", format_tokens(inp), format_tokens(out)),
+        (Some(inp), None, _) => format!("{} in", format_tokens(inp)),
+        (None, Some(out), _) => format!("{} out", format_tokens(out)),
+        (None, None, Some(win)) => format!("{} ctx", format_tokens(win)),
+        (None, None, None) => String::new(),
+    };
+    let mut lines = Vec::new();
+    if let Some(inp) = usage.input_tokens {
+        lines.push(format!("Input tokens: {inp}"));
+    }
+    if let Some(out) = usage.output_tokens {
+        lines.push(format!("Output tokens: {out}"));
+    }
+    if let Some(win) = usage.context_window {
+        lines.push(format!("Context window: {win}"));
+    }
+    (short, lines.join("\n"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
