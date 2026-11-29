@@ -977,9 +977,10 @@ impl Loop2 {
     }
 
     /// Whether every point of the loop lies closer than `r` to `p`: every control point of its
-    /// segments' Bézier spans does, and each span, of positive weights, lies in the convex hull
-    /// of its control points (Piegl & Tiller §4.2), so within the disc about `p` too (the
-    /// straight joins between spans join points of it). `false` for a malformed segment.
+    /// segments' Bézier spans does, and a rational Bézier of positive weights lies in the convex
+    /// hull of its control points (Piegl & Tiller §1.4), so in the disc about `p` too; a straight
+    /// join across a gap between two segments joins two points of the disc, and lies in it as
+    /// well. `false` for a malformed segment or a weight that is not positive.
     #[must_use]
     pub fn lies_within(&self, p: Point2, r: f64) -> bool {
         self.segs.iter().all(|s| {
