@@ -1770,6 +1770,40 @@ mod tests {
         assert!(before.point.distance(again.point) < 1e-12);
     }
 
+    /// The leader of an open edge (#13710): the straight edge from (0, 0, 20) to (10, 0, 20)
+    /// over [0, 1] with setbacks 1 and 0.5 is its interval continued past each end by the
+    /// trace's own extension, `STATION_EXTENSION_FACTOR` times the larger setback, 1, over the
+    /// edge's speed 10: [-F / 10, 1 + F / 10]. Before, it was the curve as it stood, [0, 1], and
+    /// a station the trace stepped past an end lay off its leader.
+    #[test]
+    fn an_open_edge_s_leader_reaches_as_far_as_the_trace_extends() {
+        use crate::intersect::surface_intersector::p4::STATION_EXTENSION_FACTOR as F;
+        let k = Kernel::default();
+        let mut fs = solver(&k, [1.0, 0.5]);
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.0, 0.0, 20.0),
+            Point3::new(10.0, 0.0, 20.0),
+        )
+        .unwrap();
+        fs.curve_based.original = Some(Curve::from(line));
+        fs.curve_based.extended = None;
+        fs.edge_interval = Extent1d::from_min_max(0.0, 1.0);
+        let leader = fs.station_leader(&k).unwrap();
+        assert!(!leader.closed);
+        assert!(
+            (leader.interval.min() + F / 10.0).abs() < 1e-12,
+            "{:?}",
+            leader.interval
+        );
+        assert!(
+            (leader.interval.max() - (1.0 + F / 10.0)).abs() < 1e-12,
+            "{:?}",
+            leader.interval
+        );
+        assert_eq!(leader.stand_off, 1.0);
+    }
+
     /// The equations vanish at the closed-form feet, and the Jacobian is their derivative
     /// (central differences, step 1e-6, agree to 1e-6 of the entries' scale).
     #[test]

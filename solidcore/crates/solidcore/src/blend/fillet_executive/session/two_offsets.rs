@@ -748,23 +748,24 @@ impl FilletSession<'_> {
         }
         let target: &mut crate::Brep = &mut *self.objects.target;
         let chains = chains_among(k, target, edges, TANGENCY)?;
-        // each edge's kind (#13710): its chain of one size routed as a whole
+        // each edge's kind (#13710): its tangent chain routed as a whole, whatever its sizes,
+        // so that setbacks and offsets never meet at one of its smooth Joins: routed where
+        // every edge of it is two distances and no knife edge, and not every edge is in
+        // setbacks' exact class
         let parallel_tol = det::sin(knife_tol);
         let mut routed = Vec::new();
         for index in 0..edges.len() {
-            let size = value(OP_ALONG, sizes, index)?;
             let knife_at = |i: usize| knife.get(i).copied().unwrap_or(true);
-            if knife_at(index) || !matches!(size, ChamferSize::Distances(_)) {
-                routed.push(false);
-                continue;
-            }
             let mut all_exact = true;
             let mut route = true;
             for other in 0..edges.len() {
-                let alike = chains.get(index) == chains.get(other)
-                    && !knife_at(other)
-                    && value(OP_ALONG, sizes, other)? == size;
-                if !alike {
+                if chains.get(index) != chains.get(other) {
+                    continue;
+                }
+                if knife_at(other)
+                    || !matches!(value(OP_ALONG, sizes, other)?, ChamferSize::Distances(_))
+                {
+                    route = false;
                     continue;
                 }
                 let [a, b] = classes
@@ -799,8 +800,7 @@ impl FilletSession<'_> {
                 return Err(defect(OP_ALONG, ONE_PER_EDGE));
             };
             if ends_at_degenerate_corner(k, target, id, pair, edges)? {
-                degenerate_chains
-                    .push((chains.get(index).copied(), value(OP_ALONG, sizes, index)?));
+                degenerate_chains.push(chains.get(index).copied());
                 kept_here.push((
                     id,
                     crate::surface::procedural_blend::chamfer::SetbacksKept::DegenerateEnd,
@@ -808,20 +808,19 @@ impl FilletSession<'_> {
             }
         }
         for index in 0..edges.len() {
-            let size = value(OP_ALONG, sizes, index)?;
-            if degenerate_chains.contains(&(chains.get(index).copied(), size)) {
+            if degenerate_chains.contains(&chains.get(index).copied()) {
                 if let Some(r) = routed.get_mut(index) {
                     *r = false;
                 }
             }
         }
         // the routed chains, each its edges, for the caller's retry as offsets
-        let mut routed_chains: Vec<((Option<usize>, ChamferSize), Vec<EdgeId>)> = Vec::new();
+        let mut routed_chains: Vec<(Option<usize>, Vec<EdgeId>)> = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
             if !routed.get(index).copied().unwrap_or(false) {
                 continue;
             }
-            let key = (chains.get(index).copied(), value(OP_ALONG, sizes, index)?);
+            let key = chains.get(index).copied();
             match routed_chains.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, members)) => members.push(id),
                 None => routed_chains.push((key, vec![id])),
@@ -2882,6 +2881,23 @@ mod tests {
             Kernel,
             Brep,
         ) {
+            plate_top_chamfered_along(top, false)
+        }
+
+        /// [`plate_top_chamfered`], the sizes given along each edge's side face instead (0.3
+        /// first, along the side, then `top` along the top): the same chamfers, each edge's
+        /// rails taken the other way round.
+        #[allow(clippy::type_complexity)] // a test's tuple
+        fn plate_top_chamfered_along(
+            top: f64,
+            along_side: bool,
+        ) -> (
+            Result<()>,
+            Option<crate::blend::fillet_executive::NoRoomReason>,
+            Option<crate::blend::fillet_executive::FitSize<EdgeId>>,
+            Kernel,
+            Brep,
+        ) {
             let mut k = fixed_kernel();
             let mut b = crate::primitive::api_primitives::create_box(
                 &mut k,
@@ -2904,8 +2920,24 @@ mod tests {
             assert_eq!(rims.len(), 2);
             let top_face = face_holding(&k, &b, |x| x.min().z > 5.0 - 1e-9);
             assert_eq!(top_face.len(), 1);
+            let (sizes, along) = if along_side {
+                let sides: Vec<FaceId> = rims
+                    .iter()
+                    .map(|&e| {
+                        let y = along_edge(&k, &b, e)[0].y;
+                        let side = face_holding(&k, &b, |x| {
+                            (x.min().y - y).abs() < 1e-9 && (x.max().y - y).abs() < 1e-9
+                        });
+                        assert_eq!(side.len(), 1);
+                        side[0]
+                    })
+                    .collect();
+                (vec![[0.3, top]; 2], sides)
+            } else {
+                (vec![[top, 0.3]; 2], vec![top_face[0]; 2])
+            };
             let mut s = FilletSession::new(&mut k, &mut b).unwrap();
-            s.prepare_setback_chamfers(&k, &rims, &[[top, 0.3]; 2], &[top_face[0]; 2])
+            s.prepare_setback_chamfers(&k, &rims, &sizes, &along)
                 .unwrap();
             s.create_corners(&k, None).unwrap();
             for corner in s.fillet_corners().unwrap() {
@@ -2953,6 +2985,129 @@ mod tests {
             assert_eq!(setback_faces(&k, &b).len(), 2);
             let v = volume(&k, &mut b);
             assert!((v - 48.65).abs() < 1e-6, "{v}");
+        }
+
+        /// The overlapping plate with its sizes given along the side faces, each edge's rails
+        /// the other way round: the same bands, refused alike, naming the same scale.
+        #[test]
+        fn setback_bands_overlapping_given_along_the_other_face_are_refused_alike() {
+            let (done, why, fit, _, _) = plate_top_chamfered_along(0.6, true);
+            assert!(done.is_err(), "the bands overlap by 0.2");
+            assert_eq!(
+                why,
+                Some(crate::blend::fillet_executive::NoRoomReason::BandsOverlap)
+            );
+            let fit = fit.expect("the planar bands name the fit");
+            assert_eq!(fit.kind, crate::blend::fillet_executive::FitKind::Scale);
+            assert!(
+                fit.size < 1.0 / 1.2 && fit.size > 1.0 / 1.2 - 0.01,
+                "{}",
+                fit.size
+            );
+        }
+
+        /// A chain all in setbacks' exact class stays today's offsets, which are its setbacks
+        /// exactly (#13710): the plate's two top edges, each between two planes at 90 degrees,
+        /// chamfered by distances 0.45 and 0.3 are routed nowhere, make no chamfer of setbacks,
+        /// and take off 2 (0.45 · 0.3 / 2) 10: 48.65 left.
+        #[test]
+        fn a_chain_all_between_planes_keeps_its_offsets() {
+            let mut k = fixed_kernel();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                10.0,
+                1.0,
+                5.0,
+            )
+            .unwrap();
+            let rims: Vec<EdgeId> = crate::topology::brep::p1::edges(&b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&e| {
+                    let at = along_edge(&k, &b, e);
+                    at.iter().all(|q| (q.z - 5.0).abs() < 1e-9)
+                        && (at.iter().all(|q| q.y.abs() < 1e-9)
+                            || at.iter().all(|q| (q.y - 1.0).abs() < 1e-9))
+                })
+                .collect();
+            let top = face_holding(&k, &b, |x| x.min().z > 5.0 - 1e-9);
+            let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+            s.prepare_chamfers_along(
+                &k,
+                &rims,
+                &[ChamferSize::Distances([0.45, 0.3]); 2],
+                &[top[0]; 2],
+            )
+            .unwrap();
+            assert!(s.setbacks_routed().is_empty());
+            assert!(s.setbacks_kept().is_empty());
+            s.create_corners(&k, None).unwrap();
+            for corner in s.fillet_corners().unwrap() {
+                s.set_corner_bevel(corner, true).unwrap();
+            }
+            s.do_filleting(&mut k, None).unwrap();
+            drop(s);
+            assert!(closed(&b));
+            assert!(setback_faces(&k, &b).is_empty());
+            let v = volume(&k, &mut b);
+            assert!((v - 48.65).abs() < 1e-6, "{v}");
+        }
+
+        /// The uncreased cut bar's rim with two sizes on its one tangent chain: 0.2 on the
+        /// arcs (between the cut plane and the rounds' cylinders, not in setbacks' exact class)
+        /// and 0.15 on the straight edges (between planes). The chain is routed as a whole,
+        /// whatever its sizes, so setbacks and offsets never meet at its smooth Joins: all
+        /// eight edges, one chain. Its setbacks differ at the Joins where the sizes change,
+        /// and the setback path refuses it; kept, the whole chain is today's chamfer of
+        /// offsets (as the caller's retry builds it), which refuses this chain too, as it did
+        /// before setbacks were routed: the caller's refusal is today's.
+        #[test]
+        fn a_tangent_chain_of_two_sizes_is_routed_whole_and_kept_whole() {
+            let slope = (22.266243 - 17.733757) / 60.0;
+            let run = |kept: bool| {
+                let mut k = fixed_kernel();
+                let mut b = cut_bar(&mut k, slope);
+                let rim = bar_rim(&k, &b);
+                let straight = |e: EdgeId| {
+                    let at = along_edge(&k, &b, e);
+                    let (a, c) = (at[0], at[at.len() - 1]);
+                    at.iter().all(|q| {
+                        let t = (*q - a).dot(c - a) / (c - a).dot(c - a);
+                        (a + (c - a) * t).distance(*q) < 1e-9
+                    })
+                };
+                let sizes: Vec<ChamferSize> = rim
+                    .iter()
+                    .map(|&e| {
+                        ChamferSize::Distances(if straight(e) {
+                            [0.15, 0.15]
+                        } else {
+                            [0.2, 0.2]
+                        })
+                    })
+                    .collect();
+                let arcs = rim.iter().filter(|&&e| !straight(e)).count();
+                assert!(arcs > 0 && arcs < rim.len());
+                let keep = if kept { rim.clone() } else { Vec::new() };
+                let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+                s.prepare_chamfers_kept(&k, &rim, &sizes, &[], &keep)
+                    .unwrap();
+                let routed: Vec<Vec<EdgeId>> = s.setbacks_routed().to_vec();
+                s.create_corners(&k, None).unwrap();
+                for corner in s.fillet_corners().unwrap() {
+                    s.set_corner_bevel(corner, true).unwrap();
+                }
+                let done = s.do_filleting(&mut k, None);
+                drop(s);
+                (rim, routed, done, k, b)
+            };
+            let (rim, routed, done, _, _) = run(false);
+            assert_eq!(routed, vec![rim.clone()]);
+            assert!(done.is_err());
+            let (_, routed, done, _, _) = run(true);
+            assert!(routed.is_empty());
+            assert!(done.is_err());
         }
 
         /// The chain with rounds of 6 (about (+-44, 34)) chamfered by 0.8: the sag at the side
