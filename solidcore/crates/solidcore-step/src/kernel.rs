@@ -142,6 +142,11 @@ impl SurfaceEval {
     pub(crate) fn pole_within(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2], String> {
         self.0.pole_within(uv, reach).map_err(|e| e.to_string())
     }
+    /// [`Self::pole_within`], a point off a spline's knot range not certified a pole read as no
+    /// pole ([`k::SurfaceEval::pole_if_certified`]), as the record check reads it.
+    pub(crate) fn pole_if_certified(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2], String> {
+        self.0.pole_if_certified(uv, reach).map_err(|e| e.to_string())
+    }
     /// Whether the piece of the iso-line along `d` through `uv` over the `d` parameters `range`
     /// lies within `reach` mm of `centre`, certified ([`k::SurfaceEval::iso_within`]); refused
     /// where that cannot be decided.

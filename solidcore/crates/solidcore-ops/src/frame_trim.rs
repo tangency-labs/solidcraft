@@ -238,3 +238,56 @@ pub fn trim(
     }
     Ok(out)
 }
+
+/// Where a member is run on to be coped to a body ([`run_on`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunOn {
+    /// The end (0 the start, 1 the end) run on.
+    pub which: usize,
+    /// Its square cut past the body's box, its normal out of the member.
+    pub cut: Cut,
+    /// A point of the member's material to keep: the piece holding it is the member coped.
+    pub keep: Vec3,
+    /// A point of the run-on material past the box: a cope that left it in the kept piece did
+    /// not cut across the member.
+    pub past: Vec3,
+}
+
+/// How far to move copies of a coping target to stand `gap` off its flat faces (unit outward
+/// `normals`) and the corners between them ([`km::gap_moves`]).
+#[must_use]
+pub fn gap_moves(normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]> {
+    km::gap_moves(normals, gap)
+}
+
+/// The end of `m` (now cut at `ends`) run on past a body whose box runs `lo` to `hi`, to be
+/// coped to it: the end nearer the box's middle, or the one `end` asks for, a section's reach
+/// past the box's far corners, never shortened. `inside` is a point of the section's material,
+/// in its own coordinates.
+///
+/// # Errors
+/// The kernel's refusal of `m`'s ends.
+pub fn run_on(
+    m: &Member,
+    ends: &[Option<Plane>; 2],
+    end: End,
+    lo: Vec3,
+    hi: Vec3,
+    inside: Vec2,
+) -> Result<RunOn, Refusal> {
+    let axis = km::axis(&m.0, &frames(ends))?;
+    let r = km::run_on(
+        &m.0,
+        &axis,
+        convert::frame::end(end),
+        convert::vec3(lo),
+        convert::vec3(hi),
+        convert::vec2(inside),
+    );
+    Ok(RunOn {
+        which: r.which,
+        cut: convert::frame::record_cut(&r.cut),
+        keep: convert::record_vec3(r.keep),
+        past: convert::record_vec3(r.past),
+    })
+}
