@@ -461,6 +461,13 @@ fn internal(reason: &'static str) -> Stop {
     Stop::Failed(bad(reason))
 }
 
+/// The curves the fitted functions share, borrowed for one use: a failure, not a panic, if
+/// they are borrowed already.
+fn borrowed<T>(cell: &std::cell::RefCell<T>) -> Step<std::cell::RefMut<'_, T>> {
+    cell.try_borrow_mut()
+        .map_err(|_| internal("the network's curves borrowed twice"))
+}
+
 /// `|a - b|`.
 fn dist(a: Vec3, b: Vec3) -> f64 {
     (a - b).length()
@@ -1819,7 +1826,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         let mut targets: Vec<Target> = Vec::new();
         for i in 0..nu {
             let (cid, joint) = {
-                let tracks = us_cell.borrow();
+                let tracks = borrowed(&us_cell)?;
                 let t = tracks.get(i).ok_or_else(|| internal("a curve index"))?;
                 (t.id, t.joint)
             };
@@ -1829,7 +1836,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             targets.push(Target {
                 what: Fitted::Curve(cid),
                 value: Box::new(move |t| {
-                    let mut tracks = cell.borrow_mut();
+                    let mut tracks = borrowed(cell)?;
                     let place = up_ref.get(i).ok_or_else(|| internal("a placement index"))?;
                     place.point(track(&mut tracks, i)?, t)
                 }),
@@ -1839,12 +1846,11 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             });
         }
         for cond in ends.iter().flatten() {
-            let cid = us_cell
-                .borrow()
+            let cid = borrowed(&us_cell)?
                 .get(cond.curve)
                 .map(|t| t.id)
                 .ok_or_else(|| internal("a curve index"))?;
-            let scale = cond.scale(&mut us_cell.borrow_mut(), up_ref, plain_u.as_ref())?;
+            let scale = cond.scale(&mut borrowed(&us_cell)?, up_ref, plain_u.as_ref())?;
             let bends = bends_u.get(cond.end).map_or(&[][..], Vec::as_slice);
             for order in 1..=cond.order {
                 let cell = &us_cell;
@@ -1860,7 +1866,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                 targets.push(Target {
                     what: Fitted::CrossTangent(cid),
                     value: Box::new(move |t| {
-                        let mut tracks = cell.borrow_mut();
+                        let mut tracks = borrowed(cell)?;
                         let (d1, d2) = cond.derivatives(&mut tracks, up_ref, au, t)?;
                         Ok(if order == 1 {
                             d1 - bent(bends, t, bend)
@@ -1944,7 +1950,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         let mut targets: Vec<Target> = Vec::new();
         for (j, cd) in cross_ders.iter().enumerate() {
             let (cid, joint) = {
-                let tracks = vs_cell.borrow();
+                let tracks = borrowed(&vs_cell)?;
                 let t = tracks.get(j).ok_or_else(|| internal("a curve index"))?;
                 (t.id, t.joint)
             };
@@ -1959,7 +1965,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             targets.push(Target {
                 what: Fitted::Curve(cid),
                 value: Box::new(move |t| {
-                    let mut tracks = cell.borrow_mut();
+                    let mut tracks = borrowed(cell)?;
                     let place = vp_ref.get(j).ok_or_else(|| internal("a placement index"))?;
                     place.point(track(&mut tracks, j)?, t)
                 }),
@@ -1969,12 +1975,11 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             });
         }
         for cond in ends_v.iter().flatten() {
-            let cid = vs_cell
-                .borrow()
+            let cid = borrowed(&vs_cell)?
                 .get(cond.curve)
                 .map(|t| t.id)
                 .ok_or_else(|| internal("a curve index"))?;
-            let scale = cond.scale(&mut vs_cell.borrow_mut(), vp_ref, plain_v.as_ref())?;
+            let scale = cond.scale(&mut borrowed(&vs_cell)?, vp_ref, plain_v.as_ref())?;
             let bends = bends_v.get(cond.end).map_or(&[][..], Vec::as_slice);
             let cell = &vs_cell;
             let av = plain_v.as_ref();
@@ -1989,7 +1994,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             targets.push(Target {
                 what: Fitted::CrossTangent(cid),
                 value: Box::new(move |t| {
-                    let mut tracks = cell.borrow_mut();
+                    let mut tracks = borrowed(cell)?;
                     cond.derivatives(&mut tracks, vp_ref, av, t)
                         .map(|d| d.0 - bent(bends, t, bend))
                 }),
