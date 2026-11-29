@@ -41,22 +41,23 @@ pub struct DocSlot {
     pub(crate) session: Session,
     pub(crate) autosave: Option<solidcraft_engine::recovery::Autosaver>,
     pub(crate) big_operation: bool,
-    cam: Camera,
+    pub(crate) cam: Camera,
+    forms: Option<Box<crate::forms_prototype::State>>,
     pub(crate) pending_feature_edit: Option<crate::feature_edit::PendingFeatureEdit>,
     pre_sketch_cam: Option<crate::PreSketchView>,
-    sketch_last_views: crate::SketchLastViews,
+    pub(crate) sketch_last_views: crate::SketchLastViews,
     pre_sketch_component: Option<crate::PreSketchComponent>,
     pre_edit_component: Option<crate::PreEditComponent>,
     view: DocView,
     reveals: crate::browser::PendingReveals,
-    agent_chat: crate::agent_chat::AgentChat,
+    pub(crate) agent_chat: crate::agent_chat::AgentChat,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
     link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
     edit_in_place: Option<crate::edit_in_place::PartContext>,
     /// The dialog or tool it had open and its toolbar tab, kept while another design is shown.
     work: DocWork,
     /// What it has computing off the window thread or waiting its turn.
-    jobs: crate::deferred::DocJobs,
+    pub(crate) jobs: crate::deferred::DocJobs,
     /// Which tab it is ([`next_tab`]): the same for as long as the tab is open.
     pub(crate) tab: u64,
     /// The views of the design (its sub-tabs), kept while another design is shown.
@@ -120,17 +121,14 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
 /// Give the incoming design back what [`take_work`] kept of it, after its session is in the app.
 /// Kept work comes back even when the preference was turned off since: the dialog may hold the
 /// design's history rolled back for an edit, and only the dialog's Cancel or OK puts it back.
-/// `before`: the session's revision before the switch moved it on to refresh the views.
-fn put_work(app: &mut SolveApp, mut work: DocWork, before: u64) {
+fn put_work(app: &mut SolveApp, work: DocWork) {
     app.bom = work.bom;
     app.params = work.params;
     app.design_properties = work.design_properties;
     crate::bom_panel::set_focus_pending(app, true);
-    // That refresh is not a change to the design: the edit's Cancel must still see the design
-    // it left (`Session::restore_editor` compares revisions), as `PendingFeatureEdit` does.
-    if let Some(state) = &mut work.editing_state {
-        state.source.revision = state.source.revision.saturating_add(app.session.revision.saturating_sub(before));
-    }
+    // Session::invalidate_view accounts for the tab's view-only revision jump.
+    // Keep the editor's original source counters paired: restore_editor accepts
+    // that view delta while still refusing any changed authoring context.
     app.dialog = work.dialog;
     app.inline_sketch = work.inline_sketch;
     app.editing_state = work.editing_state;
@@ -181,6 +179,7 @@ impl DocSlot {
             autosave: None,
             big_operation: false,
             cam,
+            forms: None,
             pending_feature_edit: None,
             pre_sketch_cam: None,
             sketch_last_views: Default::default(),
@@ -452,6 +451,12 @@ impl Documents {
         self.active_tab == tab || self.slots.iter().flatten().any(|slot| slot.tab == tab)
     }
 
+    /// The place among the tabs of the tab numbered `tab` behind the one shown, while it holds a
+    /// [`Session::provisional`] design.
+    pub(crate) fn provisional_behind(&self, tab: u64) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.as_ref().is_some_and(|slot| slot.tab == tab && slot.session.provisional))
+    }
+
     /// Number of open designs (at least the active one).
     pub fn count(&self) -> usize {
         self.slots.len().max(1)
@@ -524,6 +529,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
     if !presenting {
+        crate::forms_prototype::leave_document(app);
         crate::select_other::close(app);
         crate::semantic_content::leave_document(app);
         if crate::render_workspace::active(app) {
@@ -538,10 +544,29 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         app.viewport.hover = None;
         crate::design_properties::close_object(app);
         crate::sketch_attachment_ui::clear(app);
-        if shared_chat && app.agent_chat.following_document {
-            crate::agent_chat::merge_active_turn_for_switch(app);
-        } else {
-            crate::agent_chat::leave_document(app);
+        if shared_chat {
+            if app.agent_chat.following_document {
+                crate::agent_chat::merge_active_turn_for_switch(app);
+            } else {
+                crate::agent_chat::leave_document(app);
+            }
+        } else if let Some(turn) = app.agent_chat.active_turn() {
+            if let Some(extracted) = app.agent.take_chat_job(&turn) {
+                match extracted {
+                    crate::agent_cursor::ExtractedChatJob::Job(job) if app.chat_jobs.job.is_none() => {
+                        app.chat_jobs.job = Some(*job);
+                    }
+                    crate::agent_cursor::ExtractedChatJob::Job(job) => {
+                        if let Some(req) = job.into_requeued_request() {
+                            app.chat_jobs.held.push_front(req);
+                        }
+                    }
+                    crate::agent_cursor::ExtractedChatJob::Held(req) => {
+                        app.chat_jobs.held.push_front(req);
+                    }
+                }
+            }
+            app.shots.refuse_turn(&turn, crate::control::background_screenshot_refusal());
         }
         app.edit_anchor_hint = None;
     }
@@ -579,6 +604,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         autosave: app.autosave.as_mut().and_then(|a| std::mem::replace(&mut a.active, slot.autosave)),
         big_operation: std::mem::replace(&mut app.big_operation, slot.big_operation),
         cam: std::mem::replace(&mut app.cam, slot.cam),
+        forms: Some(std::mem::take(&mut app.forms_prototype)),
         pending_feature_edit: std::mem::replace(&mut app.pending_feature_edit, slot.pending_feature_edit),
         pre_sketch_cam: std::mem::replace(&mut app.pre_sketch_cam, slot.pre_sketch_cam),
         sketch_last_views: std::mem::replace(&mut app.sketch_last_views, slot.sketch_last_views),
@@ -625,16 +651,19 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     let before = app.session.revision;
     if !presenting {
         app.session.invalidate_view(out_rev);
-        if let Some(pending) = &mut app.pending_feature_edit {
-            pending.view_changed(before, app.session.revision);
-        }
         app.jobs_view_changed(before, app.session.revision);
     }
     if !presenting && shared_chat {
         crate::agent_chat::continue_in_document(app);
     }
     crate::browser::forget_found(app);
-    put_work(app, slot.work, before);
+    put_work(app, slot.work);
+    if let Some(forms) = slot.forms {
+        app.forms_prototype = forms;
+        crate::forms_prototype::resume_document(app);
+    } else {
+        crate::forms_prototype::opened(app);
+    }
     if presenting && app.docs.restore_views {
         // Protect the root spec before a passive child paint parks its camera.
         // Applying a workspace here would change the passive receiver.
@@ -2097,47 +2126,85 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
 
 /// Show `session` (a design built or read elsewhere): in place of a blank active design,
 /// otherwise in a new tab. Whether it is shown (no tab left for it: the status says so).
-pub fn adopt(app: &mut SolveApp, mut session: Session) -> bool {
+pub fn adopt(app: &mut SolveApp, session: Session) -> bool {
     if active_is_blank(app) {
-        if let Err(error) = session.plugin_state.publish_user_settings() {
-            app.set_status(error.to_string(), true);
-            return false;
-        }
-        let rev = app.session.revision;
-        crate::browser::discard_reveals(app);
-        crate::semantic_content::leave_document(app);
-        crate::dialogs::cancel(app);
-        app.tool = None;
-        app.bom = None;
-        crate::design_properties::close_object(app);
-        crate::sketch_attachment_ui::clear(app);
-        app.session.replace_design(session);
-        app.sketch_last_views = Default::default();
-        give_up_renames_of_other_designs(app);
-        reset_chat(app);
-        // Another design in the tab: what waits for the blank one's tab no longer does.
-        app.docs.active_tab = next_tab();
-        app.docs.views = ViewSet::new();
-        app.docs.navigation.clear();
-        // The blank design's record of its links goes with it; the new one's start now.
-        app.docs.link_stamps.clear();
-        crate::history_folds::load(app);
-        crate::timeline_scope::reset(app);
-        crate::render_workspace::reset_document(app);
-        crate::drawing_workspace::reset_document(app);
-        app.session.invalidate_view(rev);
-        app.cam = Camera { frame: app.session.doc.view_frame, ..Camera::default() };
-        app.fit_view();
-        // The linked designs that changed while it was closed are read again (#9739): last, as a
-        // read is taken up only by the design revision it started from.
-        crate::linked_source::update_changed(app);
-        true
+        take_in_active(app, session, true)
     } else if let Err(e) = open_tab(app, session) {
         app.set_status(e, true);
         false
     } else {
         true
     }
+}
+
+/// The design rebuilt from a [`Session::provisional`] one that the active tab shows takes its
+/// place there: the tab, its views and its camera stay as the person left them.
+pub(crate) fn replace_provisional(app: &mut SolveApp, session: Session) -> bool {
+    app.session.provisional && take_in_active(app, session, false)
+}
+
+/// The design rebuilt from a [`Session::provisional`] one in the tab numbered `tab`, behind the
+/// one shown, takes its place there; its view stays as the person left it.
+pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut session: Session) -> bool {
+    let Some(index) = app.docs.provisional_behind(tab) else { return false };
+    let Some(slot) = app.docs.slots.get_mut(index).and_then(Option::as_mut) else { return false };
+    if session.plugin_state.publish_user_settings().is_err() {
+        return false;
+    }
+    let rev = slot.session.revision;
+    slot.session.replace_design(session);
+    slot.session.invalidate_view(rev);
+    slot.link_stamps.clear();
+    true
+}
+
+/// `session` in place of the active design (`fresh`: a design of its own, framed, in a tab
+/// numbered anew; otherwise the same design, its tab, views and camera kept).
+fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool {
+    if let Err(error) = session.plugin_state.publish_user_settings() {
+        app.set_status(error.to_string(), true);
+        return false;
+    }
+    let rev = app.session.revision;
+    crate::browser::discard_reveals(app);
+    crate::semantic_content::leave_document(app);
+    crate::dialogs::cancel(app);
+    app.tool = None;
+    app.bom = None;
+    crate::design_properties::close_object(app);
+    crate::sketch_attachment_ui::clear(app);
+    app.session.replace_design(session);
+    app.sketch_last_views = Default::default();
+    give_up_renames_of_other_designs(app);
+    if fresh {
+        reset_chat(app);
+        // Another design in the tab: what waits for the blank one's tab no longer does.
+        app.docs.active_tab = next_tab();
+        app.docs.views = ViewSet::new();
+        app.docs.navigation.clear();
+    }
+    // The blank design's record of its links goes with it; the new one's start now.
+    app.docs.link_stamps.clear();
+    crate::history_folds::load(app);
+    crate::timeline_scope::reset(app);
+    crate::render_workspace::reset_document(app);
+    crate::drawing_workspace::reset_document(app);
+    app.session.invalidate_view(rev);
+    if fresh {
+        app.cam = Camera { frame: app.session.doc.view_frame, ..Camera::default() };
+    }
+    *app.forms_prototype = Default::default();
+    crate::forms_prototype::opened(app);
+    if fresh {
+        app.fit_view();
+    }
+    // The linked designs that changed while it was closed are read again (#9739): last, as a
+    // read is taken up only by the design revision it started from. Not into a provisional
+    // design: the rebuilt one that takes its place reads them.
+    if !app.session.provisional {
+        crate::linked_source::update_changed(app);
+    }
+    true
 }
 
 /// Show `session` in a new tab after the active one, even when the active design is blank
@@ -2443,6 +2510,7 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
+        app.viewport.ink_selected_paths.retain(|(session, _, _), _| *session != uid);
     }
     if n <= 1 {
         crate::browser::discard_reveals(app);
@@ -2466,6 +2534,7 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         app.tool = None;
         app.bom = None;
         app.session.replace_design(Session::default());
+        *app.forms_prototype = Default::default();
         app.sketch_last_views = Default::default();
         give_up_renames_of_other_designs(app);
         if following {
@@ -2489,7 +2558,9 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         let next = if i + 1 < n { i + 1 } else { i - 1 };
         switch(app, next);
     }
-    if let Some(slot) = app.docs.slots.remove(i) {
+    if let Some(mut slot) = app.docs.slots.remove(i) {
+        slot.agent_chat.disconnect_document(&mut slot.session, false);
+        slot.jobs.chat_jobs.cancel_all();
         slot.session.stop_computing();
         if let Some(a) = slot.autosave {
             a.discard();
@@ -2516,10 +2587,12 @@ pub(crate) fn reset_chat(app: &mut SolveApp) {
     // design: it starts over in place, and its agent stays connected.
     if !app.agent_chat.items.iter().any(|i| matches!(i, crate::agent_chat::Item::User { .. })) {
         crate::agent_chat::new_chat(app);
+        app.chat_jobs.cancel_all();
         app.agent_chat.input.clear();
         return;
     }
     crate::agent_chat::leave_document(app);
+    app.chat_jobs.cancel_all();
     app.agent_chat.swap_document(&mut crate::agent_chat::AgentChat::default());
 }
 
@@ -2530,6 +2603,7 @@ pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
     }
     for slot in app.docs.background_mut() {
         slot.agent_chat.disconnect_document(&mut slot.session, wait);
+        slot.jobs.chat_jobs.cancel_all();
     }
 }
 
@@ -2539,7 +2613,9 @@ pub(crate) fn disconnect_background_endpoint(app: &mut SolveApp, id: &str) {
         chat.disconnect_endpoint(&mut app.session, id);
     }
     for slot in app.docs.background_mut() {
-        slot.agent_chat.disconnect_endpoint(&mut slot.session, id);
+        if slot.agent_chat.disconnect_endpoint(&mut slot.session, id) {
+            slot.jobs.chat_jobs.cancel_all();
+        }
     }
 }
 
@@ -3371,7 +3447,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
             }),
             menu: &menu,
             close_name: solidcraft_ui_text::tr("ui.close_tab"),
-            close_tip: "Close",
+            close_tip: solidcraft_ui_text::tr("ui.close"),
             more_tip: solidcraft_ui_text::tr_label("All open designs"),
             new_tip: &new_tip,
             id: tab_strip_id(ui.ctx().viewport_id()),
@@ -7958,14 +8034,19 @@ mod tests {
         let editing = |h: &crate::scenario::Harness| h.app.dialog.as_ref().and_then(|d| d.editing).map(|(id, _)| id);
         assert_eq!(editing(&h), Some(first), "the first box's dialog is open");
         let marker = h.app.session.doc.marker;
+        let editor_source = h.app.editing_state.as_ref().unwrap().source.authoring_revision();
         new_design(&mut h.app);
         h.frames(2);
         assert!(h.app.dialog.is_none() && h.app.editing_state.is_none());
         assert!(h.app.session.doc.features.is_empty() && h.app.session.doc.marker.is_none(), "the new design is untouched");
+        // Returning from a design with a much newer display revision must not
+        // turn the saved editor source into a different authoring history.
+        h.app.session.invalidate_view(h.app.session.revision + 10_000);
         switch(&mut h.app, 0);
         h.frames(2);
         assert_eq!(editing(&h), Some(first), "the edit is open again");
         assert_eq!(h.app.session.doc.marker, marker, "with the history where the edit left it");
+        assert_eq!(h.app.editing_state.as_ref().unwrap().source.authoring_revision(), editor_source);
         crate::dialogs::cancel(&mut h.app);
         assert!(h.app.dialog.is_none());
         assert_eq!((h.app.session.doc.features.len(), h.app.session.doc.marker), (features, None), "Cancel puts the history back");
