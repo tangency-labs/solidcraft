@@ -1893,7 +1893,7 @@ impl Expressions for DisplayUnits {
     }
 }
 
-/// Click a number field, do `edit` to it (text, `<end>` or `<back>`), then leave it with Enter. Returns the value after
+/// Click a number field, do `edit` to it (text, `<end>`, `<back>`, `<up>` or `<down>`), then leave it with Enter. Returns the value after
 /// and whether any frame reported it changed.
 fn edit_number(value: f64, add: impl Fn(&mut Ui, &mut f64) -> egui::Response, handle: &str, edit: &[&str]) -> (f64, bool) {
     edit_number_in(crate::test_support::context(), value, add, handle, edit)
@@ -1917,6 +1917,8 @@ fn edit_number_in(ctx: egui::Context, value: f64, add: impl Fn(&mut Ui, &mut f64
         let events = match *text {
             "<end>" => key(egui::Key::End),
             "<back>" => key(egui::Key::Backspace),
+            "<up>" => key(egui::Key::ArrowUp),
+            "<down>" => key(egui::Key::ArrowDown),
             text => vec![egui::Event::Text(text.into())],
         };
         frame(&ctx, events, &mut draw);
@@ -1978,4 +1980,13 @@ fn selecting_any_number_field_keeps_a_value_its_display_rounds() {
     for (name, handle, add) in cases {
         assert_eq!(edit_number(exact, add, handle, &[]), (exact, false), "{name}");
     }
+}
+
+/// An arrow-key step is kept when the field is left, even where its text is the text the field
+/// showed when it was selected (0.123456789 shows as 0.12; up then down is 0.12 exactly).
+#[test]
+fn an_arrow_key_step_back_to_the_shown_text_is_kept() {
+    let add = |ui: &mut Ui, value: &mut f64| fraction_field(ui, value);
+    let (stepped, changed) = edit_number(0.123456789, add, "dialog:fraction:Value", &["<up>", "<down>"]);
+    assert!((stepped - 0.12).abs() < 1e-12 && changed, "{stepped}");
 }

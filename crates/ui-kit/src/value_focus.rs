@@ -23,6 +23,9 @@ struct Shown {
     value: f64,
     /// The last pass the field had the keyboard: egui reads the text up to two passes later.
     focused: u64,
+    /// What the typed text last read as: a value from anywhere else (an arrow-key step,
+    /// assistive technology, the owner) is shown afresh, so leaving the field keeps it.
+    typed: Option<f64>,
 }
 
 /// Add `drag`, shown by `format` and read by `parse`, so that its text is read back only when
@@ -42,18 +45,28 @@ pub(crate) fn add_number<'a>(
     let drag = drag
         .custom_formatter(move |value, decimals| {
             let text = format(value, decimals);
-            // Taken when the field takes the keyboard: no entry, or one from an earlier focus.
+            // Taken when the field takes the keyboard (no entry, or one from an earlier focus)
+            // and when its value changes other than by typing.
             let pass = shown_ctx.cumulative_pass_nr();
-            if shown_ctx.memory(|memory| memory.has_focus(id))
-                && shown_ctx.data(|data| data.get_temp::<Shown>(key)).is_none_or(|shown| pass > shown.focused + 1)
-            {
-                shown_ctx.data_mut(|data| data.insert_temp(key, Shown { text: text.clone(), value, focused: pass }));
+            let stale = shown_ctx
+                .data(|data| data.get_temp::<Shown>(key))
+                .is_none_or(|shown| pass > shown.focused + 1 || (shown.value != value && shown.typed != Some(value)));
+            if stale && shown_ctx.memory(|memory| memory.has_focus(id)) {
+                shown_ctx.data_mut(|data| data.insert_temp(key, Shown { text: text.clone(), value, focused: pass, typed: None }));
             }
             text
         })
-        .custom_parser(move |text| match parse_ctx.data(|data| data.get_temp::<Shown>(key)) {
-            Some(shown) if shown.text.trim() == text.trim() => Some(shown.value),
-            _ => parse(text),
+        .custom_parser(move |text| {
+            let shown = parse_ctx.data(|data| data.get_temp::<Shown>(key));
+            match shown {
+                Some(shown) if shown.text.trim() == text.trim() => Some(shown.value),
+                Some(shown) => {
+                    let typed = parse(text);
+                    parse_ctx.data_mut(|data| data.insert_temp(key, Shown { typed, ..shown }));
+                    typed
+                }
+                None => parse(text),
+            }
         });
     let response = ui.add(drag);
     let (pass, focus) = (ui.ctx().cumulative_pass_nr(), ui.memory(|memory| memory.has_focus(id)));
