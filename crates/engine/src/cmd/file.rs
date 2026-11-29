@@ -2304,7 +2304,7 @@ fn opened_design(
             not_understood: file.not_understood.clone(),
             notice: file.notice(),
         }),
-        warnings: opened_warnings(s.doc.newer_file.as_ref().map(|file| file.warnings()), linked),
+        warnings: opened_warnings(s.doc.newer_file.as_ref().map(|file| file.warnings()), s.doc.load_warnings.iter().cloned().chain(linked).collect()),
         signature: s.provenance.as_ref().map(signature_report),
         param_warnings: Vec::new(),
     }))
@@ -2962,12 +2962,31 @@ impl Session {
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
     ) -> Self {
+        Self::opened_at_validating_with_repairs(doc, saved, path, validation).0
+    }
+
+    /// Open while returning only linked source repairs; other warnings remain logged.
+    pub(crate) fn opened_at_validating_with_repairs(
+        mut doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
         // A design saved without linked bodies: what could not be read is said by its feature.
-        let (opened, warnings) = Self::opened_at_reading(doc, saved, path, validation, super::component_link::LinkedRead::All);
+        super::component_link::resolve_design_links(&mut doc, path);
+        let mut repairs = Vec::new();
+        let warnings = super::component_link::read_left_out_bodies_with_repairs(
+            &mut doc,
+            path,
+            validation,
+            super::component_link::LinkedRead::All,
+            &mut repairs,
+        );
+        let opened = Self::opened_validating(doc, saved, validation).located(path);
         for warning in warnings {
             log::warn!("{}: {warning}", path.unwrap_or("design"));
         }
-        opened
+        (opened, repairs)
     }
 
     /// [`Self::opened_at_validating`] for a caller that chooses which linked design files a

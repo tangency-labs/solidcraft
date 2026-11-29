@@ -1287,6 +1287,40 @@ fn sheet_sketch_records_round_trip_in_paper_millimetres() {
 }
 
 #[test]
+fn sheet_sketch_load_restores_a_missing_spline_tangent_line() {
+    use solidcraft_sketch::{CurveKind, Sketch};
+    let mut sketch = Sketch::new();
+    for (x, y) in [(10.0, 10.0), (30.0, 20.0), (15.0, 15.0), (25.0, 20.0)] {
+        sketch.add_point(solidcore_record::Vec2::new(x, y), None).unwrap();
+    }
+    sketch
+        .add_curve(CurveKind::Spline { pts: vec![1, 2], handles: vec![3, 4], degree: 3, control: false, periodic: false, nurbs: None }, Some("s1"))
+        .unwrap();
+    let line = sketch.add_line_pts(1, 3, Some("h1")).unwrap();
+    sketch.curves[line].construction = true;
+    sketch.curves[line].spline_handle_of = Some("s1".into());
+    assert!(sketch.validate_spline_handles().is_err());
+    let mut input = paper_sketch_file();
+    input["sketches"][0]["sketch"] = json!(sketch);
+    let expected = format!("{} sketch: spline s1 was missing 1 tangent line; it was restored", input["sheets"][0]["name"].as_str().unwrap());
+    let loaded = read(&input).unwrap();
+    assert_eq!(loaded.load_warnings, std::slice::from_ref(&expected));
+    let repaired = &loaded.sketches[0].sketch;
+    repaired.validate_spline_handles().unwrap();
+    assert!(repaired.curves.iter().any(|curve| {
+        curve.construction && curve.spline_handle_of.as_deref() == Some("s1") && matches!(curve.kind, CurveKind::Line { a: 2, b: 4 })
+    }));
+    assert!(read(&file(&loaded)).unwrap().load_warnings.is_empty());
+
+    // Embedded drawings report the same repair through the design's load warnings.
+    let mut design = serde_json::to_value(crate::Document::new("Sheet repair")).unwrap();
+    design["drawings"] = json!([input]);
+    let design = crate::format::read(&design.to_string()).unwrap();
+    assert_eq!(design.load_warnings, [expected]);
+    design.drawings[0].sketches[0].sketch.validate_spline_handles().unwrap();
+}
+
+#[test]
 fn sheet_sketch_records_are_ordered_by_id_without_reordering_sheets_or_geometry() {
     let mut input = paper_sketch_file();
     let mut second = input["sketches"][0].clone();
