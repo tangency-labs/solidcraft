@@ -29,3 +29,9 @@ Stage before inspecting doc, engine, io, mcp and ui-egui. Also inspect kernel,
 render, look and craft-plugin-wasm, which own shared inputs or new accessors.
 The package-includes gate continues to check static include boundaries; publication
 verification must also build the packaged crates to exercise the fallback inputs.
+
+The toolkit-free `color` crate owns `inputs/palette.toml` (`ICON_PALETTE` and
+`ICON_PALETTE_PATH`); look builds and engine plugin validation read it. The
+`develop` crate owns the sheet-metal reference (`SHEETMETAL_REFERENCE` and
+`SHEETMETAL_REFERENCE_PATH`); MCP and UI tests read it through engine/doc.
+Both owners already lie on every reader's allowed dependency path.

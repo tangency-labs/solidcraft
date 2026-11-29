@@ -127,7 +127,7 @@ mod tests {
         assert!(!needs_attribution("assets/README.md"));
         assert!(!needs_attribution("crates/ui/src/widget.rs"));
         for path in [
-            "crates/look/icons/design/palette.toml",
+            "crates/color/inputs/palette.toml",
             "crates/look/fonts/ibm-plex-sans/OFL.txt",
             "crates/look/themes/nord.json",
             "crates/look/src/glyphs.rs",

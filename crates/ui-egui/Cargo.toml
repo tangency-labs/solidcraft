@@ -80,7 +80,6 @@ nix = { workspace = true }
 winreg = "0.56"
 
 [dev-dependencies]
-solidcraft-mcp = { workspace = true }
 craft-plugin-wasm = { workspace = true }
 solidcraft-io = { workspace = true }
 # Tests report a context locked inside its own lock (#21091).

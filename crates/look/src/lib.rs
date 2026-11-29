@@ -34,8 +34,3 @@ pub fn install_tables() {
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
-
-/// Shared compile-time input: `crates/look/icons/design/palette.toml`.
-pub const ICON_PALETTE: &str = include_str!("../icons/design/palette.toml");
-/// Path for file-based readers of `crates/look/icons/design/palette.toml`.
-pub const ICON_PALETTE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/icons/design/palette.toml");

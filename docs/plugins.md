@@ -1126,7 +1126,7 @@ relative path to an `.svg` file inside the package:
   (the check the built-in icons pass, see `crates/look/icons/design/tools/lint_icons.py`).
   `viewBox="0 0 64 64"`; absolute `M L C Q A Z` paths, circles, groups with a clip or opacity,
   masks and clip paths. Every colour is one of the icon palette's role colours
-  (`crates/look/icons/design/palette.toml`, the `source` values) or `currentColor`, so the image
+  (`crates/color/inputs/palette.toml`, the `source` values) or `currentColor`, so the image
   follows the light and dark themes, the accent and the colour-vision setting as the app's icons do.
   Text, raster images, `<use>`, links, scripts, styles and any other element or colour are refused.
 - The path uses forward slashes and plain names (letters, digits, `.`, `_`, `-`), ends in `.svg`

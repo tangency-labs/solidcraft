@@ -2553,7 +2553,8 @@ fn then_with_segments_is_refused_with_a_message() {
     );
     // The guide says the same, so an agent meets the words here and there.
     assert!(
-        solidcraft_mcp::SHEETMETAL_REFERENCE.contains("a split edge takes no `then`; bend each segment's far edge in its own feature"),
+        solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE
+            .contains("a split edge takes no `then`; bend each segment's far edge in its own feature"),
         "the guide carries the refusal"
     );
     // Without segments the chain still goes.

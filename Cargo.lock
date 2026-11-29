@@ -6188,7 +6188,6 @@ dependencies = [
  "solidcraft-icon-svg",
  "solidcraft-io",
  "solidcraft-kernel",
- "solidcraft-look",
  "solidcraft-panel-layout",
  "solidcraft-profile",
  "solidcraft-render",
@@ -6359,6 +6358,7 @@ dependencies = [
 name = "solidcraft-look"
 version = "0.52.0"
 dependencies = [
+ "solidcraft-color",
  "egui",
  "log",
  "solidcraft-theme",
@@ -6533,7 +6533,6 @@ dependencies = [
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",
- "solidcraft-mcp",
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
  "solidcraft-theme",

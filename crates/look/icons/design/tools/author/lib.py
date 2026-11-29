@@ -1,6 +1,6 @@
 import math, os, re, tomllib
 OUT=os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),'svg','model')
-PALETTE=tomllib.load(open(os.path.join(os.path.dirname(os.path.dirname(OUT)),'palette.toml'),'rb'))
+PALETTE=tomllib.load(open(os.path.join(os.path.dirname(__file__), '../../../../../color/inputs/palette.toml'),'rb'))
 def source(role): return PALETTE['roles'][role].get('source', PALETTE['roles'][role]['light'])
 INK=source('ink'); GAP=source('gap'); GUIDE=source('guide')
 P1,P2,P3=(source('passive-'+str(i)) for i in (1,2,3))

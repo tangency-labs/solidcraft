@@ -608,7 +608,7 @@ fn skill_reference_returns_bundled_text_without_backend_calls() {
             include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/reference/report-template.md")),
         ),
         ("solidcraft-sheetmetal", "SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/SKILL.md"))),
-        ("solidcraft-sheetmetal", "reference.md", crate::SHEETMETAL_REFERENCE),
+        ("solidcraft-sheetmetal", "reference.md", solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE),
     ];
     for (skill, file, expected) in docs {
         let args = json!({"skill": skill, "file": file});
@@ -3529,7 +3529,7 @@ fn instructions_recipe_builds_a_parametric_shelled_box() {
 /// request in words, one flange feature with segments, and the numbers the file states.
 #[test]
 fn sheetmetal_skill_example_builds_as_documented() {
-    let doc = crate::SHEETMETAL_REFERENCE;
+    let doc = solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE;
     let start = doc.find("{\"commands\":[").expect("the reference has a worked example");
     let end = start + doc[start..].find("```").expect("the example's code block ends");
     let example: Value = serde_json::from_str(&doc[start..end]).expect("the example is JSON");
@@ -3695,7 +3695,7 @@ fn skills_name_only_real_tools_and_commands() {
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/reference/report-template.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/SKILL.md")),
-        crate::SHEETMETAL_REFERENCE,
+        solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE,
     ];
     let mut s = server();
     let tools: Vec<String> = tool_definitions().iter().filter_map(|t| t["name"].as_str()).map(str::to_owned).collect();
