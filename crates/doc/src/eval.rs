@@ -13981,9 +13981,11 @@ fn feature_tools_with_constructor(
                     // The reach is a length; a negative saved distance keeps its side (#10415).
                     // Measured from where the extrude starts, so an offset leaves no side short (#16556).
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                    // Designs saved before that took the side from Direction alone (#13198).
+                    let kept = if extent.through_all_by_direction { None } else { val(vals, &extent.distance, Kind::Length).ok() };
                     if *operation == Operation::Join && extent.through_all_to_corner {
                         // A join stops on the exact corner height: a margin would leave material past the model.
-                        let saved_neg = val(vals, &extent.distance, Kind::Length).is_ok_and(|saved| saved < 0.0);
+                        let saved_neg = kept.is_some_and(|saved| saved < 0.0);
                         let (neg, pos) = through_all_side_reaches(st, &ss.plane, start, &crate::plain(targets))?;
                         let pure_symmetric = extent.direction == crate::Direction::Symmetric && extent.distance2.is_none();
                         let travel_negative = match extent.direction {
@@ -14005,10 +14007,10 @@ fn feature_tools_with_constructor(
                         } else {
                             magnitude
                         };
-                        through_all_side(magnitude, val(vals, &extent.distance, Kind::Length).ok())
+                        through_all_side(magnitude, kept)
                     } else {
                         let reach = through_all_distance(st, &ss.plane, start, &crate::plain(targets))?;
-                        through_all_side(reach, val(vals, &extent.distance, Kind::Length).ok())
+                        through_all_side(reach, kept)
                     }
                 }
                 (None, _) => val(vals, &extent.distance, Kind::Length)?,

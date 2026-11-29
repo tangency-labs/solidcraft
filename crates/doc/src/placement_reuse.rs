@@ -117,6 +117,7 @@ pub(super) fn local_geometry(f: &Feature, components: &std::collections::HashMap
                 through_all,
                 second_follows_first: _,
                 through_all_to_corner: _,
+                through_all_by_direction: _,
                 taper: _,
                 taper2: _,
                 to,
