@@ -10638,6 +10638,13 @@ pub fn through_all_side(reach: f64, kept_distance: Option<f64>) -> f64 {
     if kept_distance.is_some_and(|d| d < 0.0) { -reach } else { reach }
 }
 
+/// The saved Distance whose sign picks Through All's side: `saved` for every extrude but one that
+/// carries `through_all_by_direction` (a design before 0.40.0-rc.4), which takes the side from
+/// Direction alone (#13198). The extrude and the arrow in its window both ask here.
+pub fn through_all_kept_distance(extent: &crate::Extent, saved: Option<f64>) -> Option<f64> {
+    saved.filter(|_| !extent.through_all_by_direction)
+}
+
 /// Two Sides: the side of the sketch Distance 2 goes to, 1 along the normal or -1 against it.
 /// After an entered first distance the sides are the ones Direction gives (`negative`), whatever
 /// its sign; after a first side reached from the model (`follows_first`: To Object, Through All)
@@ -13982,7 +13989,7 @@ fn feature_tools_with_constructor(
                     // Measured from where the extrude starts, so an offset leaves no side short (#16556).
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                     // Designs saved before that took the side from Direction alone (#13198).
-                    let kept = if extent.through_all_by_direction { None } else { val(vals, &extent.distance, Kind::Length).ok() };
+                    let kept = through_all_kept_distance(extent, val(vals, &extent.distance, Kind::Length).ok());
                     if *operation == Operation::Join && extent.through_all_to_corner {
                         // A join stops on the exact corner height: a margin would leave material past the model.
                         let saved_neg = kept.is_some_and(|saved| saved < 0.0);
