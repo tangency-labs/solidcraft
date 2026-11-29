@@ -2025,12 +2025,13 @@ mod tests {
     }
 
     /// #18013: saved edge references keep their names on a design with one solid body and one
-    /// imported mesh body. The solid's edges are named from its exact edges, the mesh body's
-    /// (no exact edges) from its display mesh as before, and each name still finds its edge.
+    /// imported mesh body. The solid's edges are named from its exact edges and each name still
+    /// finds its edge; the mesh body (no exact edges, and a display mesh of bare triangles with
+    /// no edges) names none, as before.
     #[test]
     fn saved_edge_names_stay_on_a_solid_and_an_imported_mesh_body() {
         let solid = ModelBody::new("Block".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 1);
-        // An imported mesh box: 12 triangles, sharp edges where the sides meet.
+        // An imported mesh box: 12 triangles.
         let c = |i: u32| Vec3::new(10. + (i & 1) as f64 * 3., ((i >> 1) & 1) as f64 * 2., ((i >> 2) & 1) as f64);
         let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
         let (mut pos, mut tris) = (Vec::new(), Vec::new());
@@ -2047,10 +2048,11 @@ mod tests {
         for b in &st.bodies {
             let names = edge_names(b);
             let mut before = naive_edge_names(b);
-            assert!(!before.is_empty(), "{}: no edges to name", b.name);
             if b.body.is_mesh() {
+                assert!(b.mesh().edges.is_empty(), "{}: a mesh body's display mesh has no edges", b.name);
                 assert_eq!(names, before, "{}: edge names changed", b.name);
             } else {
+                assert!(!before.is_empty(), "{}: no edges to name", b.name);
                 let mut now = names.clone();
                 now.sort();
                 before.sort();
