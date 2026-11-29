@@ -1449,12 +1449,14 @@ fn a_line_is_welded_no_further_than_its_own_tolerance() {
     };
     let corners = [None, Some(p(10.0, 0.0))];
     // the line read at 1e-7, the arc at 1e-5: the 5e-6 move is fifty times the line's
-    let mut segs = [(None, line), (None, arc)];
+    let segs = [(None, line), (None, arc)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
     weld_lines(&mut segs, &corners, &[1e-7, 1e-5]);
     assert_eq!(segs[0].1, line, "{segs:?}");
     assert_eq!(segs[1].1, arc);
     // the line read at 1e-5 too: it ends on the arc's start, moved by the gap
-    let mut segs = [(None, line), (None, arc)];
+    let segs = [(None, line), (None, arc)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
     weld_lines(&mut segs, &corners, &[1e-5, 1e-5]);
     assert_eq!(segs[0].1.end(), arc.start(), "{segs:?}");
     assert!(segs[0].1.end().distance(p(10.0, 0.0)) <= 1e-5);
@@ -1465,10 +1467,12 @@ fn a_line_is_welded_no_further_than_its_own_tolerance() {
         b: p(10.0, 10.0),
     };
     let vertex = p(10.0, gap / 2.0);
-    let mut segs = [(None, line), (None, up)];
+    let segs = [(None, line), (None, up)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
     weld_lines(&mut segs, &[None, Some(vertex)], &[1e-5, 1e-5]);
     assert_eq!((segs[0].1.end(), segs[1].1.start()), (vertex, vertex));
-    let mut segs = [(None, line), (None, up)];
+    let segs = [(None, line), (None, up)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
     weld_lines(&mut segs, &[None, Some(vertex)], &[1e-5, 1e-7]);
     assert_eq!((segs[0].1, segs[1].1), (line, up), "{segs:?}");
 }
@@ -1482,7 +1486,7 @@ fn a_loop_left_open_by_the_weld_has_the_same_area_wherever_it_lies() {
     let top = gap + 1e-4;
     let mut areas = Vec::new();
     for x in [0.0, 1000.0] {
-        let mut segs = [
+        let segs = [
             (
                 None,
                 Seg2::Line {
@@ -1515,11 +1519,12 @@ fn a_loop_left_open_by_the_weld_has_the_same_area_wherever_it_lies() {
             ),
         ];
         let corners = [Some(p(x, 0.0)), Some(p(x + 10.0, 0.0)), None, None];
+        let mut segs = segs.map(|(v, s)| (v, s, ()));
         weld_lines(&mut segs, &corners, &[1e-7, 1e-5, 1e-7, 1e-7]);
         // the line is not moved onto the arc: the loop stays open there
         assert_eq!(segs[0].1.end(), p(x + 10.0, 0.0));
         let lp = Loop2 {
-            segs: segs.iter().map(|(_, s)| *s).collect(),
+            segs: segs.iter().map(|(_, s, ())| *s).collect(),
         };
         assert!(!lp.is_closed(1e-9));
         let area = lp.signed_area().unwrap();
