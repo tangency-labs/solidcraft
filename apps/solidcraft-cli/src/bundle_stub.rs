@@ -18,18 +18,15 @@ const APP: &str = "solidcraft.exe";
 #[cfg(not(any(target_os = "macos", windows)))]
 const APP: &str = "solidcraft";
 
-/// The app's executable beside this program. `current_exe` names the program itself, so a link in
-/// a package's bin folder still finds the app; a canonicalized path covers a `current_exe` that
-/// kept the link.
+/// The app's executable beside this program. `current_exe` can name the PATH symlink a package
+/// installed rather than the launcher itself, so resolve the link first and then look beside the
+/// real launcher; a direct launch from inside the package resolves to itself.
+#[cfg(any(unix, windows))]
 fn app_beside_this_program() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let direct = exe.parent()?.join(APP);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let real = std::fs::canonicalize(&exe).ok()?;
-    let beside = real.parent()?.join(APP);
-    beside.is_file().then_some(beside)
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let app = exe.parent()?.join(APP);
+    app.is_file().then_some(app)
 }
 
 fn not_beside() -> ExitCode {

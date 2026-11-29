@@ -203,10 +203,15 @@ pub fn program() -> Result<std::path::PathBuf, String> {
     const LAUNCHER: &str = "solidcraft-cli";
 
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this executable: {e}"))?;
-    let started_as_cli = std::env::args_os().nth(1).is_some_and(|arg| arg == "--cli");
+    // A direct CLI invocation is already the program to run again. `--cli` means a launcher started
+    // the app's executable: the path to give a client or a child is the launcher, never this
+    // executable without the flag (that would open the window).
+    if std::env::args_os().nth(1).is_none_or(|arg| arg != "--cli") {
+        return Ok(exe);
+    }
     match exe.parent().map(|dir| dir.join(LAUNCHER)) {
-        Some(launcher) if started_as_cli && launcher.is_file() => Ok(launcher),
-        _ => Ok(exe),
+        Some(launcher) if launcher.is_file() => Ok(launcher),
+        _ => Err(format!("cannot find {LAUNCHER} beside {}; run the CLI from the installed package", exe.display())),
     }
 }
 
