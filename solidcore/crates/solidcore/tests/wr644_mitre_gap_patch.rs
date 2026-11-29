@@ -1,5 +1,5 @@
 //! WR-644 (the fork's tangency-labs/smlib@2223108; once the opt-in `fillet_mitre_gap_patch`): two rounds
-//! mitred at a face's concave corner (`fillet_mitre_concave_face_corners`, WR-642) whose walls
+//! mitred at a face's concave corner (WR-642) whose walls
 //! lean differently, so that their rails meet the corner edge at two places, fill the gap past
 //! the corner edge with a patch on the side wall's continuation. The fork's case: a sloped
 //! basin's rim rounded r 0.5 (SolidCraft's `1080-fillet-sloped-basin-1-mm-rim-r0-5-4-edges`).
@@ -17,6 +17,7 @@ use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::curve::curve::Curve;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::primitive::api_primitives::create_box;
@@ -28,7 +29,6 @@ use solidcore::{Brep, Kernel};
 fn kernel() -> Kernel {
     let mut k = Kernel::default();
     k.fixes.fillet_trace_reaches_rails = true;
-    k.fixes.fillet_mitre_concave_face_corners = true;
     k
 }
 
@@ -193,8 +193,8 @@ fn legs_to_chords(basin: Basin, d: f64, n: usize) -> Vec<f64> {
     run.iter()
         .take(n)
         .map(|&w| {
-            let alpha = core::f64::consts::PI - (20.0f64).atan2(w);
-            2.0 * d * (alpha / 2.0).sin()
+            let alpha = core::f64::consts::PI - det::atan2(20.0f64, w);
+            2.0 * d * det::sin(alpha / 2.0)
         })
         .collect()
 }

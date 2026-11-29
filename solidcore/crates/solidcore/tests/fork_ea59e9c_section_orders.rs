@@ -40,13 +40,14 @@ use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::vector2d::Point2;
 use solidcore::kernel::{KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3, PI};
 use solidcore::nurbs::b_spline_curve::p1::{
     BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
 };
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
-use solidcore::surface::surface::Surface;
+use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::edge;
@@ -61,7 +62,7 @@ type P2 = [f64; 2];
 /// The G^n section in a section's plane: `c1[k]`, `c2[k]` (k = 0..n) the faces' jets at the
 /// contacts, `T_i(u) = sum_k c_ik (u - 1)^k`.
 fn gn_section(n: usize, w: f64, c1: &[P2], c2: &[P2], t: f64) -> P2 {
-    let (a, b) = ((1.0 - t).powi(n as i32 + 1), t.powi(n as i32 + 1));
+    let (a, b) = (det::powi(1.0 - t, n as i32 + 1), det::powi(t, n as i32 + 1));
     let f = a / (a + b);
     let u1 = -t / (1.0 - w + w * t);
     let u2 = (t - 1.0) / (1.0 - w * t);
@@ -330,7 +331,7 @@ fn pipe_faces() -> Vec<Quadric> {
 }
 
 fn rho_z(x: Point3) -> P2 {
-    [(x.x - 30.0).hypot(x.y - 20.0), x.z]
+    [det::hypot(x.x - 30.0, x.y - 20.0), x.z]
 }
 
 /// The fork's cases that have a kernel to run on today, with the fork's figures.
@@ -406,7 +407,7 @@ fn running_cases() -> Vec<Case> {
             "box_edge_round",
             Blend::Round(3.0),
             1.0 - PI / 4.0,
-            Box::new(|x| ((x.y - 27.0).hypot(x.z - 17.0) - 3.0).abs()),
+            Box::new(|x| (det::hypot(x.y - 27.0, x.z - 17.0) - 3.0).abs()),
             1,
         ),
         boss_case(
@@ -427,7 +428,7 @@ fn running_cases() -> Vec<Case> {
             26056.1770421533,
             Box::new(|x| {
                 let q = rho_z(x);
-                ((q[0] - 10.0).hypot(q[1] - 12.0) - 2.0).abs()
+                (det::hypot(q[0] - 10.0, q[1] - 12.0) - 2.0).abs()
             }),
             1,
         ),
@@ -447,7 +448,9 @@ fn running_cases() -> Vec<Case> {
             "pipe_on_plate_round",
             Blend::Round(2.0),
             40300.8060669181,
-            Box::new(move |x| ((x.y - 20.0 - pipe_g).hypot(x.z - 10.0 - pipe_d) - pipe_d).abs()),
+            Box::new(move |x| {
+                (det::hypot(x.y - 20.0 - pipe_g, x.z - 10.0 - pipe_d) - pipe_d).abs()
+            }),
             1,
         ),
         Case {
@@ -645,7 +648,7 @@ fn grade(case: &Case, k: &mut Kernel) -> Graded {
             .push(format!("{} failed validity tests", lines.len()));
     }
     let tight = [1e-9, 1e-7, 1e-5, 1e-3];
-    let loose = [1f64.to_radians().tan(), 0.01, 0.001, 0.0001];
+    let loose = [det::tan(1f64.to_radians()), 0.01, 0.001, 0.0001];
     let (mut blends, mut seams) = (0, 0);
     let ids: Vec<FaceId> = b.faces().ids().collect();
     let edges: Vec<EdgeId> = b.edge_list().to_vec();
@@ -757,9 +760,7 @@ fn solidcraft_kernel() -> Kernel {
     let mut k = Kernel::new(&KernelOptions::default());
     let mut f = UpstreamFixes::default();
     for &name in UpstreamFixes::NAMES {
-        if name != "geometric_g2_continuity" {
-            *f.flag_mut(name).unwrap() = true;
-        }
+        *f.flag_mut(name).unwrap() = true;
     }
     k.fixes = f;
     k
@@ -820,14 +821,41 @@ fn on_the_default_kernel_the_variable_round_lies_on_its_cone() {
 }
 
 /// Upstream traces a chord round a circle: 3.07e-5 off the cone it should lie on, where the
-/// fork builds the cone (`fillet_chamfer_cone_on_arc`).
+/// fork builds the cone (`fillet_chamfer_cone_on_arc`). The default kernel builds the chord
+/// as its definition: each station's chord runs between the feet on the plane and on the
+/// boss, at the same offsets all round the circle, so it is a ruling of that cone and the
+/// chamfer passes the case's grade (on the cone to 1e-9, its volume and seams).
 #[test]
-fn the_boss_root_s_chord_is_exact_only_with_the_cone_on_the_arc() {
+fn the_boss_root_s_chord_is_exact_as_its_definition_and_with_the_cone_on_the_arc() {
     let case = named(BOSS_CHAMFER);
-    let g = grade(&case, &mut Kernel::default());
-    println!("{BOSS_CHAMFER}: {g:?}");
-    assert!((g.off - 3.07e-5).abs() <= 0.01 * 3.07e-5, "{g:?}");
-    assert_eq!(g.problems.len(), 1, "{g:?}");
+    assert_passes(&case, &mut Kernel::default());
+    // the chamfer face is a chamfer by its definition, its net proved within its bound
+    let mut k = Kernel::default();
+    let mut b = (case.build)(&mut k).unwrap();
+    let before = b.face_list().to_vec();
+    let e = pick(&k, &b, case.pick);
+    let Blend::Chord(d) = case.blend else {
+        panic!("the boss root's chamfer is a chord")
+    };
+    chord(&mut k, &mut b, e, d).unwrap();
+    let mut chamfers = 0;
+    for &f in b.face_list() {
+        if before.contains(&f) {
+            continue;
+        }
+        let s = b.face(f).unwrap().surface.clone().unwrap();
+        if let SurfaceKind::ProceduralBlend(pb) = s.kind() {
+            assert!(pb.chamfer().is_some(), "{f:?} is not a chamfer");
+            let proved = pb.recertify(&k).unwrap();
+            assert!(
+                proved <= pb.bound(),
+                "{f:?}: {proved:e} past {:e}",
+                pb.bound()
+            );
+            chamfers += 1;
+        }
+    }
+    assert!(chamfers >= 1, "no chamfer by its definition");
     let mut k = Kernel::default();
     k.fixes.fillet_chamfer_cone_on_arc = true;
     assert_passes(&case, &mut k);
@@ -846,7 +874,7 @@ fn the_grading_refuses_a_wrong_volume_blend_and_order() {
     let volume = refused(&|c| c.volume *= 1.000_001);
     assert!(volume[0].contains("volume"), "{volume:?}");
     let blend = refused(&|c| {
-        c.off = Box::new(|x| ((x.y - 27.0).hypot(x.z - 17.0) - 3.000_001).abs());
+        c.off = Box::new(|x| (det::hypot(x.y - 27.0, x.z - 17.0) - 3.000_001).abs());
     });
     assert!(blend[0].contains("off the exact blend"), "{blend:?}");
     for order in [0, 2] {
@@ -927,12 +955,12 @@ fn the_sections_give_the_fork_s_volumes_on_the_pipe() {
         let mut pts = section(n, w, &plate, &pipe);
         // the pipe's arc back from its contact to the edge (28, 10), the plate's line after it
         let (a0, a1) = (
-            (pts[pts.len() - 1][1] - 16.0).atan2(pts[pts.len() - 1][0] - 20.0),
-            (10.0f64 - 16.0).atan2(8.0),
+            det::atan2(pts[pts.len() - 1][1] - 16.0, pts[pts.len() - 1][0] - 20.0),
+            det::atan2(10.0f64 - 16.0, 8.0),
         );
         for i in 1..=20_000 {
             let a = a0 + (a1 - a0) * f64::from(i) / 20_000.0;
-            pts.push([20.0 + 10.0 * a.cos(), 16.0 + 10.0 * a.sin()]);
+            pts.push([20.0 + 10.0 * det::cos(a), 16.0 + 10.0 * det::sin(a)]);
         }
         area_and_moment(&pts, 0.0).0.abs()
     };
@@ -1201,7 +1229,7 @@ fn balls_envelope_volume(law: &BSplineCurve) -> f64 {
     // the top of the union of the balls' discs in the plane `y` at `x`
     let top = |x: f64, y: f64| -> f64 {
         let disc = |s: f64, r: f64| {
-            let h2 = r * r - (y - 20.0 * s).powi(2) - (x - 10.0 + r).powi(2);
+            let h2 = r * r - det::powi(y - 20.0 * s, 2) - det::powi(x - 10.0 + r, 2);
             if h2 < 0.0 {
                 f64::NEG_INFINITY
             } else {
@@ -1241,9 +1269,9 @@ fn balls_envelope_volume(law: &BSplineCurve) -> f64 {
                 let a0 = PI / 2.0 * f64::from(q) / 8.0;
                 let a1 = PI / 2.0 * f64::from(q + 1) / 8.0;
                 for (th, wt) in nodes(a0, a1) {
-                    let x = 10.0 - r + r * th.sin();
+                    let x = 10.0 - r + r * det::sin(th);
                     let z = top(x, y).clamp(30.0 - r, 30.0);
-                    area += (30.0 - z) * r * th.cos() * wt;
+                    area += (30.0 - z) * r * det::cos(th) * wt;
                 }
             }
             removed += area * wy;
@@ -1282,16 +1310,14 @@ fn holds_case() -> Case {
 /// balls, passes `Level2`, has the volume of its balls' envelope ([`HOLDS_VOLUME`]), and is G1
 /// along both seams; its exact circles take one arc count and its end point their weights
 /// (WR-711). Its exact circles are skinned between the trace's stations, so the round stays
-/// on its balls only where the stations follow the law (`fillet_variable_span_follows_fillet`,
-/// the fork's 4438859): without it the default kernel's round is 5.0e-4 off them and its volume
-/// 1.2e-7 over the envelope's (upstream's approximated arcs, which a round no longer takes,
-/// were within the grade there).
+/// on its balls only where the stations follow the law (WR-646, the fork's 4438859, now the
+/// only path): without it the round was 5.0e-4 off them and its volume 1.2e-7 over the
+/// envelope's (upstream's approximated arcs, which a round no longer takes, were within the
+/// grade there).
 #[test]
 fn the_progressive_cubic_variable_round_lies_on_its_balls_union_and_is_g1() {
     let case = holds_case();
-    let mut k = Kernel::default();
-    k.fixes.fillet_variable_span_follows_fillet = true;
-    assert_passes(&case, &mut k);
+    assert_passes(&case, &mut Kernel::default());
     assert_passes(&case, &mut solidcraft_kernel());
 }
 
@@ -1440,7 +1466,7 @@ fn constant_distance_round_on_an_oblique_cylinder(tilt: f64, l: f64) -> (f64, f6
             let x = c.evaluate_point(&k, ivl.evaluate(0.25)).unwrap();
             let y = c.evaluate_point(&k, ivl.evaluate(0.75)).unwrap();
             // (not the bottom circle, and not the cylinder's vertical seam)
-            x.z > 5.0 && (x.x - y.x).hypot(x.y - y.y) > 1e-6
+            x.z > 5.0 && det::hypot(x.x - y.x, x.y - y.y) > 1e-6
         })
         .collect();
     assert!(!top.is_empty(), "no top edge");
@@ -1459,7 +1485,7 @@ fn constant_distance_round_on_an_oblique_cylinder(tilt: f64, l: f64) -> (f64, f6
     };
     let n = [1.0, -1.0]
         .into_iter()
-        .map(|sx| Vec3::new(sx * a.sin(), 0.0, a.cos()))
+        .map(|sx| Vec3::new(sx * det::sin(a), 0.0, det::cos(a)))
         .min_by(|p, q| {
             (x_far - p0)
                 .dot(*p)
@@ -1512,7 +1538,7 @@ fn constant_distance_round_on_an_oblique_cylinder(tilt: f64, l: f64) -> (f64, f6
     );
     // the closed-form balls
     let ball = |phi: f64| {
-        let u = Vec3::new(phi.cos(), phi.sin(), 0.0);
+        let u = Vec3::new(det::cos(phi), det::sin(phi), 0.0);
         let r = l / (2.0 - 2.0 * n.dot(u)).sqrt();
         // `n.c = n.p0 - r`, `c = (R - r) u + z e_z`
         let z = (n.dot(p0) - r - (R - r) * n.dot(u)) / n.z;
@@ -1578,8 +1604,8 @@ fn constant_distance_round_on_an_oblique_cylinder(tilt: f64, l: f64) -> (f64, f6
     assert!(rounds >= 1, "no round face");
     assert_eq!(measured, rounds * 401 * 33, "every point measured");
     let (r_lo, r_hi) = (
-        l / (2.0 + 2.0 * a.sin()).sqrt(),
-        l / (2.0 - 2.0 * a.sin()).sqrt(),
+        l / (2.0 + 2.0 * det::sin(a)).sqrt(),
+        l / (2.0 - 2.0 * det::sin(a)).sqrt(),
     );
     (off, tol, r_lo, r_hi)
 }

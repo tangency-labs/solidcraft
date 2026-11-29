@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Build and package SolidCraft for macOS:
 #
-#   $DIST/solidcraft-<version>-macos-<arch>.dmg        SolidCraft.app (with solidcraft-cli inside) on a
+#   $DIST/solidcraft-<version>-macos-<arch>.dmg        SolidCraft.app (with solidcraft-cli and the
+#                                                      Quick Look extensions inside) on a
 #                                                      drag-to-Applications DMG with a drawn window
 #                                                      (assets/platforms/macos/dmg)
-#   $DIST/solidcraft-cli-<version>-macos-<arch>.zip    the headless CLI (and its solvecraft-cli
-#                                                      compatibility alias) with the licence files
+#   $DIST/solidcraft-cli-<version>-macos-<arch>.zip    the headless CLI with the licence files
 #
 # Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build] [--sign]
 #        packaging/macos/package.sh --build-only <rust-target>
@@ -28,10 +28,12 @@ set -euo pipefail
 # The same reverse-DNS id as the Linux APP_ID.
 MACOS_BUNDLE_ID=io.tangencylabs.solidcraft
 
-# sign_code <path> [identifier] [entitlements]: Developer ID with the hardened runtime and a secure
-# timestamp, or the ad-hoc signature (Apple silicon refuses unsigned code) without an identity.
+# sign_code <path> [identifier] [entitlements] [always]: Developer ID with the hardened runtime and
+# a secure timestamp, or the ad-hoc signature (Apple silicon refuses unsigned code) without an
+# identity. The entitlements go on Developer ID signatures only, or on every signature with
+# `always` (the Quick Look extensions' sandbox, which macOS requires before it loads them).
 sign_code() {
-  local path="$1" identifier="${2:-}" entitlements="${3:-}"
+  local path="$1" identifier="${2:-}" entitlements="${3:-}" always="${4:-}"
   local args=(--force)
   if [ -n "$SIGN_IDENTITY" ]; then
     args+=(--sign "$SIGN_IDENTITY" --options runtime --timestamp)
@@ -39,7 +41,9 @@ sign_code() {
     args+=(--sign - --timestamp=none)
   fi
   if [ -n "$identifier" ]; then args+=(--identifier "$identifier"); fi
-  if [ -n "$entitlements" ] && [ -n "$SIGN_IDENTITY" ]; then args+=(--entitlements "$entitlements"); fi
+  if [ -n "$entitlements" ] && { [ -n "$SIGN_IDENTITY" ] || [ "$always" = always ]; }; then
+    args+=(--entitlements "$entitlements")
+  fi
   codesign "${args[@]}" "$path"
 }
 
@@ -139,13 +143,31 @@ APP="$WORK/SolidCraft.app"
 DMG="$DIST/solidcraft-$VERSION-macos-$ARCH.dmg"
 CLI_ZIP="$DIST/solidcraft-cli-$VERSION-macos-$ARCH.zip"
 
+# The architecture name the app's symbol index uses, matching `std::env::consts::ARCH`.
+arch_of() {
+  case "$1" in
+    aarch64-apple-darwin) echo aarch64 ;;
+    x86_64-apple-darwin) echo x86_64 ;;
+    *) echo "unknown target $1" >&2; return 1 ;;
+  esac
+}
+
+# The crash symbol index for one target: the app ships stripped, so this is where its frame names
+# live (docs/crash-reports.md, xtask/src/symbols.rs). Written from the unstripped binary; strip
+# does not move addresses.
+write_symbols() {
+  local target="$1"
+  (cd "$ROOT" && cargo xtask symbols "$CARGO_TARGET_DIR/$target/release/solidcraft" --out "$CARGO_TARGET_DIR/$target/release/solidcraft.sym.gz")
+}
+
 if [ -n "$BUILD_ONLY" ]; then
   case "$BUILD_ONLY" in
     aarch64-apple-darwin | x86_64-apple-darwin) ;;
     *) echo "unknown --build-only target $BUILD_ONLY" >&2; exit 2 ;;
   esac
   echo "==> SolidCraft $VERSION for macOS ($BUILD_ONLY, build only)"
-  (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli --target "$BUILD_ONLY")
+  (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli -p solidcraft-quicklook --target "$BUILD_ONLY")
+  write_symbols "$BUILD_ONLY"
   exit 0
 fi
 
@@ -153,17 +175,27 @@ echo "==> SolidCraft $VERSION for macOS ($ARCH)"
 if [ "$SKIP_BUILD" = 0 ]; then
   args=()
   for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
-  (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli "${args[@]}")
+  (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli -p solidcraft-quicklook "${args[@]}")
+  for t in "${TARGETS[@]}"; do write_symbols "$t"; done
 fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
-for bin in solidcraft solidcraft-cli solvecraft-cli; do
+# The Quick Look extensions (apps/solidcraft-quicklook): Finder icons and Space previews of designs.
+EXTENSIONS=(thumbnail preview)
+for bin in solidcraft solidcraft-cli solidcraft-thumbnail-extension solidcraft-preview-extension; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
   lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
   lipo -info "$WORK/bin/$bin"
 done
+# Both programs ship without their symbol tables, as on Linux (packaging/linux/package.sh): about
+# 104 MB of each architecture for the app, 86 MB for the CLI, which kept its Python wheels over
+# PyPI's 100 MB limit. The app's frame names are in the symbol indexes written above instead
+# (docs/crash-reports.md). Stripped here, before anything is signed, so every copy carries the same
+# signed bytes.
+strip "$WORK/bin/solidcraft" "$WORK/bin/solidcraft-cli"
+codesign --force --sign - --timestamp=none "$WORK/bin/solidcraft-cli" # runnable here (Apple silicon) until signed for good below
 
 # ---- SolidCraft.app ----------------------------------------------------------------------------
 echo "==> assembling $APP"
@@ -176,15 +208,35 @@ cp "$WORK/bin/solidcraft-cli" "$APP/Contents/MacOS/solidcraft-cli"
 # Keep compiled resources so packaging also works on runners with older Xcode versions.
 cp "$ROOT/assets/icons/app/macos/exports/Assets.car" "$APP/Contents/Resources/Assets.car"
 cp "$ROOT/assets/icons/app/macos/exports/icon.icns" "$APP/Contents/Resources/SolidCraft.icns"
+# The crash symbol indexes, one per architecture, beside the stripped app (docs/crash-reports.md).
+if [ "$ARCH" = universal ]; then archs=(aarch64 x86_64); else archs=("$(arch_of "${TARGETS[0]}")"); fi
+for arch in "${archs[@]}"; do
+  cp "$CARGO_TARGET_DIR/${arch}-apple-darwin/release/solidcraft.sym.gz" "$APP/Contents/Resources/SolidCraft-$arch.sym.gz"
+done
 mkdir -p "$APP/Contents/Resources/Licenses"
 copy_docs "$APP/Contents/Resources/Licenses"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" "$ROOT/assets/platforms/macos/Info.plist.in" >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
+# The Quick Look extensions: macOS registers them from Contents/PlugIns when the app is installed.
+# Each is a bundle of its own (CFBundlePackageType XPC!) with a sandboxed signature.
+for ext in "${EXTENSIONS[@]}"; do
+  name="$(tr '[:lower:]' '[:upper:]' <<<"${ext:0:1}")${ext:1}"
+  appex="$APP/Contents/PlugIns/SolidCraft$name.appex"
+  mkdir -p "$appex/Contents/MacOS"
+  cp "$WORK/bin/solidcraft-$ext-extension" "$appex/Contents/MacOS/solidcraft-$ext-extension"
+  sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
+    "$ROOT/assets/platforms/macos/${name}Extension.Info.plist.in" >"$appex/Contents/Info.plist"
+  plutil -lint "$appex/Contents/Info.plist"
+done
 # Signature over the whole bundle. Nested code is signed first: the bundle signature refuses an
 # unsigned helper in Contents/MacOS. The entitlements go on the bundle (they apply to the main
-# executable): the 3D mouse driver is loaded by the app, not by the CLI.
+# executable): the 3D mouse driver is loaded by the app, not by the CLI. The extensions get their
+# sandbox entitlements even when ad-hoc signed.
 sign_code "$APP/Contents/MacOS/solidcraft-cli" "$MACOS_BUNDLE_ID.cli" "$SCRIPT_DIR/cli-entitlements.plist"
+for appex in "$APP"/Contents/PlugIns/*.appex; do
+  sign_code "$appex" "" "$SCRIPT_DIR/quicklook-entitlements.plist" always
+done
 sign_code "$APP" "" "$SCRIPT_DIR/entitlements.plist"
 codesign --verify --strict --deep --verbose=2 "$APP"
 if [ -n "$SIGN_IDENTITY" ]; then
@@ -196,6 +248,11 @@ if [ -n "$SIGN_IDENTITY" ]; then
   grep -q 'com.apple.security.cs.disable-library-validation' <<<"$info"
 fi
 test -x "$APP/Contents/MacOS/solidcraft-cli" || { echo "solidcraft-cli is missing from $APP" >&2; exit 1; }
+for appex in "$APP"/Contents/PlugIns/SolidCraft{Thumbnail,Preview}.appex; do
+  # macOS loads an extension only when it is sandboxed.
+  info="$(codesign --display --entitlements - --xml "$appex" 2>/dev/null)"
+  grep -q 'com.apple.security.app-sandbox' <<<"$info" || { echo "$appex is not sandboxed" >&2; exit 1; }
+done
 if [ "$NOTARIZE" = 1 ]; then
   # Staple the app itself, so a copy dragged out of the DMG opens offline too.
   echo "==> notarizing $APP"
@@ -270,9 +327,6 @@ CLI_DIR="$WORK/solidcraft-cli-$VERSION-macos-$ARCH"
 mkdir -p "$CLI_DIR"
 cp "$WORK/bin/solidcraft-cli" "$CLI_DIR/"
 sign_code "$CLI_DIR/solidcraft-cli" "$MACOS_BUNDLE_ID.cli" "$SCRIPT_DIR/cli-entitlements.plist"
-# Compatibility shim (docs/compatibility.md): the old CLI name forwards to solidcraft-cli.
-cp "$WORK/bin/solvecraft-cli" "$CLI_DIR/"
-sign_code "$CLI_DIR/solvecraft-cli" "$MACOS_BUNDLE_ID.cli-alias" "$SCRIPT_DIR/cli-entitlements.plist"
 copy_docs "$CLI_DIR"
 rm -f "$CLI_ZIP"
 ditto -c -k --keepParent "$CLI_DIR" "$CLI_ZIP"

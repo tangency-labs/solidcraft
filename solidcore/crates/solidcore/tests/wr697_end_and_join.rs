@@ -12,6 +12,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // test helpers
+use solidcore::math::det;
+
 #[path = "support/volume_leak.rs"]
 mod volume_leak;
 use solidcore::blend::blend_corner::{BlendCornerEvent, BlendEnd};
@@ -34,14 +36,12 @@ use solidcore::topology::{edge, vertex, EdgeId};
 use solidcore::{Brep, Kernel};
 use std::f64::consts::PI;
 
-/// Every fix but `geometric_g2_continuity`.
+/// Every fix.
 fn all_fixes() -> Kernel {
     let mut k = Kernel::default();
     let mut f = UpstreamFixes::default();
     for &name in UpstreamFixes::NAMES {
-        if name != "geometric_g2_continuity" {
-            *f.flag_mut(name).unwrap() = true;
-        }
+        *f.flag_mut(name).unwrap() = true;
     }
     k.fixes = f;
     k
@@ -215,10 +215,10 @@ fn a_mixed_convexity_end_s_rail_ends_on_the_end_face_s_surface() {
     let mut removed = 0.0;
     for i in 0..=n {
         let t = f64::from(i) * h;
-        let f = (2.0 - 2.0 * t.cos())
-            * (40.0 - (400.0 - (2.0 * t.sin() - 2.0).powi(2)).sqrt())
+        let f = (2.0 - 2.0 * det::cos(t))
+            * (40.0 - (400.0 - det::powi(2.0 * det::sin(t) - 2.0, 2)).sqrt())
             * 2.0
-            * t.cos();
+            * det::cos(t);
         let w = if i == 0 || i == n {
             1.0
         } else if i % 2 == 1 {
@@ -454,7 +454,7 @@ fn teardrop_area_and_length() -> (f64, f64) {
             let (c, d) = teardrop_point(0.5 * (a + b) + 0.5 * (b - a) * x);
             let w = w * 0.5 * (b - a);
             area += w * 0.5 * (c[0] * d[1] - c[1] * d[0]);
-            length += w * d[0].hypot(d[1]);
+            length += w * det::hypot(d[0], d[1]);
         }
     }
     (area, length)
@@ -480,7 +480,7 @@ fn a_closed_convex_rim_meeting_itself_at_an_angle_is_rounded() {
     let rim = [[15.5, 0.0, 10.0]];
     for r in [0.5, 1.0] {
         let want = 10.0 * area - length * r * r * (1.0 - PI / 4.0)
-            + (3.0 * PI / 4.0 + 1.0) * r.powi(3) * (5.0 / 3.0 - PI / 2.0);
+            + (3.0 * PI / 4.0 + 1.0) * det::powi(r, 3) * (5.0 / 3.0 - PI / 2.0);
         let mut k = all_fixes();
         let mut b = teardrop_prism(&mut k);
         round(&mut k, &mut b, &rim, r);
@@ -587,11 +587,9 @@ use solidcore::surface::procedural_blend::BlendNet;
 use solidcore::surface::surface::Surface;
 use solidcore::topology::face::p2 as face2;
 
-/// The step's front edge rounded r 2 into an End on `wall`, with or without
-/// `fillet_round_as_definition`.
-fn end_on(wall: fn(&mut Kernel) -> Brep, definition: bool) -> (Kernel, Brep) {
+/// The step's front edge rounded r 2 into an End on `wall`.
+fn end_on(wall: fn(&mut Kernel) -> Brep) -> (Kernel, Brep) {
     let mut k = all_fixes();
-    k.fixes.fillet_round_as_definition = definition;
     let mut b = wall(&mut k);
     round(&mut k, &mut b, &[[30.0, 0.0, 10.0]], 2.0);
     (k, b)
@@ -607,30 +605,6 @@ fn corner_faces(b: &Brep, kind: CornerKind) -> Vec<Surface> {
             s.procedural_blend()
                 .and_then(|d| d.corner())
                 .is_some_and(|c| c.kind() == kind)
-        })
-        .collect()
-}
-
-/// Every face's surface over a 9 x 9 grid of its natural domain, as bits.
-fn face_bits(k: &Kernel, b: &Brep) -> Vec<Vec<[u64; 3]>> {
-    get_faces(b)
-        .unwrap()
-        .into_iter()
-        .filter_map(|f| face2::surface(b, f).unwrap())
-        .map(|s| {
-            let d = s.natural_uv_domain_with_nurb(k).unwrap();
-            let mut pts = Vec::new();
-            for i in 0..=8 {
-                for j in 0..=8 {
-                    let u = d.min().x + (d.max().x - d.min().x) * f64::from(i) / 8.0;
-                    let v = d.min().y + (d.max().y - d.min().y) * f64::from(j) / 8.0;
-                    let p = s
-                        .evaluate_point(k, solidcore::geom::vector2d::Point2::new(u, v))
-                        .unwrap();
-                    pts.push([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
-                }
-            }
-            pts
         })
         .collect()
 }
@@ -653,7 +627,7 @@ fn moved(rec: &SupportRecord, by: f64) -> SupportRecord {
 #[test]
 fn the_end_patches_are_their_definitions() {
     for wall in [cylinder_wall as fn(&mut Kernel) -> Brep, sloped_wall] {
-        let (k, mut b) = end_on(wall, true);
+        let (k, b) = end_on(wall);
         let ends = corner_faces(&b, CornerKind::End);
         assert_eq!(ends.len(), 1);
         for s in &ends {
@@ -663,18 +637,13 @@ fn the_end_patches_are_their_definitions() {
             assert!(d.support(0).is_some());
             assert_eq!(d.recertify(&k).unwrap(), 0.0);
         }
-        // the volume and every surface bit for bit as without the definition
-        let (k0, mut b0) = end_on(wall, false);
-        assert!(corner_faces(&b0, CornerKind::End).is_empty());
-        assert_eq!(volume(&k, &mut b).to_bits(), volume(&k0, &mut b0).to_bits());
-        assert_eq!(face_bits(&k, &b), face_bits(&k0, &b0));
     }
 }
 
 #[test]
 fn an_end_patch_round_trips_through_its_record() {
     for wall in [cylinder_wall as fn(&mut Kernel) -> Brep, sloped_wall] {
-        let (k, b) = end_on(wall, true);
+        let (k, b) = end_on(wall);
         for s in corner_faces(&b, CornerKind::End) {
             let rec = corner_to_record(&k, &s).unwrap();
             let json = serde_json::to_string(&rec).unwrap();
@@ -691,7 +660,7 @@ fn an_end_patch_round_trips_through_its_record() {
 #[test]
 fn an_end_patch_off_its_support_is_refused() {
     for wall in [cylinder_wall as fn(&mut Kernel) -> Brep, sloped_wall] {
-        let (k, b) = end_on(wall, true);
+        let (k, b) = end_on(wall);
         let s = &corner_faces(&b, CornerKind::End)[0];
         let CornerRecord::End(rec) = corner_to_record(&k, s).unwrap() else {
             panic!("not an end's record");
@@ -717,7 +686,7 @@ fn an_end_patch_off_its_support_is_refused() {
 /// halfway along the second; the corner's vertex at (50, 0, 2).
 fn kinked_plate(k: &mut Kernel, kink: f64, convex: bool) -> (Brep, [[f64; 3]; 2]) {
     let t = if convex { -kink } else { kink }.to_radians();
-    let (u, n) = ([t.cos(), t.sin()], [t.sin(), -t.cos()]);
+    let (u, n) = ([det::cos(t), det::sin(t)], [det::sin(t), -det::cos(t)]);
     let p = [
         [0.0, 0.0],
         [50.0, 0.0],
@@ -817,7 +786,11 @@ fn a_near_straight_corner_joins_only_below_the_intersection_tolerance() {
             // behind it (reach R = 1 on the cap, the walls square to it)
             let gap = joint_gap(&k, &mut b, [50.0, 0.0, 2.0]);
             let beta = kink.to_radians();
-            let want_gap = if convex { 1.0 / beta.cos() - 1.0 } else { beta };
+            let want_gap = if convex {
+                1.0 / det::cos(beta) - 1.0
+            } else {
+                beta
+            };
             if want == Join {
                 assert!(
                     (gap - want_gap).abs() <= 1e-4 * want_gap,
@@ -973,7 +946,7 @@ fn drafted_plate(
     z: f64,
 ) -> (Brep, [[f64; 3]; 2], [f64; 3]) {
     let t = if convex { -kink } else { kink }.to_radians();
-    let (u, n) = ([t.cos(), t.sin()], [t.sin(), -t.cos()]);
+    let (u, n) = ([det::cos(t), det::sin(t)], [det::sin(t), -det::cos(t)]);
     let p = [
         [0.0, 0.0],
         [50.0, 0.0],
@@ -1037,9 +1010,9 @@ fn drafted_plate(
 fn a_near_straight_corner_s_join_holds_on_acute_and_obtuse_wedges() {
     let d = 30.0_f64.to_radians();
     let a_max = 2e-5_f64;
-    let (c, s) = (d.cos(), d.sin());
-    let a_max = 2.0 * (a_max / 2.0).atan();
-    let k_max = ((a_max.cos() - s * s) / (c * c)).acos().to_degrees();
+    let (c, s) = (det::cos(d), det::sin(d));
+    let a_max = 2.0 * det::atan(a_max / 2.0);
+    let k_max = det::acos((det::cos(a_max) - s * s) / (c * c)).to_degrees();
     for z in [0.0, -2.0] {
         for (f, want) in [
             (0.97, BlendCornerEvent::Join),

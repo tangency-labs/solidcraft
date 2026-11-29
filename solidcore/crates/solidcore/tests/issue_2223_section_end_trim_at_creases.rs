@@ -8,7 +8,7 @@
 //! only a lone round both of whose ends are section ends, so with the rim picked too the
 //! fillet was refused (`FilletErrorType::NoRoom`, 1001 in `cliff_overflow`). With WR-706 the
 //! section-ended round is trimmed at its creases and sewn in with the rim's round
-//! (`fillet_overflow_trim_at_creases`, WR-695).
+//! (WR-695, once `fillet_overflow_trim_at_creases`).
 //!
 //! Expected values are closed form, not the fork's: at tangency-labs/smlib 5e8c9c1 the fork
 //! leaves the corner arc unrounded (rim alone, corner alone and both remove 7.95867347,
@@ -45,6 +45,7 @@ use solidcore::error::SolidError;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::{create_arc, create_line_segment};
 use solidcore::query::api_queries::edge_closest_point;
@@ -64,10 +65,12 @@ const CORNER: [f64; 3] = [3.414_213_56, 32.525_324_7, 2.0];
 /// `SmApiFilletEdges` r 0.5).
 const RIM_REMOVED: f64 = 7.958_672_926_831_696;
 /// What the rim's round removes alone here, as #2176's test pins it: 1.5e-8 less than the
-/// fork's [`RIM_REMOVED`], which (as this before #16735, 7.9586729268771705) includes the
-/// volume integrator's leak through the round's tolerant edges. #2176's test checks the move
-/// is within that leak's bound and independent of the origin.
-const RIM_MEASURED: f64 = 7.958_672_912_139_264;
+/// fork's [`RIM_REMOVED`], which (as this with Runge-Kutta trim pieces before #16735,
+/// 7.9586729268771705) includes the volume integrator's leak through the round's tolerant edges. #2176's test checks the move
+/// is within that leak's bound and independent of the origin. Since the trim pieces integrate
+/// by Gauss-Kronrod (#14460) it is 1.5e-8 less (forced to accuracy 1e-12 Gauss-Kronrod gives it
+/// to 4.6e-13); with Runge-Kutta trim pieces it was 7.958672912139264, 3.0e-10 more.
+const RIM_MEASURED: f64 = 7.958_672_911_836_402;
 
 /// Every opt-in fix on (as in the issue).
 fn kernel() -> Kernel {
@@ -122,7 +125,7 @@ fn arc(c: (f64, f64), r: f64, from: f64, to: f64) -> Curve {
 
 /// R25 disc with a tab (sides x = +-4, R2 corners, top y = 280/9 + 2), 2 thick.
 fn plate(k: &mut Kernel) -> Brep {
-    let t = (4.0_f64 / 25.0).acos();
+    let t = det::acos(4.0_f64 / 25.0);
     let y = (625.0_f64 - 16.0).sqrt();
     let cy = 280.0 / 9.0;
     let curves = [

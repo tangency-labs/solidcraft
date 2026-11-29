@@ -22,6 +22,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Surface as BSurface};
 
 use super::{R, unsupported};
+use solidcore::math::det;
 
 /// A turn round the axis in the parameter of a form on the quarter grid.
 const FORM_TURN: f64 = 4.0;
@@ -74,7 +75,7 @@ fn axis(label: &BSurface) -> R<Axis> {
             Box::new(move |_| r)
         }
         BSurface::Cone { radius_at_origin, half_angle, .. } => {
-            let (r, slope) = (*radius_at_origin, half_angle.tan());
+            let (r, slope) = (*radius_at_origin, det::tan(*half_angle));
             Box::new(move |h| r + h * slope)
         }
         _ => {
@@ -94,7 +95,7 @@ impl Axis {
         if !(round > 1e-18) {
             return Err(unsupported("an edge of a face that winds round its axis on the axis"));
         }
-        Ok(Spot { theta: y.atan2(x), height: r.dot(self.z), d_theta: (x * d.dot(self.y) - y * d.dot(self.x)) / round, d_height: d.dot(self.z) })
+        Ok(Spot { theta: det::atan2(y, x), height: r.dot(self.z), d_theta: (x * d.dot(self.y) - y * d.dot(self.x)) / round, d_height: d.dot(self.z) })
     }
 }
 
@@ -103,8 +104,8 @@ fn along(theta: f64) -> (f64, f64) {
     let q = (theta / FRAC_PI_2).floor();
     let psi = (theta - q * FRAC_PI_2).clamp(0.0, FRAC_PI_2);
     let eighth = FRAC_PI_8;
-    let t = (0.5 * psi - eighth).tan();
-    (form::param(theta), 0.25 * (1.0 + t * t) / eighth.tan())
+    let t = det::tan(0.5 * psi - eighth);
+    (form::param(theta), 0.25 * (1.0 + t * t) / det::tan(eighth))
 }
 
 /// A piece of the pcurve: its parameters, and at each end the angle followed from the start (not
@@ -261,7 +262,17 @@ fn hermite_pieces(label: &BSurface, curve: &BCurve, [a, b]: [f64; 2], tol: f64) 
         }
         // A piece over a boundary of the form's quarters is cut at the boundary, any other in half.
         let mid = match verdict {
-            Verdict::Kink(boundary) if (p.theta < boundary) != (q.theta < boundary) => crossing(&ax, &c, [p, q], boundary)?,
+            // The cut lands a rounding to one side of its boundary, so the piece up to it may
+            // still be judged to hold the boundary (where the angle's rate is enclosed too widely
+            // to give its range from its ends). A boundary a piece ends on is not inside it:
+            // cutting there again gives the same piece, so such a piece is halved like any other.
+            Verdict::Kink(boundary)
+                if (p.theta < boundary) != (q.theta < boundary)
+                    && (p.theta - boundary).abs() > KINK_SLACK
+                    && (q.theta - boundary).abs() > KINK_SLACK =>
+            {
+                crossing(&ax, &c, [p, q], boundary)?
+            }
             _ => {
                 let at = p.t + 0.5 * h;
                 let guess = hermite([p.theta, q.theta], [h * p.d_theta, h * q.d_theta], 0.5);
@@ -469,7 +480,7 @@ fn lift_bound(ax: &Axis, source: &Source, [p, q]: [End; 2]) -> R<Verdict> {
     }
     // t = tan(psi/2 - pi/8) runs in [-tan(pi/8), tan(pi/8)] inside a quarter, with
     // dt/dtheta = (1 + t^2)/2, and du/dtheta = c (1 + t^2) for c = 1/(4 tan(pi/8)).
-    let reach = FRAC_PI_8.tan();
+    let reach = det::tan(FRAC_PI_8);
     let mut tangent: Series = [Ivl::from(0.0); 4];
     tangent[0] = Ivl::new(-reach, reach);
     for k in 0..3 {
@@ -488,12 +499,12 @@ fn lift_bound(ax: &Axis, source: &Source, [p, q]: [End; 2]) -> R<Verdict> {
     // u' = g(theta) * theta'; its third coefficient is u/4! * 4 = u / 6.
     let slope = series_mul(&g, &rate);
     let u4 = 6.0 * slope[3].mag();
-    let factor = h.abs().powi(4) / 384.0;
+    let factor = det::powi(h.abs(), 4) / 384.0;
     let (eu, ev) = (factor * u4, factor * v4);
     // The radius over the heights the spline can be at.
     let heights = Ivl::from(p.v) + span * v1;
     let radius = (ax.radius)(heights.lo - ev).abs().max((ax.radius)(heights.hi + ev).abs());
-    let climb = ((ax.radius)(1.0) - (ax.radius)(0.0)).hypot(1.0);
+    let climb = det::hypot((ax.radius)(1.0) - (ax.radius)(0.0), 1.0);
     let bound = radius * 4.0 * reach * eu + climb * ev;
     Ok(if bound.is_finite() { Verdict::Within(bound) } else { Verdict::Unbounded })
 }
@@ -694,6 +705,71 @@ mod tests {
         assert!((start[0] - 4.5).abs() < 1e-12 && (start[1] - 1.4).abs() < 1e-12, "{start:?}");
         let outer = solidcore_ops::pcurve::eval(&pcs[0][0], 0.0).unwrap();
         assert!(outer[0].abs() < 1e-12, "{outer:?}");
+    }
+
+    /// A frame that lies along no coordinate axis, as a part's holes do: its origin and its
+    /// x, y and z axes.
+    fn oblique() -> [Vec3; 4] {
+        let z = Vec3::new(-0.384, 0.923, 0.02).normalized().unwrap();
+        let x = Vec3::new(0.3, 0.1, 1.0).cross(z).normalized().unwrap();
+        [Vec3::new(141.1, 21.6, 20.6), x, z.cross(x), z]
+    }
+
+    /// A helix as CAD systems write one: rational quadratic arcs of a sixth of a turn each (a
+    /// circle's arc seen along the axis, the height rising evenly through the control points),
+    /// `spans` of them over the parameter 0 to 1, about the z axis of `frame`.
+    fn helix([o, x, y, z]: [Vec3; 4], radius: f64, pitch: f64, spans: usize) -> BCurve {
+        let step = TAU / 6.0;
+        let weight = det::cos(0.5 * step);
+        let at = |turn: f64, r: f64, w: f64| {
+            let p = o + x * (r * det::cos(turn)) + y * (r * det::sin(turn)) + z * (pitch * turn / TAU);
+            [w * p.x, w * p.y, w * p.z, w]
+        };
+        let mut knots = vec![0.0; 3];
+        let mut homogeneous = vec![at(0.0, radius, 1.0)];
+        for i in 0..spans {
+            let start = step * i as f64;
+            homogeneous.push(at(start + 0.5 * step, radius / weight, weight));
+            homogeneous.push(at(start + step, radius, 1.0));
+            let knot = if i + 1 == spans { 1.0 } else { (i + 1) as f64 / spans as f64 };
+            knots.extend([knot, knot]);
+        }
+        knots.push(1.0);
+        BCurve::RationalSpline { knots, homogeneous }
+    }
+
+    /// A thread's helix on its cylinder, over most of its eleven turns. A piece that holds a
+    /// boundary of the form's quarters is cut there, and the cut lands a rounding to one side of
+    /// the boundary. Where the enclosure of the angle's rate over the piece up to the cut is too
+    /// wide to say the angle runs one way (it is, about an axis along no coordinate axis), that
+    /// piece was judged to hold the boundary again and cut at the same place, thirty times, and
+    /// the face was refused ("takes more than 4000 pieces"). It is halved instead, and the
+    /// pcurve is made.
+    #[test]
+    fn a_piece_cut_at_a_quarter_boundary_is_not_cut_there_again() {
+        let (radius, pitch, spans) = (4.2, 1.25, 66);
+        let frame = oblique();
+        let [o, x, y, z] = frame;
+        let label = BSurface::Cylinder { frame: solidcore_record::brep::Frame { origin: o.into(), x_axis: x.into(), y_axis: y.into() }, radius };
+        let curve = helix(frame, radius, pitch, spans);
+        let on = CurveEval::new(&curve).unwrap();
+        // The angle the helix is at, counting its turns, and its height.
+        let place = |t: f64| {
+            let d = on.point(t).unwrap() - o;
+            assert!((det::hypot(d.dot(x), d.dot(y)) - radius).abs() < 1e-9, "off the cylinder at {t}");
+            let about = spans as f64 / 6.0 * TAU * t;
+            let angle = det::atan2(d.dot(y), d.dot(x));
+            (angle + TAU * ((about - angle) / TAU).round(), d.dot(z))
+        };
+        for interval in [[0.0176, 0.7958], [0.0855, 0.877], [0.0, 1.0]] {
+            let pc = pcurve(&label, &curve, interval, 0.02).unwrap_or_else(|e| panic!("{interval:?}: {e}"));
+            let [a, b] = pc.interval().unwrap();
+            let (start, end) = (solidcore_ops::pcurve::eval(&pc, a).unwrap(), solidcore_ops::pcurve::eval(&pc, b).unwrap());
+            let ((from, low), (to, high)) = (place(interval[0]), place(interval[1]));
+            // It runs the turns the helix does, and rises as it does.
+            assert!(((end[0] - start[0]) - (form::param(to) - form::param(from))).abs() < 1e-9, "{interval:?}: {start:?} to {end:?}");
+            assert!(((end[1] - start[1]) - (high - low)).abs() < 1e-9, "{interval:?}: {start:?} to {end:?}");
+        }
     }
 
     /// The same hole low in the strip is on its first turn.

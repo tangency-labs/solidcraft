@@ -28,6 +28,7 @@ use solidcore::curve::line::Line;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, KernelOptions};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::sweep::api_brep::{
     create_taper_extrude, create_taper_extrude_with_corner, OffsetCornerType, TaperCornerRefusal,
     TaperExtrude,
@@ -119,7 +120,7 @@ fn assert_rel(a: f64, b: f64, rel: f64) {
 /// h (ab + s o (a + b) + 4 o^2 / 3), s = +1 outward, -1 inward.
 fn drafted_rectangle_volume(outward: bool) -> f64 {
     let (a, b, h) = (20.0_f64, 10.0_f64, 10.0_f64);
-    let o = h * 10.0_f64.to_radians().tan();
+    let o = h * det::tan(10.0_f64.to_radians());
     let s = if outward { 1.0 } else { -1.0 };
     h * (a * b + s * o * (a + b) + 4.0 * o * o / 3.0)
 }
@@ -129,7 +130,7 @@ fn drafted_rectangle_volume(outward: bool) -> f64 {
 /// V = integral (a - 2 t z)(b - 2 t z) dz = b^2 (3 a - b) / (12 t).
 fn strip_volume() -> f64 {
     let (a, b) = (20.0_f64, 2.0_f64);
-    let t = 10.0_f64.to_radians().tan();
+    let t = det::tan(10.0_f64.to_radians());
     b * b * (3.0 * a - b) / (12.0 * t)
 }
 
@@ -169,7 +170,7 @@ fn a_ridge_on_the_far_end_is_still_refused() {
     let curves = strip();
     let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
     // 10 tan(angle) = 1, the half-width
-    let angle = 0.1_f64.atan().to_degrees();
+    let angle = det::atan(0.1_f64).to_degrees();
     let TaperExtrude::Refused(refusal) = create_taper_extrude_with_corner(
         &mut k,
         &refs,
@@ -366,10 +367,10 @@ fn a_drafted_rectangle_has_six_faces() {
 /// wall), so its area is pi r^2 / 2 + d sqrt(r^2 - d^2) + r^2 asin(d / r); Simpson's rule
 /// over the height.
 fn half_disc_cone_volume() -> f64 {
-    let o = 3.0_f64.to_radians().tan();
+    let o = det::tan(3.0_f64.to_radians());
     let area = |t: f64| {
         let (r, d) = (20.0 + t * o, t * o);
-        std::f64::consts::PI * r * r / 2.0 + d * (r * r - d * d).sqrt() + r * r * (d / r).asin()
+        std::f64::consts::PI * r * r / 2.0 + d * (r * r - d * d).sqrt() + r * r * det::asin(d / r)
     };
     let n = 200;
     let h = 10.0 / f64::from(n);
@@ -398,15 +399,29 @@ fn a_half_disc_keeps_its_cone_or_gets_tangent_planes() {
 
 /// A profile curve that is neither a line nor an arc has no exact wall: the
 /// curvature-keeping rule refuses it at its start, and the tangent rule leaves it to
-/// SMLib's offset method.
+/// SMLib's offset method. (A B-spline that is a straight line is a line, #16639.)
 #[test]
 fn a_free_form_corner_is_not_exact() {
-    use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
+    use solidcore::nurbs::b_spline_curve::p1::{
+        BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+    };
     let mut k = kernel();
-    // the rectangle with its bottom side as a plain B-spline
+    // the rectangle with its bottom side a quadratic B-spline bowed out by 0.25
     let mut curves = rectangle();
-    curves[0] =
-        Curve::from(BSplineCurve::create_line_segment(3, p(0.0, 0.0), p(20.0, 0.0)).unwrap());
+    curves[0] = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &[p(0.0, 0.0), p(10.0, -0.5), p(20.0, 0.0)],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap(),
+    );
     let TaperExtrude::Refused(refusal) =
         taper(&mut k, &curves, -10.0, OffsetCornerType::CurveExtension)
     else {
@@ -415,4 +430,104 @@ fn a_free_form_corner_is_not_exact() {
     assert_eq!(refusal.reason, TaperCornerRefusal::NotExact);
     let (faces, _) = built(&mut k, &curves, -10.0, OffsetCornerType::LinearExtension);
     assert_eq!(faces, 14);
+}
+
+/// #16639: the rectangle with its bottom side a straight B-spline segment drafts as the
+/// rectangle of lines under both corner rules (the curvature rule refused it as not exact):
+/// 6 faces, 12 edges, 8 vertices, the prismatoid's volume.
+#[test]
+fn a_straight_spline_side_drafts_as_its_line() {
+    use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
+    let expected = drafted_rectangle_volume(true);
+    let mut curves = rectangle();
+    curves[0] =
+        Curve::from(BSplineCurve::create_line_segment(3, p(0.0, 0.0), p(20.0, 0.0)).unwrap());
+    for corner in [
+        OffsetCornerType::LinearExtension,
+        OffsetCornerType::CurveExtension,
+    ] {
+        let mut k = kernel();
+        let TaperExtrude::Solid(b) = taper(&mut k, &curves, -10.0, corner) else {
+            panic!("{corner:?}: refused");
+        };
+        assert_eq!(
+            (b.faces().len(), b.edges().len(), b.vertices().len()),
+            (6, 12, 8),
+            "{corner:?}"
+        );
+        let (_, v) = built(&mut k, &curves, -10.0, corner);
+        assert_rel(v, expected, 1e-9);
+    }
+}
+
+/// A leg on a foot (#18452, the foot of a lettering "Omega"): the foot's top runs left into a
+/// sharp notch, where a curve (a parabola, so the tangent rule takes SMLib's offset method)
+/// leaves it at 27.5 degrees, 0.83 from the leg's far side, x = 0.
+fn leg_on_a_foot() -> Vec<Curve> {
+    use solidcore::nurbs::b_spline_curve::p1::{
+        BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+    };
+    let notch = p(0.83, 0.875);
+    let parabola = BSplineCurve::create_canonical(&CanonicalData {
+        dim: 3,
+        degree: 2,
+        control_points: &[notch, p(1.9, 1.465), p(2.8, 3.0)],
+        form: BSplineCurveForm::Unspecified,
+        knot_multiplicities: &[3, 3],
+        knots: &[0.0, 1.0],
+        knot_type: KnotType::Unspecified,
+        weights: None,
+        trim: None,
+    })
+    .unwrap();
+    let line = |a, b| Curve::from(Line::create_line_segment(3, a, b, None).unwrap());
+    vec![
+        line(p(0.0, 0.0), p(3.5, 0.0)),
+        line(p(3.5, 0.0), p(3.5, 0.94)),
+        line(p(3.5, 0.94), notch),
+        Curve::from(parabola),
+        line(p(2.8, 3.0), p(0.0, 3.0)),
+        line(p(0.0, 3.0), p(0.0, 0.0)),
+    ]
+}
+
+/// The tangent rule continues the notch's walls as a long wedge, which reaches the leg's
+/// far wall partway down a 45 degree draft 0.3 deep: SMLib's offset method built an open
+/// shell there. It is refused where the walls meet, on the far wall (x = z at 45 degrees);
+/// a 20 degree draft, whose wedge stops short of it, builds.
+#[test]
+fn walls_meeting_across_the_offset_method_are_refused_where_they_meet() {
+    let mut k = kernel();
+    let curves = leg_on_a_foot();
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let result = create_taper_extrude_with_corner(
+        &mut k,
+        &refs,
+        0.3,
+        45.0,
+        3,
+        OffsetCornerType::LinearExtension,
+    )
+    .unwrap();
+    let TaperExtrude::Refused(refusal) = result else {
+        panic!("built: {result:?}");
+    };
+    assert_eq!(refusal.reason, TaperCornerRefusal::WallCloses);
+    let at = refusal.corner;
+    assert!((at.x - at.z).abs() <= 1e-5, "{at:?}");
+    assert!(
+        at.z > 0.0 && at.z < 0.3 && at.y > 0.0 && at.y < 0.875,
+        "{at:?}"
+    );
+
+    let result = create_taper_extrude_with_corner(
+        &mut k,
+        &refs,
+        0.3,
+        20.0,
+        3,
+        OffsetCornerType::LinearExtension,
+    )
+    .unwrap();
+    solid(&k, result);
 }

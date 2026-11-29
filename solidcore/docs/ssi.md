@@ -292,8 +292,7 @@ What came of it, from #17's thread:
   SolidCraft's earlier kernel completed the cases reported in the literature.
 - Step 3's policy has since been replaced: fixes change the default result, with no compatibility
   flag, and the existing `UpstreamFixes` flags are to be retired (AGENTS.md §4b, 2026-11-04). The
-  WR-80 fix is the default; the WR-74 to WR-79 fixes still sit behind flags (§4.4), which is
-  open work.
+  WR-80 fix and the fork's fixes in §4.4's table run by default.
 
 ## 4. The pipeline
 
@@ -322,7 +321,11 @@ closed form against the other surface's kind first (§5). Each special case retu
 flag saying whether the general intersector is still needed; when it is, `do_intersection`
 (`intersect/surface_intersector/p5.rs`) runs on an `AdvSurfaceIntersector` and resets the output
 first. Any other pair, and every B-spline, procedural blend, offset or curve-bounded surface, goes
-straight to the general intersector.
+straight to the general intersector. A sphere takes a cylinder as it takes a cone, and a sphere,
+cone, cylinder or surface of revolution first runs the torus's cases against a torus second, with
+the UV curves swapped, so these pairs take the same closed form in either order. A surface of
+revolution or an extrusion first still sends a cylinder to the general intersector, though the
+cylinder first takes the closed form.
 
 `ssi` orders its own paths the same way (`ssi/src/intersect.rs`, `intersect_bodies`): closed forms for
 a plane against a sphere or a degree-2 form (`quadric`), then the field path where one side has an
@@ -351,7 +354,7 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    seeds it.
 
 The 5 and 2 degree thresholds are where interior loops go missing: a small loop between nearly
-tangent surfaces has every seed below them. `ssi_low_angle_start_on_probation` (WR-79) traces such
+tangent surfaces has every seed below them. The port (WR-79) traces such
 seeds on probation and keeps the trace only as a closed crossing loop larger than twice the tolerance.
 
 In `ssi` (`ssi/src/intersect.rs`, `piece.rs`) completeness is proved instead of seeded:
@@ -418,14 +421,14 @@ Directions count as one only when they are the same one, to about 0.08°: upstre
 two close branches as a tangent curve (#2695).
 Equal umbilical curvatures are a coincidence. It runs on start points and on points the corrector
 lands on, not on every point the marcher passes, so the base marcher steps straight through a branch
-point. The fork's fixes; the rows named by a flag are opt-in, the others always on:
+point. The fork's fixes, all always on:
 
-| fix or flag (record, issue) | what it adds | file |
+| fix (record, issue) | what it adds | file |
 |---|---|---|
-| `ssi_split_curves_at_singular_points` (WR-77, #393) | samples \|n1 × n2\| along each crossing curve, refines each sharp minimum by golden section, and splits the curve where the sine is below 1e-6 and rises above 1e-3 on both sides, more than ten approximation tolerances from its ends | `surface_intersector/singular_splits.rs` |
-| `ssi_tangent_curve_tracer` (WR-75, #395) | traces tangent curves the marcher cannot follow: Levenberg-Marquardt on S1 − S2 = 0 with n1 ∥ n2, directions probed on a small circle in the tangent plane; traces crossing branches through tangent contact nodes and reports the nodes | `surface_intersector/tangent_curves.rs`, `tangent_tracer.rs` |
+| singular-point splits (WR-77, #393) | samples \|n1 × n2\| along each crossing curve, refines each sharp minimum by golden section, and splits the curve where the sine is below 1e-6 and rises above 1e-3 on both sides, more than ten approximation tolerances from its ends | `surface_intersector/singular_splits.rs` |
+| tangent curve tracer (WR-75, #395) | traces tangent curves the marcher cannot follow: Levenberg-Marquardt on S1 − S2 = 0 with n1 ∥ n2, directions probed on a small circle in the tangent plane; traces crossing branches through tangent contact nodes and reports the nodes. Not in a self intersection whose two domains overlap or touch, where every point solves these equations at equal parameters | `surface_intersector/tangent_curves.rs`, `tangent_tracer.rs` |
 | tangential contact points (WR-74, #394) | Newton on a 4 × 4 system (the gap along S2's tangents, S1's tangents against n2) from the leaf pairs the interior search skips, plus the poles; a root is a touch point when the gap is below 1e-7 of the tolerance and the normals agree to 1e-4 rad | `adv_surface_intersector/tangent_contacts.rs` |
-| `ssi_trace_tangent_curves_once` (WR-76, #392) | one start point per cluster of tangent boundary start points, so an open tangent curve is traced once | `surface_intersector/p5.rs` |
+| tangent curves traced once (WR-76, #392) | one start point per cluster of tangent boundary start points, so an open tangent curve is traced once | `surface_intersector/p5.rs` |
 | pole point keeps its tangent (WR-550) | a point at a pole keeps its exact limit tangent when stepping back | `surface_intersector/p1.rs` |
 
 **`ssi`, the field path** (`ssi/src/trace2d.rs`, `field.rs`). Where one patch lies on a surface with
@@ -510,11 +513,12 @@ These are the pairs solved in closed form; every other pair is traced.
 | plane/cone | parabola or hyperbola section, or parallel off-axis | the general intersector | same |
 | plane/sphere | \|d\| < R | a circle; a touch point at \|d\| = R | `surface/sphere.rs`, `Sphere::intersect_with_plane` |
 | sphere/sphere | not concentric | a circle, or a touch point | `Sphere::intersect_with_sphere` |
-| sphere/cone | centre on the cone's axis | circles of the cone | `Sphere::intersect_with_cone` |
+| sphere/cone or cylinder | centre on the axis | circles of the cone or cylinder | `Sphere::intersect_with_cone` |
 | cylinder/cylinder | parallel axes | lines from the circle/circle section | `Cone::intersect_with_cone` |
 | cylinder/cylinder | equal radii, axes meeting | two ellipses | same |
 | plane/surface of revolution | plane through the axis; square to it | the generator rotated in; circles | `surface/surf_of_revolution/p1.rs` |
 | revolution/revolution | same axis, planar generators | circles at the generators' intersections | `surf_of_revolution/p3.rs` |
+| torus/sphere, cone, cylinder or revolution | same axis, planar generators | circles at the generators' intersections, in either order | `surface/surface/p2.rs`, `torus_special_cases_into` |
 | plane/extrusion, extrusion/extrusion or cylinder | extrusion parallel to the plane or to the other | lines along the extrusion | `surface/surf_of_extrusion/p2.rs` |
 | plane/torus | square to the axis; through it | circles; meridian circles | `surface/torus.rs` (plane side: `surface/plane/p2.rs`, WR-721) |
 
@@ -609,10 +613,10 @@ and why the approximation tolerance is half of it.
 
 | mode | what goes wrong | port today | `ssi` | open |
 |---|---|---|---|---|
-| tangent curve (#17 gap 4) | n1 × n2 = 0 along it; the marcher has no direction | collapses to its end points (#395); fixed with `ssi_tangent_curve_tracer` | a proved valley of the field, or of a Taylor field | flag on by default |
+| tangent curve (#17 gap 4) | n1 × n2 = 0 along it; the marcher has no direction | collapses to its end points (#395); fixed by the tangent curve tracer, except a surface touching itself within one domain | a proved valley of the field, or of a Taylor field | always on |
 | touch point inside both faces (#17 gap 1) | no boundary start, normals within 5° at every seed | missed (#394); found by the tangential contact search (WR-74) | a proved extremum of g at zero | always on |
-| branch point (#17 gap 3) | the marcher steps straight through; one curve where two end | wrong topology (#393); split with `ssi_split_curves_at_singular_points` | a proved saddle; branches joined through it, vertex reported | #393 |
-| small loop, nearly tangent (#17 gap 2) | every seed below the 5°/2° thresholds | missed (#396); found with `ssi_low_angle_start_on_probation` | loop-free pairs cannot hide it; closed form for plane/sphere and degree-2 | flag on by default |
+| branch point (#17 gap 3) | the marcher steps straight through; one curve where two end | wrong topology (#393); fixed by the singular-point split | a proved saddle; branches joined through it, vertex reported | #393 |
+| small loop, nearly tangent (#17 gap 2) | every seed below the 5°/2° thresholds | missed (#396); found by the start points on probation (WR-79) | loop-free pairs cannot hide it; closed form for plane/sphere and degree-2 | always on |
 | small circle taken as a point | gap to tangency within tolerance though the circle is not | fixed (WR-79): the sphere's closed forms collapse a circle only when its radius is within the tolerance; `FaceIntersect` takes a circle whose cap lies within the tolerance as a touch (§4.6) | the radius from √((R − \|d\|)(R + \|d\|)) | |
 | coincident faces | normals parallel everywhere | closed forms for planes, coaxial revolutions, parallel cylinders; else the boolean's coincidence check before SSI | region boundary from the field's zero coefficients | |
 | near-coincident strip | two planes within tolerance across a strip; the crossing is fixed only to tol / sin θ | the crossing is no event, decided before the faces are intersected (by default) | patches 1e-8 apart, separating only at second order: refused (`y23_fig1d_two_quads`) | |
@@ -700,8 +704,8 @@ boolean's side.
 |---|---|
 | [#17](https://github.com/tangency-labs/solidcore/issues/17) | the corpus and the measured gaps of the upstream intersector |
 | [#391](https://github.com/tangency-labs/solidcore/issues/391) | an empty trace reversed (`SM_ERR_NULL_POINTER`); fixed on the default path |
-| [#393](https://github.com/tangency-labs/solidcore/issues/393) | curves not split at singular crossing points; fix behind a flag |
-| [#395](https://github.com/tangency-labs/solidcore/issues/395) | tangent and high-order contact curves missed or collapsed; fix behind a flag |
+| [#393](https://github.com/tangency-labs/solidcore/issues/393) | curves not split at singular crossing points; fixed on the default path |
+| [#395](https://github.com/tangency-labs/solidcore/issues/395) | tangent and high-order contact curves missed or collapsed; fixed on the default path |
 | [#1552](https://github.com/tangency-labs/solidcore/issues/1552) | how `solidcore-ssi` is wired into the kernel |
 | [#2479](https://github.com/tangency-labs/solidcore/issues/2479) | pcurves end one ulp past their face's domain |
 | [#2537](https://github.com/tangency-labs/solidcore/issues/2537) | a tilted cylinder whose cap is bisected by a box face is refused (#36) |

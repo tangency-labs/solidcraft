@@ -44,7 +44,12 @@ fn three_and_four_curve_loops_are_flat_patches() {
     use std::f64::consts::PI;
     let cases: Vec<(Vec<[[f64; 2]; 2]>, f64, f64)> = vec![
         (vec![[[0.0, 0.0], [20.0, 0.0]], [[20.0, 0.0], [10.0, 15.0]], [[10.0, 15.0], [0.0, 0.0]]], 150.0, 1e-6),
+        // Issue #20380: loop order holds when curves are drawn or mirrored in reverse
+        (vec![[[0.0, 0.0], [20.0, 0.0]], [[20.0, 0.0], [10.0, 15.0]], [[0.0, 0.0], [10.0, 15.0]]], 150.0, 1e-6),
+        (vec![[[20.0, 0.0], [0.0, 0.0]], [[20.0, 0.0], [10.0, 15.0]], [[10.0, 15.0], [0.0, 0.0]]], 150.0, 1e-6),
+        (vec![[[0.0, 0.0], [20.0, 0.0]], [[10.0, 15.0], [20.0, 0.0]], [[10.0, 15.0], [0.0, 0.0]]], 150.0, 1e-6),
         (vec![[[0.0, 0.0], [10.0, 0.0]], [[10.0, 0.0], [10.0, 10.0]], [[10.0, 10.0], [0.0, 10.0]], [[0.0, 10.0], [0.0, 0.0]]], 100.0, 1e-6),
+        (vec![[[0.0, 0.0], [10.0, 0.0]], [[10.0, 10.0], [10.0, 0.0]], [[10.0, 10.0], [0.0, 10.0]], [[0.0, 0.0], [0.0, 10.0]]], 100.0, 1e-6),
     ];
     for (lines, want, tol) in cases {
         for continuity in [json!("g0"), json!("g1"), json!("g3")] {
@@ -243,6 +248,18 @@ fn hostile_networks_are_refused() {
     assert_eq!(s.world_state().unwrap().bodies.len(), bodies, "a refused network left a body behind");
 }
 
+/// Three curves that do not connect end to end are refused naming the gap.
+#[test]
+fn loops_that_do_not_connect_are_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let a = line(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    let b = line(&mut s, [20.0, 0.0], [30.0, 0.0]);
+    let c = line(&mut s, [30.0, 0.0], [0.0, 0.0]);
+    let err = s.execute("surface.boundary", &json!({"curves": [a, b, c]})).unwrap_err();
+    assert!(err.to_string().contains("list the curves in loop order"), "{err}");
+}
+
 /// An edit (`timeline.redefine`) may turn a loop of sketch curves into the network of the same
 /// curves and back: the feature keeps its place and its name, and the surface its area.
 #[test]
@@ -319,6 +336,38 @@ fn a_boundary_surface_and_a_loft_surface_on_one_curve_stitch() {
     assert_eq!(edges["edges"].as_array().map(Vec::len), Some(7), "{edges}");
 }
 
+/// A long, tilted pair of curved sheets: the leave direction at the first corner crosses both
+/// parameter boundaries. Reading its shape must not shrink a finite-difference step and carry
+/// its round-off error into every station of the requested G3 blend.
+#[test]
+fn a_g3_blend_at_a_curved_sheet_corner_keeps_both_seams() {
+    let mut s = Session::default();
+    for (name, x, start, end, through) in [
+        ("H0", 0, [0, 0], [150, 15], [75, 12]),
+        ("H1", 600, [0, 5], [150, 20], [75, 17]),
+        ("F0", 0, [180, 18], [320, -10], [250, 16]),
+        ("F1", 600, [180, 23], [320, -5], [250, 21]),
+    ] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": name}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": start, "end": end, "through": through}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for (name, a, b) in [("Hood", "H0", "H1"), ("Fender", "F0", "F1")] {
+        run(&mut s, "surface.loft", json!({"sections": [{"sketch": a, "curves": ["a1"]}, {"sketch": b, "curves": ["a1"]}], "body_name": name}));
+    }
+    run(
+        &mut s,
+        "surface.blend",
+        json!({"from": {"body": "Hood", "edges": [[300, 150, 17.5]]}, "to": {"body": "Fender", "edges": [[300, 180, 20.5]]}, "continuity": ["g3", "g3"], "stitch": true, "body_name": "Transition"}),
+    );
+    let result = run(&mut s, "inspect.continuity", json!({"body": "Transition", "edges": [[300, 150, 17.5], [300, 180, 20.5]], "samples": 257}));
+    let edges = result["bodies"][0]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2);
+    for edge in edges {
+        assert!(matches!(edge["order"].as_str(), Some("g3" | "g4")), "{}", edge["curvature_change_jump_per_mm2"]);
+    }
+}
+
 /// #17197: a boundary curve made of two sketch lines that meet at a sharp corner can't be fitted
 /// smoothly, so the surface is refused, and the refusal names the corner and how sharply the
 /// curve turns there. The V runs from (0, 0) to (10, 0) and then back up to (4, 6): it turns by
@@ -377,5 +426,39 @@ fn two_curves_meeting_at_a_corner_bound_their_distance_from_the_surface() {
                 }
             }
         }
+    }
+}
+
+/// #23407: a circle of radius 50 drawn as four quarter arcs, given as a network (`a1`, `a3` one
+/// way, `a2`, `a4` the other) or as a loop. Each arc runs on into the next tangent to it, so a
+/// four-sided patch has parallel directions at its corners, which Stitch's check refused (`Bad
+/// Surf FlatCorner`). The surface is the disc in the sketch's plane: one face of area 2500π, and a
+/// ruled strip 20 mm up from its rim stitches to it (one body, two faces).
+#[test]
+fn a_circle_of_four_arcs_is_a_flat_disc_that_stitches() {
+    use std::f64::consts::PI;
+    for params in
+        [json!({"sketch": "Sketch1", "u": ["a1", "a3"], "v": ["a2", "a4"]}), json!({"sketch": "Sketch1", "curves": ["a1", "a2", "a3", "a4"]})]
+    {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        for (start, end) in [([50, 0], [0, 50]), ([0, 50], [-50, 0]), ([-50, 0], [0, -50]), ([0, -50], [50, 0])] {
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": start, "end": end}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let disc = first(&run(&mut s, "surface.boundary", params.clone())["created_bodies"]);
+        let (face, _) = areas(&mut s, &disc);
+        let want = 2500.0 * PI;
+        assert!((face - want).abs() < 1e-6 * want, "{params}: {face} vs {want}");
+        let strip = first(
+            &run(
+                &mut s,
+                "surface.ruled",
+                json!({"body": disc, "edges": [[35.355339, 35.355339, 0]], "distance": 20, "mode": "direction", "direction": [0, 0, 1]}),
+            )["created_bodies"],
+        );
+        run(&mut s, "surface.stitch", json!({"bodies": [disc, strip]}));
+        let faces = run(&mut s, "model.faces", json!({"body": disc}));
+        assert_eq!(faces["faces"].as_array().map(Vec::len), Some(2), "{params}: {faces}");
     }
 }

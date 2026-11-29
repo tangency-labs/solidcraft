@@ -16,14 +16,15 @@
 //! code. The closing `StitchFaces` runs on the caller's notification state, as
 //! upstream's glues notify A's own objects. No recursion.
 
-use super::primitives::{detailed_face, Boolean2d};
+use super::primitives::{detailed_face_with_owners, Boolean2d};
 use crate::boolean::merge::p4::{
     BooleanKernels, KernelManifoldIntersector, ManifoldIntersector, ManifoldKernelAdapter,
     ManifoldNotificationKeys,
 };
-use crate::error::{ignore_or_pass_on, EntityRef, Result, SolidError};
+use crate::error::primitive::PrimitiveFailure;
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::AttributeStore;
-use crate::geom::context::{Context, MarkLock};
+use crate::geom::context::{Context, MarkLock, MetadataRelay};
 use crate::geom::object::ObjectRef;
 use crate::heal::stitch::p1::BorrowedStitchEdits;
 use crate::kernel::Kernel;
@@ -100,6 +101,8 @@ pub(super) fn finish(
             attributes,
             context,
             key_of,
+            other_key_of,
+            alias_radius: tolerance / 2.0,
             curve: &curve,
         };
         finish_with(k, a, b, first, operation, result, marks, session)
@@ -107,6 +110,12 @@ pub(super) fn finish(
 }
 
 const OP: &str = "primitive::boolean_2d";
+/// A coincident faceuse's face: a faceuse is made with its face, and the radial search
+/// returns the faceuse of an edgeuse around the shared edge.
+const FACEUSE_FACE: &str = "the radial search's coincident faceuse has no face, though a faceuse is made with its face and the search returns the faceuse of an edgeuse around the shared edge";
+/// The covering face's surface: the covering face is the first face, whose surface
+/// `boolean_2d` read before calling [`finish`], or the face this loop built on a surface.
+const COVERING_SURFACE: &str = "the covering face has no surface, though it is the first face, whose surface boolean_2d read, or a face this loop built on a surface";
 
 /// The local `SmTopologyIntersector` and the caller's notification state.
 struct Session<'s, 'k, 'c> {
@@ -114,6 +123,9 @@ struct Session<'s, 'k, 'c> {
     attributes: &'s mut AttributeStore,
     context: &'s mut Option<&'c mut Context>,
     key_of: &'s dyn Fn(EntityRef) -> ObjectRef,
+    other_key_of: &'s dyn Fn(EntityRef) -> ObjectRef,
+    /// The exact original intersection radius, before any IIR tolerance growth.
+    alias_radius: f64,
     /// The primary operand's edge curve identities (for the stitch's split curves).
     curve: &'s dyn Fn(EdgeId, i64) -> Result<ObjectRef>,
 }
@@ -129,6 +141,95 @@ impl Session<'_, '_, '_> {
     }
 }
 
+/// A bounded witness for one already-selected pair, without geometry recovery.
+fn proved_full_current_pair(
+    k: &Kernel,
+    a: &Brep,
+    b: &Brep,
+    pair: (EdgeId, EdgeId),
+    session: &Session<'_, '_, '_>,
+) -> Result<bool> {
+    let Some(work) = session.context.as_deref().and_then(Context::proof_work) else {
+        return Ok(false);
+    };
+    k.check_real_cancelled(OP)?;
+    if !work.charge(Some(16)) {
+        return Ok(false);
+    }
+    let proof = || -> Result<bool> {
+        let (Some(ca), Some(cb)) = (edge::curve(a, pair.0)?, edge::curve(b, pair.1)?) else {
+            return Ok(false);
+        };
+        ca.proved_together_with_work(
+            k,
+            &edge::interval(a, pair.0)?,
+            (cb, &edge::interval(b, pair.1)?),
+            session.alias_radius,
+            &[],
+            work,
+        )
+    };
+    let result = proof();
+    k.check_real_cancelled(OP)?;
+    match result {
+        Err(error) if error.is_cancelled() => Err(error),
+        other => Ok(other.unwrap_or(false)),
+    }
+}
+
+/// Optional proof of the already selected complete current pair, never a search.
+fn proved_current_alias(
+    k: &Kernel,
+    a: &Brep,
+    b: &Brep,
+    pair: (EdgeId, EdgeId),
+    session: &Session<'_, '_, '_>,
+) -> Result<bool> {
+    let Some(work) = session.context.as_deref().and_then(Context::proof_work) else {
+        return Ok(false);
+    };
+    // Bound the two actual map lookups by the actual mate-map length.
+    let cost = session
+        .ti
+        .merge
+        .intersector
+        .vertices
+        .primary_to_other()
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| n.checked_add(24));
+    k.check_real_cancelled(OP)?;
+    if !work.charge(cost.and_then(|n| u64::try_from(n).ok())) {
+        return Ok(false);
+    }
+    let proof = || -> Result<bool> {
+        let (Some(a0), Some(a1)) = edge::start_end_vertices(a, pair.0)? else {
+            return Ok(false);
+        };
+        let (Some(b0), Some(b1)) = edge::start_end_vertices(b, pair.1)? else {
+            return Ok(false);
+        };
+        let mates = &session.ti.merge.intersector.vertices;
+        let (Some(m0), Some(m1)) = (mates.other(a0), mates.other(a1)) else {
+            return Ok(false);
+        };
+        if !((m0 == b0 && m1 == b1) || (m0 == b1 && m1 == b0)) {
+            return Ok(false);
+        }
+        proved_full_current_pair(k, a, b, pair, session)
+    };
+    // Cancellation escapes; other query errors only decline this optional witness.
+    // Original geometry and
+    // both existing Copy status/error paths below remain unchanged.
+    let result = proof();
+    k.check_real_cancelled(OP)?;
+    match result {
+        Err(error) if error.is_cancelled() => Err(error),
+        other => Ok(other.unwrap_or(false)),
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn finish_with(
     k: &mut Kernel,
@@ -141,17 +242,27 @@ fn finish_with(
     mut session: Session<'_, '_, '_>,
 ) -> Result<()> {
     // fork c8f6a31 (WR-662): Boolean2D's Relate and DeleteFaces are SER.
-    let p = k.fixes.sweep_statuses_pass_on;
     // intersect, merge, and relate the intersection geometry between the two topology graphs
-    session.ti.intersect_insert_relate(
-        &mut BooleanKernels {
-            primary: k,
-            other: None,
-        },
-        a,
-        b,
-        session.attributes,
-    )?;
+    let relay = session
+        .context
+        .as_deref()
+        .and_then(Context::proof_work)
+        .cloned()
+        .and_then(MetadataRelay::new);
+    Context::with_metadata_relay(k, relay.clone(), |k| {
+        session.ti.intersect_insert_relate(
+            &mut BooleanKernels {
+                primary: k,
+                other: None,
+            },
+            a,
+            b,
+            session.attributes,
+        )
+    })?;
+    if let (Some(relay), Some(context)) = (&relay, session.context.as_deref_mut()) {
+        relay.drain_into(context);
+    }
     let mut lock = MarkLock::new_pair(core::slice::from_mut(&mut k.context), 0, 0)?;
     let mark_a = lock.mark_type1();
     let mark_b = lock.mark_type2();
@@ -160,6 +271,53 @@ fn finish_with(
         // get coincident edges, then coincident vertices
         let (edges, other_edges) = session.ti.common_edges(a, b)?;
         for (primary, other) in edges.iter().zip(&other_edges) {
+            let alias = proved_current_alias(k, a, b, (*primary, *other), &session)?;
+            let alias_pair = alias.then(|| {
+                (
+                    (session.key_of)(EntityRef::Edge(*primary)),
+                    (session.other_key_of)(EntityRef::Edge(*other)),
+                )
+            });
+            if let Some((alias_first, alias_second)) = alias_pair {
+                crate::geom::object::report_boundary_edit(
+                    session.context.as_deref_mut(),
+                    crate::geom::object::BoundaryEdit::BeginAlias {
+                        first: alias_first,
+                        second: alias_second,
+                    },
+                );
+            }
+            let source_key = session.other_key_of;
+            let target = (session.key_of)(EntityRef::Edge(*primary));
+            let mut env = session.env();
+            env.key_of = source_key;
+            env.records.or_default(target.key);
+            edge::notify(
+                b,
+                *other,
+                &mut env,
+                crate::geom::object::NotifyOperation::Copy,
+                [Some(target), None, None],
+            )?;
+            let target_other = (session.other_key_of)(EntityRef::Edge(*other));
+            let mut env = session.env();
+            env.records.or_default(target_other.key);
+            edge::notify(
+                a,
+                *primary,
+                &mut env,
+                crate::geom::object::NotifyOperation::Copy,
+                [Some(target_other), None, None],
+            )?;
+            if let Some((alias_first, alias_second)) = alias_pair {
+                crate::geom::object::report_boundary_edit(
+                    session.context.as_deref_mut(),
+                    crate::geom::object::BoundaryEdit::CommitAlias {
+                        first: alias_first,
+                        second: alias_second,
+                    },
+                );
+            }
             marks_a.mark(k, Entity::Edge(*primary), mark_a);
             marks_b.mark(k, Entity::Edge(*other), mark_b);
         }
@@ -176,7 +334,7 @@ fn finish_with(
                 .step_by(2)
             {
                 let face = eu::face(a, edgeuse)?
-                    .ok_or_else(|| SolidError::primitive_missing(OP, "the edgeuse's face"))?;
+                    .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::EdgeWithoutFace))?;
                 if marks_a.is_marked(k, Entity::Face(face), mark_a) {
                     continue;
                 }
@@ -192,17 +350,16 @@ fn finish_with(
                     None,
                 )?;
                 if let Some(faceuse) = sector.coincident_faceuse {
-                    let mate = eu::faceuse_face(b, faceuse)?.ok_or_else(|| {
-                        SolidError::primitive_missing(OP, "the coincident faceuse's face")
-                    })?;
+                    let mate = eu::faceuse_face(b, faceuse)?
+                        .ok_or_else(|| SolidError::primitive_broken_link(OP, FACEUSE_FACE))?;
                     marks_b.mark(k, Entity::Face(mate), mark_b);
                     // sTI.Relate(pF,pOFace), its status unchecked
-                    ignore_or_pass_on(session.ti.relate_faces(a, face, b, mate), p)?;
+                    session.ti.relate_faces(a, face, b, mate)?;
                 }
             }
             for edgeuse in edge::edgeuses(b, other, None, None)?.into_iter().step_by(2) {
                 let face = eu::face(b, edgeuse)?
-                    .ok_or_else(|| SolidError::primitive_missing(OP, "the edgeuse's face"))?;
+                    .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::EdgeWithoutFace))?;
                 if marks_b.is_marked(k, Entity::Face(face), mark_b) {
                     continue;
                 }
@@ -222,9 +379,8 @@ fn finish_with(
                     Err(_) => continue,
                 };
                 if let Some(faceuse) = sector.coincident_faceuse {
-                    let mate = eu::faceuse_face(a, faceuse)?.ok_or_else(|| {
-                        SolidError::primitive_missing(OP, "the coincident faceuse's face")
-                    })?;
+                    let mate = eu::faceuse_face(a, faceuse)?
+                        .ok_or_else(|| SolidError::primitive_broken_link(OP, FACEUSE_FACE))?;
                     marks_a.mark(k, Entity::Face(mate), mark_a);
                     session.ti.relate_faces(a, mate, b, face)?;
                 }
@@ -258,16 +414,20 @@ fn finish_with(
                     true,
                     false,
                 )?;
-                let original = a.face(covering)?.surface.as_ref().ok_or_else(|| {
-                    SolidError::primitive_missing(OP, "the covering face's surface")
-                })?;
+                let original = a
+                    .face(covering)?
+                    .surface
+                    .as_ref()
+                    .ok_or_else(|| SolidError::primitive_broken_link(OP, COVERING_SURFACE))?;
                 let surface = if original.owner().is_some() {
                     original.copy(k)?
                 } else {
                     original.clone_for_evaluation()?
                 };
                 let domain = surface.natural_uv_domain_with_nurb(k)?;
-                covering = detailed_face(
+                let source_edges = boundary.edges.clone();
+                let mut owners = Vec::new();
+                covering = detailed_face_with_owners(
                     k,
                     a,
                     a.infinite_region(),
@@ -275,11 +435,44 @@ fn finish_with(
                     surface,
                     domain,
                     &mut session.env(),
+                    &mut owners,
                 )?;
+                for (source, target) in source_edges
+                    .into_iter()
+                    .zip(owners)
+                    .filter_map(|(source, target)| target.map(|target| (source, target)))
+                {
+                    // A newly owned slot is not by itself a whole-source
+                    // certificate: copy/trim may have changed its native curve.
+                    let copied = proved_full_current_pair(k, a, b, (target, source), &session)?;
+                    let source_key = session.other_key_of;
+                    let target = (session.key_of)(EntityRef::Edge(target));
+                    let mut env = session.env();
+                    env.key_of = source_key;
+                    env.records.or_default(target.key);
+                    edge::notify(
+                        b,
+                        source,
+                        &mut env,
+                        crate::geom::object::NotifyOperation::Copy,
+                        [Some(target), None, None],
+                    )?;
+                    // Both the actual new owner and the bounded complete-current
+                    // pair witness are required. Generic Copy remains unchanged.
+                    if copied {
+                        crate::geom::object::report_boundary_edit(
+                            env.context.as_deref_mut(),
+                            crate::geom::object::BoundaryEdit::Copied {
+                                source: source_key(EntityRef::Edge(source)),
+                                target,
+                            },
+                        );
+                    }
+                }
             }
         }
         // sTI.DeleteFaces(sDelFaces), its status unchecked
-        ignore_or_pass_on(
+        Context::with_metadata_relay(k, relay.clone(), |k| {
             session.ti.delete_faces(
                 &mut BooleanKernels {
                     primary: k,
@@ -289,9 +482,11 @@ fn finish_with(
                 session.attributes,
                 &delete,
                 None,
-            ),
-            p,
-        )?;
+            )
+        })?;
+        if let (Some(relay), Some(context)) = (&relay, session.context.as_deref_mut()) {
+            relay.drain_into(context);
+        }
         if operation != Boolean2d::Merge {
             // pBrepA->StitchFaces(pBrepA->GetTolerance()): its glues notify A's own
             // objects, so it runs on the caller's notification state
