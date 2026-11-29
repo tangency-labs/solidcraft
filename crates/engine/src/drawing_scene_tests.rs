@@ -1376,6 +1376,35 @@ fn a_drawing_opened_from_its_file_draws_what_changed_since() {
     assert_eq!(s.drawing_scenes.projections, 2);
 }
 
+/// A view that shows only what the design shows (#22107) opens from its file as it was saved: the
+/// design's eyes are saved with it, so the file's lines (the hidden door left out) show at once, and
+/// the view drawn again with the design's eyes, as the file can't say what they hid, is the same.
+#[test]
+fn a_view_that_shows_the_design_opens_from_its_file_as_it_was_saved() {
+    let folder = crate::tests::Folder::new("sheet-lines-shows-design");
+    let mut s = carcass_and_door();
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"shows": "design"}}));
+    run(&mut s, "browser.visibility", json!({"items": ["Door"], "visible": false}));
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let group = |scene: &Scene| scene.groups.iter().find(|g| g.object == view && g.kind == ObjectKind::View).cloned().unwrap();
+    let lines = |scene: &Scene| bytes_of(&group(scene));
+    let saved = settled(&mut s, sheet).scene;
+    let (before, (_, _, across)) = (lines(&saved), reach(&group(&saved)));
+    assert!((across - 240.0).abs() < 1e-6, "the carcass alone: {across}");
+    run(&mut s, "file.save", json!({"path": folder.path("cabinet.sc")}));
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("cabinet.sc")}));
+    run(&mut opened, "drawing.open", drawing);
+    assert_eq!(lines(&extract(&mut opened, sheet).unwrap().scene), before, "the file's lines show at once");
+    assert_eq!(lines(&settled(&mut opened, sheet).scene), before, "drawn again, the door still hidden");
+    assert_eq!(opened.drawing_scenes.projections, 1, "only the view that shows the design is drawn again");
+}
+
 /// A view of a position, or of a position and an exploded view, keeps its lines in the design's file
 /// as a view of the design's placement does: each is current by what it draws ([`shows_now`]), so
 /// the drawing opened from the file draws no view.
