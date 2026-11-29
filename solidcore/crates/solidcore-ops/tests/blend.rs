@@ -6385,40 +6385,48 @@ fn a_round_on_a_hole_s_rim_ending_on_a_chamfer_face_at_both_ends_builds() {
     let along = |t: f64| [p[0] + t * c, p[1] + t * d, p[2]];
     let reach = r / d - r;
     assert_eq!(
-        b.classify_point(along(reach / 2.0)).unwrap(),
+        b.classify_point(along(0.9 * reach)).unwrap(),
         PointClass::Inside
     );
-    let blend_faces = |b: &Body| {
+    // the rounds: blend faces whose section is the ball's circle (order 1,
+    // docs/generic-blend.md section 2.2), a rolling-ball round whether built exact or by its
+    // certified spine; the chamfer's face is a section of order 0
+    let rounds = |b: &Body| {
         let brep = b.kernel();
         brep.face_list()
             .iter()
             .filter(|&&f| {
                 let s = face::surface(&brep, f).unwrap().unwrap();
-                s.procedural_blend().is_some()
+                match s.procedural_blend() {
+                    Some(round @ (BlendRef::Exact { .. } | BlendRef::Procedural(_))) => {
+                        round.order() == 1
+                    }
+                    _ => false,
+                }
             })
             .count()
     };
-    let blends_before = blend_faces(&b);
+    assert_eq!(rounds(&b), 0);
     let before = volume(&b);
     blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled).unwrap();
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
     assert_eq!(b.solid_count().unwrap(), 1);
+    assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
     assert_eq!(b.counts().unwrap(), [10, 28, 19]);
     assert!(volume(&b) < before);
-    // the corner at P taken off, the material past the round kept
+    // the corner at P taken off up to the round, the material past it kept
     assert_eq!(
-        b.classify_point(along(reach / 2.0)).unwrap(),
+        b.classify_point(along(0.9 * reach)).unwrap(),
         PointClass::Outside
     );
     assert_eq!(
-        b.classify_point(along(2.0 * reach)).unwrap(),
+        b.classify_point(along(1.1 * reach)).unwrap(),
         PointClass::Inside
     );
-    // the two rim pieces' rounds: two more blend faces, each reached by its definition
-    // (docs/generic-blend.md section 2.3), read on the body itself (a copy through its `.smb`
-    // bytes keeps no definitions)
-    assert_eq!(blend_faces(&b), blends_before + 2);
+    // the two rim pieces' rounds, each reached by its definition (docs/generic-blend.md
+    // section 2.3), read on the body itself (a copy through its `.smb` bytes keeps none)
+    assert_eq!(rounds(&b), 2);
 }
 
 /// #19077, reduced: a quarter turn of a 20 wide, 6 high profile whose outer wall is a cone of
