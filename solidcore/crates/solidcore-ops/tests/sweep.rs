@@ -2716,3 +2716,48 @@ fn a_ring_swept_round_a_closed_path_to_the_corner_centres_is_a_solid() {
     let (_, route) = closed_sweep("ring", &profile, &path, 3.0 * length);
     assert_eq!(route, SweepRoute::Segments);
 }
+
+/// tangency-labs/solidcore#3382: the rectangle x from 2 to 5, y from 0 to 4 turned about the y
+/// axis by a partial angle `theta`. Each of its two flat annular faces has the area
+/// `theta / 2 * (5^2 - 2^2)`, within the relative accuracy asked of the integrator, at every
+/// angle: the angles whose arcs' control points lie outside the face's plane (120, 135, 240 and
+/// 300 degrees, 2 and 4 radians) as well as those whose arcs' points lie inside it (30, 90 and
+/// 270 degrees). The body has six faces (two annuli, two walls, two end caps), twelve edges and
+/// eight vertices, and checks valid.
+#[test]
+fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
+    rig_fixes();
+    let profile = polygon(&[
+        [2.0, 0.0, 0.0],
+        [5.0, 0.0, 0.0],
+        [5.0, 4.0, 0.0],
+        [2.0, 4.0, 0.0],
+    ]);
+    let accuracy = 1e-10;
+    let degrees = [30.0_f64, 90.0, 120.0, 135.0, 240.0, 270.0, 300.0];
+    for theta in degrees.map(f64::to_radians).into_iter().chain([2.0, 4.0]) {
+        let body = revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], theta, true)
+            .unwrap_or_else(|e| panic!("theta {theta}: {e:?}"));
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "theta {theta}");
+        assert_eq!(body.counts().unwrap(), [6, 12, 8], "theta {theta}");
+        let (record, order) = body.to_record().unwrap();
+        let exact = theta / 2.0 * (25.0 - 4.0);
+        let mut annuli = 0;
+        for f in 0..record.faces.len() {
+            let Some(n) = body.face_plane_normal(&order, f).unwrap() else {
+                continue;
+            };
+            if n.value[1].abs() < 0.5 {
+                continue; // an end cap
+            }
+            annuli += 1;
+            let area = body.face_centroid(&order, f, accuracy).unwrap().area;
+            assert!(
+                (area - exact).abs() <= accuracy * exact,
+                "theta {theta}, face {f}: area {area}, exact {exact}, off by {:e}",
+                (area - exact) / exact
+            );
+        }
+        assert_eq!(annuli, 2, "theta {theta}");
+    }
+}
