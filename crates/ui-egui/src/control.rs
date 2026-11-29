@@ -520,7 +520,12 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
             }
             match r {
                 Ok(v) => results.push(v),
-                Err(_) if in_run && checkpoint.is_some_and(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true})).is_ok()) => {
+                Err(_) if in_run && checkpoint.is_some_and(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id})).is_ok()) => {
+                    // Back at the checkpoint (`forget` alone drops it without restoring): run
+                    // again step by step from there, under a checkpoint of its own.
+                    if let Some(id) = checkpoint {
+                        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+                    }
                     return batch_steps(app, q, false);
                 }
                 Err(e) => {
