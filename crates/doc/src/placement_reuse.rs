@@ -602,6 +602,10 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             bend_relief_shape: _,
             corners: _,
             offset: _,
+            start_setback: _,
+            end_setback: _,
+            start_extension: _,
+            end_extension: _,
         }
         | FeatureKind::SheetHem { edges: _, length: _, gap: _, flip: _, body } => {
             no_face_attachments(f)
