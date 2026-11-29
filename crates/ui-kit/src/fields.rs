@@ -1595,7 +1595,7 @@ pub fn number_pair_preserving<T: egui::emath::Numeric>(
 /// Retains the established 0.01 step, fractional range and locale parser.
 /// Locale-aware variable-radius position editor. Tokens: `scope control/font tokens`.
 pub fn fraction_field(ui: &mut Ui, value: &mut f64) -> Response {
-    let response = ui.add(egui::DragValue::new(value).speed(0.01).range(0.01..=0.99).fixed_decimals(2).custom_parser(parse_number));
+    let response = super::add_plain_number(ui, egui::DragValue::new(value).speed(0.01).range(0.01..=0.99).fixed_decimals(2), parse_number);
     solidcraft_ui_registry::publish_target(&format!("dialog:fraction:{}", label(ui)), response.rect);
     response
 }
@@ -2278,19 +2278,19 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
     ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
     let before = *value;
     let parsed = std::cell::Cell::new(false);
-    let field = egui::DragValue::new(value).range(range).speed(0.01).custom_parser(|text| {
+    let parse = |text: &str| {
         let value = parse_number(text);
         parsed.set(value.is_some());
         value
-    });
+    };
+    let field = egui::DragValue::new(value).range(range).speed(0.01);
     let field = if plain { field.fixed_decimals(2) } else { field };
     let mut response = ui.add_sized(vec2(dimension(ui.available_width()), row_height()), |ui: &mut Ui| {
-        let field = if let Some(mixed) = mixed.filter(|_| !ui.ctx().is_being_dragged(ui.next_auto_id())) {
-            field.custom_formatter(move |_, _| mixed.to_owned())
+        if let Some(mixed) = mixed.filter(|_| !ui.ctx().is_being_dragged(ui.next_auto_id())) {
+            super::add_number(ui, field, move |_, _| mixed.to_owned(), parse)
         } else {
-            field
-        };
-        ui.add(field)
+            super::add_plain_number(ui, field, parse)
+        }
     });
     // Entering the first target's existing number still sets every mixed target.
     // Merely focusing and leaving the translated placeholder is inert.
@@ -2308,7 +2308,7 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
 /// Tokens: control_height, scope control/font tokens.
 pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> Response {
     let typed = std::cell::Cell::new(None);
-    let response = ui.add(length_drag(ui, value, units, decimals, &typed));
+    let response = add_length(ui, egui::DragValue::new(value).speed(0.5), units, decimals, &typed);
     let typed = typed.take();
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     Tokens::get().input_bevel(ui, &response);
@@ -2319,7 +2319,7 @@ pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> 
 /// A model-space length with tool-specific bounds and drag step, shown in design units.
 pub fn bounded_length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8, range: std::ops::RangeInclusive<f64>, speed: f64) -> Response {
     let typed = std::cell::Cell::new(None);
-    let response = ui.add(length_drag(ui, value, units, decimals, &typed).range(range).speed(speed));
+    let response = add_length(ui, egui::DragValue::new(value).range(range).speed(speed), units, decimals, &typed);
     let typed = typed.take();
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     solidcraft_ui_registry::publish_target(&format!("dialog:length:{}", label(ui)), response.rect);
@@ -2337,7 +2337,7 @@ pub fn angle_field(ui: &mut Ui, value: &mut f64) -> Response {
     if let Some(last) = ui.data(|d| d.get_temp::<f64>(set)).filter(|last| (last - shown).abs() <= 1e-9 * last.abs().max(1.0)) {
         shown = last;
     }
-    let response = ui.add(egui::DragValue::new(&mut shown).speed(1.0).suffix(" deg").custom_parser(parse_number));
+    let response = super::add_plain_number(ui, egui::DragValue::new(&mut shown).speed(1.0).suffix(" deg"), parse_number);
     if response.changed() {
         *value = shown;
         ui.data_mut(|d| d.insert_temp(set, shown));
@@ -2421,12 +2421,11 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     clamp_existing: bool,
     compact: bool,
 ) -> Response {
-    let mut widget =
-        egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix).custom_parser(parse_number);
-    if compact {
+    let widget = egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
+    let response = if compact {
         let id = ui.next_auto_id();
         let ctx = ui.ctx().clone();
-        widget = widget.custom_formatter(move |value, decimals| {
+        let format = move |value: f64, decimals| {
             if ctx.memory(|memory| memory.has_focus(id)) {
                 value.to_string()
             } else if value.abs() >= 1e6 {
@@ -2434,9 +2433,11 @@ fn bounded_number_field<T: egui::emath::Numeric>(
             } else {
                 egui::emath::format_with_decimals_in_range(value, decimals)
             }
-        });
-    }
-    let response = ui.add(widget);
+        };
+        super::add_number(ui, widget, format, parse_number)
+    } else {
+        super::add_plain_number(ui, widget, parse_number)
+    };
     if response.has_focus() {
         super::settings_search::note_key_sink(ui.ctx());
     }
@@ -2531,7 +2532,7 @@ pub fn number_fields<T: egui::emath::Numeric>(
 /// Tokens: scope control/font tokens. Values are caller data.
 pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -> Response {
     let now = *value;
-    let response = ui.add(egui::DragValue::new(value).speed(speed).fixed_decimals(decimals).custom_parser(move |s| relative_number(s, now)));
+    let response = super::add_plain_number(ui, egui::DragValue::new(value).speed(speed).fixed_decimals(decimals), move |s| relative_number(s, now));
     Tokens::get().input_bevel(ui, &response);
     super::layout::publish_geometry(ui, &response);
     response
@@ -2579,17 +2580,20 @@ pub fn message_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) 
 /// Keep the stored value untouched unless the user actually changes the field.
 /// The units, formatting and parsing come from the host's [`Expressions`]; without one the
 /// field edits plain millimetres.
-fn length_drag<'a>(ui: &Ui, value: &'a mut f64, units: &str, decimals: u8, typed: &'a std::cell::Cell<Option<String>>) -> egui::DragValue<'a> {
-    let drag = egui::DragValue::new(value).speed(0.5);
+/// A length `drag` in millimetres, shown in `units` with `decimals` places. `typed` takes the
+/// text when it was edited; shown text left as it was keeps the exact value (`add_number`).
+fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8, typed: &std::cell::Cell<Option<String>>) -> Response {
     let Some(host) = expressions(ui.ctx()) else {
-        return drag.suffix(" mm").custom_formatter(move |mm, _| format!("{mm:.*}", usize::from(decimals.min(8)))).custom_parser(parse_number);
+        let places = usize::from(decimals.min(8));
+        return super::add_number(ui, drag.suffix(" mm"), move |mm, _| format!("{mm:.places$}"), parse_number);
     };
     let (scale, unit) = host.unit_scale(units);
     let parser = Arc::clone(&host);
-    drag.suffix(format!(" {unit}")).custom_formatter(move |mm, _| host.length_number(mm, unit, decimals)).custom_parser(move |text| {
+    let parse = move |text: &str| {
         typed.set(Some(text.to_owned()));
         parser.parse_length_mm(text, scale)
-    })
+    };
+    super::add_number(ui, drag.suffix(format!(" {unit}")), move |mm, _| host.length_number(mm, unit, decimals), parse)
 }
 
 /// Small model-anchored value editor. Retains its focus ID and native hit height so it does

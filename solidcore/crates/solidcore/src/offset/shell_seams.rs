@@ -27,10 +27,32 @@
 //! enclosed this way and leaves its face as it is.
 //!
 //! The faces turned ([`Placement::Turn`]): a face on a cone or cylinder that closes round its
-//! axis, whose seam edges' loops are made of seams and closed edges only (a band between two
-//! rims, as an extruded circle makes: no hole already crosses the seam), with one inner loop
-//! or more whose angles are enclosed, that leave a gap. Every other face is not one the
-//! module turns, and [`Leave`] says why: that is not a failure, and the face is passed by.
+//! axis, whose seam edges' loops are made of seams, closed edges and rims a feature breaks
+//! (a band between two rims, as an extruded circle makes, with a notch cut into a rim: no
+//! hole already crosses the seam), with one inner loop or more, or a feature on a rim, whose
+//! angles are enclosed, that leave a gap. A feature on a rim is its vertices and its edges
+//! that do not reach the seam's ends: the rim's pieces from the seam to the feature only run
+//! along the rim. Where the notch's rim grows in the offset (a Ø20 cylinder with a Ø2.4 notch
+//! on its top rim, shelled 1 in: the notch's corner moves from 6.9° to 11.9° round from its
+//! middle), a seam between the two angles has its end move off the rim onto the notch's
+//! floor, and the rim's piece between the seam and the notch closes to nothing (#18285).
+//! Every other face is not one the module turns, and [`Leave`] says why: that is not a
+//! failure, and the face is passed by.
+//!
+//! A face that crosses its surface's seam is split there, into two faces on the one surface.
+//! One piece can be a sliver beside the seam whose offset is empty, the other piece's offset
+//! running on past it (a notch's wall whose seam lies 6.4° from the wall's end, the wall's
+//! offset ending 29.4° short of where it did: #18285), which the offset does not take out. So
+//! before the turns, two such faces ([`seam_split`]) are given their surface turned so that
+//! its seam lies in the middle of the gap the two leave round the axis, and joined into one
+//! face across the split. Turning back a face the shell keeps splits it at its seam again.
+//!
+//! The rims' features and the seam splits are the [`Clearance::Features`] clearance; the
+//! shell asks for it only where the shell with the holes' clearance ([`Clearance::Holes`])
+//! is refused (`shell_brep_simple_reporting`, `offset_executive/p2.rs`). A seam turned
+//! clear of a feature can meet another of the offset's limits where the input's seam did
+//! not (a frustum notched on its top rim), so the shell that already built keeps building
+//! as it did.
 //!
 //! A face the module meant to turn whose turn fails, or whose placement could not be found
 //! (a query on it failed), is a failure, kept as a [`SeamNotTurned`] with its typed cause in
@@ -47,10 +69,14 @@ use crate::math::det;
 use crate::math::{Point3, PI};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
-use crate::topology::brep::seam_turn::turn_seam;
+use crate::topology::brep::p5;
+use crate::topology::brep::seam_turn::{join_split_ends, turn_seam};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
-use crate::topology::{edge, Brep, EdgeId, FaceId};
+use crate::topology::face::p4 as face4;
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
+
+const OP: &str = "offset::shell_seams";
 
 /// A full turn, in radians.
 const TURN: f64 = 2.0 * PI;
@@ -69,19 +95,18 @@ pub(crate) struct TurnedSeam {
 pub enum Leave {
     /// Not a face on a cone or cylinder that closes round its axis.
     NotAClosedCone,
-    /// Not a band: no upward face use, no seam edge, a seam's loop with an edge that is
-    /// neither a seam nor closed (a loop already crosses the seam), or a seam whose start
-    /// vertex is missing or on the axis.
+    /// Not a band: no upward face use, no seam edge, a seam's loop with an edge whose start
+    /// or end vertex is missing, or a seam whose start vertex is missing or on the axis.
     NotABand,
-    /// An inner loop whose angles are not enclosed: an edge use without an edge, an edge
-    /// with no trimmed B-spline or a weight that is not positive, or a control point on
-    /// the axis.
+    /// An inner loop or a rim's feature whose angles are not enclosed: an edge use without an
+    /// edge, an edge with no trimmed B-spline or a weight that is not positive, or a vertex
+    /// or control point on the axis.
     LoopNotEnclosed,
-    /// An inner loop whose angles span half a turn or more.
+    /// An inner loop, or an edge of a rim's feature, whose angles span half a turn or more.
     LoopSpansHalfTurn,
-    /// No inner loop: nothing for the seam to clear.
+    /// No inner loop and no feature on a rim: nothing for the seam to clear.
     NoHole,
-    /// The inner loops leave no gap round the axis.
+    /// The inner loops and the rims' features leave no gap round the axis.
     NoGap,
     /// The seam is already within a thousandth of a turn of the widest gap's middle.
     AlreadyClear,
@@ -126,26 +151,48 @@ pub(crate) struct SeamsCleared {
     pub(crate) turned: Vec<TurnedSeam>,
     /// The faces that kept their seams for a failure, for [`SeamReport::not_cleared`].
     pub(crate) not_cleared: Vec<SeamNotTurned>,
+    /// The turns and joins [`Clearance::Holes`] would not have made: of a face whose rim a
+    /// feature breaks, and of a seam split.
+    pub(crate) features: usize,
 }
 
-/// The seams of `b`'s cone and cylinder faces turned clear of their inner loops (module
-/// docs), in place: the turns made, for [`seams_back`], and the faces whose placement or
-/// turn failed, each with its cause (it keeps its seam).
+/// What [`seams_clear_of_loops`] turns the seams clear of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Clearance {
+    /// The inner loops of a band (its holes) only.
+    Holes,
+    /// The holes, the features that break a band's rims, and the seam splits, which are
+    /// joined first ([`join_seam_splits`]).
+    Features,
+}
+
+/// The seams of `b`'s cone and cylinder faces turned clear of their inner loops and their
+/// rims' features, after the seam splits of faces not `open` are joined (module docs), in
+/// place: the turns made, for [`seams_back`], and the faces whose placement, turn or join
+/// failed, each with its cause (it keeps its seam).
 ///
 /// # Errors
 ///
 /// Those of listing `b`'s faces and copying it; a cancellation, or an unported step, of a
 /// placement or a turn.
-pub(crate) fn seams_clear_of_loops(k: &mut Kernel, b: &mut Brep) -> Result<SeamsCleared> {
+pub(crate) fn seams_clear_of_loops(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    clearance: Clearance,
+) -> Result<SeamsCleared> {
     let mut out = SeamsCleared::default();
+    if clearance == Clearance::Features {
+        join_seam_splits(k, b, open, &mut out)?;
+    }
     for f in bp1::faces(b, None)? {
-        let (was, placed) = match placement(k, b, f) {
-            Ok(Placement::Turn(placed)) => match b.face(f)?.surface.clone() {
-                Some(was) => (was, *placed),
+        let (was, placed, rim) = match placement_with(k, b, f, clearance) {
+            Ok((Placement::Turn(placed), rim)) => match b.face(f)?.surface.clone() {
+                Some(was) => (was, *placed, rim),
                 // `placement` turns only a face with a surface
                 None => continue,
             },
-            Ok(Placement::Leave(_)) => continue,
+            Ok((Placement::Leave(_), _)) => continue,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(cause) => {
                 out.not_cleared.push(SeamNotTurned { face: f, cause });
@@ -153,14 +200,197 @@ pub(crate) fn seams_clear_of_loops(k: &mut Kernel, b: &mut Brep) -> Result<Seams
             }
         };
         match turn_on_copy(k, b, f, placed.clone())? {
-            None => out.turned.push(TurnedSeam {
-                was,
-                turned: placed,
-            }),
+            None => {
+                out.features += usize::from(rim);
+                out.turned.push(TurnedSeam {
+                    was,
+                    turned: placed,
+                });
+            }
             Some(cause) => out.not_cleared.push(SeamNotTurned { face: f, cause }),
         }
     }
     Ok(out)
+}
+
+/// Two faces of a body on one closed cone or cylinder that its seam splits apart, neither
+/// wrapping it ([`seam_split`]): the edge between them, its two vertices, and the surface
+/// the two faces are given, turned so that its seam lies in the middle of the widest gap
+/// they leave round the axis.
+#[derive(Debug, Clone)]
+struct SeamSplit {
+    edge: EdgeId,
+    faces: [FaceId; 2],
+    ends: [VertexId; 2],
+    was: Surface,
+    turned: Surface,
+}
+
+/// Every seam split of `b` ([`seam_split`]) whose faces are not `open` joined into one face
+/// across its edge, on its surface turned clear of the face ([`join_on_copy`]): the turns
+/// made go to `out.turned`, so that [`seams_back`] splits again a face the shell keeps, and
+/// the splits that do not join go to `out.not_cleared`, each kept as it was.
+///
+/// # Errors
+///
+/// Those of listing `b`'s edges and copying it; a cancellation, or an unported step, of a
+/// split's query, turn or join.
+fn join_seam_splits(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    out: &mut SeamsCleared,
+) -> Result<()> {
+    for e in bp1::edges(b, None)? {
+        // an edge a join before took out is gone
+        if b.edge(e).is_err() {
+            continue;
+        }
+        let split = match seam_split(k, b, e, open) {
+            Ok(Some(split)) => split,
+            Ok(None) => continue,
+            Err(cause) if cause.is_unported_or_cancelled() => return Err(cause),
+            Err(cause) => {
+                if let Some(&face) = edge::faces(b, e, None)?.first() {
+                    out.not_cleared.push(SeamNotTurned { face, cause });
+                }
+                continue;
+            }
+        };
+        match join_on_copy(k, b, &split)? {
+            None => {
+                out.features += 1;
+                out.turned.push(TurnedSeam {
+                    was: split.was,
+                    turned: split.turned,
+                });
+            }
+            Some(cause) => out.not_cleared.push(SeamNotTurned {
+                face: split.faces[0],
+                cause,
+            }),
+        }
+    }
+    Ok(())
+}
+
+/// Edge `e` of `b` as a seam split: an edge between two faces, neither of them `open`, on
+/// one closed cone or cylinder (the second face's surface the first's within the cones'
+/// tolerance), each bounded without a seam edge of its own (neither wraps the axis), the
+/// edge's two vertices on the first surface's seam ruling (within their tolerances), and
+/// the two faces' edges, each enclosed by its control points as an inner loop's are,
+/// leaving a gap round the axis. `None` for any other edge: that is not a failure.
+///
+/// Such a split is the surface's parameterisation, not a feature (module docs): a face that
+/// crosses its surface's seam is split there. One piece can be a sliver beside the seam
+/// whose offset is empty, the other piece's offset running on past it, which the offset
+/// does not take out.
+///
+/// # Errors
+///
+/// Those of the queries of the edge, its faces, their surfaces, edges and vertices, of the
+/// edges' trimmed B-splines, and of placing the turned surface.
+fn seam_split(k: &Kernel, b: &mut Brep, e: EdgeId, open: &[FaceId]) -> Result<Option<SeamSplit>> {
+    let faces = edge::faces(b, e, None)?;
+    let &[f, g] = faces.as_slice() else {
+        return Ok(None);
+    };
+    if f == g || open.contains(&f) || open.contains(&g) {
+        return Ok(None);
+    }
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(None);
+    };
+    let rev = cone.rev();
+    let domain = rev.anal_uv_domain.u_interval();
+    if domain.length() < 360.0 {
+        return Ok(None);
+    }
+    match b.face(g)?.surface.as_ref().map(Surface::kind) {
+        Some(SurfaceKind::Cone(other)) if other.approx_eq(cone) => {}
+        _ => return Ok(None),
+    }
+    let position = *rev.position();
+    let (Some(s), Some(z)) = edge::start_end_vertices(b, e)? else {
+        return Ok(None);
+    };
+    if s == z {
+        return Ok(None);
+    }
+    // the seam's ruling: u at the start of the domain, in degrees from the X axis
+    let seam = domain.min().to_radians();
+    let (sin, cos) = det::sin_cos(seam);
+    let ruling = position.x_axis() * cos + position.y_axis() * sin;
+    let across = position.z_axis().cross(ruling);
+    for v in [s, z] {
+        let d = b.vertex(v)?.point - position.origin();
+        let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
+        if d.dot(ruling) <= within || d.dot(across).abs() > within {
+            return Ok(None);
+        }
+    }
+    let mut windows = Vec::new();
+    for face in [f, g] {
+        for fe in face4::edges(b, face, None, false, None)? {
+            if edge::faces(b, fe, None)?.as_slice() == [face] && edge::is_seam(k, b, fe)? {
+                return Ok(None);
+            }
+            match covered(k, b, &position, &[fe])? {
+                Ok(w) => windows.push(w),
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+    let Some(gap) = widest_gap(&mut windows) else {
+        return Ok(None);
+    };
+    let by = (gap.0 + 0.5 * gap.1 - seam).rem_euclid(TURN);
+    Ok(Some(SeamSplit {
+        edge: e,
+        faces: [f, g],
+        ends: [s, z],
+        turned: turned_by(k, &surface, &position, by)?,
+        was: surface,
+    }))
+}
+
+/// The seam split `split` joined on a copy of `b`, which replaces `b` where the join
+/// builds: both faces given the turned surface ([`turn_seam`]), whose seam then crosses
+/// neither, the edge between them taken out, the faces merged ([`p5::remove_topological_joins`],
+/// which takes out only a join that needs no tolerance to grow), and the edge's two vertices
+/// taken out where they split one curve of the joined face's boundary ([`join_split_ends`]).
+/// `None` then; otherwise the cause, and `b` as it was.
+///
+/// # Errors
+///
+/// Those of copying `b`; a cancellation, or an unported step, of a turn or the join.
+fn join_on_copy(k: &mut Kernel, b: &mut Brep, split: &SeamSplit) -> Result<Option<SolidError>> {
+    let mut trial = b.clone_standing_for_self_keeping_definitions()?;
+    let mut join = || -> Result<()> {
+        for f in split.faces {
+            turn_seam(k, &mut trial, f, split.turned.clone())?;
+        }
+        p5::remove_topological_joins(k, &mut trial, &[split.edge], &split.ends)?;
+        let survivor = split.faces.into_iter().find(|&f| trial.face(f).is_ok());
+        let (true, Some(joined)) = (trial.edge(split.edge).is_err(), survivor) else {
+            return Err(SolidError::Unsupported {
+                operation: OP,
+                reason: "the two faces of a seam split do not join across it",
+            });
+        };
+        join_split_ends(k, &mut trial, joined, &split.ends)
+    };
+    match join() {
+        Ok(()) => {
+            *b = trial;
+            Ok(None)
+        }
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(cause) => Ok(Some(cause)),
+    }
 }
 
 /// The seams [`seams_clear_of_loops`] turned, put back on `b` (a shell's result): each face
@@ -223,14 +453,31 @@ fn turn_on_copy(
 }
 
 /// Face `f`'s surface turned about its axis so that its seam lies in the middle of the
-/// widest gap its inner loops leave, or why the face is not one the module turns.
+/// widest gap its inner loops and its rims' features leave, or why the face is not one the
+/// module turns.
 ///
 /// # Errors
 ///
 /// Those of the queries of `f`'s surface, loops, edges and vertices, of its edges' trimmed
 /// B-splines, and of placing the turned surface.
 pub fn placement(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement> {
-    let leave = |why| Ok(Placement::Leave(why));
+    placement_with(k, b, f, Clearance::Features).map(|(placed, _)| placed)
+}
+
+/// [`placement`] with the clearance `clearance`, and whether a rim's feature (not an inner
+/// loop) gave the turn a window: with [`Clearance::Holes`] a seam's loop with an edge that
+/// is neither a seam nor closed leaves the face ([`Leave::NotABand`]).
+///
+/// # Errors
+///
+/// Those of [`placement`].
+fn placement_with(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    clearance: Clearance,
+) -> Result<(Placement, bool)> {
+    let leave = |why| Ok((Placement::Leave(why), false));
     let Some(surface) = b.face(f)?.surface.clone() else {
         return leave(Leave::NotAClosedCone);
     };
@@ -247,6 +494,7 @@ pub fn placement(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement> {
     };
     let mut seam: Option<EdgeId> = None;
     let mut windows: Vec<(f64, f64)> = Vec::new();
+    let mut rim = false;
     for lu in b.faceuse(fu)?.loopuses.clone() {
         let mut edges: Vec<EdgeId> = Vec::new();
         for u in eu::loopuse_edgeuses(b, lu)? {
@@ -265,35 +513,55 @@ pub fn placement(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement> {
         }
         if seams.is_empty() {
             // an inner loop: the angles it covers
-            let mut angles = Vec::new();
-            for &e in &edges {
-                let Some(points) = control_points(k, b, e)? else {
-                    return leave(Leave::LoopNotEnclosed);
-                };
-                for p in points {
-                    let Some(a) = angle_about(&position, p) else {
-                        return leave(Leave::LoopNotEnclosed);
-                    };
-                    angles.push(a);
-                }
+            match covered(k, b, &position, &edges)? {
+                Ok(w) => windows.push(w),
+                Err(why) => return leave(why),
             }
-            let Some(w) = covering_arc(&mut angles) else {
-                return leave(Leave::LoopNotEnclosed);
-            };
-            if w.1 >= PI {
-                return leave(Leave::LoopSpansHalfTurn);
-            }
-            windows.push(w);
             continue;
         }
-        // the seam's loop: seams and closed edges only (no loop crosses the seam yet)
+        // the seam's loop: seams, closed rims, and rims a feature breaks (a notch cut into
+        // the rim). The rim's pieces from the seam's ends to the feature only run along the
+        // rim; the feature's vertices, and its edges that do not reach a seam's end, are
+        // windows the seam keeps clear of, as an inner loop is.
+        let mut ends: Vec<VertexId> = Vec::new();
+        for &e in &seams {
+            let (s, z) = edge::start_end_vertices(b, e)?;
+            let (Some(s), Some(z)) = (s, z) else {
+                return leave(Leave::NotABand);
+            };
+            ends.extend([s, z]);
+        }
         for &e in &edges {
             if seams.contains(&e) {
                 continue;
             }
             let (s, z) = edge::start_end_vertices(b, e)?;
-            if s.is_none() || s != z {
+            let (Some(s), Some(z)) = (s, z) else {
                 return leave(Leave::NotABand);
+            };
+            if s == z {
+                continue;
+            }
+            if clearance == Clearance::Holes {
+                return leave(Leave::NotABand);
+            }
+            rim = true;
+            let mut reaches_seam = false;
+            for v in [s, z] {
+                if ends.contains(&v) {
+                    reaches_seam = true;
+                    continue;
+                }
+                let Some(a) = angle_about(&position, b.vertex(v)?.point) else {
+                    return leave(Leave::LoopNotEnclosed);
+                };
+                windows.push((a, 0.0));
+            }
+            if !reaches_seam {
+                match covered(k, b, &position, &[e])? {
+                    Ok(w) => windows.push(w),
+                    Err(why) => return leave(why),
+                }
             }
         }
         seam = seam.or_else(|| seams.first().copied());
@@ -320,12 +588,56 @@ pub fn placement(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement> {
     if off <= 1.0e-3 * TURN {
         return leave(Leave::AlreadyClear);
     }
+    let placed = turned_by(k, &surface, &position, by)?;
+    Ok((Placement::Turn(Box::new(placed)), rim))
+}
+
+/// `surface`, placed by `position`, turned about its axis by `by` radians.
+///
+/// # Errors
+///
+/// Those of placing the surface.
+fn turned_by(k: &Kernel, surface: &Surface, position: &Axis2Placement, by: f64) -> Result<Surface> {
     let (sin, cos) = det::sin_cos(by);
     let x = position.x_axis() * cos + position.y_axis() * sin;
     let turned = Axis2Placement::new(position.origin(), x, position.z_axis().cross(x));
     let mut placed = surface.clone();
-    placed.transform(k, &Axis2Placement::from_to(&position, &turned), None)?;
-    Ok(Placement::Turn(Box::new(placed)))
+    placed.transform(k, &Axis2Placement::from_to(position, &turned), None)?;
+    Ok(placed)
+}
+
+/// The arc (start, width) round `position`'s axis that holds the angles of the edges `edges`
+/// (their control points' convex hulls), or why it is not enclosed: an edge without a
+/// trimmed B-spline, a control point on the axis, or angles spanning half a turn or more.
+///
+/// # Errors
+///
+/// Those of the edges' queries and trimmed B-splines.
+fn covered(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    edges: &[EdgeId],
+) -> Result<std::result::Result<(f64, f64), Leave>> {
+    let mut angles = Vec::new();
+    for &e in edges {
+        let Some(points) = control_points(k, b, e)? else {
+            return Ok(Err(Leave::LoopNotEnclosed));
+        };
+        for p in points {
+            let Some(a) = angle_about(position, p) else {
+                return Ok(Err(Leave::LoopNotEnclosed));
+            };
+            angles.push(a);
+        }
+    }
+    let Some(w) = covering_arc(&mut angles) else {
+        return Ok(Err(Leave::LoopNotEnclosed));
+    };
+    if w.1 >= PI {
+        return Ok(Err(Leave::LoopSpansHalfTurn));
+    }
+    Ok(Ok(w))
 }
 
 /// The Euclidean control points of edge `e`'s curve trimmed to the edge, `None` where it has
@@ -406,8 +718,8 @@ mod tests {
     )]
 
     use super::{
-        covering_arc, placement, seams_back, seams_clear_of_loops, turn_on_copy, widest_gap, Leave,
-        Placement, TURN,
+        covering_arc, placement, seams_back, seams_clear_of_loops, turn_on_copy, widest_gap,
+        Clearance, Leave, Placement, TURN,
     };
     use crate::boolean::api_brep::boolean_difference;
     use crate::kernel::Kernel;
@@ -481,7 +793,7 @@ mod tests {
             .collect();
         assert_eq!(sides.len(), 1, "{got:?}");
         // the drum's side turned: its seam is then in the middle of the gap, and left
-        let cleared = seams_clear_of_loops(&mut k, &mut b).unwrap();
+        let cleared = seams_clear_of_loops(&mut k, &mut b, &[], Clearance::Holes).unwrap();
         assert_eq!(cleared.turned.len(), 1);
         assert!(cleared.not_cleared.is_empty(), "{:?}", cleared.not_cleared);
         let side = got_side(&b);
@@ -528,7 +840,7 @@ mod tests {
         assert_eq!(bp1::faces(&b, None).unwrap().len(), faces);
         assert!(on_cone(&b, side, &input));
         // turned clear of the hole and back
-        let cleared = seams_clear_of_loops(&mut k, &mut b).unwrap();
+        let cleared = seams_clear_of_loops(&mut k, &mut b, &[], Clearance::Holes).unwrap();
         assert!(!on_cone(&b, side, &input));
         let not_restored = seams_back(&mut k, &mut b, &cleared.turned).unwrap();
         assert!(not_restored.is_empty(), "{not_restored:?}");

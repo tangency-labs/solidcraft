@@ -795,10 +795,24 @@ pub fn chip_width(ctx: &egui::Context, label: Option<&str>) -> f32 {
 /// the bar's ink at the left and `label` in the semibold label font beside it, ending `trailing`
 /// points before the right edge (room for a pill's ×). With no label the icon is centred.
 pub fn paint_chip(ui: &egui::Ui, rect: Rect, fill: egui::Color32, icon: &str, label: Option<&str>, lift: f32, trailing: f32) {
+    paint_chip_with_ink(ui, rect, fill, Tokens::get().app_bar_text, icon, label, lift, trailing);
+}
+
+/// Paint a chip with the same foreground for its icon and label. Accent-filled offers use
+/// `on_accent`; chips on the application-bar surface use `app_bar_text`.
+pub fn paint_chip_with_ink(
+    ui: &egui::Ui,
+    rect: Rect,
+    fill: egui::Color32,
+    ink: egui::Color32,
+    icon: &str,
+    label: Option<&str>,
+    lift: f32,
+    trailing: f32,
+) {
     use crate::app_bar_layout::application::{CONTENT_PADDING, GAP};
     let t = Tokens::get();
-    let ink = t.app_bar_text;
-    ui.painter().rect_filled(rect, ITEM_PILL_RADIUS, fill.lerp_to_gamma(ink, 0.08 * lift));
+    ui.painter().rect_filled(rect, ITEM_PILL_RADIUS, fill.lerp_to_gamma(t.app_bar_text, 0.08 * lift));
     let icon_x = if label.is_some() || trailing > 0.0 { rect.left() + CONTENT_PADDING + PILL_ICON_SIZE / 2.0 } else { rect.center().x };
     let glyph = Rect::from_center_size(pos2(icon_x, rect.center().y), vec2(PILL_ICON_SIZE, PILL_ICON_SIZE));
     crate::icons::paint_ink(ui.painter(), glyph, icon, ink);
