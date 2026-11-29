@@ -2117,6 +2117,18 @@ fn typed_number(text: &str) -> Option<f64> {
     text.parse().ok()
 }
 
+/// Whether `event` changes the text of a focused editor.
+fn edits_text(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Cut
+            | egui::Event::Ime(egui::ImeEvent::Commit(_))
+            | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
+    )
+}
+
 /// The only slider element, including stepped preferences and editor-free timeline controls.
 /// Native input, keyboard routing, enabled state and accessibility; one token-painted track/thumb.
 /// Tokens: control_height, space_24/8/4/2, dialog_rule, control_fill, form_primary.
@@ -2166,9 +2178,15 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
                     text
                 })
                 .custom_parser(move |text| {
-                    // Once edited the text counts, even when it matches what is shown.
-                    if !ctx.data(|data| data.get_temp::<bool>(edited).unwrap_or(false)) && *shown.borrow() == text {
-                        return None;
+                    // Text that matches what is shown counts only when keys made it so: one more
+                    // edit of edited text, or several in this frame. Without one it is the shown
+                    // text itself (also regenerated, as after an `f32` round trip).
+                    if *shown.borrow() == text {
+                        let keys = ctx.input(|i| i.events.iter().filter(|event| edits_text(event)).count());
+                        let was_edited = ctx.data(|data| data.get_temp::<bool>(edited).unwrap_or(false));
+                        if keys == 0 || (keys == 1 && !was_edited) {
+                            return None;
+                        }
                     }
                     ctx.data_mut(|data| data.insert_temp(edited, true));
                     typed_number(text)

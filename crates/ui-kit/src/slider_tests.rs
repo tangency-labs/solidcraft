@@ -575,3 +575,43 @@ fn an_edited_slider_value_box_reads_its_text_back() {
     let backspace = egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
     assert_eq!(draw(vec![backspace]).1, 0.12);
 }
+
+/// Typing and deleting inside one frame is an edit, and after an `f32` round trip the box
+/// regenerates its text, which nobody typed.
+#[test]
+fn a_slider_value_box_commits_only_typed_text() {
+    fn run<T: egui::emath::Numeric>(start: T, frames: Vec<Vec<egui::Event>>) -> f64 {
+        let ctx = crate::test_support::context();
+        let mut value = start;
+        let mut draw = |events| {
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                scope(ui, |ui| {
+                    result = Some(slider(ui, &mut value, T::from_f64(0.0)..=T::from_f64(1.0), Slider::default()).rect);
+                });
+            });
+            output.textures_delta.clear();
+            (result.unwrap(), value.to_f64())
+        };
+        let (rect, _) = draw(vec![]);
+        let at = pos2(rect.right() - 4.0, rect.center().y);
+        for pressed in [true, false] {
+            draw(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ]);
+        }
+        draw(vec![]);
+        for events in frames {
+            draw(events);
+        }
+        let id = ctx.memory(|m| m.focused()).unwrap();
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        draw(vec![]);
+        draw(vec![]).1
+    }
+    let text = |t: &str| egui::Event::Text(t.into());
+    let backspace = egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    assert_eq!(run(0.123_456_789_f64, vec![vec![text("0.123"), backspace]]), 0.12);
+    assert_eq!(run(0.5_f32, vec![vec![text("0.123")], vec![]]), f64::from(0.123_f32));
+}
