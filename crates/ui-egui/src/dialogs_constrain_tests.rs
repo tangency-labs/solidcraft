@@ -193,12 +193,15 @@ fn a_listed_constraint_loads_for_editing() {
     app.start("assembly.constraint.create");
     let (plate, block) = (occ(&app, "Plate:1"), occ(&app, "Block:1"));
     form(&mut app).pair = Some((plate, block));
-    let (text, out) = shown(&mut app);
+    let (text, _) = shown(&mut app);
     assert!(text.iter().any(|t| t.starts_with("A constraint with a long name")), "{text:?}");
+    // The list counts its rules, and a long name leaves the row's icon buttons in the dialog.
+    assert!(text.iter().any(|t| t == "1"), "no count on the list's heading: {text:?}");
     let dialog = app.viewport.dialog_rect.expect("dialog bounds");
-    let delete = crate::test_support::text_shapes(&out).find(|t| t.galley.text() == solidcraft_ui_text::tr_label("Delete")).unwrap();
-    assert!(!delete.galley.elided, "Delete is cut off");
-    assert!(dialog.contains_rect(delete.galley.rect.translate(delete.pos.to_vec2())), "Delete is outside the dialog");
+    for action in ["edit", "suppress", "delete"] {
+        let at = crate::scenario::handle_at(&format!("dialog:{action}:A constraint with a long name between the plate and the block"));
+        assert!(at.is_some_and(|p| dialog.contains(p)), "{action} is outside the dialog: {at:?} {dialog:?}");
+    }
     // Edit loads it: its references are the picks, and OK changes it.
     let mut d = app.dialog.take().unwrap();
     let mut active = d.active;
@@ -413,4 +416,26 @@ fn the_freedom_line_follows_the_moving_part() {
     let r = Refs { shapes: [RefShape::Plane, RefShape::Plane], parts: [3, 7], params: None };
     assert_eq!(held_and_moving(&r, Some(Constraint::Mate)), (3, 7));
     assert_eq!(held_and_moving(&r, None), (3, 7));
+}
+
+/// Both picked parts grounded: the dialog says the rule would move neither, as the Joint dialog
+/// does, and Unground frees the moving part. The Type row shows each rule with its icon.
+#[test]
+fn both_parts_grounded_offers_to_unground_the_moving_one() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    h.app.run("occurrence.ground", json!({"occurrence": "Block:1", "grounded": true})).unwrap();
+    picked(&mut h.app);
+    h.frames(3);
+    let why = solidcraft_ui_text::format("joint.moves_neither", &[("joint", label(Constraint::Mate)), ("a", "Plate:1"), ("b", "Block:1")]);
+    let (text, _) = shown(&mut h.app);
+    assert!(text.contains(&why), "{why:?} not in {text:?}");
+    assert!(crate::scenario::rect_of("dialog:dropdown_icon:constraint_mate").is_some(), "the Type row has no rule icon");
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:constrain_unground"}})).unwrap();
+    h.frames(2);
+    let block = occ(&h.app, "Block:1");
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == block && !o.grounded), "the block is still grounded");
+    let (text, _) = shown(&mut h.app);
+    assert!(!text.contains(&why), "the warning stays after Unground: {text:?}");
 }
