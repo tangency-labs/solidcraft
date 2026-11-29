@@ -527,25 +527,18 @@ pub fn load(path: &str) -> Result<Session, String> {
 /// `load`, with scripts and recipes run at the parameter-check level `check`, which the
 /// session keeps.
 fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Result<Session, String> {
-    load_with(path, check, solidcraft_engine::kernel::Validation::default())
+    read_session(path, check, solidcraft_engine::kernel::Validation::default())
 }
 
 /// `load_checked`, the features computed under `validation` (`diagnostics.validation`), which
 /// the session keeps.
-fn load_with(path: &str, check: solidcraft_engine::schema::ParamCheck, validation: solidcraft_engine::kernel::Validation) -> Result<Session, String> {
-    let s = read_session(path, check, validation)?;
-    // A newer SolidCraft's file opens all the same; stderr says so, stdout stays the caller's.
-    for warning in s.doc.newer_file.iter().flat_map(|file| file.warnings()) {
-        solidcraft_engine::note!("{path}: warning: {warning}");
-    }
-    Ok(s)
-}
-
 fn read_session(
     path: &str,
     check: solidcraft_engine::schema::ParamCheck,
     validation: solidcraft_engine::kernel::Validation,
 ) -> Result<Session, String> {
+    // Designs with a newer format or cyclic links still open. Keep stdout for the caller.
+    let warn = |warning: &str| solidcraft_engine::note!("{path}: warning: {warning}");
     let mut s = Session::default();
     s.param_check = check;
     s.set_validation(validation);
@@ -565,16 +558,27 @@ fn read_session(
         let (doc, saved) = solidcraft_engine::io::read_design_with_model(&bytes).map_err(|e| format!("{path}: {e}"))?;
         // `--profile` (or SOLIDCRAFT_PROFILE) records the evaluation, as before the model was taken.
         let saved = if solidcraft_engine::profile::enabled() { None } else { saved };
+        for warning in
+            solidcraft_engine::cmd::component_link_open_warning(&doc, path).into_iter().chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
+        {
+            warn(&warning);
+        }
         let mut session = Session::opened_at_validating(doc, saved.as_ref(), Some(path), validation);
         session.param_check = check;
         return Ok(session);
     }
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
     if v.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_engine::doc::format::version_of(f).is_some()) {
-        s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
-    } else {
-        let script = script_of(v)?;
-        run_script_warning(&mut s, path, &script)?;
+        let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        for warning in opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            warn(warning);
+        }
+        return Ok(s);
+    }
+    let script = script_of(v)?;
+    run_script_warning(&mut s, path, &script)?;
+    for warning in s.doc.newer_file.iter().flat_map(|file| file.warnings()) {
+        warn(&warning);
     }
     Ok(s)
 }
@@ -790,7 +794,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             // A command script as `--in` runs as it loads, before any override could be set.
             Some(b) if !overrides.is_empty() && is_script(b) => return Err(overrides_need_design("run")),
             Some(b) => {
-                let mut s = load_with(b, check, validation)?;
+                let mut s = read_session(b, check, validation)?;
                 let rest = apply_known_overrides("run", &mut s, &overrides)?;
                 (s, rest)
             }
@@ -970,7 +974,7 @@ fn open_overriding(
     overrides: &[(String, String)],
     lost: &mut Vec<String>,
 ) -> Result<Session, String> {
-    let load = |p: &str| load_with(p, check, validation);
+    let load = |p: &str| read_session(p, check, validation);
     match (base, path) {
         // A command script as `--in` runs as it loads, before any override could be set.
         (Some(b), _) if !overrides.is_empty() && is_script(b) => Err(overrides_need_design(cmd)),

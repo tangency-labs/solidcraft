@@ -214,6 +214,7 @@ fn replies_match_the_output_schema() {
         open_elsewhere: Some(OpenElsewhere { host: "h".into(), user: "u".into(), app: "1".into(), opened: 7 }),
         newer_file: None,
         warnings: None,
+        link_warning: None,
         param_warnings: Vec::new(),
         signature: None,
     };
@@ -234,6 +235,7 @@ fn replies_match_the_output_schema() {
             notice: "Saved by a newer SolidCraft".into(),
         }),
         warnings: Some(vec!["Saved by a newer SolidCraft".into(), "Not read: feature 3. Saving keeps it.".into()]),
+        link_warning: None,
         param_warnings: Vec::new(),
         signature: None,
     };

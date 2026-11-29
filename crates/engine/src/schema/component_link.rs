@@ -455,6 +455,9 @@ pub struct LinkFailure {
     pub name: String,
     /// Why the design could not be read.
     pub error: String,
+    /// If the update would form a cycle, the source paths in order, ending at the repeated file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<Vec<String>>,
 }
 
 /// Replace the source of a linked component with another saved design, for all its occurrences,

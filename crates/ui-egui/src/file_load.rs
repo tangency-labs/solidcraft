@@ -1969,6 +1969,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             }
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_status(solidcraft_ui_text::format("file_load.opened_behind", &[("name", &name)]), false);
+            app.say_link_open_warning(&made.result);
             request.answer(Ok(made.result));
         }
         Err(e) => {
@@ -2117,6 +2118,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // A tab of its own at the place asked for, or the blank design's place.
                     // Opened by a program, not the user: nothing is asked about its links.
                     app.docs.quiet_open = request.reply.is_some() || request.chat_turn.is_some();
+                    app.docs.keep_saved_links_on_open = made.result["link_warning"].is_string();
                     let shown = if provisional.is_some() {
                         crate::documents::replace_provisional(app, made.session)
                     } else {
@@ -2127,6 +2129,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         })
                     };
                     app.docs.quiet_open = false;
+                    app.docs.keep_saved_links_on_open = false;
                     // No tab left for it: the status said why, and nothing else of the open happens.
                     if !shown {
                         app.open_meshing_next = false;
@@ -2213,6 +2216,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 if request.kind == Kind::Open {
                     crate::documents::design_opened(app, &request.path);
+                }
+                if !request.insert() {
+                    app.say_link_open_warning(&made.result);
                 }
                 request.answer(Ok(made.result));
             }

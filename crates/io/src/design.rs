@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(test)]
 use std::io::Write;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 mod drawing;
@@ -1045,6 +1045,118 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         let document = self.reader.document(max_design()).ok()?;
         native_cache::read_geometry_before_document(&mut self.reader, &document).ok()
     }
+}
+
+/// Fingerprint the authored design. A container contributes its document and every other
+/// authoritative part, by name and uncompressed content. Model/display caches, signatures,
+/// container packaging metadata, compression and entry order do not contribute.
+pub fn design_content_sha256(bytes: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
+    let mut hash = Sha256::new();
+    if is_design_container(bytes) {
+        let mut reader = PackageReader::new(Cursor::new(bytes))?;
+        if drawing::container_kind(&mut reader)? == FileKind::Drawing {
+            return Err(invalid("this file is a SolidCraft drawing, not a design"));
+        }
+        hash.update(b"container\0");
+        hash.update(provenance::sha256(&reader.document(max_design())?));
+        let mut names = reader.part_names();
+        names.sort_unstable();
+        for name in names.into_iter().filter(|name| provenance::is_authoritative(name)) {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update(provenance::sha256(&reader.limited_part(&name, part_limit(&name))?));
+        }
+    } else {
+        // Plain designs have no cache entries. Ignore layout of JSON text and object order.
+        let doc: Value = serde_json::from_slice(bytes).map_err(invalid)?;
+        if !doc.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_doc::format::version_of(f).is_some()) {
+            return Err(invalid("this JSON is not a SolidCraft design"));
+        }
+        hash.update(b"json\0");
+        hash.update(serde_json::to_vec(&doc).map_err(invalid)?);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+#[derive(serde::Deserialize)]
+struct LinkPath {
+    path: String,
+}
+
+/// Serde skips the rest of the document, including any inline geometry.
+#[derive(serde::Deserialize)]
+struct ComponentLinks {
+    #[serde(default, deserialize_with = "design_format_tag")]
+    format: Option<String>,
+    #[serde(default)]
+    links: std::collections::BTreeMap<u64, LinkPath>,
+}
+
+fn design_format_tag<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Option<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(input).map(Some)
+}
+
+impl ComponentLinks {
+    fn paths(self) -> Result<Vec<String>> {
+        // The design reader also accepts untagged format 1 documents.
+        if self.format.as_deref().is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
+            return Err(invalid("this file is not a SolidCraft design"));
+        }
+        Ok(self.links.into_values().map(|link| link.path).collect())
+    }
+}
+
+fn read_package_component_links(reader: &mut PackageReader<impl Read + Seek>) -> Result<ComponentLinks> {
+    reader.read_part_with("document.json", max_design(), |part, _| serde_json::from_reader(BufReader::new(part)).map_err(invalid))
+}
+
+/// Read only the component links from an already read design. There is no evaluation or blob
+/// hydration.
+pub fn read_design_link_paths(bytes: &[u8]) -> Result<Vec<String>> {
+    crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
+    let links: ComponentLinks = if is_design_container(bytes) {
+        read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)?
+    } else {
+        serde_json::from_slice(bytes).map_err(invalid)?
+    };
+    links.paths()
+}
+
+/// Read a dependency's component links without buffering its document or reading its other
+/// container payloads. Paths a design names must pass the design-path policy first. Skip a
+/// document that would exceed the remaining scan budget and return `None`.
+pub fn read_design_link_paths_file(path: &str, from: Option<&str>, scan_left: &mut u64) -> Result<Option<Vec<String>>> {
+    let mut charge = |length| {
+        let Some(left) = scan_left.checked_sub(length) else { return false };
+        *scan_left = left;
+        true
+    };
+    crate::vfs::check_design_path(path, from).map_err(invalid)?;
+    let mut source = open_regular_file(path)?;
+    let links: ComponentLinks = if is_container_source(&mut source)? {
+        let mut reader = PackageReader::new(source)?;
+        if !charge(reader.part_length("document.json")?) {
+            return Ok(None);
+        }
+        read_package_component_links(&mut reader)?
+    } else {
+        let length = source.seek(SeekFrom::End(0)).map_err(invalid)?;
+        crate::limits::check(crate::limits::Kind::Design, length).map_err(invalid)?;
+        if !charge(length) {
+            return Ok(None);
+        }
+        source.seek(SeekFrom::Start(0)).map_err(invalid)?;
+        let mut source = source.take(length + 1);
+        let links = serde_json::from_reader(BufReader::new(&mut source)).map_err(invalid)?;
+        if source.limit() != 1 {
+            return Err(invalid("design length changed while checking links"));
+        }
+        links
+    };
+    links.paths().map(Some)
 }
 
 pub(super) fn read(bytes: &[u8]) -> Result<Document> {
