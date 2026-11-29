@@ -46,6 +46,10 @@ pub struct RunParams {
     /// Populated forms require explicit acknowledgement of this document revision.
     #[serde(default)]
     pub form_guard: Option<FormGuard>,
+    /// Run the entry as a live preview: `plugin.preview` answers true inside it. A dialog's
+    /// preview sets it on its scratch design; a script sets it to try that path.
+    #[serde(default)]
+    pub preview: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -170,6 +174,18 @@ pub struct ListResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Ask whether the plugin run under way is a live preview (`plugin.preview`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewParams {}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PreviewResult {
+    /// True while a plugin dialog's live preview runs the entry on a scratch design that is
+    /// thrown away; false in a run whose result is kept.
+    pub preview: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// List the installed, enabled plugins' entries as tools for agents (`plugin.tools`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -239,14 +255,19 @@ pub struct ImporterInfo {
     pub extensions: Vec<String>,
     /// Its options, as a JSON schema.
     pub input_schema: Value,
+    /// Export only: a single file or a zip of relative paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<craft_plugin::ExportOutput>,
 }
 
 /// What an exporter plugin wrote: `file.export` with a format an exporter plugin writes.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ExportedFile {
-    /// The file written.
+    /// Every file written: the zip target itself, or the paths inside the destination folder.
+    pub files: Vec<String>,
+    /// The file or destination folder written.
     pub path: String,
-    /// Its size in bytes.
+    /// The returned buffer size in bytes (the zip size for multiple files).
     pub bytes: usize,
     /// The exporter that wrote it, as `plugin_id.entry`.
     pub format: String,
@@ -301,12 +322,19 @@ pub struct ImportedDesign {
     pub param_warnings: Vec<String>,
 }
 
-/// Install a plugin from a `.zip`: `plugin.json` and its component at the top or in one folder.
+/// Install a plugin from a local `.zip` or a release package of a GitHub repository.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InstallParams {
     /// The `.zip` to install; subject to the caller's file scope.
-    pub path: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// `owner/repo[@ref]`, or an HTTPS repository or release URL on github.com. Exactly one of path and url is required.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Preserve the reviewed GitHub owner/repo when installing an update from a local archive.
+    #[serde(default)]
+    pub repository: Option<String>,
     /// Exact manifest-and-component hash from a reviewed dry run; a mismatch refuses installation.
     #[serde(default)]
     pub approval: Option<String>,
@@ -328,6 +356,16 @@ pub struct InstallResult {
     /// Host-drawn panels declared by the plugin, shown during permission review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub panels: Vec<crate::plugin::ui::PanelSpec>,
+    /// Repository recorded for updates when installed from a URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// Where a URL install came from, as `github.com/owner/repo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Workspaces declared by the plugin, shown during permission review. They are inert data;
+    /// any enter or exit hook is a read-only entry listed in `entry_points`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<crate::plugin::ui::WorkspaceSpec>,
     /// SHA-256 of the exact manifest and component. Send it as `approval` after reviewing this reply.
     pub approval: String,
     /// SHA-256 of the whole `.zip`. Send it as `archive` after reviewing this reply.
