@@ -782,6 +782,11 @@ pub struct CombineRefArg(pub Value);
 
 impl CombineRefArg {
     fn read(v: &Value) -> Result<Self, String> {
+        // A between-faces pick names its `faces`, and its `snap` (an object, a joint origin's
+        // name or null) is the point it centres, so it is read as joint.create reads it.
+        if v.get("faces").is_some() {
+            return JointOriginArg::read(v).map(|o| CombineRefArg(o.0));
+        }
         match v.get("snap") {
             Some(snap) if v.is_object() && snap.is_object() => Ok(CombineRefArg(v.clone())),
             Some(_) => Err("a saved reference's `snap` must be an object".into()),

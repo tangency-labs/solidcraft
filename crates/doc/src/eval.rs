@@ -6276,7 +6276,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         FeatureKind::FrameTrim { to, .. } => {
             let planes = to.iter().filter_map(|t| match t {
                 crate::frame::TrimTarget::Plane { plane } => Some(plane),
-                crate::frame::TrimTarget::Member { .. } => None,
+                crate::frame::TrimTarget::Member { .. } | crate::frame::TrimTarget::Point { .. } | crate::frame::TrimTarget::Line { .. } => None,
             });
             for plane in planes {
                 let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) else { continue };
@@ -6373,6 +6373,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
     // ponytail: read as everything, so any placement change rebuilds it; collect the bodies and
     // sketches its pairs name if that shows in a large assembly.
     if matches!(&f.kind, FeatureKind::FrameMember { pairs, .. } if !pairs.is_empty()) {
+        reads.all = true;
+    }
+    // A trim's points and lines are found the same way, so they are read the same way.
+    if let FeatureKind::FrameTrim { to, .. } = &f.kind
+        && to.iter().any(|t| matches!(t, crate::frame::TrimTarget::Point { .. } | crate::frame::TrimTarget::Line { .. }))
+    {
         reads.all = true;
     }
     reads.paths.extend(datums);
@@ -6929,8 +6935,33 @@ impl Model {
         // A tool of a further placement is not in the model: the size only scales the solver's
         // start values, so the target's does as well.
         let size = tools.first().and_then(|t| st.body(t)).unwrap_or(target_body).body.size();
-        let vals = evaluation_values(doc).0;
+        // The values the Combine itself is evaluated with: a driven dimension of a sketch at or
+        // after it, or of one that did not solve, is refused as the feature refuses it.
+        let driven = doc.driven_params();
+        let (vals, perr) = match doc.features.iter().position(|g| g.id == id) {
+            Some(i) if !driven.is_empty() => evaluation_values_for_state(doc, i, &st, &doc.param_defs(), &driven),
+            _ => evaluation_values(doc),
+        };
+        if let Some(e) = param_names(f).into_iter().find_map(|n| perr.get(&n).map(|e| format!("parameter `{n}`: {e}"))) {
+            return Some(Err(DocError::Invalid(e)));
+        }
         Some(combine_tool_placement(doc, &vals, &st, &body_world(doc, target_body), size, placement))
+    }
+
+    /// Where Combine `id`'s placement moves its first tool's copy, as a transform of that tool
+    /// body's own coordinates (the frame its mesh is in): for a preview to show the copy where it
+    /// cuts. `None` without a placement, or when it can't be met.
+    pub fn combine_tool_move(&self, doc: &Document, id: u64) -> Option<Mat> {
+        let f = doc.features.iter().find(|f| f.id == id)?;
+        let FeatureKind::Combine { target, tools, .. } = &f.kind else { return None };
+        let placed = self.combine_placement(doc, id)?.ok()?;
+        let st = self.state_before(id);
+        let target_world = body_world(doc, st.body(target)?);
+        let tool_world = body_world(doc, st.body(tools.first()?)?);
+        // The tool's coordinates into the target's, where the placement moves it, and back.
+        let into_target = crate::mat_mul(&crate::mat_inverse(&target_world)?, &tool_world);
+        let back = crate::mat_inverse(&into_target)?;
+        Some(crate::mat_mul(&back, &crate::mat_mul(&placed.world, &into_target)))
     }
 
     /// Show a sketch's new solution before the model is evaluated again (the frames of an
@@ -10815,6 +10846,13 @@ pub fn through_all_side(reach: f64, kept_distance: Option<f64>) -> f64 {
     if kept_distance.is_some_and(|d| d < 0.0) { -reach } else { reach }
 }
 
+/// The saved Distance whose sign picks Through All's side: `saved` for every extrude but one that
+/// carries `through_all_by_direction` (a design before 0.40.0-rc.4), which takes the side from
+/// Direction alone (#13198). The extrude and the arrow in its window both ask here.
+pub fn through_all_kept_distance(extent: &crate::Extent, saved: Option<f64>) -> Option<f64> {
+    saved.filter(|_| !extent.through_all_by_direction)
+}
+
 /// Two Sides: the side of the sketch Distance 2 goes to, 1 along the normal or -1 against it.
 /// After an entered first distance the sides are the ones Direction gives (`negative`), whatever
 /// its sign; after a first side reached from the model (`follows_first`: To Object, Through All)
@@ -13946,8 +13984,10 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
     }
 }
 
-/// The most shells one tool of profiles apart holds: a body's record takes no more, so a sketch
-/// of 1369 separate squares, joined into one tool, failed with "shell count" (#20398).
+/// The most shells one tool of profiles apart holds: a sketch of 1369 separate squares, joined
+/// into one tool, failed with "shell count" (#20398). That cap now guards records that come from
+/// outside the kernel, not one the kernel builds (#23997); this limit stays, so one boolean never
+/// carries more than that many shells.
 const MAX_JOINED_SHELLS: usize = solidcore_record::brep::MAX_SHELLS;
 
 #[cfg(test)]
@@ -14201,9 +14241,11 @@ fn feature_tools_with_constructor(
                     // The reach is a length; a negative saved distance keeps its side (#10415).
                     // Measured from where the extrude starts, so an offset leaves no side short (#16556).
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                    // Designs saved before that took the side from Direction alone (#13198).
+                    let kept = through_all_kept_distance(extent, val(vals, &extent.distance, Kind::Length).ok());
                     if *operation == Operation::Join && extent.through_all_to_corner {
                         // A join stops on the exact corner height: a margin would leave material past the model.
-                        let saved_neg = val(vals, &extent.distance, Kind::Length).is_ok_and(|saved| saved < 0.0);
+                        let saved_neg = kept.is_some_and(|saved| saved < 0.0);
                         let (neg, pos) = through_all_side_reaches(st, &ss.plane, start, &crate::plain(targets))?;
                         let pure_symmetric = extent.direction == crate::Direction::Symmetric && extent.distance2.is_none();
                         let travel_negative = match extent.direction {
@@ -14225,10 +14267,10 @@ fn feature_tools_with_constructor(
                         } else {
                             magnitude
                         };
-                        through_all_side(magnitude, val(vals, &extent.distance, Kind::Length).ok())
+                        through_all_side(magnitude, kept)
                     } else {
                         let reach = through_all_distance(st, &ss.plane, start, &crate::plain(targets))?;
-                        through_all_side(reach, val(vals, &extent.distance, Kind::Length).ok())
+                        through_all_side(reach, kept)
                     }
                 }
                 (None, _) => val(vals, &extent.distance, Kind::Length)?,

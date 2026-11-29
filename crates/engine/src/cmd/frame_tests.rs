@@ -7492,6 +7492,137 @@ fn a_slanted_trim_keeps_each_side_face_attached_to_the_same_side() {
     }
 }
 
+/// A 45 × 45 bar along X from the origin, 100 long, and its box: (volume per mm of length, its
+/// low and high y).
+fn bar_along_x(s: &mut Session) -> (Vec<String>, f64, f64) {
+    let m = members_3d(s, "Bar", &[([0.0, 0.0, 0.0], [100.0, 0.0, 0.0])]);
+    let b = s.model.state().body(&m[0]).unwrap().body.exact_bounds().unwrap();
+    (m, b.min.y, b.max.y)
+}
+
+/// The body's volume and its box's (low, high) corners, as `inspect.measure` gives them.
+fn bar_volume_and_box(s: &mut Session, name: &str) -> (f64, [f64; 3], [f64; 3]) {
+    let b = bodies(s).into_iter().find(|b| b.0 == name).unwrap();
+    (b.1, b.2, b.3)
+}
+
+#[test]
+fn a_member_extends_square_to_a_point() {
+    // The bar ends at x = 100; a construction point at x = 150, off its line: its end runs on to
+    // the plane square to it through the point, x = 150, and follows the point when it moves.
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [150, 30, 10]}, "name": "Stop"}));
+    let f = run(&mut s, "frame.trim", json!({"members": m, "to": {"point": {"construct_point": "Stop"}}}))["feature"].clone();
+    let (volume, lo, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - 150.0).abs() < 1e-6 && lo[0].abs() < 1e-6, "{lo:?} {hi:?}");
+    assert!((volume - 2025.0 * 150.0).abs() < 1e-3 * 2025.0 * 150.0, "{volume}");
+    // Saved and opened again, the target is the same point.
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let solidcraft_doc::FeatureKind::FrameTrim { to, .. } = &reopened.feature(f.as_u64().unwrap()).unwrap().kind else { panic!("not a trim") };
+    assert!(matches!(to.as_slice(), [solidcraft_doc::frame::TrimTarget::Point { .. }]), "{to:?}");
+    // A gap stops it that much short.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": f, "command": "frame.trim",
+        "params": {"members": m, "to": {"point": {"construct_point": "Stop"}}, "gap": 5}}),
+    );
+    assert!((bar_volume_and_box(&mut s, &m[0]).2[0] - 145.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_member_extends_to_the_plane_through_a_line_nearest_square_to_it() {
+    // Two sketch lines past the bar's end: l1 across it at x = 150, l2 at 45° through (150, -50)
+    // and (250, 50).
+    let mut s = Session::default();
+    let (m, y0, y1) = bar_along_x(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Stops"}));
+    run(&mut s, "sketch.line", json!({"points": [[150, -50], [150, 50]]}));
+    run(&mut s, "sketch.line", json!({"points": [[150, -50], [250, 50]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ids: Vec<String> = {
+        let st = s.model.state();
+        st.sketches
+            .iter()
+            .find(|ss| s.doc.feature(ss.feature).is_some_and(|f| f.name == "Stops"))
+            .unwrap()
+            .sketch
+            .curves
+            .iter()
+            .map(|c| c.id.clone())
+            .collect()
+    };
+    // Across the bar: a square end at x = 150.
+    let f = run(&mut s, "frame.trim", json!({"members": m, "to": {"line": {"sketch": "Stops", "curve": ids[0]}}}))["feature"].clone();
+    let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - 150.0).abs() < 1e-6, "{hi:?}");
+    assert!((volume - 2025.0 * 150.0).abs() < 1e-3 * 2025.0 * 150.0, "{volume}");
+    // At 45°: the plane through it nearest square to the bar has normal X less its part along
+    // the line, (1, −1, 0) / √2: x − y = 200. The end runs from x = 200 + y0 to 200 + y1, so the
+    // bar is 200 + (y0 + y1) / 2 long on average.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": f, "command": "frame.trim",
+        "params": {"members": m, "to": {"line": {"sketch": "Stops", "curve": ids[1]}}}}),
+    );
+    let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - (200.0 + y1)).abs() < 1e-6, "{hi:?} for y {y0}…{y1}");
+    let want = 2025.0 * (200.0 + (y0 + y1) / 2.0);
+    assert!((volume - want).abs() < 1e-3 * want, "{volume} against {want}");
+}
+
+#[test]
+fn a_member_extends_to_a_model_edge_across_it() {
+    // A plate x 200…210, y −100…100, z −50…50, past the bar's end; its top near edge, along Y at
+    // x = 200, z = 50, runs across the bar: the end goes to the plane through it square to the
+    // bar, x = 200.
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 200, "height": 100, "corner": [200, -100, -50], "body_name": "Plate"}));
+    run(&mut s, "frame.trim", json!({"members": m, "to": {"line": {"edge": [200, 0, 50]}}}));
+    let (_, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - 200.0).abs() < 1e-6, "{hi:?}");
+}
+
+#[test]
+fn a_member_extends_to_an_edge_of_another_member_across_it() {
+    // A bar along X and a wall along Y past its end, both members of one feature, so their edges
+    // share names. The wall's top near edge runs across the bar; found again by its name, it must
+    // be the wall's edge where it was picked, not the same-named edge of the bar, which runs along
+    // it ("the line runs along" in a frame of channels).
+    let mut s = Session::default();
+    let m = members_3d(&mut s, "Frame", &[([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]), ([222.5, -200.0, 0.0], [222.5, 200.0, 0.0])]);
+    let w = s.model.state().body(&m[1]).unwrap().body.exact_bounds().unwrap();
+    run(&mut s, "frame.trim", json!({"members": [m[0]], "to": {"line": {"edge": [w.min.x, 0.0, w.max.z]}}}));
+    let (_, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - w.min.x).abs() < 1e-6, "{hi:?}, the wall's near side at {}", w.min.x);
+}
+
+#[test]
+fn a_line_along_the_member_gives_no_end() {
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Along"}));
+    run(&mut s, "sketch.line", json!({"points": [[150, 60], [250, 60]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.features.len();
+    let err = s.execute("frame.trim", &json!({"members": m, "to": {"line": {"sketch": "Along", "curve": "l1"}}})).unwrap_err().to_string();
+    assert!(err.contains("runs along"), "{err}");
+    assert_eq!(s.doc.features.len(), before);
+    // A point is not a line, and a line not a point.
+    let err = s.execute("frame.trim", &json!({"members": m, "to": {"line": {"type": "origin"}}})).unwrap_err().to_string();
+    assert!(err.contains("straight line"), "{err}");
+    let err = s.execute("frame.trim", &json!({"members": m, "to": {"point": {"sketch": "Along", "curve": "l1"}}})).unwrap_err().to_string();
+    assert!(err.contains("must be a point"), "{err}");
+    // A round edge is not a line, though it has an axis.
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [300, 0, 0], "body_name": "Pin"}));
+    let err = s.execute("frame.trim", &json!({"members": m, "to": {"line": {"edge": [310, 0, 0]}}})).unwrap_err().to_string();
+    assert!(err.contains("not a straight line"), "{err}");
+    assert_eq!(s.doc.features.len(), before + 1);
+}
+
 /// Hostile values in every parameter of `frame.trim`, on a real tower so they get past the member
 /// lookups: refused, never a panic or an internal error.
 #[test]
@@ -7521,6 +7652,14 @@ fn hostile_trims_are_refused_not_crashed() {
         json!([{"plane_ref": 7}]),
         json!([{"member": "nope", "side": "left"}]),
         json!([{"member": {"feature": "Member1"}, "side": "left"}]),
+        json!([{"point": 7}]),
+        json!([{"point": {"vertex": [1e308, 1e308, 1e308]}}]),
+        json!([{"point": {"type": "point", "p": [1e308, 0, 0]}}]),
+        json!([{"point": {"type": "origin"}}]),
+        json!([{"line": {"edge": [1e308, 0, 0]}}]),
+        json!([{"line": {"sketch": "nope", "curve": "l9"}}]),
+        json!([{"line": {"type": "world", "axis": "X"}}]),
+        json!([{"line": {"type": "edge", "at": [0, 0, 0]}}]),
         json!("x".repeat(100_000)),
     ];
     let good = json!({"members": [rails[0]], "to": uprights});

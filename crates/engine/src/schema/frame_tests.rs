@@ -866,6 +866,10 @@ fn schemas_cover_trim_parameters_and_results() {
         json!({"plane": "YZ"}),
         json!({"plane": {"face": [150, 0, 0], "body": "Block", "index": 2, "path": []}}),
         json!({"plane_ref": {"type": "origin", "name": "YZ"}}),
+        json!({"point": {"construct_point": "Stop"}}),
+        json!({"point": {"vertex": [150, 0, 0]}}),
+        json!({"line": {"sketch": "Stops", "curve": "l1"}}),
+        json!({"line": {"edge": [150, 0, 0]}}),
     ] {
         let p = json!({"members": ["Rail", {"feature": 3, "line": "l2"}], "to": to, "gap": "2 mm", "end": "start"});
         assert!(serde_json::from_value::<TrimParams>(p.clone()).is_ok(), "{p}");

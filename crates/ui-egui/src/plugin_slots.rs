@@ -556,6 +556,7 @@ mod tests {
             shader_settings: Default::default(),
             pictures: Vec::new(),
             declarations: Default::default(),
+            panel_entries: Default::default(),
         };
         h.app.plugin_slots.inventory = Some(Inventory { root: None, plugins: vec![plugin], skipped: vec![] });
         let rows = export_slots(&h.app);
@@ -580,6 +581,7 @@ mod tests {
             disabled: false,
             groups: Default::default(),
             ribbon_groups: Vec::new(),
+            panel_entries: Default::default(),
             images: Default::default(),
             declarations: Default::default(),
             swatches: Default::default(),

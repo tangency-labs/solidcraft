@@ -358,7 +358,12 @@ fn edge_points(st: &ModelState, at: Vec3, name: &Option<String>) -> Result<Vec<V
 fn edge_pick<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize, Vec<Vec3>)> {
     let mut at = at;
     if let Some(n) = name {
-        at = bodies(st).find_map(|b| crate::naming::find_edge(b, n, at).ok()).ok_or_else(|| DocError::reselect(n.as_str()))?;
+        // Bodies one feature made share edge names (a frame's members): the named edge nearest the pick.
+        let pick = at;
+        at = bodies(st)
+            .filter_map(|b| crate::naming::find_edge(b, n, pick).ok())
+            .min_by(|p, q| p.dist(pick).total_cmp(&q.dist(pick)))
+            .ok_or_else(|| DocError::reselect(n.as_str()))?;
     }
     let mut best: Option<(f64, &ModelBody, usize, Vec<Vec3>)> = None;
     for b in bodies(st) {

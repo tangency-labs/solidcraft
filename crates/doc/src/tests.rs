@@ -86,6 +86,25 @@ mod weld_tests {
             let bad: WeldSettings = serde_json::from_value(raw).unwrap();
             assert!(bad.validate().is_err(), "{field}={value}");
         }
+        // T50: every butt root, and a backing strip's face only with a backing root on a butt weld
+        let face = crate::weld::WeldPick { point: None, edge: None, face: Some([0., -8., 60.]), body: Some("strip".into()), index: Some(3) };
+        for root in crate::weld::ROOTS {
+            let mut butt = settings.clone();
+            (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), (*root).into());
+            assert!(butt.validate().is_ok(), "{root}");
+            butt.picks.insert("backing".into(), vec![face.clone()]);
+            assert_eq!(butt.validate().is_ok(), crate::weld::BACKING_ROOTS.contains(root), "backing pick with {root}");
+        }
+        let mut butt = settings.clone();
+        (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), "backing_removable".into());
+        for picks in [vec![face.clone(), face.clone()], vec![crate::weld::WeldPick { edge: Some([0.; 3]), face: None, ..face.clone() }]] {
+            butt.picks.insert("backing".into(), picks);
+            assert!(butt.validate().is_err());
+        }
+        let mut fillet = settings.clone();
+        fillet.picks.insert("backing".into(), vec![face]);
+        fillet.root = "backing_permanent".into();
+        assert!(fillet.validate().is_err());
         for typ in crate::weld::TYPES {
             let mut settings = settings.clone();
             settings.weld_type = (*typ).into();
@@ -436,6 +455,7 @@ fn plate_doc() -> (Document, u64) {
                 through_all: false,
                 second_follows_first: false,
                 through_all_to_corner: false,
+                through_all_by_direction: false,
                 taper: None,
                 taper2: None,
                 corner: Default::default(),
@@ -554,6 +574,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 through_all: false,
                 second_follows_first: false,
                 through_all_to_corner: false,
+                through_all_by_direction: false,
                 taper: None,
                 taper2: None,
                 corner: Default::default(),
@@ -2257,6 +2278,7 @@ fn box_fillet_cut_timeline() {
                 through_all: false,
                 second_follows_first: false,
                 through_all_to_corner: false,
+                through_all_by_direction: false,
                 taper: None,
                 taper2: None,
                 corner: Default::default(),
@@ -3385,6 +3407,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 through_all: false,
                 second_follows_first: false,
                 through_all_to_corner: false,
+                through_all_by_direction: false,
                 taper: None,
                 taper2: None,
                 corner: Default::default(),
@@ -3906,6 +3929,7 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             through_all: false,
             second_follows_first: false,
             through_all_to_corner: false,
+            through_all_by_direction: false,
             taper: None,
             taper2: None,
             corner: Default::default(),
@@ -5694,6 +5718,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     symmetric_offset: false,
                     through_all: false,
                     through_all_to_corner: false,
+                    through_all_by_direction: false,
                     second_follows_first: false,
                     taper: None,
                     taper2: None,
@@ -6042,6 +6067,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         symmetric_offset: false,
                         through_all: false,
                         through_all_to_corner: false,
+                        through_all_by_direction: false,
                         second_follows_first: false,
                         taper: None,
                         taper2: None,

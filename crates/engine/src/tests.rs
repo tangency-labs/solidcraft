@@ -18,6 +18,10 @@ mod weld_tests {
             assert_eq!(settings.root_gap, Some(0.));
             assert!(settings.add_fillet);
         }
+        for root in solidcraft_doc::weld::ROOTS {
+            s.execute("weld.create", &json!({"weld_type":"butt", "root":root})).unwrap();
+            assert_eq!(s.doc.welds.last().unwrap().settings.root, *root);
+        }
         s.execute("weld.create", &json!({"weld_type":"fillet", "size":{"a":3,"z1":4,"z2":6,"s":5}})).unwrap();
         assert_eq!(s.doc.welds.last().unwrap().settings.size["z2"], 6.);
         for mode in ["pitch", "count", "points"] {
@@ -33,6 +37,7 @@ mod weld_tests {
             json!({"weld_type":"butt","penetration":"partial"}),
             json!({"weld_type":"butt","size":{"h":1,"s":2}}),
             json!({"weld_type":"butt","root":"unknown"}),
+            json!({"weld_type":"butt","root":"as_welded","picks":{"backing":[{"point":[0,0,0]}]}}),
             json!({"weld_type":"butt","root_gap":-1}),
             json!({"weld_type":"butt","root_gap":"1/0"}),
             json!({"weld_type":"fillet","symbol_standard":"jis"}),
@@ -7208,6 +7213,122 @@ fn combine_placement_round_trips_as_saved() {
     assert!(rel(vol(&s), before) < 1e-9, "{} vs {before}", vol(&s));
     let now = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
     assert_eq!(now["placement"], saved["placement"]);
+}
+
+/// A placement reference on a face must be on the body it is given for: the target's on the
+/// target, the tool's on the tool. One picked on a third body is refused, naming it, rather than
+/// placing the tool against that body (#23542).
+#[test]
+fn combine_placement_refuses_a_reference_on_another_body() {
+    let mut s = plate_and_far_pin();
+    run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Other"}));
+    let refused = |s: &mut Session, placement: Value| {
+        let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "placement": placement});
+        s.execute("solid.combine", &p).expect_err(&p.to_string()).to_string()
+    };
+    let e = refused(&mut s, json!([{"type": "flush", "target": {"face": [302, 2, 5]}, "tool": {"face": [200, 200, 30]}}]));
+    assert!(e.contains("`target` is on the body `Other`") && e.contains("`Plate`"), "{e}");
+    // The tool's reference on the target.
+    let e = refused(&mut s, json!([{"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [80, 50, 0]}}]));
+    assert!(e.contains("`tool` is on the body `Plate`") && e.contains("`Pin`"), "{e}");
+    // Saved references are checked the same way (a Redefine sends them back).
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": pin_into_pilot()});
+    run(&mut s, "solid.combine", p);
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap()["placement"].clone();
+    run(&mut s, "edit.undo", json!({}));
+    let mut swapped = saved.clone();
+    swapped[1]["target"] = saved[1]["tool"].clone();
+    swapped[1]["tool"] = saved[1]["target"].clone();
+    let e = refused(&mut s, swapped);
+    assert!(e.contains("placement 2") && e.contains("is on the body"), "{e}");
+}
+
+/// A placement's numbers are read as the Combine's other lengths are: a bare gap in an inch
+/// design is inches, saved as "1 in"; an angle stays in degrees (#23542).
+#[test]
+fn combine_placement_numbers_take_the_design_unit() {
+    let mut s = plate_and_far_pin();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let mut placement = pin_into_pilot();
+    placement[1]["offset"] = json!(1);
+    placement[1]["angle"] = json!(15);
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "join", "keep_tools": true, "placement": placement});
+    run(&mut s, "solid.combine", p);
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(saved["placement"][1]["offset"], "1 in", "{saved}");
+    assert_eq!(saved["placement"][1]["angle"], "15 deg", "{saved}");
+    let gap = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), "1 in", solidcraft_doc::expr::Kind::Length).unwrap();
+    assert!((gap - 25.4).abs() < 1e-9, "{gap}");
+}
+
+/// A between-faces pick can name the point it centres in its own `snap`: it is a pick, read as
+/// joint.create reads it, not a saved reference (#23542). A 10 mm key centred both ways on the
+/// plate and flush with its bottom cuts a 10 × 10 × 10 pocket out of the 60000 mm³ plate.
+#[test]
+fn combine_placement_takes_a_between_faces_pick_with_a_snap() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [200, 200, 0], "length": 10, "width": 10, "height": 30, "body_name": "Key"}));
+    let placement = json!([
+        {"type": "center", "target": {"faces": [[0, 30, 5], [100, 30, 5]], "snap": {"face": [50, 30, 10]}},
+         "tool": {"faces": [[200, 205, 15], [210, 205, 15]], "snap": {"face": [205, 205, 30]}}},
+        {"type": "center", "target": {"faces": [[50, 0, 5], [50, 60, 5]], "snap": {"face": [50, 30, 10]}},
+         "tool": {"faces": [[205, 200, 15], [205, 210, 15]], "snap": {"face": [205, 205, 30]}}},
+        {"type": "flush", "target": {"face": [50, 30, 0]}, "tool": {"face": [205, 205, 0]}}
+    ]);
+    let p = json!({"target": "Plate", "tools": ["Key"], "operation": "cut", "keep_tools": true, "placement": placement});
+    let reply = run(&mut s, "solid.combine", p);
+    let plate = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!(rel(plate, 59000.0) < 1e-9, "{plate}: {reply}");
+}
+
+/// A renamed parameter reaches a placement reference on an offset plane, and the Combine still
+/// builds: before, the reference kept the old name and the Combine failed (#23542).
+#[test]
+fn combine_placement_follows_a_renamed_parameter_in_its_references() {
+    let mut s = plate_and_far_pin();
+    run(&mut s, "parameters.add", json!({"name": "zoff", "expression": "-10 mm"}));
+    let plane = json!({"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "zoff"});
+    let placement = json!([
+        {"type": "concentric", "target": {"circle": [32, 20, 5]}, "tool": {"circle": [205, 200, 15]}},
+        {"type": "mate", "target": {"plane": plane}, "tool": {"face": [200, 200, 0]}}
+    ]);
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": placement});
+    run(&mut s, "solid.combine", p);
+    let vol = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    let want = 60000.0 - PI * 25.0 * 10.0;
+    assert!(rel(vol(&s), want) < 1e-6, "{} vs {want}", vol(&s));
+    run(&mut s, "parameters.rename", json!({"name": "zoff", "new_name": "pin_drop"}));
+    let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+    assert_eq!(saved["placement"][1]["target"]["snap"]["plane"]["distance"], "pin_drop", "{saved}");
+    let id = s.doc.features.last().unwrap().id;
+    assert!(s.model.result(id).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(id).map(|r| &r.error));
+    assert!(rel(vol(&s), want) < 1e-6, "{} vs {want}", vol(&s));
+}
+
+/// The placement's freedom and preview read the parameters as the Combine does: a gap naming a
+/// driven dimension of a sketch moved after the Combine is refused there as it is by the feature,
+/// rather than read from the dimension's stored value (#23542).
+#[test]
+fn combine_placement_refuses_a_driven_dimension_from_later_in_the_timeline() {
+    let mut s = plate_and_far_pin();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Gauge"}));
+    run(&mut s, "sketch.line", json!({"points": [[300, 0], [301, 0]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "driven": true, "name": "gauge"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut placement = pin_into_pilot();
+    placement[1]["offset"] = json!("gauge");
+    let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": placement});
+    let id = run(&mut s, "solid.combine", p)["feature"].as_u64().unwrap();
+    assert!(matches!(s.model.combine_placement(&s.doc, id), Some(Ok(_))));
+    let last = s.doc.features.len() - 1;
+    run(&mut s, "timeline.reorder", json!({"feature": "Gauge", "position": last, "allow_errors": true}));
+    let feature = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(feature.contains("forward reference"), "{feature}");
+    match s.model.combine_placement(&s.doc, id) {
+        Some(Err(e)) => assert!(e.to_string().contains("forward reference"), "{e}"),
+        other => panic!("{:?}", other.map(|r| r.map(|p| p.dof))),
+    }
 }
 
 /// A 40 × 40 × 20 block, a 10 mm square pin from z 5 to 35 standing in it (its pocket is 15
