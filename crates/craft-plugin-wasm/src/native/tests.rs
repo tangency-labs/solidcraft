@@ -1215,6 +1215,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         created_dirs: Vec::new(),
         clock: false,
         forms: false,
+        execution_limits: Limits::default(),
         limits: StoreLimitsBuilder::new().build(),
         failed: None,
         calls: 0,
@@ -2234,6 +2235,16 @@ fn a_late_cranelift_compile_never_replaces_another_components_code() {
     assert_eq!((cached.tier, Arc::ptr_eq(&cached.bytes, &second)), (Tier::Baseline, true));
 }
 #[test]
+fn preparation_is_reported_only_for_an_uncached_component() {
+    let bytes = importer_component();
+    let mut preparations = 0;
+    compile_reporting(&bytes, 512 * 1024, || preparations += 1).unwrap();
+    assert_eq!(preparations, 1);
+    compile_reporting(&bytes, 512 * 1024, || preparations += 1).unwrap();
+    assert_eq!(preparations, 1);
+}
+
+#[test]
 fn a_component_winch_refuses_is_compiled_with_cranelift_and_runs() {
     // Relaxed SIMD is one of the proposals Wasmtime's Winch does not compile.
     let code = "call $box v128.const i64x2 0 0 v128.const i64x2 0 0 v128.const i64x2 0 0 f32x4.relaxed_madd drop";
@@ -2772,7 +2783,7 @@ fn exporter_manifest() -> Manifest {
     craft_plugin::parse_manifest(
         json!({"id":"sample","name":"Sample","version":"1","capabilities":["formats@0.1"],"runtime":{
             "module":"sample.wasm","commands":["app.write","document.inspect","file.export"],
-            "entries":[slot("copy"),slot("error"),slot("trap"),slot("loop"),slot("write")],
+            "entries":[slot("copy"),json!({"name":"zip","kind":"exporter","extensions":["smp"],"output":"files"}),slot("error"),slot("trap"),slot("loop"),slot("write")],
             "limits":{"fuel":10000000,"memory_mib":2,"deadline_ms":2000}
         }})
         .to_string()
@@ -2788,6 +2799,15 @@ fn exporter_component() -> Vec<u8> {
 fn export(app: App, slot: &str) -> (App, Result<Vec<u8>>) {
     crate::run_export(app, &exporter_manifest(), &exporter_component(), slot, &json!({}))
 }
+#[test]
+fn a_files_exporter_returns_its_stored_zip_without_changing_the_design() {
+    let (app, bytes) = export(App::default(), "zip");
+    let bytes = bytes.unwrap();
+    assert!(bytes.starts_with(b"PK\x03\x04"));
+    assert!(bytes.windows(b"parts/side.dxf".len()).any(|w| w == b"parts/side.dxf"));
+    assert_eq!((app.begins, app.commits, app.rollbacks), (1, 0, 1));
+}
+
 #[test]
 fn an_exporter_reads_the_design_through_read_commands_and_returns_the_file() {
     let mut exporter = exporter_manifest();
@@ -3032,5 +3052,101 @@ fn a_cache_hit_loads_cranelift_code_without_compiling_with_winch() {
     assert_eq!((cached_tier(&component), disk.cache_misses(), cache_entries(&root).len()), (Some(Tier::Optimized), 2, 1));
     std::fs::remove_dir_all(folder).unwrap();
     // Best effort: Wasmtime's cache worker may still be writing here.
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
+fn guests_read_effective_limits_at_both_api_versions_and_old_guests_still_run() {
+    for version in ["0.1.0", "0.2.0"] {
+        let mut manifest = manifest();
+        manifest.capabilities.push("host@0.1".into());
+        // These are the budgets approved by the host, not the manifest's original request.
+        let limits = &mut manifest.runtime.as_mut().unwrap().limits;
+        limits.fuel = 234_567;
+        limits.memory_mib = 2;
+        let original = include_str!("../fixture.wat").replace("__PACKAGE__", API.split_once('@').unwrap().0).replace("__VERSION__", version);
+        let original = if version == "0.1.0" { original.replace(r#" (case "unsupported" string)"#, "") } else { original };
+        // Imported records must be exported by name before a function uses them, as in WIT.
+        // The core memory alias and lowered function below reuse the fixture's core index spaces.
+        let query = r#"
+  (import "craft:host/limits@0.1.0" (instance $limits
+    (type $budgets (record (field "fuel" u64) (field "memory-bytes" u64)
+      (field "fuel-left" u64) (field "deadline-ms" u64)))
+    (export "execution-limits" (type $execution-limits (eq $budgets)))
+    (export "get" (func (result $execution-limits)))))
+  (alias export $limits "get" (func $get-limits))
+  (core func $get-limits-lowered (canon lower (func $get-limits) (memory $memory)))
+  (core module $probe-limits
+    (import "q" "get" (func $get (param i32)))
+    (import "q" "memory" (memory 1))
+    (func $check
+      i32.const 128 call $get
+      i32.const 128 i64.load i64.const 234567 i64.ne if unreachable end
+      i32.const 136 i64.load i64.const 2097152 i64.ne if unreachable end
+      i32.const 144 i64.load i64.eqz if unreachable end
+      i32.const 144 i64.load i64.const 234567 i64.gt_u if unreachable end
+      i32.const 152 i64.load i64.eqz if unreachable end
+      i32.const 152 i64.load i64.const 5000 i64.gt_u if unreachable end)
+    (start $check))
+  (core instance $limits-imports
+    (export "get" (func $get-limits-lowered)) (export "memory" (memory $memory)))
+  (core instance $probe-limits (instantiate $probe-limits (with "q" (instance $limits-imports))))
+"#;
+        let end = original.rfind(')').unwrap();
+        let guest = wat::parse_str(format!("{}{query}\n)", &original[..end])).unwrap();
+        crate::check_component(&manifest, &guest).unwrap();
+        run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap();
+        // The original imports require neither the new limits interface nor host@0.1.
+        manifest.capabilities.pop();
+        let old = wat::parse_str(&original).unwrap();
+        run(&mut App::default(), &manifest, &old, "make", &json!({})).unwrap();
+        assert!(crate::check_component(&manifest, &guest).is_err());
+    }
+}
+
+/// #23498: a component whose inner instances each have their own memory makes Wasmtime write an
+/// adapter over two memories, which it panics on with multi-memory off: refused instead.
+#[test]
+fn a_component_needing_multi_memory_is_refused_plainly() {
+    let bytes = wat::parse_str(
+        r#"(component
+          (component $a
+            (core module $m
+              (memory (export "mem") 1)
+              (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+              (func (export "take") (param i32 i32)))
+            (core instance $i (instantiate $m))
+            (func (export "take") (param "s" string)
+              (canon lift (core func $i "take") (memory (core memory $i "mem")) (realloc (core func $i "realloc")))))
+          (component $b
+            (import "take" (func $take (param "s" string)))
+            (core module $m (memory (export "mem") 1))
+            (core instance $mi (instantiate $m))
+            (core func $low (canon lower (func $take) (memory (core memory $mi "mem"))))
+            (core module $user (import "d" "take" (func (param i32 i32))))
+            (core instance (instantiate $user (with "d" (instance (export "take" (func $low)))))))
+          (instance $ai (instantiate $a))
+          (instance (instantiate $b (with "take" (func $ai "take")))))"#,
+    )
+    .unwrap();
+    let error = compile_with(&bytes, 512 * 1024, Tier::Optimized).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("multi-memory"), "{error}");
+}
+
+#[test]
+fn precompile_writes_marker_and_fresh_compile_uses_cached_cranelift() {
+    let (root, disk) = with_disk_cache();
+    let component = importer_component();
+    let manifest = importer_manifest(false);
+    assert!(!precompile(&manifest, &component, RuntimeOptions::default()).unwrap());
+    let runtime = manifest.runtime.as_ref().unwrap();
+    let stack = stack_bytes(&runtime.limits, RuntimeOptions::default(), true).unwrap();
+    let misses = disk.cache_misses();
+    let (engine, _, tier) = compile_fresh(&component, stack, Some(disk.clone())).unwrap();
+    assert_eq!(tier, Tier::Optimized);
+    assert!(optimized_marker(&disk, &engine, &component).unwrap().is_file());
+    assert_eq!(disk.cache_misses(), misses);
+    assert!(disk.cache_hits() > 0);
+    assert!(precompile(&manifest, &component, RuntimeOptions::default()).unwrap());
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }

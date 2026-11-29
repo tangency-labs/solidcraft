@@ -185,6 +185,11 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
         if began.elapsed() > MESHING {
             return None;
         }
+        // A picture of the design shows it as the view does; one of an export, as it is exported.
+        let shown = if exported.is_some() { 1.0 } else { s.display_opacity(&body.name) as f32 };
+        if shown <= 0.0 {
+            continue;
+        }
         // Counted on the definition's own mesh first, so that no placed copy is made of a model
         // too large to draw.
         triangles = triangles.saturating_add(body.mesh_in_place().0.triangles.len());
@@ -202,7 +207,7 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
                 scene.lines.push(SceneLine { points: edge.clone(), color: crate::view::colors::EDGE, alpha: 1.0, width: EDGE_WIDTH, on_top: false });
             }
         }
-        scene.meshes.push(SceneMesh { mesh, color, face_colors, opacity, closed: body.is_closed(), hatch: Default::default(), values: None });
+        scene.meshes.push(SceneMesh { mesh, color, face_colors, opacity, shown, closed: body.is_closed(), hatch: Default::default(), values: None });
     }
     if scene.meshes.is_empty() && exported.is_none() {
         scene.lines = sketch_lines(s)?;
