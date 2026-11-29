@@ -8375,15 +8375,15 @@ fn every_pattern_tooth_touching_a_ring_at_points_extrudes_beside_it() {
         let mut s2 = Session::new((*s.doc).clone());
         let p = json!({"sketch": id, "distance": 6, "operation": "new", "profiles": [ring[0], k], "exact_regions": true});
         let reply = s2.execute("solid.extrude", &p);
-        assert!(reply.is_ok(), "tooth {k}: {reply:?}");
+        assert!(reply.is_ok(), "profile {k}: {reply:?}");
         let state = s2.model.state();
         let mut got: Vec<(usize, usize, usize, f64)> =
             state.bodies.iter().map(|b| (b.body.face_count(), b.body.edge_count(), b.body.vertex_count(), b.body.volume_at(1e-8).unwrap())).collect();
         got.sort_by_key(|g| g.0);
-        assert_eq!(got.len(), 2, "tooth {k}: {got:?}");
+        assert_eq!(got.len(), 2, "profile {k}: {got:?}");
         for (g, want) in got.iter().zip([tooth_body, ring_body]) {
-            assert_eq!((g.0, g.1, g.2), (want.0, want.1, want.2), "tooth {k}: {got:?}");
-            assert!(rel(g.3, want.3) < 1e-9, "tooth {k}: {} mm³ against {} mm³", g.3, want.3);
+            assert_eq!((g.0, g.1, g.2), (want.0, want.1, want.2), "profile {k}: {got:?}");
+            assert!(rel(g.3, want.3) < 1e-9, "profile {k}: {} mm³ against {} mm³", g.3, want.3);
         }
     }
 }

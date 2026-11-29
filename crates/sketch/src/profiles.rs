@@ -4430,4 +4430,49 @@ mod tests {
         assert_eq!(got_mixed.len(), 4);
         assert_eq!(got_mixed.iter().filter(|r| r.holes.len() == 1).count(), 3);
     }
+
+    /// The stand-in of tangency-labs/solidcore#3448 drawn directly: a ring (circles of radius 124
+    /// and 120) and 40 teeth, each a 6 x 30 rectangle from radius 90 to 120 turned by j/40 of a
+    /// turn, whose outer side touches the inner circle at its middle. Merged with the ring, every
+    /// tooth stays a region of its own beside it (the two touch only at points), the naive
+    /// reference turns the same way at the touching corner, and the areas are the closed forms: a
+    /// sliver between the side and the circle over a half side of 3 is
+    /// s = 3 * 120 - (1.5 * sqrt(120² - 9) + 120²/2 * asin(3/120)), the ring the annulus less 80
+    /// of them, a tooth its rectangle less two. Before, the round-off of the side's and the arc's
+    /// equal tangents chose the turn at that corner, and a tooth could merge with the ring into
+    /// one loop through the touching points.
+    #[test]
+    fn a_ring_and_each_tooth_touching_it_at_points_merge_into_two_regions() {
+        let mut sk = Sketch::new();
+        sk.add_circle(Vec2::ZERO, 124.0, None, None).unwrap();
+        sk.add_circle(Vec2::ZERO, 120.0, None, None).unwrap();
+        for j in 0..40_u32 {
+            let (sin, cos) = (TAU * f64::from(j) / 40.0).sin_cos();
+            let p = |x: f64, y: f64| Vec2::new(x * cos - y * sin, x * sin + y * cos);
+            let c = [p(-3.0, 90.0), p(3.0, 90.0), p(3.0, 120.0), p(-3.0, 120.0)];
+            for i in 0..4 {
+                sk.add_line(c[i], c[(i + 1) % 4], None, None, None).unwrap();
+            }
+        }
+        let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).asin());
+        let ring_area = std::f64::consts::PI * (124.0 * 124.0 - 120.0 * 120.0) - 80.0 * sliver;
+        let tooth_area = 180.0 - 2.0 * sliver;
+        // The areas are sums of exact segment terms, a few hundred roundings of numbers below
+        // 50,000 mm²; one sliver more or less is 2e-4 of a tooth and 1.2e-5 of the ring.
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b;
+        let ps = find_profiles(&sk);
+        let with_area = |a: f64| ps.iter().filter(|p| near(p.area, a)).collect::<Vec<_>>();
+        let (ring, teeth) = (with_area(ring_area), with_area(tooth_area));
+        assert_eq!((ring.len(), teeth.len(), with_area(sliver).len()), (1, 40, 80), "{:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+        for (j, tooth) in teeth.iter().enumerate() {
+            let pair = [ring[0].region.clone(), tooth.region.clone()];
+            let merged = merge_regions(&pair);
+            assert_same_regions(&merged, &merge_regions_naive(&pair));
+            let mut got: Vec<(usize, f64)> = merged.iter().map(|r| (r.holes.len(), r.area())).collect();
+            got.sort_by(|a, b| a.1.total_cmp(&b.1));
+            assert_eq!(got.len(), 2, "tooth {j}: {got:?}");
+            assert_eq!((got[0].0, got[1].0), (0, 1), "tooth {j}: {got:?}");
+            assert!(near(got[0].1, tooth_area) && near(got[1].1, ring_area), "tooth {j}: {got:?}");
+        }
+    }
 }
