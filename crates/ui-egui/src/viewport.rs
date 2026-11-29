@@ -5283,6 +5283,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     measuring_mesh_edges(app).hash(&mut h);
     app.preferences.prefer_free_sketch_points.hash(&mut h);
     app.preferences.select_hidden_edges.hash(&mut h);
+    app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.ui.visual_style.hash(&mut h);
     picking_3d_curve_points(app).hash(&mut h);
     app.viewport.woken_centre.hash(&mut h);
@@ -6048,6 +6049,34 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .partition(|(dd, ..)| *dd + 1.0 < point_near);
     hits.splice(after_points..after_points, behind_points.into_iter().map(|x| x.1));
     hits.splice(0..0, woken.into_iter().map(|x| x.1));
+    // Selecting in the model view: a finished sketch is drawn depth-tested (`build_sketch_scene`),
+    // so a point or a curve of one that a body hides is not there to select: the click is the
+    // face's in front of it. A tool or dialog keeps the whole pick (Hole places a hole by the
+    // sketch point a face hides), as do the active sketch (drawn over everything while it is
+    // edited), Preferences' reference geometry through bodies and wireframe, which has no faces
+    // to hide them.
+    let active_sketch = crate::sketch_view::active_sketch(app);
+    let selecting = app.tool.is_none() && app.dialog.is_none();
+    if selecting && !(through || wireframe || app.preferences.reference_geometry_through_bodies) {
+        // What counts as lying on the face in front is that body's own mesh error, as its edges
+        // use; the scene's when the face is a section's cap.
+        let face_slack = bestf
+            .as_ref()
+            .and_then(|(_, hit)| match hit {
+                Hit::Face { body, .. } => st.bodies.iter().enumerate().find(|(_, b)| b.name == *body).and_then(|(i, b)| body_box(i, b)),
+                _ => None,
+            })
+            .map_or(slack, |bb| pick_slack(bb.diagonal()));
+        hits.retain(|hit| match hit {
+            Hit::SketchPoint { sketch, at, .. } | Hit::SketchMidpoint { sketch, at, .. } if Some(*sketch) != active_sketch => {
+                st.sketch(*sketch).is_some_and(|ss| visible(ss.plane.to_world(*at), face_slack))
+            }
+            Hit::SketchCurve { sketch, point, .. } if Some(*sketch) != active_sketch => visible(*point, face_slack),
+            Hit::SketchPoint3d { sketch, at, .. } if Some(*sketch) != active_sketch => visible(*at, face_slack),
+            Hit::PlacedSketchPoint { sketch, at, .. } if Some(*sketch) != active_sketch => visible(*at, face_slack),
+            _ => true,
+        });
+    }
     hits.extend(bestv.hits());
     // Visible point-cloud points (#8933): respect filters (including playing sliders), section
     // clipping, and body/cap occlusion. Large clouds building their index off the window thread
@@ -11339,11 +11368,12 @@ pub(crate) fn measurement_selection(s: &solidcraft_engine::Session, sel: &Sel) -
 
 /// What a box selects: sketch entities while sketching, otherwise what the open
 /// dialog's active input takes (edges, faces, bodies or regions), otherwise the
-/// bodies of the design. A design with no body (an imported SVG leaves a sketch
-/// and no body) has only its regions (profiles) to select, so the marquee takes
-/// those too. An input that asks for edges or faces never takes a region: the
-/// regions are neither. A click takes a region of a shown sketch as well (see
-/// hit_sel), but the marquee of a design that has a body takes the bodies alone.
+/// bodies of the design and the regions of its shown sketches under the box. A
+/// design with no body (an imported SVG leaves a sketch and no body) has only its
+/// regions (profiles) to select, so the marquee takes those too. An input that asks
+/// for edges or faces never takes a region: the regions are neither. A region a
+/// body hides is left out, as a click in front of it takes the face (see hit_sel
+/// for the click's own region pick).
 fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool) {
     use crate::selection::{BODIES, EDGES, FACES, PROFILES};
     // While OK computes, the dialog's inputs hold.
@@ -11412,12 +11442,12 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool) {
             }
         }
     } else {
-        // With no dialog the marquee takes what a click takes: the bodies. A design whose only
-        // feature is an imported SVG has no body to pick at all, so its regions are what there is
-        // to select (#7058). A design that has a body keeps the old behaviour: the bodies alone.
+        // With no dialog the marquee takes what a click takes: the bodies and the regions of the
+        // shown sketches under it. A design whose only feature is an imported SVG has no body at
+        // all, and its regions are what there is to select (#7058); a body elsewhere in the
+        // design does not put regions out of reach.
         let dialog_accept = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
-        let has_body = st.bodies.iter().any(|b| app.session.body_visible(&b.name));
-        let accept = dialog_accept.unwrap_or(if has_body { BODIES } else { BODIES | PROFILES });
+        let accept = dialog_accept.unwrap_or(BODIES | PROFILES);
         // Bulk body selection follows the active component, just like its unfaded bodies.
         // Keep other dialogs and Move's reference inputs free to pick across components.
         let scoped_bodies =
@@ -11491,23 +11521,66 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool) {
                 }
             }
         }
-        // The regions of the shown sketches. They are not bodies, and a design whose only
-        // feature is an imported SVG has none: the regions are what there is to select (#7058).
-        // They are not edges or faces either: a mask that asks for those never takes them.
+        // The regions of the shown sketches under the box, as a click takes one, whether or not
+        // the design has a body elsewhere (an imported SVG has none and its regions are all there
+        // is, #7058). A region is taken when the box reaches its boundary and any of that boundary
+        // under the box is drawn: a body hiding one part does not hide the part beside it, and a
+        // crossing box takes a region it only touches. A mask that asks for edges or faces never
+        // takes them, and a dialog (a hidden profile an Extrude takes) or reference geometry drawn
+        // through the bodies keeps every region.
+        let regions_through = app.dialog.is_some() || app.preferences.reference_geometry_through_bodies || app.ui.visual_style == 2;
+        // Whether a shown body's face is in front of `world`, where a sketch region sits, so the
+        // region is not drawn there: the nearest face along the ray is nearer by more than that
+        // body's own mesh error, as a click in front of the region takes the face. It sits in this
+        // function because apps compute no geometry of their own.
+        let bounds = body_bounds(app, &st);
+        let hidden = |world: Vec3| -> bool {
+            let Some(at) = proj.to_screen(world) else { return false };
+            let (o, d) = proj.ray(at);
+            let depth = (world - o).dot(d);
+            let replaced = app.preview.effective_replaced();
+            let mut nearest: Option<(f64, f64)> = None;
+            for (i, b) in st.bodies.iter().enumerate() {
+                if !body_shown(app, &b.name) || replaced.contains(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) {
+                    continue;
+                }
+                let bb = bounds.get(i).map(|(_, bb)| *bb);
+                if let Some(bb) = bb
+                    && ray_box(o, d, &bb, bb.diagonal() * 1e-6 + 1e-9).is_none()
+                {
+                    continue;
+                }
+                let (m, place) = b.mesh_in_place();
+                let Some((lo, ld)) = local_ray(&place, o, d) else { continue };
+                let Some((t, _)) = crate::pick_index::raycast(app.viewport.pick_index.of(&m).as_deref(), &m, lo, ld) else { continue };
+                if nearest.is_none_or(|(nearest_t, _)| t < nearest_t) {
+                    nearest = Some((t, pick_slack(bb.map_or(b.body.size(), |bb| bb.diagonal()))));
+                }
+            }
+            nearest.is_some_and(|(t, slack)| depth > t + slack)
+        };
         if accept & PROFILES != 0 && accept & (EDGES | FACES) == 0 {
             for sid in visible_sketches(app) {
                 let Some(ss) = st.sketch(sid) else { continue };
                 for (pi, p) in ss.profiles.iter().enumerate() {
-                    let parts = crate::sketch_display::boundary_parts(&p.region.outer, &ss.plane, proj, app.viewport.pixels_per_point());
-                    let takes = if bx.crossing {
-                        parts.iter().any(|part| bx.takes(&to2(part)))
+                    let parts = if bx.crossing {
+                        crate::sketch_display::boundary_parts(&p.region.outer, &ss.plane, proj, app.viewport.pixels_per_point())
                     } else {
-                        crate::sketch_display::profile_region(app, sid, pi, &ss.plane, proj).as_ref().as_ref().is_some_and(|display| {
-                            let points: Vec<_> = display.outer.segs.iter().map(|segment| ss.plane.to_world(segment.start())).collect();
-                            bx.takes(&to2(&points))
-                        })
+                        Vec::new()
                     };
-                    if takes {
+                    // The boundary points the box may take: sampled for a crossing, the drawn
+                    // outline for a window (whose whole boundary is inside it).
+                    let boundary: Vec<Vec3> = if bx.crossing {
+                        parts.iter().flatten().copied().collect()
+                    } else {
+                        crate::sketch_display::profile_region(app, sid, pi, &ss.plane, proj)
+                            .as_ref()
+                            .as_ref()
+                            .map(|display| display.outer.segs.iter().map(|segment| ss.plane.to_world(segment.start())).collect())
+                            .unwrap_or_default()
+                    };
+                    let takes = if bx.crossing { parts.iter().any(|part| bx.takes(&to2(part))) } else { bx.takes(&to2(&boundary)) };
+                    if takes && (regions_through || profile_shows(proj, ss, p, &bx, &boundary, &hidden)) {
                         out.push(Sel::Profile { sketch: sid, index: pi });
                     }
                 }
@@ -11651,6 +11724,60 @@ fn box_takes_curve(app: &SolveApp, ss: &solidcraft_engine::doc::SolvedSketch, i:
     };
     if bx.crossing { parts.iter().any(|part| bx.takes(part)) } else { complete && !parts.is_empty() && parts.iter().all(|part| bx.takes(part)) }
 }
+
+/// A point inside profile `p` for asking whether a body hides it: its centroid, or the middle of
+/// its first outer edge where the centroid of a concave region falls outside it.
+fn profile_centre(p: &solidcraft_engine::sketch::Profile) -> Vec2 {
+    if p.contains(p.centroid) {
+        return p.centroid;
+    }
+    p.region.outer.segs.first().map_or(p.centroid, |seg| (seg.start() + seg.end()) * 0.5)
+}
+
+/// Whether the box reaches a drawn part of profile `p`: its centre, or one of the boundary points
+/// the box covers, is not behind a body. A crossing box takes a region it touches even where the
+/// region's centre lies behind a body; a window holds the whole boundary and takes a region with
+/// any part showing. `hidden` answers whether a body is in front of a world point, as the caller
+/// works it out from the scene (so the geometry stays in one place).
+fn profile_shows(
+    proj: &Proj,
+    ss: &solidcraft_engine::doc::SolvedSketch,
+    p: &solidcraft_engine::sketch::Profile,
+    bx: &BoxSel,
+    boundary: &[Vec3],
+    hidden: &dyn Fn(Vec3) -> bool,
+) -> bool {
+    let centre = ss.plane.to_world(profile_centre(p));
+    // A window holds the whole region, so a visible centre proves it shows. A crossing box takes
+    // by the boundary it reaches; its visible centre only counts while the box holds it too.
+    if !hidden(centre) && (!bx.crossing || proj.to_screen(centre).is_some_and(|sp| bx.rect.contains(sp))) {
+        return true;
+    }
+    let inside: Vec<Vec3> = boundary.iter().copied().filter(|w| proj.to_screen(*w).is_some_and(|sp| bx.rect.contains(sp))).collect();
+    let step = (inside.len() / PROFILE_SHOWS_SAMPLES).max(1);
+    if inside.iter().step_by(step).take(PROFILE_SHOWS_SAMPLES).any(|w| !hidden(*w)) {
+        return true;
+    }
+    // A crossing box can cut through a straight edge with both its sampled ends outside the box:
+    // ask about points along each boundary segment the box reaches, as `BoxSel::takes` does.
+    bx.crossing
+        && boundary.windows(2).any(|pair| {
+            let (Some(a), Some(b)) = (proj.to_screen(pair[0]), proj.to_screen(pair[1])) else { return false };
+            if !bx.takes(&[a, b]) {
+                return false;
+            }
+            (0..=SEGMENT_SHOWS_SAMPLES).any(|k| {
+                let f = k as f64 / SEGMENT_SHOWS_SAMPLES as f64;
+                let w = pair[0] + (pair[1] - pair[0]) * f;
+                proj.to_screen(w).is_some_and(|sp| bx.rect.contains(sp)) && !hidden(w)
+            })
+        })
+}
+
+/// How many boundary points of one region a marquee's visibility test asks about.
+const PROFILE_SHOWS_SAMPLES: usize = 8;
+/// How many points along a boundary segment a crossing marquee's visibility test asks about.
+const SEGMENT_SHOWS_SAMPLES: usize = 8;
 
 /// Whether the origin point is drawn (the Origin shown and its point not hidden).
 fn origin_point_shown(app: &SolveApp) -> bool {
@@ -22623,10 +22750,11 @@ mod tests {
         );
     }
 
-    /// #7058: the regions are what a body-less design has to select, but a design that has a body
-    /// keeps the old behaviour: the marquee takes the bodies, not the regions.
+    /// #7058: the regions are what a body-less design has to select. A body elsewhere in the
+    /// design does not put them out of reach: a marquee over the body and a region takes both, as
+    /// clicks take one and the other.
     #[test]
-    fn a_marquee_in_a_design_with_a_body_takes_only_the_bodies() {
+    fn a_marquee_in_a_design_with_a_body_takes_the_regions_it_covers_too() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
         let svg = r#"<svg width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M0 0 H40 V40 H0 Z"/></svg>"#;
@@ -22685,8 +22813,122 @@ mod tests {
         }
         h.step(&json!({"drag": [[screen_lo[0] - 5.0, screen_lo[1] - 5.0], [screen_hi[0] + 5.0, screen_hi[1] + 5.0]]})).unwrap();
         let taken = h.app.session.selection.clone();
-        assert!(!taken.is_empty(), "the marquee takes the body it covers");
-        assert!(taken.iter().all(|s| matches!(s, Sel::Body { .. })), "a design with a body takes the bodies alone, not the regions: {taken:?}");
+        assert!(taken.iter().any(|s| matches!(s, Sel::Body { .. })), "the marquee takes the body it covers: {taken:?}");
+        assert!(
+            taken.iter().any(|s| matches!(s, Sel::Profile { sketch: s, .. } if *s == sketch)),
+            "the marquee takes the region it covers too: {taken:?}"
+        );
+    }
+
+    /// A body shown elsewhere in the design does not hide a shown sketch's regions from a
+    /// marquee: a box over the sketch field alone takes them, as the same box does with the body
+    /// hidden (the emboss design's pattern sketch below its arch).
+    #[test]
+    fn a_marquee_over_sketch_regions_takes_them_with_a_body_shown_elsewhere() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[100,-10,0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Regions"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        h.settle();
+        let st = crate::open_meshing::session_world(&h.app.session);
+        assert_eq!(st.bodies.len(), 1, "the design has a body");
+        let sketch = h.app.session.doc.find_feature("Regions").unwrap().id;
+        let ss = st.sketch(sketch).unwrap();
+        assert_eq!(ss.profiles.len(), 1, "the rectangle is one region");
+        let (low, high) = ss.sketch.bounds().unwrap();
+        let a = ss.plane.to_world(Vec2::new(low.x - 2.0, low.y - 2.0));
+        let b = ss.plane.to_world(Vec2::new(high.x + 2.0, high.y + 2.0));
+        h.step(&json!({"drag": [{"world": [a.x, a.y, a.z]}, {"world": [b.x, b.y, b.z]}]})).unwrap();
+        assert_eq!(
+            h.app.session.selection,
+            vec![Sel::Profile { sketch, index: 0 }],
+            "the box over the sketch alone takes its region with the body shown"
+        );
+    }
+
+    /// A marquee takes only the regions it can see: a body hides one, so the box leaves it out,
+    /// and with the body hidden the same box takes both (a click in front of the hidden one takes
+    /// the face too).
+    #[test]
+    fn a_marquee_leaves_out_sketch_regions_a_body_hides() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[-20,-10,0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Under"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [-15, -5], "p1": [-5, 5]})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [5, -5], "p1": [15, 5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Under").unwrap().id;
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        h.settle();
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let ss = st.sketch(sketch).unwrap();
+        assert_eq!(ss.profiles.len(), 2, "the rectangles are two regions");
+        let outside = ss.profiles.iter().position(|p| p.centroid.x > 0.0).expect("the region beside the box");
+        let a = ss.plane.to_world(Vec2::new(-18.0, -7.0));
+        let b = ss.plane.to_world(Vec2::new(18.0, 7.0));
+        h.step(&json!({"drag": [{"world": [a.x, a.y, a.z]}, {"world": [b.x, b.y, b.z]}]})).unwrap();
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch, index: outside }], "the region behind the box is not selected");
+        // Hidden, the same box takes both regions.
+        h.app.session.visibility.hidden_bodies.push("Body1".into());
+        h.settle();
+        h.step(&json!({"drag": [{"world": [a.x, a.y, a.z]}, {"world": [b.x, b.y, b.z]}]})).unwrap();
+        let taken = h.app.session.selection.clone();
+        assert_eq!(taken.len(), 2, "with the body hidden the box takes both regions: {taken:?}");
+    }
+
+    /// A crossing box takes a region it only touches, even where a body hides the region's
+    /// centre: the visible part beside the body is enough (the sketch field's bottom row beside
+    /// the arch).
+    #[test]
+    fn a_crossing_marquee_takes_a_partly_hidden_region_it_touches() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":30,"width":20,"height":10,"corner":[-30,-10,0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Under"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [-25, -5], "p1": [5, 5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Under").unwrap().id;
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        h.settle();
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let ss = st.sketch(sketch).unwrap();
+        assert_eq!(ss.profiles.len(), 1, "the rectangle is one region");
+        // Right to left over the visible part (x > 0, beside the box), touching its bottom edge.
+        let a = ss.plane.to_world(Vec2::new(8.0, -2.0));
+        let b = ss.plane.to_world(Vec2::new(2.0, -6.0));
+        h.step(&json!({"drag": [{"world": [a.x, a.y, a.z]}, {"world": [b.x, b.y, b.z]}]})).unwrap();
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch, index: 0 }], "the crossing box takes the region the body only partly hides");
+    }
+
+    /// A crossing box takes a region only where the boundary it reaches shows: a visible centre
+    /// outside the box does not make hidden boundary it touches visible.
+    #[test]
+    fn a_crossing_marquee_does_not_take_hidden_boundary_beside_a_visible_centre() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 6, "width": 20, "height": 10, "corner": [0, -10, 0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Under"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [-25, -5], "p1": [5, 5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        h.settle();
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let sketch = h.app.session.doc.find_feature("Under").unwrap().id;
+        let ss = st.sketch(sketch).unwrap();
+        assert_eq!(ss.profiles.len(), 1, "the rectangle is one region");
+        // The centre (x = -10) is visible; the box reaches only the part under the body (x 2..5).
+        let a = ss.plane.to_world(Vec2::new(5.0, -2.0));
+        let b = ss.plane.to_world(Vec2::new(2.0, -6.0));
+        h.step(&json!({"drag": [{"world": [a.x, a.y, a.z]}, {"world": [b.x, b.y, b.z]}]})).unwrap();
+        assert!(
+            h.app.session.selection.iter().all(|s| !matches!(s, Sel::Profile { .. })),
+            "hidden boundary is not made visible by a visible centre outside the box: {:?}",
+            h.app.session.selection
+        );
     }
 
     /// #7058: a mask that asks for edges or faces never takes the regions: the regions are
