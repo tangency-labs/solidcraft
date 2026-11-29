@@ -728,6 +728,13 @@ impl Painter {
         let (done, finished) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("lost device".into()).spawn(move || {
             drop(surfaces);
+            // The swap chains go only once the device lets go of the frames it last presented,
+            // which it does when it is polled; nothing polls it any more but this. Until then
+            // Direct3D 12 refuses the window a new swap chain ("Access is denied"). A device the
+            // driver removed answers at once.
+            if let Some(rs) = &render_state {
+                let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+            }
             drop(views);
             drop(capture);
             drop(resources);
