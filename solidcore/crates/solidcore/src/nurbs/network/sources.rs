@@ -41,8 +41,10 @@ use super::{dist_to_segment, finite, unit, CrossFace, FaceFrame, NetCurve};
 
 const OP: &str = "nurbs::network::sources";
 
-/// Most pieces of one chain of sketch curves (a chain of a body's edges has no limit here: the
-/// network refuses a curve of more than 1024 pieces).
+/// Most pieces of one chain of sketch curves. A chain of a body's edges has no limit here: the
+/// network refuses any curve of more than its `MAX_JOINTS` joints (1024,
+/// [`super::NetworkRefusal::TooManyPieces`]). This limit is below that one, so the network
+/// never refuses a chain of sketch curves for its pieces.
 pub const MAX_CHAIN_CURVES: usize = 1000;
 /// Most points a curve through 3D points follows (a longer list is resampled).
 pub const MAX_WIRE_POINTS: usize = 400;

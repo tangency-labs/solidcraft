@@ -100,7 +100,10 @@ const MAX_HALVINGS: usize = 40;
 const MIN_SPANS: usize = 8;
 /// Samples of a curve's arc-length table (its joints are added to them).
 const TABLE: usize = 256;
-/// Most joints of one curve ([`NetCurve::joints`]).
+/// Most joints of one curve ([`NetCurve::joints`]). A curve with more joints is refused
+/// ([`NetworkRefusal::TooManyPieces`]). It is above
+/// [`sources::MAX_CHAIN_CURVES`], so every chain of sketch curves a source accepts fits; only a
+/// chain of a body's edges, which has no limit of its own, can reach it.
 const MAX_JOINTS: usize = 1024;
 /// How far a curve that crosses a G1 or G2 boundary may lean out of the face's tangent plane
 /// there (radians, about 1°).
@@ -248,7 +251,7 @@ pub enum Fitted {
 /// Why a network has no surface here, naming its curves as the caller gave them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NetworkRefusal {
-    /// The curve has more than [`MAX_JOINTS`] pieces.
+    /// The curve has more than [`MAX_JOINTS`] joints (one more piece than joints).
     TooManyPieces {
         /// The curve.
         curve: CurveId,
