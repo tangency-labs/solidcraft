@@ -2511,7 +2511,7 @@ fn arcball_camera_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, curre
         return;
     }
     let keep = pivot.map(|p| app.cam.frame_coords(p));
-    let turns = -angle * app.preferences.arcball_sensitivity * scale;
+    let turns = -angle * f64::from(app.preferences.arcball_sensitivity) * scale;
     app.cam.rotate_in_view(axis * turns);
     if let (Some(p), Some(coords)) = (pivot, keep) {
         app.cam.place(p, coords);
