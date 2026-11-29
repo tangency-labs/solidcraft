@@ -930,7 +930,7 @@ fn a_lofted_neck_flaring_wider_than_twice_the_wall_on_a_cylinder_is_refused() {
         .unwrap();
     let before = volume(&b);
     match shell(&b, &order(&b), &[], -2.4) {
-        Err(Error::OffsetRefused { .. }) => {}
+        Err(Error::WallFolds { .. }) => {}
         other => panic!("{other:?}"),
     }
     assert!(rel(volume(&b), before) < 1e-12);
