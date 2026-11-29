@@ -6204,6 +6204,12 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;
         }
+        // The Continuity row and Join come back; each curve's own continuity and strength were
+        // kept on that dialog's picks, so a new one starts with its own (#24168 review).
+        (
+            Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves, .. }),
+            Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves: fresh, .. }),
+        ) => curves.clone_from(fresh),
         (
             Kind::Surface(crate::dialogs_surface::Surf::Trim { direction, face_normal, .. }),
             Kind::Surface(crate::dialogs_surface::Surf::Trim { direction: fresh, face_normal: fresh_normal, .. }),
