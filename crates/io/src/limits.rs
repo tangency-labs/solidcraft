@@ -33,6 +33,10 @@ pub enum Kind {
 impl Kind {
     /// The limit in force for this kind, in bytes.
     pub fn limit(self) -> u64 {
+        #[cfg(test)]
+        if let (Kind::Design, Some(cap)) = (self, test_cap::get().filter(|_| !is_reading_back())) {
+            return cap as u64;
+        }
         let l = effective();
         match self {
             Kind::Step => l.step,
@@ -122,6 +126,24 @@ static PREFERRED_DESIGN: AtomicU64 = AtomicU64::new(FileLimits::DEFAULT.design);
 /// `--max-file-size` for this run, in bytes; 0 when not given.
 static OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
+thread_local!(static READING_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Run `f` with no file size limits, on this thread only. A save reads back the file it has just
+/// written to check that it opens again; the limits for opening a file don't apply to that, as a
+/// save is never refused for its size (#18686): a design over them opens where the limit is
+/// raised. Not the [`ceiling`] either: in the browser that is the default limit. The bytes are the
+/// ones this save just wrote, so what they expand to is already bounded.
+pub(crate) fn reading_back<T>(f: impl FnOnce() -> T) -> T {
+    let before = READING_BACK.with(|r| r.replace(true));
+    let out = f();
+    READING_BACK.with(|r| r.set(before));
+    out
+}
+
+fn is_reading_back() -> bool {
+    READING_BACK.with(std::cell::Cell::get)
+}
+
 /// Use these limits from now on (the saved preference). Refused, changing nothing, when out of
 /// range, and in the browser for anything but the defaults.
 pub fn set_preferred(limits: FileLimits) -> Result<(), String> {
@@ -168,6 +190,9 @@ pub fn override_bytes() -> Option<u64> {
 
 /// The limits in force: `--max-file-size` if given, else the preference; the defaults in the browser.
 pub fn effective() -> FileLimits {
+    if is_reading_back() {
+        return FileLimits::both(u64::try_from(usize::MAX).unwrap_or(u64::MAX));
+    }
     resolve(ADJUSTABLE, preferred(), OVERRIDE.load(Ordering::Relaxed))
 }
 
@@ -186,7 +211,7 @@ fn resolve(adjustable: bool, preferred: FileLimits, flag: u64) -> FileLimits {
 /// The largest STEP or import file read now.
 pub fn max_step_bytes() -> usize {
     #[cfg(test)]
-    if let Some(cap) = test_cap::get() {
+    if let Some(cap) = test_cap::get().filter(|_| !is_reading_back()) {
         return cap;
     }
     usize::try_from(effective().step).unwrap_or(usize::MAX)
@@ -195,7 +220,7 @@ pub fn max_step_bytes() -> usize {
 /// The largest design file read (and written) now.
 pub fn max_design_bytes() -> usize {
     #[cfg(test)]
-    if let Some(cap) = test_cap::get() {
+    if let Some(cap) = test_cap::get().filter(|_| !is_reading_back()) {
         return cap;
     }
     usize::try_from(effective().design).unwrap_or(usize::MAX)
@@ -351,6 +376,18 @@ mod tests {
         assert_eq!((max_step_bytes(), max_design_bytes()), (crate::MAX_STEP_BYTES, crate::MAX_DESIGN_BYTES));
         assert_eq!(FileLimits::from_mb(512, 256), FileLimits::DEFAULT);
         assert!(FileLimits::DEFAULT.validate().is_ok());
+    }
+
+    /// A save reading back what it wrote has no size limit, not even the ceiling (in the browser
+    /// the ceiling is the default limit), and only while it reads back.
+    #[test]
+    fn a_save_reading_back_its_file_has_no_size_limit() {
+        test_cap::set(Some(MB as usize));
+        let limits = || (Kind::Design.limit(), Kind::Step.limit(), max_design_bytes() as u64, max_step_bytes() as u64);
+        let (design, step, design_bytes, step_bytes) = reading_back(limits);
+        assert!([design, step, design_bytes, step_bytes].iter().all(|&l| l > ceiling()), "{:?}", (design, step, design_bytes, step_bytes));
+        assert_eq!((max_design_bytes(), max_step_bytes()), (MB as usize, MB as usize), "the limits are back once it has read");
+        test_cap::set(None);
     }
 
     #[test]

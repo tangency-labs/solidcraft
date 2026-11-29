@@ -1,7 +1,7 @@
 //! Contract for Surface Fillet (`surface.fillet`) in `cmd/surface.rs` (#769). It replies with the
 //! plain feature reply, [`super::features::FeatureResult`].
 //!
-//! Whether the bodies exist and are surfaces, the points lie on their faces, the surfaces meet and
+//! Whether the bodies exist and at most one is a solid, the points lie on their faces, the surfaces meet and
 //! the radius evaluates are the handler's to check.
 
 use schemars::JsonSchema;
@@ -12,16 +12,20 @@ use serde_json::Value;
 use super::check::whole;
 use super::types::{AngleExpr, FeatureCommon, LengthExpr, Point3, feature_common};
 
-/// One of the two faces to round between: a surface body and a point on its (one) face.
+/// One of the two faces to round between: a surface body (of one face) or a solid body, and a
+/// point on the face. At most one of the two may be a solid.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FilletFace {
-    /// The surface body, by name.
+    /// The body, by name: a surface body of one face, or a solid body (the other of the two must
+    /// then be a surface body). A solid is never changed: the blend rolls on its picked face and
+    /// is sewn to the surface, not joined to the solid.
     #[serde(deserialize_with = "body")]
     pub body: String,
-    /// A point [x, y, z] in mm on the face. It also picks the side of the other surface that is
-    /// kept: the side the rolling ball (or the bevel) stays on. Pick it farther from the seam than
-    /// the round or bevel reaches: a point the round or bevel would cut away is refused.
+    /// A point [x, y, z] in mm on the face; on a solid it picks which of its faces the blend rolls
+    /// on. It also picks the side of the other surface or face that is kept: the side the rolling
+    /// ball (or the bevel) stays on. Pick it farther from the seam than the round or bevel
+    /// reaches: a point the round or bevel would cut away is refused.
     pub point: Point3,
 }
 
@@ -33,15 +37,19 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     }
 }
 
-/// Round the seam between two surface bodies: each is cut where the other meets it, keeping the
-/// side its point is on; the kept pieces are sewn into `a`'s body (`b`'s is then gone) and the
-/// seam is rounded with a fillet of `radius`. Each body is one face. The two surfaces must meet
-/// along one seam (one edge once cut): surfaces that meet along more than one seam are refused.
-/// One undo step.
+/// Round the seam between two surface bodies, or between a surface body and a face of a solid
+/// body: each is cut where the other meets it, keeping the side its point is on; the kept pieces
+/// are sewn into `a`'s body (`b`'s is then gone) and the seam is rounded with a fillet of
+/// `radius`. Each surface body is one face. With a solid (`a` or `b`, not both) the solid is left
+/// as it was: the round is built where the ball touches the surface and the solid's picked face,
+/// and only the surface is cut back and sewn to it (or, with `trim` none, the round alone is a
+/// new surface body); the result is not joined to the solid. The two must meet along one seam
+/// (one edge once cut): more than one seam is refused. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceFilletParams {
-    /// One of the two faces. Its body keeps the result with `trim` both or first.
+    /// One of the two faces. Its body keeps the result with `trim` both or first (when it is a
+    /// surface; with a solid here, the surface `b` keeps it).
     pub a: FilletFace,
     /// The other of the two faces.
     pub b: FilletFace,
@@ -50,7 +58,8 @@ pub struct SurfaceFilletParams {
     /// What is left of the two surfaces. `both` (the default): each is cut back to the round and
     /// sewn to it, one body under `a`'s name (`b`'s body is gone). `first`: only `a` is cut back
     /// and sewn to the round; `b` is left as it was. `none`: neither changes, and the round alone
-    /// is a new surface body.
+    /// is a new surface body. With a solid face, `both` and `first` alike cut back only the
+    /// surface and sew it to the round, under the surface's name (the solid is never cut).
     #[serde(default)]
     pub trim: Option<FilletTrimParam>,
     /// Default false. True extends a surface that stops short of the other so that they meet;
@@ -84,15 +93,17 @@ impl<'de> Deserialize<'de> for FilletTrimParam {
     }
 }
 
-/// Bevel the seam between two surface bodies (`surface.chamfer`, #769): each is cut where the
-/// other meets it, keeping the side its point is on; the kept pieces are sewn into `a`'s body
-/// (`b`'s is then gone, with `trim` both) and the seam is bevelled `distance` back along each
-/// surface, or `distance` along the reference surface and `distance2` along the other, or
-/// `distance` along the reference surface at `angle` to it. The reference surface is not `a` by
-/// default: it is whichever of the two faces has its normal, at the middle of the seam on the
-/// sewn body, pointing most upward (+Z); `flip` takes the one pointing most downward (-Z)
-/// instead. Each body is one face. The two surfaces must meet along one seam (one edge once
-/// cut): surfaces that meet along more than one seam are refused. One undo step.
+/// Bevel the seam between two surface bodies, or between a surface body and a face of a solid
+/// body (`surface.chamfer`, #769): each is cut where the other meets it, keeping the side its
+/// point is on; the kept pieces are sewn into `a`'s body (`b`'s is then gone, with `trim` both)
+/// and the seam is bevelled `distance` back along each surface, or `distance` along the
+/// reference surface and `distance2` along the other, or `distance` along the reference surface
+/// at `angle` to it. The reference surface is not `a` by default: it is whichever of the two
+/// faces has its normal, at the middle of the seam on the sewn body, pointing most upward (+Z);
+/// `flip` takes the one pointing most downward (-Z) instead. Each surface body is one face. With
+/// a solid (`a` or `b`, not both) the solid is left as it was, as for `surface.fillet`: only the
+/// surface is cut back and sewn to the bevel (or the bevel alone, with `trim` none). The two must
+/// meet along one seam (one edge once cut): more than one seam is refused. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceChamferParams {
@@ -122,7 +133,8 @@ pub struct SurfaceChamferParams {
     #[serde(default)]
     pub flip: Option<bool>,
     /// What is left of the two surfaces, as for `surface.fillet`. Default: both. `first` always
-    /// means `a`, whichever surface is the reference.
+    /// means `a`, whichever surface is the reference. With a solid face, `both` and `first` alike
+    /// cut back only the surface (the solid is never cut).
     #[serde(default)]
     pub trim: Option<FilletTrimParam>,
     /// Default false. True extends a surface that stops short of the other so that they meet;

@@ -1435,17 +1435,23 @@ pub fn edge_names(b: &ModelBody) -> Vec<String> {
 
 /// Names of a body's edges from its faces' names `faces`.
 fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
-    let m = b.mesh();
-    let mut names: Vec<String> = m
-        .edge_faces
-        .iter()
-        .map(|fs| {
-            let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
-            n.sort();
-            n.join("|")
-        })
-        .collect();
-    number_pieces(&mut names, &m.edges, '~');
+    let name = |fs: &[u32]| {
+        let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
+        n.sort();
+        n.join("|")
+    };
+    if b.body.is_mesh() {
+        // An imported mesh body has no exact edges: its display mesh's edges keep the names its
+        // saved references use.
+        let m = b.mesh();
+        let mut names: Vec<String> = m.edge_faces.iter().map(|fs| name(fs)).collect();
+        number_pieces(&mut names, &m.edges, '~');
+        return names;
+    }
+    let edges = b.body.edge_faces_and_points();
+    let mut names: Vec<String> = edges.iter().map(|(fs, _)| name(fs)).collect();
+    let pts: Vec<Vec<Vec3>> = edges.into_iter().map(|(_, p)| p).collect();
+    number_pieces(&mut names, &pts, '~');
     names
 }
 
@@ -2110,6 +2116,51 @@ mod tests {
         let body = ModelBody::new("Cube".into(), body, 1);
         let pairs = mesh_adjacency(&body);
         assert_eq!(pairs.len(), 12);
+    }
+
+    /// #18013: saved edge references keep their names on a design with one solid body and one
+    /// imported mesh body. The solid's edges are named from its exact edges and each name still
+    /// finds its edge; the mesh body (no exact edges) is named from its display mesh, unchanged.
+    #[test]
+    fn saved_edge_names_stay_on_a_solid_and_an_imported_mesh_body() {
+        let solid = ModelBody::new("Block".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 1);
+        // An imported mesh box: 12 triangles.
+        let c = |i: u32| Vec3::new(10. + (i & 1) as f64 * 3., ((i >> 1) & 1) as f64 * 2., ((i >> 2) & 1) as f64);
+        let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        let (mut pos, mut tris) = (Vec::new(), Vec::new());
+        for q in quads {
+            for t in [[q[0], q[2], q[1]], [q[0], q[3], q[2]]] {
+                let n = pos.len() as u32;
+                pos.extend(t.iter().map(|i| c(*i)));
+                tris.push([n, n + 1, n + 2]);
+            }
+        }
+        let mesh = ModelBody::new("MeshPart".into(), solidcraft_kernel::mesh_body(&pos, &tris).unwrap(), 2);
+        assert!(mesh.body.is_mesh());
+        let st = ModelState::default().with_bodies(vec![solid, mesh]);
+        for b in &st.bodies {
+            let names = edge_names(b);
+            let mut before = naive_edge_names(b);
+            if b.body.is_mesh() {
+                // The display mesh of a mesh body carries no face pairs per edge, so the names
+                // are the same as before (empty) and there is no saved reference to find.
+                assert_eq!(names, before, "{}: edge names changed", b.name);
+                continue;
+            } else {
+                assert!(!before.is_empty(), "{}: no edges to name", b.name);
+                let mut now = names.clone();
+                now.sort();
+                before.sort();
+                assert_eq!(now, before, "{}: edge names changed", b.name);
+            }
+            for (i, ps) in b.mesh().edges.iter().enumerate() {
+                let mid = ps[ps.len() / 2];
+                let saved = edge_names_at(b, &[mid]);
+                assert_eq!(saved.len(), 1);
+                assert!(!saved[0].is_empty(), "{}: edge {i} has no name", b.name);
+                assert!(find_edge(b, &saved[0], mid).is_ok(), "{}: saved edge {} is lost", b.name, saved[0]);
+            }
+        }
     }
 
     #[test]

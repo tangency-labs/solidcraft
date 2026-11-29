@@ -20,7 +20,7 @@ mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::{read_design_geometry, take_last_cache_refusal};
+pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_refusal};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -245,7 +245,23 @@ pub fn write_design_container_with_thumbnail(
     thumbnail: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "write_design_container_with_thumbnail");
-    write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)
+    reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)?)
+}
+
+/// The design as it is, for a report (a crash, a bug report): written even when this build would
+/// not open it again, since that may be the fault being reported. Saving uses the writers above.
+pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
+    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Design, None)
+}
+
+/// Design file bytes, refused when this build would not open them again (a value a command let
+/// through that the reader refuses): the save says why instead of writing a file that will not
+/// reopen. They are read as opening the file reads them, but without the size limits for opening
+/// a file: a save is never refused for its size (#18686).
+pub(crate) fn reopens(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    crate::limits::reading_back(|| crate::read_design(&bytes))
+        .map_err(|e| IoError::Invalid(format!("this design would not open again, so it was not written: {e}")))?;
+    Ok(bytes)
 }
 
 /// Write an autosave. The recovery-only editor data and base design are in the
@@ -273,12 +289,12 @@ pub fn write_design_container_reusing(
     let _span = solidcraft_profile::span("io", "write_design_container_with_thumbnail");
     // Reusing is only ever a shortcut: a source that cannot be copied from (damaged or cut short
     // on disk) never fails a save the document alone would make.
-    match write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, Some(reuse)) {
+    reopens(match write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, Some(reuse)) {
         Err(_) if !crate::safe_write::cancelled() => {
             write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)
         }
         result => result,
-    }
+    }?)
 }
 
 /// Write a container with one signed provenance record appended to `save.chain` (see
@@ -293,7 +309,7 @@ pub fn write_design_container_with_provenance(
     save: &ProvenanceSave<'_>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "write_design_container_with_provenance");
-    write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Signed(save), None)
+    reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Signed(save), None)?)
 }
 
 enum ContainerContents<'a> {
@@ -1018,6 +1034,14 @@ impl<R: Read + Seek> DesignContainerReader<R> {
 
     /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document.
     fn geometry_before_document(&mut self) -> Option<solidcraft_doc::SavedModel> {
+        match self.cache_before_document()? {
+            (model, CacheStanding::Current) => Some(model),
+            (_, CacheStanding::Stale) => None,
+        }
+    }
+
+    /// [`Self::geometry_before_document`], a stale cache too, saying which it read.
+    fn cache_before_document(&mut self) -> Option<(solidcraft_doc::SavedModel, CacheStanding)> {
         if !self.has_model_cache() {
             return None;
         }
@@ -1104,6 +1128,11 @@ pub struct DesignFile {
     pub chain: Option<ProvenanceChain>,
     /// The signature check, when asked for; `None` for a file without an entry.
     pub report: Option<ProvenanceReport>,
+    /// The model cache another build wrote for exactly this document (another version, or the
+    /// same one on another platform: [`CacheStanding::Stale`]), when the file keeps no current
+    /// one. Its bodies may be shown while this build evaluates the design; it is never the
+    /// design's model, never saved as one, and `None` for a signed file.
+    pub stale: Option<solidcraft_doc::SavedModel>,
 }
 
 /// A container file's bytes, for a save to copy blobs whose content has not changed since the
@@ -1128,11 +1157,15 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
     if !is_container_source(&mut source)? {
         let mut bytes = Vec::new();
         source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
-        return Ok(DesignFile { doc: crate::read_design(&bytes)?, model: None, signed: false, chain: None, report: None });
+        return Ok(DesignFile { doc: crate::read_design(&bytes)?, model: None, signed: false, chain: None, report: None, stale: None });
     }
     let mut reader = DesignContainerReader::new(source)?;
     let signed = reader.has_provenance();
-    let model = if signed { None } else { reader.geometry_before_document() };
+    let (model, stale) = match if signed { None } else { reader.cache_before_document() } {
+        Some((model, CacheStanding::Current)) => (Some(model), None),
+        Some((model, CacheStanding::Stale)) => (None, Some(model)),
+        None => (None, None),
+    };
     if let Some(notify) = notify
         && model.is_none()
         && let Ok(preview) = read_preview(&mut reader.reader)
@@ -1141,7 +1174,7 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
     }
     let chain = reader.provenance_chain();
     let report = if verify { reader.provenance() } else { None };
-    Ok(DesignFile { doc: reader.read_document()?, model, signed, chain, report })
+    Ok(DesignFile { doc: reader.read_document()?, model, signed, chain, report, stale })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1926,7 +1959,11 @@ mod tests {
         let bytes = write_design_container(&doc).unwrap();
         assert!(bytes.len() > max_design(), "{} bytes is not past the limit", bytes.len());
         assert!(is_design_container(&bytes));
+        // Opening it is refused under this limit, so the save's check that it opens again
+        // (`reopens`) reads it without the limits for opening a file.
+        assert!(crate::read_design(&bytes).unwrap_err().to_string().contains("too large"));
         crate::limits::test_cap::set(None);
+        assert!(crate::read_design(&bytes).is_ok());
     }
 
     /// A coloured cloud is 15 bytes a point, so one a cloud may hold can be over the open limit; the
@@ -3334,6 +3371,19 @@ mod tests {
             let bytes = with(&[("evaluation", changed)]);
             assert!(read_design_geometry(&bytes).is_none(), "{changed}");
             assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
+            // Opening reads it as stale: its bodies may be shown while the design is evaluated,
+            // never taken as the model.
+            let mut reader = DesignContainerReader::new(Cursor::new(&bytes)).unwrap();
+            let (stale, standing) = reader.cache_before_document().expect("a stale cache is read for showing");
+            assert_eq!(standing, CacheStanding::Stale, "{changed}");
+            assert_eq!(stale.bodies[0].face_count(), geometry.bodies[0].face_count());
+            assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry_before_document().is_none());
+        }
+        assert_eq!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().map(|(_, s)| s), Some(CacheStanding::Current));
+        // Another format, producer, kernel or document is not shown either.
+        for (key, value) in [("format", "solidcraft-model-cache/9"), ("producer", "other"), ("kernel", "smlib"), ("document", "0")] {
+            let bytes = with(&[("evaluation", other_source.as_str()), (key, value)]);
+            assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().is_none(), "{key}");
         }
         // An older build's cache (no evaluation source recorded) is evaluated again.
         let mut entries = original.clone();
@@ -3451,6 +3501,28 @@ mod tests {
             color: Some([0.25, 0.5, 0.75]),
             corner_normals: Default::default(),
         }
+    }
+
+    /// A design this build would not open again is refused by the writers a save uses, with the
+    /// reason, instead of written to a file that cannot be reopened; a report still keeps it.
+    #[test]
+    fn a_design_that_would_not_reopen_is_not_written() {
+        // The payloads (images among them) need a container; a plain design is also a .json one.
+        let (mut payloads, mut plain) = (document(), Document::new("Plain"));
+        assert!(write_design_container(&payloads).is_ok() && crate::write_design(&plain).is_ok());
+        let far = solidcraft_doc::NamedView {
+            name: "Far".into(),
+            target: solidcore_record::Vec3::new(1e12, 0.0, 0.0),
+            distance: 1.0,
+            ..Default::default()
+        };
+        payloads.named_views.push(far.clone());
+        plain.named_views.push(far);
+        for error in [write_design_container(&payloads).unwrap_err(), crate::write_design(&plain).unwrap_err()] {
+            assert!(error.to_string().contains("would not open again"), "{error}");
+        }
+        let kept = write_design_container_as_is(&payloads).unwrap();
+        assert!(crate::read_design(&kept).is_err());
     }
 
     fn document() -> Document {
@@ -3701,7 +3773,8 @@ mod tests {
             let records = Arc::new(tiny_records(count, ""));
             let mut doc = Document::new("Records");
             doc.add_feature(records_import(&records), Some("Many bodies")).unwrap();
-            let mut entries = parts(&write_design_container(&doc).unwrap());
+            // Written as it is: past the bound this design does not open again, so a save refuses it.
+            let mut entries = parts(&write_design_container_as_is(&doc).unwrap());
             if newer {
                 mark_newer(&mut entries);
             }
