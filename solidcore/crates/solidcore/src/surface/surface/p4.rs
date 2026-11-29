@@ -880,7 +880,7 @@ impl EvalNFunctions for SsNormalizeEnfo<'_> {
 
                 jac.set_at(3, 0, -s2v_unit.dot(s1u))?;
                 jac.set_at(3, 1, -s2v_unit.dot(s1v))?;
-                jac.set_at(3, 2, s2v_unit_u.dot(gap) + s2v_unit.dot(s2v))?;
+                jac.set_at(3, 2, s2v_unit_u.dot(gap) + s2v_unit.dot(s2u))?;
                 jac.set_at(3, 3, s2v_unit_v.dot(gap) + s2v_unit.dot(s2v))?;
             }
 
@@ -2771,6 +2771,59 @@ mod tests {
                     assert!(
                         s.seam_ruling(&k, param, &seam).unwrap().is_none(),
                         "{param:?}: no ruling"
+                    );
+                }
+            }
+        }
+    }
+
+    /// tangency-labs/solidcraft#23814: the Jacobian `SsNormalizeEnfo` gives the Newton solve of
+    /// a surface/surface minimum is the derivative of its equations, entry by entry, against
+    /// central differences of the equations themselves. Two spheres in general frames, at
+    /// parameters away from any solution, a gap far above the small-gap shift. Its entry
+    /// `dF3/du2` once took `S2v` for `S2u`, so the solve converged only linearly and stopped
+    /// short near tangency.
+    #[test]
+    fn surface_surface_minimize_jacobian_is_the_equations_derivative() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::sphere::Sphere;
+        let k = Kernel::default();
+        let frame1 =
+            Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.6, 0.8), Vec3::X);
+        let frame2 = Axis2Placement::new(
+            Vec3::new(9.0, -4.0, 2.0),
+            Vec3::new(0.48, 0.6, 0.64),
+            Vec3::new(0.8, 0.0, -0.6),
+        );
+        let s1 = Surface::from(Sphere::create_canonical(&k, &frame1, 2.0).unwrap());
+        let s2 = Surface::from(Sphere::create_canonical(&k, &frame2, 3.0).unwrap());
+        let d1 = s1.natural_uv_domain_with_nurb(&k).unwrap();
+        let d2 = s2.natural_uv_domain_with_nurb(&k).unwrap();
+        let x = [
+            d1.evaluate(0.31, 0.42).x,
+            d1.evaluate(0.31, 0.42).y,
+            d2.evaluate(0.63, 0.37).x,
+            d2.evaluate(0.63, 0.37).y,
+        ];
+        for op in [SolverOperation::Minimize, SolverOperation::Maximize] {
+            let mut eq = SsNormalizeEnfo::new(&k, &s1, &s2, op, None, EFF_ZERO_SQ);
+            let mut f = [0.0; 4];
+            let mut jac = Matrix::try_new(4, 4).unwrap();
+            eq.evaluate(&x, &mut f, Some(&mut jac)).unwrap();
+            for j in 0..4 {
+                let h = 1e-6;
+                let (mut lo, mut hi) = (x, x);
+                lo[j] -= h;
+                hi[j] += h;
+                let (mut f_lo, mut f_hi) = ([0.0; 4], [0.0; 4]);
+                eq.evaluate(&lo, &mut f_lo, None).unwrap();
+                eq.evaluate(&hi, &mut f_hi, None).unwrap();
+                for i in 0..4 {
+                    let numeric = (f_hi[i] - f_lo[i]) / (2.0 * h);
+                    let analytic = jac.at(i, j).unwrap();
+                    assert!(
+                        (analytic - numeric).abs() <= 1e-6 * (1.0 + numeric.abs()),
+                        "{op:?} dF{i}/dx{j}: analytic {analytic}, central difference {numeric}"
                     );
                 }
             }
