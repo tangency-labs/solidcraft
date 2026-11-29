@@ -47,9 +47,13 @@ pub fn command_reads_only(id: &str) -> bool {
 
 /// What the command `id` with `params` does: an export that is given a `path` (`*.export*`, as
 /// `sketch.export_dxf` or `parameters.export`) or a save writes a file; without a path an export
-/// only answers with its contents.
+/// only answers with its contents. `file.locks` lists lock files, and deletes the stale ones only
+/// when `prune_stale` is true: a write of files, never a change to the design.
 pub fn command_effect(id: &str, params: &Value) -> Effect {
     let id = crate::find_command(id).map_or(id, |c| c.id);
+    if id == "file.locks" {
+        return if params.get("prune_stale").and_then(Value::as_bool) == Some(true) { Effect::WritesFile } else { Effect::ReadsOnly };
+    }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     if FILE_COMMANDS.contains(&id) || (exports && params.get("path").is_some_and(|p| !p.is_null())) {
         Effect::WritesFile
@@ -174,6 +178,25 @@ mod tests {
         );
         assert!(Effect::Changes.when_done("design").contains("will still apply"));
         assert!(Effect::ReadsOnly.when_done("design").contains("nothing changes"));
+    }
+
+    /// `file.locks` only looks until it is told to prune: then it deletes lock files (#24214),
+    /// which is a write of files, never a change to the design, and never a plain read.
+    #[test]
+    fn file_locks_writes_files_only_when_it_prunes() {
+        let call = |params: Value| json!({"command": "file.locks", "params": params});
+        for params in [json!({"folder": "/work"}), json!({"folder": "/work", "prune_stale": false}), json!({"folder": "/work", "prune_stale": null})]
+        {
+            let p = call(params);
+            assert_eq!(effect("engine.execute", &p), Effect::ReadsOnly, "{p}");
+            assert!(reads_only("engine.execute", &p), "{p}");
+        }
+        let p = call(json!({"folder": "/work", "prune_stale": true}));
+        assert_eq!(effect("engine.execute", &p), Effect::WritesFile, "{p}");
+        assert!(!reads_only("engine.execute", &p), "{p}");
+        // A value that is not a switch is refused by the command and never counts as a prune.
+        assert_eq!(command_effect("file.locks", &json!({"prune_stale": "true"})), Effect::ReadsOnly);
+        assert_eq!(command_effect("file.locks", &Value::Null), Effect::ReadsOnly);
     }
 
     /// The Assistant bridge (#23624): listing and reading only look; sending and stopping change

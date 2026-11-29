@@ -480,6 +480,21 @@ mod tests {
         assert!(n >= 8, "found {n}");
     }
 
+    /// `file.locks` lists a folder's lock files and, with `prune_stale`, deletes the stale ones
+    /// (#24214): the user is asked either way, and the question names the folder.
+    #[test]
+    fn file_locks_asks_with_or_without_pruning() {
+        for params in [
+            json!({}),
+            json!({"folder": "C:/work"}),
+            json!({"folder": "C:/work", "prune_stale": false}),
+            json!({"folder": "C:/work", "prune_stale": true}),
+        ] {
+            assert!(matches!(exec("file.locks", params.clone()), Verdict::Ask(_)), "{params}");
+        }
+        assert!(matches!(exec("file.locks", json!({"folder": "C:/work"})), Verdict::Ask(q) if q.contains("C:/work")));
+    }
+
     #[test]
     fn crash_reports_and_app_methods_are_never_the_agents() {
         assert!(matches!(exec("diagnostics.crash_reports", json!({})), Verdict::Refuse(_)));
