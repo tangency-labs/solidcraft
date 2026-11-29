@@ -1375,8 +1375,8 @@ pub fn side_edgeuse_across_rolled_edge(
 /// N, as a rail continues across a seam's vertex ([`side_edgeuse_across_seam_vertex`]) or
 /// across a rolled-over edge ([`side_edgeuse_across_rolled_edge`]): a rib's top round whose
 /// rail passes the ends of the fillets at the rib's foot ends on those fillets' rims on the
-/// top. Returns N's edge use on `eu`'s faceuse (on F). `None` otherwise, and for a closed
-/// edge or an `at` that is not E's end.
+/// top. `rail_face` is F, one of E's faces. Returns N's edge use on F. `None` otherwise, and for
+/// a closed edge or an `at` that is not E's end.
 ///
 /// # Errors
 /// Those of the topology walks and the tangency test.
@@ -1385,6 +1385,7 @@ pub fn side_edgeuse_across_end_face_run_on(
     target: &mut Brep,
     eu: EdgeuseId,
     at: VertexId,
+    rail_face: FaceId,
     ang_tol_deg: f64,
 ) -> Result<Option<EdgeuseId>> {
     let Some(radial) = eu1::radial(target, eu)? else {
@@ -1398,7 +1399,15 @@ pub fn side_edgeuse_across_end_face_run_on(
     {
         return Ok(None);
     }
-    let (Some(f), Some(g)) = (eu1::face(target, eu)?, eu1::face(target, radial)?) else {
+    let (Some(a), Some(b)) = (eu1::face(target, eu)?, eu1::face(target, radial)?) else {
+        return Ok(None);
+    };
+    // F the rail's face, G the end face: E's two faces
+    let (f, g) = if a == rail_face {
+        (a, b)
+    } else if b == rail_face {
+        (b, a)
+    } else {
         return Ok(None);
     };
     if f == g {
@@ -1439,14 +1448,20 @@ pub fn side_edgeuse_across_end_face_run_on(
     if h != h_g || h == f || h == g || edge::is_closed(target, n)? {
         return Ok(None);
     }
+    // F meets H at a sharp edge N: where N is tangent too, the rail's face runs on into H
+    // and the rail rolls over N ([`side_edgeuse_across_rolled_edge`]), which is not this end
+    let n_eu = eu1::primary_edgeuse(target, n)?
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutEdgeuses))?;
+    if check_tangential_edgeuse_at_vertex(k, target, n_eu, at, ang_tol_deg)? {
+        return Ok(None);
+    }
     let t_eu = eu1::primary_edgeuse(target, t)?
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutEdgeuses))?;
     if !check_tangential_edgeuse_at_vertex(k, target, t_eu, at, ang_tol_deg)? {
         return Ok(None);
     }
-    let faceuse = eu1::faceuse(target, eu)?;
     for x in edge::edgeuses(target, n, None, None)? {
-        if eu1::faceuse(target, x)? != faceuse {
+        if eu1::face(target, x)? != Some(f) {
             continue;
         }
         if let Some(r) = eu1::radial(target, x)? {
@@ -1481,6 +1496,10 @@ fn rail_end_across_end_face_run_on(
         return Ok(false);
     };
     let n = edge_of(target, on)?;
+    // the rail's end is placed on N's use on the rail's face
+    let Some(rail_face) = eu1::face(target, on)? else {
+        return Ok(false);
+    };
     let vertex = corner_vertex(corner)?;
     let tol_deg = rad_to_deg(corner.tangency_tol_radians);
     let (s, z) = edge::start_end_vertices(target, n)?;
@@ -1497,7 +1516,9 @@ fn rail_end_across_end_face_run_on(
                 continue;
             }
             for u in edge::edgeuses(target, x, None, None)? {
-                if let Some(next) = side_edgeuse_across_end_face_run_on(k, target, u, p, tol_deg)? {
+                if let Some(next) =
+                    side_edgeuse_across_end_face_run_on(k, target, u, p, rail_face, tol_deg)?
+                {
                     if eu1::edge(target, next)? == Some(n) {
                         return Ok(true);
                     }
