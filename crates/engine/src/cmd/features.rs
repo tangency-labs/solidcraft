@@ -481,7 +481,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body?; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only)",
+            "faces: [[x,y,z] points on the faces to split, or face names from model.faces]; body?; and the splitting tool: plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended) — or sketch: id or name (its curves, along the sketch's normal; each curve on its own, an open one extended past its ends) and loops?: bool (default false: true joins the curves end to end first, so a closed loop cuts along itself only); with sketch also wires?: [3D curve ids] (its 3D curves instead of its planar ones, each on its own, an open one extended along its end tangents; default: the planar curves, or every 3D curve of a sketch with no planar curves) and direction?: [x,y,z] (the sweep; default: the sketch's normal for planar curves, the mean normal of the faces at each 3D curve; a direction along the face all the way along a 3D curve is refused)",
         ),
     CommandSpec::new("solid.split_body", "Split Body", crate::checked!("solid.split_body", split_body)).begins_edit()
         .at("SOLID", "MODIFY")
@@ -671,7 +671,9 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     let parts = string_list_or_default(p, "participants");
     let implicit_all = grouped.is_some() && !st.bodies.iter().any(|body| !body.envelope && s.doc.model_body_component(body) == s.active_component);
     let mut bodies: Vec<_> = if !parts.is_empty() {
-        st.bodies.iter().filter(|b| parts.contains(&b.name)).collect()
+        // The Extrude window names every shown body: thousands on a large design.
+        let parts: std::collections::HashSet<&str> = parts.iter().map(String::as_str).collect();
+        st.bodies.iter().filter(|b| parts.contains(b.name.as_str())).collect()
     } else if implicit_all {
         // As the evaluator's `*`: every body but the envelopes, which only stand in for checks.
         st.bodies.iter().filter(|b| !b.envelope).collect()
@@ -695,9 +697,18 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     // A profile's points are in the active component's frame; a body placed differently (in a
     // moved or turned component) is probed where it is shown. Face picks are in `st`'s frame.
     let frames: Vec<Option<solidcraft_doc::Mat>> = bodies.iter().map(|b| if grouped.is_some() { None } else { into_body_frame(s, b) }).collect();
+    // A point is inside a body only within its exact box: the others are not asked. On a design
+    // of thousands of bodies every update of an extrude's distance classified the probes against
+    // each of them, about a second an update.
+    let boxes: Vec<Option<solidcraft_geom::Aabb3>> = bodies.iter().map(|b| inside_box(&b.body)).collect();
     let inside = |q: Vec3| {
-        bodies.iter().zip(&frames).any(|(b, m)| {
+        bodies.iter().zip(&frames).zip(&boxes).any(|((b, m), bx)| {
             let pt = m.as_ref().map_or(q, |m| solidcraft_doc::apply_point(m, q));
+            if bx.as_ref().is_some_and(|bx| !bx.contains(pt)) {
+                return false;
+            }
+            #[cfg(test)]
+            AUTO_OPERATION_POINT_TESTS.with(|n| n.set(n.get() + 1));
             matches!(b.body.classify_point(pt), Ok(solidcraft_kernel::PointClass::Inside))
         })
     };
@@ -720,6 +731,31 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         // Default additions to Join and let the boolean merge the actual geometry.
         Some("join")
     }
+}
+
+/// The box outside which [`solidcraft_kernel::Body::classify_point`] never finds `body`'s
+/// material: its exact box grown by twice its record's tolerance, as [`solidcraft_kernel::apart`]
+/// takes it. `None` (classify every point) for a mesh body, whose box is its triangles' and
+/// whose parity test can count a point outside an open mesh as inside, for a body another
+/// kernel holds, and when the box cannot be measured.
+fn inside_box(body: &solidcraft_kernel::Body) -> Option<solidcraft_geom::Aabb3> {
+    if body.is_mesh() || body.held_body().is_some() {
+        return None;
+    }
+    let bx = body.exact_bounds().ok()?.inflated(2.0 * body.record().tolerance);
+    // A box with a coordinate that is not a number would hold no point: classify every one instead.
+    [bx.min.x, bx.min.y, bx.min.z, bx.max.x, bx.max.y, bx.max.z].iter().all(|c| !c.is_nan()).then_some(bx)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AUTO_OPERATION_POINT_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many points [`auto_operation`] classified against a body on this thread (tests).
+#[cfg(test)]
+pub(crate) fn auto_operation_point_tests() -> usize {
+    AUTO_OPERATION_POINT_TESTS.with(std::cell::Cell::get)
 }
 
 /// How far a Through All extrude with no distance reaches from `base`, signed by its
@@ -1312,6 +1348,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.edge_refs = refs;
         f.edge_names = names;
         f.face_names = face_names;
+        f.plain_face_names = false;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
@@ -1329,6 +1366,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         && let Some(f) = s.doc_mut().feature_mut(id)
     {
         f.body_names = names.clone();
+        f.requested_body_names = names.clone();
+        while f.requested_body_names.last().is_some_and(String::is_empty) {
+            f.requested_body_names.pop();
+        }
     }
     s.active_sketch = None;
     s.sketching_view = None;
@@ -3207,6 +3248,8 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`offset_radius` must be positive"));
         }
     }
+    // Where the one tool goes against the target (#23542).
+    let placement = super::joints::constraint::combine_placement(s, p, tools.len(), cmd)?;
     let mut out = add_feature(
         s,
         p,
@@ -3219,8 +3262,13 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             offset_edges,
             offset_faces,
             offset_radius,
+            placement,
         },
     )?;
+    // How free a placed tool is left: 0 when its rules fix it (#23542).
+    if let Some(Ok(placed)) = out["feature"].as_u64().and_then(|id| s.model.combine_placement(&s.doc, id)) {
+        out["dof"] = json!(placed.dof);
+    }
     // New Component: the result goes into a component of its own.
     if bool_(p, "new_component").unwrap_or(false) {
         let name = str_(p, "component_name").map(str::to_string).unwrap_or_else(|| format!("{target} Combined"));
@@ -4907,9 +4955,34 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             tool: Some(solidcraft_doc::FaceAt { body: BodyName(tb), point: Position(point) }),
             sketch: None,
             loops: false,
+            wires: Vec::new(),
+            direction: None,
         }
     } else if p.get("sketch").is_some_and(|v| !v.is_null()) {
         let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
+        let wires: Vec<String> = match p.get("wires").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(Value::String(w)) => vec![w.clone()],
+            Some(v) => {
+                let list = v.as_array().filter(|a| a.len() <= 1000).ok_or_else(|| bad(cmd, "`wires` must list 3D curve ids"))?;
+                list.iter()
+                    .map(|x| x.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`wires` must list 3D curve ids")))
+                    .collect::<Result<_>>()?
+            }
+        };
+        if let Some(missing) = wires.iter().find(|w| super::sketch_store::read(&s.doc, sketch).is_ok_and(|sk| sk.wire_index(w).is_none())) {
+            return Err(bad(cmd, format!("the sketch has no 3D curve `{missing}`")));
+        }
+        let direction = match p.get("direction").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
+                if !(d.len() > 1e-12) {
+                    return Err(bad(cmd, "`direction` must not be zero"));
+                }
+                Some(Dir(d))
+            }
+        };
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
             body: picked.body.clone().map(BodyName),
@@ -4917,6 +4990,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             tool: None,
             sketch: Some(SketchId(sketch)),
             loops: bool_(p, "loops").unwrap_or(false),
+            wires,
+            direction,
         }
     } else {
         let plane = plane_param(s, p.get("plane"), cmd)?;
@@ -4927,6 +5002,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             tool: None,
             sketch: None,
             loops: false,
+            wires: Vec::new(),
+            direction: None,
         }
     };
     add_face_feature(&picked, s, p, kind)

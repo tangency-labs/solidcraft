@@ -1267,6 +1267,12 @@ pub trait SurfaceSolveContext<O: Copy + PartialEq> {
     /// Read-only classification of the topology prepared by this context.
     fn face_queries(&self) -> Option<&dyn FaceQueries<O>>;
 
+    /// The geometric interval of a bounded line operand, if this context has one.
+    /// A window used to search for contacts does not supply an operand interval.
+    fn line_operand_interval(&self, _curve: O) -> Option<Extent1d> {
+        None
+    }
+
     /// The searches of the certified line pass this context's operation keeps for its
     /// solves that repeat one on the same inputs
     /// ([`crate::surface::surface::certified_line::LinePasses`]; not upstream). By default
@@ -2680,10 +2686,11 @@ impl Surface {
                 // a blend corner's face (#2488): no offset is built from a corner's
                 // definition, so the face offsets as its net does, keeping none; a drafted
                 // face's net is its plane or cone, which offsets exactly as itself; a section
-                // blend (#3140) offsets as its net does
+                // blend (#3140) and a foot blend (a weld bead's, #15129) offset as their nets do
                 BlendRef::Corner { .. }
                 | BlendRef::Draft { .. }
-                | BlendRef::SectionBlend { .. } => None,
+                | BlendRef::SectionBlend { .. }
+                | BlendRef::FootBlend { .. } => None,
             };
             match made {
                 Some(BlendOffset::Round(s)) => return Ok(Some(*s)),
