@@ -602,7 +602,7 @@ fn within_closed_turn(domain: Extent1d, closed: Extent1d, wraps: bool) -> (Exten
 /// The first guess of `pnt`'s foot on an edge support (an offset over a base that is singular
 /// across the fan): the pipe's point nearest `pnt` along the edge, at the middle of the fan.
 /// `None` for any other surface, or where the pipe's drop fails.
-fn edge_support_guess(k: &Kernel, base: &Surface, pnt: Point3) -> Result<Option<Point2>> {
+pub(crate) fn edge_support_guess(k: &Kernel, base: &Surface, pnt: Point3) -> Result<Option<Point2>> {
     const SINGULAR_PARTIAL_RATIO: f64 = 10000.0;
     let crate::surface::surface::SurfaceKind::OffsetSurface(off) = base.kind() else {
         return Ok(None);
