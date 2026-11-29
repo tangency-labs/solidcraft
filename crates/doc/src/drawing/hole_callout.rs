@@ -816,9 +816,10 @@ fn blind_depth(
         return Err("could not tell the hole's floor from the material under it".into());
     }
     let height = b.body.outline_bounds().diagonal() + 1.0;
-    let u = if up.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-    let u = (u - up * cosine(u, up)).normalized().ok_or("a bore's direction is degenerate")?;
-    let v = up.cross(u);
+    // Two unit directions across the bore, from the kernel's frame whose normal is the bore's axis.
+    let seed = if up.x.abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let [uu, vv] = affine::frame_axes(up.into(), seed).map_err(|_| "a bore's direction is degenerate".to_string())?;
+    let (u, v) = (Vec3::from(uu), Vec3::from(vv));
     let reach = rim + 1e-3 * (1.0 + rim);
     let mut levels = Vec::new();
     for side in [u, -u, v, -v] {
