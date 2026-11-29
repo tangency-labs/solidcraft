@@ -129,6 +129,8 @@ mod pie_slices_off_centre_arc;
 mod plane_cv_edit;
 #[path = "../plane_match.rs"]
 mod plane_match;
+#[path = "../plate_contact.rs"]
+mod plate_contact;
 #[path = "../prism.rs"]
 mod prism;
 #[path = "../profile_hook.rs"]
@@ -165,6 +167,8 @@ mod tangent_rollover;
 mod trim;
 #[path = "../turn_over.rs"]
 mod turn_over;
+#[path = "../turns_about.rs"]
+mod turns_about;
 
 /// Every `tests/*.rs` file is a module above or a test target of its own in `Cargo.toml`, and so
 /// is every `tests/<dir>/main.rs`. With `autotests = false` cargo builds no file it is not told
