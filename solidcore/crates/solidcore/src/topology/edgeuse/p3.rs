@@ -407,6 +407,106 @@ fn seam_curves(k: &Kernel, uv_curve: &Curve, delta: Vec3) -> Result<Vec<Curve>> 
     Ok(vec![other, copy])
 }
 
+/// Not upstream (#24076): the UV curves on the two sides of a closed direction's seam for
+/// `uv_curve`, the one curve the drop (at `drop_tol`) gave for a seam edge, where at both of
+/// its ends it lies off the seam by more than the drop's own band ([`seam_uv_tols`], from
+/// the nearer side: the two sides are one line on the surface), and within the edge's
+/// tolerance of a seam side both in 3D on `surface` and to first order (its offset times
+/// the surface's speed across the seam there); `None` otherwise. Within the band the drop
+/// already gave both sides; a folded surface (a cylinder pressed flat) puts a point half a
+/// turn away on the seam's points, which the first-order bound leaves out.
+///
+/// [`seam_uv_tols`]: crate::intersect::surface_drop_lib::p2::seam_uv_tols
+fn seam_pair_within_tolerance(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    surface: &Surface,
+    uv_curve: Option<&Curve>,
+    drop_tol: f64,
+) -> Result<Option<Vec<Curve>>> {
+    let Some(uv_curve) = uv_curve else {
+        return Ok(None);
+    };
+    let Some(ends) = ignored(uv_curve.ends(k))? else {
+        return Ok(None);
+    };
+    let edge_tol = b.edge(e)?.tolerance;
+    let dom = surface.natural_uv_domain_with_nurb(k)?;
+    // the drop's own seam band, in each parameter: within it the drop already gave both
+    // sides (or none was needed)
+    let (band_u, band_v) =
+        crate::intersect::surface_drop_lib::p2::seam_uv_tols(k, surface, &dom, drop_tol)?;
+    for (dir, lo, hi, start, end, band) in [
+        (
+            SurfParamType::U,
+            dom.u_min(),
+            dom.u_max(),
+            ends.start.x,
+            ends.end.x,
+            band_u,
+        ),
+        (
+            SurfParamType::V,
+            dom.v_min(),
+            dom.v_max(),
+            ends.start.y,
+            ends.end.y,
+            band_v,
+        ),
+    ] {
+        if !surface.is_periodic(k, &dom, dir)? {
+            continue;
+        }
+        for side in [lo, hi] {
+            let moved = |p: Vec3| match dir {
+                SurfParamType::U => Point2::new(side, p.y),
+                _ => Point2::new(p.x, side),
+            };
+            let gap = |p: Vec3| -> Result<f64> {
+                Ok(surface
+                    .evaluate_point(k, Point2::new(p.x, p.y))?
+                    .distance(surface.evaluate_point(k, moved(p))?))
+            };
+            // off both sides (the two are one line on the surface) by more than the band
+            let off = |t: f64| (t - lo).abs().min((t - hi).abs());
+            let outside_band = off(start) > band && off(end) > band;
+            // and near it to first order: the offset times the surface's speed across the
+            // seam there within the edge tolerance (a folded surface, a cylinder pressed
+            // flat, puts a point half a turn away on the seam's points too)
+            let speed = |p: Vec3| -> Result<f64> {
+                let mut d = [[Vec3::ZERO; 2]; 2];
+                surface.evaluate_simple_first_into(
+                    k,
+                    Point2::new(p.x, p.y),
+                    crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags::default(),
+                    &mut d,
+                )?;
+                Ok(match dir {
+                    SurfParamType::U => d[1][0].length(),
+                    _ => d[0][1].length(),
+                })
+            };
+            let near = off(start) * speed(ends.start)? <= edge_tol
+                && off(end) * speed(ends.end)? <= edge_tol;
+            if outside_band && near && gap(ends.start)? <= edge_tol && gap(ends.end)? <= edge_tol {
+                let shift = |to: f64, from: f64| match dir {
+                    SurfParamType::U => Vec3::new(to - from, 0.0, 0.0),
+                    _ => Vec3::new(0.0, to - from, 0.0),
+                };
+                let first = seam_curves(k, uv_curve, shift(lo, start))?;
+                let second = seam_curves(k, uv_curve, shift(hi, start))?;
+                let (Some(a), Some(z)) = (first.into_iter().next(), second.into_iter().next())
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(vec![a, z]));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Maximum number of edge/face gap entries kept by [`FitGapMemo`]; oldest evicted first.
 const FIT_GAP_MEMO_CAPACITY: usize = 8192;
 
@@ -1071,6 +1171,32 @@ fn create_uv_trim_curve_fitted(
                     fail,
                 )?;
             } // end 2 UVCurves check -- looking for seam curves
+
+            // Not upstream (#24076): an edge that is a seam of this face (two of its uses
+            // on one face use) needs a trim on each side of the seam. The drop returns
+            // both only where the curve lies within its own seam band; an edge whose
+            // curve is farther off the seam but within the edge's tolerance (a line
+            // merged into the seam) got one, on one u, for both uses. Where that one
+            // curve lies off the seam by more than the drop's band but within the
+            // edge's tolerance ([`seam_pair_within_tolerance`]), the pair is built on
+            // the two sides and chosen as above.
+            if uv_curves.len() == 1 && crate::topology::vertex::is_seam_edge(b, e)? {
+                if let Some(pair) =
+                    seam_pair_within_tolerance(k, b, e, &surface, uv_curves.first(), zone_tol)?
+                {
+                    uv_curves = pair;
+                    pick_seam_curve(
+                        k,
+                        b,
+                        eu,
+                        &surface,
+                        &face_domain,
+                        &edge_domain,
+                        &mut uv_curves,
+                        fail,
+                    )?;
+                }
+            }
 
             // no curves with DropCurve() (possibly curve crossing seam) - try again with
             // DropAndTrimCurve() which splits curves across seams

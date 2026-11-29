@@ -6736,3 +6736,28 @@ fn a_cylinder_just_inside_a_ball_at_its_seam_is_cut_from_it() {
         assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{c}");
     }
 }
+
+/// #24076: box `[-13, 3] × [-13, 13] × [0, 10]` (scaled by `s`) less a cylinder of radius 3
+/// about +Z through (0, 0), z -1..11, that touches the box face x = 3 along the line y = 0,
+/// with the cylinder's seam turned a hair off that line. The cut takes the line and the seam
+/// for one edge (within both tolerances), but made the edge on the touching line. On the
+/// cylinder both uses of that edge were then trimmed on one u instead of the seam's two sides,
+/// and the face's loop had a gap of the whole turn (`UVEdge/UVEdge Gap`) wherever the line
+/// lay 6e-6 mm or more off the seam: 6e-6 at s = 1, turned 2e-6 rad, and 7.5e-6 at s = 0.05,
+/// turned 5e-5 rad. The seam edge now stands for the line, and the body passes its check.
+/// (Its volume is #23821's, fixed separately.)
+#[test]
+fn a_box_face_line_merged_into_a_cylinder_seam_is_trimmed_on_both_sides_of_the_seam() {
+    all_fixes();
+    let mut invalid = Vec::new();
+    for (s, rad) in [(1.0, -2e-6_f64), (0.05, -5e-5)] {
+        let b = make_box([-13.0 * s, -13.0 * s, 0.0], [16.0 * s, 26.0 * s, 10.0 * s]).unwrap();
+        let c = cylinder_with_seam([0.0, 0.0, -s], 3.0 * s, 12.0 * s, rad * 180.0 / PI);
+        let r = boolean(b, c, BooleanOp::Subtract).unwrap().unwrap();
+        let report = r.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            invalid.push((s, rad, report.text));
+        }
+    }
+    assert!(invalid.is_empty(), "{invalid:?}");
+}
