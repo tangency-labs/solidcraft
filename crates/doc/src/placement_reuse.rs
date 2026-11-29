@@ -271,6 +271,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         edge_refs,
         edge_names,
         face_names,
+        plain_face_names,
         participants,
         touching,
         shell_piece_order,
@@ -292,6 +293,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *edge_refs == b.edge_refs
         && *edge_names == b.edge_names
         && *face_names == b.face_names
+        && *plain_face_names == b.plain_face_names
         && *participants == b.participants
         && *touching == b.touching
         && *profile_frame == b.profile_frame
