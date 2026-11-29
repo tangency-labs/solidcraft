@@ -69,6 +69,7 @@ mod features_more;
 mod hole_stacks;
 mod join_pieces;
 mod tab_slot;
+mod thread_engagement;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;

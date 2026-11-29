@@ -786,6 +786,21 @@ pub fn directions_aligned(a: [f64; 3], b: [f64; 3], min_cos: f64, unsigned: bool
     solidcore::query::edge_turn::directions_aligned(Vec3::from(a), Vec3::from(b), min_cos, unsigned)
 }
 
+/// How far two stretches of one line overlap: each of `a` and `b` is an axis (origin, direction)
+/// and a span along it from its origin; 0 unless the axes are one line within `dist_tol` and
+/// `turn_tol` (`query::edge_turn::coaxial_overlap`).
+#[must_use]
+pub fn coaxial_overlap(
+    a: ([f64; 3], [f64; 3], (f64, f64)),
+    b: ([f64; 3], [f64; 3], (f64, f64)),
+    dist_tol: f64,
+    turn_tol: f64,
+) -> f64 {
+    let axis =
+        |(o, d, span): ([f64; 3], [f64; 3], (f64, f64))| (Vec3::from(o), Vec3::from(d), span);
+    solidcore::query::edge_turn::coaxial_overlap(axis(a), axis(b), dist_tol, turn_tol)
+}
+
 /// How far a frame's origin and Z axis moved between two column-major 4×4 transforms:
 /// `(origin_shift_mm, z_angle_deg)`.
 #[must_use]
@@ -3219,6 +3234,21 @@ pub(crate) mod tests {
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    /// Two stretches of one line overlap by their common length, whichever way each axis runs;
+    /// off the line, tilted or apart, by nothing.
+    #[test]
+    fn coaxial_stretches_overlap_by_their_common_length() {
+        let a = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], (-10.0, 0.0));
+        let b = ([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 12.0));
+        assert!((coaxial_overlap(a, b, 1e-6, 1e-9) - 7.0).abs() < 1e-9);
+        let off = ([1.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 12.0));
+        let tilted = ([0.0, 0.0, 5.0], [0.01, 0.0, -1.0], (2.0, 12.0));
+        let apart = ([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], (2.0, 4.0));
+        for other in [off, tilted, apart] {
+            assert_eq!(coaxial_overlap(a, other, 1e-6, 1e-9), 0.0);
+        }
     }
 
     /// The selected walls of nested cylinders are 35 - 20 = 15 apart, even though their

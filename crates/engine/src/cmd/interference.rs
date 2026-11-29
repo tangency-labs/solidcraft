@@ -80,6 +80,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let budget = std::time::Duration::from_secs_f64(budget_s);
     let want = string_list(cmd, p, "bodies")?;
     let use_envelopes = super::envelopes::use_envelopes(p, cmd)?;
+    let ignore_engaged = super::thread_engagement::ignore_requested(p, cmd)?;
     let st = s.world_state()?;
     // A name that is no body is refused, as inspect.clearance refuses it. Dropped, a misspelled
     // body was never checked and the answer read as no interference (#9740).
@@ -210,8 +211,17 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     }
     timed.sort_by(|x, y| y.0.total_cmp(&x.0));
     let slowest: Vec<PairTime> = timed.into_iter().take(SLOWEST).map(|t| t.1).collect();
+    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
+    let mut thread_engagements = Vec::new();
+    let hits = super::thread_engagement::ThreadIndex::new(&st.threads).sift(
+        hits,
+        |h| (h.overlap.a.as_str(), h.overlap.b.as_str()),
+        ignore_engaged,
+        &mut thread_engagements,
+    );
     let reply = InterferenceResult {
         count: hits.len(),
+        thread_engagements,
         interferences: hits,
         checked: bodies.len(),
         unchecked,

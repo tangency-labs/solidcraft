@@ -32,6 +32,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
     .output(output_schema_for::<ClearanceReply>)
     .params(
     "bodies?: [names] (default: every solid body, in world placement, but those in `against`; mesh bodies are not measured); against?: [names] (only pairs with one body in `bodies` and the other here); \
+     ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in overlaps and near; true: it is left out of overlaps and near); \
      min_volume?: mm³ (default 0.01: smaller overlaps count as contact); clearance?: mm (default 0: report pairs closer than this); \
      nearest?: n (each body of `bodies` gets its n nearest others); pairs?: [[body_a, body_b], …] (exactly these pairs, no `bodies` × `against` product: not with `bodies` or `against`; a body paired with itself is refused, a pair listed twice or in both orders is checked once); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \
      \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null; envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope is never paired with a body inside it); tolerance?: mm (default 1e-6: a gap \
@@ -202,6 +203,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let use_envelopes = super::envelopes::use_envelopes(p, cmd)?;
+    let ignore_engaged = super::thread_engagement::ignore_requested(p, cmd)?;
     let st = s.world_state()?;
     let envelopes = super::envelopes::Envelopes::of(s, &st);
     let (mesh_bodies, solid): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) = st.bodies.iter().partition(|b| b.body.is_mesh());
@@ -731,11 +733,17 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(err);
     }
 
+    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
+    let engaged = super::thread_engagement::ThreadIndex::new(&st.threads);
+    let mut thread_engagements = Vec::new();
+    let overlaps = engaged.sift(summary.overlaps, |o| (o.a.as_str(), o.b.as_str()), ignore_engaged, &mut thread_engagements);
+    let near = engaged.sift(summary.near, |n| (n.a.as_str(), n.b.as_str()), ignore_engaged, &mut thread_engagements);
     let unchecked_count = unchecked.len();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let reply = ClearanceReply {
-        overlaps: summary.overlaps,
-        near: summary.near,
+        overlaps,
+        near,
+        thread_engagements,
         nearest: summary.nearest,
         unchecked,
         unchecked_count,

@@ -575,6 +575,7 @@ pub use solidcore_ops::dome::DomeRefusal;
 pub use solidcore_ops::dome::DomeShape;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::measure::ParallelTurnError;
+pub use solidcore_ops::measure::coaxial_overlap;
 pub use solidcore_ops::measure::directions_aligned;
 pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;

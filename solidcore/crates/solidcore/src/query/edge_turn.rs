@@ -16,6 +16,7 @@
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{Result, SolidError};
+use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::interval_vector::{cross as cross_ivl, dot as dot_ivl, norm as norm_ivl};
 use crate::geom::vector2d::Vec2;
 use crate::kernel::Kernel;
@@ -339,4 +340,96 @@ pub fn rigid_pose_delta(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> (f64, f64) {
     let sin2 = Vec3::new(c12 - c21, c20 - c02, c01 - c10).length();
     let angle_deg = det::atan2(sin2, c00 + c11 + c22 - 1.0).to_degrees();
     (t, angle_deg)
+}
+
+/// How far two stretches of one line overlap: `a_span` along the axis through `a_origin` along
+/// `a_dir`, and `b_span` along the axis through `b_origin` along `b_dir` (each pair of numbers
+/// measured from its own origin along its own direction, in either order). 0 when a direction is
+/// zero, the axes are not one line (the sine of the angle between the directions above
+/// `turn_tol`, or either origin farther than `dist_tol` from the other's line), or the stretches
+/// do not meet.
+#[must_use]
+pub fn coaxial_overlap(
+    (a_origin, a_dir, a_span): (Vec3, Vec3, (f64, f64)),
+    (b_origin, b_dir, b_span): (Vec3, Vec3, (f64, f64)),
+    dist_tol: f64,
+    turn_tol: f64,
+) -> f64 {
+    let (Ok(a_dir), Ok(b_dir)) = (a_dir.unitize(), b_dir.unitize()) else {
+        return 0.0;
+    };
+    if a_dir.cross(b_dir).length() > turn_tol {
+        return 0.0;
+    }
+    let far = |origin: Vec3, dir: Vec3, p: Vec3| line_point_distance(origin, dir, p).0 > dist_tol;
+    if far(a_origin, a_dir, b_origin) || far(b_origin, b_dir, a_origin) {
+        return 0.0;
+    }
+    // `b`'s ends on `a`'s axis.
+    let on_a = |t: f64| line_point_distance(a_origin, a_dir, b_origin + t * b_dir).1;
+    let (b0, b1) = (on_a(b_span.0), on_a(b_span.1));
+    let lo = a_span.0.min(a_span.1).max(b0.min(b1));
+    let hi = a_span.0.max(a_span.1).min(b0.max(b1));
+    let overlap = hi - lo;
+    if overlap.is_finite() && overlap > 0.0 {
+        overlap
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod coaxial_tests {
+    use super::*;
+
+    const X: (f64, f64) = (1e-6, 1e-9);
+
+    #[test]
+    fn stretches_of_one_line_overlap_whatever_the_direction_sign() {
+        let a = (
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            (-10.0, 0.0),
+        );
+        // Reversed axis from z = 5: its 2..12 is z in -7..3.
+        let b = (
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            (2.0, 12.0),
+        );
+        assert!((coaxial_overlap(a, b, X.0, X.1) - 7.0).abs() < 1e-9);
+        assert!((coaxial_overlap(b, a, X.0, X.1) - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn apart_off_axis_or_tilted_is_nothing() {
+        let a = (
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            (-10.0, 0.0),
+        );
+        let apart = (
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            (2.0, 4.0),
+        );
+        let off = (
+            Vec3::new(1.0, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            (2.0, 12.0),
+        );
+        let tilted = (
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(0.01, 0.0, -1.0),
+            (2.0, 12.0),
+        );
+        let none = (
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            (2.0, 12.0),
+        );
+        for b in [apart, off, tilted, none] {
+            assert_eq!(coaxial_overlap(a, b, X.0, X.1), 0.0);
+        }
+    }
 }

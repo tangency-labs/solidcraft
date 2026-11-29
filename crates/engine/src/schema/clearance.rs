@@ -31,6 +31,20 @@ pub(super) fn envelopes_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bo
     }
 }
 
+/// What `ignore_thread_engagement` says when it is neither true nor false, here and in
+/// `inspect.interference`.
+pub(crate) const IGNORE_THREAD_ENGAGEMENT_MESSAGE: &str = "`ignore_thread_engagement` must be true or false";
+
+/// `ignore_thread_engagement`: true or false, `null` as left out, with the handlers' message for
+/// anything else.
+pub(super) fn ignore_thread_engagement_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(IGNORE_THREAD_ENGAGEMENT_MESSAGE))),
+    }
+}
+
 /// Find the solid bodies that overlap, and those closer than `clearance`, in world placement.
 /// Distances are measured on the exact faces and edges; the meshes only rule pairs out. Mesh
 /// bodies aren't measured: each is listed in `unchecked`.
@@ -72,6 +86,13 @@ pub struct ClearanceParams {
     /// named inside one means it. An envelope is never paired with a body inside it.
     #[serde(default, deserialize_with = "envelopes_key")]
     pub envelopes: Option<bool>,
+    /// True leaves out of `overlaps` and `near` a threaded part in a tapped hole of its own
+    /// thread (same designation, same axis, threads overlapping along it): the screw of the
+    /// library and its tapped hole share the thread's volume by design. They stay listed in
+    /// `thread_engagements`. `nearest` is not filtered. Default false: they are reported as any
+    /// other pair.
+    #[serde(default, deserialize_with = "ignore_thread_engagement_key")]
+    pub ignore_thread_engagement: Option<bool>,
 }
 
 /// `pairs`: a list of `[body_a, body_b]`, each two body names, at most [`MAX_PAIR_LIST`].
@@ -181,6 +202,11 @@ pub struct Clearance {
     pub overlaps: Vec<Overlap>,
     /// Pairs closer than `clearance`, nearest first; a pair in contact is at 0.
     pub near: Vec<NearPair>,
+    /// The pairs of `overlaps` and `near` that are a threaded part in a tapped hole of its own
+    /// thread. Absent when there are none; left out of those two lists with
+    /// `ignore_thread_engagement`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_engagements: Vec<ThreadEngagement>,
     /// With `nearest`: each body of `bodies`, with its nearest others (pairs in `unchecked` are
     /// omitted).
     pub nearest: BTreeMap<String, Vec<Neighbour>>,
@@ -208,6 +234,20 @@ pub struct Clearance {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A threaded part in a tapped hole of its own thread: the same designation, on the same axis.
+/// Shared by `inspect.clearance` and `inspect.interference`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ThreadEngagement {
+    /// The body with the external thread (the screw).
+    pub a: String,
+    /// The body with the internal thread (the tapped hole).
+    pub b: String,
+    /// The thread's designation, as the screw records it (`M6`).
+    pub designation: String,
+    /// How far the two threads overlap along their common axis (mm).
+    pub engagement_length_mm: f64,
 }
 
 /// Two bodies that overlap.
