@@ -51,6 +51,9 @@ pub(crate) struct Held {
     brep: Brep,
     outward: Option<Outward>,
     primitive: Option<Template>,
+    /// The body was built from a record its caller trusts (`Body::from_record(_, true)`), so
+    /// its check runs validate-only: the record's tolerances are the ones it states (#19593).
+    trusted_record: bool,
 }
 
 /// What a body taken out of its lock brings for its proof ([`Body::take_held`]): the proof it
@@ -178,6 +181,18 @@ impl std::ops::DerefMut for BodyGuard<'_> {
     }
 }
 
+impl BodyGuard<'_> {
+    /// Whether this body came from a record its caller trusts.
+    pub(crate) fn trusted_record(&self) -> bool {
+        self.0.trusted_record
+    }
+
+    /// Marks this body as one built from a record its caller trusts.
+    pub(crate) fn set_trusted_record(&mut self) {
+        self.0.trusted_record = true;
+    }
+}
+
 /// A temporary bridge for SolidCraft's kernel wrapper (`crates/smlib`), which still calls the
 /// kernel crate itself for the operation families not yet moved onto this crate: it makes a
 /// body from a kernel B-rep and locks a body for its B-rep. Not part of the API: no other
@@ -217,6 +232,7 @@ impl Body {
             brep,
             outward,
             primitive: None,
+            trusted_record: false,
         }))
     }
 
@@ -229,6 +245,7 @@ impl Body {
             brep,
             outward: None,
             primitive: Some(t),
+            trusted_record: false,
         }))
     }
 
@@ -307,18 +324,21 @@ impl Body {
     /// # Errors
     /// Those of the kernel's copy; [`Error::Internal`] for a body a panic left unfinished.
     pub fn copy(&self) -> Result<Body> {
-        let (brep, outward, primitive) = read_held("SmApiBrepCopy", self, |k, held| {
-            Ok(Some((
-                brep_copy(k, held)?,
-                held.0.outward.clone(),
-                held.0.primitive,
-            )))
-        })?
-        .ok_or(Error::Exception)?;
+        let (brep, outward, primitive, trusted_record) =
+            read_held("SmApiBrepCopy", self, |k, held| {
+                Ok(Some((
+                    brep_copy(k, held)?,
+                    held.0.outward.clone(),
+                    held.0.primitive,
+                    held.0.trusted_record,
+                )))
+            })?
+            .ok_or(Error::Exception)?;
         Ok(Body(Mutex::new(Held {
             brep,
             outward,
             primitive,
+            trusted_record,
         })))
     }
 
@@ -604,7 +624,13 @@ impl Body {
             return Err(e);
         }
         match (made?, out) {
-            (Some(b), Some(order)) => Ok((Body::new(b), order)),
+            (Some(b), Some(order)) => {
+                let body = Body::new(b);
+                if trusted {
+                    body.lock().set_trusted_record();
+                }
+                Ok((body, order))
+            }
             _ => Err(Error::Exception),
         }
     }
