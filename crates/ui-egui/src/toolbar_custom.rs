@@ -250,6 +250,7 @@ pub fn buttons(app: &SolveApp, tab: &str, panel: &str, cmds: &[&'static CommandS
         if let Some(ids) = app.toolbar_custom.panels.get(&key(tab, panel)) {
             return ids
                 .iter()
+                .filter(|id| !crate::workspace::AGENT_ONLY.contains(&id.as_str()))
                 .filter(|id| id.as_str() != "drawing.view.projected.planned" && (id.as_str() != flat_pattern || sheet_metal))
                 .filter_map(|id| solidcraft_engine::find_command(id))
                 .collect();

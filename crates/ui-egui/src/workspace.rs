@@ -2853,6 +2853,13 @@ mod tests {
             .insert("DESIGN/SURFACE/EDIT".into(), vec!["surface.trim".into(), "surface.fillet".into(), "surface.chamfer".into()]);
         let shown: Vec<_> = crate::toolbar_custom::buttons(&pinned, "SURFACE", "EDIT", &[], 0).iter().map(|c| c.id).collect();
         assert_eq!(shown, ["surface.trim"], "a saved pin shows no button that always fails");
+        // DRAWING LAYOUT > VIEWS reads its saved list on its own path; a pin there shows no button either.
+        pinned
+            .toolbar_custom
+            .panels
+            .insert("DESIGN/DRAWING LAYOUT/VIEWS".into(), vec!["drawing.view.break".into(), "surface.fillet".into(), "surface.chamfer".into()]);
+        let views: Vec<_> = crate::toolbar_custom::buttons(&pinned, "DRAWING LAYOUT", "VIEWS", &[], 0).iter().map(|c| c.id).collect();
+        assert_eq!(views, ["drawing.view.break"], "a saved Drawing VIEWS pin shows no button that always fails");
     }
 
     /// Every view icon colour reads as a 3:1 graphic on its theme's panel, and view kinds map to
