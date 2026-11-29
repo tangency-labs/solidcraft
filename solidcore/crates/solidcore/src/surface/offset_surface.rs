@@ -564,42 +564,21 @@ impl OffsetSurface {
         self.with_current_extension(f)
     }
 
-    /// Not upstream (SolidCraft #19679): runs `f` on this offset's base, or the extension
-    /// evaluated in its place, at the point [`OffsetSurface::evaluate_point`] reads it for
-    /// `uv`: `uv` wrapped across a periodic seam, clamped to a singular side or to the
-    /// domain, as that evaluation picks them. That is the offset point's foot: past a
-    /// periodic seam the base read at `uv` itself is not, as it clamps `uv` to the seam
-    /// where the offset wraps it. (For an offset of an offset the base is the inner
-    /// offset, read at that point, with the extension of the innermost surface in use.)
+    /// Not upstream (SolidCraft #19679): the point at which [`OffsetSurface::evaluate_point`]
+    /// reads its base (or the extension in its place) for `uv`: `uv` wrapped across a
+    /// periodic seam, clamped to a singular side or to the domain, as that evaluation picks
+    /// it. The offset point's foot is there: past a periodic seam, the base read at `uv`
+    /// itself clamps to the seam where the offset wraps `uv` across it.
     ///
     /// # Errors
     ///
     /// Those of [`OffsetSurface::evaluate_point`]'s choice of surface (an offset nested
     /// twice, a base that must be extended and is no B-spline, the extension).
-    pub fn with_evaluated_base<T>(
-        &self,
-        k: &Kernel,
-        uv: Point2,
-        f: impl FnOnce(&Surface, Point2) -> T,
-    ) -> Result<T> {
+    pub fn evaluated_uv(&self, k: &Kernel, uv: Point2) -> Result<Point2> {
         self.with_extension(|ext| {
-            let (innermost, _) = self.nested_base(OP_POINT)?;
-            let (use_ext, uv, _domain) = self.select_surface(k, ext, innermost, uv)?;
-            let surface = if use_ext {
-                ext.current().ok_or_else(|| {
-                    Failure::new(
-                        OP_POINT,
-                        SurfaceFailure::Defect {
-                            why: "the extended surface in use is missing, though select_surface says it is in use only when there is one or it has just made one",
-                        },
-                    )
-                    .with_status(SM_ERR_NULL_POINTER)
-                    .into_error()
-                })?
-            } else {
-                &self.surface
-            };
-            Ok(f(surface, uv))
+            let (base, _) = self.nested_base(OP_POINT)?;
+            let (_use_ext, uv, _domain) = self.select_surface(k, ext, base, uv)?;
+            Ok(uv)
         })
     }
 
