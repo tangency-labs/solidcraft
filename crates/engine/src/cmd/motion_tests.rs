@@ -2797,7 +2797,6 @@ fn joint_edit_type_change_across_units_drops_study_exprs() {
     assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
     run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
 }
-
 #[test]
 fn motion_list_round_trips_expressions_through_motion_study() {
     let mut s = slider_and_hinge_with_params();
@@ -2841,4 +2840,97 @@ fn motion_list_round_trips_expressions_through_motion_study() {
             "{bad_exprs}"
         );
     }
+}
+
+#[test]
+fn motion_study_easings_and_step_t_curve_formulas_drive_and_round_trip() {
+    let mut s = slider_and_hinge_with_params();
+    // 1. Easing segments (`ease_in` and `step`).
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Eased",
+            "steps": 20,
+            "keys": [{
+                "joint": "Rail",
+                "points": [[0, 0], [10, 40], [20, 0]],
+                "easings": ["ease_in", "step"]
+            }]
+        }),
+    );
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["easings"], json!(["ease_in", "step"]), "{listed}");
+    run(&mut s, "motion.play", json!({"study": "Eased", "step": 5}));
+    // ease_in(0.5) = 0.25 => 10 mm displacement on B starting at x = 10 => x = 20.
+    assert!((b_x(&s) - 20.0).abs() < 1e-6, "got {}", b_x(&s));
+    run(&mut s, "motion.play", json!({"study": "Eased", "step": 15}));
+    // step holds 40 mm until step == 20 => x = 50.
+    assert!((b_x(&s) - 50.0).abs() < 1e-6, "got {}", b_x(&s));
+
+    // 2. Continuous `curves` formula using local `t` and `step` plus design parameter `stroke`.
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "CurveFormula",
+            "steps": 10,
+            "keys": [{
+                "joint": "Rail",
+                "points": [[0, 0], [10, 20]],
+                "curves": ["stroke * t^2 + step * 0.5 mm"]
+            }]
+        }),
+    );
+    let listed2 = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed2["studies"][1]["keys"][0]["curves"], json!(["stroke * t^2 + step * 0.5 mm"]), "{listed2}");
+    // stroke = 20 mm; at step = 5 (t = 0.5): 20 * 0.25 + 5 * 0.5 = 7.5 mm -> b_x = 17.5.
+    run(&mut s, "motion.play", json!({"study": "CurveFormula", "step": 5}));
+    assert!((b_x(&s) - 17.5).abs() < 1e-6, "got {}", b_x(&s));
+
+    // Export across 3 steps and confirm curves evaluate live against parameter edits.
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "40 mm"}));
+    let exported = run(&mut s, "motion.export", json!({"study": "CurveFormula", "samples": 3}));
+    let rows = exported["samples"].as_array().unwrap();
+    let x_at = |idx: usize| {
+        rows[idx]["positions"].as_array().unwrap().iter().find(|p| p["occurrence"] == "B:1").unwrap()["pose"]["origin"][0].as_f64().unwrap()
+    };
+    assert!((x_at(1) - x_at(0) - (40.0 * 0.25 + 2.5)).abs() < 1e-6, "got 0={}, 1={}", x_at(0), x_at(1));
+    assert!((x_at(2) - x_at(0) - (40.0 + 5.0)).abs() < 1e-6, "got 0={}, 2={}", x_at(0), x_at(2));
+    let plotted = run(&mut s, "motion.plot", json!({"study": "CurveFormula", "samples": 3}));
+    let vals = &plotted["joints"][0]["value"];
+    assert!((vals[0].as_f64().unwrap() - 0.0).abs() < 1e-6, "{plotted}");
+    assert!((vals[1].as_f64().unwrap() - 12.5).abs() < 1e-6, "{plotted}");
+    assert!((vals[2].as_f64().unwrap() - 45.0).abs() < 1e-6, "{plotted}");
+
+    // 3. Mid-interval curve evaluation error (e.g. divide by zero at t = 0.25, missed by endpoint/midpoint check)
+    // propagates cleanly across play, export, trace, plot, and export_animation instead of falling back silently.
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Singularity",
+            "steps": 4,
+            "keys": [{
+                "joint": "Rail",
+                "points": [[0, 0], [4, 20]],
+                "curves": ["10 mm / (t - 0.25)"]
+            }]
+        }),
+    );
+    assert!(s.execute("motion.play", &json!({"study": "Singularity", "step": 1})).is_err());
+    assert!(s.execute("motion.export", &json!({"study": "Singularity", "samples": 5})).is_err());
+    assert!(s.execute("motion.trace", &json!({"study": "Singularity", "occurrence": "B", "point": [20, 5, 5], "samples": 5})).is_err());
+    assert!(s.execute("motion.plot", &json!({"study": "Singularity", "samples": 5})).is_err());
+    let anim_dir = out_dir("curve_err");
+    let anim_gif = anim_dir.join("err.gif");
+    assert!(
+        super::animation::export_with(
+            &s,
+            &json!({"study": "Singularity", "path": anim_gif.to_string_lossy(), "samples": 5, "width": 16, "height": 16}),
+            Some(&cpu),
+        )
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&anim_dir);
 }

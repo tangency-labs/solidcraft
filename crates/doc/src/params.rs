@@ -1388,6 +1388,24 @@ impl Document {
                 out.push(ParamUser::Joint { joint, name: jname, input });
             }
         }
+        if name != "step" && name != "t" {
+            for study in &self.assembly.studies {
+                for key in &study.keys {
+                    for e in key.curves.iter().flatten() {
+                        if expr::references(e).iter().any(|r| r == name) {
+                            let jname = self
+                                .assembly
+                                .joints
+                                .iter()
+                                .find(|j| j.id == key.joint)
+                                .map(|j| j.name.clone())
+                                .unwrap_or_else(|| key.joint.to_string());
+                            out.push(ParamUser::Joint { joint: key.joint, name: jname, input: format!("motion study {} curve", study.name) });
+                        }
+                    }
+                }
+            }
+        }
         for c in &self.components {
             if c.metadata.bom_quantity().is_some_and(|e| expr::references(e).iter().any(|r| r == name)) {
                 out.push(ParamUser::Quantity { component: c.id, name: c.name.clone() });
@@ -1504,6 +1522,17 @@ impl Document {
                 )));
             }
         }
+        // Outside a motion study curve's own `step`/`t` locals, renaming a referenced parameter to
+        // `step` or `t` would make those curves read the local variable instead.
+        if (new == "step" || new == "t")
+            && old != "step"
+            && old != "t"
+            && self.assembly.study_curve_exprs().iter().any(|e| expr::references(e).iter().any(|r| r == old))
+        {
+            return Err(DocError::Invalid(format!(
+                "`{old}` can't be renamed to `{new}`: motion study curve formulas reserve `{new}` for local step/progress"
+            )));
+        }
         // Check before mutating any parameter, expression or feature.
         for f in &self.features {
             if let Some(source) = f.kind.thread_size()
@@ -1607,6 +1636,15 @@ impl Document {
             if r != *e {
                 *e = r;
                 n += 1;
+            }
+        }
+        if old != "step" && old != "t" {
+            for e in self.assembly.study_curve_exprs_mut() {
+                let r = rename(e, old, new);
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
             }
         }
         for c in &mut self.components {

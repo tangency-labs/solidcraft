@@ -7,6 +7,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
+use solidcraft_doc::motion::StudyEasing;
 use solidcraft_geom::Vec3Geom as _;
 
 use super::check::{located, whole};
@@ -539,8 +540,47 @@ fn study_steps<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error>
         .ok_or_else(|| D::Error::custom(whole("`steps` must be 1…100000")))
 }
 
+/// Parse `easings` and `curves` segment arrays on one study key, shared with `cmd/motion.rs`.
+pub(crate) fn parse_study_segments(key: &Value, seg_count: usize) -> Result<(Vec<StudyEasing>, Vec<Option<String>>), String> {
+    let easings = match key.get("easings") {
+        None => Vec::new(),
+        Some(v) => {
+            let list = v.as_array().ok_or("`easings` must be a list of segment easings")?;
+            if list.len() > seg_count {
+                return Err(format!("`easings` has more entries ({}) than segments ({seg_count})", list.len()));
+            }
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                let easing = serde_json::from_value::<StudyEasing>(item.clone())
+                    .map_err(|_| "each easing must be `linear`, `ease_in`, `ease_out`, `ease_in_out`, or `step`".to_string())?;
+                out.push(easing);
+            }
+            out
+        }
+    };
+    let curves = match key.get("curves") {
+        None => Vec::new(),
+        Some(v) => {
+            let list = v.as_array().ok_or("`curves` must be a list of segment formula expressions")?;
+            if list.len() > seg_count {
+                return Err(format!("`curves` has more entries ({}) than segments ({seg_count})", list.len()));
+            }
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                match item {
+                    Value::Null => out.push(None),
+                    Value::String(s) => out.push(Some(s.clone())),
+                    _ => return Err("each segment curve must be a formula string or null".into()),
+                }
+            }
+            out
+        }
+    };
+    Ok((easings, curves))
+}
+
 /// Why the handler refuses `key`'s shape before looking at the design: its joint, value index,
-/// points and values, with the handler's messages.
+/// points and values, and optional segment easings/curves, with the handler's messages.
 fn study_key_problem(key: &Value) -> Option<String> {
     if !matches!(key.get("joint"), Some(Value::Number(_) | Value::String(_))) {
         return Some("`joint` must be an id or a name".into());
@@ -580,7 +620,7 @@ fn study_key_problem(key: &Value) -> Option<String> {
             return Some("each entry in `expressions` must be a string or null".into());
         }
     }
-    None
+    parse_study_segments(key, points.len().saturating_sub(1)).err()
 }
 
 /// `keys`: a list of at most 1000 keys, each checked as [`study_key_problem`] says. Given, `null`
@@ -632,9 +672,28 @@ fn study_keys_schema(_: &mut SchemaGenerator) -> Schema {
                     "minItems": 1,
                     "maxItems": MAX_KEY_POINTS,
                     "items": {"type": ["string", "null"]}
+                },
+                "easings": {
+                    "description": "Per-segment easing curves parallel to consecutive point intervals: `linear` (default), `ease_in`, `ease_out`, `ease_in_out`, or `step`.",
+                    "type": "array",
+                    "maxItems": MAX_KEY_POINTS,
+                    "items": {"enum": ["linear", "ease_in", "ease_out", "ease_in_out", "step"]}
+                },
+                "curves": {
+                    "description": "Per-segment formula expressions evaluated with local `step` and normalized `t` (`0..=1`) plus design parameters, or null to use the segment's easing.",
+                    "type": "array",
+                    "maxItems": MAX_KEY_POINTS,
+                    "items": {"anyOf": [{"type": "null"}, {"type": "string"}]}
                 }
             }
         }
+    })
+}
+
+fn study_easings_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array",
+        "items": {"enum": ["linear", "ease_in", "ease_out", "ease_in_out", "step"]}
     })
 }
 
@@ -696,6 +755,15 @@ pub struct MotionStudyKeyInfo {
     /// Left out when no point of this key follows an expression.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expressions: Vec<Option<String>>,
+    /// Per-segment easing (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `step`). Left out when
+    /// every segment is `linear`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(schema_with = "study_easings_schema")]
+    pub easings: Vec<StudyEasing>,
+    /// Per-segment `step`/`t` formula expressions (`null` where easing is used). Left out when no
+    /// segment uses a curve formula.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curves: Vec<Option<String>>,
 }
 
 /// What `motion.delete` returns.
