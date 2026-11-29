@@ -2659,6 +2659,106 @@ fn a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut() {
     }
 }
 
+/// SolidCraft's cone of #22814, as `solid.cone` and `solid.fillet` build it (the operands its
+/// boolean was handed, `data/issue_22814_*.smb`): the frustum of
+/// [`a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut`], its top rim rounded r 0.05,
+/// less the r 0.06 notch from z = 999.5 to the top, centred on the r 0.5 circle at the angle
+/// (0.06 + d) / 0.5 from the seam (the half plane y = 0, x > 0), for d = 2e-5 (the issue's
+/// script), turned about +z to d = 1e-5, 0 and -1e-5. The notch's wall dips across the round's
+/// seam by up to 1.2e-4 between where it meets the seam at the round's foot and higher up the
+/// round. Its curve runs within tolerance of the seam from the foot and is kept on the seam
+/// there; that run ends where the curve leaves the seam, 3.5e-5 from it, and the boolean puts
+/// the run's end vertex on the seam. The step after the merge's cleanup that moves a vertex onto
+/// the corner its faces define then moved that vertex 3.5e-5 off the seam, onto the wall's
+/// corner with the round, and the round's seam test refused the result (test 36, "Face Near
+/// missing Seam"). Each turn is one valid solid of 7 faces, 16 edges and 11 vertices (15 edges
+/// and 10 vertices at d = -1e-5).
+/// V = the rounded frustum less the notch: the frustum up to where the round meets the cone and
+/// the round's torus above it, by Pappus in closed form, less the integral over z of the area
+/// the notch's disc shares with the profile's circle there (two circles' lens, in closed form),
+/// by Simpson's rule (over z on the cone and over the round's angle on the torus, where z would
+/// have a square-root end). Turning the notch about the axis leaves V as it is.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_round_notch_beside_a_rounded_cone_rims_seam_is_cut() {
+    all_fixes();
+    let read = |smb: &[u8]| Body::from_smb(smb.to_vec(), false).unwrap();
+    let (r_base, r_top, height, round, r) = (3.0, 0.5, 1000.0_f64, 0.05, 0.06);
+    // the cone's slope, the round's centre circle (radius `rc` at height `zc`) and where it
+    // meets the cone (height `zt`): the centre lies `round` from the top and from the cone
+    let slope = (r_base - r_top) / height;
+    let norm = det::hypot(1.0, slope);
+    let zc = height - round;
+    let rc = r_top + slope * round - round * norm;
+    let zt = zc + round * slope / norm;
+    let cone_at = |z: f64| r_top + slope * (height - z);
+    let (a, b) = (r_base, cone_at(zt));
+    let frustum = PI * zt / 3.0 * (a * a + a * b + b * b);
+    // the integral over t = z - zc of π (rc + sqrt(round² - t²))²
+    let torus = |t: f64| {
+        let root = (round * round - t * t).max(0.0).sqrt();
+        (rc * rc + round * round) * t - t * t * t / 3.0
+            + rc * (t * root + round * round * det::asin(t / round))
+    };
+    let rounded = frustum + PI * (torus(round) - torus(zt - zc));
+    let c = [0.496_401_923_285_664_5, 0.059_875_959_769_286_58];
+    let d = det::hypot(c[0], c[1]);
+    let lens = |big: f64| {
+        let a = big * big * det::acos((d * d + big * big - r * r) / (2.0 * d * big));
+        let b = r * r * det::acos((d * d + r * r - big * big) / (2.0 * d * r));
+        let k = (-d + big + r) * (d + big - r) * (d - big + r) * (d + big + r);
+        a + b - 0.5 * k.sqrt()
+    };
+    let simpson = |f: &dyn Fn(f64) -> f64, lo: f64, hi: f64| {
+        let n = 2000;
+        let h = (hi - lo) / f64::from(n);
+        (0..=n)
+            .map(|i| {
+                let w = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                w * f(lo + f64::from(i) * h)
+            })
+            .sum::<f64>()
+            * h
+            / 3.0
+    };
+    let on_cone = simpson(&|z| lens(cone_at(z)), height - 0.5, zt);
+    let on_round = simpson(
+        &|th| lens(rc + round * det::cos(th)) * round * det::cos(th),
+        det::asin((zt - zc) / round),
+        PI / 2.0,
+    );
+    let want = rounded - on_cone - on_round;
+    let cone = include_bytes!("data/issue_22814_rounded_cone.smb");
+    for (d, counts) in [
+        (2e-5, [7, 16, 11]),
+        (1e-5, [7, 16, 11]),
+        (0.0, [7, 16, 11]),
+        (-1e-5_f64, [7, 15, 10]),
+    ] {
+        let notch = read(include_bytes!("data/issue_22814_notch.smb"));
+        // the turn about +z that takes the notch's centre from d = 2e-5 to d (`p' = p·A`)
+        let (s, co) = det::sin_cos((d - 2e-5) / r_top);
+        notch
+            .transform(&[
+                [co, s, 0.0, 0.0],
+                [-s, co, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        let cut = boolean(read(cone), notch, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        one_valid_solid_of_volume(&cut, counts, want, 1e-9);
+    }
+}
+
 /// The half roll less the r 6 ball about (0, 50 + δ, 20), its poles δ off the roll's outside:
 /// 1e-6 inside it and 1e-6 outside, within the tolerance the trace refines with, in the four
 /// frames of the walls' cylinders that failed above. The line where the ball crosses the wall
