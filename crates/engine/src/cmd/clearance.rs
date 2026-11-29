@@ -33,18 +33,20 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
     .params(
     "bodies?: [names] (default: every solid body, in world placement, but those in `against`; mesh bodies are not measured); against?: [names] (only pairs with one body in `bodies` and the other here); \
      min_volume?: mm³ (default 0.01: smaller overlaps count as contact); clearance?: mm (default 0: report pairs closer than this); \
-     nearest?: n (each body of `bodies` gets its n nearest others); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \
+     nearest?: n (each body of `bodies` gets its n nearest others); pairs?: [[body_a, body_b], …] (exactly these pairs, no `bodies` × `against` product: not with `bodies` or `against`; a body paired with itself is refused, a pair listed twice or in both orders is checked once); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \
      \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null; envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope is never paired with a body inside it); tolerance?: mm (default 1e-6: a gap \
      below it is contact, 0) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
      a contact's shared volume below min_volume, exact?: false when measured on the meshes}], nearest by body (the same for pairs that overlap: 0); \
      nearest: {body: [{body, distance_mm}]} (omits pairs in unchecked); unchecked: [{a, b, reason, distance_mm?, exact?}] (pairs whose overlap could not be worked out, with non-boolean minimum distance when computable and exact: false when measured on the meshes; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; the result's `bodies` counts the solid bodies only); unchecked_count (length of `unchecked`; non-zero means the check is incomplete); pairs_checked; \
-     pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); ms. Distances are measured on the exact faces and edges, the meshes only rule pairs out",
+     pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); pairs_tested (the pairs measured or taken from an earlier call, as pairs_checked); ms and elapsed_ms (how long it took). Distances are measured on the exact faces and edges, the meshes only rule pairs out",
 )];
 
 /// Most bodies one call takes.
 const MAX_BODIES: usize = 20_000;
 /// Most pairs whose grown boxes meet that one call measures.
 const MAX_PAIRS: usize = 200_000;
+/// Most pairs `pairs` lists.
+const MAX_PAIR_LIST: usize = crate::schema::clearance::MAX_PAIR_LIST;
 /// Maximum concurrent workers during `inspect.clearance` mesh preparation and pair checks.
 /// Caps simultaneous kernel boolean workspaces so high-core machines do not spike commit memory.
 const MAX_CLEARANCE_THREADS: usize = 8;
@@ -168,7 +170,7 @@ struct PairResult {
     unchecked: Option<String>,
 }
 
-fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.clearance";
     let started = web_time::Instant::now();
     let param = |k: &str, default: f64, max: f64| -> Result<f64> {
@@ -192,6 +194,12 @@ fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(cmd, "`skip_within` must be \"occurrence\", \"component\" or null")),
         },
     };
+
+    // `pairs` lists exactly the pairs to check, so it cannot also say which bodies make them.
+    let pairs_given = !p.get("pairs").is_none_or(Value::is_null);
+    if pairs_given && ["bodies", "against"].into_iter().any(|k| !p.get(k).is_none_or(Value::is_null)) {
+        return Err(bad(cmd, "`pairs` lists exactly the pairs to check: it cannot be combined with `bodies` or `against`"));
+    }
 
     let use_envelopes = super::envelopes::use_envelopes(p, cmd)?;
     let st = s.world_state()?;
@@ -221,9 +229,56 @@ fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(out)
     };
     let against = if p.get("against").is_none_or(Value::is_null) { None } else { Some(named("against")?) };
+    // With `pairs`: the pairs as body indices, each unordered pair once; a mesh body in one is
+    // left out of it and listed as unchecked.
+    let mut pair_meshes: Vec<String> = Vec::new();
+    let pair_set: Option<HashSet<(usize, usize)>> = if pairs_given {
+        let list = match p.get("pairs") {
+            Some(Value::Array(list)) if list.len() <= MAX_PAIR_LIST => list,
+            Some(Value::Array(_)) => return Err(bad(cmd, format!("`pairs` must list at most {MAX_PAIR_LIST} pairs"))),
+            _ => return Err(bad(cmd, "`pairs` must be a list of [body_a, body_b] pairs of body names")),
+        };
+        let mut set = HashSet::new();
+        for (k, entry) in list.iter().enumerate() {
+            let Some([Value::String(a), Value::String(b)]) = entry.as_array().map(Vec::as_slice) else {
+                return Err(bad(cmd, format!("`pairs` entry {} must be [body_a, body_b]: two body names", k + 1)));
+            };
+            if a == b {
+                return Err(bad(cmd, format!("`pairs` entry {} pairs `{a}` with itself: a body is not checked against itself", k + 1)));
+            }
+            let mut index: Vec<usize> = Vec::with_capacity(2);
+            for n in [a, b] {
+                let n = if use_envelopes { envelopes.standing_in(n) } else { n.as_str() };
+                match solid_by_name.get(n) {
+                    Some(&i) => index.push(i),
+                    None if mesh_names.contains(n) => {
+                        if !pair_meshes.iter().any(|m| m == n) {
+                            pair_meshes.push(n.to_string());
+                        }
+                    }
+                    None => return Err(bad(cmd, format!("no solid body `{n}`"))),
+                }
+            }
+            if let (Some(&i), Some(&j)) = (index.first(), index.get(1)) {
+                if i == j {
+                    return Err(bad(cmd, format!("`pairs` entry {} pairs `{a}` with itself: a body is not checked against itself", k + 1)));
+                }
+                set.insert((i.min(j), i.max(j)));
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
     // Without `bodies`: every body (every body not in `against`, when it is given), the
-    // envelopes left out, or with `envelopes` standing in for the bodies inside them.
-    let subjects = if p.get("bodies").is_none_or(Value::is_null) {
+    // envelopes left out, or with `envelopes` standing in for the bodies inside them. With
+    // `pairs`: the bodies in the pairs.
+    let subjects: Vec<usize> = if let Some(set) = &pair_set {
+        let mut all: Vec<usize> = set.iter().flat_map(|&(i, j)| [i, j]).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    } else if p.get("bodies").is_none_or(Value::is_null) {
         (0..solid.len())
             .filter(|i| against.as_ref().is_none_or(|a| !a.contains(i)))
             .filter(|&i| solid.get(i).is_some_and(|b| envelopes.by_default(&b.name, use_envelopes)))
@@ -256,6 +311,11 @@ fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
     let allowed = |i: usize, j: usize| -> bool {
         if i == j {
+            return false;
+        }
+        if let Some(set) = &pair_set
+            && !set.contains(&(i.min(j), i.max(j)))
+        {
             return false;
         }
         let paired = match &against {
@@ -364,11 +424,39 @@ fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     // Pairs whose boxes, grown by half the clearance each, meet.
     let half = solidcore_record::Vec3::new(1.0, 1.0, 1.0) * (gap / 2.0);
     let grown: Vec<Aabb3> = boxes.iter().map(|b| if b.is_empty() { *b } else { Aabb3 { min: b.min - half, max: b.max + half } }).collect();
-    let (close, truncated) = super::joints::overlapping_pairs(&grown, MAX_PAIRS);
+    // With `pairs` the listed pairs are tested directly: sweeping every used body against the
+    // others first would fill the cap with pairs nobody listed.
     let has_mesh = |i: usize| placed_meshes.get(i).is_some_and(Option::is_some);
+    let (close, truncated) = match &pair_set {
+        Some(set) => {
+            let mut listed: Vec<(usize, usize)> = set
+                .iter()
+                .copied()
+                .filter(|&(i, j)| match (grown.get(i), grown.get(j)) {
+                    (Some(a), Some(b)) => {
+                        !a.is_empty()
+                            && !b.is_empty()
+                            && solidcraft_geom::mesh_distance::box_gap(a, b) <= 0.0
+                            && allowed(i, j)
+                            && has_mesh(i)
+                            && has_mesh(j)
+                    }
+                    _ => false,
+                })
+                .collect();
+            listed.sort_unstable();
+            let skipped = listed.len().saturating_sub(MAX_PAIRS);
+            listed.truncate(MAX_PAIRS);
+            (listed, skipped)
+        }
+        None => super::joints::overlapping_pairs(&grown, MAX_PAIRS),
+    };
     let close: Vec<(usize, usize)> = close.into_iter().filter(|&(i, j)| allowed(i, j) && has_mesh(i) && has_mesh(j)).collect();
     let is_envelope: Vec<bool> = if envelopes.is_empty() { Vec::new() } else { solid.iter().map(|b| envelopes.is_envelope(&b.name)).collect() };
-    let total = count_allowed_pairs(n, &in_subjects, &in_against, against.is_some(), &path_by_body, &is_envelope, skip);
+    let total = match &pair_set {
+        Some(set) => set.iter().filter(|&&(i, j)| allowed(i, j)).count(),
+        None => count_allowed_pairs(n, &in_subjects, &in_against, against.is_some(), &path_by_body, &is_envelope, skip),
+    };
 
     // Pairs measured before come from the cache; the rest are measured in memory-bounded chunks.
     let settings = [gap.to_bits(), min_volume.to_bits(), tolerance.to_bits()];
@@ -552,9 +640,10 @@ fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     for k in ["bodies", "against"] {
         asked.extend(string_list(cmd, p, k)?);
     }
+    asked.extend(pair_meshes);
     let mut unchecked: Vec<Unchecked> = mesh_bodies
         .iter()
-        .filter(|b| p.get("bodies").is_none_or(Value::is_null) || asked.contains(&b.name))
+        .filter(|b| (pair_set.is_none() && p.get("bodies").is_none_or(Value::is_null)) || asked.contains(&b.name))
         .map(|b| Unchecked { a: b.name.clone(), b: None, reason: super::interference::MESH_NOT_CHECKED.to_string(), distance_mm: None, exact: None })
         .collect();
     let names: Vec<&str> = solid.iter().map(|b| b.name.as_str()).collect();
@@ -643,6 +732,7 @@ fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let unchecked_count = unchecked.len();
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
     let reply = ClearanceReply {
         overlaps: summary.overlaps,
         near: summary.near,
@@ -652,9 +742,12 @@ fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         bodies: subjects.len(),
         pairs_checked: close.len(),
         pairs_reused: reused,
-        pairs_pruned: total.saturating_sub(close.len()),
+        // Pairs left out for want of room are `truncated`, not pruned.
+        pairs_pruned: total.saturating_sub(close.len() + if pair_set.is_some() { truncated } else { 0 }),
+        pairs_tested: close.len(),
         truncated: truncated > 0,
-        ms: started.elapsed().as_secs_f64() * 1000.0,
+        ms,
+        elapsed_ms: ms,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))

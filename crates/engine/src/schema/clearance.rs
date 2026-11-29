@@ -16,6 +16,8 @@ use crate::params;
 pub const MAX_NEAREST: usize = 1000;
 /// Largest clearance (mm).
 pub const MAX_CLEARANCE: f64 = 1e6;
+/// Most pairs `pairs` lists.
+pub const MAX_PAIR_LIST: usize = 100_000;
 
 /// What `envelopes` says when it is neither true nor false, here and in `inspect.interference`.
 pub(crate) const ENVELOPES_MESSAGE: &str = "`envelopes` must be true (check each component envelope instead of the bodies inside it) or false";
@@ -58,6 +60,11 @@ pub struct ClearanceParams {
     #[serde(default, deserialize_with = "nearest")]
     #[schemars(schema_with = "nearest_schema")]
     pub nearest: Option<f64>,
+    /// Exactly these pairs of bodies, each `[body_a, body_b]`, instead of every `bodies` ×
+    /// `against` pair: not together with `bodies` or `against`. A body paired with itself is
+    /// refused; a pair listed twice, or in both orders, is checked once.
+    #[serde(default)]
+    pub pairs: Option<PairList>,
     #[serde(default)]
     pub skip_within: Option<SkipWithin>,
     /// Component envelopes (`solid.bounding_solid` with `component`) are left out unless named
@@ -65,6 +72,46 @@ pub struct ClearanceParams {
     /// named inside one means it. An envelope is never paired with a body inside it.
     #[serde(default, deserialize_with = "envelopes_key")]
     pub envelopes: Option<bool>,
+}
+
+/// `pairs`: a list of `[body_a, body_b]`, each two body names, at most [`MAX_PAIR_LIST`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PairList(pub Vec<[String; 2]>);
+
+impl<'de> Deserialize<'de> for PairList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let fail = || D::Error::custom("must be a list of [body_a, body_b] pairs of body names");
+        match Value::deserialize(d)? {
+            Value::Array(a) if a.len() > MAX_PAIR_LIST => Err(D::Error::custom(format!("must have at most {MAX_PAIR_LIST} items"))),
+            Value::Array(a) => a
+                .into_iter()
+                .map(|v| match v {
+                    Value::Array(two) => match <[Value; 2]>::try_from(two) {
+                        Ok([Value::String(x), Value::String(y)]) => Some([x, y]),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(PairList)
+                .ok_or_else(fail),
+            _ => Err(fail()),
+        }
+    }
+}
+
+impl JsonSchema for PairList {
+    fn schema_name() -> Cow<'static, str> {
+        "PairList".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Pairs of bodies: a list of [body_a, body_b].",
+            "type": "array",
+            "items": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2},
+            "maxItems": MAX_PAIR_LIST
+        })
+    }
 }
 
 /// A number from 0 to `max`, read as the handler reads it (`params::num`: finite, under 1e9 in
@@ -150,10 +197,14 @@ pub struct Clearance {
     pub pairs_reused: usize,
     /// Pairs ruled out by their boxes.
     pub pairs_pruned: usize,
+    /// The pairs tested: measured now or taken from an earlier call, as `pairs_checked`.
+    pub pairs_tested: usize,
     /// Whether there were more pairs than one call measures.
     pub truncated: bool,
     /// How long it took (ms).
     pub ms: f64,
+    /// How long it took (ms): the same as `ms`.
+    pub elapsed_ms: f64,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

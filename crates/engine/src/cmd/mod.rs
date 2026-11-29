@@ -337,6 +337,7 @@ mod surface_boundary;
 mod surface_match;
 mod surface_morph;
 mod surface_offset_curve;
+mod sweep_clearance;
 mod tab_layouts;
 mod tab_views;
 mod view_dxf;
@@ -706,6 +707,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(clearance::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
+    v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());

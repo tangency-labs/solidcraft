@@ -13,7 +13,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ClearanceParams>(),
-        &["against", "bodies", "clearance", "envelopes", "min_volume", "nearest", "skip_within", "tolerance"],
+        &["against", "bodies", "clearance", "envelopes", "min_volume", "nearest", "pairs", "skip_within", "tolerance"],
     );
 }
 
@@ -87,8 +87,10 @@ fn unchecked_distance_and_exact_conform_to_output_schema() {
         pairs_checked: 2,
         pairs_reused: 0,
         pairs_pruned: 0,
+        pairs_tested: 0,
         truncated: false,
         ms: 1.0,
+        elapsed_ms: 1.0,
         param_warnings: Vec::new(),
     };
     let v = serde_json::to_value(&reply).unwrap();
