@@ -782,7 +782,14 @@ impl<'de> Visitor<'de> for FeatureItemSeed<'_> {
 }
 
 fn validate_profile_slice(s: &str) -> Result<()> {
-    if !s.contains("whole_boundaries") && !s.contains("offset_boundaries") && !s.contains("\\u") {
+    if !s.contains("whole_boundaries")
+        && !s.contains("offset_boundaries")
+        && !s.contains("text_regions")
+        && !s.contains("linked_faces")
+        && !s.contains("sided_curves")
+        && !s.contains("sides")
+        && !s.contains("\\u")
+    {
         return Ok(());
     }
     validate_profile_selection_str(s)
@@ -2187,6 +2194,14 @@ impl<'de> Visitor<'de> for WireItemSeed<'_, 'de> {
                 "fit" => {
                     fit = Some(map.next_value_seed(Point3ArraySeed { depth: 6, error: self.error })?);
                 }
+                "ink_width" => {
+                    let raw = map.next_value::<&'de RawValue>()?;
+                    if !serde_json::from_str::<f64>(raw.get()).is_ok_and(f64::is_finite)
+                        && let Err(err) = check_numbers_str(raw.get(), "design", 6)
+                    {
+                        return Err(fail(self.error, err));
+                    }
+                }
                 _ => {
                     map.next_value_seed(NumberDepthSeed { noun: "design", depth: 6, error: self.error })?;
                 }
@@ -2593,9 +2608,9 @@ impl<'de> DeserializeSeed<'de> for OptStrSeed {
     }
 }
 
-/// Stream-validate a `profiles` selection (`whole_boundaries` or `offset_boundaries`) directly
-/// without allocating a `serde_json::Value` tree, preserving the full [`crate::profile_refs::MAX_WHOLE_CURVES`]
-/// contract.
+/// Stream-validate a `profiles` selection (`whole_boundaries`, `offset_boundaries`,
+/// `text_regions`, `linked_faces`, `sided_curves`, or `curves` with `sides`) directly without
+/// allocating a `serde_json::Value` tree, matching [`crate::format_offsets::validate_profile_selection`].
 fn validate_profile_selection_str(s: &str) -> Result<()> {
     struct OuterVisitor<'a>(&'a mut Option<DocError>);
     impl<'de> Visitor<'de> for OuterVisitor<'_> {
@@ -2632,12 +2647,18 @@ fn validate_profile_selection_str(s: &str) -> Result<()> {
             let mut kind: Option<String> = None;
             let mut profiles: Option<&'de RawValue> = None;
             let mut associations: Option<&'de RawValue> = None;
+            let mut links: Option<&'de RawValue> = None;
+            let mut loops: Option<&'de RawValue> = None;
+            let mut sides: Option<&'de RawValue> = None;
             let mut other_key = false;
             while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
                 match key.0.as_ref() {
                     "type" => kind = map.next_value_seed(OptStrSeed)?,
                     "profiles" => profiles = Some(map.next_value::<&'de RawValue>()?),
                     "associations" => associations = Some(map.next_value::<&'de RawValue>()?),
+                    "links" => links = Some(map.next_value::<&'de RawValue>()?),
+                    "loops" => loops = Some(map.next_value::<&'de RawValue>()?),
+                    "sides" => sides = Some(map.next_value::<&'de RawValue>()?),
                     _ => {
                         other_key = true;
                         map.next_value::<IgnoredAny>()?;
@@ -2646,7 +2667,7 @@ fn validate_profile_selection_str(s: &str) -> Result<()> {
             }
             match kind.as_deref() {
                 Some("whole_boundaries") => {
-                    if other_key || associations.is_some() {
+                    if other_key || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
                         return Err(fail(self.0, invalid_offset_ref()));
                     }
                     let Some(raw) = profiles else {
@@ -2656,8 +2677,40 @@ fn validate_profile_selection_str(s: &str) -> Result<()> {
                         return Err(fail(self.0, err));
                     }
                 }
+                Some("text_regions" | "linked_faces") => {
+                    if other_key || profiles.is_some() || associations.is_some() || loops.is_some() || sides.is_some() {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    }
+                    let Some(raw) = links else {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    };
+                    if let Err(err) = validate_link_ids_str(raw.get()) {
+                        return Err(fail(self.0, err));
+                    }
+                }
+                Some("sided_curves") => {
+                    if other_key || profiles.is_some() || associations.is_some() || links.is_some() || sides.is_some() {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    }
+                    let Some(raw) = loops else {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    };
+                    if let Err(err) = validate_sided_loops_str(raw.get()) {
+                        return Err(fail(self.0, err));
+                    }
+                }
+                Some("curves") => {
+                    if let Some(sides_raw) = sides {
+                        let Some(loops_raw) = loops else {
+                            return Err(fail(self.0, invalid_offset_ref()));
+                        };
+                        if let Err(err) = validate_curve_sides_str(loops_raw.get(), sides_raw.get()) {
+                            return Err(fail(self.0, err));
+                        }
+                    }
+                }
                 Some("offset_boundaries") => {
-                    if other_key || profiles.is_some() {
+                    if other_key || profiles.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
                         return Err(fail(self.0, invalid_offset_ref()));
                     }
                     let Some(raw) = associations else {
@@ -2679,6 +2732,170 @@ fn validate_profile_selection_str(s: &str) -> Result<()> {
         return Err(err);
     }
     res.map_err(|_| invalid_offset_ref())
+}
+
+fn validate_link_ids_str(s: &str) -> Result<()> {
+    validate_offset_associations_str(s)
+}
+
+fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
+    struct EntrySeed;
+    impl<'de> DeserializeSeed<'de> for EntrySeed {
+        type Value = String;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<String, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = String;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("sided curve entry")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<String, A::Error> {
+                    let mut curve: Option<String> = None;
+                    let mut side_ok = false;
+                    while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                        match key.0.as_ref() {
+                            "curve" => curve = Some(map.next_value_seed(BoundedIdSeed)?),
+                            "side" => {
+                                let side = map.next_value::<BorrowedKey<'de>>()?;
+                                if !matches!(side.0.as_ref(), "inside" | "outside" | "left" | "right") {
+                                    return Err(de::Error::custom("invalid curve side"));
+                                }
+                                side_ok = true;
+                            }
+                            _ => return Err(de::Error::custom("unexpected sided curve key")),
+                        }
+                    }
+                    let Some(curve) = curve.filter(|_| side_ok) else {
+                        return Err(de::Error::custom("missing curve or side"));
+                    };
+                    Ok(curve)
+                }
+            }
+            d.deserialize_map(V)
+        }
+    }
+    struct LoopVisitor;
+    impl<'de> Visitor<'de> for LoopVisitor {
+        type Value = BTreeSet<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("sided curve loop")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<BTreeSet<String>, A::Error> {
+            let mut seen = BTreeSet::new();
+            while let Some(curve) = seq.next_element_seed(EntrySeed)? {
+                if seen.len() >= 512 || !seen.insert(curve) {
+                    return Err(de::Error::custom("too many or duplicate sided curves"));
+                }
+            }
+            if seen.is_empty() {
+                return Err(de::Error::custom("empty sided curve loop"));
+            }
+            Ok(seen)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(s);
+    de.deserialize_seq(LoopVisitor).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())
+}
+
+fn validate_sided_loops_str(s: &str) -> Result<()> {
+    struct LoopsVisitor;
+    impl<'de> Visitor<'de> for LoopsVisitor {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("sided_curves loops array")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            let mut count = 0usize;
+            while let Some(raw) = seq.next_element::<&'de RawValue>()? {
+                count += 1;
+                if count > 128 {
+                    return Err(de::Error::custom("too many sided loops"));
+                }
+                parse_sided_loop_curves(raw.get()).map_err(|_| de::Error::custom("invalid sided loop"))?;
+            }
+            if count == 0 {
+                return Err(de::Error::custom("empty sided loops"));
+            }
+            Ok(())
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(s);
+    de.deserialize_seq(LoopsVisitor).and_then(|()| de.end()).map_err(|_| invalid_offset_ref())
+}
+
+fn validate_curve_sides_str(loops_s: &str, sides_s: &str) -> Result<()> {
+    fn parse_raw_list(s: &str, max: usize) -> Result<Vec<&RawValue>> {
+        struct RawListVisitor(usize);
+        impl<'de> Visitor<'de> for RawListVisitor {
+            type Value = Vec<&'de RawValue>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bounded JSON array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<&'de RawValue>, A::Error> {
+                let mut out = Vec::new();
+                while let Some(raw) = seq.next_element::<&'de RawValue>()? {
+                    if out.len() >= self.0 {
+                        return Err(de::Error::custom("too many entries"));
+                    }
+                    out.push(raw);
+                }
+                Ok(out)
+            }
+        }
+        let mut de = serde_json::Deserializer::from_str(s);
+        de.deserialize_seq(RawListVisitor(max)).and_then(|v| de.end().map(|()| v)).map_err(|_| invalid_offset_ref())
+    }
+    fn is_empty_array(s: &str) -> bool {
+        struct EmptyVisitor;
+        impl<'de> Visitor<'de> for EmptyVisitor {
+            type Value = bool;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("empty JSON array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<bool, A::Error> {
+                Ok(seq.next_element::<IgnoredAny>()?.is_none())
+            }
+        }
+        let mut de = serde_json::Deserializer::from_str(s);
+        matches!(de.deserialize_seq(EmptyVisitor), Ok(true) if de.end().is_ok())
+    }
+    fn check_curve_names_match(s: &str, named: &BTreeSet<String>) -> Result<()> {
+        struct NamesVisitor<'a>(&'a BTreeSet<String>);
+        impl<'de> Visitor<'de> for NamesVisitor<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("curve id array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+                let mut matched = BTreeSet::new();
+                while let Some(name) = seq.next_element::<BorrowedKey<'de>>()? {
+                    let Some(existing) = self.0.get(name.0.as_ref()) else {
+                        return Err(de::Error::custom("curve not in loop sides"));
+                    };
+                    matched.insert(existing.as_str());
+                }
+                if matched.len() != self.0.len() {
+                    return Err(de::Error::custom("missing curve from loop sides"));
+                }
+                Ok(())
+            }
+        }
+        let mut de = serde_json::Deserializer::from_str(s);
+        de.deserialize_seq(NamesVisitor(named)).and_then(|()| de.end()).map_err(|_| invalid_offset_ref())
+    }
+    let loops = parse_raw_list(loops_s, 128)?;
+    let sides = parse_raw_list(sides_s, 128)?;
+    if sides.len() != loops.len() {
+        return Err(invalid_offset_ref());
+    }
+    for (curves_raw, loop_sides_raw) in loops.iter().zip(&sides) {
+        if is_empty_array(loop_sides_raw.get()) {
+            continue;
+        }
+        let named = parse_sided_loop_curves(loop_sides_raw.get())?;
+        check_curve_names_match(curves_raw.get(), &named)?;
+    }
+    Ok(())
 }
 
 fn parse_whole_loop(s: &str, total: &mut usize) -> Result<Vec<String>> {
@@ -3398,6 +3615,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         body_names: Vec<String>,
         #[serde(default)]
+        requested_body_names: Vec<String>,
+        #[serde(default)]
         param_names: Vec<String>,
         #[serde(default)]
         component: u64,
@@ -3407,6 +3626,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         edge_names: Vec<String>,
         #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default)]
+        plain_face_names: bool,
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
@@ -3437,11 +3658,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 name: w.name,
                 suppressed: w.suppressed,
                 body_names: w.body_names,
+                requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
+                plain_face_names: w.plain_face_names,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
@@ -3466,6 +3689,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         body_names: Vec<String>,
         #[serde(default)]
+        requested_body_names: Vec<String>,
+        #[serde(default)]
         param_names: Vec<String>,
         #[serde(default)]
         component: u64,
@@ -3475,6 +3700,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         edge_names: Vec<String>,
         #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default)]
+        plain_face_names: bool,
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
@@ -3511,11 +3738,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 name: w.name,
                 suppressed: w.suppressed,
                 body_names: w.body_names,
+                requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
+                plain_face_names: w.plain_face_names,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
@@ -3540,6 +3769,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         body_names: Vec<String>,
         #[serde(default)]
+        requested_body_names: Vec<String>,
+        #[serde(default)]
         param_names: Vec<String>,
         #[serde(default)]
         component: u64,
@@ -3549,6 +3780,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         edge_names: Vec<String>,
         #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default)]
+        plain_face_names: bool,
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
@@ -3579,11 +3812,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 name: w.name,
                 suppressed: w.suppressed,
                 body_names: w.body_names,
+                requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
+                plain_face_names: w.plain_face_names,
                 participants: w.participants,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,

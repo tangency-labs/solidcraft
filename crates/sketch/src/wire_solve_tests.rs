@@ -222,6 +222,7 @@ fn a_new_id_never_takes_a_3d_constraint_s_id() {
         kind: WireConstraintKind::AlongAxis { line: a, axis: Axis::Z },
         param: None,
         driven: false,
+        driven_param: None,
     });
     sk.validate_wire_constraints().unwrap();
     sk.clear_id_counters();
@@ -271,6 +272,7 @@ fn hostile_saved_constraints_are_refused() {
         kind: WireConstraintKind::Fix { p: WirePoint { wire: l.clone(), index: 7 }, at: v(0.0, 0.0, 0.0), exprs: None },
         param: None,
         driven: false,
+        driven_param: None,
     });
     assert!(sk.validate_wire_constraints().is_err());
     // As a design is opened, one naming a point its curve no longer has is dropped instead.
@@ -281,6 +283,7 @@ fn hostile_saved_constraints_are_refused() {
         kind: WireConstraintKind::Fix { p: WirePoint { wire: l.clone(), index: 0 }, at: v(f64::NAN, 0.0, 0.0), exprs: None },
         param: None,
         driven: false,
+        driven_param: None,
     });
     assert!(sk.validate_wire_constraints().is_err());
     sk.wire_constraints.clear();
@@ -290,6 +293,7 @@ fn hostile_saved_constraints_are_refused() {
             kind: WireConstraintKind::AlongAxis { line: l.clone(), axis: Axis::X },
             param: None,
             driven: false,
+            driven_param: None,
         });
     }
     assert!(sk.validate_wire_constraints().is_err(), "duplicate ids");
@@ -300,6 +304,7 @@ fn hostile_saved_constraints_are_refused() {
         kind: WireConstraintKind::AlongAxis { line: l.clone(), axis: Axis::X },
         param: None,
         driven: false,
+        driven_param: None,
     };
     sk.wire_constraints = (0..crate::MAX_CONSTRAINTS + 1).map(along).collect();
     sk.validate_wire_constraints().unwrap();
@@ -337,6 +342,24 @@ fn curves_drawn_one_at_a_time_join_the_ends_they_meet_once() {
     assert!(close(at(&sk, &q), at(&sk, &format!("{b}.end"))));
     // 4 classes of points free (12) and the world line (6); the axis takes 2.
     assert_eq!(rep.dof, 3 * 3 + 6 - 2 + 3 - 3);
+}
+
+#[test]
+fn explicitly_joined_ink_ends_do_not_add_redundant_automatic_joints() {
+    let mut sk = Sketch::new();
+    let corner = v(10.0, 1.0, 1.0);
+    let a = line(&mut sk, corner, v(0.0, 0.0, 0.0));
+    let b = line(&mut sk, corner, v(10.0, 10.0, 1.0));
+    let ink = line(&mut sk, corner, v(10.0, 1.0, 10.0));
+    sk.wires.last_mut().unwrap().ink_diameter = Some(1.0);
+    let ink_end = WirePoint { wire: ink.clone(), index: 0 };
+    assert!(sk.join_drawn_ends(&[ink]).unwrap().is_empty());
+    for wire in [&a, &b] {
+        let end = WirePoint { wire: wire.clone(), index: 0 };
+        sk.add_wire_constraint(WireConstraintKind::Coincident { a: end, b: ink_end.clone() }).unwrap();
+    }
+    assert!(sk.join_drawn_ends(&[a, b]).unwrap().is_empty());
+    assert_eq!(sk.wire_constraints.len(), 2);
 }
 
 #[test]
@@ -449,6 +472,7 @@ fn a_saved_constraint_cannot_take_another_entity_s_id() {
         kind: WireConstraintKind::AlongAxis { line: l.clone(), axis: Axis::X },
         param: None,
         driven: false,
+        driven_param: None,
     });
     assert!(sk.validate_wire_constraints().is_err());
     // A direction a hair off an axis is not along it.
@@ -1107,7 +1131,7 @@ fn model_plane_constraints_never_mix_component_planes_with_world_fixed_points() 
     let error = sk.add_wire_constraint(kind.clone()).unwrap_err().to_string();
     assert!(error.contains("fixed in the world"), "{error}");
     // A constraint read from an old design must also fail without moving its world point.
-    sk.wire_constraints.push(WireConstraint { id: "loaded".into(), kind, param: None, driven: false });
+    sk.wire_constraints.push(WireConstraint { id: "loaded".into(), kind, param: None, driven: false, driven_param: None });
     let report = sk.solve_wires(None);
     assert!(!report.ok && report.failing == ["loaded"], "{report:?}");
     assert_eq!(at(&sk, &q), v(3.0, 4.0, 20.0));
