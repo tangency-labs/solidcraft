@@ -102,8 +102,8 @@ const MAX_SPANS: usize = 512;
 /// about 1e-13 of rounding from the curves' crossings, so finer breaks resolve nothing. A
 /// corner's graded mesh ([`fit_weighted`]) stops above it.
 const BREAK_GAP: f64 = 1e-12;
-/// Where a corner's weighted terms are checked in each span ([`fit_weighted`]), as fractions of
-/// the span: the quarter points and the midpoint. The error of a cubic that meets its data at a span's ends is `f⁗ h⁴ t²(1 − t)² / 24`
+/// Where a fit is checked in each span, as fractions of the span: the quarter points and the
+/// midpoint. The error of a cubic that meets its data at a span's ends is `f⁗ h⁴ t²(1 − t)² / 24`
 /// (NURBS Book §9.2, Hermite remainder), largest at the midpoint; at the quarter points alone a
 /// check sees `t²(1 − t)²` at 9/16 of that peak.
 const SAMPLES: [f64; 3] = [0.25, 0.5, 0.75];
@@ -1111,7 +1111,7 @@ impl EndFit {
 
 /// The common cubic space of a direction and each target's control points in it: breaks at
 /// `base` (increasing, from 0 to 1) each split into equal parts, refined until every target is
-/// within its tolerance at the quarter points of every span. A G2 end gets one more knot in its end
+/// within its tolerance at [`SAMPLES`] of every span. A G2 end gets one more knot in its end
 /// span, room for its second derivative. `ders` counts the derivatives at each end; a target
 /// that gives fewer there (a cross-boundary field at a corner, which is fitted free, #23840) is
 /// matched with values inside the end span in their place.
@@ -1187,7 +1187,7 @@ fn fit_direction(
                 .collect::<Step<_>>()?;
             let ctrl = fit.interp.fit(&data)?;
             for k in 0..spans {
-                for q in [0.25, 0.75] {
+                for q in SAMPLES {
                     let t = br(k) + (br(k + 1) - br(k)) * q;
                     let off = space.eval(&ctrl, t, 0)?.distance((tg.value)(t)?);
                     if off > tg.tol && worst.as_ref().is_none_or(|(w, ..)| off / tg.tol > *w) {
