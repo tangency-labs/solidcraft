@@ -24,8 +24,8 @@
 //!   face the hole starts on, which must still start it just outside its widest rim: a hole whose
 //!   start face a later cut, press-pull or boss moved or covered reads as failed. So does a
 //!   through hole with anything of its body on its axis as far as it drills (a later join that
-//!   closed it), and a hole that a later pattern or mirror copies (the copies are not counted
-//!   yet). A later `solid.move` of the hole's body is followed, so the hole is
+//!   closed it), and a hole whose body a later pattern or mirror copies (not supported yet). A
+//!   later `solid.move` of the hole's body is followed, so the hole is
 //!   looked for where the move put it, and `start` and `direction` are in the frame of the model
 //!   as it is now (of the hole's own component, the same for every placement of it). A body
 //!   moved any other way reads as failed.
@@ -38,16 +38,21 @@
 //!   hole is one line.
 //! - A hole in sheet metal reads as failed, not supported yet: the sheet is rebuilt from its own
 //!   record with the hole in it, so no face is named after the hole.
-//! - `count` is the feature's; the extent is this hole's. One feature can drill through on one
-//!   hole and blind on another (a stepped part), so `6×` does not say the six share it.
+//! - `count` is the feature's holes, and with them the copies that later Patterns and Mirrors of
+//!   the feature made and that read as this hole does: each copy is read from the faces of its own
+//!   bore (named after the feature, with the copy's mark), once where copies land on one hole,
+//!   not at all where a copy found no material. A copy of another diameter, or through where this
+//!   is blind, or blind to another depth (below its own start face), is not counted: `unlike`
+//!   says how many. The extent is this hole's. One feature can drill through on one hole and
+//!   blind on another (a stepped part), so `6×` does not say the feature's own six share it.
 //! - The text: lengths through the shared length formatter ([`crate::display_units`]) and the
 //!   diameter sign dimensions use, as a dimension's are; a length that would round to 0 takes the
 //!   decimals that show its first significant digit. An angle in degrees with decimals of its own.
 //!   The words in the drawing's content language. Nothing is read from a view, and nothing is
 //!   saved.
 //!
-//! Holes made by other features, and the copies a pattern or a mirror makes of a hole, are not
-//! supported yet: a hole that is copied reads as failed, not supported yet.
+//! Holes made by other features, and the copies a pattern or a mirror makes of a hole's body, are
+//! not supported yet: a hole whose body is copied reads as failed, not supported yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -109,8 +114,14 @@ pub enum Resolution {
 /// A resolved hole callout: what the feature drills there, in millimetres and radians.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HoleCallout {
-    /// How many holes the feature drills.
+    /// How many holes the callout counts: the feature's own, and the copies later Patterns and
+    /// Mirrors of the feature make that read as this one does (same diameter, through or blind
+    /// to the same depth). A copy that lands on a counted hole, or on no material, is no hole.
     pub count: usize,
+    /// How many copies of the hole later Patterns and Mirrors made that read otherwise (another
+    /// diameter, through where this is blind, blind to another depth): they are not in `count`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unlike: usize,
     /// The drilled diameter (for a tapped hole, the tap drill).
     pub diameter: f64,
     /// The thread of a tapped hole by its standard designation (`M8`, `M8x1`, `1/4-20 UNC`,
@@ -138,6 +149,10 @@ pub struct HoleCallout {
     pub start_face: String,
     /// The drilling direction, into the material, in the frame of `start`.
     pub direction: [f64; 3],
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// How far a hole goes.
@@ -266,19 +281,34 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
     let (vals, _) = crate::eval::evaluation_values(doc);
     let before = model.state_before(f.id);
     let motion = |body: &str| later_motion(doc, model, &vals, f.id, body);
-    let copied = |body: &str| later_copy(doc, model, f.id, body);
-    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied)
+    let copied = |body: &str| later_body_copy(doc, model, f.id, body);
+    let copying = later_feature_copy(doc, model, f.id);
+    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, copying)
 }
 
-/// Whether a Pattern or Mirror after feature `id` copies its holes: one that replays the feature
-/// (also through a pattern or mirror it replays) or copies the body `body` they are in.
-fn later_copy(doc: &Document, model: &Model, id: u64, body: &str) -> bool {
-    let Some(i) = model.results.iter().position(|r| r.id == id) else { return false };
-    model.results.iter().skip(i + 1).filter(|r| !r.skipped && r.error.is_none()).any(|r| {
-        let Some(g) = doc.feature(r.id).filter(|g| !g.suppressed) else { return false };
-        let (FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. }) = &g.kind else { return false };
-        bodies.iter().any(|b| *b == body) || crate::eval::replayed_sources(doc, features).iter().any(|s| s.id == id)
+/// The Patterns and Mirrors after feature `id`, as their `features` and `bodies`.
+fn later_copiers<'a>(doc: &'a Document, model: &'a Model, id: u64) -> impl Iterator<Item = (&'a [crate::FeatureId], &'a [crate::BodyName])> {
+    let from = model.results.iter().position(|r| r.id == id).map_or(model.results.len(), |i| i + 1);
+    model.results.iter().skip(from).filter(|r| !r.skipped && r.error.is_none()).filter_map(|r| {
+        let g = doc.feature(r.id).filter(|g| !g.suppressed)?;
+        match &g.kind {
+            FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } => {
+                Some((features.as_slice(), bodies.as_slice()))
+            }
+            _ => None,
+        }
     })
+}
+
+/// Whether a Pattern or Mirror after feature `id` copies the body `body` its holes are in.
+fn later_body_copy(doc: &Document, model: &Model, id: u64, body: &str) -> bool {
+    later_copiers(doc, model, id).any(|(_, bodies)| bodies.iter().any(|b| *b == body))
+}
+
+/// Whether a Pattern or Mirror after feature `id` replays it (also through a pattern or mirror
+/// it replays): its copies are holes of their own, named after the feature.
+fn later_feature_copy(doc: &Document, model: &Model, id: u64) -> bool {
+    later_copiers(doc, model, id).any(|(features, _)| crate::eval::replayed_sources(doc, features).iter().any(|s| s.id == id))
 }
 
 /// The rigid motion the Move features after feature `id` give the body `body`, in order: what
@@ -345,6 +375,7 @@ fn measure(
     index: usize,
     motion: &dyn Fn(&str) -> Result<Mat>,
     copied: &dyn Fn(&str) -> bool,
+    copying: bool,
 ) -> Result<Resolution> {
     let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, to, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
@@ -462,7 +493,7 @@ fn measure(
         return Ok(Resolution::Failed { reason: "a later feature changed the hole: its diameter or depth no longer is the feature's".into() });
     }
     if copied(&made.body) {
-        return Ok(Resolution::Failed { reason: "not supported yet: the copies a pattern or mirror makes of a hole are not counted".into() });
+        return Ok(Resolution::Failed { reason: "not supported yet: the copies a pattern or mirror makes of a hole's body are not counted".into() });
     }
     // The face the hole starts on still starts it, just outside its widest rim (the counterbore's
     // or countersink's): a later cut, press-pull or boss there keeps the hole's faces at the old
@@ -507,8 +538,22 @@ fn measure(
             reason: format!("a later feature closed the hole or put material on its axis: it is now blind, {deep:.2} mm deep"),
         });
     }
+    // The copies later Patterns and Mirrors made of the feature's holes, each a hole where it
+    // found material: counted when it reads as this one, apart when it does not.
+    let copies = if copying {
+        let holes: Vec<Vec3> = spots.iter().map(|p| crate::apply_point(&m, *p)).collect();
+        match count_copies(after, f.id, start, direction, r, rim, &holes) {
+            Ok(copies) => copies,
+            Err(why) => {
+                return Ok(Resolution::Failed { reason: format!("the copies a pattern or mirror makes of the hole could not be read: {why}") });
+            }
+        }
+    } else {
+        Copies::default()
+    };
     let callout = HoleCallout {
-        count: spots.len(),
+        count: spots.len() + copies.alike,
+        unlike: copies.unlike,
         diameter,
         thread,
         thread_class,
@@ -670,6 +715,157 @@ fn first_face(st: &ModelState, prefix: &str, from: Vec3, along: Vec3) -> Option<
         .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
+/// The copies of a hole that later Patterns and Mirrors made: how many read as the hole itself
+/// does, and how many read otherwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Copies {
+    alike: usize,
+    unlike: usize,
+}
+
+/// A hole of one Hole feature as a body of the model has it: its axis, its diameter, and how deep
+/// it is below the face it starts on (none: through).
+struct Seen {
+    on: Vec3,
+    dir: Vec3,
+    radius: f64,
+    depth: Option<f64>,
+    /// A copy a Pattern or Mirror made (its faces' names end in `@F<feature>.<instance>`).
+    copy: bool,
+}
+
+/// Whether the axis through `a` along `da` is the one through `b` along `db`.
+fn same_axis(a: Vec3, da: Vec3, b: Vec3, db: Vec3, r: f64) -> bool {
+    if cosine(da, db).abs() < 1.0 - 1e-7 {
+        return false;
+    }
+    let v = b - a;
+    (v - da * affine::distance_along([0.0; 3], da.into(), v.into())).len() <= 1e-4 * (1.0 + r)
+}
+
+/// The holes feature `id` has in `st`, read from the exact faces of their bores (named
+/// `F<id>:bore:…`, and `…@F<pattern>.<instance>` on a copy): per body, the faces of one hole share
+/// the point they were drilled at and the copy they belong to. `rim` is the radius, from the axis,
+/// that clears the hole's widest part. Fails with what could not be read.
+fn seen_holes(st: &ModelState, id: u64, rim: f64) -> std::result::Result<Vec<Seen>, String> {
+    use solidcraft_kernel::FaceSurface;
+    let feature = format!("F{id}:");
+    let mut out = Vec::new();
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        let names = crate::naming::face_names(b);
+        let mut holes: BTreeMap<(String, String), Vec<FaceSurface>> = BTreeMap::new();
+        for (i, name) in names.iter().enumerate() {
+            let Some(role) = name.strip_prefix(feature.as_str()).filter(|role| is_bore_role(role)) else { continue };
+            let (head, copy) = role.split_once('@').unwrap_or((role, ""));
+            let point = head.split("bore:").next().unwrap_or_default();
+            let surface = solidcraft_kernel::face_surface(&b.body, i).ok_or("a face of a bore lies on no plane, cylinder or cone")?;
+            holes.entry((point.to_string(), copy.to_string())).or_default().push(surface);
+        }
+        for ((_, copy), faces) in holes {
+            let wall = faces.iter().find_map(|s| match s {
+                FaceSurface::Cylinder { origin, axis, radius } => Some((*origin, Vec3::from(*axis), *radius)),
+                _ => None,
+            });
+            let Some((on, dir, radius)) = wall else { return Err("a bore has no wall to read".into()) };
+            let across = |axis: Vec3| cosine(axis, dir).abs() > 1.0 - 1e-6;
+            let floor = faces.iter().find(|s| match s {
+                FaceSurface::Plane { normal, .. } => across(Vec3::from(*normal)),
+                FaceSurface::Cone { axis, .. } => across(Vec3::from(*axis)),
+                _ => false,
+            });
+            let depth = match floor {
+                None => None,
+                Some(floor) => Some(blind_depth(b, on, dir, radius, rim, floor)?),
+            };
+            out.push(Seen { on, dir, radius, depth, copy: !copy.is_empty() });
+        }
+    }
+    Ok(out)
+}
+
+/// How deep the blind hole of the body `b` with the wall `on`/`dir`/`radius` is below the face it
+/// starts on, to its flat floor or the shoulder of its drill point `floor`: a ray down beside the
+/// hole, from above the body, meets the start face; the floor is where the axis meets the floor.
+/// The start face must be flat round the hole (the four sides agree).
+fn blind_depth(
+    b: &crate::ModelBody,
+    on: Vec3,
+    dir: Vec3,
+    radius: f64,
+    rim: f64,
+    floor: &solidcraft_kernel::FaceSurface,
+) -> std::result::Result<f64, String> {
+    use solidcraft_kernel::FaceSurface;
+    let e = 1e-3 * (1.0 + radius);
+    // The floor on the axis, and which way from it is up the bore (air), then down (material).
+    let (at, up) = match *floor {
+        FaceSurface::Plane { normal, point } => {
+            let n = Vec3::from(normal);
+            let at = on + dir * affine::distance_along(on.into(), dir.into(), point.into());
+            (at, if b.body.contains(at + n * e) { -n } else { n })
+        }
+        FaceSurface::Cone { apex, axis, half_angle } => {
+            let a = Vec3::from(axis);
+            let up = if b.body.contains(apex + a * e) { -a } else { a };
+            let shoulder = apex + up * (radius / half_angle.tan());
+            (on + dir * affine::distance_along(on.into(), dir.into(), shoulder.into()), up)
+        }
+        _ => return Err("a bore's floor is not flat or conical".into()),
+    };
+    if b.body.contains(at + up * e) || !b.body.contains(at - up * e) {
+        return Err("could not tell the hole's floor from the material under it".into());
+    }
+    let height = b.body.outline_bounds().diagonal() + 1.0;
+    let u = if up.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+    let u = (u - up * cosine(u, up)).normalized().ok_or("a bore's direction is degenerate")?;
+    let v = up.cross(u);
+    let reach = rim + 1e-3 * (1.0 + rim);
+    let mut levels = Vec::new();
+    for side in [u, -u, v, -v] {
+        if let Some((hit, _)) = b.body.raycast_face(at + up * height + side * reach, -up) {
+            levels.push(height - hit);
+        }
+    }
+    let (Some(lo), Some(hi)) = (levels.iter().copied().reduce(f64::min), levels.iter().copied().reduce(f64::max)) else {
+        return Err("no face starts the hole beside it".into());
+    };
+    if hi - lo > 1e-5 * (1.0 + height) {
+        return Err("the face a copy starts on is not flat round it".into());
+    }
+    Ok(lo)
+}
+
+/// The copies of the hole at `at` along `dir` (radius `r`) that later Patterns and Mirrors made of
+/// feature `id`, in `st`, where `holes` are the feature's own holes. A copy on one of those or on
+/// another copy is no new hole; a copy over no material left no faces. Each copy is then read as
+/// the hole is: the same diameter, through or blind to the same depth below its own start face.
+fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64, rim: f64, holes: &[Vec3]) -> std::result::Result<Copies, String> {
+    let seen = seen_holes(st, id, rim)?;
+    let own = seen.iter().find(|s| !s.copy && same_axis(s.on, s.dir, at, dir, r)).ok_or("the hole itself is not among its bores")?;
+    let mut counted: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut copies = Copies::default();
+    for s in seen.iter().filter(|s| s.copy) {
+        let known = same_axis(s.on, s.dir, at, dir, r)
+            || holes.iter().any(|h| same_axis(s.on, s.dir, *h, dir, r))
+            || counted.iter().any(|(on, d)| same_axis(s.on, s.dir, *on, *d, r));
+        if known {
+            continue;
+        }
+        counted.push((s.on, s.dir));
+        let depth = match (s.depth, own.depth) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() <= 1e-4 * (1.0 + b),
+            _ => false,
+        };
+        if depth && (s.radius - own.radius).abs() <= 1e-4 * (1.0 + r) {
+            copies.alike += 1;
+        } else {
+            copies.unlike += 1;
+        }
+    }
+    Ok(copies)
+}
+
 /// The callout's text, one line each, the count on the first: for a thread of its own depth,
 /// shorter than the hole, the thread first (ASME Y14.5, ISO 6410), then the drill and its extent;
 /// then the counterbore or countersink. Both depths read from the face the hole starts on. A
@@ -791,6 +987,7 @@ mod tests {
             thread_class: None,
             hand: None,
             thread_depth: None,
+            unlike: 0,
             extent,
             form,
             start: [0.0; 3],
