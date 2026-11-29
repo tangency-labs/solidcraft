@@ -2047,6 +2047,8 @@ struct OpenAiSse {
     content: String,
     reasoning_content: String,
     reasoning: String,
+    /// `delta.reasoning_details` entries by their `index`, their fragments put back together.
+    reasoning_details: std::collections::BTreeMap<usize, serde_json::Map<String, Value>>,
     refusal: String,
     finish_reason: Option<String>,
     calls: std::collections::BTreeMap<usize, OpenAiStreamCall>,
@@ -2082,6 +2084,9 @@ impl OpenAiSse {
             self.reasoning.push_str(s);
             push_merged_text(&mut self.text, true, s);
             emit(true, s);
+        }
+        if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+            self.add_reasoning_details(details);
         }
         if let Some(s) = delta.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             self.content.push_str(s);
@@ -2120,6 +2125,48 @@ impl OpenAiSse {
         }
     }
 
+    /// Streamed `reasoning_details` come in fragments: the entries of one `index` across chunks
+    /// are one entry whose text, summary, encrypted data and signature arrive in pieces, and
+    /// whose other members (type, id, format) arrive once. Put each back together so the next
+    /// request replays it as the non-streaming reply would carry it ([`openai_reply`]).
+    fn add_reasoning_details(&mut self, details: &[Value]) {
+        for d in details {
+            let Some(part) = d.as_object() else { continue };
+            let idx = part.get("index").and_then(Value::as_u64).map_or_else(
+                // No index: a new entry when its type changes, else more of the last one.
+                || match self.reasoning_details.last_key_value() {
+                    Some((k, last)) if part.get("type").is_none() || last.get("type") == part.get("type") => *k,
+                    Some((k, _)) => k + 1,
+                    None => 0,
+                },
+                |n| usize::try_from(n).unwrap_or(usize::MAX),
+            );
+            if idx >= 64 {
+                continue;
+            }
+            let entry = self.reasoning_details.entry(idx).or_default();
+            for (key, value) in part {
+                if key == "index" {
+                    continue;
+                }
+                let pieced = matches!(key.as_str(), "text" | "summary" | "data" | "signature");
+                if let Some(so_far) = entry.get_mut(key) {
+                    if let (true, Value::String(more), Value::String(text)) = (pieced, value, &mut *so_far) {
+                        // A signature or encrypted data sent again whole is not doubled.
+                        let resent = matches!(key.as_str(), "signature" | "data") && text.as_str() == more.as_str();
+                        if !resent {
+                            text.push_str(more);
+                        }
+                    } else if so_far.is_null() || so_far.as_str() == Some("") {
+                        *so_far = value.clone();
+                    }
+                } else {
+                    entry.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+
     fn into_reply(self) -> Result<Reply, String> {
         if let Some(e) = self.error {
             return Err(e);
@@ -2143,6 +2190,9 @@ impl OpenAiSse {
         }
         if !self.reasoning.is_empty() {
             assistant["reasoning"] = Value::String(self.reasoning);
+        }
+        if !self.reasoning_details.is_empty() {
+            assistant["reasoning_details"] = Value::Array(self.reasoning_details.into_values().map(Value::Object).collect());
         }
         if !self.refusal.is_empty() {
             assistant["refusal"] = Value::String(self.refusal);
@@ -5071,6 +5121,33 @@ mod tests {
         assert_eq!(reply.assistant["reasoning_content"], "Plan first.");
         assert_eq!(reply.assistant["tool_calls"][0]["id"], "call_1");
         assert_eq!(reply.usage, Some(Usage { input_tokens: Some(1200), output_tokens: Some(85), context_window: None }));
+    }
+
+    /// `delta.reasoning_details` split over two chunks comes back as the one entry the
+    /// non-streaming reply carries (its text and signature joined, its `index` dropped), so the
+    /// next tool request replays it; it shows no thinking text of its own.
+    #[test]
+    fn openai_sse_joins_reasoning_details_sent_in_two_fragments() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"pick \",\"format\":\"anthropic-claude-v1\",\"index\":0}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"the tool\",\"signature\":\"sig-1\",\"index\":0}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"measure\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (reply, emitted) = feed_sse(StreamKind::OpenAiChat, sse);
+        let reply = reply.unwrap();
+        assert!(emitted.is_empty(), "{emitted:?}");
+        assert_eq!(
+            reply.assistant["reasoning_details"],
+            json!([{"type": "reasoning.text", "text": "pick the tool", "format": "anthropic-claude-v1", "signature": "sig-1"}])
+        );
+        assert_eq!(reply.assistant["tool_calls"][0]["id"], "call_1");
+        // Exactly what the same reply would carry unstreamed.
+        let whole = openai_reply(&json!({"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": null,
+            "reasoning_details": [{"type": "reasoning.text", "text": "pick the tool", "format": "anthropic-claude-v1", "signature": "sig-1", "index": 0}],
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "measure", "arguments": "{}"}}]}}]}));
+        assert_eq!(reply.assistant["reasoning_details"], whole.assistant["reasoning_details"]);
     }
 
     #[test]
