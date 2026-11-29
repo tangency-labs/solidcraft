@@ -363,7 +363,7 @@ under its sketch in the browser and history, with the placement it reads and its
 frozen, pending). Its eye hides it without changing the sketch (it still bounds profiles), and
 its menu offers:
 
-- **Update References** (`sketch.update_references {sketch?, capture?, files?}`) reads every
+- **Update References** (`sketch.update_references {sketch?, capture?, files?, reproject?}`) reads every
   projection where its source is now, solves and stores the sketch and rebuilds what follows,
   reporting each projection changed, unchanged, frozen or lost and any feature that failed.
   `capture: true` first captures the pending moves of the placements it reads; `files: true`
@@ -393,6 +393,13 @@ starts a pick: the edge, face or vertex clicked next becomes its source
 new geometry has the same shape. `sketch.references` lists every projection with its source,
 placements and status; `stale` means the model already shows the projection where its source
 is now and only the stored sketch is behind (editing the sketch or Update References stores it).
+Each entry also says `stale` (what it stores differs from what its source gives now, a frozen
+projection too, which `status` reports as `frozen`), `lost`, `missing_edges` (the source edges,
+by persistent name, its curves were projected from that are gone) and `stale_curves` (the curves
+whose edge is gone or whose geometry differs from the source now). `sketch.update_references
+{reproject: true}` also reads the frozen projections once: their stale and orphaned curves
+are brought up to date, the healthy ones keep their ids and the constraints on them, and the
+projections stay frozen.
 
 A sketch on a construction plane built from the model (through a sketch line, through three
 points, midway between two faces…) projects, intersects, includes and holds text like a sketch
