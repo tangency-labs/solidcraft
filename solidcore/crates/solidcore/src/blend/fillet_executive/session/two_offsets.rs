@@ -1772,6 +1772,21 @@ mod tests {
             assert!(closed(&b));
             let faces = setback_faces(&k, &b);
             assert_eq!(faces.len(), rim.len(), "a chamfer of setbacks per edge");
+            // the seam's path was taken: a projection's tube read a period on, by its foot
+            let mut shifted = 0;
+            for &(f, _) in &faces {
+                let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+                let SurfaceKind::ProceduralBlend(pb) = surface.kind() else {
+                    unreachable!("a chamfer of setbacks by its definition")
+                };
+                shifted +=
+                    crate::blend::fillet_section::setback_enclose::prove_setback_feet_reading(
+                        &k, pb,
+                    )
+                    .unwrap()
+                    .shifted;
+            }
+            assert!(shifted > 0, "no projection was read round the seam");
             let chamfers: Vec<FaceId> = faces.iter().map(|f| f.0).collect();
             let mut rails = 0;
             for &(f, bound) in &faces {

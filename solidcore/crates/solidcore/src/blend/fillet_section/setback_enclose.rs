@@ -866,17 +866,24 @@ fn round_the_seam(x: Ivl, seam: Seam) -> Option<Vec<Ivl>> {
 /// `x` read on the face's range along a closed parameter (#13710): a period on past either
 /// end of `seam`, as [`round_the_seam`] reads a box; as it is where the face does not close
 /// there (`None`) or `x` is on the range.
-fn on_the_seam_range(x: f64, seam: Option<Seam>) -> f64 {
-    let Some(Seam { lo, hi }) = seam else {
-        return x;
+/// With it, which period `x` was read from: +1 past the range's end, -1 before its start, 0 on
+/// it.
+fn on_the_seam_range(x: f64, seam: Option<Seam>) -> (f64, i32) {
+    let Some(sm) = seam else {
+        return (x, 0);
     };
-    if x > hi {
-        x - (hi - lo)
-    } else if x < lo {
-        x + (hi - lo)
+    let period = if x > sm.hi {
+        1
+    } else if x < sm.lo {
+        -1
     } else {
-        x
-    }
+        0
+    };
+    // (round_the_seam's own reading, of the point)
+    let read = round_the_seam(Ivl::from(x), sm)
+        .and_then(|parts| parts.first().map(|p| p.mid()))
+        .unwrap_or(x);
+    (read, period)
 }
 
 /// `tube` moved by the period of `seam` in parameter `i` (`sign` +1 up, -1 down), rounded
@@ -1169,7 +1176,10 @@ fn foot_side(
     let [su, sv] = seams(face);
     let p = face_at(
         face,
-        [on_the_seam_range(pm[0], su), on_the_seam_range(pm[1], sv)],
+        [
+            on_the_seam_range(pm[0], su).0,
+            on_the_seam_range(pm[1], sv).0,
+        ],
         1,
     );
     let (uc, vc) = (dot3(f64_v(p.at(1, 0)), c1m), dot3(f64_v(p.at(0, 1)), c1m));
@@ -1728,13 +1738,36 @@ pub fn prove_setback_feet(
     k: &Kernel,
     pb: &crate::surface::procedural_blend::ProceduralBlend,
 ) -> Result<()> {
+    prove_setback_feet_reading(k, pb).map(|_| ())
+}
+
+/// How [`prove_setback_feet`] read its supports round their seams (#13710), for the tests
+/// that show the seam's path was taken.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SeamReads {
+    /// The spans split where a projection crosses its support's seam.
+    pub seam_cuts: usize,
+    /// The projections' tubes read a period on, nearer their feet.
+    pub shifted: usize,
+}
+
+/// [`prove_setback_feet`], counting its reads round the seams ([`SeamReads`]).
+///
+/// # Errors
+///
+/// Those of [`prove_setback_feet`].
+pub(crate) fn prove_setback_feet_reading(
+    k: &Kernel,
+    pb: &crate::surface::procedural_blend::ProceduralBlend,
+) -> Result<SeamReads> {
     use crate::blend::fillet_executive::p3::NoRoomReason;
     use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
     use crate::math::Point2;
     use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+    let mut reads = SeamReads::default();
     let d = pb.definition();
     let Some(chamfer) = d.chamfer.filter(ChamferDefinition::is_setbacks) else {
-        return Ok(());
+        return Ok(reads);
     };
     let setbacks = chamfer.setbacks();
     let nurbs_of = |s: &crate::surface::surface::Surface| -> Result<Nurbs> {
@@ -1803,12 +1836,13 @@ pub fn prove_setback_feet(
             // (a face closed along the edge: a projection past its seam is on the face's
             // other end, so a crossing of the seam is a crossing of a line)
             let seam = seams(face).get(ia).copied().flatten();
-            let a_of =
-                |x: [f64; 2]| on_the_seam_range(x.get(ia).copied().unwrap_or(f64::NAN), seam);
-            let (kl, kh) = (
-                piece_along(face, ia, a_of(pl)),
-                piece_along(face, ia, a_of(ph)),
-            );
+            // a piece and the period it is read from: a crossing of the seam is one even on a
+            // face of one piece along the edge
+            let key = |x: [f64; 2]| {
+                let (a, period) = on_the_seam_range(x.get(ia).copied().unwrap_or(f64::NAN), seam);
+                (piece_along(face, ia, a), period)
+            };
+            let (kl, kh) = (key(pl), key(ph));
             if kl == kh {
                 continue;
             }
@@ -1819,11 +1853,14 @@ pub fn prove_setback_feet(
                 let Some(pm) = at(m)? else {
                     break;
                 };
-                if piece_along(face, ia, a_of(pm)) == kl {
+                if key(pm) == kl {
                     a = m;
                 } else {
                     b = m;
                 }
+            }
+            if kl.1 != kh.1 {
+                reads.seam_cuts += 1;
             }
             cut = Some(0.5 * (a + b));
             break;
@@ -1916,20 +1953,21 @@ pub fn prove_setback_feet(
             let a_mid = 0.5
                 * (p_lo.get(ia).copied().unwrap_or(f64::NAN)
                     + p_hi.get(ia).copied().unwrap_or(f64::NAN));
-            let past = match seam {
-                Some(sm) if a_mid > sm.hi => -1.0,
-                Some(sm) if a_mid < sm.lo => 1.0,
-                _ => 0.0,
-            };
+            let past = -f64::from(on_the_seam_range(a_mid, seam).1);
             let period = seam.map_or(0.0, |sm| sm.hi - sm.lo);
             for p in [&mut p_lo, &mut p_hi] {
                 if let Some(x) = p.get_mut(ia) {
                     *x += past * period;
                 }
             }
+            // the projection's own reading seeds it (the foot's may lie a period from it)
             let mut x_seed = x_m;
-            if let Some(x) = x_seed.get_mut(ia) {
-                *x += past * period;
+            if past != 0.0 {
+                if let (Some(x), Some(&l), Some(&h)) =
+                    (x_seed.get_mut(ia), p_lo.get(ia), p_hi.get(ia))
+                {
+                    *x = 0.5 * (l + h);
+                }
             }
             let (knots, deg, count) = if ia == 0 {
                 (&face.u, face.p, face.nu)
@@ -2004,6 +2042,7 @@ pub fn prove_setback_feet(
                 - proj.uv_box.get(ia).map_or(0.0, |p| p.mid());
             let proj = match seam {
                 Some(sm) if toward.abs() > 0.5 * (sm.hi - sm.lo) => {
+                    reads.shifted += 1;
                     shifted_a_period(&proj, ia, sm, toward.signum())
                 }
                 _ => proj,
@@ -2027,7 +2066,7 @@ pub fn prove_setback_feet(
         stack.push((lo, at.m));
         stack.push((at.m, hi));
     }
-    Ok(())
+    Ok(reads)
 }
 
 #[cfg(test)]
