@@ -1105,6 +1105,17 @@ fn square_ends_touching_with_a_step_are_no_groove_their_mark_following_it() {
     }
 }
 
+/// CodeRabbit on #24129: square ends on one line that do not touch (the right plate 1 mm above
+/// the left one's top) are apart, not a step: no groove is not what they get.
+#[test]
+fn square_ends_on_one_line_apart_are_not_a_step() {
+    let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (0.0, -6.0), (0.0, 0.0)]);
+    let right = plate(&[(0.0, 7.0), (0.0, 1.0), (40.0, 1.0), (40.0, 7.0)]);
+    let faces = [facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0])];
+    let got = weld(&[left, right], &faces, &flat());
+    assert!(!matches!(got, Err(GrooveRefusal::NoGroove(_))), "{got:?}");
+}
+
 /// The right plate of [`y_groove`] drawn with a draft: swept along a direction tilted by `a` about
 /// y, then cut square at z = 0 and z = 120, so its bevel and root face drift `120 tan a` across
 /// the joint (T203); at z its points stand `x / cos a + z tan a` along x. The plate and its groove
