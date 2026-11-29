@@ -1004,6 +1004,37 @@ fn top_of_a_block_with_a_modeled_thread_and_rounded_corners_keeps_its_attachment
 }
 
 #[test]
+fn the_square_end_of_a_modeled_threads_groove_takes_a_sketch_that_follows_the_thread_length() {
+    // A thread shorter than its shaft stops inside the face: its groove ends in a small flat face.
+    // That face is the groove's own end, which the groove's history names exactly (#6578).
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":4,"height":30,"body_name":"Shaft"}));
+    run(&mut s, "solid.thread", json!({"face":[4,0,15],"designation":"M8","length":12,"from":[4,0,30],"modeled":true,"name":"Thread"}));
+    let pick = {
+        let world = s.world_state().unwrap();
+        let body = world.body("Shaft").unwrap();
+        let face = body
+            .body
+            .faces(0.01)
+            .unwrap()
+            .into_iter()
+            .find(|face| face.plane_normal.is_some() && face.centroid.z > 1. && face.centroid.z < 29.)
+            .unwrap();
+        json!({"body":"Shaft","index":face.index,"face":[face.centroid.x,face.centroid.y,face.centroid.z]})
+    };
+    let id = run(&mut s, "sketch.create", json!({"name":"GrooveEnd","plane":pick,"project_edges":false}))["sketch"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(id).unwrap().kind else { panic!("not a sketch") };
+    let anchor = super::anchor(plane).expect("a durable attachment");
+    assert_eq!(anchor.target.name, "F2:end");
+    assert!((s.model.state().sketch(id).unwrap().plane.origin.z - 18.).abs() < 1e-6);
+    let length = s.doc.find_feature("Thread").unwrap().param_names[0].clone();
+    run(&mut s, "parameters.change", json!({"name":length,"expression":"10 mm"}));
+    assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap().error);
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    assert!((plane.origin.z - 20.).abs() < 1e-6 && plane.normal().z.abs() > 1. - 1e-9, "{plane:?}");
+}
+
+#[test]
 fn redefining_onto_a_face_picked_in_the_finished_design_reads_it_before_the_sketch() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base","name":"BaseFeature"}));
