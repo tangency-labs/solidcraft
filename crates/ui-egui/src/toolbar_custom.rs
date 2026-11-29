@@ -240,7 +240,9 @@ fn key(tab: &str, panel: &str) -> String {
     format!("{WORKSPACE}/{tab}/{panel}")
 }
 
-/// The buttons a panel shows: the user's list, or the first `promoted` commands of the panel.
+/// The buttons a panel shows: the user's list, or the first `promoted` commands of the panel. A
+/// saved pin of an agent-only command ([`crate::workspace::AGENT_ONLY`]) shows no button; the
+/// pin itself stays saved.
 pub fn buttons(app: &SolveApp, tab: &str, panel: &str, cmds: &[&'static CommandSpec], promoted: usize) -> Vec<&'static CommandSpec> {
     if tab == "DRAWING LAYOUT" && panel == "VIEWS" {
         let flat_pattern = "drawing.view.flat_pattern";
@@ -262,7 +264,11 @@ pub fn buttons(app: &SolveApp, tab: &str, panel: &str, cmds: &[&'static CommandS
         return shown;
     }
     match app.toolbar_custom.panels.get(&key(tab, panel)) {
-        Some(ids) => ids.iter().filter_map(|id| solidcraft_engine::find_command(id)).collect(),
+        Some(ids) => ids
+            .iter()
+            .filter(|id| !crate::workspace::AGENT_ONLY.contains(&id.as_str()))
+            .filter_map(|id| solidcraft_engine::find_command(id))
+            .collect(),
         None => cmds.iter().take(promoted).copied().collect(),
     }
 }

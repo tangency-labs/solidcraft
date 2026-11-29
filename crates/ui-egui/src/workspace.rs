@@ -507,7 +507,11 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// itself after every edit, so a Solve button (and the search hit for it) only confuses; drawn 3D
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
-pub const AGENT_ONLY: &[&str] = &["sketch.solve", "sketch.move3d", "view.toolbar_reset_all"];
+/// Surface Fillet and Surface Chamfer have no dialog yet (#22849), so a button would run them
+/// with no parameters and always fail; they come back to SURFACE > EDIT with their dialog.
+/// [`layout_for`] leaves these out of every ribbon panel and drop-down even when their registry
+/// placement points there, and [`crate::toolbar_custom::buttons`] out of saved pins.
+pub const AGENT_ONLY: &[&str] = &["sketch.solve", "sketch.move3d", "view.toolbar_reset_all", "surface.fillet", "surface.chamfer"];
 
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -1121,9 +1125,11 @@ pub(crate) fn layout_for<'a>(tab: &str, panel: &str, specs: &[&'a CommandSpec], 
     } else {
         SECTIONS.iter().find(|s| s.tab == tab && s.panel == panel)?
     };
-    let mut out: Vec<_> = section.ids.iter().filter_map(|id| specs.iter().find(|c| c.id == *id).copied()).collect();
+    let mut out: Vec<_> =
+        section.ids.iter().filter(|id| !AGENT_ONLY.contains(id)).filter_map(|id| specs.iter().find(|c| c.id == *id).copied()).collect();
     for c in specs.iter().filter(|c| {
         destination(c) == Some((section.tab, section.panel))
+            && !AGENT_ONLY.contains(&c.id)
             && !(legacy_surface && tab == "SURFACE" && panel == "CREATE" && c.id == "surface.thicken")
     }) {
         if !out.iter().any(|o| o.id == c.id) {
@@ -2147,7 +2153,8 @@ mod tests {
     fn every_placed_command_is_reachable_and_every_layout_id_exists() {
         let specs = solidcraft_engine::command_specs();
         let lists: Vec<_> = SECTIONS.iter().map(|s| (s, layout(s.tab, s.panel, &specs).unwrap())).collect();
-        for c in specs.iter().filter(|c| !c.tab.is_empty() && !c.tab.starts_with("RENDER")) {
+        // An agent-only command keeps its registry placement for when its dialog lands.
+        for c in specs.iter().filter(|c| !c.tab.is_empty() && !c.tab.starts_with("RENDER") && !AGENT_ONLY.contains(&c.id)) {
             assert!(lists.iter().any(|(_, (cmds, _))| cmds.iter().any(|x| x.id == c.id)), "lost toolbar command {} ({}/{})", c.id, c.tab, c.panel);
         }
         for (s, (cmds, n)) in lists {
@@ -2812,6 +2819,40 @@ mod tests {
         for section in SECTIONS.iter().filter(|s| s.panel == "SKETCH") {
             assert!(!section.ids.contains(&"sketch.move3d"), "{}/{} must not offer sketch.move3d on the ribbon", section.tab, section.panel);
         }
+    }
+
+    /// Surface Fillet and Surface Chamfer have no dialog yet (#22849): a ribbon button would run
+    /// them with no parameters and always fail. They stay off every panel, drop-down, saved pin
+    /// and the S box, though the registry still places them in SURFACE > MODIFY, and stay
+    /// registered for scripts, the CLI, the control channel and MCP.
+    #[test]
+    fn surface_fillet_and_chamfer_are_agent_only_until_their_dialog_lands() {
+        let specs = solidcraft_engine::command_specs();
+        let app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let mut legacy = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        legacy.preferences.legacy_surface_toolbar = true;
+        for id in ["surface.fillet", "surface.chamfer"] {
+            assert!(AGENT_ONLY.contains(&id), "{id}");
+            let spec = solidcraft_engine::find_command(id).unwrap_or_else(|| panic!("{id} must stay registered for agents"));
+            assert_eq!((spec.tab, spec.panel), ("SURFACE", "MODIFY"), "{id}: the registry placement is unchanged");
+            for section in SECTIONS {
+                let (cmds, _) = layout(section.tab, section.panel, &specs).unwrap();
+                assert!(!cmds.iter().any(|c| c.id == id), "{}/{} offers {id}", section.tab, section.panel);
+            }
+            for shown in [&app, &legacy] {
+                let surface = crate::toolbar_custom::panel_lists_for(shown, "SURFACE");
+                let old = shown.preferences.legacy_surface_toolbar;
+                assert!(!surface.iter().any(|(_, cmds, _)| cmds.iter().any(|c| c.id == id)), "SURFACE (legacy layout {old}) lists {id}");
+            }
+            assert!(!crate::shortcut_box::search(&app, id).iter().any(|row| row.0 == id), "the S box offers {id}");
+        }
+        let mut pinned = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        pinned
+            .toolbar_custom
+            .panels
+            .insert("DESIGN/SURFACE/EDIT".into(), vec!["surface.trim".into(), "surface.fillet".into(), "surface.chamfer".into()]);
+        let shown: Vec<_> = crate::toolbar_custom::buttons(&pinned, "SURFACE", "EDIT", &[], 0).iter().map(|c| c.id).collect();
+        assert_eq!(shown, ["surface.trim"], "a saved pin shows no button that always fails");
     }
 
     /// Every view icon colour reads as a 3:1 graphic on its theme's panel, and view kinds map to
