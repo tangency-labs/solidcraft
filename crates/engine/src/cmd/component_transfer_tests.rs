@@ -286,6 +286,157 @@ fn transferred_thread_follows_body_frame_without_changing_world_axis() {
     assert!(reopened.world_state().unwrap().threads[0].axis.dist(*before.axis) < 1e-6);
 }
 
+fn transferred_bored_plate(axis: Option<[i32; 3]>) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    if let Some(axis) = axis {
+        run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": axis, "angle": "90 deg"}));
+    }
+    run(&mut s, "component.move_bodies", json!({"component": component, "bodies": ["Plate"]}));
+    assert_transferred_bores(&s, component, &[8.0]);
+    (s, component)
+}
+
+fn assert_transferred_bores(s: &Session, component: u64, centers_y: &[f64]) {
+    use solidcraft_kernel::{FaceSurface, face_surface};
+
+    let state = s.world_state().unwrap();
+    assert_eq!(state.bodies.len(), 1);
+    let plate = state.body("Plate").unwrap();
+    assert_eq!(plate.component, component);
+    let mut found = vec![false; centers_y.len()];
+    for face in 0..plate.body.face_count() {
+        let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(&plate.body, face) else { continue };
+        assert!((radius - 2.0).abs() < 1e-6, "bore radius {radius}");
+        assert!((axis.z.abs() - 1.0).abs() < 1e-9, "bore axis {axis:?}");
+        let at = centers_y.iter().position(|y| (origin.x - 9.0).hypot(origin.y - y) < 1e-6);
+        found[at.unwrap_or_else(|| panic!("unexpected world bore axis at {origin:?}, expected y = {centers_y:?}"))] = true;
+    }
+    assert!(found.iter().all(|&present| present), "missing a world bore axis at y = {centers_y:?}: {found:?}");
+    // The 40 × 30 × 6 plate loses π·2²·6 mm³ per through bore.
+    let expected = 40.0 * 30.0 * 6.0 - centers_y.len() as f64 * std::f64::consts::PI * 4.0 * 6.0;
+    let actual = plate.measure().unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "plate volume {actual}, expected {expected}");
+}
+
+fn mirror_transferred_hole_case(axis: Option<[i32; 3]>, active_destination: bool) -> (Session, u64) {
+    let (mut s, component) = transferred_bored_plate(axis);
+    run(&mut s, "component.activate", json!({"component": if active_destination { component } else { 0 }}));
+    // Transfers preserve world pose. In the world plane y = 15, (9, 8, z) reflects to (9, 22, z).
+    run(&mut s, "solid.mirror", json!({"features": ["Bore"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}}));
+    assert_transferred_bores(&s, component, &[8.0, 22.0]);
+    (s, component)
+}
+
+// Guard: also passes without the fix (destination active, plain single body).
+#[test]
+fn mirror_transferred_hole_into_unrotated_component() {
+    mirror_transferred_hole_case(None, true);
+}
+
+// Guard: also passes without the fix (destination active, plain single body).
+#[test]
+fn mirror_transferred_hole_into_x_rotated_component_survives_history_and_open() {
+    let (mut s, component) = mirror_transferred_hole_case(Some([1, 0, 0]), true);
+    run(&mut s, "edit.undo", json!({}));
+    assert_transferred_bores(&s, component, &[8.0]);
+    run(&mut s, "edit.redo", json!({}));
+    assert_transferred_bores(&s, component, &[8.0, 22.0]);
+
+    let path = std::env::temp_dir().join(format!("solidcraft-transferred-bore-{}.sc", std::process::id()));
+    run(&mut s, "file.save_as", json!({"path": path, "cache": false}));
+    let mut reopened = Session::default();
+    let opened = reopened.execute("doc.open", &json!({"path": path}));
+    std::fs::remove_file(path).unwrap();
+    opened.unwrap();
+    assert_transferred_bores(&reopened, component, &[8.0, 22.0]);
+}
+
+// Guard: also passes without the fix (destination active, plain single body).
+#[test]
+fn mirror_transferred_hole_into_y_rotated_component() {
+    mirror_transferred_hole_case(Some([0, 1, 0]), true);
+}
+
+// Guard: also passes without the fix (destination active, plain single body).
+#[test]
+fn mirror_transferred_hole_into_z_rotated_component() {
+    mirror_transferred_hole_case(Some([0, 0, 1]), true);
+}
+
+// Fail-first: fails on upstream/main without the fix.
+#[test]
+fn mirror_transferred_hole_with_root_active() {
+    mirror_transferred_hole_case(Some([1, 0, 0]), false);
+}
+
+#[test]
+fn mirror_transferred_hole_into_rotated_component_with_another_body_left_in_root() {
+    // Fail-first: a body left in root beyond the plate must not decide the copy's frame.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [200, 200, 200], "length": 8, "width": 8, "height": 4, "body_name": "Far"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": "90 deg"}));
+    run(&mut s, "component.move_bodies", json!({"component": component, "bodies": ["Plate"]}));
+    // World pose is kept: the bore at (9, 8) reflects in y = 15 to (9, 22), inside the 40 x 30 plate,
+    // so the plate is 7200 - 2 * pi * 2^2 * 6 = 7049.2036.
+    run(&mut s, "solid.mirror", json!({"features": ["Bore"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}}));
+    let state = s.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    let expected = 40.0 * 30.0 * 6.0 - 2.0 * std::f64::consts::PI * 4.0 * 6.0;
+    let actual = plate.measure().unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "plate volume {actual}, expected {expected}");
+}
+
+#[test]
+fn mirror_transferred_hole_after_two_transfers() {
+    // Guard, not fail-first proof: root -> A -> B. The hole is carried through two body transfers before
+    // the mirror. It passes on current upstream/main too; it holds the chain working with the fix.
+    let (mut s, a) = transferred_bored_plate(Some([1, 0, 0]));
+    let b = run(&mut s, "component.create", json!({"name": "Second", "grounded": false}));
+    let second = b["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": b["occurrence"], "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "component.move_bodies", json!({"component": second, "bodies": ["Plate"]}));
+    assert_ne!(a, second);
+    run(&mut s, "component.activate", json!({"component": second}));
+    // World pose is kept by each transfer: the bore stays at (9, 8) and mirrors in y = 15 to (9, 22).
+    run(&mut s, "solid.mirror", json!({"features": ["Bore"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}}));
+    assert_transferred_bores(&s, second, &[8.0, 22.0]);
+}
+
+// A mirror whose plane misses the plate warns, as every other mirror that cuts nothing does.
+#[test]
+fn mirror_transferred_hole_that_misses_the_body_warns() {
+    let (mut s, component) = transferred_bored_plate(Some([1, 0, 0]));
+    run(&mut s, "component.activate", json!({"component": component}));
+    // The plane y = 50 is outside the plate and reflects the bore to y = 92.
+    let reply = run(&mut s, "solid.mirror", json!({"features": ["Bore"], "plane": {"origin": [0, 50, 0], "normal": [0, 1, 0]}}));
+    assert_eq!(reply["warning"], "1 of 1 cut copies remove no material", "{reply}");
+    assert_transferred_bores(&s, component, &[8.0]);
+}
+
+// The same mirror with no transfer: both paths give the same warning and keep the one bore.
+#[test]
+fn mirror_hole_that_misses_the_body_warns_without_a_transfer() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+    let reply = run(&mut s, "solid.mirror", json!({"features": ["Bore"], "plane": {"origin": [0, 50, 0], "normal": [0, 1, 0]}}));
+    assert_eq!(reply["warning"], "1 of 1 cut copies remove no material", "{reply}");
+    let state = s.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    let bores = (0..plate.body.face_count())
+        .filter(|f| matches!(solidcraft_kernel::face_surface(&plate.body, *f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+        .count();
+    assert_eq!(bores, 1);
+}
+
 #[test]
 fn inherited_component_appearance_and_legacy_assignment_survive_transfer() {
     let mut s = Session::default();
