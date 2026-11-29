@@ -462,7 +462,7 @@ impl Shoot<'_> {
                     if !fix.is_finite() || fix == 0.0 {
                         break;
                     }
-                    cut = (cut + fix).clamp(0.0, left);
+                    cut = (cut + fix).max(0.0).min(left);
                     part = step(s, cut)?;
                 }
                 s = part;
