@@ -1866,8 +1866,10 @@ const CACHE_ENTRIES: usize = 4096;
 const CACHE_BYTES: usize = 64 << 20;
 
 /// Bytes of changes kept. A change holds only the bodies its feature made, so many more are
-/// kept than whole models: in a large design one model fills [`CACHE_BYTES`].
-const CHANGE_BYTES: usize = 256 << 20;
+/// kept than whole models: in a large design one model fills [`CACHE_BYTES`]. 2 GiB: a design
+/// with large imported parts and features after them held only part of one edit's changes in
+/// the 256 MiB it was, so each edit rebuilt what the one before had just built.
+const CHANGE_BYTES: usize = 2 << 30;
 
 /// A byte budget given in MiB by environment variable `var` (a positive whole number), else
 /// `default`: for trying a larger or smaller cache on a large design without a new build.
