@@ -261,7 +261,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names] | components: [names]; ",
-            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
+            "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "dir1: [x,y,z]; ",
             "count1; ",
             "spacing1; ",
@@ -285,7 +285,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names] | components: [names]; ",
-            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
+            "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "axis: X|Y|Z | construction axis name (followed when edited) | {origin, dir} (origin coordinates may be length expressions; the pattern follows them) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); ",
             "count; ",
             "angle? (default 360 deg; partial arcs include both ends); ",
@@ -300,7 +300,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
             "features: [names] | bodies: [names]; ",
-            "body_name_template?: string template (body copies only, join false; {i} starts at 1; original unchanged); ",
+            "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "path_sketch: sketch; ",
             "path: [curve ids in order]; ",
             "path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves, starting at the chain's end nearest the first point, or a closed chain at its point nearest the first point); ",
@@ -3912,9 +3912,13 @@ fn finish_pattern(
         Some(Value::String(template)) if !template.trim().is_empty() => Some(template.clone()),
         Some(_) => return Err(bad("pattern", "body_name_template must be a nonempty string")),
     };
-    if body_name_template.is_some() && (bodies.is_empty() || !comps.is_empty() || !paths.is_empty() || join) {
+    if body_name_template.is_some() && (!comps.is_empty() || !paths.is_empty() || join) {
         return Err(bad("pattern", "body_name_template requires separate body copies (join: false)"));
     }
+    let body_name_start = match p.get("body_name_start") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad("pattern", "body_name_start must be an integer >= 0 within the u64 range"))?),
+    };
     if body_name_template.is_some() && p.get("body_names").is_some_and(|v| !v.is_null()) {
         return Err(bad("pattern", "give either body_names or body_name_template, not both"));
     }
@@ -3922,7 +3926,8 @@ fn finish_pattern(
         let copied = bodies.clone();
         let sources = features.clone();
         let kind = FeatureKind::Pattern {
-            body_name_template,
+            body_name_template: body_name_template.clone(),
+            body_name_start,
             features,
             pattern,
             bodies: bodies.into_iter().map(BodyName).collect(),
@@ -3932,6 +3937,12 @@ fn finish_pattern(
             join,
         };
         let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern")?;
+        if let Some(template) = body_name_template {
+            reply["body_name_template"] = json!(template);
+        }
+        if let Some(start) = body_name_start {
+            reply["body_name_start"] = json!(start);
+        }
         // The pattern is added either way: when it made no copies (the feature failed to
         // evaluate) or an uneven number of them, there is nothing to tell the copies apart by
         // and they keep no look, as before. (Appearance copy from main.)
@@ -3966,6 +3977,7 @@ fn finish_pattern(
             p,
             FeatureKind::Pattern {
                 body_name_template: None,
+                body_name_start: None,
                 features,
                 pattern,
                 bodies: Vec::new(),

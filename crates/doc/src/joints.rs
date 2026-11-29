@@ -4447,6 +4447,7 @@ mod tests {
             .add_feature(
                 FeatureKind::Pattern {
                     body_name_template: None,
+                    body_name_start: None,
                     features: Vec::new(),
                     pattern: crate::PatternKind::Rectangular {
                         dir1: crate::Dir(Vec3::X),

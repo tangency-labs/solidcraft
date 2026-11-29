@@ -16183,8 +16183,16 @@ fn pattern_bodies(
             return Err(DocError::Invalid("body_name_template must contain {i} when creating more than one copy".into()));
         }
         let mut taken: std::collections::HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
-        for i in 1..=bodies.len().saturating_mul(mats.len()) {
-            let name = template.replace("{i}", &i.to_string()).trim().to_string();
+        let start = match &f.kind {
+            FeatureKind::Pattern { body_name_start, .. } => body_name_start.unwrap_or(1),
+            _ => 1,
+        };
+        for offset in 0..bodies.len().saturating_mul(mats.len()) {
+            let i = u64::try_from(offset)
+                .ok()
+                .and_then(|offset| start.checked_add(offset))
+                .ok_or_else(|| DocError::Invalid("body_name_start index overflow".into()))?;
+            let name = template.replace("{i}", &i.to_string()).replace("{j}", "1").trim().to_string();
             if !taken.insert(name.clone()) {
                 return Err(DocError::Invalid(format!("Body name `{name}` is already in use")));
             }
@@ -18201,6 +18209,28 @@ struct ReplayInputs<'a> {
 
 /// Apply transformed copies of the tools of `features` (patterns, mirrors).
 #[allow(clippy::too_many_arguments)]
+/// Read the copy identity from replay's provenance, never from output order or display names.
+fn feature_copy_instance(body: &ModelBody, copies: usize) -> Result<usize> {
+    use crate::lineage::Operand;
+    let mut instances = std::collections::BTreeSet::new();
+    let mut pending = body.lineage().into_iter().collect::<Vec<_>>();
+    while let Some(lineage) = pending.pop() {
+        for operand in &lineage.operands {
+            match operand.as_ref() {
+                Operand::Copy { instance, .. } | Operand::CopiedTool { instance, .. } => {
+                    instances.insert(*instance);
+                }
+                Operand::Stage(stage) => pending.push(Arc::new(stage.lineage.clone())),
+                _ => {}
+            }
+        }
+    }
+    match instances.first().copied() {
+        Some(instance) if instances.len() == 1 && instance > 0 && instance <= copies => Ok(instance),
+        _ => Err(DocError::Invalid(format!("Cannot determine feature pattern copy instance for body `{}` from its lineage", body.name))),
+    }
+}
+
 fn replay(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -21770,8 +21800,8 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Pattern { features, pattern, bodies, placements, components, join, body_name_template, .. } => {
-            if body_name_template.is_some() && (bodies.is_empty() || !components.is_empty() || *join) {
+        FeatureKind::Pattern { features, pattern, bodies, placements, components, join, body_name_template, body_name_start, .. } => {
+            if body_name_template.is_some() && (!components.is_empty() || *join) {
                 return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
             }
             // Component placements are reconciled on the document after evaluation (#12116).
@@ -21782,7 +21812,34 @@ fn eval_feature_kind(
             let mats = own_copies(doc, vals, st, f)?;
             let before = st.bodies.len();
             if bodies.is_empty() {
-                replay(doc, vals, f, st, features, &mats, history, warning, sources)?;
+                if let Some(template) = body_name_template {
+                    if template.trim().is_empty() || (mats.len() > 1 && !template.contains("{i}")) {
+                        return Err(DocError::Invalid("body_name_template must be nonempty and contain {i} for multiple copies".into()));
+                    }
+                    let mut taken: std::collections::HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+                    replay(doc, vals, f, st, features, &mats, history, warning, sources)?;
+                    let added = st.bodies.get_mut(before..).ok_or_else(|| DocError::Invalid("feature replay removed existing bodies".into()))?;
+                    let mut counts = BTreeMap::<usize, usize>::new();
+                    for body in added {
+                        let instance = feature_copy_instance(body, mats.len())?;
+                        let i = u64::try_from(instance - 1)
+                            .ok()
+                            .and_then(|offset| body_name_start.unwrap_or(1).checked_add(offset))
+                            .ok_or_else(|| DocError::Invalid("body_name_start index overflow".into()))?;
+                        let j = counts.entry(instance).or_default();
+                        *j += 1;
+                        if *j > 1 && !template.contains("{j}") {
+                            return Err(DocError::Invalid("body_name_template requires {j} when a feature copy adds multiple bodies".into()));
+                        }
+                        let name = template.replace("{i}", &i.to_string()).replace("{j}", &j.to_string()).trim().to_string();
+                        if !taken.insert(name.clone()) {
+                            return Err(DocError::Invalid(format!("Body name `{name}` is already in use")));
+                        }
+                        body.name = name;
+                    }
+                } else {
+                    replay(doc, vals, f, st, features, &mats, history, warning, sources)?;
+                }
                 return if *join { join_pattern_copies(st, f, features, bodies, before) } else { Ok(()) };
             }
             // Bodies: each copy is a new body named after its source. Unresolved/missing bodies
@@ -24137,6 +24194,16 @@ mod finger_joint_pattern_tests {
 #[cfg(test)]
 mod display_preparation_tests {
     use super::*;
+
+    #[test]
+    fn copy_identity_keeps_gaps_in_surviving_output_and_refuses_unknown_lineage() {
+        let source = state().bodies.remove(0);
+        // Instance 2 missed: surviving bodies still carry instances 1 and 3.
+        let surviving: Vec<_> =
+            [1, 3].into_iter().map(|instance| ModelBody::traced_new("Copy".into(), moved_copy(&source, source.body.clone(), instance), 2)).collect();
+        assert_eq!(surviving.iter().map(|body| feature_copy_instance(body, 3).unwrap()).collect::<Vec<_>>(), [1, 3]);
+        assert!(feature_copy_instance(&source, 3).is_err());
+    }
 
     fn state() -> ModelState {
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();

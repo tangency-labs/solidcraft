@@ -6063,7 +6063,7 @@ fn body_name_templates_survive_inspect_and_redefine() {
     run(
         &mut s,
         "solid.pattern.rectangular",
-        json!({"bodies":["Seed"],"dir1":[1,0,0],"spacing1":3,"count1":3,"body_name_template":"Block {i}","name":"Pattern1"}),
+        json!({"bodies":["Seed"],"dir1":[1,0,0],"spacing1":3,"count1":3,"body_name_template":"Block {i}","body_name_start":2,"name":"Pattern1"}),
     );
     let inspected = run(&mut s, "timeline.inspect", json!({"feature":"Pattern1"}));
     // The command's geometric parameters live under `pattern` in the saved definition.
@@ -6071,6 +6071,8 @@ fn body_name_templates_survive_inspect_and_redefine() {
     params.as_object_mut().unwrap().remove("type");
     params["bodies"] = inspected["definition"]["bodies"].clone();
     params["body_name_template"] = inspected["definition"]["body_name_template"].clone();
+    params["body_name_start"] = inspected["definition"]["body_name_start"].clone();
+    assert_eq!(params["body_name_start"], 2);
     assert_eq!(params["body_name_template"], "Block {i}");
     let before = body_names(&s);
     run(&mut s, "timeline.redefine", json!({"feature":"Pattern1","command":"solid.pattern.rectangular","params":params}));
@@ -6101,4 +6103,92 @@ fn body_pattern_pinned_list_survives_save_and_redefine() {
     assert_eq!(body_names(&s), ["Seed", "Pinned 1", "Pinned 2"]);
     run(&mut s, "timeline.redefine", json!({"feature":"Pattern1","command":"solid.pattern.rectangular","params":params}));
     assert_eq!(body_names(&s), ["Seed", "Pinned 1", "Pinned 2"]);
+}
+
+#[test]
+fn feature_body_name_templates_start_and_round_trip() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Block 1","name":"Seed"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features":["Seed"],"dir1":[1,0,0],"spacing1":3,"count1":3,"body_name_template":"Block {i}","body_name_start":2}),
+    );
+    assert_eq!(body_names(&s), ["Block 1", "Block 2", "Block 3"]);
+    let saved = serde_json::to_value(&s.doc).unwrap();
+    let pattern = saved["features"].as_array().unwrap().last().unwrap();
+    assert_eq!(pattern["body_name_start"], 2);
+    assert_eq!(pattern["body_name_template"], "Block {i}");
+    s.doc = serde_json::from_value(saved).unwrap();
+    s.refresh();
+    assert_eq!(body_names(&s), ["Block 1", "Block 2", "Block 3"]);
+}
+
+#[test]
+fn body_name_start_zero_and_invalid_values() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Seed"}));
+    let params = json!({"bodies":["Seed"],"dir1":[1,0,0],"spacing1":3,"count1":3,"body_name_template":"Block {i}","body_name_start":0});
+    for start in [json!(-1), json!(1.5), json!("2"), json!(18446744073709551616.0), json!(u64::MAX)] {
+        let mut invalid = params.clone();
+        invalid["body_name_start"] = start;
+        assert!(s.execute("solid.pattern.rectangular", &invalid).is_err());
+    }
+    run(&mut s, "solid.pattern.rectangular", params);
+    assert_eq!(body_names(&s), ["Seed", "Block 0", "Block 1"]);
+}
+
+#[test]
+fn feature_body_name_templates_require_body_index_for_multiple_bodies() {
+    for indexed in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"A","name":"First"}));
+        run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"corner":[0,5,0],"body_name":"B","name":"Second"}));
+        let params = json!({"features":["First","Second"],"dir1":[1,0,0],"spacing1":3,"count1":3,"body_name_template":if indexed { "Copy {i} body {j}" } else { "Copy {i}" }});
+        if indexed {
+            run(&mut s, "solid.pattern.rectangular", params);
+            let mut names = body_names(&s);
+            names.sort();
+            assert_eq!(names, ["A", "B", "Copy 1 body 1", "Copy 1 body 2", "Copy 2 body 1", "Copy 2 body 2"]);
+        } else {
+            let error = s.execute("solid.pattern.rectangular", &params).unwrap_err();
+            assert!(error.to_string().contains("{j}"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn feature_templates_preserve_copy_face_and_edge_names_with_missed_cuts() {
+    fn build(templated: bool) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"}));
+        run(&mut s, "solid.hole", json!({"position":[5,5,10],"diameter":2,"depth":10,"name":"Hole"}));
+        run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"corner":[0,20,0],"body_name":"Seed","name":"SeedFeature"}));
+        let mut params = json!({"features":["Hole","SeedFeature"],"dir1":[1,0,0],"spacing1":15,"count1":4,"name":"Pattern"});
+        if templated {
+            params["body_name_template"] = json!("Copy {i}");
+            params["body_name_start"] = json!(7);
+        }
+        let reply = run(&mut s, "solid.pattern.rectangular", params);
+        assert_eq!(reply["warning"], "3 of 3 cut copies remove no material");
+        s
+    }
+    let plain = build(false);
+    let named = build(true);
+    let plain = plain.model.state();
+    let named = named.model.state();
+    assert_eq!(plain.bodies.len(), named.bodies.len());
+    for (a, b) in plain.bodies.iter().zip(&named.bodies) {
+        let mut a_faces = solidcraft_doc::naming::face_names(a).as_ref().clone();
+        let mut b_faces = solidcraft_doc::naming::face_names(b).as_ref().clone();
+        a_faces.sort();
+        b_faces.sort();
+        assert_eq!(a_faces, b_faces);
+        let mut a_edges = solidcraft_doc::naming::edge_names(a);
+        let mut b_edges = solidcraft_doc::naming::edge_names(b);
+        a_edges.sort();
+        b_edges.sort();
+        assert_eq!(a_edges, b_edges);
+    }
+    assert_eq!(named.bodies.iter().skip(2).map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Copy 7", "Copy 8", "Copy 9"]);
 }
