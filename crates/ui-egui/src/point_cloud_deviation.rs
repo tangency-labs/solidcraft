@@ -490,22 +490,15 @@ fn shown_points(c: &PointCloud, view: View, playing: impl Fn(usize) -> Option<[f
 /// (shown): its index in the cloud, its place in the report, and where it is on screen.
 fn nearest(c: &PointCloud, report: &Report, kept: &[bool], proj: &Proj, pointer: egui::Pos2) -> Option<(usize, usize, egui::Pos2)> {
     let step = report.sample_step.max(1);
-    let mut best: Option<(f32, usize, usize, egui::Pos2)> = None;
-    for (k, d) in report.distances.iter().enumerate() {
-        if d.is_none() {
-            continue;
-        }
+    let shown = report.distances.iter().enumerate().filter(|(_, d)| d.is_some()).filter_map(|(k, _)| {
         let index = k * step;
         if !kept.get(index).copied().unwrap_or(true) {
-            continue;
+            return None;
         }
-        let Some(at) = c.world_point(index).and_then(|p| proj.to_screen(p)) else { continue };
-        let gap = at.distance(pointer);
-        if gap <= PROBE_RADIUS && best.is_none_or(|b| gap < b.0) {
-            best = Some((gap, index, k, at));
-        }
-    }
-    best.map(|(_, index, k, at)| (index, k, at))
+        c.world_point(index).and_then(|p| proj.to_screen(p)).map(|at| ((index, k), at))
+    });
+    // The same nearest-within-reach rule as the sketch glyphs' hover and click.
+    crate::sketch_tools::nearest_glyph(shown, pointer, PROBE_RADIUS).map(|((index, k), at)| (index, k, at))
 }
 
 #[cfg(test)]
