@@ -63,7 +63,7 @@ impl Protocol for SolidCraft {
             effect: control_pending::effect(method, p),
             command,
             steps,
-            long: method == "engine.batch",
+            long: method == "engine.batch" || method == "assistant.wait",
         }
     }
 
@@ -84,7 +84,7 @@ impl Protocol for SolidCraft {
     }
 
     fn stop_on_disconnect(&self, method: &str) -> bool {
-        method == "control.joint_drive"
+        method == "control.joint_drive" || method == "assistant.wait"
     }
 
     /// A plugin package job holds `plugin.install` and `plugin.remove` for every connection.
@@ -101,6 +101,7 @@ impl Protocol for SolidCraft {
             "joint_drive": true,
             "joint_pose": true,
             "live_meshes": solidcraft_engine::io::live_mesh::LIVE_MESH_VERSION,
+            "assistant_bridge": true,
         })
     }
 }
@@ -338,6 +339,8 @@ mod tests {
         let r = watcher(json!({"id": 0, "method": "control.capabilities", "token": token}));
         assert_eq!((&r["ok"], &r["result"]["param_check"]), (&json!(true), &json!(["off", "warn", "strict"])), "{r}");
         assert_eq!(r["result"]["live_meshes"], json!(1), "{r}");
+        // The Assistant bridge's methods (#23624) are advertised, so a client need not probe them.
+        assert_eq!(r["result"]["assistant_bridge"], true, "{r}");
 
         let mut export = open();
         let path = "/private/part.step";

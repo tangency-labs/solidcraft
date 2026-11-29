@@ -225,7 +225,10 @@ fn measure_input_fits_external_sketch_geometry() {
     assert!(fits(accept, &point));
     assert_eq!(d.items(), vec![curve.clone(), point.clone()]);
     assert_eq!(
-        d.candidate(&h.app.session, &Hit::SketchCurve { sketch: 17, id: "line1".into(), straight: true, point: solidcore_record::Vec3::ZERO }),
+        d.candidate(
+            &h.app.session,
+            &Hit::SketchCurve { sketch: 17, id: "line1".into(), straight: true, point: solidcore_record::Vec3::ZERO, ink_frame: None }
+        ),
         Some(curve.clone())
     );
     assert_eq!(
@@ -353,6 +356,24 @@ fn extrude_recall_keeps_a_from_object_offset_visible_without_reusing_its_pick() 
         h.frames(4);
         assert_eq!(scenario::handle_at("dialog:Offset").is_some(), shown, "offset {value:?}");
     }
+}
+
+/// A remembered Combine brings back whether to place the tool and the next rule's values, not the
+/// rules it added: those were picked on that Combine's bodies (#23542).
+#[test]
+fn combine_recall_keeps_place_tool_but_not_its_rules() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    let mut combine = Dialog::for_command(&h.app, "solid.combine").unwrap();
+    let Kind::Combine { placement, .. } = &mut combine.kind else { panic!("combine") };
+    placement.on = true;
+    placement.flip = true;
+    placement.rules.push(serde_json::json!({"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [200, 200, 30]}}));
+    remember(&mut h.app, &combine);
+    let recalled = Dialog::for_command(&h.app, "solid.combine").unwrap();
+    let Kind::Combine { placement, .. } = &recalled.kind else { panic!("combine") };
+    assert!(placement.on && placement.flip, "the choices come back");
+    assert!(placement.rules.is_empty(), "{:?}", placement.rules);
 }
 
 #[test]
@@ -1181,7 +1202,7 @@ fn cell_grid_sketch_shape_sends_the_cell_sketch_and_layout_and_edits_back() {
     if let Kind::CellGrid(c) = &mut d.kind {
         c.shape = 5;
     }
-    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(h.app.tr("error.cell_grid_cell_sketch")));
+    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_cell_sketch")));
     d.inputs[3].items = vec![Sel::Profile { sketch: cell, index: 0 }];
     if let Kind::CellGrid(c) = &mut d.kind {
         // The default clip is snap: a sketched cell sends whole.
@@ -1302,7 +1323,7 @@ fn cell_grid_takes_the_profiles_of_one_sketch() {
     d.take_box(&h.app.session, picks.clone(), false);
     assert_eq!(d.inputs[0].items, [Sel::Profile { sketch: second, index: 0 }]);
     d.inputs[0].items = picks;
-    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(h.app.tr("error.cell_grid_one_sketch")));
+    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_one_sketch")));
 }
 /// The anchor takes a construction point as well as a vertex: the command gets its point; a
 /// pick that names no point in the model is refused.
@@ -1319,7 +1340,7 @@ fn cell_grid_anchor_takes_a_construction_point() {
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(commands[0].1.get("anchor"), Some(&crate::selection::point_value(Vec3::new(5.0, 7.0, 0.0))), "{commands:?}");
     d.inputs[2].items = vec![Sel::ConstructionPoint { name: "Nowhere".into() }];
-    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(h.app.tr("error.cell_grid_anchor")));
+    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_anchor")));
 }
 
 /// A construction point in a moved component is the anchor where the view shows it: the session's
@@ -4164,7 +4185,7 @@ fn pattern_says_why_a_clicked_sketch_is_not_taken() {
     assert!(crate::dialogs::missing_pick(crate::dialogs::SKETCH_NOT_OBJECT), "shown as what to pick, with no Create Issue");
     let _japanese = solidcraft_ui_text::scope("ja");
     assert!(!solidcraft_ui_text::tr_label(crate::dialogs::SKETCH_NOT_OBJECT).is_ascii(), "the hint reads in the user's language");
-    assert!(!solidcraft_ui_text::tr("ui.pattern_object_type_tip").is_ascii(), "so does the Object Type tooltip");
+    assert!(!solidcraft_ui_text::tr_by_id("ui.pattern_object_type_tip").is_ascii(), "so does the Object Type tooltip");
 }
 
 /// Features stored with bare numbers edit with their units written out, as the Plastic ones do
@@ -4539,4 +4560,74 @@ fn editing_a_coil_plane_then_clearing_profile_keeps_the_explicit_axis() {
         assert_eq!(coil_plane_coordinates(&h, &p["base"]), [20.0, 10.0, -20.0]);
     }
     assert_eq!(h.app.session.doc.to_json(), authored);
+}
+
+#[test]
+fn editing_parameter_tapped_holes_keeps_automatic_and_explicit_drills() {
+    for explicit in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"size_name","expression":"M5","unit":"text"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        let mut p = json!({"position":[10,10,10],"thread":"size_name","depth":8});
+        if explicit {
+            p["diameter"] = json!("4.2 mm");
+        }
+        h.app.run("solid.hole", p).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.run("parameters.change", json!({"name":"size_name","expression":"M6"})).unwrap();
+        let mut d = for_feature(&h.app, id, None).unwrap();
+        if let Kind::Hole { depth, opts, .. } = &mut d.kind {
+            assert_eq!(opts.drill.is_some(), explicit);
+            *depth = "7 mm".into();
+        } else {
+            panic!("expected Hole dialog");
+        }
+        for commands in [preview_commands(&h.app, &d).unwrap(), apply_commands(&h.app, &d).unwrap()] {
+            assert_eq!(commands[0].0, "timeline.redefine");
+            let p = &commands[0].1["params"];
+            assert_eq!(p["thread"], "size_name");
+            assert_eq!(p.get("diameter").is_some(), explicit);
+            if explicit {
+                assert_eq!(p["diameter"], "4.2 mm");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
+    for source in ["size_name", "size_name + ''"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"size_name","expression":"M5","unit":"text"})).unwrap();
+        // The blind hole ends at z=2. Reopening on the drilled body can pick that
+        // floor, so repick the original top face when applying the depth edit.
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        let top = face_sel(&h.app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        h.app.run("solid.hole", json!({"position":[10,10,10],"thread":source,"depth":8})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let mut d = for_feature(&h.app, id, None).unwrap();
+        d.inputs[0].items = vec![top];
+        let Kind::Hole { depth, .. } = &mut d.kind else { panic!("expected Hole") };
+        *depth = "7 mm".into();
+        for (cmd, p) in apply_commands(&h.app, &d).unwrap() {
+            assert_eq!(p["params"]["thread"], source);
+            assert!(p["params"].get("diameter").is_none());
+            h.app.run(&cmd, p).unwrap();
+        }
+        h.app.run("parameters.change", json!({"name":"size_name","expression":"M6"})).unwrap();
+        let saved = &h.app.session.doc.feature(id).unwrap().kind;
+        assert!(matches!(saved, solidcraft_engine::doc::FeatureKind::Hole { auto_thread_diameter: true, thread: Some(t), .. } if t == source));
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let drill = solidcraft_engine::doc::parse_tapped_thread("M6").unwrap().tap_drill;
+        let wall =
+            solidcraft_engine::kernel::cylinder_face_at(&state.bodies[0].body, solidcore_record::Vec3::new(10.0 + drill / 2.0, 10.0, 6.0)).unwrap();
+        assert!(wall.internal && (2.0 * wall.radius - drill).abs() < 1e-8);
+        // The diagram derives the same drill, while the command retains the expression.
+        let d = for_feature(&h.app, id, None).unwrap();
+        let Kind::Hole { diameter, opts, .. } = &d.kind else { panic!("expected Hole") };
+        assert_eq!(crate::dialogs_hole::bore_diameter(&h.app.session.doc, diameter, opts, &|_, _| None), Some(drill));
+        h.app.session.doc_mut().set_text_param("size_name", "unknown_size", None).unwrap();
+        let error = preview_commands(&h.app, &d).unwrap_err();
+        assert!(error.contains("unknown tapped thread `unknown_size`"), "{error}");
+    }
 }

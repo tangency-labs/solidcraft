@@ -268,6 +268,37 @@ fn reexpress(s: &mut Session) {
     if !changed.is_empty() {
         set_reexpressed(s.doc_mut(), changed);
     }
+    reexpress_studies(s);
+}
+
+fn reexpress_studies(s: &mut Session) {
+    let changed = reexpressed_studies(&s.doc);
+    if !changed.is_empty() {
+        let doc = s.doc_mut();
+        for (si, ki, points) in changed {
+            if let Some(key) = doc.assembly.studies.get_mut(si).and_then(|m| m.keys.get_mut(ki)) {
+                key.points = points;
+            }
+        }
+    }
+}
+
+fn reexpressed_studies(doc: &Document) -> Vec<(usize, usize, Vec<(f64, f64)>)> {
+    if !doc.assembly.studies.iter().any(|m| m.keys.iter().any(solidcraft_doc::motion::StudyKey::has_exprs)) {
+        return Vec::new();
+    }
+    let params = joints::Params::new(doc);
+    let mut out = Vec::new();
+    for (si, study) in doc.assembly.studies.iter().enumerate() {
+        for (ki, key) in study.keys.iter().enumerate().filter(|(_, k)| k.has_exprs()) {
+            let joint = doc.assembly.joints.iter().find(|j| j.id == key.joint);
+            let (points, _) = solidcraft_doc::motion::expressed_key_points_lenient(&params, &study.name, key, joint);
+            if points != key.points {
+                out.push((si, ki, points));
+            }
+        }
+    }
+    out
 }
 
 /// The joints whose expressions now give other offsets, angles, values or limits: (index, new ones).
@@ -1477,7 +1508,7 @@ fn lateral_value(s: &Session, v: &Value, cmd: &str) -> Result<f64> {
 
 /// The expression a number was typed as, kept so the joint follows the parameters it names
 /// (`None` for a plain number, or for text that names no parameter, such as `"5 mm"`).
-fn typed(v: Option<&Value>) -> Option<String> {
+pub(super) fn typed(v: Option<&Value>) -> Option<String> {
     match v {
         Some(Value::String(t)) if !solidcraft_doc::expr::references(t).is_empty() => Some(t.trim().to_string()),
         _ => None,
@@ -3194,8 +3225,25 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     if let Some(x) = bool_(p, "suppressed") {
         suppress_joints(s.doc_mut(), &[id], x);
     }
+    if let Some(k) = kind
+        && k != was_kind
+        && s.doc.assembly.studies.iter().any(|m| {
+            m.keys.iter().any(|key| {
+                key.has_exprs() && key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index))
+            })
+        })
+    {
+        for study in &mut s.doc_mut().assembly.studies {
+            for key in &mut study.keys {
+                if key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index)) {
+                    key.exprs.clear();
+                }
+            }
+        }
+    }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
-    // is now (a relation's angle is its tilt, which stays; an angle expression keeps driving it).
+    // is now, keeping the turn the joint was given within a half turn (#22215). A relation's
+    // angle is its tilt, which stays; an angle expression keeps driving it.
     if sides
         && p.get("angle").is_none()
         && let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id).filter(|j| !j.kind.is_relation() && j.exprs.angle.is_none()).cloned()
@@ -3275,12 +3323,13 @@ pub(super) fn suppress_joints(doc: &mut solidcraft_doc::Document, ids: &[u64], s
 }
 
 pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
-    let ids: std::collections::BTreeSet<_> = ids.iter().copied().collect();
-    doc.assembly.joints.retain(|joint| !ids.contains(&joint.id));
-    doc.assembly.links.retain(|link| !ids.contains(&link.a) && !ids.contains(&link.b));
+    let ids_set: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+    doc.assembly.joints.retain(|joint| !ids_set.contains(&joint.id));
+    doc.assembly.links.retain(|link| !ids_set.contains(&link.a) && !ids_set.contains(&link.b));
     for group in &mut doc.timeline_groups {
-        group.joints.retain(|id| !ids.contains(id));
+        group.joints.retain(|id| !ids_set.contains(id));
     }
+    doc.remove_configuration_joints(ids);
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
