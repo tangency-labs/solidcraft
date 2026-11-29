@@ -1211,10 +1211,9 @@ fn copies_tangent_to_the_hole_read_one_way_across_the_tolerance_band() {
         assert_eq!(c["status"], "failed", "blind {spacing}: {c}");
         assert!(c["reason"].as_str().is_some_and(|r| r.contains("run into each other")), "blind {spacing}: {c}");
     }
-    for spacing in [6.00001] {
-        let c = blind(spacing);
-        assert_eq!(lines(&c), ["2× Ø6.00 ↧ 5.00"], "blind {spacing}: {c}");
-    }
+    let spacing = 6.00001;
+    let c = blind(spacing);
+    assert_eq!(lines(&c), ["2× Ø6.00 ↧ 5.00"], "blind {spacing}: {c}");
     let mut s = Session::default();
     plate_with_hole(&mut s);
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 6.00001}));
