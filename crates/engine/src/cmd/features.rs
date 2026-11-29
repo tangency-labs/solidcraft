@@ -2051,6 +2051,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         through_all,
         second_follows_first: false,
         through_all_to_corner: through_all,
+        through_all_by_direction: false,
         taper,
         taper2,
         corner,
