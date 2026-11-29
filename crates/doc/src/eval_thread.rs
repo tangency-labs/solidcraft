@@ -247,24 +247,21 @@ impl FaceEnds<'_> {
 
 /// A thread on the cylindrical face at `p`: its size, and the part of the face it runs over.
 pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
-    thread_on_filtered(st, feature, None, None, p, ask)
+    thread_on_in(st, feature, None, None, p, ask)
 }
 
 /// [`thread_on`] restricted to the single body `only` when given (so a coaxial bore of the same
 /// radius on an earlier body cannot steal a Hole Series stage's thread).
 pub(super) fn thread_on_body(st: &ModelState, feature: u64, only: Option<&str>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
-    thread_on_filtered(st, feature, None, only, p, ask)
+    thread_on_in(st, feature, None, only, p, ask)
 }
 
-/// [`thread_on`] for a feature of `component`: a cylindrical face of one of that component's own
-/// bodies is the one meant, when it has one at `p`. Bodies of other components are in their own
-/// coordinates, so two parts built alike (two screws of one size) each have a face at the same
-/// point, and without this the second part's thread went on the first part's body.
-pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
-    thread_on_filtered(st, feature, component, None, p, ask)
-}
-
-fn thread_on_filtered(st: &ModelState, feature: u64, component: Option<u64>, only: Option<&str>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
+/// [`thread_on`] for a feature of `component` (optionally restricted to body `only`): a
+/// cylindrical face of one of that component's own bodies is the one meant, when it has one at
+/// `p`. Bodies of other components are in their own coordinates, so two parts built alike (two
+/// screws of one size) each have a face at the same point, and without this the second part's
+/// thread went on the first part's body.
+pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, only: Option<&str>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
     // The component's own bodies are searched first; the others only when none of its own has
     // a face there (each body searched is tessellated).
     let own = |b: &ModelBody| component.is_some_and(|c| b.component == c);
@@ -1058,7 +1055,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         } else {
             &*st
         };
-        let on = thread_on_in(input, f.id, Some(f.component), face.0, &ask)?;
+        let on = thread_on_in(input, f.id, Some(f.component), None, face.0, &ask)?;
         // Resolve against the starting model, before a modelled thread removes a picked surface.
         if !selected.iter().any(|old| old.info.body == on.info.body && old.cyl == on.cyl) {
             selected.push(on);
