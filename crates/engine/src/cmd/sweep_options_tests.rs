@@ -604,7 +604,6 @@ fn an_open_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
     assert!((got - want).abs() <= 1e-6 * want, "volume {got} vs {want}");
 }
 
-
 /// A round hole tangent to the floor of a swept round groove is cut from the block, one
 /// shell, at the closed-form volume. Saved and reopened, the volume and the area are unchanged.
 ///
