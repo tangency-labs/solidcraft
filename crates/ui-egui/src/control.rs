@@ -1023,6 +1023,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value) ->
         "assistant.read" => with(p, |q| wrap(crate::agent_chat::bridge::read(app, q))),
         "assistant.send" => with(p, |q| wrap(crate::agent_chat::bridge::send(app, ctx, q))),
         "assistant.stop" => with(p, |q| wrap(crate::agent_chat::bridge::stop(app, q))),
+        "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
         "ui.selectOther" => wrap(crate::select_other::control(app, p)),
         "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick(app, &q.item))),
@@ -3969,6 +3970,10 @@ pub(crate) mod tests {
         assert_eq!(waited["result"]["items"], json!([]), "{waited}");
         assert_eq!(h.call("assistant.wait", json!({"timeout_ms": 120_001}))["ok"], false);
         assert_eq!(h.call("assistant.wait", json!({"document": "a", "documents": ["a"]}))["ok"], false);
+        let reset = h.call("assistant.reset", json!({}));
+        assert_eq!(reset["ok"], true, "{reset}");
+        assert_eq!(reset["result"]["reset"], true, "{reset}");
+        assert_eq!(h.call("assistant.reset", json!({"agent": "no-such-agent"}))["ok"], false);
         assert_eq!(h.call("assistant.send", json!({"prompt": "  "}))["ok"], false);
         assert_eq!(h.call("assistant.send", json!({}))["ok"], false, "a prompt is required");
         assert_eq!(h.call("assistant.read", json!({"limit": -1}))["ok"], false);
@@ -3983,6 +3988,7 @@ pub(crate) mod tests {
             ("assistant.read", json!({})),
             ("assistant.send", json!({"prompt": "hello"})),
             ("assistant.stop", json!({})),
+            ("assistant.reset", json!({})),
             ("assistant.wait", json!({})),
         ] {
             let reply = h.call(method, params);

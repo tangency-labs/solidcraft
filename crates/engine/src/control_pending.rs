@@ -184,7 +184,7 @@ mod tests {
             assert!(reads_only(m, &json!({})), "{m}");
             assert_eq!(effect(m, &json!({"document": "a"})), Effect::ReadsOnly, "{m}");
         }
-        for m in ["assistant.send", "assistant.stop"] {
+        for m in ["assistant.send", "assistant.stop", "assistant.reset"] {
             assert!(!reads_only(m, &json!({})), "{m}");
             assert_eq!(effect(m, &json!({"prompt": "x"})), Effect::Changes, "{m}");
         }

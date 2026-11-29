@@ -22,6 +22,7 @@ pub const MESSAGE_TOOLS: &[&str] = &[
     "agent_cursor",
     "assistant_list",
     "assistant_read",
+    "assistant_reset",
     "assistant_send",
     "assistant_stop",
     "assistant_wait",

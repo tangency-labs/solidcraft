@@ -1,15 +1,15 @@
 //! The Assistant bridge for an external harness (#23624, stage 3; #24085): `assistant.list`,
-//! `assistant.read`, `assistant.send`, `assistant.stop` and `assistant.wait` on the control
-//! channel, which the MCP tools `assistant_list`, `assistant_read`, `assistant_send`,
-//! `assistant_stop` and `assistant_wait` call.
+//! `assistant.read`, `assistant.send`, `assistant.stop`, `assistant.reset` and `assistant.wait` on
+//! the control channel, which the MCP tools `assistant_list`, `assistant_read`, `assistant_send`,
+//! `assistant_stop`, `assistant_reset` and `assistant_wait` call.
 //!
 //! A harness (Claude Code, a script) hands small local CAD work to the built-in Assistant of a
 //! design tab and reads back what it did: the diff summaries of its turns, its failed tool calls
 //! and the design's feature errors. It only ever acts as the person typing could:
 //!
-//! - The five methods are the desktop app's own: none is an engine command (so no plugin reaches
+//! - The six methods are the desktop app's own: none is an engine command (so no plugin reaches
 //!   them) and none is in the chat's gate (`gate::METHODS`), so the Assistant itself can never
-//!   list, read, wait on, prompt or stop an Assistant, its own or another tab's.
+//!   list, read, wait on, reset, prompt or stop an Assistant, its own or another tab's.
 //! - Approvals stay in the window. There is no method to answer a question the Assistant asks, and
 //!   a prompt sent here runs under the same mode and policy as one that was typed.
 //! - A tab whose design file lies outside the folders the client may use (`vfs::check`) is not
@@ -27,14 +27,16 @@ use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_engine::io::vfs;
 
-#[cfg(not(target_arch = "wasm32"))]
 use super::agents;
 use super::backend::ToolStatus;
 use super::context::Context as Chips;
-use super::{AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, cancel, cancel_on, shown, start_turn_with_on};
+use super::{
+    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, cancel, cancel_on, configured_allow_paths, decline_all, decline_all_on, end_turn,
+    end_turn_on, shown, start_turn_with_on,
+};
 use crate::SolveApp;
 use crate::control::{ControlRequest, ControlResponse};
-use crate::control_params::{AssistantRead, AssistantSend, AssistantStop, AssistantWait, IdOrName};
+use crate::control_params::{AssistantRead, AssistantReset, AssistantSend, AssistantStop, AssistantWait, IdOrName};
 
 /// Transcript items `assistant.read` returns when `limit` is left out.
 const DEFAULT_READ_LIMIT: usize = 100;
@@ -324,13 +326,51 @@ fn feature_errors(session: &Session) -> Vec<Value> {
         .collect()
 }
 
+/// Compact snapshot of a tab's document/model state for orchestrators (`assistant.read` /
+/// `assistant.wait` with `include_model_summary: true`, or automatically when a waited turn
+/// settles).
+fn model_summary(session: &mut Session) -> Value {
+    let document_revision = session.design_revision();
+    let bodies_count = session.model.state().bodies.len();
+    let features_count = session.doc.features.len();
+    let failed_features: Vec<Value> = session
+        .model
+        .results
+        .iter()
+        .filter_map(|r| {
+            let error = r.error.as_deref()?;
+            Some(json!({
+                "id": r.id,
+                "name": r.name,
+                "error": clip(error, MAX_DETAIL),
+            }))
+        })
+        .take(MAX_LISTED)
+        .collect();
+    json!({
+        "document_revision": document_revision,
+        "bodies_count": bodies_count,
+        "features_count": features_count,
+        "failed_features": failed_features,
+    })
+}
+
 /// Monotonic count of all transcript items seen in `chat`, including evicted ones.
 fn chat_total(chat: &AgentChat) -> u64 {
     chat.evicted_items.saturating_add(chat.items.len() as u64)
 }
 
 /// Build the `assistant.read` snapshot for `tab`.
-fn read_snapshot(chat: &AgentChat, session: &mut Session, tab: &Tab, shared: bool, since: Option<u64>, limit: usize) -> Value {
+fn read_snapshot(
+    chat: &AgentChat,
+    session: &mut Session,
+    tab: &Tab,
+    shared: bool,
+    since: Option<u64>,
+    limit: usize,
+    summary_only: bool,
+    include_model_summary: bool,
+) -> Value {
     let mut out = info(chat, session, tab, shared);
     let first = chat.evicted_items;
     let total = chat_total(chat);
@@ -344,7 +384,21 @@ fn read_snapshot(chat: &AgentChat, session: &mut Session, tab: &Tab, shared: boo
     let seq = |offset: usize| first.saturating_add(offset as u64);
     let document_id = session.document_id.clone();
     let revision = session.design_revision();
-    let items: Vec<Value> = chat.items.iter().enumerate().skip(start).take(end - start).map(|(n, i)| item_json(seq(n), i)).collect();
+    let items: Vec<Value> = if summary_only {
+        let slice = &chat.items[start..end];
+        let last_agent = slice.iter().rposition(|i| matches!(i, Item::Agent { thought: false, .. }));
+        slice
+            .iter()
+            .enumerate()
+            .filter(|(rel, item)| {
+                Some(*rel) == last_agent
+                    || matches!(item, Item::Notice { error: true, .. } | Item::Approval { answer: None, .. } | Item::Permission { answer: None, .. })
+            })
+            .map(|(rel, item)| item_json(seq(start + rel), item))
+            .collect()
+    } else {
+        chat.items.iter().enumerate().skip(start).take(end - start).map(|(n, i)| item_json(seq(n), i)).collect()
+    };
     let changes: Vec<Value> =
         chat.items.iter().enumerate().skip(from).filter(|(_, i)| matches!(i, Item::Changes { .. })).map(|(n, i)| item_json(seq(n), i)).collect();
     let waiting: Vec<Value> = chat.items.iter().enumerate().filter_map(|(n, i)| waiting_json(seq(n), i)).collect();
@@ -355,18 +409,25 @@ fn read_snapshot(chat: &AgentChat, session: &mut Session, tab: &Tab, shared: boo
     put(&mut out, "next", json!(end_seq));
     put(&mut out, "has_more", json!(end_seq < total));
     put(&mut out, "truncated", json!(truncated));
+    if summary_only {
+        put(&mut out, "summary_only", json!(true));
+    }
     put(&mut out, "items", json!(items));
     put(&mut out, "changes", json!(newest(changes)));
     put(&mut out, "waiting_approvals", json!(waiting));
     put(&mut out, "failures", json!(newest(failures)));
     put(&mut out, "feature_errors", json!(feature_errors(session)));
+    if include_model_summary {
+        put(&mut out, "model", model_summary(session));
+    }
     out
 }
 
-/// `assistant.read {document?, since?, limit?}`: the tab's Assistant state, a page of its
-/// transcript (`items`, each with its `index`; `next` is the `since` of the following page), the
-/// summaries of its turns' changes, what waits for approval, its failed calls and error notices,
-/// and the design's current feature errors. `since` also limits `changes` and `failures`.
+/// `assistant.read {document?, since?, limit?, summary_only?, include_model_summary?}`: the tab's
+/// Assistant state, a page of its transcript (`items`, each with its `index`; `next` is the
+/// `since` of the following page), the summaries of its turns' changes, what waits for approval,
+/// its failed calls and error notices, and the design's current feature errors. `since` also
+/// limits `changes` and `failures`.
 pub(crate) fn read(app: &mut SolveApp, q: AssistantRead) -> Result<Value, String> {
     require_shown(app)?;
     let shared = app.preferences.agent_shared_session;
@@ -375,7 +436,9 @@ pub(crate) fn read(app: &mut SolveApp, q: AssistantRead) -> Result<Value, String
     own_chat(app, tab, "assistant.read")?;
     let limit = q.limit.unwrap_or(DEFAULT_READ_LIMIT).clamp(1, MAX_READ_LIMIT);
     let since = q.since;
-    with_chat(app, tab, |chat, session| read_snapshot(chat, session, tab, shared, since, limit)).ok_or_else(gone)
+    let summary_only = q.summary_only;
+    let include_model_summary = q.include_model_summary;
+    with_chat(app, tab, |chat, session| read_snapshot(chat, session, tab, shared, since, limit, summary_only, include_model_summary)).ok_or_else(gone)
 }
 
 /// What sending a prompt to a conversation does next.
@@ -551,6 +614,149 @@ pub(crate) fn stop(app: &mut SolveApp, q: AssistantStop) -> Result<Value, String
     Ok(out)
 }
 
+/// Resolve an agent profile by id or display name (exact id, case-insensitive id, exact name,
+/// case-insensitive name), refusing unknown or ambiguous names with the available entries listed.
+fn resolve_agent<'a>(entries: &'a [agents::Entry], wanted: &str) -> Result<&'a agents::Entry, String> {
+    let key = wanted.trim();
+    if key.is_empty() {
+        return Err("assistant.reset: `agent` must be a non-empty string".into());
+    }
+    let rules: [&dyn Fn(&agents::Entry) -> bool; 4] =
+        [&|e| e.id == key, &|e| e.id.eq_ignore_ascii_case(key), &|e| e.name == key, &|e| e.name.eq_ignore_ascii_case(key)];
+    for rule in rules {
+        let hits: Vec<&agents::Entry> = entries.iter().filter(|e| rule(e)).collect();
+        match hits.as_slice() {
+            [] => {}
+            [one] => return Ok(*one),
+            many => {
+                let ids: Vec<&str> = many.iter().map(|e| e.id.as_str()).collect();
+                return Err(format!("assistant.reset: `{}` matches {} agents ({}): name one by id", clip(key, 80), many.len(), ids.join(", ")));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Err(format!("assistant.reset: unknown agent `{}`; no agents are configured", clip(key, 80)));
+    }
+    let available: Vec<String> = entries.iter().map(|e| if e.name == e.id { e.id.clone() } else { format!("{} ({})", e.id, e.name) }).collect();
+    Err(format!("assistant.reset: unknown agent `{}`; available: {}", clip(key, 80), available.join(", ")))
+}
+
+/// Clear conversation history and state on `chat` (leaving the person's unsent composer draft,
+/// picks and attachments untouched) and either switch to `switch_agent` or start a fresh session
+/// on the live backend.
+fn clear_conversation(
+    chat: &mut AgentChat,
+    session: &mut Session,
+    running: bool,
+    allow_paths: &[std::path::PathBuf],
+    instructions: &str,
+    switch_agent: Option<String>,
+) {
+    chat.confirm_new = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chat.export_tools = None;
+    }
+    chat.items.clear();
+    chat.evicted_items = 0;
+    chat.model_changes_shown = None;
+    chat.all_selected = false;
+    chat.times.clear();
+    chat.turn_warning = None;
+    chat.gallery = None;
+    chat.chips_version += 1;
+    chat.pending.clear();
+    chat.by_path.clear();
+    chat.pending_edit = None;
+    chat.queued = None;
+    chat.last = None;
+    chat.unfinished = None;
+    chat.steering = false;
+    chat.stopped = false;
+    chat.ended = None;
+    chat.seen = None;
+    chat.seen_design = None;
+    chat.discard_end |= running;
+    chat.model_revert = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chat.api_service_tier = None;
+        if let Some(b) = chat.backend.as_mut() {
+            b.set_service_tier(agents::ServiceTier::Default);
+        }
+    }
+    if let Some(new_agent) = switch_agent {
+        let different = chat.agent_id.as_deref() != Some(new_agent.as_str()) || (!chat.running_id.is_empty() && chat.running_id != new_agent);
+        chat.agent_id = Some(new_agent);
+        if different {
+            chat.disconnect_document(session, false);
+            return;
+        }
+    }
+    if matches!(chat.state(), State::Ready | State::Busy) {
+        chat.restore_mode = Some(chat.mode.clone()).filter(|m| !m.is_empty());
+        chat.state = Some(State::Starting);
+        if let Some(b) = chat.backend.as_mut() {
+            b.set_instructions(instructions);
+            b.set_allow_paths(allow_paths);
+            b.new_session();
+        }
+    } else if chat.backend.is_none() && matches!(chat.state(), State::Failed | State::Exited) {
+        chat.state = Some(State::Off);
+    }
+    chat.clear_config();
+}
+
+/// `assistant.reset {document?, agent?}` (#24085): stop any running turn cleanly, clear the tab's
+/// conversation to a fresh zero-context session (leaving the person's unsent composer text, picks,
+/// attachments and the design geometry untouched), and optionally switch the tab's selected agent
+/// profile.
+pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, String> {
+    require_shown(app)?;
+    let shared = app.preferences.agent_shared_session;
+    let open = tabs(app);
+    let tab = resolve(&open, q.document.as_ref())?;
+    own_chat(app, tab, "assistant.reset")?;
+    let entries = agents::entries(app);
+    let switch_agent = match q.agent.as_deref() {
+        Some(wanted) => Some(resolve_agent(&entries, wanted)?.id.clone()),
+        None => None,
+    };
+    let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
+    let instructions = app.preferences.agent_instructions.clone();
+    let default_agent = app.preferences.agent_default.clone();
+    if tab.active {
+        let running = app.agent_chat.state() == State::Busy;
+        if running {
+            cancel(app);
+        }
+        decline_all(app, "the chat was reset");
+        end_turn(app);
+        if !shared {
+            app.chat_jobs.cancel_all();
+        }
+        clear_conversation(&mut app.agent_chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
+    } else {
+        let Some(slot) = app.docs.slot_mut(tab.index) else { return Err(gone()) };
+        let running = slot.agent_chat.state() == State::Busy;
+        if running {
+            cancel_on(&mut slot.agent_chat);
+        }
+        decline_all_on(&mut slot.agent_chat, "the chat was reset");
+        end_turn_on(&mut slot.agent_chat, &mut slot.session);
+        slot.jobs.chat_jobs.cancel_all();
+        clear_conversation(&mut slot.agent_chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+    }
+    let effective_agent = with_chat(app, tab, |chat, _| {
+        agents::pick_entry(&entries, chat.agent_id.as_deref(), &default_agent).map(|e| e.id).or_else(|| chat.agent_id.clone())
+    })
+    .flatten();
+    let mut out = with_chat(app, tab, |chat, session| info(chat, session, tab, shared)).ok_or_else(gone)?;
+    put(&mut out, "reset", json!(true));
+    put(&mut out, "agent", json!(effective_agent));
+    Ok(out)
+}
+
 /// Whether `chat` is actively running a turn or starting up without waiting on a person's approval.
 fn is_running(chat: &AgentChat) -> bool {
     chat.waiting() == 0 && matches!(chat.state(), State::Busy | State::Starting)
@@ -558,8 +764,8 @@ fn is_running(chat: &AgentChat) -> bool {
 
 /// What a deferred `assistant.wait` watches.
 enum WaitTarget {
-    Single { document_id: String, since: Option<u64>, limit: usize },
-    Many { document_ids: Vec<String> },
+    Single { document_id: String, since: Option<u64>, limit: usize, summary_only: bool, include_model_summary: bool },
+    Many { document_ids: Vec<String>, include_model_summary: bool },
 }
 
 /// An `assistant.wait` request waiting for an Assistant tab to settle, emit items past `since`,
@@ -579,7 +785,7 @@ fn eval_wait(app: &mut SolveApp, target: &WaitTarget, timed_out: bool) -> Option
     let shared = app.preferences.agent_shared_session;
     let open = tabs(app);
     match target {
-        WaitTarget::Single { document_id, since, limit } => {
+        WaitTarget::Single { document_id, since, limit, summary_only, include_model_summary } => {
             let Some(tab) = open.iter().find(|t| t.document_id == *document_id) else {
                 return Some(json!({
                     "timed_out": false,
@@ -602,7 +808,8 @@ fn eval_wait(app: &mut SolveApp, target: &WaitTarget, timed_out: bool) -> Option
                 if !ready && !timed_out {
                     return None;
                 }
-                let mut out = read_snapshot(chat, session, tab, shared, *since, *limit);
+                let with_model = *include_model_summary || !running;
+                let mut out = read_snapshot(chat, session, tab, shared, *since, *limit, *summary_only, with_model);
                 put(&mut out, "timed_out", json!(timed_out && !ready));
                 put(&mut out, "closed", json!(false));
                 put(&mut out, "awaiting_approval", json!(chat.waiting() > 0));
@@ -610,7 +817,7 @@ fn eval_wait(app: &mut SolveApp, target: &WaitTarget, timed_out: bool) -> Option
             })
             .flatten()
         }
-        WaitTarget::Many { document_ids } => {
+        WaitTarget::Many { document_ids, include_model_summary } => {
             let mut entries = Vec::with_capacity(document_ids.len());
             let mut any_ready = false;
             for doc_id in document_ids {
@@ -622,6 +829,9 @@ fn eval_wait(app: &mut SolveApp, target: &WaitTarget, timed_out: bool) -> Option
                         let mut row = info(chat, session, tab, shared);
                         put(&mut row, "closed", json!(false));
                         put(&mut row, "awaiting_approval", json!(awaiting));
+                        if *include_model_summary {
+                            put(&mut row, "model", model_summary(session));
+                        }
                         (row, !running)
                     });
                     if let Some((row, ready)) = entry {
@@ -648,9 +858,10 @@ fn eval_wait(app: &mut SolveApp, target: &WaitTarget, timed_out: bool) -> Option
     }
 }
 
-/// `assistant.wait {document?, documents?, since?, timeout_ms?, limit?}` (#24085): return at once
-/// (`Ok(Some(v))`) when the condition is already met or `timeout_ms` is 0, else park the reply on
-/// `app.assistant_waits` (`Ok(None)`) to be completed on a later UI tick without blocking egui.
+/// `assistant.wait {document?, documents?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
+/// (#24085): return at once (`Ok(Some(v))`) when the condition is already met or `timeout_ms` is
+/// 0, else park the reply on `app.assistant_waits` (`Ok(None)`) to be completed on a later UI tick
+/// without blocking egui.
 pub(crate) fn wait(
     app: &mut SolveApp,
     ctx: &egui::Context,
@@ -682,13 +893,19 @@ pub(crate) fn wait(
                 document_ids.push(tab.document_id.clone());
             }
         }
-        WaitTarget::Many { document_ids }
+        WaitTarget::Many { document_ids, include_model_summary: q.include_model_summary }
     } else {
         let open = tabs(app);
         let tab = resolve(&open, q.document.as_ref())?;
         own_chat(app, tab, "assistant.wait")?;
         let limit = q.limit.unwrap_or(DEFAULT_READ_LIMIT).clamp(1, MAX_READ_LIMIT);
-        WaitTarget::Single { document_id: tab.document_id.clone(), since: q.since, limit }
+        WaitTarget::Single {
+            document_id: tab.document_id.clone(),
+            since: q.since,
+            limit,
+            summary_only: q.summary_only,
+            include_model_summary: q.include_model_summary,
+        }
     };
     if let Some(reply) = eval_wait(app, &target, timeout_ms == 0) {
         return Ok(Some(reply));
@@ -802,7 +1019,9 @@ mod tests {
         fn cancel(&mut self) {
             self.note("cancel".into());
         }
-        fn new_session(&mut self) {}
+        fn new_session(&mut self) {
+            self.note("new_session".into());
+        }
         fn answer_permission(&mut self, _key: u64, _option: Option<&str>) {}
         fn authenticate(&mut self, _method: &str) {}
         fn shutdown(&mut self, _wait: bool) {}
@@ -846,7 +1065,7 @@ mod tests {
     }
 
     fn read_of(app: &mut SolveApp, document: Option<IdOrName>) -> Value {
-        read(app, AssistantRead { document, since: None, limit: None }).expect("the tab reads")
+        read(app, AssistantRead { document, ..Default::default() }).expect("the tab reads")
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -910,7 +1129,7 @@ mod tests {
         for name in ["Hidden", secret_text.as_str()] {
             let by = || doc(name);
             let refused = [
-                vfs::scoped(scope(), || read(&mut app, AssistantRead { document: by(), since: None, limit: None })),
+                vfs::scoped(scope(), || read(&mut app, AssistantRead { document: by(), ..Default::default() })),
                 vfs::scoped(scope(), || send(&mut app, &ctx, AssistantSend { prompt: "hello".into(), document: by() })),
                 vfs::scoped(scope(), || stop(&mut app, AssistantStop { document: by() })),
             ];
@@ -925,7 +1144,7 @@ mod tests {
         // Nor by the id it has in the other list of tabs.
         let hidden_id = vfs::scoped(None, || list(&mut app)).expect("unconfined list")["tabs"][1]["document_id"].clone();
         let id = hidden_id.as_str().expect("an id").to_string();
-        let error = vfs::scoped(scope(), || read(&mut app, AssistantRead { document: doc(&id), since: None, limit: None })).expect_err("refused");
+        let error = vfs::scoped(scope(), || read(&mut app, AssistantRead { document: doc(&id), ..Default::default() })).expect_err("refused");
         assert!(!error.contains("secret-part") && !error.contains(&*outside.to_string_lossy()), "{error}");
         assert!(hidden.calls().is_empty(), "nothing was sent to the hidden tab: {:?}", hidden.calls());
         let _ = std::fs::remove_dir_all(&root);
@@ -945,7 +1164,7 @@ mod tests {
         let scope = Some(vfs::PathScope::new([inside]));
         vfs::scoped(scope, || {
             assert_eq!(list(&mut app).expect("lists")["tabs"].as_array().map(Vec::len), Some(0));
-            let error = read(&mut app, AssistantRead { document: None, since: None, limit: None }).expect_err("no default");
+            let error = read(&mut app, AssistantRead::default()).expect_err("no default");
             assert!(error.contains("no default Assistant tab") && !error.contains("shown-secret"), "{error}");
             assert!(send_to(&mut app, &ctx, None, "hello").is_err());
             assert!(stop(&mut app, AssistantStop { document: None }).is_err());
@@ -961,9 +1180,10 @@ mod tests {
         let off = |r: Result<Value, String>| r.expect_err("refused while the Assistant is off");
         for error in [
             off(list(&mut app)),
-            off(read(&mut app, AssistantRead { document: None, since: None, limit: None })),
+            off(read(&mut app, AssistantRead::default())),
             off(send_to(&mut app, &ctx, None, "hello")),
             off(stop(&mut app, AssistantStop { document: None })),
+            off(reset(&mut app, AssistantReset { document: None, agent: None })),
         ] {
             assert!(error.contains("Assistant is turned off"), "{error}");
         }
@@ -1093,8 +1313,9 @@ mod tests {
         assert_eq!(listed["tabs"][1]["connected"], false, "{listed}");
         for error in [
             send_to(&mut app, &ctx, doc("Behind"), "hello").expect_err("refused"),
-            read(&mut app, AssistantRead { document: doc("Behind"), since: None, limit: None }).expect_err("refused"),
+            read(&mut app, AssistantRead { document: doc("Behind"), ..Default::default() }).expect_err("refused"),
             stop(&mut app, AssistantStop { document: doc("Behind") }).expect_err("refused"),
+            reset(&mut app, AssistantReset { document: doc("Behind"), agent: None }).expect_err("refused"),
         ] {
             assert!(error.contains("Keep one chat across design tabs"), "{error}");
         }
@@ -1208,7 +1429,7 @@ mod tests {
     }
 
     fn read_with(app: &mut SolveApp, since: Option<u64>, limit: Option<usize>) -> Value {
-        read(app, AssistantRead { document: None, since, limit }).expect("reads")
+        read(app, AssistantRead { since, limit, ..Default::default() }).expect("reads")
     }
 
     /// Long messages and tool output are cut to what fits an answer.
@@ -1255,9 +1476,16 @@ mod tests {
     /// runs commands of the catalog), no method that answers the person's questions.
     #[test]
     fn the_bridge_is_no_engine_command_and_has_no_approval_method() {
-        for id in
-            ["assistant.list", "assistant.read", "assistant.send", "assistant.stop", "assistant.wait", "assistant.approve", "assistant.permission"]
-        {
+        for id in [
+            "assistant.list",
+            "assistant.read",
+            "assistant.send",
+            "assistant.stop",
+            "assistant.reset",
+            "assistant.wait",
+            "assistant.approve",
+            "assistant.permission",
+        ] {
             assert!(solidcraft_engine::find_command(id).is_none(), "{id} is an engine command");
         }
         assert!(solidcraft_engine::command_specs().iter().all(|c| !c.id.starts_with("assistant.")));
@@ -1274,7 +1502,7 @@ mod tests {
     }
 
     fn empty_wait() -> AssistantWait {
-        AssistantWait { document: None, documents: None, since: None, timeout_ms: None, limit: None }
+        AssistantWait::default()
     }
 
     /// `assistant.wait` returns immediately when the tab is already idle, failed, exited,
@@ -1494,5 +1722,129 @@ mod tests {
         let (res, _rx) = wait_req(&mut app, &ctx, empty_wait());
         let error = res.expect_err("refused while AI is off");
         assert!(error.contains("Assistant is turned off"), "{error}");
+    }
+
+    /// `summary_only` strips intermediate tool-call noise while keeping the latest assistant
+    /// reply, error notices and pending approvals; `include_model_summary` (and settled
+    /// `assistant.wait` replies) include compact model counts and failed features (#24085).
+    #[test]
+    fn read_and_wait_support_summary_only_and_model_summary() {
+        let (mut app, _probe, ctx) = fixture();
+        app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]})).expect("a box");
+        let broken = app.session.model.results.first_mut().expect("a feature");
+        broken.error = Some("Shell thickness invalid".into());
+        let broken_id = broken.id;
+
+        let chat = &mut app.agent_chat;
+        chat.push(Item::User { text: "Build housing".into(), image: false, pictures: Vec::new(), context: Chips::default(), files: Vec::new() });
+        chat.push(Item::Agent { thought: true, text: "thinking...".into() });
+        chat.push(Item::Tool {
+            id: "t1".into(),
+            title: "solid.box".into(),
+            kind: "execute".into(),
+            status: Some(ToolStatus::Completed),
+            input: Some(json!({"command": "solid.box"})),
+            output: Some("ok".into()),
+        });
+        chat.push(Item::Agent { thought: false, text: "Intermediate note".into() });
+        chat.push(Item::Tool {
+            id: "t2".into(),
+            title: "solid.shell".into(),
+            kind: "execute".into(),
+            status: Some(ToolStatus::Completed),
+            input: Some(json!({"command": "solid.shell"})),
+            output: Some("ok".into()),
+        });
+        chat.push(Item::Notice { text: "Shell warning".into(), error: true });
+        chat.push(Item::Agent { thought: false, text: "Final summary reply".into() });
+        chat.push(Item::Permission { key: 9, title: "Export STL".into(), options: Vec::new(), answer: None, plan: None });
+
+        // Default read: full transcript, no `model` key unless requested.
+        let full = read_of(&mut app, None);
+        assert_eq!(full["items"].as_array().map(Vec::len), Some(8), "{full}");
+        assert!(full.get("model").is_none(), "{full}");
+
+        // Compact read + model summary: skips user/thought/tools/earlier agent message.
+        let compact = read(&mut app, AssistantRead { summary_only: true, include_model_summary: true, ..Default::default() }).expect("reads");
+        assert_eq!(compact["summary_only"], true, "{compact}");
+        assert_eq!(compact["next"], 8, "{compact}");
+        let items = compact["items"].as_array().expect("items");
+        assert_eq!(items.len(), 3, "{compact}");
+        assert_eq!((items[0]["index"].as_u64(), items[0]["kind"].as_str()), (Some(5), Some("notice")));
+        assert_eq!((items[1]["index"].as_u64(), items[1]["text"].as_str()), (Some(6), Some("Final summary reply")));
+        assert_eq!((items[2]["index"].as_u64(), items[2]["kind"].as_str()), (Some(7), Some("permission")));
+        let model = &compact["model"];
+        assert_eq!(model["document_revision"], compact["revision"], "{model}");
+        assert_eq!(model["bodies_count"], 1, "{model}");
+        assert_eq!(model["features_count"], 1, "{model}");
+        assert_eq!(model["failed_features"].as_array().map(Vec::len), Some(1), "{model}");
+        assert_eq!(
+            (model["failed_features"][0]["id"].as_u64(), model["failed_features"][0]["error"].as_str()),
+            (Some(broken_id), Some("Shell thickness invalid"))
+        );
+
+        // Settled `assistant.wait` with `summary_only: true` automatically includes `model`.
+        let (res, _rx) = wait_req(&mut app, &ctx, AssistantWait { summary_only: true, ..empty_wait() });
+        let waited = res.expect("wait succeeds").expect("settled returns immediately");
+        assert_eq!(waited["summary_only"], true, "{waited}");
+        assert_eq!(waited["items"].as_array().map(Vec::len), Some(3), "{waited}");
+        assert_eq!(waited["model"]["features_count"], 1, "{waited}");
+        assert_eq!(waited["model"]["bodies_count"], 1, "{waited}");
+    }
+
+    /// `assistant.reset` stops a running turn, clears conversation items/evicted cursor/queues
+    /// while leaving composer text and design geometry untouched, switches configured agents by
+    /// id or display name, and refuses unknown agent names with the available list (#24085).
+    #[test]
+    fn reset_clears_conversation_switches_agent_and_refuses_unknown_agent() {
+        let (mut app, probe, ctx) = fixture();
+        app.preferences.agents.push(agents::AgentConfig { id: "agent-a".into(), name: "Fast Coder".into(), ..Default::default() });
+        app.preferences.agents.push(agents::AgentConfig { id: "agent-b".into(), name: "Deep Reviewer".into(), ..Default::default() });
+        app.agent_chat.agent_id = Some("agent-a".into());
+        app.agent_chat.running_id = "agent-a".into();
+        app.agent_chat.input = "keep my unsent draft".into();
+        app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]})).expect("a box");
+
+        send_to(&mut app, &ctx, None, "First task").expect("started");
+        app.agent_chat.evicted_items = 200;
+        app.agent_chat.pending.push(Pending { text: "queued".into(), image: false, context: Chips::default(), files: Vec::new() });
+
+        // Unknown agent is refused atomically, listing available agents, without clearing state.
+        let err = reset(&mut app, AssistantReset { document: None, agent: Some("missing-agent".into()) }).expect_err("unknown agent refused");
+        assert!(err.contains("unknown agent `missing-agent`") && err.contains("agent-a") && err.contains("Deep Reviewer"), "{err}");
+        assert_eq!(app.agent_chat.state(), State::Busy);
+        assert!(!app.agent_chat.items.is_empty());
+
+        // Reset without switching agent: cancels active turn, clears history/queues/eviction,
+        // starts a fresh backend session, leaves composer draft and design geometry untouched.
+        let reply = reset(&mut app, AssistantReset { document: None, agent: None }).expect("reset succeeds");
+        assert_eq!(reply["reset"], true, "{reply}");
+        assert_eq!(reply["agent"], "agent-a", "{reply}");
+        assert!(app.agent_chat.items.is_empty());
+        assert_eq!(app.agent_chat.evicted_items, 0);
+        assert!(app.agent_chat.pending.is_empty());
+        assert!(app.agent_chat.queued.is_none());
+        assert_eq!(app.agent_chat.input, "keep my unsent draft");
+        assert_eq!(app.session.doc.features.len(), 1, "design geometry untouched");
+        assert!(probe.calls().iter().any(|c| c == "cancel"), "{:?}", probe.calls());
+        assert!(probe.calls().iter().any(|c| c == "new_session"), "{:?}", probe.calls());
+
+        // Reset switching agent by display name: disconnects old backend and updates agent_id.
+        let switched = reset(&mut app, AssistantReset { document: None, agent: Some("Deep Reviewer".into()) }).expect("switch succeeds");
+        assert_eq!(switched["reset"], true, "{switched}");
+        assert_eq!(switched["agent"], "agent-b", "{switched}");
+        assert_eq!(app.agent_chat.agent_id.as_deref(), Some("agent-b"));
+        assert!(app.agent_chat.backend.is_none(), "old backend disconnected on agent switch");
+        assert_eq!(app.agent_chat.state(), State::Off);
+
+        // Background tab reset leaves active tab untouched.
+        let hidden = tab_behind(&mut app, "Behind", None);
+        send_to(&mut app, &ctx, doc("Behind"), "bg task").expect("bg started");
+        app.agent_chat.push(Item::Notice { text: "keep active".into(), error: false });
+        let bg = reset(&mut app, AssistantReset { document: doc("Behind"), agent: Some("agent-a".into()) }).expect("bg reset");
+        assert_eq!((bg["reset"].as_bool(), bg["agent"].as_str()), (Some(true), Some("agent-a")), "{bg}");
+        assert!(behind(&mut app).items.is_empty());
+        assert!(hidden.calls().iter().any(|c| c == "cancel"));
+        assert_eq!(app.agent_chat.items.len(), 1, "active tab untouched");
     }
 }
