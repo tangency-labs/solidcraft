@@ -16,6 +16,7 @@ mod curve2;
 pub mod envelope;
 pub mod history;
 pub mod part;
+pub mod sweep;
 mod topology;
 pub use curve2::Curve2;
 
@@ -31,6 +32,10 @@ pub const MAX_ITEMS: usize = 4_000_000;
 pub const ITEM_BYTES: u64 = 16;
 /// The most items [`item_limit`] allows, whatever the size of the file.
 pub const ITEM_LIMIT_CEILING: usize = 16_000_000;
+/// The most shells, and twice that plus one the regions, a record that comes from outside the
+/// kernel may have: a file, the control channel, pasted data. A record the kernel built keeps no
+/// such cap ([`Brep::validate_built`]); readers that build a record from another format (STEP, the
+/// CAD interchange model) use this as their own bound and say so by name.
 pub const MAX_SHELLS: usize = 1024;
 /// Maximum number of nested geometry edges, with the root at depth zero.
 pub const MAX_DEPTH: usize = 16;
@@ -325,6 +330,14 @@ pub enum Surface {
     Blend {
         definition: Box<blend::BlendDefinition>,
     },
+    /// A screw-swept wall by its definition ([`sweep::SweepDefinition`]): a thread's flank or a
+    /// coil, the profile carried by a screw motion. It has no (u, v) of its own: the face's
+    /// `nurbs` is its net, which the kernel certifies within its bound of the definition, and the
+    /// face's (u, v) are the net's, which the definition's map takes to its own. The kernel
+    /// rebuilds the definition and certifies the net again before the face is an operand.
+    Sweep {
+        definition: Box<sweep::SweepDefinition>,
+    },
 }
 
 /// Why a record is refused.
@@ -350,6 +363,10 @@ pub fn require(condition: bool, message: &'static str) -> Result<()> {
 pub struct Budget {
     used: usize,
     limit: usize,
+    /// Whether the counts of a record's own structure are capped too: its shells and regions.
+    /// True for a record that comes from outside the kernel; a record the kernel built is bounded
+    /// by the inputs it came from ([`Brep::validate_built`]).
+    caps: bool,
     /// The running total that first passed `limit`, or [`usize::MAX`] when that addition
     /// overflowed. Unset until an add fails. [`Brep::validate`] ignores it.
     overflowed: Option<usize>,
@@ -364,6 +381,18 @@ impl Budget {
         Budget {
             used: 0,
             limit,
+            caps: true,
+            overflowed: None,
+        }
+    }
+
+    /// The budget of a record the kernel built in memory: no item budget, and no cap on the
+    /// counts of its own structure.
+    fn built() -> Budget {
+        Budget {
+            used: 0,
+            limit: usize::MAX,
+            caps: false,
             overflowed: None,
         }
     }
@@ -772,6 +801,7 @@ fn surface(s: &Surface, depth: usize, budget: &mut Budget) -> Result<()> {
             definition.validate().map_err(|e| Invalid(e.reason))?;
             budget.add(definition.items())
         }
+        Surface::Sweep { definition } => definition.validate(budget),
     }
 }
 
@@ -831,24 +861,29 @@ impl Brep {
     }
 
     /// [`Brep::validate`] for a record the kernel built in memory (an operation's result, a
-    /// body's own record, a part of a validated record): every check but the item budget. The
-    /// record already sits in memory, its size set by inputs that were bounded where they came
-    /// in, and the checks are linear in it; a cap here would only refuse a real result.
+    /// body's own record, a part of a validated record): every check but the caps that bound a
+    /// record from outside the kernel, which are the item budget and the counts of shells and
+    /// regions that [`MAX_SHELLS`] sets. The record already sits in memory, its size set by inputs
+    /// that were bounded where they came in, and the checks are linear in it; a cap here would only
+    /// refuse a real result.
     pub fn validate_built(&self) -> Result<()> {
-        self.validate_within(&mut Budget::capped(usize::MAX))
+        self.validate_within(&mut Budget::built())
     }
 
     fn validate_within(&self, budget: &mut Budget) -> Result<()> {
         require(self.version == VERSION, "unsupported version")?;
         tolerance(self.tolerance)?;
-        require(
-            !self.shells.is_empty() && self.shells.len() <= MAX_SHELLS,
-            "shell count",
-        )?;
-        require(
-            !self.regions.is_empty() && self.regions.len() <= 2 * MAX_SHELLS + 1,
-            "region count",
-        )?;
+        require(!self.shells.is_empty(), "shell count")?;
+        require(!self.regions.is_empty(), "region count")?;
+        // The caps on shells and regions belong to the item budget: they bound a record before
+        // anything walks it. A record the kernel built is bounded by the inputs it came from, and
+        // a cap here refuses a result that is sound: sewing the patches of a large Form goes
+        // through one record in which every loose patch is a shell of its own, and the sewn body
+        // is a single closed shell (#23997).
+        if budget.caps {
+            require(self.shells.len() <= MAX_SHELLS, "shell count")?;
+            require(self.regions.len() <= 2 * MAX_SHELLS + 1, "region count")?;
+        }
         budget.add(self.regions.len() + self.faces.len() + self.edges.len())?;
         for v in &self.vertices {
             points(&[v.point], budget)?;
@@ -908,12 +943,13 @@ impl Brep {
                             | Surface::Torus { .. }
                             | Surface::PlacedRevolution { .. }
                             | Surface::Blend { .. }
+                            | Surface::Sweep { .. }
                     ),
-                    "NURBS form on a surface that is not a cylinder, cone, sphere, ball patch, torus, revolution or blend",
+                    "NURBS form on a surface that is not a cylinder, cone, sphere, ball patch, torus, revolution, blend or sweep",
                 )?;
             }
-            // A cylinder, cone, sphere, ball patch, torus, revolution or blend is a label: its
-            // geometry is its form.
+            // A cylinder, cone, sphere, ball patch, torus, revolution, blend or sweep is a label:
+            // its geometry is its form.
             require(
                 f.nurbs.is_some()
                     || !matches!(
@@ -925,8 +961,9 @@ impl Brep {
                             | Surface::Torus { .. }
                             | Surface::PlacedRevolution { .. }
                             | Surface::Blend { .. }
+                            | Surface::Sweep { .. }
                     ),
-                "a cylinder, cone, sphere, ball patch, torus, revolution or blend without its NURBS form",
+                "a cylinder, cone, sphere, ball patch, torus, revolution, blend or sweep without its NURBS form",
             )?;
             let [u, v] = parameter_natural(f.parameters())?;
             interval(&f.domain[0], u)?;
