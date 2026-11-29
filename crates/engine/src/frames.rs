@@ -208,17 +208,44 @@ fn pt(p: Vec3) -> Value {
 
 /// A coordinate less a length, each a number or an expression: a number when both are, else an
 /// expression that keeps following their parameters. A size that defines a parameter (`l = 20`)
-/// takes its value, as the parameter doesn't exist yet.
-fn minus(a: &Value, b: &Value) -> Option<Value> {
+/// takes its value, as the parameter doesn't exist while the command runs; the second text names
+/// the parameter instead, for [`name_box_corner`] once it exists.
+fn minus(a: &Value, b: &Value) -> Option<(Value, Option<String>)> {
     if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
-        return serde_json::Number::from_f64(x - y).map(Value::Number);
+        return serde_json::Number::from_f64(x - y).map(|n| (Value::Number(n), None));
     }
     let text = |v: &Value| match v {
         Value::Number(n) => crate::params::number_text(n),
-        Value::String(t) => Some(solidcraft_doc::expr::definition(t).map_or(t.as_str(), |(_, rhs)| rhs).trim().to_string()),
+        Value::String(t) => Some(t.trim().to_string()),
         _ => None,
     };
-    Some(Value::String(format!("({}) - ({})", text(a)?, text(b)?)))
+    let a = text(a)?;
+    let Some((name, rhs)) = b.as_str().and_then(solidcraft_doc::expr::definition) else {
+        return Some((Value::String(format!("({a}) - ({})", text(b)?)), None));
+    };
+    Some((Value::String(format!("({a}) - ({})", rhs.trim())), Some(format!("({a}) - ({})", name.trim()))))
+}
+
+/// After a new box's definitions are stored (`Document::define_inline`), its corner names the
+/// parameters its sizes defined where `Mapper::world_box` shifted it by them, so the corner
+/// follows a later change of the parameter (#22426). The box is the newest one, and a coordinate
+/// is renamed only while it is still the text the command was given.
+pub(crate) fn name_box_corner(doc: &mut solidcraft_doc::Document) {
+    let names = BOX_NAMES.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    if names.is_empty() {
+        return;
+    }
+    let newest = doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).map(|f| f.id).max();
+    let Some(solidcraft_doc::FeatureKind::Box { corner, .. }) = newest.and_then(|id| doc.feature_mut(id)).map(|f| &mut f.kind) else {
+        return;
+    };
+    for (i, given, named) in names {
+        if let Some(e) = corner.get_mut(i)
+            && e.as_str() == given
+        {
+            *e = solidcraft_doc::Expr::new(named);
+        }
+    }
 }
 
 /// The frame of the body a world point lies on (the nearest), or of the named body, with the
@@ -382,7 +409,11 @@ impl Mapper<'_> {
             // reaches back from the mapped corner by its size there.
             if key == "corner" && *reversed {
                 let Some(c) = point.get_mut(i) else { return false };
-                let Some(lowest) = minus(c, s) else { return false };
+                let Some((lowest, named)) = minus(c, s) else { return false };
+                if let (Some(named), Some(given)) = (named, lowest.as_str()) {
+                    let given = given.to_string();
+                    BOX_NAMES.with(|n| n.borrow_mut().push((i, given, named)));
+                }
                 *c = lowest;
             }
             if let Some(k) = SIZES.get(i) {
@@ -716,6 +747,9 @@ thread_local! {
     static OUTER_MOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The picks of the running command.
     static PICKS: std::cell::RefCell<Vec<Pick>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A new box's corner coordinates shifted by a size that defines a parameter: (axis, the text
+    /// given, the text naming the parameter), for [`name_box_corner`].
+    static BOX_NAMES: std::cell::RefCell<Vec<(usize, String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Record that a coordinate of the running command cannot be mapped into its component's frame:
@@ -770,6 +804,7 @@ pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {
 /// Forget the picks of the last command: a new one starts with none.
 pub(crate) fn forget_picks() {
     PICKS.with(|picks| picks.borrow_mut().clear());
+    BOX_NAMES.with(|names| names.borrow_mut().clear());
 }
 
 /// Did this module map the running command's coordinates? (Otherwise a new feature's geometry

@@ -893,6 +893,19 @@ fn primitives_in_a_turned_active_component_take_world_axes() {
         let (lo, hi) = world_bbox(&s, &name);
         assert!(near(lo, want_lo) && near(hi, want_hi), "box {params} after Edit Feature: {lo:?} {hi:?}");
     }
+    // Sizes that define parameters: the corner keeps following them.
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, 10], "length": "kl = 4", "width": "kw = 2", "height": "kh = 1", "operation": "new", "name": "Defined", "body_name": "Defined"}),
+    );
+    let (lo, hi) = world_bbox(&s, "Defined");
+    assert!(near(lo, Vec3::new(0.0, 0.0, 10.0)) && near(hi, Vec3::new(4.0, 2.0, 11.0)), "defined sizes: {lo:?} {hi:?}");
+    for (name, value) in [("kl", "8 mm"), ("kw", "6 mm"), ("kh", "3 mm")] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": value}));
+    }
+    let (lo, hi) = world_bbox(&s, "Defined");
+    assert!(near(lo, Vec3::new(0.0, 0.0, 10.0)) && near(hi, Vec3::new(8.0, 6.0, 13.0)), "changed parameters: {lo:?} {hi:?}");
     for (k, axis) in [json!([0, 0, 1]), json!(["0", "0", "1"])].into_iter().enumerate() {
         let name = format!("Pin{k}");
         run(
