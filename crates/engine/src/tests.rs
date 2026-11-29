@@ -6362,6 +6362,30 @@ fn extrude_from_a_cylinder_sweeps_the_surface_at_both_ends() {
     assert!((lo - 11.0).abs() < 1e-6 && (hi - 16.0).abs() < 1e-6, "{lo} {hi}");
 }
 
+/// A profile that doesn't land wholly on the cylinder's side keeps the level start at z = 18 - 7 = 11,
+/// as 0.52.0 builds it: one wider than the cylinder (3 by 16, volume 240) and one hanging past the
+/// cylinder's end at x = 0 (9 by 4, volume 180), each swept by 5.
+#[test]
+fn extrude_from_a_cylinder_with_an_overhanging_profile_keeps_the_level_start() {
+    for (p0, p1, expected) in [([3, -8], [6, 8], 240.0), ([-3, -2], [6, 2], 180.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0,0,18], "axis": [1,0,0], "radius": 7, "height": 25, "body_name": "Target"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "operation": "new", "body_name": "Probe"}));
+        let result = s.model.results.last().unwrap();
+        assert!(result.error.is_none(), "{p0:?} {p1:?}: {:?}", result.error);
+        let warning = result.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("From Object starts on a plane parallel to the sketch"), "{warning}");
+        assert!(warning.contains("does not lie fully on the curved face"), "{warning}");
+        let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+        assert!((lo - 11.0).abs() < 1e-6, "{p0:?} {p1:?}: {lo}");
+        assert!((hi - 16.0).abs() < 1e-6, "{p0:?} {p1:?}: {hi}");
+        assert!((volume - expected).abs() < 1e-5, "{p0:?} {p1:?}: {volume}");
+    }
+}
+
 /// Until picked-side sphere sections are supported, the upper pick retains its level
 /// start at z=7 with an explicit warning. The 3 by 4 profile swept by 5 has volume 60.
 #[test]

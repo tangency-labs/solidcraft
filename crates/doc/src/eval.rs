@@ -14321,51 +14321,77 @@ fn feature_tools_with_constructor(
             if let Some((bi, fi)) = curved_from.filter(|_| curved_level_because.is_none())
                 && let Some(target) = tst.bodies.get(bi)
             {
-                let face_label = from_name.unwrap_or(&target.name);
-                let refusal = |why: &str| DocError::Invalid(format!("From face {face_label}: {why}"));
-                let shift = extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
-                let distance = if extent.direction == crate::Direction::Negative { -d } else { d };
-                if distance.abs() < 1e-9 {
-                    return Err(refusal("extrude distance is zero"));
-                }
-                let low = shift.min(shift + distance);
-                let high = shift.max(shift + distance);
-                let moved = |h: f64| kernel::transform(&target.body, n * h, Vec3::ZERO, Vec3::Z, 0.0);
-                let lower = moved(low)?;
-                let upper = moved(high)?;
-                let bb = target.body.exact_bounds()?;
-                let [bottom, top] = solidcraft_kernel::affine::span_along(bb.min.into(), bb.max.into(), ss.plane.origin.into(), n.into())
-                    .map_err(|e| refusal(&e.to_string()))?;
-                let margin = target.body.size() * 0.05 + 1.0;
-                let start = bottom + low - margin;
-                let far = top + high + margin;
-                extrude_within_reach([start, far])?;
-                let pick = extent.from.ok_or_else(|| refusal("missing surface point"))?.0;
-                let mut out = Vec::new();
-                for region in &regions {
-                    for tool in centered_extrude(&ss.plane, region, start, far, Some(&ss), thin_roles.as_ref(), CapRoles::ByHeight, None)? {
-                        let section = |body: &Body, h: f64| -> Result<Vec<Traced>> {
-                            kernel::face_split_if_on_face(&tool.body, body, fi, pick + n * h, &ss.plane, start, far)
-                                .map_err(|e| match e {
-                                    kernel::KernelError::Internal(_) => DocError::from(e),
-                                    _ => refusal(&e.to_string()),
-                                })?
-                                .filter(|parts| !parts.is_empty())
-                                .map(|parts| parts.into_iter().map(|part| Traced::step(part, &[&tool])).collect())
-                                .ok_or_else(|| refusal("the whole profile must project onto the picked face exactly"))
-                        };
-                        let below = section(&lower, low)?;
-                        for mut part in section(&upper, high)? {
-                            for cut in &below {
-                                let made = kernel::boolean(&part.body, &cut.body, BoolOp::Cut)?
-                                    .ok_or_else(|| refusal("the surface sections leave no solid"))?;
-                                part = Traced::step(made, &[&part, cut]);
+                // A section is an improvement over the level start only when the whole
+                // attempt succeeds. Discard partial tools on ordinary geometry failures;
+                // an internal kernel failure must still reach the caller.
+                let attempt = (|| -> Result<Vec<Traced>> {
+                    let face_label = from_name.unwrap_or(&target.name);
+                    let refusal = |why: &str| DocError::Invalid(format!("From face {face_label}: {why}"));
+                    let shift = extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                    let distance = if extent.direction == crate::Direction::Negative { -d } else { d };
+                    if distance.abs() < 1e-9 {
+                        return Err(refusal("extrude distance is zero"));
+                    }
+                    let low = shift.min(shift + distance);
+                    let high = shift.max(shift + distance);
+                    let moved = |h: f64| kernel::transform(&target.body, n * h, Vec3::ZERO, Vec3::Z, 0.0);
+                    let lower = moved(low)?;
+                    let upper = moved(high)?;
+                    let bb = target.body.exact_bounds()?;
+                    let [bottom, top] = solidcraft_kernel::affine::span_along(bb.min.into(), bb.max.into(), ss.plane.origin.into(), n.into())
+                        .map_err(|e| refusal(&e.to_string()))?;
+                    let margin = target.body.size() * 0.05 + 1.0;
+                    let start = bottom + low - margin;
+                    let far = top + high + margin;
+                    extrude_within_reach([start, far])?;
+                    let pick = extent.from.ok_or_else(|| refusal("missing surface point"))?.0;
+                    let mut out = Vec::new();
+                    for region in &regions {
+                        for tool in centered_extrude(&ss.plane, region, start, far, Some(&ss), thin_roles.as_ref(), CapRoles::ByHeight, None)? {
+                            let section = |body: &Body, h: f64| -> Result<Vec<Traced>> {
+                                kernel::face_split_if_on_face(&tool.body, body, fi, pick + n * h, &ss.plane, start, far)
+                                    .map_err(|e| match e {
+                                        kernel::KernelError::Internal(_) => DocError::from(e),
+                                        _ => refusal(&e.to_string()),
+                                    })?
+                                    .filter(|parts| !parts.is_empty())
+                                    .map(|parts| parts.into_iter().map(|part| Traced::step(part, &[&tool])).collect())
+                                    .ok_or_else(|| refusal("the whole profile must project onto the picked face exactly"))
+                            };
+                            let below = section(&lower, low)?;
+                            for mut part in section(&upper, high)? {
+                                for cut in &below {
+                                    let made = kernel::boolean(&part.body, &cut.body, BoolOp::Cut)?
+                                        .ok_or_else(|| refusal("the surface sections leave no solid"))?;
+                                    part = Traced::step(made, &[&part, cut]);
+                                }
+                                out.push(part);
                             }
-                            out.push(part);
                         }
                     }
+                    if out.is_empty() {
+                        return Err(refusal("the surface sections leave no solid"));
+                    }
+                    Ok(out)
+                })();
+                match attempt {
+                    Ok(out) => return Ok(out),
+                    Err(e @ DocError::Kernel(kernel::KernelError::Internal(_))) => return Err(e),
+                    Err(e) => {
+                        let why = match &e {
+                            DocError::Invalid(message) if message.ends_with("the surface sections leave no solid") => {
+                                "the surface sections leave no solid"
+                            }
+                            _ => "the profile does not lie fully on the curved face",
+                        };
+                        append_warning(
+                            warning,
+                            format!(
+                                "From Object starts on a plane parallel to the sketch, where the curved face meets the middle of the profiles, not on the face itself, because {why}"
+                            ),
+                        );
+                    }
                 }
-                return Ok(out);
             }
             // A taper of 0 is a straight extrusion (the dialog stores one, and designs carry it);
             // the tapered path refuses a profile with holes without a draft (#13188). A second
