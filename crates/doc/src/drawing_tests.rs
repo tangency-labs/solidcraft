@@ -1304,7 +1304,7 @@ fn sheet_sketch_load_restores_a_missing_spline_tangent_line() {
     input["sketches"][0]["sketch"] = json!(sketch);
     let expected = format!("{} sketch: spline s1 was missing 1 tangent line; it was restored", input["sheets"][0]["name"].as_str().unwrap());
     let loaded = read(&input).unwrap();
-    assert_eq!(loaded.load_warnings, [expected.clone()]);
+    assert_eq!(loaded.load_warnings, std::slice::from_ref(&expected));
     let repaired = &loaded.sketches[0].sketch;
     repaired.validate_spline_handles().unwrap();
     assert!(repaired.curves.iter().any(|curve| {
