@@ -86,6 +86,25 @@ mod weld_tests {
             let bad: WeldSettings = serde_json::from_value(raw).unwrap();
             assert!(bad.validate().is_err(), "{field}={value}");
         }
+        // T50: every butt root, and a backing strip's face only with a backing root on a butt weld
+        let face = crate::weld::WeldPick { point: None, edge: None, face: Some([0., -8., 60.]), body: Some("strip".into()), index: Some(3) };
+        for root in crate::weld::ROOTS {
+            let mut butt = settings.clone();
+            (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), (*root).into());
+            assert!(butt.validate().is_ok(), "{root}");
+            butt.picks.insert("backing".into(), vec![face.clone()]);
+            assert_eq!(butt.validate().is_ok(), crate::weld::BACKING_ROOTS.contains(root), "backing pick with {root}");
+        }
+        let mut butt = settings.clone();
+        (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), "backing_removable".into());
+        for picks in [vec![face.clone(), face.clone()], vec![crate::weld::WeldPick { edge: Some([0.; 3]), face: None, ..face.clone() }]] {
+            butt.picks.insert("backing".into(), picks);
+            assert!(butt.validate().is_err());
+        }
+        let mut fillet = settings.clone();
+        fillet.picks.insert("backing".into(), vec![face]);
+        fillet.root = "backing_permanent".into();
+        assert!(fillet.validate().is_err());
         for typ in crate::weld::TYPES {
             let mut settings = settings.clone();
             settings.weld_type = (*typ).into();
