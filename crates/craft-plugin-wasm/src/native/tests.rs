@@ -2294,6 +2294,32 @@ fn a_component_winch_refuses_is_compiled_with_cranelift_and_runs() {
     assert_eq!(cached_tier(&bytes), Some(Tier::Optimized));
     crate::check_component(&manifest(), &bytes).unwrap();
 }
+/// The hold reproduces a late interrupt thread. 50_000_000 fuel is more than 1 ms of work, so a
+/// running clock must report the deadline even when no epoch tick happened.
+#[test]
+fn fuel_exhausted_before_the_epoch_tick_reports_the_time_limit_not_fuel() {
+    struct ResetHold;
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            super::set_epoch_hold_for_test(Duration::ZERO);
+        }
+    }
+    let _reset = ResetHold;
+    super::set_epoch_hold_for_test(Duration::from_secs(30));
+    let root = import_folder(&[("loop.smp", b"L")]);
+    let mut manifest = importer_manifest(false);
+    let limits = &mut manifest.runtime.as_mut().unwrap().limits;
+    limits.fuel = 50_000_000;
+    limits.deadline_ms = 1;
+    let component = importer_component();
+    let request = crate::ImportRequest { path: root.join("loop.smp"), input_folder: false };
+    let running = App { real_clock: true, ..Default::default() };
+    let failure = crate::run_import(running, &manifest, &component, "convert", &json!({}), &request).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
+    let failure = crate::run_import(App::default(), &manifest, &component, "convert", &json!({}), &request).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
+    std::fs::remove_dir_all(root).unwrap();
+}
 #[test]
 fn an_importer_says_a_valid_file_is_not_supported() {
     let root = import_folder(&[("sketch.smp", b"U"), ("broken.smp", b"I")]);
