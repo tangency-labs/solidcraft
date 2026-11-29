@@ -189,8 +189,9 @@ impl<'f> Face<'f> {
 impl Face<'_> {
     /// The part of the box `u x v` at which the kernel evaluates the face for a parameter
     /// in it: a face not evaluated past its knots (a plane) clamps a parameter to its
-    /// domain, the nearest one inside, so the box's part inside the domain (the box where
-    /// it misses the domain); any other face, the box.
+    /// domain, to the nearest value inside, so for it the box's part inside the domain (the
+    /// box itself where it has none: the face is not enclosed there); any other face, the
+    /// box.
     fn evaluated(&self, u: Ivl, v: Ivl) -> (Ivl, Ivl) {
         let Face::Nurbs {
             net,
@@ -482,16 +483,18 @@ impl Rib<'_, '_> {
 
     /// `sigma`, `sigma'` and `sigma''` over `t`. Over `t` inside `[0, 1]` sigma's value is
     /// also within its sections, between `sigma0` and `sigma0 + d_sigma`: `s(t)` rises
-    /// from 0 to 1 there (`sigma_lin` is in `[0, 1]`), so its rounding outward does not
+    /// from 0 to 1 there (with `sigma_lin` in `[0, 1]`), so its rounding outward does not
     /// carry sigma past the rib's last section, the face's domain end at a rail.
     fn sigma(&self, t: Ivl) -> (Ivl, Ivl, Ivl) {
         let (value, d1, d2) = self.sigma_unclipped(t);
-        if !(0.0 <= t.lo && t.hi <= 1.0) {
+        // `sigma0 + d_sigma`, exactly or between the double nearest it and the next one
+        // toward it (Knuth's TwoSum gives the sum's rounding error where it does not
+        // overflow); held to it only where `s(t)` is known to stay in `[0, 1]`
+        let (end, err) = two_sum(self.sigma0, self.d_sigma);
+        let rises = !(self.odd && self.sigma_lin > 1.0);
+        if !(0.0 <= t.lo && t.hi <= 1.0 && rises && end.is_finite()) {
             return (value, d1, d2);
         }
-        // `sigma0 + d_sigma`, exactly or between the double nearest it and the next one
-        // toward it (Knuth's TwoSum gives the sum's rounding error)
-        let (end, err) = two_sum(self.sigma0, self.d_sigma);
         let end = if err > 0.0 {
             Ivl::new(end, next_up(end))
         } else if err < 0.0 {
@@ -500,20 +503,26 @@ impl Rib<'_, '_> {
             Ivl::from(end)
         };
         let range = Ivl::from(self.sigma0).hull(end);
-        (
-            Ivl::new(cmax(value.lo, range.lo), cmin(value.hi, range.hi)),
-            d1,
-            d2,
-        )
+        let (lo, hi) = (cmax(value.lo, range.lo), cmin(value.hi, range.hi));
+        // both hold the exact sigma(t): apart, one of them does not, and the whole line is
+        // the enclosure no test passes
+        let value = if lo <= hi {
+            Ivl::new(lo, hi)
+        } else {
+            Ivl::whole()
+        };
+        (value, d1, d2)
     }
 
+    /// `sigma`, `sigma'` and `sigma''` over `t`, each holding the exact value: with
+    /// `1 − sigma_lin` enclosed, `s(1)` holds exactly 1.
     fn sigma_unclipped(&self, t: Ivl) -> (Ivl, Ivl, Ivl) {
         let d = Ivl::from(self.d_sigma);
         if self.odd {
             let two = Ivl::from(2.0);
             if self.sigma_lin > 0.0 {
                 let lin = Ivl::from(self.sigma_lin);
-                let quad = Ivl::from(1.0 - self.sigma_lin);
+                let quad = Ivl::from(1.0) - lin;
                 (
                     Ivl::from(self.sigma0) + d * (t * (lin + quad * t)),
                     d * (lin + two * quad * t),
