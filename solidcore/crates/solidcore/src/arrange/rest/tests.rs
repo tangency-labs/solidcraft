@@ -77,6 +77,7 @@ impl Fixture {
             nurbs: None,
             domain: [[-1e3, 1e3], [-1e3, 1e3]],
             loops,
+            bound: 0.,
         });
         self.forward.push(forward);
     }
