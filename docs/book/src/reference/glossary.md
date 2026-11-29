@@ -44,6 +44,14 @@ column for each step.
 - **Elsewhere:** multi-track timeline.
 - **For translators:** not a 2D sketch. Keep "2D" as written.
 
+### 3D Brush
+
+A tool for drawing and erasing freehand strokes in the 3D view.
+
+- **In SolidCraft:** `sketch.brush_3d` starts the tool or adds a stroke by command.
+  `sketch.erase_ink` erases strokes by command.
+- **For translators:** a sketching tool for ideas and annotations.
+
 ### abbe number
 
 Number measuring optical dispersion as `(nd - 1) / (nF - nC)` at the Fraunhofer d, F and C wavelengths.
@@ -958,6 +966,12 @@ flange slope.
 - **Don't use:** catalogue profile, library profile (for the size).
 - **Elsewhere:** standard section, section size, section designation.
 - **For translators:** a steel section's size by name, not a dimension and not a standard part.
+
+### stroke
+
+A freehand curve in a sketch with its own color and diameter.
+
+- **In SolidCraft:** **Edit Stroke**, the `strokes` command input, and the saved `ink_color` and `ink_diameter` fields.
 
 ### surface texture indication
 
