@@ -951,6 +951,70 @@ fn analytic_records_carry_labels_on_their_forms() {
     }
 }
 
+/// A circle or ellipse edge whose label is off its NURBS form is read as that form, and the body
+/// is still read (#23062): the rims of the cylinder above, labelled as circles and as ellipses
+/// of equal radii, read back as those labels; with each label made 1e-9 larger than its form,
+/// each rim reads as its form with no label, and the record is otherwise the same.
+#[test]
+fn a_conic_edge_off_its_form_reads_as_its_nurbs() {
+    let mut k = kernel();
+    let mut b = primitives::create_cylinder(&mut k, Vec3::new(0.0, 0.0, 0.0), 2.0, 5.0).unwrap();
+    // the cylinder of radius 2 and height 5
+    let solid = 20.0 * core::f64::consts::PI;
+    let v = volume(&k, &mut b);
+    assert!((v - solid).abs() <= 1e-9 * solid, "{v}");
+    let (circles, _) = to_record(&mut k, &mut b).unwrap();
+    let rims: Vec<usize> = (0..circles.edges.len())
+        .filter(|&i| {
+            matches!(circles.edges[i].curve, Curve::Circle { .. })
+                && circles.edges[i].nurbs.is_some()
+        })
+        .collect();
+    assert_eq!(rims.len(), 2);
+    let mut ellipses = circles.clone();
+    for &i in &rims {
+        if let Curve::Circle { frame, radius } = &circles.edges[i].curve {
+            ellipses.edges[i].curve = Curve::Ellipse {
+                frame: frame.clone(),
+                radii: [*radius; 2],
+            };
+        }
+    }
+    // the rims as their forms, under no label
+    let mut forms = circles.clone();
+    for &i in &rims {
+        let e = &mut forms.edges[i];
+        e.curve = e.nurbs.take().unwrap();
+    }
+    let read = |k: &mut Kernel, name: &str, r: &Record| {
+        r.validate_built().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (mut back, order) = to_kernel(k, r, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        order_is_total(&order, r, &back);
+        valid(k, &mut back);
+        let v = volume(k, &mut back);
+        assert!((v - solid).abs() <= 1e-9 * solid, "{name}: {solid} -> {v}");
+        to_record(k, &mut back)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .0
+    };
+    for (name, r) in [("circles", &circles), ("ellipses", &ellipses)] {
+        assert_eq!(read(&mut k, name, r), *r, "{name}: on their forms");
+        let mut off = r.clone();
+        for &i in &rims {
+            match &mut off.edges[i].curve {
+                Curve::Circle { radius, .. } => *radius += 1e-9,
+                Curve::Ellipse { radii, .. } => {
+                    for x in radii {
+                        *x += 1e-9;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(read(&mut k, name, &off), forms, "{name}: off their forms");
+    }
+}
+
 /// Uses that go to the kernel bare (without their record pcurves) come back with the kernel's
 /// own trims: on the square sheet, the very lines its record had.
 #[test]
