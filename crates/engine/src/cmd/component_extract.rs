@@ -657,6 +657,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     if !s.visibility.opacity.is_empty() {
         std::sync::Arc::make_mut(&mut s.visibility.opacity).retain_placements(|p| !p.iter().any(|o| inner.contains(o)));
     }
+    s.visibility.disabled_occurrences.retain(|p| !p.iter().any(|o| inner.contains(o)));
     if children.contains(&s.active_component) {
         s.active_component = 0;
         s.active_occurrence_path = None;

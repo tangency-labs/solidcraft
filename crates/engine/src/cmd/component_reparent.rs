@@ -254,10 +254,10 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"occurrence": id, "parent": to, "path": new_path, "transform": transform}))
 }
 
-/// Hidden placements and folders under `old_path` follow it to `new_path`: in the computed copy
+/// Hidden and disabled placements and folders under `old_path` follow it to `new_path`: in the computed copy
 /// before its refresh, and in the session after accepting it, for what was hidden meanwhile.
 pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u64]) {
-    for hidden in &mut s.visibility.hidden_occurrences {
+    for hidden in s.visibility.hidden_occurrences.iter_mut().chain(s.visibility.disabled_occurrences.iter_mut()) {
         if let Some(moved) = rebased(hidden, old_path, new_path) {
             *hidden = moved;
         }

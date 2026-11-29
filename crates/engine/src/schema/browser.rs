@@ -1118,6 +1118,9 @@ pub struct VisibilityState {
     /// Browser folders and groups hidden themselves, by tree key. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_folders: Vec<String>,
+    /// Placements turned off with Enable/Disable, by occurrence path. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_occurrences: Vec<Vec<u64>>,
     /// The bodies and placements drawn below 100% opacity (`browser.opacity`). Present when there
     /// are any.
     #[serde(default, skip_serializing_if = "OpacityState::is_empty")]
@@ -1175,6 +1178,7 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             locked_bodies: v.locked_bodies.clone(),
             hidden_folders: v.hidden_folders.clone(),
             opacity: OpacityState::from(&*v.opacity),
+            disabled_occurrences: v.disabled_occurrences.clone(),
         }
     }
 }
@@ -1298,6 +1302,33 @@ pub struct BrowserVisibilityResult {
     pub isolated: Option<Isolated>,
     /// What is hidden and shown now.
     pub visibility: VisibilityState,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// `occurrence.enable`: turn placements on or off. A disabled placement, with everything inside
+/// it, is drawn see-through; a click on its faces goes through to an enabled part behind it,
+/// while its edges and vertices stay pickable. It still counts in mass, the bill of materials
+/// and joints. Saved with the design and undone like any other change.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OccurrenceEnableParams {
+    /// The placements, each by its occurrence ids from the design down.
+    pub paths: PlacementPaths,
+    /// `true` turns them on, `false` off.
+    pub enabled: bool,
+}
+
+/// What `occurrence.enable` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OccurrenceEnableResult {
+    /// What was asked for.
+    pub enabled: bool,
+    /// How many of the placements changed (those already as asked are not counted).
+    pub changed: usize,
+    /// Every placement turned off now, by occurrence path.
+    pub disabled_occurrences: Vec<Vec<u64>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

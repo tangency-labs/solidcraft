@@ -159,7 +159,9 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     let mut hits: Vec<Value> = Vec::with_capacity(inputs.len());
     for input in &inputs {
         let mut cands = face_candidates(app, &st, &bounds, input, &active_bodies, replaced, include_ghosted, None).unwrap_or_default();
-        cands.sort_by(|a, b| a.t.total_cmp(&b.t));
+        // A disabled placement's faces come after every enabled face, as the mouse picker
+        // takes them: they neither hide nor are picked while an enabled face lies along the ray.
+        sort_enabled_first(app, &mut cands);
         // A section hides the material on the side any plane's normal points at: faces there do
         // not stop a pick, and the cut cap answers where the cut crosses material.
         let kept: Vec<&Cand> = cands.iter().filter(|c| section_keeps(&section, c.point)).collect();
@@ -301,6 +303,12 @@ fn face_candidates(
     Some(out)
 }
 
+/// Face candidates nearest first, those of disabled placements after every enabled one.
+fn sort_enabled_first(app: &SolveApp, cands: &mut [Cand]) {
+    let off = app.session.disabled_bodies();
+    cands.sort_by(|a, b| off.contains(&a.body).cmp(&off.contains(&b.body)).then(a.t.total_cmp(&b.t)));
+}
+
 /// The hit point and outward surface normal in world space. A flat face (constant mesh
 /// normals) is solved exactly against its plane, so a box picks to the last digit; a curved
 /// face keeps the mesh hit (within the display tolerance) and takes its normal interpolated
@@ -427,7 +435,7 @@ pub(crate) fn section_plane_at(app: &SolveApp, pos: Pos2) -> Option<SectionPlane
     let active_bodies = crate::viewport::active_body_names(app);
     let replaced = app.preview.effective_replaced();
     let mut cands = face_candidates(app, &st, &bounds, &input, &active_bodies, replaced, false, None)?;
-    cands.sort_by(|a, b| a.t.total_cmp(&b.t));
+    sort_enabled_first(app, &mut cands);
     let first_kept = cands.iter().find(|c| section_keeps(&section, c.point)).map(|c| c.t);
     section_cap(app, &st, &bounds, &input, &section, first_kept, false, replaced, &active_bodies).map(|c| c.plane)
 }

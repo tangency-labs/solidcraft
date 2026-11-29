@@ -5695,6 +5695,12 @@ pub struct Visibility {
     /// nothing.
     #[serde(skip_serializing_if = "crate::display_opacity::unset")]
     pub opacity: std::sync::Arc<crate::display_opacity::DisplayOpacity>,
+    /// Placements turned off, by exact occurrence path, with all their descendants: still drawn,
+    /// see-through, and still counted in mass, the bill of materials and joints, but a click on
+    /// one of their faces goes through to an enabled part behind it. Their edges and vertices
+    /// stay pickable, so other parts can be sketched and built against them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled_occurrences: Vec<Vec<u64>>,
     /// What Isolate changed, as it was before the first Isolate, for Unisolate. Never saved with
     /// the design: it lives in the session and its undo steps only.
     #[serde(skip)]
@@ -5744,6 +5750,7 @@ impl Visibility {
             && self.locked_bodies.is_empty()
             && self.hidden_folders.is_empty()
             && self.opacity.is_empty()
+            && self.disabled_occurrences.is_empty()
     }
 }
 
