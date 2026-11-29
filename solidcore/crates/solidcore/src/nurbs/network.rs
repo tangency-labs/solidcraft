@@ -53,12 +53,20 @@
 //!   tangent keeps its direction. At a crossing the field is the crossing curve's derivative
 //!   (the surface contains the curve), so that curve's speed where it ends on the conditioned
 //!   curve is scaled too: its placement's end slope is `σ` times the end secant
-//!   ([`Monotone::with_end_factors`]). The corrections are then `σ` times today's, and the whole
-//!   field is `σ` times today's (to the shift that closes a crossing's gap, which is not
-//!   scaled). Every `σ` in `(0, 3]` keeps the placement increasing for any network (Fritsch and
-//!   Carlson's square), so the field and the crossing curves always agree and no strength in
-//!   range is clamped or refused at a crossing; the one exception is a crossing curve between
-//!   exactly two conditioned curves both at 3, which stands still at its middle and is refused
+//!   ([`Monotone::with_end_factors`]). Through three nodes or more the placement's end interval
+//!   runs its strength-1 cubic at another speed (a quartic change of parameter), so the
+//!   placement is as smooth at its inner nodes as at strength 1, and so is the surface. Scaling
+//!   the end cubic's slope instead left a jump in the placement's second derivative at the
+//!   first inner node: a misfit along the curve that the fit, with a simple knot there, met
+//!   only at its finest refinement or not at all (#24168 review). A double knot there in the
+//!   fitting space would fit that placement too, but it would leave the whole surface only C1
+//!   along that parameter line. The corrections are `σ` times today's, and the whole field is
+//!   `σ` times today's (to the shift that closes a crossing's gap, which is not scaled).
+//!   Every `σ` in `(0, 3]` keeps the placement increasing for any network (Fritsch and
+//!   Carlson's square through two nodes; the change of parameter for any `σ` below 5 through
+//!   more), so the field and the crossing curves always agree and no strength in range is
+//!   clamped or refused at a crossing; the one exception is a crossing curve between exactly
+//!   two conditioned curves both at 3, which stands still at its middle and is refused
 //!   ([`NetworkSurfaceRefusal::StrengthFolds`]). G2 uses the same `a` and `c`: the normal part
 //!   of the second derivative is `II(σ d, σ d) = σ² II(d, d)`, so the normal curvature
 //!   `II(d, d) / |d|²` across the curve is the face's at any `σ`. A crossing curve's normal
@@ -1541,7 +1549,8 @@ impl Placement {
 /// take the curve onto `targets` at the crossings `(x, s)` it was measured at. `ends` scales the
 /// curve's speed at its first and last node: the tangent strength of the conditioned curve it
 /// ends on there, 1 elsewhere ([`Monotone::with_end_factors`]; the strengths are in range, so
-/// the map increases).
+/// the map increases; through three nodes or more it is as smooth at the inner nodes as the
+/// map at strength 1).
 fn placement(
     track: &mut Track,
     nodes: &[(f64, f64)],
@@ -6192,20 +6201,107 @@ mod tests {
         }
     }
 
+    /// The parameter in `[lo, hi]` at which `f`, increasing there, reaches `target` (bisection).
+    fn where_reaches(lo: f64, hi: f64, target: f64, f: impl Fn(f64) -> f64) -> f64 {
+        let (mut lo, mut hi) = (lo, hi);
+        for _ in 0..80 {
+            let mid = (lo + hi) / 2.0;
+            if f(mid) < target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo + hi) / 2.0
+    }
+
+    /// The knot of `knots` nearest `x`.
+    fn knot_near(knots: &[f64], x: f64) -> f64 {
+        knots
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs()))
+            .unwrap()
+    }
+
+    /// Across a knot of the surface (the u-knot `u` with `across_u`, else the v-knot `w`): the
+    /// angle (degrees) between the normals of the two polynomial pieces that meet there, and how
+    /// far apart their second derivatives across the knot are (mm per unit²), from the exact
+    /// derivatives of each piece. A simple knot of the cubic surface gives 0 and 0 (it is C2
+    /// there); a double knot would leave it C1, the normals equal and the second derivatives
+    /// apart.
+    fn jump(s: &Surface, u: f64, w: f64, across_u: bool) -> (f64, f64) {
+        let piece = |side: Side| {
+            let (a, b) = if across_u {
+                (side, Side::Left)
+            } else {
+                (Side::Left, side)
+            };
+            let d = s.derivs(u, w, a, b, false, 2, 2).unwrap();
+            let second = if across_u { d[2][0] } else { d[0][2] };
+            (d[1][0].cross(d[0][1]), second)
+        };
+        let ((n0, s0), (n1, s1)) = (piece(Side::Left), piece(Side::Right));
+        let sin = n0.cross(n1).length() / (n0.length() * n1.length());
+        (det::asin(sin.min(1.0)).to_degrees(), s0.distance(s1))
+    }
+
+    /// How far a surface iso-line `at(t)` is from the curve `c` ([`dist_to`]), `t` running over
+    /// the surface's knots `knots` in that direction: the largest at a quarter and three
+    /// quarters of each span, where its fit is checked ([`DIRECTION_SAMPLES`]), and the largest
+    /// at 400 even steps. The fit checks the distance to the placed curve's point at the same
+    /// parameter, which is at least the distance to the curve.
+    ///
+    /// A fit within the tolerance at those samples can be further off between them. On a span
+    /// where its error has the shape of a cubic Hermite's, `f⁗ h⁴ s² (1 − s)² / 24`, the error
+    /// at the samples is `(3/16)²` of the peak's scale and at the middle `(1/4)²`: the fit is
+    /// within `16/9` of the tolerance on the whole span.
+    fn iso_off(knots: &[f64], at: impl Fn(f64) -> Vec3, c: &dyn Fn(f64) -> Vec3) -> [f64; 2] {
+        let off = |t: f64| dist_to(at(t), c);
+        let samples = knots
+            .windows(2)
+            .filter(|k| k[1] > k[0])
+            .flat_map(|k| DIRECTION_SAMPLES.map(|q| k[0] + (k[1] - k[0]) * q))
+            .map(off)
+            .fold(0.0, f64::max);
+        let (lo, hi) = (knots[0], knots[knots.len() - 1]);
+        let dense = (0..=400)
+            .map(|k| off(lo + (hi - lo) * f64::from(k) / 400.0))
+            .fold(0.0, f64::max);
+        [samples, dense]
+    }
+
+    /// The number of spans of a knot vector (its distinct values less one).
+    fn spans(knots: &[f64]) -> usize {
+        knots.windows(2).filter(|k| k[1] > k[0]).count()
+    }
+
+    /// The largest of each of a list of [`iso_off`]s.
+    fn worst_of(offs: &[[f64; 2]]) -> [f64; 2] {
+        offs.iter()
+            .fold([0.0f64; 2], |w, o| [w[0].max(o[0]), w[1].max(o[1])])
+    }
+
     /// G2 with three nodes on each crossing curve and a strength (#24168 review): the cylinder
     /// of radius 10 of [`g2_with_a_tangent_strength_keeps_the_face_curvature`], three u-curves
     /// (the G2 edge, a line at 0.6 rad and the far line at 1.2 rad) and two arcs of the cylinder
-    /// through them. The strength changes only the end interval's slope of each arc's
-    /// placement. The arcs lie in the face, so their normal curvature is the face's at any speed,
-    /// and the surface's normal curvature across the edge is `−1/r` at strengths 0.75 and 1.25,
-    /// within 1e-6 relative (measured 5e-9).
+    /// through them, at strengths 0.5, 0.75, 1.25, 1.5 and 2.
     ///
-    /// Further from 1 the arcs are not fitted (open, #24168 review): through three nodes the
-    /// placement's end interval has the end slope `σ` secants and the inner slope 1, so its
-    /// second derivative at the inner node is `4 (σ − 1)` per unit where the next interval's is
-    /// 0. The arc (12 mm) then jumps by `48 |σ − 1|` mm per unit² in its second derivative,
-    /// which a cubic spline with simple knots misses by about a jump times `h² / 8`: 1.15e-5 mm
-    /// at `|σ − 1| = 0.5` with 512 spans, past the 1e-5 mm tolerance.
+    /// Each arc is placed through three nodes, and the strength sets the speed at its first.
+    /// Scaling the end cubic's slope left the placement C1 at the inner node with a jump of
+    /// `4 (σ − 1)` per unit² in its second derivative, 48 |σ − 1| mm per unit² on the 12 mm arc,
+    /// along the arc's tangent. The fit compares the placed curve point by point, so a cubic
+    /// spline with a simple knot there missed it by about the jump times `h² / 8`: 1.15e-5 mm at
+    /// σ = 0.5 and 1.5, and 2.3e-5 mm at 2, with 512 spans, past the 1e-5 mm tolerance, so these
+    /// were refused as not fitted (at 0.75 and 1.25 the fit needed 289 spans). The end interval
+    /// now runs its strength-1 cubic at another speed ([`Monotone::with_end_factors`]), as
+    /// smooth at the inner node as at strength 1. Every case builds (37 spans across at 0.5, 1.25
+    /// and 2). The curves lie on the surface within the tolerance at
+    /// the fit's samples and within `16/9` of it between them ([`iso_off`]). The surface leaves
+    /// the face tangent to it within 0.01° (the field's tolerance, as at strength 1), with the
+    /// face's normal curvature `−1/r` within 1e-6 relative. Across the line at 0.6 rad the
+    /// surface's pieces meet with the same normal and the same second derivative ([`jump`]):
+    /// the surface stays C2 there.
     #[test]
     fn g2_with_three_nodes_and_a_strength() {
         let r = 10.0;
@@ -6213,13 +6309,14 @@ mod tests {
             let (sn, cs) = det::sin_cos(a);
             v(x, r * cs, r * sn)
         };
-        let arc = |x: f64| {
-            curve(move |t: f64| {
+        let arc_at = move |x: f64| {
+            move |t: f64| {
                 let (sn, cs) = det::sin_cos(1.2 * t);
                 v(x, r * cs, r * sn)
-            })
+            }
         };
-        for sigma in [0.75, 1.25] {
+        let line_at = move |a: f64| move |t: f64| lerp(at(a, 0.0), at(a, 10.0), t);
+        for sigma in [0.5, 0.75, 1.25, 1.5, 2.0] {
             let edge = strong(
                 NetworkCurve {
                     curve: Box::new(F(move |t: f64| v(10.0 * t, r, 0.0))),
@@ -6230,27 +6327,221 @@ mod tests {
                 },
                 sigma,
             );
-            let made = network_surface(
+            let s = built(
                 vec![
                     edge,
                     line(at(0.6, 0.0), at(0.6, 10.0)),
                     line(at(1.2, 0.0), at(1.2, 10.0)),
                 ],
-                vec![arc(0.0), arc(10.0)],
-                TOL,
-            )
-            .unwrap();
-            let s = made.unwrap().nurb.as_ref().unwrap().clone();
+                vec![curve(arc_at(0.0)), curve(arc_at(10.0))],
+            );
             let (du, dv) = domain(&s);
+            let along = |f: f64| du[0] + (du[1] - du[0]) * f;
             let mut worst = 0.0f64;
             for k in 0..=8 {
-                let u = du[0] + (du[1] - du[0]) * f64::from(k) / 8.0;
+                let u = along(f64::from(k) / 8.0);
                 let (su, d1, d2) = partials_v(&s, u, dv[0]);
                 let n = unit(su.cross(d1)).unwrap();
                 worst = worst.max((d2.dot(n).abs() / d1.length_squared() - 1.0 / r).abs() * r);
             }
-            eprintln!("G2, three nodes, σ = {sigma}: |κ − 1/r| r at most {worst:e}");
+            // the curves: the arcs along u = du0 and du1, the lines along w = 0, w(0.6) and 1
+            let w6 = where_reaches(dv[0], dv[1], 0.6, |w| {
+                let p = eval(&s, du[0], w);
+                det::atan2(p.z, p.y)
+            });
+            let (ku, kv) = (s.u_knots(), s.v_knots());
+            let off = worst_of(&[
+                iso_off(kv, |w| eval(&s, du[0], w), &arc_at(0.0)),
+                iso_off(kv, |w| eval(&s, du[1], w), &arc_at(10.0)),
+                iso_off(ku, |u| eval(&s, u, dv[0]), &line_at(0.0)),
+                iso_off(ku, |u| eval(&s, u, w6), &line_at(0.6)),
+                iso_off(ku, |u| eval(&s, u, dv[1]), &line_at(1.2)),
+            ]);
+            // tangency along the edge, and the pieces across the inner line
+            let knot = knot_near(kv, w6);
+            let (mut tangent, mut normal_jump, mut second_jump) = (0.0f64, 0.0f64, 0.0f64);
+            for k in 0..=40 {
+                let u = along(f64::from(k) / 40.0);
+                tangent = tangent.max(normal_off(&s, u, dv[0], v(0.0, 1.0, 0.0)));
+                let (n, d2) = jump(&s, u, knot, false);
+                normal_jump = normal_jump.max(n);
+                second_jump = second_jump.max(d2);
+            }
+            eprintln!(
+                "G2, three nodes, σ = {sigma}: |κ − 1/r| r at most {worst:.1e}; curves off by {:.2e} mm at the samples, {:.2e} mm between; {tangent:.1e}° off the face; across the inner line normals {normal_jump:e}°, S_vv {second_jump:e}",
+                off[0], off[1]
+            );
             assert!(worst < 1e-6, "σ = {sigma}: {worst:e}");
+            assert!(
+                off[0] < TOL.fit && off[1] < TOL.fit * 16.0 / 9.0,
+                "σ = {sigma}: curves off by {off:?}"
+            );
+            assert!(tangent < 0.01, "σ = {sigma}: {tangent}°");
+            assert!((knot - w6).abs() < 1e-9, "σ = {sigma}: {knot} vs {w6}");
+            assert!(
+                normal_jump < 1e-9 && second_jump < 1e-9,
+                "σ = {sigma}: {normal_jump:e}°, {second_jump:e}"
+            );
+        }
+    }
+
+    /// The trough z = y² / 40 over [0, 10]² (#24168 review): u-curves at y = 0, 5 and 10 (lines
+    /// along x), v-curves at x = 0, 5 and 10 (the parabolas `(x, 10 t, 2.5 t²)`). The first
+    /// u-curve is G1 against the plane z = 0 (the trough's tangent plane along it, outward +y)
+    /// at the strength `su`; with `sv`, the first v-curve is G1 against the trough's tangent
+    /// plane along x = 0 (outward +x) at that strength. Each curve crosses three curves, so each
+    /// placement that a strength speeds has an inner node.
+    fn trough(su: f64, sv: Option<f64>) -> Surface {
+        let mut us = vec![strong(
+            NetworkCurve {
+                curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+                condition: Some(Condition::new(
+                    Continuity::G1,
+                    Box::new(Plane) as Box<dyn CrossFace>,
+                )),
+            },
+            su,
+        )];
+        for y in [5.0, 10.0] {
+            us.push(curve(move |t: f64| v(10.0 * t, y, y * y / 40.0)));
+        }
+        let side = |x: f64| move |t: f64| v(x, 10.0 * t, 2.5 * t * t);
+        let first = match sv {
+            Some(sv) => strong(
+                NetworkCurve {
+                    curve: Box::new(F(side(0.0))),
+                    condition: Some(Condition::new(
+                        Continuity::G1,
+                        Box::new(Given(|at: Vec3| {
+                            let norm = (1.0 + det::powi(at.y / 20.0, 2)).sqrt();
+                            FaceFrame {
+                                normal: v(0.0, -at.y / 20.0, 1.0) / norm,
+                                outward: v(1.0, 0.0, 0.0),
+                                form: [0.0; 3],
+                            }
+                        })) as Box<dyn CrossFace>,
+                    )),
+                },
+                sv,
+            ),
+            None => curve(side(0.0)),
+        };
+        built(us, vec![first, curve(side(5.0)), curve(side(10.0))])
+    }
+
+    /// [`trough`]'s checks: how far its iso-lines are from the six curves (mm, [`iso_off`]);
+    /// the largest angle (degrees) between its normal and the plane's along the first u-curve,
+    /// and the trough's along the first v-curve; and across the knots at the inner curves
+    /// (y = 5 and x = 5) the largest angle between the normals of the pieces that meet there
+    /// (degrees) and the largest gap between their second derivatives across (mm per unit²,
+    /// [`jump`]); and the surface's spans along u and v.
+    fn trough_report(s: &Surface) -> ([f64; 2], [f64; 2], f64, f64, [usize; 2]) {
+        let (du, dv) = domain(s);
+        let w5 = where_reaches(dv[0], dv[1], 5.0, |w| eval(s, du[0], w).y);
+        let u5 = where_reaches(du[0], du[1], 5.0, |u| eval(s, u, dv[0]).x);
+        let side = |x: f64| move |t: f64| v(x, 10.0 * t, 2.5 * t * t);
+        let row = |y: f64| move |t: f64| v(10.0 * t, y, y * y / 40.0);
+        let (ku, kv) = (s.u_knots(), s.v_knots());
+        let off = worst_of(&[
+            iso_off(kv, |w| eval(s, du[0], w), &side(0.0)),
+            iso_off(kv, |w| eval(s, u5, w), &side(5.0)),
+            iso_off(kv, |w| eval(s, du[1], w), &side(10.0)),
+            iso_off(ku, |u| eval(s, u, dv[0]), &row(0.0)),
+            iso_off(ku, |u| eval(s, u, w5), &row(5.0)),
+            iso_off(ku, |u| eval(s, u, dv[1]), &row(10.0)),
+        ]);
+        let (kw, ku) = (knot_near(kv, w5), knot_near(ku, u5));
+        assert!(
+            (kw - w5).abs() < 1e-9 && (ku - u5).abs() < 1e-9,
+            "{kw} {w5} {ku} {u5}"
+        );
+        let (mut tangent, mut normal_jump, mut second_jump) = ([0.0f64; 2], 0.0f64, 0.0f64);
+        for k in 0..=40 {
+            let f = f64::from(k) / 40.0;
+            let (u, w) = (du[0] + (du[1] - du[0]) * f, dv[0] + (dv[1] - dv[0]) * f);
+            let y = eval(s, du[0], w).y;
+            tangent = [
+                tangent[0].max(normal_off(s, u, dv[0], v(0.0, 0.0, 1.0))),
+                tangent[1].max(normal_off(s, du[0], w, v(0.0, -y / 20.0, 1.0))),
+            ];
+            for (n, d2) in [jump(s, u, kw, false), jump(s, ku, w, true)] {
+                normal_jump = normal_jump.max(n);
+                second_jump = second_jump.max(d2);
+            }
+        }
+        let count = [spans(s.u_knots()), spans(s.v_knots())];
+        (off, tangent, normal_jump, second_jump, count)
+    }
+
+    /// G1 with curves inside the network and a strength (#24168 review): [`trough`] with its
+    /// first u-curve conditioned at strengths 0.25, 0.5, 2 and 3 (and 1). Each v-curve is placed
+    /// through three nodes with its first slope scaled. These built before, but the jump that
+    /// scaling the end cubic's slope left at the inner node
+    /// ([`g2_with_three_nodes_and_a_strength`]) held the v fit to its finest refinement:
+    /// [`MAX_SPANS`] spans at strength 3 against 8 at strength 1 (on the arcs of that test with a
+    /// G1 edge: 256 spans at 0.5, [`MAX_SPANS`] at 2 and 3). Now every
+    /// case builds in fewer than [`MAX_SPANS`] (32 at 0.25 to 2, 64 at 3); the curves lie on the
+    /// surface within the tolerance at the fit's samples and within `16/9` of it between them
+    /// ([`iso_off`]); the surface leaves the plane tangent to it within 0.01°; and across the
+    /// inner curves its pieces meet with the same normal and second derivative: it is C2 there.
+    #[test]
+    fn g1_with_curves_inside_and_a_strength() {
+        for sigma in [0.25, 0.5, 1.0, 2.0, 3.0] {
+            let s = trough(sigma, None);
+            let (off, tangent, normal_jump, second_jump, count) = trough_report(&s);
+            eprintln!(
+                "trough G1, σ = {sigma}: curves off by {:.2e} mm at the samples, {:.2e} mm between; {:.1e}° off the plane; across the inner curves normals {normal_jump:e}°, second derivatives {second_jump:e}; spans {count:?}",
+                off[0], off[1], tangent[0]
+            );
+            assert!(count[1] < MAX_SPANS, "σ = {sigma}: {count:?} spans");
+            assert!(
+                off[0] < TOL.fit && off[1] < TOL.fit * 16.0 / 9.0,
+                "σ = {sigma}: curves off by {off:?}"
+            );
+            assert!(tangent[0] < 0.01, "σ = {sigma}: {tangent:?}");
+            assert!(
+                normal_jump < 1e-9 && second_jump < 1e-9,
+                "σ = {sigma}: {normal_jump:e}°, {second_jump:e}"
+            );
+        }
+    }
+
+    /// Conditions on both directions with curves inside the network and strengths (#24168
+    /// review): [`trough`] with its first u-curve and its first v-curve conditioned, at
+    /// strengths 0.25, 0.5, 2 and 3 on one, on the other and on both, and 0.5 with 2. Every
+    /// placement a strength speeds has an inner node. The checks of
+    /// [`g1_with_curves_inside_and_a_strength`] hold along both directions, the tangency on
+    /// both faces (at most 0.004° off the trough, at 2).
+    #[test]
+    fn both_ways_with_curves_inside_and_strengths() {
+        let mut cases: Vec<[f64; 2]> = vec![[1.0, 1.0]];
+        for s in [0.25, 0.5, 2.0, 3.0] {
+            cases.extend([[s, 1.0], [1.0, s], [s, s]]);
+        }
+        cases.extend([[0.5, 2.0], [2.0, 0.5]]);
+        for [su, sv] in cases {
+            let s = trough(su, Some(sv));
+            let (off, tangent, normal_jump, second_jump, count) = trough_report(&s);
+            eprintln!(
+                "trough both ways, [{su}, {sv}]: curves off by {:.2e} mm at the samples, {:.2e} mm between; {:.1e}° off the plane, {:.1e}° off the trough; across the inner curves normals {normal_jump:e}°, second derivatives {second_jump:e}; spans {count:?}",
+                off[0], off[1], tangent[0], tangent[1]
+            );
+            assert!(
+                count[0] < MAX_SPANS && count[1] < MAX_SPANS,
+                "[{su}, {sv}]: {count:?} spans"
+            );
+            assert!(
+                off[0] < TOL.fit && off[1] < TOL.fit * 16.0 / 9.0,
+                "[{su}, {sv}]: curves off by {off:?}"
+            );
+            assert!(
+                tangent[0] < 0.01 && tangent[1] < 0.01,
+                "[{su}, {sv}]: {tangent:?}"
+            );
+            assert!(
+                normal_jump < 1e-9 && second_jump < 1e-9,
+                "[{su}, {sv}]: {normal_jump:e}°, {second_jump:e}"
+            );
         }
     }
 
