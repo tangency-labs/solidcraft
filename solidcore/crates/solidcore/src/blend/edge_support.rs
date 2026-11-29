@@ -1,0 +1,238 @@
+//! A sharp convex edge as a rolling ball's support: the pipe of the ball's radius about the
+//! edge over the fan between its two faces' normals, moved in by that radius.
+
+use crate::curve::curve::Curve;
+use crate::error::Result;
+use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
+use crate::geom::vector2d::Point2;
+use crate::geom::vector3d::{Point3, Vec3};
+use crate::kernel::Kernel;
+use crate::math::det::atan2;
+use crate::nurbs::knots::Side;
+use crate::surface::cone::Cone;
+use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+use crate::surface::surface::Surface;
+use crate::surface::torus::{Torus, TorusOptions};
+
+/// A sharp convex edge as a rolling ball's support: its curve, held as the pipe of the ball's
+/// radius about it, over the fan between its two faces' normals, moved in by that radius.
+pub struct EdgeSupport {
+    /// `OffsetSurface(-sigma r, pipe)`: its point is the edge's point; its normal is the pipe's.
+    pub surface: Surface,
+    /// The offset that gives the pipe back (`sigma r`): the solver's signed offset on this side.
+    pub offset: f64,
+}
+
+/// The spine the pipe runs about.
+enum Spine {
+    Circle { frame: Axis2Placement, radius: f64 },
+    Line { point: Point3, dir: Vec3 },
+}
+
+impl Spine {
+    /// The spine's point nearest to `q`.
+    fn nearest(&self, q: Point3) -> Point3 {
+        match self {
+            Self::Circle { frame, radius } => {
+                let c = frame.origin();
+                let z = frame.z_axis();
+                let d = q - c;
+                let planar = d - z * d.dot(z);
+                let n = planar.length();
+                if n > 0.0 {
+                    c + planar * (radius / n)
+                } else {
+                    c + frame.x_axis() * *radius
+                }
+            }
+            Self::Line { point, dir } => *point + *dir * (q - *point).dot(*dir),
+        }
+    }
+}
+
+/// The tube angle (degrees) of the unit normal `n` at the circle's point `p`: `atan2(n . z, n . rho)`
+/// with `rho` the unit radial at `p`.
+fn circle_tube_angle(frame: &Axis2Placement, p: Point3, n: Vec3) -> Result<f64> {
+    let z = frame.z_axis();
+    let d = p - frame.origin();
+    let rho = (d - z * d.dot(z)).unitize()?;
+    Ok(atan2(n.dot(z), n.dot(rho)).to_degrees())
+}
+
+/// The support of the edge `curve` over `ivl` between the faces with outward unit `normals` at
+/// the parameter `at`, for a ball of `radius`: the pipe about the edge over the fan from the
+/// first normal to the second, moved in by its radius toward the centre. `None` where the curve
+/// is neither a line nor a circle, the normals are parallel or span 180 degrees or more, or the
+/// radius is not positive and finite.
+pub fn edge_support(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: Extent1d,
+    normals: [Vec3; 2],
+    at: f64,
+    radius: f64,
+) -> Result<Option<EdgeSupport>> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Ok(None);
+    }
+    let p = curve.evaluate_point(k, at)?;
+    if let Some((frame, major, _, _)) = curve.is_arc(k, 5, 1.0e-8)? {
+        let t0 = circle_tube_angle(&frame, p, normals[0])?;
+        let t1 = circle_tube_angle(&frame, p, normals[1])?;
+        let (lo, hi) = (t0.min(t1), t0.max(t1));
+        if hi - lo >= 180.0 || hi - lo <= 0.0 {
+            return Ok(None);
+        }
+        let domain = Extent2d::from_bounds(0.0, lo, 360.0, hi);
+        let torus = Torus::create_canonical(
+            k,
+            &frame,
+            major,
+            radius,
+            TorusOptions::default(),
+            Some(&domain),
+        )?;
+        let pipe: Surface = torus.into();
+        return finish(k, pipe, Spine::Circle { frame, radius: major }, radius).map(Some);
+    }
+    if let Some((point, dir)) = curve.is_line(k, 3, 1.0e-8)? {
+        let dir = dir.unitize()?;
+        let n0 = normals[0];
+        let n1 = normals[1];
+        let x = (n0 - dir * n0.dot(dir)).unitize()?;
+        let y_raw = dir.cross(x);
+        let e = atan2(n1.dot(y_raw), n1.dot(x));
+        if e.abs().to_degrees() >= 180.0 || e == 0.0 {
+            return Ok(None);
+        }
+        // The sweep runs from x toward the second normal: flip y so that the angle is positive.
+        let sign = if e > 0.0 { 1.0 } else { -1.0 };
+        let y = y_raw * sign;
+        let frame = Axis2Placement::new(point + dir * ivl.min(), x, y);
+        let height = ivl.max() - ivl.min();
+        let cylinder = Cone::create_canonical_bounded_cylinder(
+            k,
+            &frame,
+            radius,
+            0.0,
+            e.abs().to_degrees(),
+            height,
+        )?;
+        let pipe: Surface = cylinder.into();
+        return finish(k, pipe, Spine::Line { point, dir }, radius).map(Some);
+    }
+    Ok(None)
+}
+
+/// Moves the pipe in by its radius on the side the pipe's normal faces away from the spine.
+fn finish(k: &Kernel, pipe: Surface, spine: Spine, radius: f64) -> Result<EdgeSupport> {
+    let domain = pipe.natural_uv_domain_with_nurb(k)?;
+    let mid = Point2::new(
+        0.5 * (domain.min().x + domain.max().x),
+        0.5 * (domain.min().y + domain.max().y),
+    );
+    let q = pipe.evaluate_point(k, mid)?;
+    let n = pipe.evaluate_normal(k, mid, Side::Left, Side::Left)?;
+    let outward = q - spine.nearest(q);
+    let sigma = if n.dot(outward) >= 0.0 { 1.0 } else { -1.0 };
+    let moved = OffsetSurface::new(k, -sigma * radius, pipe, true, SS_UNKNOWN)?;
+    Ok(EdgeSupport {
+        surface: moved.into(),
+        offset: sigma * radius,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curve::ellipse::Ellipse;
+    use crate::curve::line::Line;
+
+    fn k() -> Kernel {
+        Kernel::default()
+    }
+
+    /// The support's point at each of 9 parameter pairs and its offset pipe's point, with the
+    /// pipe's distance from the edge (`radius` for the pipe).
+    fn check_support(
+        k: &Kernel,
+        e: &EdgeSupport,
+        radius: f64,
+        dist: impl Fn(Point3) -> f64,
+        in_fan: impl Fn(Point3) -> bool,
+    ) {
+        let surf = &e.surface;
+        let d = surf.natural_uv_domain_with_nurb(k).unwrap();
+        let pipe = OffsetSurface::new(k, e.offset, surf.clone_for_evaluation().unwrap(), false, SS_UNKNOWN)
+            .unwrap();
+        for i in 0..3 {
+            for j in 0..3 {
+                let f = |lo: f64, hi: f64, s: usize| lo + (hi - lo) * (s as f64) / 2.0;
+                let uv = Point2::new(f(d.min().x, d.max().x, i), f(d.min().y, d.max().y, j));
+                let on_edge = surf.evaluate_point(k, uv).unwrap();
+                assert!(dist(on_edge) < 1e-12);
+                let p = pipe.evaluate_point(k, uv).unwrap();
+                assert!((dist(p) - radius).abs() < 1e-12);
+                assert!(in_fan(p));
+            }
+        }
+    }
+
+    #[test]
+    fn circle_support_is_the_pipe_over_the_fan() {
+        let k = k();
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical_circle(&k, &frame, 7.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = Extent1d::from_min_max(0.0, 360.0);
+        let normals = [Vec3::Z, Vec3::X];
+        let e = edge_support(&k, &curve, ivl, normals, 0.0, 10.0)
+            .unwrap()
+            .unwrap();
+        let dist = |q: Point3| {
+            let rho = (q.x * q.x + q.y * q.y).sqrt();
+            ((rho - 7.0).powi(2) + (q.z - 10.0).powi(2)).sqrt()
+        };
+        let in_fan = |q: Point3| {
+            let rho = (q.x * q.x + q.y * q.y).sqrt();
+            q.z >= 10.0 - 1e-12 && rho >= 7.0 - 1e-12
+        };
+        check_support(&k, &e, 10.0, dist, in_fan);
+    }
+
+    #[test]
+    fn line_support_is_the_pipe_over_the_fan() {
+        let k = k();
+        let curve: Curve = Line::create_canonical(Point3::new(1.5, 0.0, 0.0), Vec3::Z).into();
+        let ivl = Extent1d::from_min_max(0.0, 20.0);
+        let normals = [Vec3::Y, Vec3::X];
+        let e = edge_support(&k, &curve, ivl, normals, 5.0, 3.0)
+            .unwrap()
+            .unwrap();
+        let dist = |q: Point3| ((q.x - 1.5).powi(2) + q.y * q.y).sqrt();
+        let in_fan = |q: Point3| q.x >= 1.5 - 1e-12 && q.y >= -1e-12;
+        check_support(&k, &e, 3.0, dist, in_fan);
+    }
+
+    #[test]
+    fn ellipse_arc_has_no_support() {
+        let k = k();
+        let frame = Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical(
+            &k,
+            &frame,
+            3.0,
+            2.0,
+            Some(&Extent1d::from_min_max(0.0, 90.0)),
+            None,
+        )
+        .unwrap()
+        .into();
+        let r = edge_support(&k, &curve, Extent1d::from_min_max(0.0, 90.0), [Vec3::Z, Vec3::X], 45.0, 1.0)
+            .unwrap();
+        assert!(r.is_none());
+    }
+}
