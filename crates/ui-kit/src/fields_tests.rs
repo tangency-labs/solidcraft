@@ -1477,7 +1477,7 @@ fn the_text_menu_names_its_keys_as_the_platform_names_them() {
         .collect();
     for chord in ["Ctrl+X", "Ctrl+C", "Ctrl+V", "Ctrl+A"] {
         let named = chord_label(chord);
-        assert!(texts.iter().any(|t| *t == named), "the menu draws {chord} as {named}: {texts:?}");
+        assert!(texts.contains(&named), "the menu draws {chord} as {named}: {texts:?}");
     }
 }
 
