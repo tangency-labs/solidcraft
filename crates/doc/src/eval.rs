@@ -9918,6 +9918,13 @@ fn apply_traced_with(
         }
         for (k, t) in tools.into_iter().enumerate() {
             let name = new_name(state, f, k);
+            // A pipe that is a body of its own, and a pattern's or mirror's copy of one, still
+            // answers to the numbered names it was saved under (#12485).
+            let pipe = |id: u64| {
+                let g = if id == f.id { Some(f) } else { doc.feature(id) };
+                g.is_some_and(|g| matches!(g.kind, FeatureKind::Pipe { .. }))
+            };
+            let t = t.with_numbered_names(f.id, pipe);
             state.bodies.push(ModelBody::traced_new(name, t, f.id));
         }
         return Ok(());
@@ -15031,15 +15038,14 @@ fn feature_tools_with_constructor(
             }
             regions.iter().map(|r| Ok(tool(r, kernel::sweep_with(&ss.plane, r, &segs, &ctl)?))).collect()
         }
-        FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, operation, .. } => {
+        FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, .. } => {
             let r = val(vals, diameter, Kind::Length)? / 2.0;
             if !(r > 1e-6) {
                 return Err(DocError::Invalid("pipe diameter must be positive".into()));
             }
             let region = pipe_region(vals, r, wall)?;
             // Its faces are named as a sweep's caps and a cylinder's wall are (#14897).
-            let own_body = *operation == Operation::NewBody;
-            let tool = |body: Body| crate::lineage::pipe_tool(body, region.outer.segs.len(), own_body);
+            let tool = |body: Body| crate::lineage::pipe_tool(body, region.outer.segs.len());
             // The path is a chain of a body's edges (#16084), in the chain's own order, or the
             // curves of a sketch.
             let segs = match path_body {
