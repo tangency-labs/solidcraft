@@ -404,6 +404,14 @@ the summary component, using explicit specimen newest metadata. The
 native menu and activate its footer. These specimens are not persistent engine
 results; actual production sources currently supply at most three Mode items.
 
+For tests of a lost graphics device, `ui.gpu_fixture {"action":"lose_device"}` reports the
+window's graphics device lost on the next frame, as a driver reset is reported. On SolidCraft's own
+window runner the app makes a new device and keeps the designs as they are; on eframe's runner it
+closes and starts again. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
+devices replaced this session), `software` (the session now draws on the software renderer),
+`preparing` (the 3D view's pipelines are still being built) and `drawing` (the view built its model
+scene and the pipelines took it).
+
 Toasts the user may close have a close (×) at their top right instead of a Close button, published
 as `toast:<name>:close`: `toast:status:close`, `toast:space_mouse_offer:close` and
 `toast:stand_up:close` (#7971). Those that go by themselves draw a thin ring around it that
@@ -588,6 +596,7 @@ advertises the `plugin.tools` command. Clients query that command only when adve
 an absent or false flag means there are no plugin tools to list or call.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
+`assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
 
 Any request's `params` may carry `allow_paths: ["/abs/folder", …]`: every file that request
 reads, writes or deletes (command paths such as `file.export`'s `path` or `doc.recovery_*`'s
@@ -1251,6 +1260,28 @@ API endpoint, to an agent with a model option, and to a legacy agent that listed
 `customModels` says whether this agent takes one. Otherwise it is ignored. A model an agent refuses
 leaves its previous model and adds a notice. `modelsNote` says why an endpoint's models could not be
 listed, or is `null`.
+
+### The Assistant bridge
+
+Six desktop-only methods let an external client (the MCP tools `assistant_list`, `assistant_read`,
+`assistant_send`, `assistant_stop`, `assistant_reset` and `assistant_wait`, a script) delegate small
+local work to the built-in Assistant of a design tab and read back what it did. They are the app's
+own methods: no engine command, so no plugin reaches them, and none is in the Assistant's gate, so
+it can never call them. There is no method to answer a question the Assistant asks: approvals stay
+in the window, under the permission mode and the organization's policy. Nothing here goes to a
+`design.changed` subscriber. With the Assistant off (Preferences → AI features) all six are refused.
+
+| Method | Params | Reply |
+| --- | --- | --- |
+| `assistant.list` | none | `tabs`: each with `document` (and `document_id`), `tab_id`, `title`, `path`, `active`, `connected`, `running`, `state`, `queued`, `waiting_approvals_count`, `revision`, `shared_session`; and `shared_session`. A tab whose design lies outside the request's `allow_paths` is left out. |
+| `assistant.read` | `document?` (a document id, tab id, path or title; the active tab when left out), `since?` (the first transcript item to return, by monotonic `index`), `limit?` (1 to 500, 100 by default), `summary_only?` (default false), `include_model_summary?` (default false) | the tab as `assistant.list` gives it, and `total`, `since`, `next`, `has_more`, `truncated` (true when items ahead of `since` were evicted from the transcript buffer), `items` (the transcript: user, agent, tool, plan, permission, approval, changes and notice items, long texts cut; with `summary_only: true`, only the latest assistant reply, error notices and pending approvals in the slice), `changes` (each turn's `summary` lines, `steps`, `features`, `undone`), `waiting_approvals`, `failures` (failed tool calls and error notices: `command`, `params`, `error`, `document_id`, `revision` now), `feature_errors` (`feature`, `name`, `error`, `error_code`), and when `include_model_summary: true`, `model` (`document_revision`, `bodies_count`, `features_count`, `failed_features`: `[{id, name, error}]`). Without `since`, the newest `limit` items. |
+| `assistant.send` | `prompt` (not empty, at most 100000 characters), `document?` | the tab as above and `status`: `started`, `queued` (behind a running turn), `waiting_for_agent` or `connecting` (the agent was started). The message box, its picks and the files on the next message are left alone. Refused while the person has messages waiting in that Assistant, while it needs a sign-in or its queue is full, when the agent cannot start (nothing is sent), and for a tab other than the active one when Preferences › Keep one chat across design tabs is on. A client must not send it twice for one prompt: the MCP server never retries it. |
+| `assistant.stop` | `document?` | the tab as above, `stopped` (a running turn was asked to stop, as Stop does) and `dropped_queued` (a prompt still waiting for the agent to start was taken back). The MCP server never retries it on a lost reply so a stale stop cannot cancel a later turn. |
+| `assistant.reset` | `document?`, `agent?` (configured agent id or display name) | stops any running turn, declines pending approvals and clears the tab's conversation, evicted cursor and queues to a fresh zero-context session (leaving the person's unsent composer draft, picks, attachments and the design geometry/undo history untouched); if `agent` is given, switches the tab's selected agent profile to it (refusing unknown names with the available list before mutating anything). Returns the tab info plus `reset: true` and `agent`. The MCP server never retries it on a lost reply. |
+| `assistant.wait` | `document?` (single tab; active tab when neither `document` nor `documents` is given), `documents?` (1 to 64 tabs, mutually exclusive with `document` and `since`), `since?` (single-tab transcript cursor), `timeout_ms?` (0 to 120000, default 30000), `limit?` (1 to 500, single-tab only), `summary_only?` (single-tab only, default false), `include_model_summary?` (default false) | waits without blocking the UI thread until a watched tab settles (idle, failed, exited, sign-in required, or paused awaiting approval), emits items past `since`, closes, or `timeout_ms` elapses. Single-tab returns the `assistant.read` snapshot (with `model` included automatically when settled or when `include_model_summary: true`) plus `timed_out`, `closed` and `awaiting_approval` (or `{timed_out: false, closed: true, document, document_id}` if the tab closed). Multi-tab returns `{timed_out, shared_session, tabs}` (each open row includes `model` when `include_model_summary: true`) as soon as any watched tab settles, asks for approval or closes. |
+
+A `document` that names no tab, or a tab outside the request's folders, is refused as `no Assistant
+tab matches …`, without naming the tab.
 
 ### `ui.prefs` settings
 

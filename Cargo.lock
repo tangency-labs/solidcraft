@@ -6208,6 +6208,7 @@ dependencies = [
  "serde_json",
  "solidcore-record",
  "solidcraft-engine",
+ "solidcraft-exchange",
  "solidcraft-gpu",
  "solidcraft-kernel",
  "solidcraft-mcp",
@@ -6354,6 +6355,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-exchange"
+version = "0.52.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "solidcore-record",
+ "solidcraft-doc",
+ "solidcraft-geom",
+ "solidcraft-io",
+ "solidcraft-kernel",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "solidcraft-format"
 version = "0.52.0"
 dependencies = [
@@ -6468,6 +6484,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "solidcore-cadir",
  "solidcore-ops",
  "solidcore-record",
@@ -6684,6 +6701,7 @@ dependencies = [
  "solidcraft-ui-kit",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
+ "solidcraft-ui-text-macros",
  "solidcraft-viewport",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
@@ -6741,6 +6759,16 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "unicode-bidi",
+]
+
+[[package]]
+name = "solidcraft-ui-text-macros"
+version = "0.52.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_json",
+ "syn 2.0.119",
 ]
 
 [[package]]

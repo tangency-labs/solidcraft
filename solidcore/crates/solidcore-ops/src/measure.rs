@@ -2267,10 +2267,12 @@ impl Body {
     /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
     /// and record face `face`'s outward normal at every point of the face
     /// ([`solidcore::query::face_normal_angle::normal_angle_interval`]: plane, cylinder, cone,
-    /// sphere and ring torus, over a ball that holds the face). An upper end below a quarter
-    /// turn makes the face's projection along `direction` a local diffeomorphism, not a
-    /// one-to-one one (the kernel's docs). `None` where nothing is proved (another surface
-    /// kind, a cone a quarter turn or wider, ...), or for a `direction` of no length.
+    /// sphere, ring torus and ball patch over a ball that holds the face; B-spline nets and
+    /// extrusions of B-spline generators over the face's proved UV box). An upper end below a
+    /// quarter turn makes the face's projection along `direction` a local diffeomorphism, not
+    /// a one-to-one one (the kernel's docs). `None` where nothing is proved (another surface
+    /// kind, a fitted net, a pole, a cone a quarter turn or wider, ...), or for a `direction`
+    /// of no length.
     ///
     /// # Errors
     /// [`Error::Argument`] for an index past the faces, a `direction` that is not finite, or a
