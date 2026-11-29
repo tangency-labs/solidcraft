@@ -643,9 +643,13 @@ pub use step_in::p21::memory_to_spare as step_memory_to_spare;
 pub use step_in::p21::set_max_bytes as set_step_max_bytes;
 pub use step_in::p21::with_memory_to_spare as step_with_memory_to_spare;
 pub use step_in::records::ImportRecords;
+pub use step_in::records::NativeRecordBody;
 pub use step_in::records::RecordBody;
 pub use step_in::records::RecordMesh;
+pub use step_in::records::RecordsDigest;
+pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
 pub use step_in::records::records_import_shared_with_workers;
@@ -804,6 +808,17 @@ pub enum KernelError {
     /// A dome the face or the height cannot take.
     #[error("the operation failed: {0}")]
     Dome(#[from] DomeRefusal),
+    /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
+    /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
+    /// largest wall that works where the kernel names one. The same words as an invalid input.
+    #[error("invalid input: {}", fold_words(.op, .largest))]
+    WallFolds { op: String, largest: Option<f64> },
+}
+
+/// The words of [`KernelError::WallFolds`] after "invalid input: ".
+pub(crate) fn fold_words(op: &str, largest: &Option<f64>) -> String {
+    let largest = largest.map(|w| format!("; the largest wall that works is {} mm", blend::trimmed_mm(w))).unwrap_or_default();
+    format!("{op}: the wall is thicker than a face curves, so the face's offset would fold{largest}")
 }
 
 pub type Result<T> = std::result::Result<T, KernelError>;

@@ -278,7 +278,7 @@ fn wall_of(
 /// An axial piece in the section plane (`at` places a point in it): a line, or an arc
 /// counter-clockwise in the plane's own axes. `None` for a whole circle (a sphere's) and an arc
 /// whose angles the kernel refuses.
-fn seg(piece: &AxialPiece, at: &impl Fn([f64; 3]) -> Vec2) -> Option<Seg2> {
+pub(crate) fn seg(piece: &AxialPiece, at: &impl Fn([f64; 3]) -> Vec2) -> Option<Seg2> {
     match *piece {
         AxialPiece::Line { start, end } => Some(Seg2::Line { a: at(start), b: at(end) }),
         AxialPiece::Arc { centre, start, end } => {
@@ -293,7 +293,7 @@ fn seg(piece: &AxialPiece, at: &impl Fn([f64; 3]) -> Vec2) -> Option<Seg2> {
 }
 
 /// The same line or arc mirrored across the section's x axis (the joint's axis).
-fn mirrored(s: &Seg2) -> Seg2 {
+pub(crate) fn mirrored(s: &Seg2) -> Seg2 {
     let flip = |p: Vec2| Vec2::new(p.x, -p.y);
     match *s {
         Seg2::Line { a, b } => Seg2::Line { a: flip(a), b: flip(b) },

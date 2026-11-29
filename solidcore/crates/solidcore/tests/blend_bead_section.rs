@@ -158,6 +158,14 @@ fn pick(k: &Kernel, b: &Brep, p: [f64; 3]) -> EdgeId {
     best.1.unwrap()
 }
 
+/// The pair of `face` and the other face of `e` of `b`, `face` first: the bead's first leg
+/// along `face`.
+fn pair_first(b: &Brep, e: EdgeId, face: FaceId) -> [FaceId; 2] {
+    let faces = edge::faces(b, e, None).unwrap();
+    let other = faces.into_iter().find(|&f| f != face).unwrap();
+    [face, other]
+}
+
 fn volume(k: &Kernel, b: &mut Brep) -> f64 {
     volume_to(k, b, 1e-9)
 }
@@ -1473,7 +1481,7 @@ fn a_leg_past_the_end_of_a_rod_is_refused_with_the_leg_that_fits() {
     let mut fits = Vec::new();
     for face in edge::faces(&part, joint, None).unwrap() {
         let size = ChamferSize::Distances([45.0, 4.0]);
-        let along = [Some(face)];
+        let along = [Some(pair_first(&part, joint, face))];
         let err = weld_bead_body(
             &mut k,
             &mut part,
@@ -1518,7 +1526,7 @@ fn a_leg_past_the_end_of_a_rod_is_refused_with_the_leg_that_fits() {
         "{on_rod}"
     );
     let size = ChamferSize::Distances([on_rod, 4.0]);
-    let along = [Some(rod_face)];
+    let along = [Some(pair_first(&part, joint, rod_face))];
     if let Err(refused) = weld_bead_body(
         &mut k,
         &mut part,
@@ -1645,10 +1653,10 @@ fn a_foot_blend_puts_each_foot_at_its_leg_between_planes() {
         for legs in [[5.0, 5.0], [4.0, 8.0]] {
             let alpha = adeg.to_radians();
             let mut k = kernel();
-            let (mut b, at) = corner(&mut k, alpha);
+            let (b, at) = corner(&mut k, alpha);
             let edge = pick(&k, &b, at);
             let before = smb(&k, &b);
-            let blend = FootBlend::of_edge(&k, &mut b, edge, None).unwrap();
+            let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
             let (lo, hi) = (blend.interval().min(), blend.interval().max());
             for f in [0.0, 0.3, 1.0] {
                 let s = blend.station(&k, lo + f * (hi - lo), legs, None).unwrap();
@@ -1684,9 +1692,9 @@ fn a_foot_blend_keeps_its_legs_round_a_tube_joint() {
     use solidcore::blend::foot_blend::FootBlend;
     let joint = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
     let mut k = kernel();
-    let (mut part, joints) = tubes(&mut k, &joint);
+    let (part, joints) = tubes(&mut k, &joint);
     let before = smb(&k, &part);
-    let blend = FootBlend::of_edge(&k, &mut part, joints[0], None).unwrap();
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
     let (lo, hi) = (blend.interval().min(), blend.interval().max());
     let mut worst = 0.0_f64;
     for i in 0..200 {
@@ -1720,8 +1728,8 @@ fn a_station_the_root_s_direction_misses_is_found_from_its_neighbour_s_foot() {
     use solidcore::blend::foot_blend::FootBlend;
     let joint = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
     let mut k = kernel();
-    let (mut part, joints) = tubes(&mut k, &joint);
-    let blend = FootBlend::of_edge(&k, &mut part, joints[0], None).unwrap();
+    let (part, joints) = tubes(&mut k, &joint);
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
     let (lo, hi) = (blend.interval().min(), blend.interval().max());
     let legs = [20.0, 20.0];
     let at = |i: u32| lo + (hi - lo) * f64::from(i) / 400.0;
@@ -1769,9 +1777,9 @@ fn a_foot_blend_section_face_runs_from_foot_to_foot_between_planes() {
         ([5.0, 5.0], -1.0),
     ] {
         let mut k = kernel();
-        let (mut b, at) = corner(&mut k, FRAC_PI_2);
+        let (b, at) = corner(&mut k, FRAC_PI_2);
         let edge = pick(&k, &b, at);
-        let blend = FootBlend::of_edge(&k, &mut b, edge, None).unwrap();
+        let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
         let face = blend.section_face(&k, legs, h, tol).unwrap();
         let (lo, hi) = (blend.interval().min(), blend.interval().max());
         for i in 0..23 {
@@ -1790,9 +1798,9 @@ fn a_foot_blend_section_face_runs_from_foot_to_foot_between_planes() {
         }
     }
     let mut k = kernel();
-    let (mut b, at) = corner(&mut k, FRAC_PI_2);
+    let (b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
-    let blend = FootBlend::of_edge(&k, &mut b, edge, None).unwrap();
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
     assert!(blend.section_face(&k, [5.0, 5.0], -1.46, tol).is_ok());
     assert!(blend.section_face(&k, [5.0, 5.0], -1.47, tol).is_err());
 }
@@ -1805,9 +1813,9 @@ fn a_foot_blend_section_face_runs_round_a_tube_joint() {
     use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
     let tol = WELD_FIT_TOLERANCE;
     let mut k = kernel();
-    let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    let (part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
     let before = smb(&k, &part);
-    let blend = FootBlend::of_edge(&k, &mut part, joints[0], None).unwrap();
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
     for h in [0.0, 1.0, -0.2] {
         let face = blend.section_face(&k, [4.0, 4.0], h, tol).unwrap();
         let (lo, hi) = (blend.interval().min(), blend.interval().max());
@@ -1852,10 +1860,10 @@ fn a_foot_blend_body_is_its_section_along_the_edge() {
     ] {
         let alpha = adeg.to_radians();
         let mut k = kernel();
-        let (mut b, at) = corner(&mut k, alpha);
+        let (b, at) = corner(&mut k, alpha);
         let edge = pick(&k, &b, at);
         let before = smb(&k, &b);
-        let blend = FootBlend::of_edge(&k, &mut b, edge, None).unwrap();
+        let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
         let mut body = blend.body(&mut k, legs, h, WELD_FIT_TOLERANCE).unwrap();
         assert!(
             smb(&k, &b) == before,
@@ -1892,9 +1900,9 @@ fn a_foot_blend_body_is_its_section_along_the_edge() {
 fn a_foot_blend_body_runs_round_a_tube_joint() {
     use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
     let mut k = kernel();
-    let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    let (part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
     let before = smb(&k, &part);
-    let blend = FootBlend::of_edge(&k, &mut part, joints[0], None).unwrap();
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
     let mut volumes = Vec::new();
     for h in [0.0, 1.0, -0.2] {
         let mut body = blend
@@ -2210,7 +2218,10 @@ fn a_bead_between_planes_takes_the_planar_bead_s_sagittas() {
             cases.push(([3.0, 5.0], Some(face)));
         }
         for (legs, first) in cases {
-            let (size, along) = (ChamferSize::Distances(legs), [first]);
+            let (size, along) = (
+                ChamferSize::Distances(legs),
+                [first.map(|f| pair_first(&b, edge, f))],
+            );
             for sign in [-1.0, 1.0] {
                 let planar = beads_apart(&mut k, &mut b, &[edge], &[size], sign * 100.0, &along)
                     .unwrap_err()
@@ -2302,9 +2313,9 @@ fn a_stitch_too_deep_names_the_least_depth_of_its_spans() {
 fn a_tolerance_the_net_cannot_hold_is_refused_at_the_station_cap() {
     use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
     let mut k = kernel();
-    let (mut b, at) = corner(&mut k, FRAC_PI_2);
+    let (b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
-    let blend = FootBlend::of_edge(&k, &mut b, edge, None).unwrap();
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
     let legs = [5.0; 2];
     assert!(blend
         .section_face(&k, legs, 0.0, WELD_FIT_TOLERANCE)
@@ -2425,7 +2436,7 @@ fn a_concave_bead_is_refused_where_its_bound_is_not_proved() {
     let mut named = Vec::new();
     for face in edge::faces(&b, joint, None).unwrap() {
         for h in [-1.0, -1e-3] {
-            let along = [Some(face)];
+            let along = [Some(pair_first(&b, joint, face))];
             let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], h, &along, &[], SQUARE)
                 .err()
                 .unwrap();
@@ -2474,7 +2485,7 @@ fn a_convex_bead_is_refused_where_its_bound_is_not_proved() {
         let size = ChamferSize::Distances(legs);
         for face in edge::faces(&b, joint, None).unwrap() {
             for h in [3.857, 1e-3] {
-                let along = [Some(face)];
+                let along = [Some(pair_first(&b, joint, face))];
                 let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], h, &along, &[], SQUARE)
                     .err()
                     .unwrap();
@@ -2588,8 +2599,8 @@ fn the_bound_enclosed_over_a_joint_is_below_the_bound_at_every_parameter() {
         parts.push(("rod", k, part, joint));
     }
     let legs = [4.0; 2];
-    for (what, k, mut part, joint) in parts {
-        let blend = FootBlend::of_edge(&k, &mut part, joint, None).unwrap();
+    for (what, k, part, joint) in parts {
+        let blend = FootBlend::of_edge(&k, &part, joint, None).unwrap();
         let (lo, hi) = (blend.interval().min(), blend.interval().max());
         for h in [-1.0, 1.0] {
             let started = std::time::Instant::now();
@@ -2955,9 +2966,9 @@ fn the_feet_are_proved_between_the_stations() {
     for adeg in [60.0_f64, 90.0, 120.0] {
         for legs in [[5.0, 5.0], [4.0, 8.0]] {
             let mut k = kernel();
-            let (mut b, at) = corner(&mut k, adeg.to_radians());
+            let (b, at) = corner(&mut k, adeg.to_radians());
             let edge = pick(&k, &b, at);
-            let blend = FootBlend::of_edge(&k, &mut b, edge, None).unwrap();
+            let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
             for h in [0.0, 1.0] {
                 let proof = blend
                     .prove_section(&k, legs, h, WELD_FIT_TOLERANCE)
@@ -2968,8 +2979,8 @@ fn the_feet_are_proved_between_the_stations() {
         }
     }
     let mut k = kernel();
-    let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
-    let blend = FootBlend::of_edge(&k, &mut part, joints[0], None).unwrap();
+    let (part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
     let started = std::time::Instant::now();
     let proof = blend
         .prove_section(&k, [4.0, 4.0], 1.0, WELD_FIT_TOLERANCE)
@@ -2993,9 +3004,9 @@ fn the_feet_series_in_a_corner_are_the_leader_s() {
     use solidcore::blend::fillet_section::interval::Ivl;
     use solidcore::blend::foot_blend::{FootBlend, FEET_SERIES_ORDER};
     let mut k = kernel();
-    let (mut b, at) = corner(&mut k, FRAC_PI_2);
+    let (b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
-    let blend = FootBlend::of_edge(&k, &mut b, edge, None).unwrap();
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
     let (lo, hi) = (blend.interval().min(), blend.interval().max());
     let (ta, tb) = (lo + 0.3 * (hi - lo), lo + 0.4 * (hi - lo));
     let series = blend
@@ -3038,10 +3049,10 @@ fn the_feet_series_round_a_rod_hold_their_closed_forms() {
     let mut k = kernel();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
     let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
-    let mut part = boolean_union(&mut k, plate, rod).unwrap();
+    let part = boolean_union(&mut k, plate, rod).unwrap();
     let joint = pick(&k, &part, [65.0, 50.0, 10.0]);
     let (r, l) = (15.0, 6.0);
-    let blend = FootBlend::of_edge(&k, &mut part, joint, None).unwrap();
+    let blend = FootBlend::of_edge(&k, &part, joint, None).unwrap();
     let lo = blend.interval().min();
     let (knots, _) = blend.leader().knots(None).unwrap();
     let next = knots
@@ -3092,14 +3103,14 @@ fn the_chord_s_section_face_is_within_its_proved_bound() {
     use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
     use solidcore::primitive::api_primitives::create_box;
     let mut k = kernel();
-    let (mut corner_part, at) = corner(&mut k, FRAC_PI_2);
+    let (corner_part, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &corner_part, at);
-    let in_corner = FootBlend::of_edge(&k, &mut corner_part, edge, None).unwrap();
+    let in_corner = FootBlend::of_edge(&k, &corner_part, edge, None).unwrap();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
     let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
-    let mut rod_part = boolean_union(&mut k, plate, rod).unwrap();
+    let rod_part = boolean_union(&mut k, plate, rod).unwrap();
     let joint = pick(&k, &rod_part, [65.0, 50.0, 10.0]);
-    let round_rod = FootBlend::of_edge(&k, &mut rod_part, joint, None).unwrap();
+    let round_rod = FootBlend::of_edge(&k, &rod_part, joint, None).unwrap();
     for (what, blend, legs) in [
         ("corner", &in_corner, [SETBACK, 3.0]),
         ("rod", &round_rod, [6.0, 6.0]),
@@ -3143,14 +3154,14 @@ fn the_arc_s_section_face_is_within_its_proved_bound() {
     use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
     use solidcore::primitive::api_primitives::create_box;
     let mut k = kernel();
-    let (mut corner_part, at) = corner(&mut k, FRAC_PI_2);
+    let (corner_part, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &corner_part, at);
-    let in_corner = FootBlend::of_edge(&k, &mut corner_part, edge, None).unwrap();
+    let in_corner = FootBlend::of_edge(&k, &corner_part, edge, None).unwrap();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
     let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
-    let mut rod_part = boolean_union(&mut k, plate, rod).unwrap();
+    let rod_part = boolean_union(&mut k, plate, rod).unwrap();
     let joint = pick(&k, &rod_part, [65.0, 50.0, 10.0]);
-    let round_rod = FootBlend::of_edge(&k, &mut rod_part, joint, None).unwrap();
+    let round_rod = FootBlend::of_edge(&k, &rod_part, joint, None).unwrap();
     for (what, blend, legs) in [
         ("corner", &in_corner, [SETBACK, 3.0]),
         ("rod", &round_rod, [6.0, 6.0]),
@@ -3337,13 +3348,14 @@ fn unequal_legs_run_their_first_leg_along_the_face_picked() {
     let want = (0.5 * legs[0] * legs[1] + segment_area(chord, h)) * LENGTH;
     let mut toes_seen = Vec::new();
     for &face in &faces {
+        let pair = pair_first(&b, edge, face);
         let mut body = beads_apart(
             &mut k,
             &mut b,
             &[edge],
             &[ChamferSize::Distances(legs)],
             h,
-            &[Some(face)],
+            &[Some(pair)],
         )
         .unwrap()
         .remove(0);
@@ -3449,7 +3461,7 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
     let mut narrow = None;
     for face in edge::faces(&b, joint, None).unwrap() {
         let size = ChamferSize::Distances([1e6, 0.02]);
-        let along = [Some(face)];
+        let along = [Some(pair_first(&b, joint, face))];
         let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &along, &[], SQUARE)
             .err()
             .unwrap();
@@ -3463,7 +3475,7 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
     let (face, fit) = narrow.expect("the narrow face refuses the leg");
     assert!((0.05 - 1.1e-7..=0.05).contains(&fit), "{fit}");
     let size = ChamferSize::Distances([fit, 0.02]);
-    let along = [Some(face)];
+    let along = [Some(pair_first(&b, joint, face))];
     if let Err(refused) =
         weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &along, &[], SQUARE)
     {
@@ -3491,7 +3503,7 @@ fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
     let before = smb(&k, &part);
     let mut refused = 0;
     for face in edge::faces(&part, joint, None).unwrap() {
-        let along = [Some(face)];
+        let along = [Some(pair_first(&part, joint, face))];
         let size = ChamferSize::Distances([45.0, 4.0]);
         let err = weld_bead_body(
             &mut k,
@@ -3568,7 +3580,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         let mut no_size = 0;
         for face in edge::faces(&b, joint, None).unwrap() {
             let size = ChamferSize::Distances([leg, 5.0]);
-            let along = [Some(face)];
+            let along = [Some(pair_first(&b, joint, face))];
             let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, &along, &[], SQUARE)
                 .err()
                 .unwrap();
@@ -3717,10 +3729,10 @@ fn an_oversized_leg_is_refused_before_an_oversized_sagitta() {
     assert_eq!(h.measure, FitMeasure::Sagitta, "{h:?}");
 }
 
-/// An `along` that is not one per edge, or names a face that is not on its edge, is refused
+/// Face pairs that are not one per edge, or not two different faces of the edge, are refused
 /// as invalid input.
 #[test]
-fn an_along_not_one_per_edge_or_not_on_its_edge_is_refused() {
+fn a_face_pair_not_one_per_edge_or_not_two_faces_of_its_edge_is_refused() {
     let mut k = kernel();
     let (mut b, at) = corner(&mut k, FRAC_PI_2);
     let joint = pick(&k, &b, at);
@@ -3732,7 +3744,11 @@ fn an_along_not_one_per_edge_or_not_on_its_edge_is_refused() {
         .copied()
         .find(|f| !on.contains(f))
         .unwrap();
-    for along in [&[None, None][..], &[Some(off)][..]] {
+    for along in [
+        &[None, None][..],
+        &[Some([off, on[0]])][..],
+        &[Some([on[0], on[0]])][..],
+    ] {
         let err = weld_bead_body(&mut k, &mut b, &[joint], &[size], 0.0, along, &[], SQUARE)
             .err()
             .unwrap();
@@ -3932,15 +3948,21 @@ fn a_leg_below_the_body_s_resolution_is_refused_naming_the_edge() {
 
 /// The square corner with its edge split at the middle by a vertex, and the two pieces.
 fn split_corner(k: &mut Kernel) -> (Brep, [EdgeId; 2]) {
+    let (mut b, at) = corner(k, FRAC_PI_2);
+    let e = pick(k, &b, at);
+    let pieces = split_in_two(k, &mut b, e);
+    (b, pieces)
+}
+
+/// `e` of `b` split by a vertex at its middle; its two pieces.
+fn split_in_two(k: &mut Kernel, b: &mut Brep, e: EdgeId) -> [EdgeId; 2] {
     use solidcore::geom::object::ObjectRef;
     use solidcore::topology::brep::p9;
     use solidcore::topology::loopuse::notify_ref;
-    let (mut b, at) = corner(k, FRAC_PI_2);
-    let e = pick(k, &b, at);
     b.set_editing_enabled(true);
     let pieces = {
-        let mut state = ArenaNotifyState::new(&b);
-        p9::make_vertex_split_edge(k, &mut b, e, 0.5, &mut state.env(None), &|edge, kind| {
+        let mut state = ArenaNotifyState::new(b);
+        p9::make_vertex_split_edge(k, b, e, 0.5, &mut state.env(None), &|edge, kind| {
             ObjectRef {
                 key: notify_ref(EntityRef::Edge(edge)).key,
                 type_code: kind,
@@ -3952,7 +3974,7 @@ fn split_corner(k: &mut Kernel) -> (Brep, [EdgeId; 2]) {
     };
     b.set_editing_enabled(false);
     b.refresh_cached_topology();
-    (b, pieces)
+    pieces
 }
 
 /// A straight joint split by a vertex: both pieces lie between the same two planes, so their
@@ -4068,7 +4090,8 @@ fn unequal_legs_on_a_split_joint_meet_flush_along_the_same_face() {
     let (mut b, pieces) = split_corner(&mut k);
     let face = edge::faces(&b, pieces[0], None).unwrap()[0];
     let size = ChamferSize::Distances(legs);
-    let beads = beads_apart(&mut k, &mut b, &pieces, &[size; 2], h, &[Some(face); 2]).unwrap();
+    let pair = pair_first(&b, pieces[0], face);
+    let beads = beads_apart(&mut k, &mut b, &pieces, &[size; 2], h, &[Some(pair); 2]).unwrap();
     assert_eq!(beads.len(), 2);
     let chord = (legs[0] * legs[0] + legs[1] * legs[1]).sqrt();
     let want = (0.5 * legs[0] * legs[1] + segment_area(chord, h)) * LENGTH / 2.0;
@@ -4396,5 +4419,381 @@ fn a_b_spline_face_without_trim_curves_leaves_the_part_as_it_came() {
         } else {
             assert_not_built(&got.unwrap_err(), WeldGap::CurvedJoint);
         }
+    }
+}
+
+// ---- sheets (#21695): a bead between two faces of a sheet body ----
+
+/// The open sheet swept `LENGTH` along +z from the segments `xy` (no caps): each segment one
+/// face, the faces of segments that meet end to end joined at an edge.
+fn sheet(k: &mut Kernel, xy: &[([f64; 2], [f64; 2])]) -> Brep {
+    let curves: Vec<Curve> = xy
+        .iter()
+        .map(|&(a, b)| {
+            Curve::from(
+                create_line_segment(Point3::new(a[0], a[1], 0.0), Point3::new(b[0], b[1], 0.0))
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), LENGTH, false).unwrap()
+}
+
+/// A sheet's arms, 20 long from the joint at the origin.
+const SHEET_ARM: f64 = 20.0;
+
+/// The middle of `face`'s box on `b`, in the plane square to the joint (z dropped).
+fn face_middle(k: &Kernel, b: &Brep, face: FaceId) -> [f64; 2] {
+    let m = solidcore::query::face::p1::calculate_bounding_box(k, b, face, false)
+        .unwrap()
+        .mid();
+    [m.x, m.y]
+}
+
+/// Whether every vertex of `bead` lies on the side of the joint (the z axis) that `side`
+/// points to in x and y (a sign each, 0 for either), within 1e-9.
+fn on_side(bead: &Brep, side: [f64; 2]) -> bool {
+    bead.vertex_list().iter().all(|&v| {
+        let p = solidcore::topology::vertex::point(bead, v).unwrap();
+        p.x * side[0] >= -1e-9 && p.y * side[1] >= -1e-9
+    })
+}
+
+/// The bead along `joint` of `b` between `pair`, flat and convex, both by the planar bead and
+/// by the weld's bead body: each built in the corner `side` points to (signs in x and y) with
+/// the section's area along the joint for legs of `SETBACK` at the corner's `alpha`, and the
+/// part's file unchanged after every call.
+fn builds_in(
+    k: &mut Kernel,
+    b: &mut Brep,
+    joint: EdgeId,
+    pair: Option<[FaceId; 2]>,
+    alpha: f64,
+    side: [f64; 2],
+    what: &str,
+) {
+    let before = smb(k, b);
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for h in [0.0, 1.0] {
+        let want = section_area(SETBACK, alpha, h) * LENGTH;
+        let mut apart = beads_apart(k, b, &[joint], &[size], h, &[pair])
+            .unwrap_or_else(|e| panic!("{what}, h {h}, planar: {e:?}"))
+            .remove(0);
+        assert!(smb(k, b) == before, "{what}, h {h}: the sheet changed");
+        let mut body = weld_bead_body(k, b, &[joint], &[size], h, &[pair], &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{what}, h {h}, bead body: {e:?}"));
+        assert!(smb(k, b) == before, "{what}, h {h}: the sheet changed");
+        for (bead, how) in [(&mut apart, "planar"), (&mut body, "bead body")] {
+            let got = volume(k, bead);
+            assert!(
+                ((got - want) / want).abs() <= 1e-6,
+                "{what}, h {h}, {how}: {got} against {want}"
+            );
+            assert!(on_side(bead, side), "{what}, h {h}, {how}: off its corner");
+        }
+    }
+}
+
+/// `pair` on `joint` of `b` refused as invalid input whose reason holds `reason`, by the
+/// planar bead and the bead body alike, the part's file unchanged.
+fn refused_as(
+    k: &mut Kernel,
+    b: &mut Brep,
+    joint: EdgeId,
+    pair: Option<[FaceId; 2]>,
+    reason: &str,
+) {
+    let before = smb(k, b);
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    let planar = beads_apart(k, b, &[joint], &[size], 1.0, &[pair]).unwrap_err();
+    assert!(smb(k, b) == before, "{reason}: the sheet changed");
+    let body = weld_bead_body(k, b, &[joint], &[size], 1.0, &[pair], &[], SQUARE).unwrap_err();
+    assert!(smb(k, b) == before, "{reason}: the sheet changed");
+    for err in [planar, body] {
+        assert!(
+            matches!(&err, SolidError::InvalidInput { reason: r, .. } if r.contains(reason)),
+            "{reason}: {err:?}"
+        );
+    }
+}
+
+/// An L of two sheet faces (y = 0 for x in [0, 20] and x = 0 for y in [0, 20]): the bead lies
+/// in its 90 degree corner (x, y > 0) with either face first or none named, as swept and with
+/// the sheet turned over, flat and convex, exact, the sheet's file unchanged. Before the pair,
+/// the face whose edge use came first decided: one order built, the other was refused as an
+/// outside corner.
+#[test]
+fn a_bead_on_an_l_of_sheets_builds_in_its_corner_with_either_face_first() {
+    for turned in [false, true] {
+        let mut k = kernel();
+        let mut b = sheet(
+            &mut k,
+            &[
+                ([SHEET_ARM, 0.0], [0.0, 0.0]),
+                ([0.0, 0.0], [0.0, SHEET_ARM]),
+            ],
+        );
+        if turned {
+            solidcore::topology::brep::sheet::turn_over_sheet(&k, &mut b).unwrap();
+        }
+        let joint = pick(&k, &b, [0.0, 0.0, LENGTH / 2.0]);
+        let faces = edge::faces(&b, joint, None).unwrap();
+        assert_eq!(faces.len(), 2);
+        let (Some(&floor), Some(&wall)) = (
+            faces
+                .iter()
+                .find(|&&f| face_middle(&k, &b, f)[1].abs() < 1e-9),
+            faces
+                .iter()
+                .find(|&&f| face_middle(&k, &b, f)[0].abs() < 1e-9),
+        ) else {
+            panic!("the L's faces: {faces:?}");
+        };
+        for pair in [None, Some([floor, wall]), Some([wall, floor])] {
+            let what = format!("L turned over {turned}, pair {pair:?}");
+            builds_in(&mut k, &mut b, joint, pair, FRAC_PI_2, [1.0, 1.0], &what);
+        }
+    }
+}
+
+/// The three faces of the T's joint on `b` (the edge at the origin): the left flange (x < 0),
+/// the right flange (x > 0) and the stem (y > 0).
+fn t_faces(k: &Kernel, b: &Brep, joint: EdgeId) -> [FaceId; 3] {
+    let faces = edge::faces(b, joint, None).unwrap();
+    assert_eq!(faces.len(), 3, "{faces:?}");
+    let find = |test: &dyn Fn([f64; 2]) -> bool| {
+        *faces.iter().find(|&&f| test(face_middle(k, b, f))).unwrap()
+    };
+    [
+        find(&|m| m[1].abs() < 1e-9 && m[0] < 0.0),
+        find(&|m| m[1].abs() < 1e-9 && m[0] > 0.0),
+        find(&|m| m[1] > 0.0),
+    ]
+}
+
+/// A T of sheets as one body whose joint edge carries three faces, made two ways: the swept T
+/// stitched with spine (non-manifold) edges allowed, and the union of a flange sheet and a stem
+/// sheet (whose stem comes without uv trims, so reading it through the binormal's evaluation
+/// cached them in the part). Either side of the stem builds with the stem and that side's
+/// flange named, in either order, flat and convex; no pair, and the two flanges (a tangent
+/// edge), are refused; the sheet's file is unchanged after every call, built or refused.
+#[test]
+fn beads_on_a_t_of_sheets_take_either_side_of_the_stem() {
+    let flange = [
+        ([-SHEET_ARM, 0.0], [0.0, 0.0]),
+        ([0.0, 0.0], [SHEET_ARM, 0.0]),
+    ];
+    let stem = ([0.0, 0.0], [0.0, SHEET_ARM]);
+    for how in ["stitched", "union"] {
+        let mut k = kernel();
+        let mut b = if how == "stitched" {
+            let mut t = sheet(&mut k, &[flange[0], flange[1], stem]);
+            solidcore::topology::brep::p4::stitch_faces(&mut k, &mut t, 1e-5, None, true).unwrap();
+            t
+        } else {
+            let f = sheet(&mut k, &[([-SHEET_ARM, 0.0], [SHEET_ARM, 0.0])]);
+            let s = sheet(&mut k, &[stem]);
+            boolean_union(&mut k, f, s).unwrap()
+        };
+        let joint = pick(&k, &b, [0.0, 0.0, LENGTH / 2.0]);
+        let [left, right, upright] = t_faces(&k, &b, joint);
+        for (pair, side) in [
+            ([left, upright], [-1.0, 1.0]),
+            ([upright, left], [-1.0, 1.0]),
+            ([right, upright], [1.0, 1.0]),
+            ([upright, right], [1.0, 1.0]),
+        ] {
+            let what = format!("{how} T, pair {pair:?}");
+            builds_in(&mut k, &mut b, joint, Some(pair), FRAC_PI_2, side, &what);
+        }
+        refused_as(&mut k, &mut b, joint, None, "names its two faces");
+        refused_as(&mut k, &mut b, joint, Some([left, right]), "inside corner");
+    }
+}
+
+/// Three sheet faces round one edge at 0, 60 and 120 degrees: the bead between the 0 and the
+/// 120 degree faces is refused, the 60 degree face standing in its corner; between the 0 and
+/// the 60 degree faces it builds, exact. The sheet's file is unchanged.
+#[test]
+fn a_bead_whose_corner_holds_another_face_is_refused() {
+    let mut k = kernel();
+    let ray = |deg: f64| {
+        let a = deg * PI / 180.0;
+        (
+            [0.0, 0.0],
+            [SHEET_ARM * det::cos(a), SHEET_ARM * det::sin(a)],
+        )
+    };
+    let mut b = sheet(&mut k, &[ray(0.0), ray(60.0), ray(120.0)]);
+    solidcore::topology::brep::p4::stitch_faces(&mut k, &mut b, 1e-5, None, true).unwrap();
+    let joint = pick(&k, &b, [0.0, 0.0, LENGTH / 2.0]);
+    let faces = edge::faces(&b, joint, None).unwrap();
+    assert_eq!(faces.len(), 3, "{faces:?}");
+    let at = |deg: f64| {
+        let a = deg * PI / 180.0;
+        let (c, s) = (det::cos(a), det::sin(a));
+        *faces
+            .iter()
+            .find(|&&f| {
+                let m = face_middle(&k, &b, f);
+                (m[0] * s - m[1] * c).abs() < 1e-6 && m[0] * c + m[1] * s > 0.0
+            })
+            .unwrap()
+    };
+    let (zero, sixty, hundred_twenty) = (at(0.0), at(60.0), at(120.0));
+    refused_as(
+        &mut k,
+        &mut b,
+        joint,
+        Some([zero, hundred_twenty]),
+        "stands in the corner",
+    );
+    builds_in(
+        &mut k,
+        &mut b,
+        joint,
+        Some([zero, sixty]),
+        FRAC_PI_3,
+        [1.0, 1.0],
+        "0 and 60",
+    );
+}
+
+/// The stitched T of sheets with its joint split by a vertex at its middle: beads on both
+/// pieces between the same flange and the stem run on along the joint, one body each with
+/// half the section's volume, whichever order each piece names its faces in, the sheet's file
+/// unchanged; pieces naming different flanges meet at the vertex and are refused there. The
+/// corner check counted the joint's faces (three here) and refused every pair.
+#[test]
+fn a_split_joint_of_a_t_of_sheets_runs_on_between_the_same_faces() {
+    let mut k = kernel();
+    let mut b = sheet(
+        &mut k,
+        &[
+            ([-SHEET_ARM, 0.0], [0.0, 0.0]),
+            ([0.0, 0.0], [SHEET_ARM, 0.0]),
+            ([0.0, 0.0], [0.0, SHEET_ARM]),
+        ],
+    );
+    solidcore::topology::brep::p4::stitch_faces(&mut k, &mut b, 1e-5, None, true).unwrap();
+    let joint = pick(&k, &b, [0.0, 0.0, LENGTH / 2.0]);
+    let [left, right, upright] = t_faces(&k, &b, joint);
+    let pieces = split_in_two(&mut k, &mut b, joint);
+    let before = smb(&k, &b);
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for h in [0.0, 1.0] {
+        let want = section_area(SETBACK, FRAC_PI_2, h) * LENGTH / 2.0;
+        for pairs in [
+            [Some([right, upright]); 2],
+            [Some([right, upright]), Some([upright, right])],
+        ] {
+            let beads = beads_apart(&mut k, &mut b, &pieces, &[size; 2], h, &pairs)
+                .unwrap_or_else(|e| panic!("h {h}, {pairs:?}: {e:?}"));
+            assert!(smb(&k, &b) == before, "h {h}, {pairs:?}: the sheet changed");
+            assert_eq!(beads.len(), 2, "h {h}, {pairs:?}");
+            for mut one in beads {
+                let got = volume(&k, &mut one);
+                assert!(
+                    ((got - want) / want).abs() <= 1e-6,
+                    "h {h}, {pairs:?}: {got} against {want}"
+                );
+                assert!(
+                    on_side(&one, [1.0, 1.0]),
+                    "h {h}, {pairs:?}: off its corner"
+                );
+            }
+        }
+        let err = beads_apart(
+            &mut k,
+            &mut b,
+            &pieces,
+            &[size; 2],
+            h,
+            &[Some([right, upright]), Some([left, upright])],
+        )
+        .unwrap_err();
+        assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
+        assert!(smb(&k, &b) == before, "h {h}: the sheet changed");
+    }
+}
+
+/// A T of sheets whose left arm is a quarter circle leaving the joint along -x (outside the
+/// corner of the right flange and the stem): tapered and rounded ends build between the two
+/// planes, the curved face not being one of the bead's; with the curved face named they are
+/// refused as on a curved joint. The shaped-end check read every face of the joint, so the
+/// curved arm refused the planes' bead too.
+#[test]
+fn shaped_ends_read_only_the_bead_s_two_faces() {
+    let mut k = kernel();
+    let line = |a: [f64; 2], z: [f64; 2]| {
+        Curve::from(
+            create_line_segment(Point3::new(a[0], a[1], 0.0), Point3::new(z[0], z[1], 0.0))
+                .unwrap(),
+        )
+    };
+    // centred under the joint, so it starts there (90 degrees) heading along -x
+    let arc = Curve::from(create_arc(Point3::new(0.0, -10.0, 0.0), 10.0, 90.0, 180.0).unwrap());
+    let curves = [
+        arc,
+        line([0.0, 0.0], [SHEET_ARM, 0.0]),
+        line([0.0, 0.0], [0.0, SHEET_ARM]),
+    ];
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let mut b =
+        create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), LENGTH, false).unwrap();
+    solidcore::topology::brep::p4::stitch_faces(&mut k, &mut b, 1e-5, None, true).unwrap();
+    let joint = pick(&k, &b, [0.0, 0.0, LENGTH / 2.0]);
+    let faces = edge::faces(&b, joint, None).unwrap();
+    assert_eq!(faces.len(), 3, "{faces:?}");
+    let find = |test: &dyn Fn([f64; 2]) -> bool| {
+        *faces
+            .iter()
+            .find(|&&f| test(face_middle(&k, &b, f)))
+            .unwrap()
+    };
+    let right = find(&|m| m[1].abs() < 1e-9 && m[0] > 0.0);
+    let upright = find(&|m| m[0].abs() < 1e-9 && m[1] > 0.0);
+    let curved = find(&|m| m[1] < -1e-6);
+    let before = smb(&k, &b);
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    let spans = BeadSpan::along(&[(0.1, 0.4), (0.6, 0.95)]).unwrap();
+    for ends in [BeadEnd::Taper, BeadEnd::Round] {
+        for pair in [[right, upright], [upright, right]] {
+            let mut body = weld_bead_body(
+                &mut k,
+                &mut b,
+                &[joint],
+                &[size],
+                1.0,
+                &[Some(pair)],
+                &spans,
+                [ends; 2],
+            )
+            .unwrap_or_else(|e| panic!("{ends:?}, {pair:?}: {e:?}"));
+            assert!(
+                smb(&k, &b) == before,
+                "{ends:?}, {pair:?}: the sheet changed"
+            );
+            assert!(volume(&k, &mut body) > 0.0, "{ends:?}, {pair:?}");
+            assert!(
+                on_side(&body, [1.0, 1.0]),
+                "{ends:?}, {pair:?}: off its corner"
+            );
+            assert_sound(&mut k, &mut body, "a shaped bead beside a curved face");
+        }
+        let err = weld_bead_body(
+            &mut k,
+            &mut b,
+            &[joint],
+            &[size],
+            1.0,
+            &[Some([curved, upright])],
+            &spans,
+            [ends; 2],
+        )
+        .unwrap_err();
+        assert_not_built(&err, WeldGap::EndShapeOnCurvedJoint);
+        assert!(smb(&k, &b) == before, "{ends:?}: the sheet changed");
     }
 }

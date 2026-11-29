@@ -1258,3 +1258,32 @@ fn a_face_extrude_whose_face_outline_cant_be_read_again_fails_instead_of_keeping
     let got: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
     assert!((got - 24_000.0).abs() < 1e-6, "{got}");
 }
+
+#[test]
+fn a_face_extrude_keeps_its_face_when_a_cut_put_before_it_only_touches_the_face() {
+    // #6065: a cut put earlier in the timeline whose tool only touches the top face (drawn on it,
+    // extruded away from the body) removes nothing, yet leaves the top face no longer told apart
+    // from the tool's cap on its plane. The face is unchanged, so the pad on it is still built.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "new", "name": "Base"}));
+    let pad =
+        run(&mut s, "solid.extrude", json!({"face": [5, 5, 20], "distance": 10, "operation": "join", "name": "Pad"}))["feature"].as_u64().unwrap();
+    let FeatureKind::Extrude { sketch, .. } = s.doc.feature(pad).unwrap().kind else { panic!("extrude") };
+    let sketch = sketch.0;
+    run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, 20]}, "name": "Tool"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 20], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tool", "distance": 10, "operation": "cut", "name": "Air cut"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    s.refresh();
+    let result = |id: u64| s.model.results.iter().find(|r| r.id == id).unwrap().clone();
+    assert!(result(sketch).error.is_none(), "{:?}", result(sketch));
+    assert!(result(pad).error.is_none(), "{:?}", result(pad));
+    // Base and the pad on its whole top: 40 x 30 x (20 + 10).
+    let got: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((got - 36_000.0).abs() < 1e-6, "{got}");
+}
