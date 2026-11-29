@@ -167,6 +167,12 @@ fn below_in_tenths(bound: f64) -> f64 {
     ((bound * 10.0).ceil() - 1.0) / 10.0
 }
 
+/// The largest number of tenths at most `shown`: a strength that fits where `shown` was shown
+/// to fit.
+fn at_most_in_tenths(shown: f64) -> f64 {
+    (shown * 10.0).floor() / 10.0
+}
+
 /// The refusal in the words the boundary surface has always used, naming the curves by label.
 fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
     use NetworkSurfaceRefusal as R;
@@ -260,6 +266,11 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             "{}: a tangent strength of {strength} would fold the surface; try a lower strength, about {}",
             label(curve),
             below_in_tenths(largest)
+        )),
+        R::StrengthNotProved { curve, strength, largest } => invalid(format!(
+            "{}: a tangent strength of {strength} could not be shown to keep the surface from folding; try a lower strength, about {}",
+            label(curve),
+            at_most_in_tenths(largest)
         )),
         R::FaceNotEvaluated { curve, at } => {
             invalid(format!("the face along {} can't be evaluated at ({:.3}, {:.3}, {:.3})", label(curve), at[0], at[1], at[2]))
@@ -831,7 +842,8 @@ mod tests {
     }
 
     /// A strength that would fold the surface is named with a lower strength to try: the kernel's
-    /// estimate of the largest that fits, in tenths strictly below it (#24168 review).
+    /// estimate of the largest that fits, in tenths strictly below it (#24168 review). One the
+    /// fold check could not decide is named as not shown, with the largest it showed to fit.
     #[test]
     fn a_strength_that_folds_is_described() {
         let u = [line3("U1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0))];
@@ -840,6 +852,21 @@ mod tests {
         for (strength, largest, shown) in [(3.0, 1.9998, "1.9"), (3.0, 2.0, "1.9"), (2.1, 2.0074, "2"), (3.0, 3.0, "2.9"), (2.0, 1.3611, "1.3")] {
             let KernelError::Invalid(m) = describe(fold(strength, largest), &u, &[]) else { panic!("not an invalid input") };
             assert_eq!(m, format!("U1: a tangent strength of {strength} would fold the surface; try a lower strength, about {shown}"));
+        }
+        // Not proved: the largest shown to fit, in tenths at most it; 1 where nothing was shown.
+        let open = |strength: f64, largest: f64| NetworkSurfaceRefusal::StrengthNotProved {
+            curve: CurveId { family: Family::U, index: 0 },
+            strength,
+            largest,
+        };
+        for (strength, largest, shown) in [(3.0, 1.0, "1"), (2.5, 2.4375, "2.4"), (3.0, 2.0, "2")] {
+            let KernelError::Invalid(m) = describe(open(strength, largest), &u, &[]) else { panic!("not an invalid input") };
+            assert_eq!(
+                m,
+                format!(
+                    "U1: a tangent strength of {strength} could not be shown to keep the surface from folding; try a lower strength, about {shown}"
+                )
+            );
         }
     }
 
