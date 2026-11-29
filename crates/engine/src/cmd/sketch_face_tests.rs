@@ -830,7 +830,8 @@ fn a_sketch_on_the_mirrored_half_of_a_combined_body_sits_on_that_half() {
 #[test]
 fn a_sketch_on_the_ring_of_a_lid_underside_parted_by_its_lip_keeps_the_cap() {
     let mut s = Session::default();
-    let script: Value = serde_json::from_str(include_str!("../../../../examples/acceptance/sensor_enclosure.json")).unwrap();
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
     s.run_script(&script).unwrap();
     let world = s.world_state().unwrap();
     let lid = world.body("Lid").unwrap();
