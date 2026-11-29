@@ -65,7 +65,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     // An assembly reading its links for a part edited in place takes them up when the read is
     // done: a save before then would record a design that is about to change as saved.
     if let Some(name) = crate::edit_in_place::refreshing_assembly(app) {
-        app.set_status(tr!("ui.edit_in_place_save_waits", name = &name), true);
+        app.set_localized_status(tr!("ui.edit_in_place_save_waits", name = &name), true);
         return false;
     }
     // The window's saves keep the bodies' display meshes, so a file browser can show the model
@@ -326,6 +326,48 @@ mod tests {
     #[cfg(unix)]
     fn said(app: &crate::SolveApp) -> String {
         app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default()
+    }
+
+    /// A template saved as `.scdwg` names the file, and a design's name in the wait for an
+    /// assembly's links is its name: neither is an engine sentence, so both stay as they are in German.
+    #[cfg(unix)]
+    #[test]
+    fn rt_german_template_saved_as_scdwg_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence);
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let file = format!("{sentence}scdwg");
+        let path = h.dir.join(&file).to_string_lossy().into_owned();
+        h.app.finish_command("drawing.template.save", &Ok(json!({"path": path, "renamed_from": "t.json"})));
+        let status = said(&h.app);
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        assert_eq!(status, tr!(language, "drawing.template_saved_as_scdwg", name = &file));
+        assert!(!status.contains(&stitch), "{status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rt_german_save_wait_keeps_a_stitch_diagnostic_design_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence);
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let path = h.dir.join("a.scad").to_string_lossy().into_owned();
+        h.app.session.path = Some(path.clone());
+        std::sync::Arc::make_mut(&mut h.app.session.doc).name = sentence.to_string();
+        crate::edit_in_place::fake_refresh(&mut h.app, &path);
+        assert!(!super::start(&mut h.app, "file.save", json!({})));
+        let status = said(&h.app);
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        assert_eq!(status, tr!(language, "ui.edit_in_place_save_waits", name = sentence));
+        assert!(!status.contains(&stitch), "{status}");
     }
 
     /// A save says where the file went, and the file's name is shown as it is in German: for the

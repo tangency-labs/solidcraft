@@ -383,6 +383,14 @@ pub(crate) fn refreshing_assembly(app: &SolveApp) -> Option<String> {
     Some(app.session.doc.name.clone())
 }
 
+/// A refresh of the assembly at `assembly` that never finishes, for tests of what waits for it.
+#[cfg(test)]
+pub(crate) fn fake_refresh(app: &mut SolveApp, assembly: &str) {
+    let (tx, done) = std::sync::mpsc::channel();
+    std::mem::forget(tx);
+    app.edit_in_place.refresh = Some(Refresh { assembly: assembly.to_string(), base: app.session.doc.clone(), stamps: Vec::new(), done });
+}
+
 /// Update Links pressed while a part is edited in place: the assembly's tab reads its links again
 /// (off the window thread), and the picture around the part follows.
 pub(crate) fn refresh(app: &mut SolveApp) {
