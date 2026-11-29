@@ -13,14 +13,14 @@ mod author_types {
 use author_types::*;
 
 fn declared(name: &str) -> bool {
-    ["post", "set_peck", "set_depth"].contains(&name)
+    ["post", "set-peck", "set-depth"].contains(&name)
 }
 
 #[test]
 fn the_generated_builders_make_a_tree_the_vocabulary_takes() {
     let tree = Column::new("drill")
         .child(Label::new("title").text("Peck drilling").role("heading").into_json())
-        .child(Checkbox::new("peck").label("Peck").value(Bind("/peck")).on_change("set_peck").into_json())
+        .child(Checkbox::new("peck").label("Peck").value(Bind("/peck")).on_change("set-peck").into_json())
         .child(Button::new("post").label("Post").tone("primary").on_press("post").into_json())
         .into_json();
     assert_eq!(check(&tree, &declared), Ok(()));
@@ -31,8 +31,8 @@ fn the_panel_macro_writes_the_same_tree_as_the_json() {
     let tree: Value = panel! {
         column(id = "drill") {
             label(id = "title", text = "Peck drilling", role = "heading")
-            checkbox(id = "peck", label = "Peck", value = Bind("/peck"), on_change = "set_peck")
-            slider(id = "depth", label = "Peck depth", min = 0.5, max = 10, step = 0.5, value = Bind("/depth"), on_change = "set_depth")
+            checkbox(id = "peck", label = "Peck", value = Bind("/peck"), on_change = "set-peck")
+            slider(id = "depth", label = "Peck depth", min = 0.5, max = 10, step = 0.5, value = Bind("/depth"), on_change = "set-depth")
             line(id = "actions") {
                 button(id = "post", label = "Post", tone = "primary", on_press = "post")
             }
@@ -40,9 +40,9 @@ fn the_panel_macro_writes_the_same_tree_as_the_json() {
     };
     let json = json!({"control": "column", "id": "drill", "children": [
         {"control": "label", "id": "title", "text": "Peck drilling", "role": "heading"},
-        {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "/peck"}, "on_change": "set_peck"},
+        {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "/peck"}, "on_change": "set-peck"},
         {"control": "slider", "id": "depth", "label": "Peck depth", "min": 0.5, "max": 10, "step": 0.5,
-         "value": {"bind": "/depth"}, "on_change": "set_depth"},
+         "value": {"bind": "/depth"}, "on_change": "set-depth"},
         {"control": "line", "id": "actions", "children": [
             {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "post"}
         ]}

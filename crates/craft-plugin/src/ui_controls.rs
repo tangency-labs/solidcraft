@@ -82,7 +82,7 @@ fn prop_name(name: &str) -> bool {
 }
 
 fn printable(text: &str) -> bool {
-    text.len() <= MAX_TEXT && !text.chars().any(char::is_control)
+    text.chars().count() <= MAX_TEXT && !text.chars().any(char::is_control)
 }
 
 fn validate_node(node: &Value, depth: usize, ids: &mut BTreeSet<String>, nodes: &mut usize, runtime: &RuntimeManifest) -> Result<()> {

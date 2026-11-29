@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::test_support::{context, frame, pointer};
 
-const ENTRIES: &[&str] = &["post", "set_peck", "set_depth"];
+const ENTRIES: &[&str] = &["post", "set-peck", "set-depth"];
 
 fn declared(name: &str) -> bool {
     ENTRIES.contains(&name)
@@ -12,9 +12,9 @@ fn declared(name: &str) -> bool {
 fn panel() -> Value {
     json!({"control": "column", "id": "drill", "children": [
         {"control": "label", "id": "title", "text": "Peck drilling", "role": "heading"},
-        {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "/peck"}, "on_change": "set_peck"},
+        {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "/peck"}, "on_change": "set-peck"},
         {"control": "slider", "id": "depth", "label": "Peck depth", "min": 0.5, "max": 10, "step": 0.5,
-         "value": {"bind": "/depth"}, "on_change": "set_depth"},
+         "value": {"bind": "/depth"}, "on_change": "set-depth"},
         {"control": "line", "id": "actions", "children": [
             {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "post"}
         ]}
@@ -105,7 +105,7 @@ fn a_drawn_tree_sends_presses_and_changes_by_node_id() {
         fired,
         vec![
             Fired { id: "post".into(), kind: EventKind::Press, entry: "post".into(), value: None },
-            Fired { id: "peck".into(), kind: EventKind::Change, entry: "set_peck".into(), value: Some(json!(true)) },
+            Fired { id: "peck".into(), kind: EventKind::Change, entry: "set-peck".into(), value: Some(json!(true)) },
         ]
     );
 }

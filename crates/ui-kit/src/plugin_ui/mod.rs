@@ -261,13 +261,18 @@ fn bind_path(value: &Value) -> Option<&str> {
     object.get("bind")?.as_str().filter(|path| path.starts_with('/') && path.len() <= 1024)
 }
 
+/// Text a prop may show: at most [`MAX_TEXT`] characters, none of them control characters.
+pub fn printable(text: &str) -> bool {
+    text.chars().count() <= MAX_TEXT && !text.chars().any(char::is_control)
+}
+
 fn check_value(control: &Control, prop: &Prop, id: &str, value: &Value) -> Result<(), Refusal> {
     if prop.bindable && bind_path(value).is_some() {
         return Ok(());
     }
     let bad = |expected| Refusal::BadValue { id: id.into(), prop: prop.name.into(), expected };
     match prop.kind {
-        Kind::Text => value.as_str().filter(|text| text.len() <= MAX_TEXT && !text.chars().any(char::is_control)).map(|_| ()).ok_or(bad("text")),
+        Kind::Text => value.as_str().filter(|text| printable(text)).map(|_| ()).ok_or(bad("text")),
         Kind::Flag => value.as_bool().map(|_| ()).ok_or(bad("true or false")),
         Kind::Number => value.as_f64().filter(|number| number.is_finite()).map(|_| ()).ok_or(bad("a number")),
         Kind::Choice(values) => {
@@ -325,7 +330,8 @@ impl<'a> Node<'a> {
 
     pub fn text(&self, name: &str, out: &Out<'_>) -> String {
         match self.value(name, out) {
-            Some(Value::String(text)) => text,
+            // Bound text is checked as it is drawn, like a literal is before.
+            Some(Value::String(text)) if printable(&text) => text,
             Some(Value::Number(number)) => number.to_string(),
             _ => match self.fallback(name) {
                 Some(Fallback::Text(text)) => text.into(),

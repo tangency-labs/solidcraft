@@ -43,6 +43,7 @@
           "anyOf": [
             {
               "maxLength": 4096,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
               "type": "string"
             },
             {
@@ -86,6 +87,7 @@
           "anyOf": [
             {
               "maxLength": 4096,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
               "type": "string"
             },
             {
@@ -175,6 +177,7 @@
           "anyOf": [
             {
               "maxLength": 4096,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
               "type": "string"
             },
             {
@@ -252,6 +255,7 @@
           "anyOf": [
             {
               "maxLength": 4096,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
               "type": "string"
             },
             {

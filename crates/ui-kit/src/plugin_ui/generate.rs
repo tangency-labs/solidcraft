@@ -59,7 +59,7 @@ fn schema(version: u32) -> String {
         let mut required = vec![json!("control"), json!("id")];
         for prop in props(control, version) {
             let literal = match prop.kind {
-                Kind::Text => json!({"type": "string", "maxLength": MAX_TEXT}),
+                Kind::Text => json!({"type": "string", "maxLength": MAX_TEXT, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"}),
                 Kind::Flag => json!({"type": "boolean"}),
                 Kind::Number => json!({"type": "number"}),
                 Kind::Choice(values) => json!({"enum": values}),

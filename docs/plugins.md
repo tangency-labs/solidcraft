@@ -1437,15 +1437,17 @@ controls, drawn by the same functions as the built-in panels. The design is in
 ```json
 {"widget": {"controls": {"root":
   {"control": "column", "id": "setup", "children": [
-    {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set_coolant"},
+    {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set-coolant"},
     {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "post"}
   ]}
 }}}
 ```
 
-Each node has a `control` and an `id` that is unique in the panel. A prop is a flag, a number,
+For now a `controls` layout is declared in `plugin.json` only: the WIT `ui` records have no
+`controls` case yet, so a component's `ui-provider.describe` can't return one. Each node has a
+`control` and an `id` that is unique in the panel. A prop is a flag, a number,
 text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` name entries in
-`runtime.entries`; the event's `path` is the node's id, and a change carries the new value. A tree
+`runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
 naming a control or prop the app doesn't have draws the "needs a newer SolidCraft" placeholder.
 Rust plugins can build the tree with the generated `panel!` macro in
 [plugin-ui/generated/solidcraft_ui.rs](plugin-ui/generated/solidcraft_ui.rs). Up to 512 nodes and

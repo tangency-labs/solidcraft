@@ -121,11 +121,11 @@ all panel data is (RFC 0015 section 1), and shown in the user's units.
 {"control": "column", "id": "drill", "children": [
   {"control": "label", "id": "title", "text": "Peck drilling", "role": "heading"},
   {"control": "line", "id": "mode", "children": [
-    {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "/peck"}, "on_change": "set_peck"},
-    {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set_coolant"}
+    {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "/peck"}, "on_change": "set-peck"},
+    {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set-coolant"}
   ]},
   {"control": "slider", "id": "depth", "label": "Peck depth", "unit": "length", "min": 0.5, "max": 10, "step": 0.5,
-   "value": {"bind": "/depth"}, "on_change": "set_depth"},
+   "value": {"bind": "/depth"}, "on_change": "set-depth"},
   {"control": "label", "id": "hint", "text": "Retracts fully after each peck.", "role": "hint"},
   {"control": "line", "id": "actions", "children": [
     {"control": "button", "id": "preview", "label": "Preview", "on_press": "preview"},
@@ -142,10 +142,10 @@ template a bind is relative to the item, and an event's `path` names the item's 
 {"control": "repeat", "id": "ops", "bind": "/ops", "kind_field": "kind", "children": [
   {"control": "template", "id": "pocket", "kind": "pocket", "children": [
     {"control": "slider", "id": "depth", "label": "Depth", "unit": "length", "min": 0, "max": 50,
-     "value": {"bind": "depth"}, "on_change": "op_edit"}
+     "value": {"bind": "depth"}, "on_change": "op-edit"}
   ]},
   {"control": "template", "id": "drill", "kind": "drill", "children": [
-    {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "peck"}, "on_change": "op_edit"}
+    {"control": "checkbox", "id": "peck", "label": "Peck", "value": {"bind": "peck"}, "on_change": "op-edit"}
   ]}
 ]}
 ```
@@ -161,7 +161,7 @@ template a bind is relative to the item, and an event's `path` names the item's 
   let tree = panel! {
       column(id = "gear") {
           label(id = "title", text = "Gear", role = "heading")
-          slider(id = "teeth", label = "Teeth", min = 6, max = 120, step = 1, value = Bind("/teeth"), on_change = "set_teeth")
+          slider(id = "teeth", label = "Teeth", min = 6, max = 120, step = 1, value = Bind("/teeth"), on_change = "set-teeth")
           button(id = "make", label = "Make gear", tone = "primary", on_press = "make")
       }
   };
