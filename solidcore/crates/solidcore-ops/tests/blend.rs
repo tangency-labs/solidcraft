@@ -9868,7 +9868,15 @@ fn a_pocket_floor_round_past_a_boss_s_seam_builds_like_its_mirror_image() {
         let mut kinds: Vec<&str> = made
             .made
             .iter()
-            .map(|&f| surface_kind_name(brep.face(brep.face_list()[f]).unwrap().surface.as_ref().unwrap()))
+            .map(|&f| {
+                surface_kind_name(
+                    brep.face(brep.face_list()[f])
+                        .unwrap()
+                        .surface
+                        .as_ref()
+                        .unwrap(),
+                )
+            })
             .collect();
         kinds.sort_unstable();
         let mut want = vec!["cone"; 3];

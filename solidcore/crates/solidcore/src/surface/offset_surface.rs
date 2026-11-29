@@ -1146,6 +1146,29 @@ impl OffsetSurface {
         r
     }
 
+    /// Not upstream: [`OffsetSurface::evaluate_point_extending`] with the parameters it
+    /// reads the point at: `uv` wrapped round a periodic base and clamped at a singular side
+    /// or where the base may not be extended. A caller that reads the base beside the
+    /// offset reads it there: past a closed base's seam (a cylinder's) the offset's point is
+    /// the one a period on, and the base read at `uv` itself clamps to the seam.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetSurface::evaluate_point`].
+    pub fn evaluate_point_extending_at(
+        &mut self,
+        k: &Kernel,
+        uv: Point2,
+    ) -> Result<(Point3, Point2)> {
+        let r = self.with_extension(|ext| {
+            let (base, _) = self.nested_base(OP_POINT)?;
+            let (_, at, _) = self.select_surface(k, ext, base, uv)?;
+            Ok((self.point_with(k, ext, at)?, at))
+        });
+        self.fold_pending_extension();
+        r
+    }
+
     /// The point and partial derivatives at `uv` (`Evaluate`): `D[i][j]` is the
     /// derivative `i` times in `u` and `j` times in `v`, at most [`MAX_DERIVS`] in total
     /// (in the larger of the two directions with `flags.only_upper_half`). Exact

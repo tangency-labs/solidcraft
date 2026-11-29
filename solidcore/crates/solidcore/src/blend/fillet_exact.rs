@@ -1675,10 +1675,13 @@ pub fn classify_exact_blend(
         if face.kind == QuadricKind::None && !any_faces {
             return Ok(blend);
         }
-        let q = slot.surface.surface.evaluate_point_extending(k, uv)?;
         // A station past the face's edge is read where its offset was: on the extension
         // just made, which a base surface does not reach (its point there clamps to the
-        // edge, and `q - p` is no offset).
+        // edge, and `q - p` is no offset), and at the parameters the offset read: past a
+        // closed face's seam those are a period on (#23833: a cylinder's base read at the
+        // station's own parameters gave its seam's point, an offset of 1.2217 for a ball
+        // of 1.5 15.66 degrees past the seam)
+        let (q, uv) = slot.surface.surface.evaluate_point_extending_at(k, uv)?;
         let base = slot.surface.base_surface();
         let (p, n) = slot
             .surface
