@@ -25,13 +25,16 @@ const FRAME: &str = "surface::mid_sheet::frame";
 /// The most points one call takes.
 pub const MAX_POINTS: usize = 1_000_000;
 
-/// The eight copies of `regions` whose common part is `regions` with every part no wider than
-/// `width` worn away: each copy moved `width / (2 cos 22.5°)` along one of eight directions 45°
-/// apart (the first along `x`). A strip no wider than `width`, in any direction, keeps no area in
-/// all eight: of the two opposite directions nearest its normal, each within 22.5° of it, the
-/// copies stand at least `width` apart across it. A disc wider than `width / cos 22.5°` (about
-/// 1.08 × `width`) keeps its centre in all eight. So a region whose copies share some area has a
-/// part wider than `width`; one whose copies share none is no wider than 1.08 × `width` anywhere.
+/// Nine copies of `regions` whose common part keeps every part of them wider than `width`: the
+/// regions themselves, and eight copies each moved `width / 2` along one of eight directions 45°
+/// apart (the first along `x`). Every point of the common part lies in the regions (the unmoved
+/// copy), and a disc of them wider than `width` keeps its centre in all nine, so every part wider
+/// than `width` keeps some area. A straight strip no wider than `width × cos 22.5°` (about
+/// 0.92 × `width`), in any direction, keeps none: of the two opposite directions nearest its
+/// normal, each within 22.5° of it, the copies stand at least that far apart across it. The
+/// eight directions are a sample of the disc's, so a narrow part that bends or branches (a thin
+/// ring, a web of strips) may keep some area too: the common part errs toward keeping, never
+/// toward losing a part wider than `width`.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a `width` that is not finite or not positive (a finite width
@@ -45,8 +48,9 @@ pub fn eroding_copies(regions: &[Region2], width: f64) -> Result<Vec<Vec<Region2
             reason: "the width must be finite and positive",
         });
     }
-    let step = width * 0.5 / det::cos(PI / 8.0);
-    let mut copies = Vec::with_capacity(8);
+    let step = width * 0.5;
+    let mut copies = Vec::with_capacity(9);
+    copies.push(regions.to_vec());
     for k in 0..8_u8 {
         let angle = f64::from(k) * PI / 4.0;
         let shift = Vec2::new(det::cos(angle) * step, det::sin(angle) * step);
@@ -353,15 +357,16 @@ mod tests {
             holes: Vec::new(),
         };
         let copies = eroding_copies(std::slice::from_ref(&square), 0.2).unwrap();
-        assert_eq!(copies.len(), 8);
-        // Each corner moved 0.1 / cos 22.5 = 0.10824 one way, the first along x.
-        let step = 0.1 / det::cos(PI / 8.0);
-        let first = copies[0][0].outer.segs[0].start();
+        assert_eq!(copies.len(), 9);
+        // The square itself, then each corner moved 0.1 one way, the first along x.
+        assert_eq!(copies[0], vec![square.clone()]);
+        let step = 0.1;
+        let first = copies[1][0].outer.segs[0].start();
         assert!(
             (first.x - step).abs() < 1e-12 && first.y.abs() < 1e-12,
             "{first:?}"
         );
-        for c in &copies {
+        for c in copies.iter().skip(1) {
             let p = c[0].outer.segs[0].start();
             assert!(
                 ((p.x * p.x + p.y * p.y).sqrt() - step).abs() < 1e-12,

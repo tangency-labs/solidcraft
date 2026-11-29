@@ -123,11 +123,12 @@ pub fn wall_holds(wall: &Wall, points: &[[f64; 3]], slack: f64) -> Result<bool> 
     })
 }
 
-/// What is left of `regions` with every part no wider than `width` (mm) worn away: what eight
-/// copies of them share, each moved by about half the width in one of eight directions
+/// What is left of `regions` with their narrow parts worn away: what nine copies of them share,
+/// the regions themselves and eight moved half of `width` (mm) in directions 45° apart
 /// ([`solidcore::surface::mid_sheet::eroding_copies`]), by exact region booleans at `tolerance`
-/// ([`planar_regions_boolean`]). Empty when no part is wider than `width`; not empty when a part
-/// is wider than about 1.08 × `width` (between the two, either). Empty for no regions.
+/// ([`planar_regions_boolean`]). Never empty when a part is wider than `width`; empty when every
+/// part is a straight strip no wider than about 0.92 × `width`. A narrow part that bends or
+/// branches may leave some area: the answer errs toward keeping. Empty for no regions.
 ///
 /// # Errors
 /// The kernel's refusal ([`crate::Error::Status`]) of a `width` that is not finite or not positive;
@@ -240,8 +241,8 @@ mod tests {
     #[test]
     fn a_strip_wears_away_and_a_square_beside_or_joined_to_it_does_not() {
         let (w, tol) = (0.087, 1e-6);
-        // Each copy moves 0.087 / 2 / cos 22.5 = 0.047085 (a literal: ops computes no geometry).
-        let step = 0.047_084_6;
+        // Each moved copy moves half the width, 0.0435.
+        let step = 0.0435;
         let near =
             |b: [f64; 4], want: [f64; 4]| b.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-5);
         // A strip 100 x 0.01: narrower than 0.087 everywhere, nothing is left.
@@ -249,8 +250,13 @@ mod tests {
         assert!(eroded(std::slice::from_ref(&strip), w, tol)
             .unwrap()
             .is_empty());
-        // A strip 0.087 wide, as wide as the width: nothing either.
-        assert!(eroded(&[rect(0.0, 0.0, 100.0, 0.087)], w, tol)
+        // A strip 0.08 wide, under 0.92 x 0.087 = 0.0804: nothing either.
+        assert!(eroded(&[rect(0.0, 0.0, 100.0, 0.08)], w, tol)
+            .unwrap()
+            .is_empty());
+        // A square only a little wider than the width, 1.04 x 0.087: some of it is left.
+        let side = 1.04 * w;
+        assert!(!eroded(&[rect(0.0, 0.0, side, side)], w, tol)
             .unwrap()
             .is_empty());
         // A 1 x 1 square: the square less the move all round.
@@ -281,6 +287,37 @@ mod tests {
         assert!(eroded(&[], w, tol).unwrap().is_empty());
         assert!(eroded(std::slice::from_ref(&strip), f64::NAN, tol).is_err());
         assert!(eroded(std::slice::from_ref(&strip), 0.0, tol).is_err());
+    }
+
+    #[test]
+    fn a_thin_ring_whose_copies_all_cover_its_hole_leaves_nothing() {
+        // A ring 0.02 wide between two regular octagons, corners at radius 0.49 and 0.51 in the
+        // eight directions the copies move in (sin 45 = cos 45 = 1 / sqrt 2, a constant: ops
+        // computes no geometry), worn by a width of 1: each copy moves 0.5, so every moved copy
+        // covers the ring's centre, which is no part of the ring. Nothing is left.
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let octagon = |r: f64, clockwise: bool| {
+            let p = |x: f64, y: f64| solidcore_record::Vec2::new(x * r, y * r);
+            let mut pts = vec![
+                p(1.0, 0.0),
+                p(c, c),
+                p(0.0, 1.0),
+                p(-c, c),
+                p(-1.0, 0.0),
+                p(-c, -c),
+                p(0.0, -1.0),
+                p(c, -c),
+            ];
+            if clockwise {
+                pts.reverse();
+            }
+            solidcore_record::Loop2::polygon(&pts)
+        };
+        let ring = Region2 {
+            outer: octagon(0.51, false),
+            holes: vec![octagon(0.49, true)],
+        };
+        assert!(eroded(&[ring], 1.0, 1e-6).unwrap().is_empty());
     }
 
     #[test]

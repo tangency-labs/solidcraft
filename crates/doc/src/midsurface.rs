@@ -322,14 +322,14 @@ fn inside_point(body: &Body, q: &Query, f: usize, flat: Option<&Flat>, axis: Opt
 
 /// Face `f`'s loops read in `frame` as closed polygons through its edges' exact points (a
 /// straight edge gives its two ends; a curved one the kernel's points at `sag`, a sample, not a
-/// bound: an S-bend in a spline edge can stand off its chords by more), in each loop's order: the largest
-/// loop the outline, the others its holes. `None` when an edge cannot be read or no loop has
-/// three points.
+/// bound: an S-bend in a spline edge can stand off its chords by more), in each loop's order:
+/// the largest loop the outline, the others its holes. A loop whose points at `sag` are fewer
+/// than three (a lens-shaped hole of two shallow arcs, each read as its two ends) is read again
+/// at a quarter of the sag, and again, until it has three. `None` when an edge cannot be read or
+/// a loop still has fewer than three points: never a loop left out.
 fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region2> {
     let face = q.record().faces.get(f)?;
-    let mut loops: Vec<Loop2> = Vec::new();
-    for l in &face.loops {
-        let Bounds::Edges { edges } = l else { continue };
+    let read_loop = |edges: &[solidcore_record::brep::OrientedEdge], sag: f64| -> Option<Vec<Vec2>> {
         let mut points: Vec<Vec2> = Vec::new();
         for u in edges {
             let mut read = q.edge_points(u.edge as usize, sag)?;
@@ -343,9 +343,16 @@ fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region
                 points.push(Vec2::new(x, y));
             }
         }
-        if points.len() >= 3 {
-            loops.push(Loop2::polygon(&points));
-        }
+        Some(points)
+    };
+    let mut loops: Vec<Loop2> = Vec::new();
+    for l in &face.loops {
+        let Bounds::Edges { edges } = l else { continue };
+        let points = std::iter::successors(Some(sag), |s| Some(s * 0.25))
+            .take(12)
+            .map(|s| read_loop(edges, s))
+            .find(|p| p.as_ref().is_none_or(|p| p.len() >= 3))??;
+        loops.push(Loop2::polygon(&points));
     }
     loops.sort_by(|x, y| y.signed_area().abs().total_cmp(&x.signed_area().abs()));
     let mut it = loops.into_iter();
@@ -1225,9 +1232,14 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // curved edge's points are a sample: on an arc they keep within the sag, but an S-bend in a
     // spline edge can stand off them by more, and the region, and the thickness the wall's
     // corners give, by as much (times the draft's tangent for the thickness).
-    let (Some(ra), Some(rb)) = (polygon_region(q, faces[0], &frame, sag), polygon_region(q, faces[1], &frame, sag)) else {
-        return Ok(Drafted::NoWall);
+    // A face that cannot be read so (an edge the kernel cannot read, a loop too small for three
+    // points even at a fine sag) leaves the candidate unchecked: the scan records it against
+    // both faces, never drops it.
+    let read = |f: usize| {
+        polygon_region(q, f, &frame, sag)
+            .ok_or_else(|| DocError::Invalid(format!("midsurface: {what}: face {f}'s edges could not be read as polygons")))
     };
+    let (ra, rb) = (read(faces[0])?, read(faces[1])?);
     let slack = tol.clamp(1e-9, 1e-4);
     let boolean = |x: &[Region2], y: &[Region2], op: BoolOp| {
         planar_regions_boolean(x, y, op, slack).map_err(|e| DocError::Invalid(format!("midsurface: overlap of {what}: {e}")))
@@ -1929,8 +1941,8 @@ pub fn suggested_max_thickness(body: &Body) -> Result<Option<f64>> {
 
 /// What a result leaves out or leaves to the analyst, in words: faces it does not cover, pairs
 /// that need a decision, sheets built though something lies between their faces, sheets whose
-/// joints were not made, and drafted walls' sheets, which carry their mean thickness. Empty when
-/// nothing is missing.
+/// joints were not made, and drafted walls' sheets, which carry their mean thickness (a note
+/// even when nothing is missing). Empty only when there is no warning and no such note.
 pub fn report(analysis: &Analysis, sheets: &[Sheet]) -> Vec<String> {
     report_chosen(analysis, &[], sheets)
 }
@@ -3415,6 +3427,26 @@ mod tests {
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(s[0].holes.len(), 1, "{s:?}");
         assert!(surface_body(&s).is_ok());
+    }
+
+    #[test]
+    fn a_lens_shaped_hole_of_two_shallow_arcs_is_not_dropped_from_a_drafted_wall() {
+        // The 3 degree wedge plate drilled along y by a lens 10 long and 0.01 wide at x = 30,
+        // z = 20: two arcs of radius 2500 bulging 0.005 each, under the outlines' sag (1e-4 of
+        // the body's size, about 0.0072), so each reads as its two ends and the hole's loop as two
+        // points. It is read again finer, and carried into the sheet as a hole.
+        let plate = wedge(60.0, 3.0);
+        let r = 2500.0;
+        let disc = |z: f64| Region2 { outer: Loop2::circle(Vec2::new(30.0, z), r), holes: vec![] };
+        let lens = planar_regions_boolean(&[disc(-20.0 + r - 0.005)], &[disc(-20.0 - r + 0.005)], BoolOp::Intersect, 1e-6).unwrap();
+        assert_eq!(lens.len(), 1, "{lens:?}");
+        let bore = extrude(&Plane::XZ, &lens, -10.0, 30.0).unwrap().pop().unwrap();
+        let drilled = solidcraft_kernel::boolean(&plate, &bore, BoolOp::Cut).unwrap().unwrap();
+        let a = analyze(&drilled, &opts(10.0)).unwrap();
+        let drafted: Vec<&Pair> = a.pairs.iter().filter(|p| p.draft > 0.0).collect();
+        assert_eq!(drafted.len(), 1, "{a:?}");
+        let s = sheets(&drilled, &[drafted[0].clone()]).unwrap();
+        assert!(s.len() == 1 && s[0].holes.len() == 1, "{s:?}");
     }
 
     #[test]
