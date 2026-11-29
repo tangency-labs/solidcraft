@@ -116,21 +116,26 @@ pub fn edge_support(
         let pipe: Surface = torus.into();
         return finish(k, pipe, &Spine::Circle { frame, radius: major }, radius).map(Some);
     }
-    if let Some((point, dir)) = curve.is_line(k, 3, 1.0e-8)? {
-        let dir = dir.unitize()?;
+    if curve.is_line(k, 3, 1.0e-8)?.is_some() {
+        // the pipe runs along the edge from its start to its end, its axis the edge's direction
+        let p0 = curve.evaluate_point(k, ivl.min())?;
+        let p1 = curve.evaluate_point(k, ivl.max())?;
+        let chord = p1 - p0;
+        let height = chord.length();
+        let dir = chord.unitize()?;
         let n0 = normals[0];
         let n1 = normals[1];
-        let x = (n0 - dir * n0.dot(dir)).unitize()?;
-        let y_raw = dir.cross(x);
-        let e = atan2(n1.dot(y_raw), n1.dot(x));
+        let x0 = (n0 - dir * n0.dot(dir)).unitize()?;
+        let n1_flat = n1 - dir * n1.dot(dir);
+        let e = atan2(n1_flat.dot(dir.cross(x0)), n1_flat.dot(x0));
         if e.abs().to_degrees() >= 180.0 || e == 0.0 {
             return Ok(None);
         }
-        // The sweep runs from x toward the second normal: flip y so that the angle is positive.
-        let sign = if e > 0.0 { 1.0 } else { -1.0 };
-        let y = y_raw * sign;
-        let frame = Axis2Placement::new(point + dir * ivl.min(), x, y);
-        let height = ivl.max() - ivl.min();
+        // the sweep runs from the first normal to the second about `dir`: a negative sweep
+        // starts from the second normal, so the frame's y never flips
+        let x = if e > 0.0 { x0 } else { n1_flat.unitize()? };
+        let y = dir.cross(x);
+        let frame = Axis2Placement::new(p0, x, y);
         let cylinder = Cone::create_canonical_bounded_cylinder(
             k,
             &frame,
@@ -140,7 +145,7 @@ pub fn edge_support(
             height,
         )?;
         let pipe: Surface = cylinder.into();
-        return finish(k, pipe, &Spine::Line { point, dir }, radius).map(Some);
+        return finish(k, pipe, &Spine::Line { point: p0, dir }, radius).map(Some);
     }
     Ok(None)
 }
@@ -234,6 +239,29 @@ mod tests {
         let dist = |q: Point3| ((q.x - 1.5).powi(2) + q.y * q.y).sqrt();
         let in_fan = |q: Point3| q.x >= 1.5 - 1e-12 && q.y >= -1e-12;
         check_support(&k, &e, 3.0, dist, in_fan);
+    }
+
+    /// A line support's domain corners lie along the edge, over its whole length.
+    #[test]
+    fn line_support_runs_along_the_edge() {
+        let k = k();
+        let curve: Curve = Line::create_canonical(Point3::new(1.5, 0.0, 0.0), Vec3::Z).into();
+        let ivl = Extent1d::from_min_max(0.0, 20.0);
+        let normals = [Vec3::Y, Vec3::X];
+        let e = edge_support(&k, &curve, ivl, normals, 5.0, 3.0)
+            .unwrap()
+            .unwrap();
+        let domain = e.surface.natural_uv_domain_with_nurb(&k).unwrap();
+        for u in [domain.min().x, domain.max().x] {
+            for v in [domain.min().y, domain.max().y] {
+                let q = e.surface.evaluate_point(&k, Point2::new(u, v)).unwrap();
+                assert!(
+                    q.z >= -1e-9 && q.z <= 20.0 + 1e-9,
+                    "corner ({u}, {v}) at z {}",
+                    q.z
+                );
+            }
+        }
     }
 
     #[test]
