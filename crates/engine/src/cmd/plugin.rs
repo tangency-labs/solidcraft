@@ -2,8 +2,8 @@
 use super::CommandSpec;
 use crate::schema::plugin::{
     CheckParams, EditParams, FormValidation, GrantStatus, GrantsParams, GrantsResult, ImportParams, ImportedDesign, InspectParams, InspectResult,
-    InstallParams, InstallResult, ListParams, ListResult, ListedPlugin, MeshParams, MeshResult, RemoveParams, RemoveResult, RevokeParams,
-    RevokeResult, RunParams, RunResult, StoredGrant, ToolsParams, ToolsResult,
+    InstallParams, InstallResult, ListParams, ListResult, ListedPlugin, MeshParams, MeshResult, PreviewParams, PreviewResult, RemoveParams,
+    RemoveResult, RevokeParams, RevokeResult, RunParams, RunResult, StoredGrant, ToolsParams, ToolsResult,
 };
 use crate::{
     Result, Session, checked,
@@ -34,10 +34,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("path: plugin package folder; returns inert manifest and approval hash covering manifest and component; runs no plugin code"),
     CommandSpec::new("plugin.install", "Install Plugin", checked!("plugin.install", install)).icon("import").noundo().doc_only()
         .contract(&TypedContract::<InstallParams>::new()).output(output_schema_for::<InstallResult>)
-        .params("path: plugin .zip, approval?: exact hash from a reviewed dry run (mismatch refuses installation), archive?: exact .zip hash from that dry run (any changed file refuses installation), replace?: bool (required to replace an installed plugin of the same id), dry_run?: bool, approve?: {command_groups, folders: [{name, path, read, write}], fuel?: exactly the manifest's limits.fuel, at most 10000000000000, memory_mib?: exactly the manifest's limits.memory_mib, allowed above the user's ceiling for this package, input_folder?: bool, only for an importer that asks for it}; validates requested approvals and checks the .zip (one plugin, safe paths, size caps, manifest) and unpacks it into the plugins folder; runs no plugin code"),
+        .params("path?: plugin .zip, url?: owner/repo[@ref], or an HTTPS repository or release URL on github.com (exactly one of path/url); URL installs require both hashes from a reviewed dry run; repository?: GitHub owner/repo to preserve for an update installed from a local path; approval?: exact hash from a reviewed dry run (mismatch refuses installation), archive?: exact .zip hash from that dry run (any changed file refuses installation), replace?: bool (required to replace an installed plugin of the same id), dry_run?: bool, approve?: {command_groups, folders: [{name, path, read, write}], fuel?: exactly the manifest's limits.fuel, at most 10000000000000, memory_mib?: exactly the manifest's limits.memory_mib, allowed above the user's ceiling for this package, input_folder?: bool, only for an importer that asks for it}; validates requested approvals and checks the .zip (one plugin, safe paths, size caps, manifest) and unpacks it into the plugins folder; runs no plugin code"),
     CommandSpec::new("plugin.list", "List Plugins", checked!("plugin.list", list)).icon("inspect").noundo().doc_only()
         .contract(&TypedContract::<ListParams>::new()).output(output_schema_for::<ListResult>)
         .params("List inspected and installed plugin manifests, namespaced entries, declared effects and input schemas; no plugin code runs"),
+    CommandSpec::new("plugin.preview", "Plugin Preview", checked!("plugin.preview", preview)).icon("inspect").noundo().read_only()
+        .contract(&TypedContract::<PreviewParams>::new()).output(output_schema_for::<PreviewResult>)
+        .params("No parameters. For a plugin's own code: preview is true while a plugin dialog's live preview runs the entry on a scratch design that is thrown away, so the entry can leave out detail the preview does not need (small holes, fastener models); false in a run whose result is kept. Needs no command group"),
     CommandSpec::new("plugin.remove", "Remove Plugin", checked!("plugin.remove", remove)).icon("delete").noundo().doc_only()
         .contract(&TypedContract::<RemoveParams>::new()).output(output_schema_for::<RemoveResult>)
         .params("id: installed plugin id, remove_user_data: optional bool (omitted or false keeps per-user settings, true deletes them too); removes its folder and stored grants without executing code or prompting"),
@@ -65,8 +68,17 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         .manifest
         .runtime
         .as_ref()
-        .and_then(|r| limits.check(&r.limits).err())
-        .map(|error| plugin::PluginFailure { plugin: package.manifest.name.clone(), file: None, exporting: false, error }.text());
+        .and_then(|r| if r.is_importer() { limits.check_importer(&r.limits) } else { limits.check(&r.limits) }.err())
+        .map(|error| {
+            plugin::PluginFailure {
+                requested_limits: package.requested_limits.clone(),
+                plugin: package.manifest.name.clone(),
+                file: None,
+                exporting: false,
+                error,
+            }
+            .text()
+        });
     serde_json::to_value(InspectResult {
         granted_capabilities: package.manifest.granted_capabilities(),
         manifest: package.manifest,
@@ -96,8 +108,55 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         e => crate::EngineError::Other(e.to_string()),
     };
     let dir = s.plugin_state.plugins_dir().ok_or_else(|| failed(InstallError::NoPluginsFolder))?;
-    let zip = solidcraft_io::vfs::read(&p.path, MAX_ZIP_BYTES).map_err(|e| crate::EngineError::Other(format!("could not read {}: {e}", p.path)))?;
-    let plugin = unpack(&zip).map_err(failed)?;
+    if p.repository.as_ref().is_some_and(|repo| !craft_plugin::valid_github_repo(repo) || p.url.is_some()) {
+        return Err(craft_plugin::HostError::InvalidInput {
+            field: "repository".into(),
+            reason: "use owner/repo with a local path; URL installs infer their repository".into(),
+        }
+        .into());
+    }
+    let (zip, source): (Vec<u8>, Option<(plugin::github::Source, String)>) = match (p.path.as_deref(), p.url.as_deref()) {
+        (Some(path), None) => {
+            (solidcraft_io::vfs::read(path, MAX_ZIP_BYTES).map_err(|e| crate::EngineError::Other(format!("could not read {path}: {e}")))?, None)
+        }
+        (None, Some(url)) => {
+            let source = plugin::github::Source::parse(url)?;
+            if !p.dry_run && (p.approval.as_ref().is_none_or(String::is_empty) || p.archive.as_ref().is_none_or(String::is_empty)) {
+                return Err(craft_plugin::HostError::InvalidInput {
+                    field: "approval".into(),
+                    reason: "URL installation needs approval and archive from a reviewed dry_run".into(),
+                }
+                .into());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let client = s.plugin_state.http.clone().unwrap_or_default();
+                let (zip, offer) = plugin::github::package(&source, &client.get, &client.download).map_err(crate::EngineError::Other)?;
+                (zip, Some((source, offer.version)))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = source;
+                return Err(failed(InstallError::NoPluginsFolder));
+            }
+        }
+        _ => return Err(craft_plugin::HostError::InvalidInput { field: "url".into(), reason: "provide exactly one of path or url".into() }.into()),
+    };
+    let mut plugin = unpack(&zip).map_err(failed)?;
+    if let Some((_, version)) = &source
+        && plugin.manifest.version.strip_prefix('v').unwrap_or(&plugin.manifest.version) != version
+    {
+        return Err(
+            craft_plugin::HostError::InvalidInput { field: "url".into(), reason: "the package version does not match the release".into() }.into()
+        );
+    }
+    let repository = match &source {
+        Some((source, _)) => Some(source.repository.as_str()),
+        None => p.repository.as_deref(),
+    };
+    if let Some(repository) = repository {
+        plugin = plugin::install::with_repository(plugin, repository).map_err(failed)?;
+    }
     if p.approval.as_ref().is_some_and(|approval| approval != &plugin.approval) {
         return Err(craft_plugin::HostError::InvalidInput {
             field: "approval".into(),
@@ -148,6 +207,9 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     };
     serde_json::to_value(InstallResult {
         panels: runtime.and_then(|r| r.ui.as_ref()).map(|ui| ui.panels.clone()).unwrap_or_default(),
+        repository: source.as_ref().map(|(source, _)| source.repository.clone()),
+        source: source.as_ref().map(|(source, _)| source.display()),
+        workspaces: runtime.and_then(|r| r.ui.as_ref()).map(|ui| ui.workspaces.clone()).unwrap_or_default(),
         approval: plugin.approval.clone(),
         archive: plugin.archive.clone(),
         id: manifest.id.clone(),
@@ -225,16 +287,27 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 sketch_exits: vec![],
                 view: None,
                 param_warnings: vec![],
+                messages: vec![],
             })
             .map_err(|e| bad("plugin.run", e.to_string()));
         }
     }
     let manifest = p.named.then(|| package.manifest.clone());
-    let result = plugin::run_with_ui_event(s, package, &p.entry, &p.params, p.ui_event.as_ref()).map_err(|e| match &manifest {
+    // The run's scratch session is a copy of this one: it carries the flag into the run.
+    let was_preview = s.plugin_state.preview;
+    s.plugin_state.preview |= p.preview;
+    let result = plugin::run_with_ui_event(s, package, &p.entry, &p.params, p.ui_event.as_ref());
+    s.plugin_state.preview = was_preview;
+    let result = result.map_err(|e| match &manifest {
         Some(manifest) => plugin::explain_named(s, manifest, &p.entry, e),
         None => e,
     })?;
     serde_json::to_value(result).map_err(|e| bad("plugin.run", e.to_string()))
+}
+
+fn preview(s: &mut Session, p: &Value) -> Result<Value> {
+    let _: PreviewParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.preview", e.to_string()))?;
+    serde_json::to_value(PreviewResult { preview: s.plugin_state.preview, param_warnings: vec![] }).map_err(|e| bad("plugin.preview", e.to_string()))
 }
 
 fn tools(s: &mut Session, p: &Value) -> Result<Value> {

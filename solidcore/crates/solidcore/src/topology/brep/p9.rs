@@ -1235,10 +1235,46 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
             "split edge without primary use",
         )?;
         let same = b.edgeuse(primary)?.orientation == OrientType::Same;
+        let lower = (state.key_of)(EntityRef::Edge(if same { edge_id } else { new_edge }));
+        let upper = (state.key_of)(EntityRef::Edge(if same { new_edge } else { edge_id }));
+        state.with_env(k, |env| {
+            crate::geom::object::report_boundary_edit(
+                env.context.as_deref_mut(),
+                crate::geom::object::BoundaryEdit::BeginSplit {
+                    parent: edge_ref,
+                    lower,
+                    upper,
+                    bounds: [interval.min(), interval.max()],
+                    at: parameter,
+                },
+            );
+            Ok(())
+        })?;
         edge::set_interval(b, edge_id, if same { &ivl1 } else { &ivl2 })?;
         edge::set_interval(b, new_edge, if same { &ivl2 } else { &ivl1 })?;
-        let mut copied =
-            required(b.edge(edge_id)?.curve.as_ref(), "split edge without curve")?.copy(k)?;
+        let lower_source;
+        let upper_source;
+        let record_sources;
+        let (mut copied, copy_source) = {
+            let source = required(b.edge(edge_id)?.curve.as_ref(), "split edge without curve")?;
+            let work = source.source_domain_observation_work();
+            record_sources = state.with_env(k, |env| {
+                Ok(work.is_some_and(|work| {
+                    crate::geom::object::reserve_boundary_source_work(
+                        env.context.as_deref_mut(),
+                        work,
+                    )
+                }))
+            })?;
+            if record_sources {
+                source.copy_with_source(k)?
+            } else {
+                (
+                    source.copy(k)?,
+                    crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome::Uncertified,
+                )
+            }
+        };
         let old_curve_ref = state.with_env(k, |env| {
             let curve = required(
                 b.edge_mut(edge_id)?.curve.as_mut(),
@@ -1275,47 +1311,83 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         })?;
         let split_parameter;
         if same {
-            required(
+            let curve = required(
                 b.edge_mut(edge_id)?.curve.as_mut(),
                 "split edge without curve",
-            )?
-            .trim(
-                k,
-                &mut ivl1,
-                crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
             )?;
+            lower_source = if record_sources {
+                curve.trim_with_source(
+                    k,
+                    &mut ivl1,
+                    crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+                )?
+            } else {
+                curve.trim(
+                    k,
+                    &mut ivl1,
+                    crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+                )?;
+                crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome::Uncertified
+            };
             split_parameter = ivl1.max();
-            required(
+            let curve = required(
                 b.edge_mut(new_edge)?.curve.as_mut(),
                 "new split edge without curve",
-            )?
-            .trim(
-                k,
-                &mut ivl2,
-                crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
             )?;
+            upper_source = if record_sources {
+                curve.trim_with_source(
+                    k,
+                    &mut ivl2,
+                    crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+                )?
+            } else {
+                curve.trim(
+                    k,
+                    &mut ivl2,
+                    crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+                )?;
+                crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome::Uncertified
+            };
             edge::set_interval(b, edge_id, &ivl1)?;
             edge::set_interval(b, new_edge, &ivl2)?;
         } else {
-            required(
+            let curve = required(
                 b.edge_mut(edge_id)?.curve.as_mut(),
                 "split edge without curve",
-            )?
-            .trim(
-                k,
-                &mut ivl2,
-                crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
             )?;
+            upper_source = if record_sources {
+                curve.trim_with_source(
+                    k,
+                    &mut ivl2,
+                    crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+                )?
+            } else {
+                curve.trim(
+                    k,
+                    &mut ivl2,
+                    crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+                )?;
+                crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome::Uncertified
+            };
             split_parameter = ivl2.min();
-            required(
+            let curve = required(
                 b.edge_mut(new_edge)?.curve.as_mut(),
                 "new split edge without curve",
-            )?
-            .trim(
-                k,
-                &mut ivl1,
-                crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
             )?;
+            lower_source = if record_sources {
+                curve.trim_with_source(
+                    k,
+                    &mut ivl1,
+                    crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+                )?
+            } else {
+                curve.trim(
+                    k,
+                    &mut ivl1,
+                    crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+                )?;
+                crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome::Uncertified
+            };
             edge::set_interval(b, edge_id, &ivl2)?;
             edge::set_interval(b, new_edge, &ivl1)?;
         }
@@ -1449,6 +1521,18 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         })?;
         sync_edge_cache(b, edge_id)?;
         sync_edge_cache(b, new_edge)?;
+        state.with_env(k, |env| {
+            crate::geom::object::report_boundary_edit(
+                env.context.as_deref_mut(),
+                crate::geom::object::BoundaryEdit::CommitSplit {
+                    parent: edge_ref,
+                    copy_source,
+                    lower_source,
+                    upper_source,
+                },
+            );
+            Ok(())
+        })?;
         Ok(SplitEdgeOutput {
             split: true,
             edges: Some([edge_id, new_edge]),
@@ -1606,6 +1690,15 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         vertexuses.push(b.add_vertexuse_record(Vertexuse::default())?);
     }
     register_entities(env, &[EntityRef::Edge(edge_id)]);
+    // This actual allocation precedes the original first SetCurve notification.
+    // An observer may track pending birth; it is not source/coverage evidence.
+    if crate::geom::object::reserve_boundary_source_work(env.context.as_deref_mut(), 4) {
+        let target = (env.key_of)(EntityRef::Edge(edge_id));
+        crate::geom::object::report_boundary_edit(
+            env.context.as_deref_mut(),
+            crate::geom::object::BoundaryEdit::FreshAllocated { target },
+        );
+    }
     for &eu in &uses {
         register_entities(env, &[EntityRef::Edgeuse(eu)]);
     }
@@ -1802,9 +1895,6 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             .unwrap_or(end);
         }
         edge::insert_manifold_edge_end(b, edge_id, Some(end), false)?;
-        // (test-only seam of the goldens' WR-450 replay, feature `wr57-replay`)
-        #[cfg(feature = "wr57-replay")]
-        let mut drop_trims = false;
         let mut off_domain = None;
         let (new_face, new_fu1, new_fu2) = if new_loop_without_new_face {
             let fu1 = required(fp2::upward_faceuse(b, face)?, "face without upward use")?;
@@ -1830,22 +1920,6 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             if std::mem::discriminant(old_surface.kind()) != std::mem::discriminant(surface.kind())
             {
                 off_domain = Some(old_surface.natural_uv_domain_with_nurb(k)?);
-            }
-            // (test-only seam of the goldens' WR-450 replay, feature `wr57-replay`: main
-            // before the retirement dropped the new face's trims where the copy is of
-            // another kind)
-            #[cfg(feature = "wr57-replay")]
-            {
-                drop_trims = crate::surface::surface::replay::choose(
-                    k,
-                    old_surface,
-                    crate::surface::surface::replay::Seam::SplitTrims,
-                    &[u64::from(
-                        std::mem::discriminant(old_surface.kind())
-                            != std::mem::discriminant(surface.kind()),
-                    )],
-                    false,
-                )?;
             }
             let new_face_owner = (env.key_of)(EntityRef::Face(new_face));
             surface.set_owner(Some(new_face_owner));
@@ -1959,17 +2033,9 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             if let Some(domain) = &off_domain {
                 drop_trims_off_domain(k, b, new_face, domain)?;
             }
-            #[cfg(feature = "wr57-replay")]
-            if drop_trims {
-                replay_drop_face_trims(b, new_face)?;
-            }
             redistribute_inner_loops(k, b, face, new_face, start_loop, new_loop, env)?;
             if let Some(domain) = &off_domain {
                 drop_trims_off_domain(k, b, new_face, domain)?;
-            }
-            #[cfg(feature = "wr57-replay")]
-            if drop_trims {
-                replay_drop_face_trims(b, new_face)?;
             }
         } else {
             // Both boundary cycles belong to this face. Put one seam side first;
@@ -2102,6 +2168,13 @@ fn farthest_end_gap(k: &Kernel, b: &Brep, v: VertexId) -> Result<f64> {
         let Some(curve) = record.curve.as_ref() else {
             continue;
         };
+        // A tangent field evaluates to a direction, not a position on the edge.
+        if matches!(
+            curve.kind(),
+            crate::curve::curve::CurveKind::TangentField(_)
+        ) {
+            continue;
+        }
         let interval = edge::interval(b, e)?;
         for (at_v, t) in [(start, interval.min()), (end, interval.max())] {
             if at_v == Some(v) {
@@ -2218,31 +2291,6 @@ fn drop_trims_off_domain(
                     None,
                 )?;
             }
-        }
-    }
-    Ok(())
-}
-
-/// Test only (feature `wr57-replay`, the goldens' WR-450 replay): main's WR-361 restaging
-/// before the retirement, which dropped the UV trim curves of every edge use of `face`'s
-/// loops (the lazy caches of their edges' curves on the face, rebuilt when next asked
-/// for).
-#[cfg(feature = "wr57-replay")]
-fn replay_drop_face_trims(b: &mut Brep, face: FaceId) -> Result<()> {
-    let Some(fu) = crate::topology::face::p2::upward_faceuse(b, face)? else {
-        return Ok(());
-    };
-    let mate = b.faceuse(fu)?.mate;
-    for fu in std::iter::once(fu).chain(mate) {
-        for eu in crate::topology::edgeuse::p1::faceuse_edgeuses(b, fu, false, None)? {
-            crate::topology::edgeuse::p1::set_uv_trim_curve(
-                b,
-                eu,
-                crate::topology::edgeuse::p1::UvTrimCurveArg::Null,
-                0.0,
-                true,
-                None,
-            )?;
         }
     }
     Ok(())
@@ -3240,6 +3288,7 @@ fn drop_curve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     /// The face-orientation repair's final status 1 (upstream `TRUE`) comes back as
     /// [`OrientSheetNote::Reoriented`] on the success path, and a caller that stops on it
@@ -4316,7 +4365,7 @@ mod tests {
         for i in 0..360 {
             let a = f64::from(i).to_radians();
             for (r, z) in [(rs.0, 0.0), (0.5 * (rs.0 + rs.1), 0.5 * h), (rs.1, h)] {
-                let p = Point3::new(r * a.cos(), r * a.sin(), z);
+                let p = Point3::new(r * det::cos(a), r * det::sin(a), z);
                 assert!(bx.contains_point(p, 0.0), "{p:?} outside {bx:?}");
             }
         }
