@@ -110,10 +110,12 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// `continuity`: for a loop of sketch curves, how much of
             /// the sketch's plane each side repeats; for picked edges, how the surface meets the faces
-            /// beside them); `join`: sew the surface into the body of its edges.
+            /// beside them); `join`: sew the surface into the body of its edges; `curves`: what the
+            /// list of a network's curves set for a curve on a body's edges (#24168).
             Boundary {
                 continuity: Continuity,
                 join: bool,
+                curves: Vec<crate::boundary_curves::CurveSetting>,
             },
             /// `continuity`: how a patch on edges meets the faces
             /// beside its loop).
@@ -207,9 +209,15 @@ pub(crate) fn continuity_row_explained(
     allowed: &[Continuity],
     tip: &str,
 ) -> egui::Response {
+    ui_kit::row(ui, label, |ui| continuity_dropdown(ui, id, value, allowed, tip))
+}
+
+/// The dropdown of [`continuity_row_explained`] without its row, for a row that holds more than
+/// one control (a boundary curve's continuity beside its tangent strength).
+pub(crate) fn continuity_dropdown(ui: &mut egui::Ui, id: &str, value: &mut Continuity, allowed: &[Continuity], tip: &str) -> egui::Response {
     let labels: Vec<&str> = allowed.iter().map(|g| g.label_id()).collect();
     let mut index = allowed.iter().position(|g| g == value).unwrap_or(0);
-    let response = choice_row(ui, label, id, &mut index, &labels);
+    let response = ui_kit::dropdown(ui, id, &mut index, &labels);
     if let Some(g) = allowed.get(index) {
         *value = *g;
     }
@@ -240,7 +248,7 @@ fn blend_orders() -> Vec<Continuity> {
 
 /// A boundary's one row serves its loop patch (a bridge) and its curve network alike: the orders
 /// a network builds, the fewer of the two.
-fn boundary_orders() -> Vec<Continuity> {
+pub(crate) fn boundary_orders() -> Vec<Continuity> {
     Construction::Network.offered()
 }
 
@@ -351,7 +359,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
         "surface.loft" => Surf::Loft { rail_fit: 0 },
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
-        "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false },
+        "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
         "surface.patch" => Surf::Patch { continuity: Continuity::G0 },
         "form.refined_weld" => Surf::RefinedWeld,
         "surface.unstitch" => Surf::Unstitch,
@@ -516,7 +524,12 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active:
             });
             ui_kit::options(ui, "blend_options", &mut [("Stitch to both bodies", stitch)]);
         }
-        Surf::Boundary { continuity, join } => {
+        Surf::Boundary { continuity, join, .. } => {
+            // Every curve on a body's edges takes this row's continuity, except a curve whose own
+            // was chosen in the list of curves: that one keeps its own whatever this row says, as
+            // Patch keeps an edge's own continuity beside its one for all. Choosing this row's
+            // value for such a curve in the list makes it follow this row again
+            // (`boundary_curves::chosen`).
             continuity_row(ui, "Continuity", "bo_cont", continuity, &boundary_orders());
             form_row(ui, "Operation", |ui| {
                 let mut op = usize::from(*join);
@@ -650,21 +663,27 @@ fn sketch_tool(app: &SolveApp, sketch: u64) -> Option<Sel> {
 /// One curve of a boundary surface as the dialog picks it: sketch curves of one sketch, or edges
 /// of one body, that meet end to end.
 #[derive(Clone, Debug, PartialEq)]
-enum Chain {
+pub(crate) enum Chain {
     Sketch { sketch: u64, ids: Vec<String> },
     Edges { body: String, points: Vec<Vec3> },
 }
 
 /// The picks grouped into curves: picks of one sketch (or one body) whose ends meet run on into
 /// one chain, in the order they were first picked; anything else is a curve of its own.
-fn chains(app: &SolveApp, picks: &[Sel]) -> Result<Vec<Chain>, String> {
-    let st = crate::open_meshing::session_world(&app.session);
+fn chains(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<Vec<Chain>, String> {
+    Ok(grouped(s, picks)?.into_iter().map(|(c, _)| c).collect())
+}
+
+/// [`chains`], each with the picks it holds (indices into `picks`, in pick order), so a list of
+/// curves and the command group the picks alike.
+pub(crate) fn grouped(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<Vec<(Chain, Vec<usize>)>, String> {
+    let st = crate::open_meshing::session_world(s);
     // Each pick: what it belongs to (a sketch or a body), its ends, and how it joins a chain.
     let mut parts: Vec<(Chain, [Vec3; 2])> = Vec::with_capacity(picks.len());
     for x in picks {
         match x {
             Sel::SketchCurve { id, .. } => {
-                let sketch = crate::dialogs::picks_sketch(app, std::slice::from_ref(x), None).ok_or("a picked curve is no longer in a sketch")?;
+                let sketch = crate::dialogs::picks_sketch_in(s, std::slice::from_ref(x), None).ok_or("a picked curve is no longer in a sketch")?;
                 let ss = st.sketch(sketch).ok_or("a picked curve's sketch has not been solved")?;
                 let ends = if let Some(ci) = ss.sketch.curve_index(id) {
                     let segs = ss.sketch.segs(ci);
@@ -719,24 +738,34 @@ fn chains(app: &SolveApp, picks: &[Sel]) -> Result<Vec<Chain>, String> {
             }
         }
     }
-    let mut out: Vec<(usize, Chain)> = Vec::new();
+    let mut out: Vec<(usize, Chain, Vec<usize>)> = Vec::new();
     for (i, (part, _)) in parts.into_iter().enumerate() {
         let r = root(&group, i);
-        match out.iter_mut().find(|(k, _)| *k == r) {
-            Some((_, Chain::Sketch { ids, .. })) => {
+        match out.iter_mut().find(|(k, ..)| *k == r) {
+            Some((_, Chain::Sketch { ids, .. }, held)) => {
                 if let Chain::Sketch { ids: more, .. } = part {
                     ids.extend(more);
                 }
+                held.push(i);
             }
-            Some((_, Chain::Edges { points, .. })) => {
+            Some((_, Chain::Edges { points, .. }, held)) => {
                 if let Chain::Edges { points: more, .. } = part {
                     points.extend(more);
                 }
+                held.push(i);
             }
-            None => out.push((r, part)),
+            None => out.push((r, part, vec![i])),
         }
     }
-    Ok(out.into_iter().map(|(_, c)| c).collect())
+    Ok(out.into_iter().map(|(_, c, held)| (c, held)).collect())
+}
+
+/// The sketch of a boundary's loop patch: two to four sketch curves of one sketch in Curves and
+/// nothing across. None: the picks make a curve network.
+pub(crate) fn boundary_loop(s: &solidcraft_engine::Session, join: bool, inputs: &[SelInput]) -> Option<u64> {
+    let (picks, across) = (items(inputs, 0), items(inputs, 1));
+    let looped = across.is_empty() && !join && picks.curve_ids().len() == picks.len() && (2..=4).contains(&picks.len());
+    looped.then(|| crate::dialogs::picks_sketch_in(s, picks, None)).flatten()
 }
 
 /// The command a surface dialog makes.
@@ -809,7 +838,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // can come from one sketch (#8221). Body edge chains are also sections.
             let picks = items(inputs, 0);
             let curves_and_edges: Vec<Sel> = picks.iter().filter(|x| matches!(x, Sel::SketchCurve { .. } | Sel::Edge { .. })).cloned().collect();
-            let mut chained: Vec<Option<Chain>> = chains(app, &curves_and_edges)?.into_iter().map(Some).collect();
+            let mut chained: Vec<Option<Chain>> = chains(&app.session, &curves_and_edges)?.into_iter().map(Some).collect();
             let mut sections: Vec<Value> = Vec::new();
             for x in picks {
                 match x {
@@ -858,36 +887,42 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.blend", p)
         }
-        Surf::Boundary { continuity, join } => {
+        Surf::Boundary { continuity, join, curves } => {
             need(0, "the curves (sketch curves or edges)")?;
-            let word = continuity.as_str();
-            let across = items(inputs, 1);
-            let picks = items(inputs, 0);
-            let sketch_ids: Vec<String> = picks.curve_ids();
             // Two to four sketch curves of one sketch and nothing across: the loop patch.
-            let looped = across.is_empty() && !*join && sketch_ids.len() == picks.len() && (2..=4).contains(&picks.len());
-            match looped.then(|| crate::dialogs::picks_sketch(app, picks, None)).flatten() {
+            match boundary_loop(&app.session, *join, inputs) {
                 Some(sk) => {
-                    let mut p = json!({"sketch": sk, "curves": sketch_ids});
+                    let mut p = json!({"sketch": sk, "curves": items(inputs, 0).curve_ids()});
                     // Orders that differ from side to side (kept from the feature) stand as they are.
                     if !extra.contains_key("continuity") {
-                        p["continuity"] = json!(word);
+                        p["continuity"] = json!(continuity.as_str());
                     }
                     ("surface.boundary", p)
                 }
                 None => {
-                    let curve = |c: &Chain| match c {
-                        Chain::Sketch { sketch, ids } => json!({"sketch": sketch, "curves": ids}),
-                        Chain::Edges { body, points } => {
-                            let mut v = json!({"body": body, "edges": points.iter().map(|p| pt(*p)).collect::<Vec<_>>()});
-                            if *continuity != Continuity::G0 {
-                                v["continuity"] = json!(word);
+                    // Each curve as the list names it (U1…, V1…): a curve on a body's edges with
+                    // its own continuity and tangent strength, else the Continuity row's.
+                    let side = |input: usize| -> Result<Vec<Value>, String> {
+                        let picks = items(inputs, input);
+                        let curve = |(c, held): (Chain, Vec<usize>)| match c {
+                            Chain::Sketch { sketch, ids } => json!({"sketch": sketch, "curves": ids}),
+                            Chain::Edges { body, points } => {
+                                let sels: Vec<&Sel> = held.iter().filter_map(|k| picks.get(*k)).collect();
+                                let (g, strength) = crate::boundary_curves::sent(curves, *continuity, input, &sels);
+                                let mut v = json!({"body": body, "edges": points.iter().map(|p| pt(*p)).collect::<Vec<_>>()});
+                                if g != Continuity::G0 {
+                                    v["continuity"] = json!(g.as_str());
+                                }
+                                if let Some(strength) = strength {
+                                    v["strength"] = json!(strength);
+                                }
+                                v
                             }
-                            v
-                        }
+                        };
+                        Ok(grouped(&app.session, picks)?.into_iter().map(curve).collect())
                     };
-                    let u: Vec<Value> = chains(app, picks)?.iter().map(curve).collect();
-                    let v: Vec<Value> = chains(app, across)?.iter().map(curve).collect();
+                    let u: Vec<Value> = side(0)?;
+                    let v: Vec<Value> = side(1)?;
                     let mut p = json!({"u": u});
                     if !v.is_empty() {
                         p["v"] = json!(v);
@@ -1301,7 +1336,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             if !offered || orders.iter().any(|o| *o != first) {
                 extra.insert("continuity".into(), json!(orders.iter().map(|o| o.as_str()).collect::<Vec<_>>()));
             }
-            let k = Surf::Boundary { continuity: if offered { first } else { Continuity::G1 }, join: false };
+            let k = Surf::Boundary { continuity: if offered { first } else { Continuity::G1 }, join: false, curves: Vec::new() };
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
                 inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
@@ -1313,24 +1348,28 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             if u.iter().chain(v).any(|c| c.point.is_some()) {
                 return None;
             }
-            let sels = |list: &[solidcraft_engine::doc::NetworkCurve]| -> Vec<Sel> {
-                list.iter()
-                    .flat_map(|c| {
-                        let mut out: Vec<Sel> = c
-                            .curves
-                            .iter()
-                            .map(|id| match c.sketch {
-                                Some(k) => crate::selection::curve_pick(id, k.0, s.active_sketch),
-                                None => Sel::SketchCurve { id: id.clone(), sketch: None },
-                            })
-                            .collect();
-                        out.extend(c.edges.iter().filter_map(edge));
-                        out
-                    })
-                    .collect()
-            };
+            // The Continuity row shows the first edge curve's; a curve that differs from it, or has a
+            // tangent strength, keeps its own on its edges (#24168).
             let g = u.iter().chain(v).find(|c| c.body.is_some()).map_or(Continuity::G0, |c| c.continuity);
-            (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join }, vec![sels(u), sels(v)])
+            let mut settings = Vec::new();
+            let mut fill = Vec::with_capacity(2);
+            for (input, list) in [u, v].into_iter().enumerate() {
+                let mut picks: Vec<Sel> = Vec::new();
+                for c in list {
+                    picks.extend(c.curves.iter().map(|id| match c.sketch {
+                        Some(k) => crate::selection::curve_pick(id, k.0, s.active_sketch),
+                        None => Sel::SketchCurve { id: id.clone(), sketch: None },
+                    }));
+                    let edges: Vec<Sel> = c.edges.iter().filter_map(edge).collect();
+                    if c.body.is_some() {
+                        let strength = c.strength.as_ref().map(|e| e.as_str().to_string());
+                        settings.extend(crate::boundary_curves::restored(input, &edges, c.continuity, g, strength));
+                    }
+                    picks.extend(edges);
+                }
+                fill.push(picks);
+            }
+            (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
         FeatureKind::SurfaceLoft { sections, rails, rail_fit, .. } => {
             let picked: Vec<Sel> = sections

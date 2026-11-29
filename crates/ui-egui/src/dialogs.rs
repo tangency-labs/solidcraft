@@ -4501,7 +4501,8 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 chain_set = Some((i, ticked));
             }
         }
-        if inp.multi && d.listed == Some(i) && !inp.items.is_empty() {
+        // Boundary Surface lists a network's curves, not its picks, among its own rows (#24168).
+        if inp.multi && d.listed == Some(i) && !inp.items.is_empty() && !crate::boundary_curves::lists_curves(s, &d.kind, &d.inputs, i) {
             let rows = d.listed_items(s, i);
             let labels = crate::dialogs_frame::row_labels(s, names, d, i);
             egui::ScrollArea::vertical().id_salt(("picked_items", i)).max_height(t.control_height * 6.5).show(ui, |ui| {
@@ -4520,7 +4521,9 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     }
     // The row under the pointer lights its item in the view; rows of inputs drawn elsewhere
     // keep theirs.
-    let ours = |h: &Option<(usize, Sel)>| h.as_ref().is_some_and(|(i, _)| range.contains(i));
+    let ours = |h: &Option<(usize, Sel)>| {
+        h.as_ref().is_some_and(|(i, _)| range.contains(i) && !crate::boundary_curves::lists_curves(s, &d.kind, &d.inputs, *i))
+    };
     if hovered.is_some() || ours(&d.list_hover) {
         if d.list_hover != hovered {
             ui.ctx().request_repaint();
@@ -9121,21 +9124,30 @@ fn source_features(s: &Session, bodies: &[String]) -> Vec<String> {
 /// to the next, so a named sketch wins (#3726); picks in different sketches, or only in `not`, have
 /// none.
 pub(crate) fn picks_sketch(app: &SolveApp, sels: &[Sel], not: Option<u64>) -> Option<u64> {
+    picks_sketch_in(&app.session, sels, not)
+}
+
+/// [`picks_sketch`] for a caller that has the session and not the app.
+pub(crate) fn picks_sketch_in(s: &Session, sels: &[Sel], not: Option<u64>) -> Option<u64> {
     let named: Vec<Option<u64>> = sels.iter().filter_map(|x| if let Sel::SketchCurve { sketch, .. } = x { Some(*sketch) } else { None }).collect();
     if named.iter().all(Option::is_none) {
-        return curves_sketch(app, &sels.curve_ids(), not);
+        return curves_sketch_in(s, &sels.curve_ids(), not);
     }
     // A curve of the sketch being edited names none: it is in the active sketch.
-    let active = app.session.active_sketch;
+    let active = s.active_sketch;
     let first = named.iter().find_map(|k| k.or(active))?;
     named.iter().all(|k| k.or(active) == Some(first)).then_some(first).filter(|k| Some(*k) != not)
 }
 
 pub(crate) fn curves_sketch(app: &SolveApp, ids: &[String], not: Option<u64>) -> Option<u64> {
-    let st = crate::open_meshing::session_world(&app.session);
+    curves_sketch_in(&app.session, ids, not)
+}
+
+fn curves_sketch_in(s: &Session, ids: &[String], not: Option<u64>) -> Option<u64> {
+    let st = crate::open_meshing::session_world(s);
     let has =
         |sid: u64| st.sketch(sid).is_some_and(|ss| ids.iter().all(|id| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some()));
-    if let Some(a) = app.session.active_sketch
+    if let Some(a) = s.active_sketch
         && Some(a) != not
         && has(a)
     {
