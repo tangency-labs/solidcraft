@@ -87,29 +87,33 @@
 //!   near the corners (at `[2, 2]` the field is 2.000 to 2.010 times strength 1's, its direction
 //!   off by up to 3e-3 rad). The Gregory-weighted residuals take what that leaves as they take
 //!   faces that bend differently. A strength of exactly 1 takes the path without it.
-//! - A strength above 1 can fold the surface (#24168 review). Across two curves with one
-//!   condition the section is `p + σ T v + (D − σ T) v²`. Its derivative along the step `D` is
-//!   `|D| (α + 2 (1 − α) v)` with `α = σ T·D / |D|²`, which reaches 0 at the neighbour when
-//!   `α = 2`: with `T` the natural tangent and the step square to the curve (`T` along the
-//!   face's outward direction, as long as the step, at the angle `φ` to it), at
-//!   `σ = 2 / cos φ`. Two conditions give the cubic Hermite of end slopes `α` and `β` (along
-//!   the step, in steps): it stops inside only past Fritsch and Carlson's square, which
-//!   `α, β ≤ 3` reach only at its corner `α = β = 3`. More curves give the operator's end
-//!   segment, a cubic through the inner curves as well. With crossing curves the surface is not
-//!   the operator: at each crossing it is the crossing curve, whose placement increases, and
-//!   between crossings the operator carries only the field's part that the crossings do not
-//!   (a Coons patch whose crossing lines run along the step does not fold at 3). So the check
-//!   ([`check_folds`]) reads the built surface: along each conditioned curve whose strength is
-//!   above 1, at the samples where the face's direction is checked
-//!   ([`NetworkSurfaceRefusal::TangentTurnsBack`]), the derivative across along the step on the
-//!   end segment, exactly per polynomial piece. A strength is refused where that derivative
-//!   comes within the field's fitting tolerance of 0 and strength 1 would not. The largest
-//!   strength that fits is found by scaling the strength's part of the section (the field's
-//!   residual over its crossings, through the operator: exact for a loft) by `λ` and its second
-//!   derivative by `λ²`. Strengths up to 1 are not checked: the strength's part of the section
-//!   is then at most strength 1's, which is the construction as it was, and in a loft of two
-//!   curves the natural tangent gives `α = (|D| D·b + (D·t)²) / |D|² ≤ 5/4` at strength 1 (the
-//!   largest of `x + 1 − x²` over `x = D·b / |D|`), so no strength below `8/5` folds it.
+//! - A strength above 1 can fold the surface (#24168 review). A surface folds where its normal
+//!   `N = S_s × S_t` (`s` along the conditioned curve, `t` across) vanishes: it has no tangent
+//!   plane there and turns back over itself. `N` is continuous, so it cannot reverse without
+//!   passing through 0: a vanishing normal is also the only way the surface turns inside out.
+//!   Across two curves with one condition the section is `p + σ T v + (D − σ T) v²`, whose
+//!   derivative `σ T (1 − 2v) + 2 D v` runs along the segment from `σ T` to `2 D − σ T`. With
+//!   `T` the natural tangent (along the face's outward direction, as long as the step, at the
+//!   angle `φ` to it) and the step square to the curve, its part square to `D` is
+//!   `σ |T| sin φ (1 − 2v)`, 0 only at `v = ½`, where its part along `D` is `|D|`. So for
+//!   `φ > 0` the section never stops: past `σ = 2 / cos φ` it runs beyond the neighbour and
+//!   comes back to it, an overhang, and the surface is regular (its normal turns past 90° from
+//!   the face's at large strengths, which is no fold). For `φ = 0` it stops at the neighbour at
+//!   `σ = 2` and inside past it: a fold. Two conditions give the cubic Hermite of end slopes `α`
+//!   and `β` along the step (in steps); in the plane of the step it stops inside only past
+//!   Fritsch and Carlson's square, which `α, β ≤ 3` reach only at its corner `α = β = 3`. More
+//!   curves give the operator's end segment, a cubic through the inner curves as well. With
+//!   crossing curves the surface is not the operator: at each crossing it is the crossing
+//!   curve, whose placement increases, and between crossings the operator carries only the
+//!   field's part that the crossings do not (a Coons patch whose crossing lines run along the
+//!   step does not fold at 3). So the check ([`check_folds`]) reads the built surface: along
+//!   each conditioned curve whose strength is above 1, sections across the end segment, each
+//!   exact per polynomial piece. A strength is refused where the normal comes within the
+//!   field's fitting tolerance of 0 and strength 1 would not. The largest strength that fits is
+//!   estimated by scaling the strength's part of the surface (the field's residual over its
+//!   crossings, through the operator: exact for a loft) by `λ` and its second derivative by
+//!   `λ²`. Strengths up to 1 are not checked: the strength's part of the section is then at
+//!   most strength 1's, which is the construction as it was.
 //! - The three surfaces are brought into one space ([`embed`]: Bézier degree elevation and knot
 //!   insertion) and summed.
 //! - A side may collapse to a point ([`PointCurve`]: the apex of a three-sided patch, where the
@@ -221,11 +225,12 @@ const CURVATURE_TOL: f64 = 0.02;
 /// two conditioned curves both at this strength, which stops at its middle and is refused. Past
 /// it the largest strength that fits would depend on the slope beside the end, so a strength
 /// would build on one network and be refused on the next. It bounds the placements only: the
-/// section across a conditioned curve can fold at a lower strength (`2 / cos φ` across two
-/// curves), which is checked per network ([`NetworkSurfaceRefusal::StrengthFolds`]).
+/// section across a conditioned curve can fold at a lower strength (2 across two curves whose
+/// step runs along the face), which is checked per network
+/// ([`NetworkSurfaceRefusal::StrengthFolds`]).
 pub const MAX_STRENGTH: f64 = MAX_END_FACTOR;
-/// How many equal steps the checks of a cross-boundary field take along its curve
-/// ([`EndCondition::scale`], [`check_folds`]).
+/// How many equal steps the check of a cross-boundary field takes along its curve
+/// ([`EndCondition::scale`]).
 const FIELD_STEPS: u32 = 32;
 /// The smallest tangent strength ([`Condition::strength`]). The construction holds for every
 /// strength above 0 (at 0 the crossing curves stand still at the face and the surface has no
@@ -600,16 +605,18 @@ pub enum NetworkSurfaceRefusal {
         curve: CurveId,
     },
     /// A tangent strength above 1 that would fold the surface: across the conditioned curve the
-    /// surface would stop or turn back before it reaches the neighbouring curve
-    /// ([`check_folds`]), or a crossing curve would stop between two conditioned curves at
-    /// [`MAX_STRENGTH`] ([`Monotone::with_end_factors`]).
+    /// surface's normal would vanish, where it turns back over itself ([`check_folds`]), or a
+    /// crossing curve would stop between two conditioned curves at [`MAX_STRENGTH`]
+    /// ([`Monotone::with_end_factors`]).
     StrengthFolds {
         /// The conditioned curve.
         curve: CurveId,
         /// The strength it was given.
         strength: f64,
-        /// The least upper bound of the strengths that fit there, the others as given: every
-        /// strength below it builds, it does not.
+        /// An estimate of the largest strength that fits there, the others as given. For a
+        /// loft it is the least upper bound: every strength below it builds, it does not. With
+        /// crossing curves the estimate does not move their placements with the strength, so a
+        /// strength below it can still fold; it is checked again when it is given.
         largest: f64,
     },
     /// The face along the conditioned curve cannot be evaluated at `at`.
@@ -3469,8 +3476,8 @@ struct FoldCheck {
     /// conditioned curve: each field less its values at the crossings carried along by the
     /// plain operator (all of it with no crossing curves).
     residual: [Option<(Space, Vec<Vec3>)>; 2],
-    /// The field's fitting tolerance: a derivative across within it of 0 is 0 to the
-    /// construction.
+    /// The field's fitting tolerance: a derivative across whose part square to the curve is
+    /// within it of 0 is singular to the construction.
     tol: f64,
 }
 
@@ -3483,27 +3490,36 @@ fn weigh(ctrl: &[f64], n: &(usize, Vec<f64>)) -> f64 {
 }
 
 /// A tangent strength above 1 that folds the built surface (`net` over `su × sv`) is refused
-/// ([`NetworkSurfaceRefusal::StrengthFolds`]), naming the curve and the largest strength that
-/// fits there. See the module documentation for the derivation.
+/// ([`NetworkSurfaceRefusal::StrengthFolds`]), naming the curve and an estimate of the largest
+/// strength that fits there. See the module documentation for the derivation.
 ///
-/// Along each checked curve, at [`FIELD_STEPS`] equal steps, the section across the curve has
-/// the derivative `f(t) = S_t·D̂` along the step `D` between the curve and its neighbour. On
-/// each polynomial piece of the end segment (between the knots of the surface's and the
-/// operator's spaces, both at most cubic) `f` is at most quadratic, so its least value is at a
-/// piece's end or where `f'` changes sign, from `f` and `f'` at the piece's ends: exact, no
-/// sampling across. At the conditioned curve itself `f` is the field's part along the step,
-/// whose sign the strength does not change, so it counts only when it is negative (a field
-/// square to the step, beside a wall, gives 0 there). A section folds where `f` comes within
-/// the field's tolerance of 0. Strength `λσ` is modelled by adding `(λ − 1) β₁' r₁ + (λ² − 1)
-/// β₂' r₂`, with `β` the operator's bases for the field's derivatives and `r` the field's
-/// residual over its crossings (exact for a loft of G1 curves, where it is the whole section's
-/// strength part). A sample refuses when the requested strength folds and the model at
-/// strength 1 (`λ = 1/σ`) does not: a fold strength 1 has too is not the strength's.
+/// The surface folds where its normal `N = S_s × S_t` vanishes (`s` along the checked curve,
+/// `t` across it). Its sign against the face's normal is no test: a section that overhangs the
+/// neighbouring curve turns it past 90° and the surface is regular. The check takes sections
+/// across the end segment at the knots and the quarter points of every span of the surface's
+/// along space, where the fits are checked ([`DIRECTION_SAMPLES`]); a fold that starts and
+/// ends between two of them is not seen. Across, it is exact: on each polynomial piece of the
+/// end segment (between the knots of the surface's and the operator's spaces, both at most
+/// cubic) `S_s` is at most cubic and `S_t` at most quadratic in `t`, so `q = |N|² − tol² |S_s|²`
+/// is a polynomial of degree at most [`Q_DEGREE`], and [`positive`] decides its sign. A section
+/// folds where `q ≤ 0`: there the part of `S_t` square to the curve, `|N| / |S_s|`, is within
+/// the field's fitting tolerance `tol` of 0, so the construction does not tell the surface from
+/// a singular one. `tol` is 1e-4 of the field's size, so the test does not depend on the
+/// network's size.
+///
+/// At the conditioned curve `S_t` is the field, which the strength lengthens but does not turn:
+/// a section singular there is singular at strength 1 too. That value is read from the built
+/// surface, and such a sample is not refused. Strength `λσ` is modelled by adding
+/// `(λ − 1) β₁ r₁ + (λ² − 1) β₂ r₂` to the surface, with `β` the operator's bases (functions of
+/// `t`) for the field's derivatives and `r` the field's residuals over its crossings (functions
+/// of `s`): exact for a loft of G1 curves, where the residual is the whole field. A sample
+/// refuses when the requested strength folds and the model at strength 1 (`λ = 1/σ`) does not:
+/// a fold strength 1 has too is not the strength's. With crossing curves the model does not
+/// move their placements with `λ`, so the largest strength is an estimate there.
 fn check_folds(su: &Space, sv: &Space, net: &[Vec<Vec3>], checks: &[FoldCheck]) -> Step<()> {
     for ch in checks {
         let mut largest = f64::INFINITY;
-        for k in 0..=FIELD_STEPS {
-            let x = f64::from(k) / f64::from(FIELD_STEPS);
+        for x in fold_samples(if ch.along_u { su } else { sv }) {
             if let Some(l) = fold_at(su, sv, net, ch, x)? {
                 largest = largest.min(l);
             }
@@ -3519,36 +3535,188 @@ fn check_folds(su: &Space, sv: &Space, net: &[Vec<Vec3>], checks: &[FoldCheck]) 
     Ok(())
 }
 
-/// [`check_folds`] at `x` along the curve: the least upper bound of the strengths that fit
-/// there, when the requested one folds the section and strength 1 does not.
+/// Where [`check_folds`] takes its sections along a curve: the knots of the surface's along
+/// space and the quarter points of each span ([`DIRECTION_SAMPLES`]).
+fn fold_samples(along: &Space) -> Vec<f64> {
+    let knots = along.knots();
+    let mut xs: Vec<f64> = knots
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] if b > a => Some((*a, *b)),
+            _ => None,
+        })
+        .flat_map(|(a, b)| std::iter::once(a).chain(DIRECTION_SAMPLES.map(|q| a + (b - a) * q)))
+        .collect();
+    xs.extend(knots.last().copied());
+    xs
+}
+
+/// The degree of [`SectionPiece::q`]: `|S_s × S_t|²` with `S_s` cubic and `S_t` quadratic.
+const Q_DEGREE: usize = 10;
+
+/// One polynomial piece of a section across the end segment ([`fold_at`]), in `w ∈ [0, 1]`
+/// over the piece: the power coefficients of `S_s` (`along`, degree at most 3) and `S_t`
+/// (`across`, per unit of `t`, degree at most 2) for each term of the strength's model: the
+/// built surface, then the parts the strength's first and second derivative fields add per
+/// unit of `λ − 1` and of `λ² − 1`.
+struct SectionPiece {
+    along: [[Vec3; 4]; 3],
+    across: [[Vec3; 3]; 3],
+}
+
+/// `Σ a_k rows_k` coefficient by coefficient.
+fn combine<const N: usize>(rows: &[[Vec3; N]; 3], a: [f64; 3]) -> [Vec3; N] {
+    let mut out = [Vec3::ZERO; N];
+    for (row, w) in rows.iter().zip(a) {
+        for (o, c) in out.iter_mut().zip(row) {
+            *o += *c * w;
+        }
+    }
+    out
+}
+
+impl SectionPiece {
+    /// `q = |S_s × S_t|² − tol² |S_s|²` at strength `λσ`, as power coefficients in `w`.
+    fn q(&self, lambda: f64, tol: f64) -> [f64; Q_DEGREE + 1] {
+        let a = [1.0, lambda - 1.0, lambda * lambda - 1.0];
+        let (s, t) = (combine(&self.along, a), combine(&self.across, a));
+        let mut n = [Vec3::ZERO; 6];
+        for (i, si) in s.iter().enumerate() {
+            for (j, tj) in t.iter().enumerate() {
+                if let Some(slot) = n.get_mut(i + j) {
+                    *slot += si.cross(*tj);
+                }
+            }
+        }
+        let mut q = [0.0; Q_DEGREE + 1];
+        for (i, ni) in n.iter().enumerate() {
+            for (j, nj) in n.iter().enumerate() {
+                if let Some(slot) = q.get_mut(i + j) {
+                    *slot += ni.dot(*nj);
+                }
+            }
+        }
+        let tol2 = tol * tol;
+        for (i, si) in s.iter().enumerate() {
+            for (j, sj) in s.iter().enumerate() {
+                if let Some(slot) = q.get_mut(i + j) {
+                    *slot -= tol2 * si.dot(*sj);
+                }
+            }
+        }
+        q
+    }
+}
+
+/// The binomial coefficient `C(m, k)`, exact in `f64` for the small values used here.
+fn binomial(m: usize, k: usize) -> f64 {
+    (0..k).fold(1.0, |c, j| c * (m as f64 - j as f64) / (j as f64 + 1.0))
+}
+
+/// The two halves of the Bernstein polynomial `b` on `[0, 1]`, each on `[0, 1]` again (de
+/// Casteljau at ½).
+fn halves(b: &[f64; Q_DEGREE + 1]) -> ([f64; Q_DEGREE + 1], [f64; Q_DEGREE + 1]) {
+    let mut work = *b;
+    let (mut left, mut right) = (*b, *b);
+    for r in 1..=Q_DEGREE {
+        for i in 0..=Q_DEGREE - r {
+            let next = work.get(i + 1).copied().unwrap_or(0.0);
+            if let Some(w) = work.get_mut(i) {
+                *w = (*w + next) / 2.0;
+            }
+        }
+        if let Some(l) = left.get_mut(r) {
+            *l = work.first().copied().unwrap_or(0.0);
+        }
+        if let Some(rt) = right.get_mut(Q_DEGREE - r) {
+            *rt = work.get(Q_DEGREE - r).copied().unwrap_or(0.0);
+        }
+    }
+    (left, right)
+}
+
+/// Whether the polynomial with power coefficients `a` in `w` is above 0 on all of `[0, 1]`,
+/// decided from its Bernstein coefficients `b`, no sampling. All of them above 0: it is above 0
+/// (it lies in their convex hull). Its distance from its control polygon is at most
+/// `E = ⌊n/2⌋ ⌈n/2⌉ / (2n) · max |Δ²b|` (D. Nairn, J. Peters and D. Lutterkort, "Sharp,
+/// quantitative bounds on the distance between a polynomial piece and its Bézier control
+/// polygon", 1999), so a coefficient at or below `−E` puts the polynomial at or below 0 at that
+/// node, and so does an end coefficient at or below 0 (the value there). Otherwise the interval
+/// is halved, which divides `E` by 4, until `E` is below the coefficients' rounding (`n` ulps of
+/// the largest): the least value is then within rounding of 0 and counts as 0, as a value at the
+/// tolerance does.
+fn positive(a: &[f64; Q_DEGREE + 1]) -> Step<bool> {
+    let n = Q_DEGREE as f64;
+    let mut b = [0.0; Q_DEGREE + 1];
+    for (i, bi) in b.iter_mut().enumerate() {
+        *bi = a
+            .iter()
+            .take(i + 1)
+            .enumerate()
+            .map(|(k, ak)| binomial(i, k) / binomial(Q_DEGREE, k) * ak)
+            .sum();
+    }
+    let spread = (n / 2.0).floor() * (n / 2.0).ceil() / (2.0 * n);
+    let mut stack = vec![b];
+    while let Some(b) = stack.pop() {
+        if b.iter().any(|x| !x.is_finite()) {
+            return Err(internal("a section's normal is not finite"));
+        }
+        let (first, last) = (
+            b.first().copied().unwrap_or(0.0),
+            b.last().copied().unwrap_or(0.0),
+        );
+        if first <= 0.0 || last <= 0.0 {
+            return Ok(false);
+        }
+        if b.iter().all(|x| *x > 0.0) {
+            continue;
+        }
+        let second = (0..Q_DEGREE - 1)
+            .map(|i| {
+                let at = |k: usize| b.get(k).copied().unwrap_or(0.0);
+                (at(i) - 2.0 * at(i + 1) + at(i + 2)).abs()
+            })
+            .fold(0.0, f64::max);
+        let e = spread * second;
+        if b.iter().any(|x| x + e <= 0.0) {
+            return Ok(false);
+        }
+        let big = b.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        if e <= n * f64::EPSILON * big {
+            return Ok(false);
+        }
+        let (l, r) = halves(&b);
+        stack.push(l);
+        stack.push(r);
+    }
+    Ok(true)
+}
+
+/// [`check_folds`] at `x` along the curve: an estimate of the largest strength that fits there,
+/// when the requested one folds the section and strength 1 does not.
 fn fold_at(su: &Space, sv: &Space, net: &[Vec<Vec3>], ch: &FoldCheck, x: f64) -> Step<Option<f64>> {
     let across = if ch.along_u { sv } else { su };
     if across.degree() > 3 || ch.op.degree() > 3 {
         return Err(internal("a section above cubic"));
     }
-    let along = if ch.along_u {
-        su.basis(x, 0)?
-    } else {
-        sv.basis(x, 0)?
-    };
-    let at = |c: &(usize, Vec<f64>)| {
+    let along_space = if ch.along_u { su } else { sv };
+    let (along0, along1) = (along_space.basis(x, 0)?, along_space.basis(x, 1)?);
+    let at = |a: &(usize, Vec<f64>), c: &(usize, Vec<f64>)| {
         if ch.along_u {
-            contract(net, &along, c)
+            contract(net, a, c)
         } else {
-            contract(net, c, &along)
+            contract(net, c, a)
         }
     };
-    let [lo, hi] = ch.segment;
-    let step = at(&across.basis(hi, 0)?) - at(&across.basis(lo, 0)?);
-    let Some(dir) = unit(step) else {
-        return Ok(None);
-    };
-    let mut r = [0.0; 2];
+    // Per field: its residual and the residual's derivative along the curve.
+    let mut r = [[Vec3::ZERO; 2]; 2];
     for (slot, res) in r.iter_mut().zip(&ch.residual) {
         if let Some((space, ctrl)) = res {
-            *slot = space.eval(ctrl, x, 0)?.dot(dir);
+            *slot = [space.eval(ctrl, x, 0)?, space.eval(ctrl, x, 1)?];
         }
     }
+    let [lo, hi] = ch.segment;
     let mut breaks = vec![lo, hi];
     breaks.extend(
         across
@@ -3559,84 +3727,84 @@ fn fold_at(su: &Space, sv: &Space, net: &[Vec<Vec3>], ch: &FoldCheck, x: f64) ->
             .filter(|k| *k > lo && *k < hi),
     );
     let breaks = sorted_breaks(breaks);
-    // Per piece and term (the surface; the strength's first and second derivative parts):
-    // [f(l), f'(l), f(r), f'(r)], each side from inside the piece.
-    let mut pieces: Vec<[[f64; 4]; 3]> = Vec::new();
+    let mut pieces: Vec<SectionPiece> = Vec::new();
     for w in breaks.windows(2) {
         let [l, rr] = [
             w.first().copied().unwrap_or(lo),
             w.last().copied().unwrap_or(hi),
         ];
-        let mut terms = [[0.0; 4]; 3];
-        for (slot, (t, der, left)) in [(l, 1, false), (l, 2, false), (rr, 1, true), (rr, 2, true)]
-            .into_iter()
-            .enumerate()
-        {
-            let b = if left {
-                across.basis_left(t, der)?
-            } else {
-                across.basis(t, der)?
-            };
-            if let Some(v) = terms.get_mut(0).and_then(|row| row.get_mut(slot)) {
-                *v = at(&b).dot(dir);
+        let h = rr - l;
+        let mut piece = SectionPiece {
+            along: [[Vec3::ZERO; 4]; 3],
+            across: [[Vec3::ZERO; 3]; 3],
+        };
+        // The k-th derivatives across at the piece's start, from inside it, times `h^k / k!`
+        // (`pw`): the power coefficients in `w` of `S_s` (k) and of `S_t` (k − 1, `prev`).
+        let (mut pw, mut prev) = (1.0, 0.0);
+        for k in 0..=3usize {
+            if k > 0 {
+                prev = pw;
+                pw *= h / k as f64;
             }
-            let ob = if left {
-                ch.op.basis_left(t, der)?
-            } else {
-                ch.op.basis(t, der)?
-            };
-            for (k, beta) in ch.beta.iter().enumerate() {
-                if let (Some(beta), Some(v)) =
-                    (beta, terms.get_mut(k + 1).and_then(|row| row.get_mut(slot)))
+            let (b, ob) = (across.basis(l, k)?, ch.op.basis(l, k)?);
+            let mut beta = [0.0; 2];
+            for (slot, bt) in beta.iter_mut().zip(&ch.beta) {
+                if let Some(bt) = bt {
+                    *slot = weigh(bt, &ob);
+                }
+            }
+            let [b1, b2] = beta;
+            let [[r1, dr1], [r2, dr2]] = r;
+            for (row, v) in piece
+                .along
+                .iter_mut()
+                .zip([at(&along1, &b), dr1 * b1, dr2 * b2])
+            {
+                if let Some(c) = row.get_mut(k) {
+                    *c = v * pw;
+                }
+            }
+            if k > 0 {
+                for (row, v) in piece
+                    .across
+                    .iter_mut()
+                    .zip([at(&along0, &b), r1 * b1, r2 * b2])
                 {
-                    *v = weigh(beta, &ob) * r.get(k).copied().unwrap_or(0.0);
+                    if let Some(c) = row.get_mut(k - 1) {
+                        *c = v * prev;
+                    }
                 }
             }
         }
-        pieces.push(terms);
+        pieces.push(piece);
     }
-    let fits = |lambda: f64| -> bool {
-        let (a1, a2) = (lambda - 1.0, lambda * lambda - 1.0);
-        let model = |p: &[[f64; 4]; 3]| -> [f64; 4] {
-            let [s, f1, f2] = p;
-            [0, 1, 2, 3].map(|i| {
-                s.get(i).copied().unwrap_or(0.0)
-                    + a1 * f1.get(i).copied().unwrap_or(0.0)
-                    + a2 * f2.get(i).copied().unwrap_or(0.0)
-            })
-        };
-        let mut least = f64::INFINITY;
-        let mut at_curve = 0.0;
-        let n = pieces.len();
-        for (k, p) in pieces.iter().enumerate() {
-            let [fl, dl, fr, dr] = model(p);
-            // the end away from the conditioned curve; the curve's own end apart
-            least = least.min(if ch.end == 0 { fr } else { fl });
-            if ch.end == 0 && k == 0 {
-                at_curve = fl;
-            }
-            if ch.end == 1 && k + 1 == n {
-                at_curve = fr;
-            }
-            if dl < 0.0 && dr > 0.0 {
-                // f' runs linearly from dl to dr: f is least where it is 0
-                let (l, rr) = (
-                    breaks.get(k).copied().unwrap_or(lo),
-                    breaks.get(k + 1).copied().unwrap_or(hi),
-                );
-                let t = (rr - l) * dl / (dl - dr);
-                least = least.min(fl + dl * t / 2.0);
+    // At the conditioned curve, from the built surface: singular there is singular at strength
+    // 1 too, not the strength's.
+    let at_curve = if ch.end == 0 {
+        pieces
+            .first()
+            .and_then(|p| p.q(1.0, ch.tol).first().copied())
+    } else {
+        pieces.last().map(|p| p.q(1.0, ch.tol).iter().sum())
+    };
+    if !at_curve.is_some_and(|q| gt(q, 0.0)) {
+        return Ok(None);
+    }
+    let fits = |lambda: f64| -> Step<bool> {
+        for p in &pieces {
+            if !positive(&p.q(lambda, ch.tol))? {
+                return Ok(false);
             }
         }
-        least > ch.tol && at_curve > -ch.tol
+        Ok(true)
     };
-    if fits(1.0) || !fits(1.0 / ch.strength) {
+    if fits(1.0)? || !fits(1.0 / ch.strength)? {
         return Ok(None);
     }
     let (mut good, mut bad) = (1.0 / ch.strength, 1.0);
     for _ in 0..60 {
         let mid = (good + bad) / 2.0;
-        if fits(mid) {
+        if fits(mid)? {
             good = mid;
         } else {
             bad = mid;
@@ -4536,13 +4704,16 @@ mod tests {
     /// curves' end derivatives are the fits' end conditions, so the curvature is the face's to
     /// rounding (1e-6 of 1/r).
     ///
-    /// The loft folds at 2 (#24168 review): its section is the cubic with the edge's value,
-    /// tangent and second derivative and the far line's value. Along the step `D = (0, −7, 12)`,
-    /// in steps, its slope at the edge is `α = 12 σ / √193` and its second derivative `κ =
-    /// 0.7 σ²` (the face's `σ² |D|² / r` toward the axis, against `D`), so its slope at the far
-    /// line is `3 − 2α − κ/2`: 0 at `σ = 1.3612`. The loft is built at 0.5 and 1.3 and refused at
-    /// 2 with that largest value (less the tolerance); the Coons patch, whose crossing arcs hold
-    /// the sections, builds at 2.
+    /// The loft overhangs at 2 and does not fold (#24168 review): its section is the cubic with
+    /// the edge's value, tangent `T = σ a ẑ` (`a = |D| = √193`, `D = (0, −7, 12)`), second
+    /// derivative `K = −19.3 σ² ŷ` (the face's `σ² a² / r` toward the axis) and the far line's
+    /// value, so with `E = D − T − K/2` its derivative is `S_v = T + K v + 3 E v²`. Its part
+    /// along `D` reaches 0 at the far line at `σ = 1.3612` (the old check refused 2 there), but
+    /// the section lies in the plane x = 0 square to `S_u` and `S_v` misses 0: its y part is 0 at
+    /// `v = 0` and `v = 0.814`, where its z part is `σ a = 27.8` and −3.6. The surface is regular,
+    /// `|S_u × S_v| / |S_u|` at least 2.54 mm per unit at 2 (the closed form at the same points),
+    /// and the loft builds at 0.5, 1.3 and 2, as does the Coons patch, whose crossing arcs hold
+    /// the sections.
     #[test]
     fn g2_with_a_tangent_strength_keeps_the_face_curvature() {
         let r = 10.0;
@@ -4565,14 +4736,22 @@ mod tests {
             })
         };
         let (sn, cs) = det::sin_cos(1.2);
-        let a1 = 12.0 / 193.0_f64.sqrt();
-        let fold = (-2.0 * a1 + (4.0 * a1 * a1 + 4.2).sqrt()) / 0.7;
         let far = || line(v(0.0, 3.0, 12.0), v(10.0, 3.0, 12.0));
-        let (_, largest) = folds(refused(vec![edge(2.0), far()], vec![]), u_id(0));
-        eprintln!("G2 loft, σ = 2: the largest that fits {largest} (bound {fold})");
+        let a = 193.0_f64.sqrt();
+        let sigma = 2.0;
+        let closed = (0..=800)
+            .map(|j| {
+                let w = f64::from(j) / 800.0;
+                let y = -19.3 * sigma * sigma * w + 3.0 * (9.65 * sigma * sigma - 7.0) * w * w;
+                let z = sigma * a + 3.0 * (12.0 - sigma * a) * w * w;
+                (y * y + z * z).sqrt()
+            })
+            .fold(f64::INFINITY, f64::min);
+        let (least, steady) = least_normal(&built(vec![edge(sigma), far()], vec![]));
+        eprintln!("G2 loft, σ = 2: |S_u × S_v| / |S_u| at least {least} (closed form {closed})");
         assert!(
-            largest < fold && largest > fold - 2e-3,
-            "{largest} vs {fold}"
+            (least - closed).abs() < 1e-6 && steady,
+            "{least} vs {closed}"
         );
         for sigma in [0.5, 1.3, 2.0] {
             let coons = built(
@@ -4582,10 +4761,10 @@ mod tests {
                 ],
                 vec![arc(0.0), arc(10.0)],
             );
-            let mut made = vec![("coons", coons)];
-            if sigma < fold {
-                made.push(("loft", built(vec![edge(sigma), far()], vec![])));
-            }
+            let made = [
+                ("coons", coons),
+                ("loft", built(vec![edge(sigma), far()], vec![])),
+            ];
             for (name, s) in made.iter().map(|(n, s)| (*n, s)) {
                 let (du, dv) = domain(s);
                 let mut worst = 0.0f64;
@@ -4755,9 +4934,9 @@ mod tests {
                 "{sigma}: {r:?}"
             );
         }
-        // The bounds build where the section fits them: the far line at (y, z) = (10, 20),
-        // where `α = σ 10 / √500` stays below 2 up to 3 (at (10, 5) it is `3 · 10 / √125 =
-        // 2.68`, a fold, [`a_strength_on_the_far_curve`]).
+        // The bounds build: the far line at (y, z) = (10, 20), where `α = σ 10 / √500` stays
+        // below 2 up to 3 (at (10, 5) it is `3 · 10 / √125 = 2.68`, an overhang that builds as
+        // well, [`a_strength_on_the_far_curve`]).
         for sigma in [MIN_STRENGTH, MAX_STRENGTH] {
             built(
                 vec![edge(sigma), line(v(0.0, 10.0, 20.0), v(10.0, 10.0, 20.0))],
@@ -5988,6 +6167,35 @@ mod tests {
         least
     }
 
+    /// The least of `|S_u × S_v| / |S_u|` (the part of `S_v` square to the curves) over a grid
+    /// (21 along, 801 across), from the surface's exact derivatives, and whether the normal
+    /// turns by less than 90° between neighbouring points across (it does not reverse).
+    fn least_normal(s: &Surface) -> (f64, bool) {
+        let (du, dv) = domain(s);
+        let (mut least, mut steady) = (f64::INFINITY, true);
+        for i in 0..=20 {
+            let u = du[0] + (du[1] - du[0]) * f64::from(i) / 20.0;
+            let mut last: Option<Vec3> = None;
+            for j in 0..=800 {
+                let w = dv[0] + (dv[1] - dv[0]) * f64::from(j) / 800.0;
+                let (su, sv, _) = partials_v(s, u, w);
+                let n = su.cross(sv);
+                least = least.min(n.length() / su.length());
+                steady &= last.is_none_or(|m| m.dot(n) > 0.0);
+                last = Some(n);
+            }
+        }
+        (least, steady)
+    }
+
+    /// The least length of `p0 + w (p1 − p0)` over `w` in `[0, 1]`: the least `|S_v|` of a
+    /// quadratic section whose derivative runs from `p0` to `p1`.
+    fn least_on_segment(p0: Vec3, p1: Vec3) -> f64 {
+        let e = p1 - p0;
+        let w = (-p0.dot(e) / e.length_squared()).clamp(0.0, 1.0);
+        (p0 + e * w).length()
+    }
+
     /// The strength and the largest that fits of a fold refusal on `curve`.
     fn folds(r: NetworkSurfaceRefusal, curve: CurveId) -> (f64, f64) {
         match r {
@@ -6003,11 +6211,12 @@ mod tests {
     /// A strength that would fold a loft is refused (#24168 review). The edge on the plane
     /// z = 0 at y = 0 and the far line at y = 10 in that plane: the natural tangent is the step
     /// `D = (0, 10, 0)` itself, so the section is `y(v) = 10 (σ v + (1 − σ) v²)` with
-    /// `y'(v) = 10 (σ + 2 (1 − σ) v)`, least at the far line, `10 (2 − σ)`. At 1.9 it is 1:
-    /// the loft builds and `S_v·D̂` is at least 1 (lines and a constant field are exact in the
-    /// fit: to 1e-6). At 2 it is 0 (the far edge singular) and at 3 it is −10 (the surface
-    /// runs 1.25 mm past the line and back): both are refused, and the largest strength that
-    /// fits is 2, less the field's tolerance (1e-4 of `σ |D|` in `y'`, so within 2e-3 below 2).
+    /// `y'(v) = 10 (σ + 2 (1 − σ) v)`, least at the far line, `10 (2 − σ)`, and `S_v` runs
+    /// along y, square to `S_u`. At 1.9 it is 1: the loft builds and `S_v·D̂` is at least 1
+    /// (lines and a constant field are exact in the fit: to 1e-6). At 2 it is 0 at the far line
+    /// and at 3 it is 0 at `v = ¾` (the surface runs 1.25 mm past the line and back over
+    /// itself): the normal vanishes, both are refused, and the largest strength that fits is 2,
+    /// less the field's tolerance (1e-4 of `σ |D|` in `|S_v|`, so within 2e-3 below 2).
     #[test]
     fn a_strength_that_would_fold_a_loft_is_refused() {
         let loft = |sigma: f64| {
@@ -6034,19 +6243,24 @@ mod tests {
         }
     }
 
-    /// The largest strength follows the angle between the face and the step (#24168 review):
-    /// the far line 5° above the plane, at `(y, z) = (10, 10 tan 5°)`. The natural tangent is
-    /// `|D|` along +y, so `α = σ cos 5°` and the section reaches the far line at a standstill at
-    /// `σ = 2 / cos 5° = 2.0076`: 2 builds, with `S_v·D̂ = |D| (2 − 2 cos 5°)` at least
-    /// (0.0767 mm per unit), and 2.1 is refused with that largest value (less the tolerance, as
-    /// in [`a_strength_that_would_fold_a_loft_is_refused`]).
+    /// A section that runs past its neighbour and comes back builds (#24168 review): the far
+    /// line at the angle `φ` above the plane, at `(y, z) = (10, h)` with `h = 10 tan φ`, so
+    /// `D = (0, 10, h)`. The natural tangent is `L = |D|` along +y, and the section's derivative
+    /// `S_v = σ L ŷ (1 − 2v) + 2 D v` runs along the segment from `(σ L, 0)` to `(20 − σ L, 2h)`
+    /// in `(y, z)`. Past `σ = 2 / cos φ` (2.0076 at 5°, 2.3094 at 30°) its part along `D` turns
+    /// negative before the far line, which the old check refused. The segment misses 0, so
+    /// `S_v` never vanishes, and `S_u = 10 x̂` is square to it: the surface is regular, with
+    /// `|S_u × S_v| / |S_u|` at least the segment's distance from 0 (1.659 at 5° and 2.1, 1.309
+    /// at 5° and 3, 7.903 at 30° and 3, mm per unit). The built surface follows that to the
+    /// grid's step (lines and a constant field are exact in the fit), and its normal does not
+    /// reverse. At 30° and 3 the normal at the far line points against the normal at the edge
+    /// (`S_v·ŷ = 20 − σ L < 0` there): it turns past 90°, which is no fold. At 5° and 2 the
+    /// section stops short of an overhang and its least `S_v·D̂` is `L (2 − 2 cos φ)`.
     #[test]
-    fn the_largest_strength_follows_the_angle_to_the_step() {
-        let h = 10.0 * det::tan(f64::to_radians(5.0));
-        let len = (100.0 + h * h).sqrt();
-        let cos = 10.0 / len;
-        let loft = |sigma: f64| {
-            (
+    fn a_section_that_overhangs_its_neighbour_builds() {
+        let loft = |degrees: f64, sigma: f64| {
+            let h = 10.0 * det::tan(f64::to_radians(degrees));
+            built(
                 vec![
                     plane_edge(0.0, 10.0, sigma),
                     line(v(0.0, 10.0, h), v(10.0, 10.0, h)),
@@ -6054,21 +6268,34 @@ mod tests {
                 vec![],
             )
         };
-        let (us, vs) = loft(2.0);
-        let least = least_along_step(&built(us, vs));
-        let want = len * (2.0 - 2.0 * cos);
+        let h = 10.0 * det::tan(f64::to_radians(5.0));
+        let len = (100.0 + h * h).sqrt();
+        let least = least_along_step(&loft(5.0, 2.0));
+        let want = len * (2.0 - 2.0 * 10.0 / len);
         eprintln!("5°, σ = 2: S_v·D̂ at least {least} (want {want})");
         assert!((least - want).abs() < 1e-6, "{least} vs {want}");
-        let (us, vs) = loft(2.1);
-        let (_, largest) = folds(refused(us, vs), u_id(0));
-        eprintln!(
-            "5°, σ = 2.1: the largest that fits {largest} (bound {})",
-            2.0 / cos
-        );
-        assert!(
-            largest < 2.0 / cos && largest > 2.0 / cos - 2e-3,
-            "{largest}"
-        );
+        for (degrees, sigma) in [(5.0, 2.1), (5.0, 3.0), (30.0, 3.0)] {
+            let h = 10.0 * det::tan(f64::to_radians(degrees));
+            let l = (100.0 + h * h).sqrt();
+            let want = least_on_segment(v(0.0, sigma * l, 0.0), v(0.0, 20.0 - sigma * l, 2.0 * h));
+            let s = loft(degrees, sigma);
+            let (least, steady) = least_normal(&s);
+            eprintln!(
+                "{degrees}°, σ = {sigma}: |S_u × S_v| / |S_u| at least {least} (want {want})"
+            );
+            assert!(
+                least > want * (1.0 - 1e-6) && least < want + 1e-3 && steady,
+                "{degrees}°, σ = {sigma}: {least} vs {want}"
+            );
+            if degrees == 30.0 {
+                let (du, dv) = domain(&s);
+                let normal = |w: f64| {
+                    let (su, sv, _) = partials_v(&s, du[0], w);
+                    su.cross(sv)
+                };
+                assert!(normal(dv[0]).dot(normal(dv[1])) < 0.0, "turns past 90°");
+            }
+        }
     }
 
     /// Two conditioned ends and three curves (#24168 review), all in the plane z = 0 with the
@@ -6138,10 +6365,13 @@ mod tests {
 
     /// A strength on the far curve (#24168 review): the near line at `(y, z) = (0, 5)` and the
     /// G1 edge at y = 10 on the plane z = 0, its face beyond (outward −y). At the far end the
-    /// natural tangent runs into the face, `|D|` along +y with `D = (0, 10, −5)`, so `S_v` along
-    /// the edge is `σ √125` along +y, exact (lines and a constant field). Along the step
-    /// `α = σ 10 / √125`: 2 builds; 3 folds, refused naming the far curve, the largest that
-    /// fits `2 √125 / 10 = √5` (less the tolerance).
+    /// natural tangent runs into the face, `L = |D|` along +y with `D = (0, 10, −5)`, so `S_v`
+    /// along the edge is `σ L` along +y, exact (lines and a constant field). Along the step
+    /// `α = σ 10 / L`, 2.68 at 3: past 2 the section starts back from the near line before it
+    /// turns to the edge, an overhang. Its derivative runs from `2D − σ L ŷ` at the near line to
+    /// `σ L ŷ` at the edge, a segment that misses 0, so the surface is regular: at 3,
+    /// `|S_u × S_v| / |S_u|` is at least that segment's distance from 0, 6.97 mm per unit, and
+    /// it builds (the old check refused it).
     #[test]
     fn a_strength_on_the_far_curve() {
         let loft = |sigma: f64| {
@@ -6150,21 +6380,23 @@ mod tests {
                 plane_edge(10.0, 0.0, sigma),
             ]
         };
-        for sigma in [0.5, 2.0] {
+        let l = 125.0_f64.sqrt();
+        for sigma in [0.5, 2.0, 3.0] {
             let s = built(loft(sigma), vec![]);
             let (du, dv) = domain(&s);
             for k in 0..=10 {
                 let u = du[0] + (du[1] - du[0]) * f64::from(k) / 10.0;
                 let d = partials_v(&s, u, dv[1]).1;
-                let want = v(0.0, sigma * 125.0_f64.sqrt(), 0.0);
+                let want = v(0.0, sigma * l, 0.0);
                 assert!(d.distance(want) < 1e-9, "σ = {sigma}, u = {u}: {d:?}");
             }
         }
-        let (_, largest) = folds(refused(loft(3.0), vec![]), u_id(1));
-        eprintln!("far curve at 3: the largest that fits {largest}");
+        let want = least_on_segment(v(0.0, 20.0 - 3.0 * l, -10.0), v(0.0, 3.0 * l, 0.0));
+        let (least, steady) = least_normal(&built(loft(3.0), vec![]));
+        eprintln!("far curve at 3: |S_u × S_v| / |S_u| at least {least} (want {want})");
         assert!(
-            largest < 5.0_f64.sqrt() && largest > 5.0_f64.sqrt() - 2e-3,
-            "{largest}"
+            least > want * (1.0 - 1e-6) && least < want + 1e-3 && steady,
+            "{least} vs {want}"
         );
     }
 
