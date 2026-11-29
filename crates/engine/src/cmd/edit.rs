@@ -3615,6 +3615,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *after = *before;
     }
+    // A Pattern on Path saved before its copies were measured from where the bodies sit keeps
+    // that through an edit (#22097). One made now keeps measuring from the bodies.
+    if let (
+        FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed: before, .. }, .. },
+        FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed: after, .. }, .. },
+    ) = (&old.kind, &mut new.kind)
+    {
+        *after = *before;
+    }
     keep_from_level_on_the_same_face(s, &old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
     let given = match &new.kind {

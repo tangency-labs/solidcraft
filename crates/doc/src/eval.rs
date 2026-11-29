@@ -15123,7 +15123,7 @@ fn occurrences_from(doc: &Document, from: u64, ids: &[u64]) -> Option<Mat> {
 /// design's unit (#8523).
 pub fn pattern_matrices(doc: &Document, st: &ModelState, p: &crate::PatternKind) -> Result<Vec<[[f64; 4]; 4]>> {
     let vals = doc.evaluation_values();
-    pattern_transforms(doc, &vals, st, 0, p)
+    pattern_transforms(doc, &vals, st, 0, p, None)
 }
 
 /// A pattern count: a whole number of 1 to [`MAX_INSTANCES`].
@@ -15313,7 +15313,8 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         if inactive {
             continue;
         }
-        let mats = pattern_transforms(doc, &vals, st, feature_component, &pattern)?;
+        let seed = components.first().and_then(|id| occurrence_origin(doc, *id));
+        let mats = pattern_transforms(doc, &vals, st, feature_component, &pattern, seed)?;
         let mut made = Vec::with_capacity(components.len().saturating_mul(mats.len()));
         let previous = match &doc.feature(feature_id).map(|f| &f.kind) {
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
@@ -15366,7 +15367,44 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
     Ok(())
 }
 
-fn pattern_transforms(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, p: &crate::PatternKind) -> Result<Vec<Mat>> {
+/// Where the patterned bodies sit, the point a Pattern on Path measures from when it has no
+/// start point (`from_seed`). The centre of those bodies, or the first component's origin.
+fn path_pattern_seed(doc: &Document, st: &ModelState, f: &Feature) -> Option<Vec3> {
+    let FeatureKind::Pattern { bodies, placements, components, .. } = &f.kind else { return None };
+    if !bodies.is_empty() {
+        let mut sum = Vec3::ZERO;
+        let mut n = 0.0;
+        for (k, name) in bodies.iter().enumerate() {
+            let path = placements.get(k).map(Vec::as_slice);
+            let Some(i) = body_index_for_placement(doc, st, name.as_ref(), path) else { continue };
+            let Some(body) = st.bodies.get(i) else { continue };
+            let Ok(bb) = body.body.exact_bounds() else { continue };
+            if bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
+                continue;
+            }
+            sum += bb.center();
+            n += 1.0;
+        }
+        return (n > 0.0).then_some(sum * (1.0 / n));
+    }
+    components.first().and_then(|id| occurrence_origin(doc, *id))
+}
+
+/// The origin of a component's first occurrence.
+fn occurrence_origin(doc: &Document, component: u64) -> Option<Vec3> {
+    let t = doc.occurrence_of(component)?.transform;
+    let p = Vec3::new(t[3][0], t[3][1], t[3][2]);
+    [p.x, p.y, p.z].iter().all(|c| c.is_finite()).then_some(p)
+}
+
+fn pattern_transforms(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    p: &crate::PatternKind,
+    seed: Option<Vec3>,
+) -> Result<Vec<Mat>> {
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
     match p {
@@ -15446,6 +15484,7 @@ fn pattern_transforms(doc: &Document, vals: &BTreeMap<String, Value>, st: &Model
             start,
             start_fraction,
             follow_frame,
+            from_seed,
         } => {
             let n = count(c)?;
             let d = val(vals, spacing, Kind::Length)?;
@@ -15476,7 +15515,7 @@ fn pattern_transforms(doc: &Document, vals: &BTreeMap<String, Value>, st: &Model
             let step = if *extent { if n > 1 { d / (n - 1) as f64 } else { 0.0 } } else { d };
             // Where the original sits along the path: the start point, a distance or a fraction
             // of the path's length (so it keeps its place as the path changes).
-            let from = match (start_fraction, start) {
+            let mut from = match (start_fraction, start) {
                 (Some(f), _) => {
                     let f = val(vals, f, Kind::Unitless)?;
                     if !(0.0..=1.0).contains(&f) {
@@ -15493,22 +15532,39 @@ fn pattern_transforms(doc: &Document, vals: &BTreeMap<String, Value>, st: &Model
                 }
                 (None, None) => None,
             };
-            let last = from.unwrap_or(0.0) + step * n.saturating_sub(1) as f64;
-            // Without a start point, as before: the copies' span must fit the path.
-            let past_end = match from {
-                None => (step * n.saturating_sub(1) as f64).abs() > total * (1.0 + 1e-5) + 1e-6,
-                Some(_) => !last.is_finite() || last > total * (1.0 + 1e-5) + 1e-6,
-            };
-            if past_end {
-                return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
-            }
-            if from.is_some() && last < -1e-6 {
-                return Err(DocError::Invalid(format!("the instances run past the start of the path ({total:.3} mm long)")));
+            // No start point: a pattern made now measures from where the bodies sit on the path
+            // (#22097). One saved before still measures from the path's start.
+            let anchored = from.is_some();
+            if from.is_none() && *from_seed {
+                if let Some(seed) = seed.filter(|p| p.is_finite()) {
+                    from = Some(nearest_along(&segs, seed));
+                }
             }
             let from = from.unwrap_or(0.0);
+            let last = from + step * n.saturating_sub(1) as f64;
+            // A closed path continues past either end onto the other, so the copies can go
+            // round the whole loop. An open path still refuses a station off its ends.
+            let closed = chain_closed(&segs, total);
+            if !closed {
+                let past_end = if anchored || *from_seed && seed.is_some() {
+                    !last.is_finite() || last > total * (1.0 + 1e-5) + 1e-6
+                } else {
+                    (step * n.saturating_sub(1) as f64).abs() > total * (1.0 + 1e-5) + 1e-6
+                };
+                if past_end {
+                    return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
+                }
+                if (anchored || *from_seed && seed.is_some()) && last < -1e-6 {
+                    return Err(DocError::Invalid(format!("the instances run past the start of the path ({total:.3} mm long)")));
+                }
+            } else if !last.is_finite() {
+                return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
+            }
+            let station = |d: f64| if closed { wrap_along(d, total) } else { d };
+            let from = station(from);
             let (p0, r0) = path_station(&segs, from, normal);
             for i in 1..n {
-                let at = from + step * i as f64;
+                let at = station(from + step * i as f64);
                 let (pk, rk) = path_station(&segs, at, normal);
                 out.push(match (*orient, *follow_frame) {
                     (false, _) => translation(pk - p0),
@@ -15653,6 +15709,126 @@ fn path_station(segs: &[kernel::PathSeg], d: f64, normal: Vec3) -> (Vec3, crate:
 }
 
 /// The tangent `d` mm along a chain (clamped to its ends).
+/// The ends of a chain meet, and it has some length: copies may continue round it (#22097).
+fn chain_closed(segs: &[kernel::PathSeg], total: f64) -> bool {
+    let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return false };
+    let gap = first.start().dist(last.end());
+    let tol = (1e-4 * total.max(1.0)).max(1e-6);
+    total > tol && gap <= tol
+}
+
+/// `d` brought into `0..total` on a closed path. A whole number of loops lands on the start,
+/// which is the same point as the end.
+fn wrap_along(d: f64, total: f64) -> f64 {
+    if !(total > 1e-12) || !d.is_finite() {
+        return d;
+    }
+    let mut x = d % total;
+    if x < 0.0 {
+        x += total;
+    }
+    x
+}
+
+/// How far along `segs` the point nearest `q` is.
+fn nearest_along(segs: &[kernel::PathSeg], q: Vec3) -> f64 {
+    let mut best_d = f64::INFINITY;
+    let mut best_at = 0.0;
+    let mut before = 0.0;
+    for s in segs {
+        let len = seg_len(s);
+        let (p, at) = nearest_on_seg(s, len, q, before);
+        let d = (p - q).len();
+        if d < best_d {
+            best_d = d;
+            best_at = at;
+        }
+        before += len;
+    }
+    if best_at.is_finite() { best_at } else { 0.0 }
+}
+
+fn nearest_on_seg(s: &kernel::PathSeg, len: f64, q: Vec3, before: f64) -> (Vec3, f64) {
+    if len <= solidcraft_geom::EPS {
+        return (s.start(), before);
+    }
+    match *s {
+        kernel::PathSeg::Line { a, b } => {
+            let ab = b - a;
+            let len2 = ab.dot(ab);
+            let t = if len2 > 1e-24 { ((q - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            (a + ab * t, before + t * len)
+        }
+        kernel::PathSeg::Arc { a, center, axis, angle } => nearest_on_arc(a, center, axis, angle, len, q, before),
+        kernel::PathSeg::Bezier(_) | kernel::PathSeg::Curve { .. } => nearest_sampled(s, len, q, before),
+    }
+}
+
+/// The point of an arc nearest `q`: the radial projection when it lands on the sweep, else the
+/// nearer end. The sweep may run past half a turn, so the short signed angle and a full turn
+/// either way are both tried.
+fn nearest_on_arc(a: Vec3, center: Vec3, axis: Vec3, angle: f64, len: f64, q: Vec3, before: f64) -> (Vec3, f64) {
+    let Some(k) = axis.normalized() else { return (a, before) };
+    let radial = a - center;
+    let radius = radial.len();
+    if radius < 1e-12 || angle.abs() < 1e-12 {
+        return (a, before);
+    }
+    let toward = q - k * k.dot(q - center) - center;
+    if toward.len() < 1e-9 {
+        return (a, before);
+    }
+    let ang = k.dot(radial.cross(toward)).atan2(radial.dot(toward));
+    let mut best_d = f64::INFINITY;
+    let mut best = (a, before);
+    let consider = |along: f64, best: &mut (Vec3, f64), best_d: &mut f64| {
+        let turn = along.clamp(angle.min(0.0), angle.max(0.0));
+        let p = center + rotate_vec(radial, k, turn);
+        let d = (p - q).len();
+        if d < *best_d {
+            *best_d = d;
+            *best = (p, before + turn.abs() / angle.abs() * len);
+        }
+    };
+    consider(0.0, &mut best, &mut best_d);
+    consider(angle, &mut best, &mut best_d);
+    let full = std::f64::consts::TAU;
+    for extra in [ang, ang + full, ang - full] {
+        let on = if angle >= 0.0 { extra >= -1e-8 && extra <= angle + 1e-8 } else { extra <= 1e-8 && extra >= angle - 1e-8 };
+        if on {
+            consider(extra, &mut best, &mut best_d);
+        }
+    }
+    best
+}
+
+/// The nearest of points read along a free-form segment, then narrowed between its neighbours.
+fn nearest_sampled(s: &kernel::PathSeg, len: f64, q: Vec3, before: f64) -> (Vec3, f64) {
+    let n = 32.0;
+    let dist = |f: f64| (seg_at(s, f * len).0 - q).len();
+    let mut best_i = 0.0;
+    let mut best_d = f64::INFINITY;
+    for i in 0..=32 {
+        let d = dist(f64::from(i) / n);
+        if d < best_d {
+            best_d = d;
+            best_i = f64::from(i);
+        }
+    }
+    let mut lo = (best_i - 1.0).max(0.0) / n;
+    let mut hi = (best_i + 1.0).min(n) / n;
+    for _ in 0..24 {
+        let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if dist(a) < dist(b) {
+            hi = b;
+        } else {
+            lo = a;
+        }
+    }
+    let f = (0.5 * (lo + hi)).clamp(0.0, 1.0);
+    (seg_at(s, f * len).0, before + f * len)
+}
+
 fn path_tangent(segs: &[kernel::PathSeg], d: f64) -> Vec3 {
     let mut left = d.max(0.0);
     for (i, s) in segs.iter().enumerate() {
@@ -16486,7 +16662,7 @@ fn copy_plan<'a>(
 /// The transforms of a pattern's or mirror's own copies, in its component's frame.
 fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Mat>> {
     match &f.kind {
-        FeatureKind::Pattern { pattern, .. } => pattern_transforms(doc, vals, st, f.component, pattern),
+        FeatureKind::Pattern { pattern, .. } => pattern_transforms(doc, vals, st, f.component, pattern, path_pattern_seed(doc, st, f)),
         FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, st, f, plane)?]),
         _ => Ok(Vec::new()),
     }
@@ -19721,7 +19897,8 @@ fn eval_feature_kind(
         FeatureKind::Pattern { features, pattern, bodies, placements, components, join, .. } => {
             // Component placements are reconciled on the document after evaluation (#12116).
             if !components.is_empty() {
-                let _ = pattern_transforms(doc, vals, st, f.component, pattern)?;
+                let seed = components.first().and_then(|id| occurrence_origin(doc, *id));
+                let _ = pattern_transforms(doc, vals, st, f.component, pattern, seed)?;
                 return Ok(());
             }
             let mats = own_copies(doc, vals, st, f)?;
