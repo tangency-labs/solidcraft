@@ -1774,17 +1774,20 @@ impl Local {
             // coordinate's terms at the largest coordinate's size instead made the bound of a
             // side extended after another the grown net's size times `p e / h`, growing as
             // the distance squared (#13714)
-            let coordinate = |j: usize| {
-                let leg_size = if exact_leg(rho, pn[j], pn1[j]) {
-                    leg[j].abs()
+            let coordinate = |((pj, p1j), lj): ((&f64, &f64), &f64)| {
+                let leg_size = if exact_leg(rho, *pj, *p1j) {
+                    lj.abs()
                 } else {
-                    rho.abs() * pn[j].abs() + pn1[j].abs()
+                    rho.abs() * pj.abs() + p1j.abs()
                 };
-                gamma(6) * (pn[j].abs() + c * pf * leg_size)
+                gamma(6) * (pj.abs() + c * pf * leg_size)
             };
-            err = (0..4).fold(err, |m, j| m.max(coordinate(j)));
+            let coordinates = || pn.iter().zip(pn1.iter()).zip(leg.iter());
+            err = coordinates().fold(err, |m, x| m.max(coordinate(x)));
             // the weight coordinate the same way, of the weights alone
-            err_w = err_w.max(coordinate(3));
+            err_w = coordinates()
+                .next_back()
+                .map_or(err_w, |x| err_w.max(coordinate(x)));
             ext.push(q);
         }
         let knots = vec![b + e; p + 1];
