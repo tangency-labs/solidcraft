@@ -253,6 +253,11 @@ pub enum ProfileSel {
     /// shares the most of those curves on the same sides and lies against none of them. A tie is
     /// an error, never a guess.
     SidedCurves { loops: Vec<Vec<SidedCurve>> },
+    /// Every profile inside the faces these face projections (links of the sketch) outline: the
+    /// whole face a face extrude was made from. Found again from the face on every evaluation,
+    /// whatever curves its outline is drawn with after a change gave the face more or fewer
+    /// edges. An outline that bounds no profile is an error, never a guess.
+    LinkedFaces { links: Vec<String> },
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
