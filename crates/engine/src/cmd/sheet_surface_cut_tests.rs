@@ -2010,6 +2010,39 @@ fn cuts_on_a_tear_corner_sheet_far_from_origin_succeed_and_slant_across_bend_is_
     assert!((exact_volume(&s) - v).abs() < 1e-6 * v, "sheet changed after refused cut: {} vs {v}", exact_volume(&s));
 }
 
+/// Issue #23743's part: a 1.6 mm rule (R 1, K 0.48), a 100 x 80 plate, a 60 mm wall on its x = 100
+/// edge and an 8 mm lip on the wall's top; two 15 x 5 slots 10 mm up, cut symmetric 300 mm from a
+/// plane through the origin square to the X axis but for a tilt, through the wall. Tilted by
+/// 1e-7 to 2e-5 rad, the slots' walls move less across the thickness than the cut's outline is
+/// joined within: the wall takes the slots as cut-outs, as from the square plane, 2 x (15 x 5 +
+/// pi 2.5²) x 1.6 = 302.832 mm³ from 21229.423.
+#[test]
+fn slots_cut_from_a_plane_a_hair_off_square_go_through_the_wall_as_from_a_square_one() {
+    for tilt in [0.0, 1e-7, 1e-6, 1e-5, 2e-5] {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.6 mm", "k_factor": 0.48, "bend_radius": "1 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 40, 0]], "height": "60 mm", "angle": "90 deg", "position": "outside", "flip": true}));
+        run(&mut s, "sheet.flange", json!({"edges": [[101.8, 40, 60]], "height": "8 mm", "angle": "90 deg", "position": "inside"}));
+        assert!((volume(&mut s) - 21229.423).abs() < 1e-3, "{}", volume(&mut s));
+        let plane = json!({"origin": [0, 0, 0], "x_dir": [-2.0 * tilt, 1.0, -tilt], "y_dir": [-tilt, -2.0 * tilt, 1.0]});
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Slots"}));
+        for (a, b) in [(20.0, 35.0), (45.0, 60.0)] {
+            run(&mut s, "sketch.line", json!({"points": [[a, 10.0], [b, 10.0]]}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [b, 12.5], "start": [b, 10.0], "end": [b, 15.0]}));
+            run(&mut s, "sketch.line", json!({"points": [[b, 15.0], [a, 15.0]]}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [a, 12.5], "start": [a, 15.0], "end": [a, 10.0]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Slots", "distance": "300 mm", "direction": "symmetric", "operation": "cut"}));
+        assert!((volume(&mut s) - 20926.591).abs() < 1e-3, "tilt {tilt}: {}", volume(&mut s));
+        assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), Some(2), "tilt {tilt}");
+    }
+}
+
 /// #23744: an R8 corner round whose arc runs tangent a hair inside the plate's edge leaves a step
 /// that short along the edge. Where the step was shorter than half the sewn body's tolerance
 /// (1.2e-4 mm here, so from about 2e-5 to 6e-5 mm), SMLib's check refused the cut; a plain solid
