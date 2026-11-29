@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, PointExprs, Sketch, SolveReport, TwoCircles, solve, solve_with};
+use solidcraft_sketch::{
+    Analysis, Budget, ConstraintKind, CurveKind, Hold, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support, mirror_target,
+    seed_distance, solve, solve_with,
+};
 
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, expr, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
@@ -4387,15 +4390,12 @@ fn seed_perpendicular_symmetry(sk: &Sketch, rep: &SolveReport, a: usize, b: usiz
     let (a0, a1) = line_pts(sk, a)?;
     let (o, e) = line_pts(sk, l)?;
     let (b0, b1) = line_pts(sk, b)?;
-    let axis = (e - o).normalized()?;
-    let reflect = |v: Vec2| axis * (2.0 * v.dot(axis)) - v;
-    let direction = reflect(a1 - a0).normalized()?;
-    let projection = direction.dot(b1 - b0).abs();
-    if projection > solidcraft_geom::EPS && !shrank_to_point(b0.dist(b1), projection) {
+    let target = mirror_target(a0, a1, o, e, b0, b1)?;
+    if target.projection > solidcraft_geom::EPS && !shrank_to_point(b0.dist(b1), target.projection) {
         return None;
     }
     let hold = hold_of(sk, &[Ent::Curve(a), Ent::Curve(l)], false);
-    seed_line_on(sk, rep, b, &hold, o + reflect(a0 - o), direction)
+    seed_line_on(sk, rep, b, &hold, target.anchor, target.direction)
 }
 
 /// When both line supports are fixed, the movable axis lies on a bisector. Seeding it avoids
@@ -4404,20 +4404,7 @@ fn seed_symmetry_axis(sk: &Sketch, rep: &SolveReport, a: usize, b: usize, l: usi
     let (a0, a1) = line_pts(sk, a)?;
     let (b0, b1) = line_pts(sk, b)?;
     let (l0, l1) = line_pts(sk, l)?;
-    let u = (a1 - a0).normalized()?;
-    let v = (b1 - b0).normalized()?;
-    let cross = u.cross(v);
-    let (anchor, directions) = if cross.abs() <= solidcraft_geom::EPS {
-        // Parallel supports have a parallel midline. Coincident supports also admit a
-        // perpendicular axis through any point, so use the projection of the axis midpoint.
-        let mid = (l0 + l1) * 0.5;
-        let anchor = (a0 + b0) * 0.5;
-        let perpendicular = (u.cross(b0 - a0).abs() <= solidcraft_geom::EPS).then_some(u.perp());
-        (anchor + u * (mid - anchor).dot(u), [Some(u), perpendicular])
-    } else {
-        let intersection = a0 + u * ((b0 - a0).cross(v) / cross);
-        (intersection, [(u + v).normalized(), (u - v).normalized()])
-    };
+    let (anchor, directions) = axis_supports(a0, a1, b0, b1, (l0 + l1) * 0.5)?;
     let hold = hold_of(sk, &[Ent::Curve(a), Ent::Curve(b)], false);
     directions
         .into_iter()
@@ -4425,7 +4412,7 @@ fn seed_symmetry_axis(sk: &Sketch, rep: &SolveReport, a: usize, b: usize, l: usi
         .filter_map(|d| {
             let trial = seed_line_on(sk, rep, l, &hold, anchor, d)?;
             let (p, q) = line_pts(&trial, l)?;
-            Some((p.dist(l0).hypot(q.dist(l1)), trial))
+            Some((seed_distance(p, q, l0, l1), trial))
         })
         .min_by(|(left, _), (right, _)| left.total_cmp(right))
         .map(|(_, trial)| trial)
@@ -4437,19 +4424,13 @@ fn seed_line_on(sk: &Sketch, rep: &SolveReport, line: usize, hold: &Hold, anchor
     let (p0, p1) = line_pts(sk, line)?;
     let CurveKind::Line { a: p, b: q } = sk.curves.get(line)?.kind else { return None };
     let movable = |i| !hold.points.contains(&i) && !ent_locked(sk, rep, Ent::Point(i));
-    let delta = p1 - p0;
-    let step = direction * delta.len().copysign(delta.dot(direction));
-    let project = |point: Vec2| anchor + direction * (point - anchor).dot(direction);
+    let (new_p, new_q) = line_on_support(p0, p1, (movable(p), movable(q)), anchor, direction)?;
     let mut trial = sk.clone();
-    match (movable(p), movable(q)) {
-        (true, true) => {
-            let mid = project((p0 + p1) * 0.5);
-            trial.points.get_mut(p)?.pos = mid - step * 0.5;
-            trial.points.get_mut(q)?.pos = mid + step * 0.5;
-        }
-        (true, false) => trial.points.get_mut(p)?.pos = project(p1) - step,
-        (false, true) => trial.points.get_mut(q)?.pos = project(p0) + step,
-        (false, false) => return None,
+    if let Some(pos) = new_p {
+        trial.points.get_mut(p)?.pos = pos;
+    }
+    if let Some(pos) = new_q {
+        trial.points.get_mut(q)?.pos = pos;
     }
     (solve_with(&mut trial, hold, None, Analysis::StatusOnly, None).ok() && shrunk(sk, &trial).is_none() && !flung(sk, &trial)).then_some(trial)
 }
