@@ -990,18 +990,24 @@ impl Loop2 {
         for s in &self.segs {
             spans.extend(s.spans()?);
         }
-        let ends = |c: &[H2]| Some((point_of(*c.first()?), point_of(*c.last()?)));
-        let mut odd = false;
-        for (here, next) in spans.iter().zip(spans.iter().cycle().skip(1)) {
-            odd ^= crossings_odd(here.clone(), p)?;
-            let (_, end) = ends(here)?;
-            let (start, _) = ends(next)?;
-            if end != start {
-                odd ^= crossings_odd(vec![[end.x, end.y, 1.0], [start.x, start.y, 1.0]], p)?;
-            }
-        }
-        Some(odd)
+        spans_hold(&spans, p)
     }
+}
+
+/// [`Loop2::holds`] for a loop given as its Bézier spans in order, the straight joins between
+/// them included.
+pub(crate) fn spans_hold(spans: &[Vec<H2>], p: Point2) -> Option<bool> {
+    let ends = |c: &[H2]| Some((point_of(*c.first()?), point_of(*c.last()?)));
+    let mut odd = false;
+    for (here, next) in spans.iter().zip(spans.iter().cycle().skip(1)) {
+        odd ^= crossings_odd(here.clone(), p)?;
+        let (_, end) = ends(here)?;
+        let (start, _) = ends(next)?;
+        if end != start {
+            odd ^= crossings_odd(vec![[end.x, end.y, 1.0], [start.x, start.y, 1.0]], p)?;
+        }
+    }
+    Some(odd)
 }
 
 /// Whether the ray from `p` along +x crosses `span` an odd number of times by the half-open

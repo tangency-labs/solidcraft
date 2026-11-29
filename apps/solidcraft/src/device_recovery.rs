@@ -66,10 +66,10 @@ impl Recovery {
 
     /// What the user is told once a new device draws.
     pub fn message(&self, software: bool) -> String {
-        let mut text = solidcraft_ui_text::tr("graphics.device_replaced").to_string();
+        let mut text = solidcraft_ui_egui::tr!("graphics.device_replaced").to_string();
         if software {
             text.push(' ');
-            text.push_str(solidcraft_ui_text::tr("graphics.device_replaced_software"));
+            text.push_str(solidcraft_ui_egui::tr!("graphics.device_replaced_software"));
         }
         text
     }
