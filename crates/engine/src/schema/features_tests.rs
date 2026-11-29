@@ -53,6 +53,7 @@ fn schemas_and_the_key_check_agree() {
             "distance",
             "distance2",
             "exact_regions",
+            "extend_to_face",
             "extent",
             "face",
             "face_body",
@@ -68,6 +69,7 @@ fn schemas_and_the_key_check_agree() {
             "start_offset",
             "symmetric_offset",
             "taper",
+            "taper2",
             "targets",
             "thickness",
             "thickness2",
@@ -97,6 +99,7 @@ fn schemas_and_the_key_check_agree() {
             "face",
             "face_body",
             "fixed",
+            "join_profile_arcs",
             "name",
             "operation",
             "participants",
@@ -161,7 +164,10 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "factor", "factors", "name", "origin", "participants"]);
     assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "name", "offset", "participants", "through"]);
-    assert_keys(input_schema_for::<PlaneAtAngleParams>(), &["angle", "axis", "base", "direction_only", "name", "participants", "pivot"]);
+    assert_keys(
+        input_schema_for::<PlaneAtAngleParams>(),
+        &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "through_axis"],
+    );
     assert_keys(
         input_schema_for::<MirrorParams>(),
         &["bodies", "body_name", "body_names", "combine", "features", "name", "participants", "placements", "plane", "touching"],
@@ -214,6 +220,7 @@ fn combine_schema_and_the_key_check_agree() {
             "offset_radius",
             "operation",
             "participants",
+            "placement",
             "target",
             "tools",
             "touching",
@@ -237,6 +244,7 @@ fn combine_schema_and_the_key_check_agree() {
             "length",
             "modeled",
             "name",
+            "offset",
             "old_auto_size",
             "participants",
             "single_face_selection",
@@ -1371,6 +1379,7 @@ fn circular_pattern_schema_and_the_key_check_agree() {
             "axis",
             "bodies",
             "body_name",
+            "body_name_template",
             "body_names",
             "components",
             "count",
@@ -1503,6 +1512,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "alignment2",
             "bodies",
             "body_name",
+            "body_name_template",
             "body_names",
             "components",
             "copy_at_end1",
@@ -1532,6 +1542,7 @@ fn pattern_schemas_and_the_key_check_agree() {
         &[
             "bodies",
             "body_name",
+            "body_name_template",
             "body_names",
             "components",
             "count",

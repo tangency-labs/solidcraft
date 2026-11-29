@@ -1216,6 +1216,31 @@ fn moving_a_side_places_the_part_as_create_would() {
     assert!(differ.is_empty(), "moved sides place B differently from create: {differ:?}");
 }
 
+/// A joint given a new side keeps the angle it was given (#22215): a literal 90 degrees, like
+/// the offset, stays 90 when side b moves to another part's plane, and the new part is turned by
+/// it. A joint created with no angle still takes the least turn on a new side (above).
+#[test]
+fn moving_a_side_keeps_a_given_angle() {
+    for angle in [json!(90), json!("90 deg")] {
+        let mut s = Session::default();
+        for name in ["A", "B", "C"] {
+            run(&mut s, "component.create", json!({"name": name, "parent": 0}));
+        }
+        let (a, b, c) = (occ(&s, "A"), occ(&s, "B"), occ(&s, "C"));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "rigid", "name": "J1", "a": {"occurrence": a, "plane": "XY"}, "b": {"occurrence": b, "plane": "XY"}, "offset": 5, "angle": angle}),
+        );
+        run(&mut s, "joint.edit", json!({"joint": "J1", "b": {"occurrence": c, "plane": "XY"}}));
+        let j = run(&mut s, "joint.inspect", json!({"joint": "J1"}));
+        let j = &j["joints"][0];
+        assert_eq!((j["angle"].as_f64(), j["offset"].as_f64()), (Some(90.0), Some(5.0)), "{angle}: {j}");
+        // C's x lies along the world's y: it was turned the given quarter turn.
+        assert!(near(place(&s, "C", Vec3::X), Vec3::new(0.0, 1.0, 5.0)), "{angle}: {:?}", place(&s, "C", Vec3::X));
+    }
+}
+
 /// A side that makes no joint is refused, and the joint is left as it was: a side on the other
 /// side's component, a side that is not a joint origin, an unknown occurrence.
 #[test]
@@ -3822,6 +3847,16 @@ fn joint_drive_and_refresh_do_not_repeat_dof_analysis() {
     }
 }
 
+#[test]
+fn quiet_joint_drive_without_contact_solves_once_and_settles_refresh() {
+    let (mut s, _, _) = four_bar();
+    for angle in [17, 58, 105] {
+        super::solve_counts::take();
+        run(&mut s, "joint.drive", json!({"joint": "Crank", "value": angle, "quiet": true}));
+        assert_eq!(super::solve_counts::take(), (1, 0), "quiet drive without contact or conflicts solves once (and refresh keeps it)");
+    }
+}
+
 /// A parameter change solves the joints once: the refresh that follows the command finds the
 /// design and the model as the command's own solve left them (the sketch the parameter drives
 /// has its new solution stored after that solve). A move the joints undo is still solved.
@@ -3975,6 +4010,23 @@ fn board_twice(s: &mut Session) -> (u64, u64, u64) {
     run(s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "ProbeBox"}));
     run(s, "component.activate", json!({"component": "root"}));
     (occ(s, "Board"), second, occ(s, "Header"))
+}
+
+#[test]
+fn center_rule_names_both_faces_on_the_second_placement() {
+    let mut s = Session::default();
+    let (_, second, header) = board_twice(&mut s);
+    s.param_check = crate::schema::ParamCheck::Strict;
+    // Header's local x = 0 and 10 faces run along world Y, on the +100 X copy.
+    let r = run(&mut s, "joint.origin", json!({"name": "Mid", "path": [second, header], "faces": [[95, 20, 5], [95, 30, 5]]}));
+    assert_eq!(r["origin"], "Mid", "{r}");
+    let mid = &s.doc.assembly.origins.iter().find(|o| o.name == "Mid").unwrap().origin;
+    assert_eq!((mid.occurrence, mid.inside.as_slice()), (second, &[header][..]));
+    let frame = s.doc.origin_world(&s.model.state(), mid).unwrap();
+    assert!(near(solidcraft_doc::apply_point(&frame, Vec3::ZERO), Vec3::new(95.0, 25.0, 5.0)));
+    let r = run(&mut s, "assembly.constraint.create", json!({"type": "center", "a": "Mid", "b": {"occurrence": "Probe", "plane": "XZ"}}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert!(near(place(&s, "Probe", Vec3::ZERO), Vec3::new(0.0, 25.0, 0.0)));
 }
 
 /// The Probe's centre in the world.
