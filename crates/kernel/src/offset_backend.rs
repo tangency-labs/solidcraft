@@ -226,11 +226,7 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
     let t = crate::blend::trimmed_mm(thickness);
     if let Some(w) = walls.into_iter().find(|w| builds(*w)) {
         let w = crate::blend::trimmed_mm(w);
-        let why = if matches!(failure, SmError::WallFolds { .. }) {
-            "a face curves tighter than the wall is thick, so its offset would fold"
-        } else {
-            "the walls offset from this body do not close into a solid"
-        };
+        let why = shell_refusal_cause(failure);
         return KernelError::Invalid(format!("shell: a wall of {t} mm does not fit: {why}; a wall of {w} mm builds"));
     }
     match first {
@@ -240,6 +236,46 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
              (a curve cut as many tiny flat pieces, for example); round the tight bend or rebuild the body with smoother faces"
         )),
         other => other,
+    }
+}
+
+/// Why the kernel refused a shell's wall, in the words of the cause it gives (#18284, #18239):
+/// a fold only where it says the wall folds, an edge of the offset that closes to nothing
+/// where it says so (a thin crest), and a result that is not a solid only where its check
+/// says that. A refusal with no cause the shell can name says only that the kernel refused
+/// it, never a cause it did not give.
+fn shell_refusal_cause(failure: &SmError) -> String {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
+    const NOT_SOLID: &str = "the walls offset from this body do not close into a solid";
+    let refusal = match failure {
+        SmError::WallFolds { .. } => return "a face curves tighter than the wall is thick, so its offset would fold".into(),
+        SmError::NotSolid => return NOT_SOLID.into(),
+        SmError::Refused(r) | SmError::RefusedWithDiagnostic { refusal: r, .. } => r,
+        _ => return "the kernel cannot offset this body's faces into that wall".into(),
+    };
+    let mm = crate::blend::trimmed_mm;
+    match refusal {
+        Ops::NotSolid => NOT_SOLID.into(),
+        r if r.not_solid_test().is_some() => NOT_SOLID.into(),
+        Ops::OffsetRefused { why, .. } => match why {
+            Why::Unsound { what: Unsoundness::NotManifoldSolid } => NOT_SOLID.into(),
+            Why::EdgeVanishes => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
+                                  (a thin crest or ridge, for example)"
+                .into(),
+            Why::LoopGapUncertified => "a gap in the outline of a face's offset cannot be bridged within tolerance".into(),
+            Why::Collapses { radius, .. } => {
+                format!("a face's offset collapses onto a line or point, as the face curves with a radius of {} mm", mm(*radius))
+            }
+            Why::WallsMeetAcross { largest, .. } => format!(
+                "the wall reaches half the width between two opposite faces (of a boss, for example); the largest wall that fits there is {} mm",
+                mm(*largest)
+            ),
+            Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
+            // the kernel's statement only in words: its own, never a cause read into it
+            Why::Phrase { .. } => "the kernel cannot offset this body's faces into that wall".into(),
+            why => format!("the kernel refuses the offset: {why}"),
+        },
+        other => format!("the kernel refuses the offset: {other}"),
     }
 }
 
