@@ -62,7 +62,14 @@ pub fn seam_continuity(definition: &Definition, body: &crate::kernel::Body, patc
     let (angle, jump) = thresholds();
     let mut rows: Vec<SeamKindContinuity> = SeamKind::ALL
         .into_iter()
-        .map(|kind| SeamKindContinuity { kind, seams: 0, max_normal_angle_deg: 0.0, max_curvature_jump_per_mm: 0.0, over_threshold: 0, unmeasured: 0 })
+        .map(|kind| SeamKindContinuity {
+            kind,
+            seams: 0,
+            max_normal_angle_deg: 0.0,
+            max_curvature_jump_per_mm: 0.0,
+            over_threshold: 0,
+            unmeasured: 0,
+        })
         .collect();
     let kind_of = |edge: usize| kinds.get(edge).copied().flatten();
     for seam in &measured.seams {

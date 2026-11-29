@@ -3409,7 +3409,17 @@ mod tests {
 
     /// A Form of `cage` built from `parameters`, with nothing else.
     fn plain_form(parameters: Parameters, cage: Cage) -> Definition {
-        Definition { placement: Default::default(), cage, parameters, symmetry: None, hierarchy: None, imported: None, pipe: None, profile: None, matching: None }
+        Definition {
+            placement: Default::default(),
+            cage,
+            parameters,
+            symmetry: None,
+            hierarchy: None,
+            imported: None,
+            pipe: None,
+            profile: None,
+            matching: None,
+        }
     }
 
     /// Check Form CAD's seam rows of a Form fitted at the issue's 0.05 mm (#23996).
@@ -3473,7 +3483,9 @@ mod tests {
         assert_eq!(valence.iter().filter(|&&n| n == 3).count(), 8);
         assert!(valence.iter().all(|&n| n == 3 || n == 4));
         let rows = seam_rows(&plain_form(parameters.clone(), cage.clone()));
-        let row = |rows: &[seams::SeamKindContinuity], kind| rows.iter().find(|r| r.kind == kind).cloned().unwrap_or_else(|| panic!("no {kind:?} row in {rows:?}"));
+        let row = |rows: &[seams::SeamKindContinuity], kind| {
+            rows.iter().find(|r| r.kind == kind).cloned().unwrap_or_else(|| panic!("no {kind:?} row in {rows:?}"))
+        };
         let ending = row(&rows, seams::SeamKind::EndingAtStarPoint);
         assert_eq!(ending.seams, 24, "{ending:?}");
         assert!(ending.max_normal_angle_deg > 10.0 && ending.over_threshold > 0, "{ending:?}");
