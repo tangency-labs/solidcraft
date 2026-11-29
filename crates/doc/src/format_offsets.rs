@@ -30,13 +30,21 @@ pub fn whole_profile_selection_from_value(value: &Value) -> Result<ProfileSel> {
 /// Validate a text profile reference (`text_regions`: the letters of whole sketch texts) before
 /// decoding it.
 pub fn text_regions_selection_from_value(value: &Value) -> Result<ProfileSel> {
-    validate_text_reference(value)?;
+    validate_link_reference(value, "text_regions")?;
     serde_json::from_value(value.clone()).map_err(|_| invalid())
 }
 
-fn validate_text_reference(value: &Value) -> Result<()> {
+/// Validate a face profile reference (`linked_faces`: the whole faces a sketch's face projections
+/// outline) before decoding it.
+pub fn linked_faces_selection_from_value(value: &Value) -> Result<ProfileSel> {
+    validate_link_reference(value, "linked_faces")?;
+    serde_json::from_value(value.clone()).map_err(|_| invalid())
+}
+
+/// A reference of `kind` naming 1 to 128 different links of its sketch.
+fn validate_link_reference(value: &Value, kind: &str) -> Result<()> {
     exact_keys(value, &["type", "links"])?;
-    if value.get("type").and_then(Value::as_str) != Some("text_regions") {
+    if value.get("type").and_then(Value::as_str) != Some(kind) {
         return Err(invalid());
     }
     let links = value.get("links").and_then(Value::as_array).ok_or_else(invalid)?;
@@ -275,8 +283,8 @@ pub(crate) fn validate_raw(value: &Value) -> Result<()> {
         if value.get("type").and_then(Value::as_str) == Some("whole_boundaries") {
             return validate_whole_reference(value);
         }
-        if value.get("type").and_then(Value::as_str) == Some("text_regions") {
-            return validate_text_reference(value);
+        if let Some(kind @ ("text_regions" | "linked_faces")) = value.get("type").and_then(Value::as_str) {
+            return validate_link_reference(value, kind);
         }
         if value.get("type").and_then(Value::as_str) == Some("sided_curves") {
             return validate_sided_reference(value);
@@ -599,7 +607,9 @@ mod tests {
                             symmetric_offset: false,
                             through_all: false,
                             second_follows_first: false,
+                            through_all_to_corner: false,
                             taper: None,
+                            taper2: None,
                             corner: Default::default(),
                             to: None,
                             to_offset: None,

@@ -23,8 +23,32 @@ fn axis_refused(e: solidcore_ops::Error) -> AxisRefusal {
 }
 
 impl Affine for Solidcore {
+    fn linear_determinant(&self, matrix: &Matrix) -> f64 {
+        ops::linear_determinant(matrix)
+    }
+
+    fn directed_unit(&self, axis: [f64; 3]) -> Option<[f64; 3]> {
+        ops::directed_unit(axis)
+    }
+
+    fn translated_point(&self, point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
+        ops::translated_point(point, by)
+    }
+
+    fn compose_turn(&self, first: [f64; 3], radians: f64, world: [f64; 3], turn: f64) -> Option<([f64; 3], f64)> {
+        ops::compose_turn(first, radians, world, turn)
+    }
+
+    fn translation(&self, by: [f64; 3]) -> Result<Matrix, AffineRefused> {
+        ops::translation(by).map_err(refused)
+    }
+
     fn rotation(&self, point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, AffineRefused> {
         ops::rotation(point, axis, angle).map_err(refused)
+    }
+
+    fn scaling(&self, center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused> {
+        ops::scaling(center, factor).map_err(refused)
     }
 
     fn then(&self, first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused> {
@@ -37,6 +61,10 @@ impl Affine for Solidcore {
 
     fn apply_point(&self, matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
         ops::apply_point(matrix, point)
+    }
+
+    fn translation_between(&self, from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused> {
+        ops::translation_between(from, to).map_err(refused)
     }
 
     fn is_rigid(&self, matrix: &Matrix, axis_tol: f64, affine_tol: f64) -> bool {
