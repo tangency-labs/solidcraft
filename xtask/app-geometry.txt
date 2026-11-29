@@ -973,7 +973,8 @@ crates/kernel/src/fill.rs:conic_on dot
 crates/kernel/src/fill.rs:matched_patch dot
 crates/kernel/src/fill.rs:normal_curvature dot
 crates/kernel/src/fill.rs:planar cross,dot,normalized
-crates/kernel/src/helix.rs:helix_profile atan2,cross,dot,normalized
+crates/kernel/src/helix.rs:check_turns_clear atan2,cross,dot,normalized
+crates/kernel/src/helix.rs:helix_profile normalized
 crates/kernel/src/helix.rs:rot cross,dot
 crates/kernel/src/helix.rs:sweep_helix_mesh normalized,triangles
 crates/kernel/src/iges_in.rs:Tr::arc atan2
