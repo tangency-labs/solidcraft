@@ -47,6 +47,31 @@ fn operand(expr: &syn::Expr, package: &Path) -> Result<Option<PathBuf>, String> 
     }
 }
 
+/// A `macro_rules!` body names its arguments as `$name`, which is not an expression. Each one becomes a
+/// placeholder string, so the include's root (`OUT_DIR`, `CARGO_MANIFEST_DIR` or a relative path) is still
+/// checked: `concat!(env!("OUT_DIR"), "/locales/", $locale, ".json")` passes, a relative path that leaves
+/// the package still fails.
+fn without_metavariables(tokens: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    use proc_macro2::{Group, Literal, TokenTree};
+    let mut out = Vec::new();
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(token) = iter.next() {
+        match token {
+            TokenTree::Punct(p) if p.as_char() == '$' && matches!(iter.peek(), Some(TokenTree::Ident(_))) => {
+                iter.next();
+                out.push(TokenTree::Literal(Literal::string("macro-argument")));
+            }
+            TokenTree::Group(g) => {
+                let mut inner = Group::new(g.delimiter(), without_metavariables(g.stream()));
+                inner.set_span(g.span());
+                out.push(TokenTree::Group(inner));
+            }
+            other => out.push(other),
+        }
+    }
+    out.into_iter().collect()
+}
+
 struct Scanner<'a> {
     package: &'a Path,
     file: &'a Path,
@@ -79,7 +104,7 @@ impl Scanner<'_> {
                 && matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
                 && let Some(TokenTree::Group(group)) = tokens.get(i + 2)
             {
-                match syn::parse2::<syn::Expr>(group.stream()) {
+                match syn::parse2::<syn::Expr>(without_metavariables(group.stream())) {
                     Ok(expr) => self.check(&expr, name.span().start().line, self.file.parent().unwrap_or(self.package)),
                     Err(e) => self.errors.push(format!("{}:{}: {e}", self.file.display(), name.span().start().line)),
                 }
@@ -231,6 +256,25 @@ mod tests {
         walk(&root, None, &mut errors).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         errors
+    }
+
+    #[test]
+    fn package_includes_reads_macro_rules_bodies_with_metavariables() {
+        let dir = std::env::temp_dir().join(format!("xtask-pkg-macro-{}", std::process::id()));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let ok = "macro_rules! json { ($locale:literal) => { include_str!(concat!(env!(\"OUT_DIR\"), \"/locales/\", $locale, \".json\")) }; }\n";
+        std::fs::write(src.join("lib.rs"), ok).unwrap();
+        let mut scanner = Scanner { package: &dir, file: &src.join("lib.rs"), module_dir: src.clone(), inline_root: src.clone(), errors: Vec::new() };
+        let file = syn::parse_file(ok).unwrap();
+        syn::visit::visit_file(&mut scanner, &file);
+        assert!(scanner.errors.is_empty(), "{:?}", scanner.errors);
+        let outside = "macro_rules! leak { ($name:literal) => { include_str!(concat!(\"../../\", $name)) }; }\n";
+        let mut scanner = Scanner { package: &dir, file: &src.join("lib.rs"), module_dir: src.clone(), inline_root: src.clone(), errors: Vec::new() };
+        let file = syn::parse_file(outside).unwrap();
+        syn::visit::visit_file(&mut scanner, &file);
+        assert!(scanner.errors.iter().any(|e| e.contains("outside package")), "{:?}", scanner.errors);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

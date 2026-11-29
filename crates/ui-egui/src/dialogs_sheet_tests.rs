@@ -109,8 +109,8 @@ fn flange_window_says_where_the_rule_values_are_changed() {
     // The whole sentence is shown: it wraps over lines rather than being cut to one.
     let line = solidcraft_theme::Tokens::get().font_small * 1.5;
     assert!(note.is_some_and(|r| r.height() > line + solidcraft_theme::Tokens::get().space_4 * 2.0), "{note:?}");
-    let text = solidcraft_ui_text::tr("ui.sheet_flange_rule_values");
-    assert!(text.contains(solidcraft_ui_text::tr("cmd.sheet_manage_rules")), "{text}");
+    let text = tr!("ui.sheet_flange_rule_values");
+    assert!(text.contains(tr!("cmd.sheet_manage_rules")), "{text}");
 }
 
 /// egui wraps a right-to-left note as one string, so the lines of a wrapped Arabic or Hebrew
@@ -130,7 +130,7 @@ fn flange_rule_note_in_arabic_and_hebrew_keeps_its_lines_unwrapped() {
         h.frames(4);
         let lines = {
             let _language = solidcraft_ui_text::scope(language);
-            solidcraft_ui_text::tr("ui.sheet_flange_rule_values").lines().count()
+            tr!("ui.sheet_flange_rule_values").lines().count()
         };
         assert!(lines > 1, "{language}: the note is split at a clause");
         let rows = h
@@ -1424,6 +1424,45 @@ fn inch_flange_bend_offset_is_a_length_in_the_design_units() {
     let e = edit_dialog(&h.app, id, None).unwrap();
     let c = apply_commands(&h.app, &e).unwrap();
     assert_eq!(c[0].1["params"]["offset"], json!("0.125 in"), "{}", c[0].1);
+}
+
+/// The Flange dialog's set-back and extension rows: empty (the default) asks for nothing, a length
+/// reaches the feature, Edit Feature shows it again, and in an inch design a bare number is inches.
+#[test]
+fn flange_dialog_set_backs_and_extensions_reach_the_feature_and_come_back() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    h.app.session.selection = edge_sel(&h.app.session, Vec3::new(50.0, 0.0, 2.5)).into_iter().collect();
+    h.app.start("sheet.flange");
+    h.frames(3);
+    let d = h.app.dialog.clone().unwrap();
+    let c = apply_commands(&h.app, &d).unwrap();
+    for (key, _) in FLANGE_ENDS {
+        assert!(c[0].1.get(key).is_none(), "{key}: {}", c[0].1);
+    }
+    if let Some(Kind::Sheet(Sm::Flange { ends, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        ends[0] = "2 mm".into();
+        ends[3] = "4 mm".into();
+    }
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let saved = serde_json::to_value(h.app.session.doc.features.last().map(|f| f.kind.clone())).unwrap_or_default();
+    assert_eq!((saved["start_setback"].as_str(), saved["end_extension"].as_str()), (Some("2 mm"), Some("4 mm")), "{saved}");
+    assert!(saved.get("end_setback").is_none() && saved.get("start_extension").is_none(), "{saved}");
+    let id = h.app.session.doc.features.last().map(|f| f.id).unwrap();
+    let e = edit_dialog(&h.app, id, None).unwrap();
+    assert!(matches!(&e.kind, Kind::Sheet(Sm::Flange { ends, .. }) if ends[0] == "2 mm" && ends[1].is_empty() && ends[3] == "4 mm"));
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let mut e = edit_dialog(&h.app, id, None).unwrap();
+    if let Kind::Sheet(Sm::Flange { ends, .. }) = &mut e.kind {
+        ends[1] = "0.125".into();
+    }
+    let c = apply_commands(&h.app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["end_setback"], json!("0.125 in"), "{}", c[0].1);
+    assert_eq!(c[0].1["params"]["start_setback"], json!("2 mm"), "{}", c[0].1);
 }
 
 /// The Flange dialog's Bend Position offers material outside and tangent, and Edit Feature shows them again.

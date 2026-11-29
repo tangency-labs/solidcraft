@@ -2304,7 +2304,7 @@ fn opened_design(
             not_understood: file.not_understood.clone(),
             notice: file.notice(),
         }),
-        warnings: opened_warnings(s.doc.newer_file.as_ref().map(|file| file.warnings()), linked),
+        warnings: opened_warnings(s.doc.newer_file.as_ref().map(|file| file.warnings()), s.doc.load_warnings.iter().cloned().chain(linked).collect()),
         signature: s.provenance.as_ref().map(signature_report),
         param_warnings: Vec::new(),
     }))
@@ -2597,7 +2597,13 @@ fn missing_save_cache(
     } else if !s.pending_moves.is_empty() {
         "temporary component placements are active (for example an exploded view)".into()
     } else if s.model.state().bodies.is_empty() {
-        first_error().unwrap_or_else(|| "there are no evaluated bodies to cache".into())
+        if let Some(reason) = first_error() {
+            reason
+        } else if s.model.state().sketches.iter().any(|sketch| sketch.sketch.wires.iter().any(|wire| wire.ink_diameter.is_some())) {
+            return None;
+        } else {
+            "there are no evaluated bodies to cache".into()
+        }
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
     } else if let Some(reason) = skip_reason.or_else(|| s.model.cache_skip_reason(&s.doc)) {
@@ -2956,12 +2962,31 @@ impl Session {
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
     ) -> Self {
+        Self::opened_at_validating_with_repairs(doc, saved, path, validation).0
+    }
+
+    /// Open while returning only linked source repairs; other warnings remain logged.
+    pub(crate) fn opened_at_validating_with_repairs(
+        mut doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
         // A design saved without linked bodies: what could not be read is said by its feature.
-        let (opened, warnings) = Self::opened_at_reading(doc, saved, path, validation, super::component_link::LinkedRead::All);
+        super::component_link::resolve_design_links(&mut doc, path);
+        let mut repairs = Vec::new();
+        let warnings = super::component_link::read_left_out_bodies_with_repairs(
+            &mut doc,
+            path,
+            validation,
+            super::component_link::LinkedRead::All,
+            &mut repairs,
+        );
+        let opened = Self::opened_validating(doc, saved, validation).located(path);
         for warning in warnings {
             log::warn!("{}: {warning}", path.unwrap_or("design"));
         }
-        opened
+        (opened, repairs)
     }
 
     /// [`Self::opened_at_validating`] for a caller that chooses which linked design files a
@@ -6221,6 +6246,19 @@ mod tests {
         );
         let on_disk = save_limit_warning(limit + 1, false).unwrap();
         assert!(on_disk.contains("Largest file to open") && on_disk.contains(solidcraft_io::limits::how_to_raise()), "{on_disk}");
+    }
+
+    #[test]
+    fn ink_only_design_does_not_need_a_model_cache() -> Result<()> {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"}))?;
+        s.execute("sketch.brush_3d", &json!({"points": [[0,0,0],[10,0,0]], "diameter": 1}))?;
+        s.execute("sketch.finish", &json!({}))?;
+        let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, false)?;
+        let reader = DesignContainerReader::new(Cursor::new(bytes.as_slice()))?;
+        assert!(!reader.has_model_cache());
+        assert!(missing_save_cache(&s, true, None, Some(&reader)).is_none());
+        Ok(())
     }
 
     /// When the model cache could not be saved due to an exact body round-trip failure or size refusal,
