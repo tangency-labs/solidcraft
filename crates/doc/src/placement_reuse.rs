@@ -128,6 +128,7 @@ pub(super) fn local_geometry(f: &Feature, components: &std::collections::HashMap
                 corner: _,
                 to_body_apart: _,
                 from_level: _,
+                from_curved_level: _,
                 picked_placements: _,
                 one_sided_direction: _,
                 to_ref: _,

@@ -13907,6 +13907,36 @@ fn feature_tools_with_constructor(
                 tapered,
                 two_sided: extent.distance2.is_some(),
             };
+            let curved_from = from_face.filter(|&(bi, fi)| {
+                tst.bodies.get(bi).is_some_and(|target| {
+                    matches!(
+                        kernel::face_surface(&target.body, fi),
+                        Some(
+                            kernel::FaceSurface::Cylinder { .. }
+                                | kernel::FaceSurface::Cone { .. }
+                                | kernel::FaceSurface::Sphere { .. }
+                                | kernel::FaceSurface::Torus { .. }
+                        )
+                    )
+                })
+            });
+            let curved_level_because = if curved_from.is_none() {
+                None
+            } else if extent.from_curved_level {
+                Some("the design was saved before the start followed the curved face")
+            } else if tapered {
+                Some("the extrude is tapered")
+            } else if extent.to.is_some() || extent.to2.is_some() {
+                Some("To Object is set")
+            } else if extent.through_all || extent.through_all2 {
+                Some("Through All is set")
+            } else if extent.distance2.is_some() {
+                Some("a second side is set")
+            } else if extent.direction == crate::Direction::Symmetric {
+                Some("the extrude is symmetric")
+            } else {
+                None
+            };
             let level_because = match (&slanted_from, &kept_slope) {
                 // The second side's own end keeps the start at the face's level too.
                 (Some(_), _) if extent.to2.is_some() => Some("To Object is set"),
@@ -13915,13 +13945,14 @@ fn feature_tools_with_constructor(
                 (None, Some(slope)) => {
                     Some(level_start_reason(slope, n, &ends).unwrap_or("the design was saved before the start followed the slanted face"))
                 }
-                (None, None) => None,
+                (None, None) => curved_level_because,
             };
             if let Some(why) = level_because {
                 append_warning(
                     warning,
                     format!(
-                        "From Object starts on a plane parallel to the sketch, where the slanted face meets the middle of the profiles, not on the face itself, because {why}"
+                        "From Object starts on a plane parallel to the sketch, where the {} face meets the middle of the profiles, not on the face itself, because {why}",
+                        if curved_from.is_some() { "curved" } else { "slanted" }
                     ),
                 );
             }
@@ -14060,22 +14091,11 @@ fn feature_tools_with_constructor(
             };
             // Reuse To Object's exact on-face section test at both translated ends.
             // Subtracting the two sections leaves the swept surface, with no planar cap.
-            if let Some((bi, fi)) = from_face
+            if let Some((bi, fi)) = curved_from.filter(|_| curved_level_because.is_none())
                 && let Some(target) = tst.bodies.get(bi)
-                && !matches!(kernel::face_surface(&target.body, fi), Some(kernel::FaceSurface::Plane { .. }))
             {
                 let face_label = from_name.unwrap_or(&target.name);
                 let refusal = |why: &str| DocError::Invalid(format!("From face {face_label}: {why}"));
-                if tapered
-                    || extent.to.is_some()
-                    || extent.through_all
-                    || extent.through_all2
-                    || extent.to2.is_some()
-                    || extent.distance2.is_some()
-                    || extent.direction == crate::Direction::Symmetric
-                {
-                    return Err(refusal("a curved start currently requires a one-sided Distance without taper"));
-                }
                 let shift = extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                 let distance = if extent.direction == crate::Direction::Negative { -d } else { d };
                 if distance.abs() < 1e-9 {
@@ -20075,7 +20095,7 @@ pub fn keep_one_sided_direction(model: &Model, old: &Feature, new: &mut Feature)
 /// feature: by its face name or, failing that, at its pick point, with the component placements
 /// its pick measures against. An edit that keeps the From face on its plane leaves where a
 /// design saved before From Object followed a slanted face starts (`from_level`). Faces that are
-/// not flat, or not found, don't count.
+/// not supported analytically, or not found, don't count.
 pub fn same_extrude_from_face(doc: &Document, st: &ModelState, a: &Feature, b: &Feature) -> bool {
     let pick = |f: &Feature| match &f.kind {
         FeatureKind::Extrude { extent, .. } => extent.from,
@@ -20084,6 +20104,29 @@ pub fn same_extrude_from_face(doc: &Document, st: &ModelState, a: &Feature, b: &
     let (Some(pa), Some(pb)) = (pick(a), pick(b)) else { return false };
     if pa.dist(pb.0) < 1e-8 {
         return true;
+    }
+    // Different points on the same curved face still keep its saved start. Resolve both
+    // picks in their pinned frames rather than comparing their display geometry.
+    let curved_face = |f: &Feature| -> Option<(usize, usize)> {
+        let FeatureKind::Extrude { extent, .. } = &f.kind else { return None };
+        let p = extent.from?;
+        let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements).ok()?;
+        let name = f.face_names.get(usize::from(extent.to.is_some())).map(String::as_str);
+        let (bi, fi) = object_face(&tst, name, p.0, None)?;
+        let body = tst.bodies.get(bi)?;
+        matches!(
+            kernel::face_surface(&body.body, fi),
+            Some(
+                kernel::FaceSurface::Cylinder { .. }
+                    | kernel::FaceSurface::Cone { .. }
+                    | kernel::FaceSurface::Sphere { .. }
+                    | kernel::FaceSurface::Torus { .. }
+            )
+        )
+        .then_some((bi, fi))
+    };
+    if let (Some(fa), Some(fb)) = (curved_face(a), curved_face(b)) {
+        return fa == fb;
     }
     // Each face's plane, its unit normal, and the tolerance its body is modelled to.
     let plane = |f: &Feature| -> Option<(Vec3, Vec3, f64)> {

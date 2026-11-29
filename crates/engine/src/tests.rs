@@ -6320,11 +6320,43 @@ fn extrude_from_a_cylinder_sweeps_the_surface_at_both_ends() {
     for (axis, expected) in [4.5, 0.0, expected_z].iter().enumerate() {
         assert!((c[axis].as_f64().unwrap() - expected).abs() < 1e-5, "{body}");
     }
-    let err = s
-        .execute("solid.extrude", &json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "taper": 3, "operation": "new"}))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("From face") && err.contains("taper"), "{err}");
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "taper": 3, "operation": "new", "body_name": "Tapered"}),
+    );
+    let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(warning.contains("From Object starts on a plane parallel to the sketch") && warning.contains("tapered"), "{warning}");
+    let (lo, hi, _) = z_span_and_volume(&mut s, "Tapered");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 16.0).abs() < 1e-6, "{lo} {hi}");
+}
+
+/// The legacy level start is z = 18 - 7 = 11 across the rectangle, with
+/// volume 3 * 4 * 5 = 60 and a flat far end at z = 16.
+#[test]
+fn extrude_from_a_cylinder_keeps_its_saved_level_start() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0,0,18], "axis": [1,0,0], "radius": 7, "height": 25, "body_name": "Target"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3,-2], "p1": [6,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4,0,11], "distance": 5, "operation": "new", "body_name": "Probe"}));
+    let feature = s.doc.features.last().unwrap().name.to_string();
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"extent": {"from_curved_level": true}}}));
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 16.0).abs() < 1e-6 && (volume - 60.0).abs() < 1e-5, "{lo} {hi} {volume}");
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"extent": {"distance": "6"}}}));
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 17.0).abs() < 1e-6 && (volume - 72.0).abs() < 1e-5, "{lo} {hi} {volume}");
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": feature, "command": "solid.extrude", "params": {
+            "sketch": "Profile", "from": [5,0,11], "distance": 6, "operation": "new", "body_name": "Probe"
+        }}),
+    );
+    let (lo, hi, volume) = z_span_and_volume(&mut s, "Probe");
+    assert!((lo - 11.0).abs() < 1e-6 && (hi - 17.0).abs() < 1e-6 && (volume - 72.0).abs() < 1e-5, "{lo} {hi} {volume}");
 }
 
 /// A wedge 40 long and 20 deep whose top slopes from z 30 at x 0 to z 10 at x 40: z = 30 - x / 2.

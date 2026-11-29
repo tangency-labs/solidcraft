@@ -611,6 +611,7 @@ mod tests {
                             to2: None,
                             to_offset2: None,
                             from_level: false,
+                            from_curved_level: false,
                             picked_placements: Vec::new(),
                             one_sided_direction: None,
                             to_ref: None,
