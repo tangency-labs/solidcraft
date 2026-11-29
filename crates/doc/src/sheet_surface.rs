@@ -766,10 +766,18 @@ fn meeting(a: &Region2, b: &Region2, (e, m): (Vec2, Vec2), joined: bool, work: &
     let (a, b) = (&near(a, b), &near(b, a));
     let pair = [a.clone(), b.clone()];
     let (whole, outline) = (area(&pair), length(&pair));
-    let union = planar_union(pair.to_vec(), work)?;
+    let union = planar_union(Regions::unknown(pair.to_vec()), work)?.geometry;
     // Rounding: the booleans join corners within `CLOSE`, all round the outlines.
     if whole - area(&union) > 10.0 * CLOSE * outline {
-        let common = planar_boolean(std::slice::from_ref(a), std::slice::from_ref(b), BoolOp::Intersect, work)?;
+        let common = planar_boolean(
+            std::slice::from_ref(a),
+            std::slice::from_ref(b),
+            BoolOp::Intersect,
+            &[RegionOrigins::unknown(a)],
+            &[RegionOrigins::unknown(b)],
+            work,
+        )?
+        .geometry;
         // Across the bend, away from it on `a`'s side.
         let n = e.perp() * if (crate::sheet_surface_cuts::loop_box(&a.outer).center() - m).dot(e.perp()) < 0.0 { -1.0 } else { 1.0 };
         let span = |rs: &[Region2]| {
