@@ -1943,7 +1943,7 @@ fn plugin_execution_is_off_thread_even_with_agent_off_thread_disabled() {
     assert_eq!(h.app.session.plugin_state.packages.get("sample"), Some(&path), "async inspection registers namespaced entries");
     assert_eq!(
         h.app.run("PLUGIN.RUN", json!({"path":path,"approval":inspected["approval"],"entry":"make"})).unwrap_err(),
-        h.app.tr("ui.plugin_standalone")
+        h.app.tr_by_id("ui.plugin_standalone")
     );
     let (release, gate) = std::sync::mpsc::channel();
     h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
@@ -2099,7 +2099,7 @@ fn plugin_commands_in_batches_and_scripts_are_refused_before_an_earlier_edit() {
             );
             let key = if command.eq_ignore_ascii_case("plugin.run") { "ui.plugin_standalone" } else { "ui.plugin_management_standalone" };
             assert_eq!(reply["ok"], false, "{method}: {reply}");
-            assert_eq!(reply["error"], h.app.tr(key), "{method}: {reply}");
+            assert_eq!(reply["error"], h.app.tr_by_id(key), "{method}: {reply}");
             assert_eq!(h.app.session.doc.to_json(), before, "{method}: {command}");
             assert!(h.app.session.undo.is_empty());
             assert_eq!(std::fs::read_to_string(package.join("keep.txt")).unwrap(), "removal must never reach this folder");
@@ -2120,7 +2120,7 @@ fn plugin_preflight_checks_namespaced_calls_after_ten_thousand_steps() {
     steps[0] = json!({"command":"solid.box","params":{"length":2,"width":3,"height":4}});
     steps.push(json!({"command":"sample.make","params":{"approval":inspected["approval"]}}));
     let (reply, _) = h.call_queued("engine.script", json!({"commands":steps}));
-    assert_eq!(reply["error"], h.app.tr("ui.plugin_standalone"), "{reply}");
+    assert_eq!(reply["error"], h.app.tr_by_id("ui.plugin_standalone"), "{reply}");
     assert_eq!(h.app.session.doc.to_json(), before);
     assert!(h.app.session.undo.is_empty());
     let _ = std::fs::remove_dir_all(root);
@@ -2155,7 +2155,7 @@ fn plugin_inspections_reject_another_session_and_older_results() {
         release.send(()).unwrap();
         let reply = reply_to(&mut h, &first);
         assert_eq!(reply["ok"], false, "{reply}");
-        assert_eq!(reply["error"], h.app.tr("ui.plugin_context_changed"));
+        assert_eq!(reply["error"], h.app.tr_by_id("ui.plugin_context_changed"));
         if let Some(newer_root) = newer_root {
             assert_eq!(h.app.session.plugin_state.packages["sample"], newer_root.join("sample").to_string_lossy());
             let _ = std::fs::remove_dir_all(newer_root);
@@ -2996,4 +2996,85 @@ fn drawing_snapshot_scene_and_export_answer_on_a_copy_without_blocking_control()
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(untimed_stats(r["result"].clone()), export_here);
     assert!(h.app.control_answering.is_empty());
+}
+
+#[test]
+fn design_notifications_coalesce_changes_during_a_running_listener() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.now = 0.11;
+    let (send, done) = std::sync::mpsc::channel();
+    let mut reply = None;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, _| {
+        assert_eq!(scratch.plugin_state.listener_open_plugins, Some(Default::default()));
+        reply = Some(scratch.plugin_state);
+        Some(done)
+    });
+    for index in 0..3 {
+        app.now = 0.12 + f64::from(index) * 0.01;
+        app.run("document.metadata.set", json!({"key":"description","value":format!("Change {index}")})).unwrap();
+    }
+    app.now = 0.3;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("an active listener must not spawn another call");
+    });
+    send.send(reply.unwrap()).unwrap();
+    let latest = app.session.design_token();
+    let (send, done) = std::sync::mpsc::channel();
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, token| {
+        assert_eq!(token, Some(latest));
+        send.send(scratch.plugin_state).unwrap();
+        Some(done)
+    });
+    crate::plugin_events::drain(&mut app).unwrap();
+    app.now = 1.0;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("the coalesced follow-up must drain the entire burst");
+    });
+}
+
+#[test]
+fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
+    use solidcraft_engine::plugin::{PanelPackage, ui};
+    fn package(panels: usize) -> PanelPackage {
+        let mut data = std::collections::BTreeMap::new();
+        for index in 0..panels {
+            let mut panel = ui::PanelData::default();
+            panel.set_data(&[ui::Datum { path: "/text".into(), value: ui::UiValue::Text("x".repeat(900 * 1024)) }]).unwrap();
+            // Leave updates pending: those bytes count before the next rendering frame.
+            data.insert(format!("panel{index}"), panel);
+        }
+        PanelPackage {
+            name: "Budget test".into(),
+            approval: "approved".into(),
+            declarations: ui::Declarations::default(),
+            data,
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        }
+    }
+    let mut h = Harness::new();
+    for (id, count) in [("a", 8), ("b", 8), ("c", 1)] {
+        h.app.session.plugin_state.panels.insert(id.into(), package(count));
+        h.app
+            .preferences
+            .plugin_grants
+            .insert(id.into(), solidcraft_engine::plugin::Grants { package_hash: Some("approved".into()), ..Default::default() });
+    }
+    let mut result = h.app.session.plugin_state.clone();
+    result.grants = h.app.preferences.plugin_grants.clone();
+    result.panels.insert("a".into(), package(1));
+    result.panels.insert("c".into(), package(8));
+    let all_open = ["a", "b", "c"].into_iter().map(String::from).collect();
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &all_open).unwrap();
+    assert_eq!(candidate.plugin_state.panels, result.panels, "all-open results are adopted unchanged");
+    let before = h.app.session.plugin_state.panels.clone();
+    let remaining = ["b", "c"].into_iter().map(String::from).collect();
+    assert!(crate::plugin_events::panel_candidate(&h.app, &result, &remaining).is_none(), "keeping A's live data would exceed 16 MiB");
+    assert_eq!(h.app.session.plugin_state.panels, before, "rejected candidates publish nothing");
+    // A worker retried with A closed must keep its eight live panels in its budget.
+    result.panels = before.clone();
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
+    assert_eq!(candidate.plugin_state.panels, before);
 }

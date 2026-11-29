@@ -62,7 +62,7 @@ pub fn start(_app: &SolveApp) -> Option<(Asm, Vec<SelInput>)> {
 /// plane is a plane, a round edge or face its axis, a datum axis an axis (it is drawn as an edge's
 /// middle, and its origin names the `axis`), any other edge (its middle, or a body's corner
 /// between two edges) an edge, and a sketch or construction point a point.
-fn shape(s: &SnapPt) -> RefShape {
+pub(crate) fn shape(s: &SnapPt) -> RefShape {
     match s.kind {
         SnapKind::FaceCenter => RefShape::Plane,
         SnapKind::CircleCenter => RefShape::Round,
@@ -75,17 +75,17 @@ fn shape(s: &SnapPt) -> RefShape {
 /// A rule's name in the user's language.
 pub(crate) fn label(c: Constraint) -> &'static str {
     solidcraft_ui_text::tr(match c {
-        Constraint::Mate => "constrain.rule_mate",
-        Constraint::Flush => "constrain.rule_flush",
-        Constraint::Distance => "constrain.rule_distance",
-        Constraint::Concentric => "constrain.rule_concentric",
-        Constraint::Insert => "constrain.rule_insert",
-        Constraint::Parallel => "constrain.rule_parallel",
-        Constraint::Perpendicular => "constrain.rule_perpendicular",
-        Constraint::Angle => "constrain.rule_angle",
-        Constraint::Tangent => "constrain.rule_tangent",
-        Constraint::PointOnAxis => "constrain.rule_point_on_axis",
-        Constraint::Center => "constrain.rule_center",
+        Constraint::Mate => msg!("constrain.rule_mate"),
+        Constraint::Flush => msg!("constrain.rule_flush"),
+        Constraint::Distance => msg!("constrain.rule_distance"),
+        Constraint::Concentric => msg!("constrain.rule_concentric"),
+        Constraint::Insert => msg!("constrain.rule_insert"),
+        Constraint::Parallel => msg!("constrain.rule_parallel"),
+        Constraint::Perpendicular => msg!("constrain.rule_perpendicular"),
+        Constraint::Angle => msg!("constrain.rule_angle"),
+        Constraint::Tangent => msg!("constrain.rule_tangent"),
+        Constraint::PointOnAxis => msg!("constrain.rule_point_on_axis"),
+        Constraint::Center => msg!("constrain.rule_center"),
     })
 }
 
@@ -181,13 +181,13 @@ fn freedom(doc: &Document, reply: &Value, occ: u64) -> (String, bool) {
     let conflict = reply["conflicts"].as_array().into_iter().flatten().find(|c| c["joint"].as_u64().is_some_and(mine));
     if let Some(c) = conflict {
         let other = c["name"].as_str().unwrap_or_default();
-        return (solidcraft_ui_text::format("constrain.conflicts", &[("part", &part), ("other", other)]), true);
+        return (tr!("constrain.conflicts", part = &part, other = other), true);
     }
     let dof = reply["dof"].as_array().into_iter().flatten().find(|d| d["occurrence"].as_u64() == Some(occ)).and_then(|d| d["dof"].as_u64());
     let text = match dof.unwrap_or(6) {
-        0 => solidcraft_ui_text::format("constrain.fixed", &[("part", &part)]),
-        1 => solidcraft_ui_text::format("constrain.dof_one", &[("part", &part)]),
-        n => solidcraft_ui_text::format("constrain.dof", &[("part", &part), ("count", &n.to_string())]),
+        0 => tr!("constrain.fixed", part = &part),
+        1 => tr!("constrain.dof_one", part = &part),
+        n => tr!("constrain.dof", part = &part, count = &n.to_string()),
     };
     (text, false)
 }
@@ -493,11 +493,11 @@ fn command_and_parts(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> 
 }
 
 fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs: Option<Refs>) -> Result<RuleCommand, String> {
-    let r = refs.ok_or_else(|| solidcraft_ui_text::tr("constrain.pick_hint").to_string())?;
+    let r = refs.ok_or_else(|| tr!("constrain.pick_hint").to_string())?;
     // The rule chosen, or the likeliest the picks fit (as the Type row shows before it is drawn).
     let fit = Constraint::fitting(r.shapes[0], r.shapes[1]);
     let rule = f.rule.filter(|c| fit.contains(c)).or(fit.first().copied());
-    let rule = rule.ok_or_else(|| solidcraft_ui_text::tr("constrain.none_fit").to_string())?;
+    let rule = rule.ok_or_else(|| tr!("constrain.none_fit").to_string())?;
     let mut p = match (editing(f, inputs), r.params) {
         // A changed rule names its type; an unchanged one doesn't, as a new type sets the facing
         // again from the rule (a flipped mate whose gap is edited stays flipped).
@@ -506,7 +506,7 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
             if was == Some(rule) { json!({"constraint": id}) } else { json!({"constraint": id, "type": rule.name()}) }
         }
         (None, Some([a, b])) => json!({"type": rule.name(), "a": a, "b": b}),
-        (None, None) => return Err(solidcraft_ui_text::tr("constrain.pick_hint").to_string()),
+        (None, None) => return Err(tr!("constrain.pick_hint").to_string()),
     };
     if f.flip {
         p["flip"] = json!(true);
@@ -523,7 +523,7 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
 /// The Center mode builds two joint origins. The wall pair and optional part pair share
 /// the same format and validation; a plane or axis on its own uses the ordinary snap.
 fn center_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Result<(RuleCommand, (u64, u64)), String> {
-    let text = |id: &str| solidcraft_ui_text::tr(id).to_string();
+    let text = |id: &str| solidcraft_ui_text::tr_by_id(id).to_string();
     if let Some(id) = editing(f, inputs)
         && let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id)
     {

@@ -106,6 +106,8 @@ pub struct AppState {
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
+    /// Window-owned set of plugins with an open panel or workspace.
+    pub listener_open_plugins: Option<BTreeSet<String>>,
     /// Host fetch service for URL installation; native CLI/MCP use the bounded GitHub client by default.
     pub http: Option<github::Client>,
     /// Set by the host for a workspace enter or exit hook: grouped commands that reach files are
@@ -468,6 +470,8 @@ fn catalog_command(id: &str) -> Option<&'static crate::CommandSpec> {
 }
 
 pub struct Package {
+    /// Limits explicitly present in the manifest, before defaults are applied.
+    pub requested_limits: Option<Value>,
     pub manifest: Manifest,
     pub approval: String,
     pub component: Vec<u8>,
@@ -486,8 +490,9 @@ pub fn read_package(path: &str) -> Result<Package> {
     } else {
         Vec::new()
     };
+    let requested_limits = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value.pointer("/runtime/limits").cloned());
     let approval = resolved_package_hash(&bytes, &component, &manifest);
-    Ok(Package { manifest, approval, component })
+    Ok(Package { requested_limits, manifest, approval, component })
 }
 
 /// Whether `folder` is an installed package in the app's own plugins folder (`{plugins}/<id>`).
@@ -677,7 +682,8 @@ pub fn run_with_ui_event(
     ui_event: Option<&ui::UiEvent>,
 ) -> Result<crate::schema::plugin::RunResult> {
     let name = package.manifest.name.clone();
-    run_package(session, package, entry, params, ui_event, false).map_err(messages::named(&name, None))
+    let requested_limits = package.requested_limits.clone();
+    run_package(session, package, entry, params, ui_event, false).map_err(messages::named_with_limits(&name, None, false, requested_limits))
 }
 
 /// What a workspace hook changed in its own plugin's panels. Nothing else leaves a hook.
@@ -713,6 +719,7 @@ pub fn run_workspace_hook(
     entering: bool,
 ) -> Result<(crate::schema::plugin::RunResult, PanelUpdates)> {
     let name = package.manifest.name.clone();
+    let requested_limits = package.requested_limits.clone();
     let result = (|| {
         let mut scratch = session.scratch();
         scratch.plugin_state.refresh_stored();
@@ -778,7 +785,7 @@ pub fn run_workspace_hook(
         result.view = None;
         Ok((result, updates))
     })();
-    result.map_err(messages::named(&name, None))
+    result.map_err(messages::named_with_limits(&name, None, false, requested_limits))
 }
 
 /// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
@@ -932,7 +939,7 @@ pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
 mod panels;
-pub use panels::{PanelPackage, PanelSnapshot, sync_panels};
+pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1262,9 +1269,15 @@ impl PluginHost for SolidCraftHost {
         panels::set_data(self.transaction.as_mut(), panel, updates)
     }
     fn ui_clear_data(&mut self, panel: &str) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.clear-data from listener".into() });
+        }
         panels::clear_data(self.transaction.as_mut(), panel)
     }
     fn ui_show_panel(&mut self, panel: &str, visible: bool) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.show-panel from listener".into() });
+        }
         panels::show_panel(self.transaction.as_mut(), panel, visible)
     }
     fn granted_command_groups(&self) -> BTreeSet<String> {

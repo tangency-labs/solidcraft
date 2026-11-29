@@ -13,7 +13,8 @@
 //! The offsets take a round step of the view and the Angle a step of 5°, unless Alt or Ctrl is
 //! held, as other dragged values do. A field a handle does not change keeps what is typed in it,
 //! an expression included; a value brought to zero empties its field, which leaves it out of the
-//! command.
+//! command. Round a wall, where offsets a whole turn apart build the same, a drag keeps the offset
+//! on the turn it is on, as far as the one turn either way that the build takes.
 //!
 //! A Target Face that is neither flat nor a cylinder's has no handles: its Emboss is placed by
 //! the fields, as before. Nor has a cylinder's while its sketch touches the wall and the pick is
@@ -135,6 +136,21 @@ impl Picked {
         let round = nearer(angle_of(on - unrolled.origin, unrolled.y) - angle_of(unrolled.normal(), unrolled.y));
         let across = unrolled.to_world(Vec2::new(round * radius, unrolled.to_local(on).y));
         self.plane.intersect_ray(across, unrolled.normal()).map(|at| self.plane.to_local(at))
+    }
+
+    /// `at` moved a whole turn round the wall onto the turn `near` is on: a turn apart, two points
+    /// of the sketch are built at one place. `at` itself off a wall, and where `near` is over a
+    /// turn and a half from it.
+    fn on_the_turn_of(&self, at: Vec2, near: Vec2) -> Vec2 {
+        let Onto::Wall { unrolled, radius, .. } = &self.onto else { return at };
+        // A turn as the sketch has it: that far across the axis, read back as `lift` reads.
+        let length = std::f64::consts::TAU * radius;
+        let Some(turn) = self.plane.intersect_ray(self.plane.origin + unrolled.x * length, unrolled.normal()) else { return at };
+        // How many turns apart the two are built, as `land` reads them.
+        let across = |p: Vec2| unrolled.to_local(self.plane.to_world(p)).x;
+        let turns = ((across(near) - across(at)) / length).round();
+        // The build takes an offset a turn either way of the short way round, and none further.
+        if turns.abs() <= 1.0 { at + self.plane.to_local(turn) * turns } else { at }
     }
 
     /// The point of the model `hit` is at, if the profiles can go there: on the Target Face when
@@ -272,8 +288,9 @@ fn places(app: &SolveApp, d: &Dialog) -> Vec<Place> {
 fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], _: usize) -> bool {
     let Some(p) = picked(app, d) else { return false };
     let Some(to) = hits.iter().find_map(|hit| p.takes(hit)).and_then(|on| p.lift(on)) else { return false };
-    // The offsets count from where the sketch has the middle.
-    let to = to - (p.middle - p.shift);
+    // The offsets count from where the sketch has the middle, and stay on the turn round a wall
+    // they are on: a press leaves an offset typed a turn round as it is.
+    let to = p.on_the_turn_of(to - (p.middle - p.shift), p.shift);
     let Kind::Emboss { offset_x, offset_y, .. } = &mut d.kind else { return false };
     write_length(app, offset_x, to.x);
     write_length(app, offset_y, to.y);
@@ -312,8 +329,12 @@ fn readout(app: &SolveApp, d: &Dialog) -> f64 {
 /// the field.
 fn set(app: &SolveApp, d: &mut Dialog, n: Vec3, raw: f64, free: bool) -> f64 {
     let Some(p) = picked(app, d) else { return raw };
-    // The middle is read back too: past half the way round a wall the sketch has it a turn away.
-    let read_back = |(base, _): (Vec3, Vec3)| Some((p.lift(base)?, p.lift(base + dir_at(n, raw) * NUDGE)?));
+    // The middle is read back too: past half the way round a wall the sketch has it a turn away,
+    // and the point ahead of it on its turn, where the two are either side of the half turn.
+    let read_back = |(base, _): (Vec3, Vec3)| {
+        let from = p.lift(base)?;
+        Some((from, p.on_the_turn_of(p.lift(base + dir_at(n, raw) * NUDGE)?, from)))
+    };
     let Some((from, ahead)) = p.land(p.middle).and_then(read_back) else { return raw };
     let about = p.plane.normal();
     let turn = nearer(angle_of(p.plane.dir_to_world(ahead - from), about) - angle_of(p.plane.dir_to_world(p.x()), about));
