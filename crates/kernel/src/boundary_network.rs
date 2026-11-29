@@ -242,6 +242,10 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::AlongNormal { curve } => invalid(format!("{} runs along its face's normal", label(curve))),
         R::NoOutward { curve } => invalid(format!("the face along {} has no outward direction", label(curve))),
         R::CrossEndAndPartway => invalid("a curve crosses the others at the end of some and partway along others".into()),
+        R::CrossOppositeEnds { curve } => invalid(format!(
+            "{} crosses the other curves at opposite ends (the start of one, the end of another): a single crossing curve must meet them all at the same end or all partway along; add another crossing curve",
+            label(curve)
+        )),
         R::CrossOutOfOrder => invalid("the curves cross out of order".into()),
         R::SamePlace => invalid("two curves cross the others at the same place".into()),
         R::OnEachOther { a, b } => invalid(format!("{} and {} lie on each other", label(a), label(b))),
