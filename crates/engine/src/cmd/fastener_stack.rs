@@ -95,14 +95,12 @@ impl Opts {
     }
 }
 
-/// One bore of a run: the extent along the run's axis, the narrowest diameter, the body (an index
-/// into the world state's bodies).
+/// One bore of a run: the extent along the run's axis and the narrowest diameter.
 #[derive(Clone, Copy, Debug)]
 struct Layer {
     t0: f64,
     t1: f64,
     d: f64,
-    body: usize,
 }
 
 /// A line of holes: a stack of two or more bodies, or one hole in no stack.
@@ -137,7 +135,6 @@ struct Rel {
     t1: f64,
     d: f64,
     far: Vec3,
-    body: usize,
 }
 
 /// What the stack under a seat is made of, from the seat along the shank.
@@ -176,13 +173,13 @@ impl Scene {
         let mut runs = Vec::new();
         for stack in &out.stacks {
             let mut layers: Vec<Layer> =
-                stack.layers.iter().filter_map(|l| Some(Layer { t0: l.t[0], t1: l.t[1], d: l.d, body: solids.get(l.body).copied()? })).collect();
+                stack.layers.iter().filter(|l| solids.get(l.body).is_some()).map(|l| Layer { t0: l.t[0], t1: l.t[1], d: l.d }).collect();
             layers.sort_by(|a, b| a.t0.total_cmp(&b.t0));
             runs.push(Run { axis: stack.axis, start: stack.start, layers });
         }
         for h in &out.lone {
-            if let Some(body) = solids.get(h.body).copied() {
-                runs.push(Run { axis: h.axis, start: h.at, layers: vec![Layer { t0: 0.0, t1: h.depth, d: h.d, body }] });
+            if solids.get(h.body).is_some() {
+                runs.push(Run { axis: h.axis, start: h.at, layers: vec![Layer { t0: 0.0, t1: h.depth, d: h.d }] });
             }
         }
         drop(records);
@@ -210,7 +207,7 @@ impl Scene {
             let placed = if forward { t >= lo - slack && t <= hi - 1e-3 } else { t <= hi + slack && t >= lo + 1e-3 };
             let gap = if forward { (lo - t).max(0.0) } else { (t - hi).max(0.0) };
             let rank = (gap > 1e-3, gap, off);
-            let better = |o: &(bool, f64, f64)| rank.0 < o.0 || (rank.0 == o.0 && (rank.1 < o.1 - 1e-6 || (rank.1 <= o.1 + 1e-6 && rank.2 < o.2)));
+            let better = |o: &(bool, f64, f64)| (!rank.0 && o.0) || (rank.0 == o.0 && (rank.1 < o.1 - 1e-6 || (rank.1 <= o.1 + 1e-6 && rank.2 < o.2)));
             if off <= OFF_AXIS && placed && best.as_ref().is_none_or(|(o, _)| better(o)) {
                 best = Some((rank, Hit { run, forward, t }));
             }
@@ -224,11 +221,11 @@ impl Scene {
         let mut out = Vec::new();
         if hit.forward {
             for l in run.layers.iter().filter(|l| l.t1 > hit.t + 1e-6) {
-                out.push(Rel { t0: (l.t0 - hit.t).max(0.0), t1: l.t1 - hit.t, d: l.d, far: run.start + run.axis * l.t1, body: l.body });
+                out.push(Rel { t0: (l.t0 - hit.t).max(0.0), t1: l.t1 - hit.t, d: l.d, far: run.start + run.axis * l.t1 });
             }
         } else {
             for l in run.layers.iter().rev().filter(|l| l.t0 < hit.t - 1e-6) {
-                out.push(Rel { t0: (hit.t - l.t1).max(0.0), t1: hit.t - l.t0, d: l.d, far: run.start + run.axis * l.t0, body: l.body });
+                out.push(Rel { t0: (hit.t - l.t1).max(0.0), t1: hit.t - l.t0, d: l.d, far: run.start + run.axis * l.t0 });
             }
         }
         out
@@ -366,7 +363,7 @@ pub(crate) fn pick(lengths: &[f64], min: f64, max: Option<f64>, grip: f64) -> Pi
     let fits = |l: f64| max.is_none_or(|m| l <= m + LENGTH_EPS);
     match lengths.iter().copied().find(|l| *l >= min - LENGTH_EPS) {
         Some(l) if fits(l) => Pick::Fits(l),
-        Some(_) => lengths.iter().copied().filter(|l| fits(*l) && *l > grip + LENGTH_EPS).next_back().map_or(Pick::Nothing, Pick::Short),
+        Some(_) => lengths.iter().copied().rfind(|l| fits(*l) && *l > grip + LENGTH_EPS).map_or(Pick::Nothing, Pick::Short),
         None => match lengths.last() {
             Some(l) if fits(*l) => Pick::Long(*l),
             _ => Pick::Nothing,
