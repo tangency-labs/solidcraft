@@ -1229,6 +1229,11 @@ fn two_sided_extrude_to_a_curved_face_with_a_second_distance_too_thin_is_refused
 /// A block with a text parameter `lbl` cut 1 mm into its top by a whole-sketch text, and a post
 /// extruded From the top at (35, 35), away from the text. `lbl` starts as `first`.
 fn labelled_block_with_post(first: &str) -> Session {
+    labelled_block_with_post_at(first, [35.0, 35.0])
+}
+
+/// As [`labelled_block_with_post`], the post's From point on the top at `at`.
+fn labelled_block_with_post_at(first: &str, at: [f64; 2]) -> Session {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "lbl", "unit": "text", "expression": first}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Block"}));
@@ -1239,7 +1244,7 @@ fn labelled_block_with_post(first: &str) -> Session {
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "post"}));
     run(&mut s, "sketch.circle.center", json!({"center": [35, 35], "radius": 2}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "post", "operation": "join", "from": [35, 35, 10], "distance": 3, "name": "post"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "post", "operation": "join", "from": [at[0], at[1], 10.0], "distance": 3, "name": "post"}));
     s
 }
 
@@ -1261,6 +1266,26 @@ fn extrude_from_a_face_a_letters_island_splits_starts_on_the_piece_under_its_poi
         let top = body(&mut s, "Block")["bbox"]["max"][2].as_f64().unwrap();
         assert!((top - 13.0).abs() < 1e-6, "{words}: the post ends at {top}");
     }
+}
+
+/// The post's From point lies on the top beside the text `2`. New words `20` split the top with
+/// the `0`'s island and cut the `0` right where that point lies, so it is on no piece of the top.
+/// Every piece lies on the plane through the point, so the post still starts at the top's level,
+/// as with that point clear of the text.
+#[test]
+fn extrude_from_a_split_face_whose_new_letter_covers_its_point_starts_at_the_same_level() {
+    let mut s = labelled_block_with_post_at("2", [12.0, 18.0]);
+    run(&mut s, "parameters.change", json!({"name": "lbl", "expression": "20"}));
+    for r in &s.model.results {
+        assert!(r.error.is_none(), "{}: {:?}", r.name, r.error);
+    }
+    let changed = body(&mut s, "Block")["volume_mm3"].as_f64().unwrap();
+    let mut clear = labelled_block_with_post("2");
+    run(&mut clear, "parameters.change", json!({"name": "lbl", "expression": "20"}));
+    let built = body(&mut clear, "Block")["volume_mm3"].as_f64().unwrap();
+    assert!((changed - built).abs() < 1e-3, "{changed} with the point under the 0, {built} with it clear of the text");
+    let top = body(&mut s, "Block")["bbox"]["max"][2].as_f64().unwrap();
+    assert!((top - 13.0).abs() < 1e-6, "the post ends at {top}");
 }
 
 /// A 20 × 10 mm rectangle on XY, from the origin, in a sketch named `Base`, and the parameter
@@ -1706,4 +1731,60 @@ fn a_cut_to_a_cylinder_on_both_sides_of_the_profile_ends_on_the_side_picked() {
             assert!((removed - want).abs() < 1e-6, "extend {extend}, pick y {pick_y}: removed {removed}, want {want}");
         }
     }
+}
+
+/// #23612: a cut up to a face it splits, patterned about the axis, with the To pick inside the
+/// seed's own footprint: every copy still ends on that face, so four copies remove four cuts.
+#[test]
+fn a_pattern_of_a_cut_that_splits_its_to_face_ends_each_copy_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}, "name": "rp"}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [[10, 15], [10, 17], [-7, 17], [-7, 13], [-5, 13], [-12, 6], [-14, 6], [-14, 3], [-10, 3], [-10, 5], [0, 15], [10, 15]], "infer": false}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "rp", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "angle": "360 deg", "operation": "new", "name": "b"}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "cs"}));
+    run(
+        &mut s,
+        "sketch.arc.center_point",
+        json!({"center": [0, 0], "start": [-2.257426309670094, -12.802500789158705], "end": [2.2574263096700897, -12.802500789158707]}),
+    );
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [[2.2574263096700897, -12.802500789158707], [1.0418890660015798, -5.908846518073249]], "infer": false}),
+    );
+    run(
+        &mut s,
+        "sketch.arc.center_point",
+        json!({"center": [0, 0], "start": [1.0418890660015798, -5.908846518073249], "end": [-1.041889066001582, -5.908846518073248], "clockwise": true}),
+    );
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [[-1.041889066001582, -5.908846518073248], [-2.257426309670094, -12.802500789158705]], "infer": false}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    let whole = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "cs", "operation": "cut", "name": "cx", "direction": "positive", "to": [0, -10, 8], "extend_to_face": true}),
+    );
+    let one = whole - run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["cx"], "name": "cp", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4, "angle": "360 deg"}),
+    );
+    let all = whole - run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((one - 69.638637155).abs() < 1e-6, "one cut removes {one}");
+    assert!((all - 4.0 * one).abs() < 1e-6, "four copies remove {all}, one cut {one}");
 }

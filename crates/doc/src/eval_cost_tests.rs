@@ -1436,6 +1436,7 @@ fn a_combine_with_a_placed_copys_tool_keeps_its_result_when_other_placements_are
         offset_edges: OffsetEdges::Sharp,
         offset_faces: Vec::new(),
         offset_radius: None,
+        placement: Vec::new(),
     };
     let combine = doc.add_feature(kind, None).unwrap();
     model.evaluate(&doc);
@@ -2673,6 +2674,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2732,6 +2734,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2798,6 +2801,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         depth: Some("8".into()),
         hole: HoleKind::default(),
         points: None,
+        auto_thread_diameter: false,
         thread: modelled.then(|| "M8".into()),
         thread_depth: modelled.then(|| "6".into()),
         hand: crate::thread_forms::ThreadHand::Right,
@@ -2814,6 +2818,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
 /// Rectangular pattern of `feature` only: +X, four instances, 20 mm apart.
 fn pattern_along_x(feature: u64) -> FeatureKind {
     FeatureKind::Pattern {
+        body_name_template: None,
         features: vec![FeatureId(feature)],
         pattern: PatternKind::Rectangular {
             dir1: Dir(Vec3::X),
@@ -3355,6 +3360,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        auto_thread_diameter: false,
         hardware: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -3500,6 +3506,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        auto_thread_diameter: false,
         hardware: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -4472,6 +4479,58 @@ fn a_hole_whose_run_on_column_cannot_be_built_keeps_its_run_on() {
     assert!(near.is_empty());
 }
 
+#[test]
+fn form_face_names_use_the_author_frame_and_only_the_named_support_body() {
+    for placed in [false, true] {
+        let mut doc = Document::new("Form support naming");
+        let author = if placed {
+            let component = doc.add_component(Some("Author"), 0).unwrap();
+            place(&mut doc, component, rigid(Vec3::new(80.0, 20.0, 5.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2));
+            component
+        } else {
+            0
+        };
+        let mut state = ModelState::default();
+        let support = kernel::box_solid(Vec3::new(78.0, 17.0, 0.0), Vec3::new(88.0, 27.0, 2.0)).unwrap();
+        state.bodies.push(ModelBody::new("Support".into(), support, 100));
+        let framed = crate::eval::state_in_frame(&doc, &state, author).unwrap();
+        let body = framed.body("Support").unwrap();
+        let top = (0..body.body.face_count()).find(|&i| body.body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        let (profile, cage) = forms::Profile::seed(body, top, [2, 2], 0).unwrap();
+        let forms::SupportRef::Face { name, .. } = &profile.source else {
+            panic!("face support");
+        };
+        let expected = name.clone();
+        let distractor = ModelBody::new("Flush unrelated".into(), body.body.clone(), 200);
+        drop(framed);
+        doc.body_components.insert("Flush unrelated".into(), author);
+        state.bodies.insert(0, distractor);
+        let kind = FeatureKind::Form {
+            definition: Box::new(forms::Definition {
+                cage,
+                parameters: Default::default(),
+                profile: Some(Box::new(profile)),
+                imported: None,
+                pipe: None,
+                matching: None,
+                placement: Default::default(),
+                symmetry: None,
+                hierarchy: None,
+            }),
+            tolerance: "0.01 mm".into(),
+            operation: Operation::NewBody,
+            targets: vec![],
+        };
+        assert_eq!(face_point_names(&doc, &state, &kind, author).unwrap(), vec![expected]);
+        state.bodies.retain(|body| body.name != "Support");
+        assert_eq!(
+            face_point_names(&doc, &state, &kind, author).unwrap(),
+            vec![String::new()],
+            "a missing support must not fall through to the flush body"
+        );
+    }
+}
+
 /// A cover can shorten the run-on below a nearer piece. The hole still checks whether its
 /// shortened tool reaches the piece before subtracting it.
 #[test]
@@ -4526,6 +4585,7 @@ fn boxes_joined(n: usize, pitch: f64) -> (Model, u64, Counts) {
                 offset_edges: OffsetEdges::Sharp,
                 offset_faces: Vec::new(),
                 offset_radius: None,
+                placement: Vec::new(),
             },
             None,
         )
@@ -4838,6 +4898,79 @@ fn a_save_while_an_import_is_checked_keeps_no_model_and_does_not_wait() {
     assert_eq!(feature["warning"], serde_json::json!(crate::eval::import_warning(&["fails SMLib's check"])));
     assert_eq!(feature["import_report"]["issues"][0]["detail"], "fails SMLib's check", "kept with what the check found");
     assert_eq!(saved.records, model.saved(&doc).unwrap().records, "as a save that waited keeps it");
+}
+
+/// The operations panel's Cancel of an import's check: its run ends stopped, nothing it found
+/// is kept (the import stays as read, and is checked again when it is evaluated), and it is not
+/// shown as a warning or a repair.
+#[test]
+fn a_cancelled_import_check_keeps_nothing_it_found() {
+    let doc = placed_imports(1);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let import = doc.features[0].id;
+    let end = model.running_import_check_for_tests(import);
+    let (id, checks) = model.running_import_checks().next().expect("the check is an operation");
+    assert_eq!(id, import);
+    assert!(checks.progress().is_some(), "the operations panel has its progress");
+    assert!(model.cancel_import_check(import));
+    assert!(checks.cancelling(), "the row says it is stopping");
+    let issue = kernel::ImportIssue {
+        kind: kernel::IssueKind::NeedsRepair,
+        item: Some(1),
+        part: String::new(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "would need repair".into(),
+    };
+    end(vec![issue]);
+    assert!(!model.checking_imports());
+    model.settle_import_checks();
+    let r = model.result(import).expect("the import is still there");
+    assert!(r.import_report.as_ref().is_none_or(|i| i.issues.is_empty()), "nothing it found is kept: {:?}", r.import_report);
+    assert!(r.warning.as_deref().is_none_or(|w| !w.contains("would need repair")), "{:?}", r.warning);
+    assert!(r.stale, "the import is evaluated again, so a replacement check runs");
+    assert!(model.saved_if_checked(&doc).is_none(), "no model until it is checked again");
+}
+
+/// A feature-check batch that ends within a second never shows an operations row, so a short
+/// check after an edit does not flash over the view.
+#[test]
+fn a_short_feature_check_does_not_show_a_row() {
+    let mut doc = Document::new("short feature check");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let end = model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+    assert!(model.checking_features(), "the check runs");
+    assert!(model.running_feature_checks().is_none(), "under a second: no row");
+    assert!(model.cancel_feature_checks(), "the batch can still be cancelled");
+    model.settle_feature_checks(true);
+    assert!(!model.checking_features());
+    drop(end);
+}
+
+/// The operations panel's Cancel of the SMLib checks of the last features' bodies: the batch
+/// stops, its held results are dropped, and the features are marked stale to be checked again,
+/// so no model is kept until then.
+#[test]
+fn a_cancelled_feature_check_marks_the_features_stale_and_keeps_no_model() {
+    let mut doc = Document::new("cancelled feature check");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(!model.checking_features(), "the evaluation waited for its check");
+    let end = model.running_feature_checks_for_tests(std::time::Duration::from_secs(2));
+    let progress = model.running_feature_checks().expect("the check is an operation");
+    assert_eq!((progress.done, progress.total, progress.cancelling), (0, 1, false));
+    assert!(model.cancel_feature_checks());
+    assert!(model.running_feature_checks().expect("still running").cancelling, "the row says it is stopping");
+    model.settle_feature_checks(true);
+    assert!(!model.checking_features());
+    assert!(model.is_stale(), "the feature is checked again");
+    assert!(model.saved_if_checked(&doc).is_none(), "no model until it is checked again");
+    drop(end);
 }
 
 /// #20633: a window is woken once when an import's check of its parts ends, and not at all while
@@ -6009,6 +6142,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
     let pattern_b = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(thread_b)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -6244,6 +6378,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
     let pat_c = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(cut_c)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -6367,6 +6502,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         (sk, id)
     };
     let rect_pattern = |src: u64| FeatureKind::Pattern {
+        body_name_template: None,
         features: vec![FeatureId(src)],
         pattern: PatternKind::Rectangular {
             dir1: Dir(Vec3::Y),
@@ -6945,6 +7081,64 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     place(&mut legacy, cap, rigid(Vec3::new(0.0, 0.0, -50.0), Vec3::ZERO, Vec3::Z, 0.0));
     let legacy_after = placement_digest(&legacy, legacy.feature(anchored_sketch).unwrap(), Some(&legacy_model.state_before(anchored_sketch)));
     assert_ne!(legacy_after, legacy_before, "uncaptured legacy FaceAnchor must stay live across motion");
+}
+
+/// An offset curve in a face (`LinkSource::FaceOffset`) whose source is a foreign sketch pinned in
+/// `Link::sketch_placements` reads that sketch at its captured placement, as a direct or
+/// intersected sketch curve does: moving the sketch's component leaves the offset's placement
+/// digest alone, while the same offset with no pin still follows the moved sketch.
+#[test]
+fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
+    use solidcraft_sketch::{LinkKind, LinkSource, SketchPlacement};
+
+    let mut doc = Document::new("offset of a pinned foreign sketch");
+    let housing = doc.add_component(Some("Housing"), 0).unwrap();
+    let cap = doc.add_component(Some("Cap"), 0).unwrap();
+    let housing_box = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-20.0, -20.0, -20.0)),
+                length: "40".into(),
+                width: "40".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+            },
+            Some("HousingBody"),
+        )
+        .unwrap();
+    doc.feature_mut(housing_box).unwrap().component = housing;
+    let cap_sketch_id = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(6.0, 4.0)), Some("CapSketch")).unwrap();
+    doc.feature_mut(cap_sketch_id).unwrap().component = cap;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let housing_body = state.bodies.iter().find(|b| b.feature == housing_box).unwrap().name.clone();
+    let cap_curve = doc.sketch(cap_sketch_id).unwrap().curves[0].id.clone();
+    let from = LinkSource::SketchCurve { sketch: cap_sketch_id, curve: cap_curve };
+    let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &from).unwrap();
+    let offset = LinkSource::FaceOffset { body: housing_body, at: Vec3::new(1.0, 1.0, 0.0), from: Box::new(from), distance: 2.0, tolerance: None };
+
+    let offset_sketch = |pinned: bool, name: &str, doc: &mut Document| {
+        let mut sk = Sketch::new();
+        let id = sk.add_link(LinkKind::Project, offset.clone(), &resolved.geom).unwrap();
+        if pinned && let Some(link) = sk.links.iter_mut().find(|l| l.id == id) {
+            link.sketch_placements.push(SketchPlacement { sketch: cap_sketch_id, placement: IDENTITY });
+        }
+        let f = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some(name)).unwrap();
+        doc.feature_mut(f).unwrap().component = housing;
+        f
+    };
+    let pinned = offset_sketch(true, "PinnedOffset", &mut doc);
+    let unpinned = offset_sketch(false, "UnpinnedOffset", &mut doc);
+    model.evaluate(&doc);
+
+    let digest = |doc: &Document, id: u64| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)));
+    let (pinned_before, unpinned_before) = (digest(&doc, pinned), digest(&doc, unpinned));
+    place(&mut doc, cap, rigid(Vec3::new(0.0, 0.0, -30.0), Vec3::ZERO, Vec3::Z, 0.0));
+    assert_eq!(digest(&doc, pinned), pinned_before, "moving the pinned sketch's component must not rebuild the offset");
+    assert_ne!(digest(&doc, unpinned), unpinned_before, "an offset of an unpinned foreign sketch must follow its component");
 }
 
 /// Appending features to a growing multi-body timeline must not make `Model::release_left`

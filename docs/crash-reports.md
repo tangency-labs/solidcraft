@@ -33,6 +33,33 @@ copy the report and keep the text to submit later. Opening GitHub requests a cli
 short reports. SolidCraft cannot confirm browser launch, clipboard delivery or submission; the draft
 stays editable for retrying. Copying or opening a report does not modify the design or its undo history.
 
+## Starting again after a crash
+
+When the app dies outright while you work (a crash inside a graphics driver, say), it starts
+again at once into the designs that were open, with a one-line note such as "SolidCraft
+restarted after a graphics driver crash; nothing was lost". Unsaved designs come back from their
+recovery copies, which the desktop app writes after every change: on a worker thread, one write
+at a time and at most every 200 ms, starting a frame after the change. So a copy can lag the
+latest changes by about one write; after a failed write, copies wait 30 seconds before trying
+again. The note says "nothing was lost" only when no copy was behind and the crashed session's
+journal shows no change after its copy; otherwise it says changes may be missing. It also names a
+command that was running and didn't finish.
+
+- On Windows and Linux the normal launch is a small watchdog process that runs the app and
+  waits. A crash (a crash signal, a Windows exception code, a Rust panic's exit code) starts it
+  again. A quit, closing the window, `kill`, Task Manager's End task or a shutdown ends the
+  watchdog too, with the app's exit code; a stop signal sent to the watchdog goes on to the app.
+  A crash while the app is closing starts nothing again. On macOS the app itself starts a helper, so files from
+  Finder still reach it; the helper starts the app again when its crash handler recorded a crash.
+- A second crash within 10 minutes starts again on the software renderer (unless the crash was
+  known to be outside the graphics). A third starts normally instead: the Recover unsaved design?
+  window offers the designs and Crash Reports opens. After that it stops. A restart that crashes
+  before its designs are back hands them on to the next one.
+- `SOLIDCRAFT_WATCHDOG=0` turns this off. A launch with the control channel (`--control` or
+  `SOLIDCRAFT_CONTROL_PORT`) runs without it, so scripts and agents see the crash;
+  `SOLIDCRAFT_WATCHDOG=1` keeps it on there too.
+- The crash still leaves its report, listed in Crash Reports as any other.
+
 ## Where they are
 
 `<data dir>/solidcraft/crashes/`, next to the recovery folder:
