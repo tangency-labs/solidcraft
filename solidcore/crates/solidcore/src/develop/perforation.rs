@@ -32,7 +32,7 @@ use super::layout::loop_box;
 use super::plane::{Box2, Planar};
 use super::seg::SegMeasure;
 use super::{Rigid2, Rigid3, Zone};
-use crate::math::{Vec2, Vec3};
+use crate::math::{det, Vec2, Vec3};
 use crate::prism::profile::{Loop2, Region2};
 
 /// A 3 × 3 tensor, row by row.
@@ -438,10 +438,10 @@ impl Sum {
         middle: Vec3,
     ) -> Option<()> {
         // Across: w = cw + r sin θ, so the chord at w is 2 r cos θ and dw = r cos θ dθ.
-        let angle = |w: f64| ((w - cw) / r).clamp(-1.0, 1.0).asin();
+        let angle = |w: f64| det::asin(((w - cw) / r).clamp(-1.0, 1.0));
         let (th0, th1) = (angle(w0), angle(w1));
         for (theta, weight) in panels(th0, th1) {
-            let (sin, cos) = theta.sin_cos();
+            let (sin, cos) = det::sin_cos(theta);
             let (w, half) = (cw + r * sin, r * cos);
             let dw = weight * r * cos;
             for (xa, wa) in GAUSS_3 {
@@ -471,18 +471,19 @@ impl Sum {
         // thickness. A wall's way round the edge is stretched across by the volume's stretch, and
         // its way through the thickness is not.
         let (s0, s1) = (
-            ((w0 - cw) / r).clamp(-1.0, 1.0).asin(),
-            ((w1 - cw) / r).clamp(-1.0, 1.0).asin(),
+            det::asin(((w0 - cw) / r).clamp(-1.0, 1.0)),
+            det::asin(((w1 - cw) / r).clamp(-1.0, 1.0)),
         );
         for (b0, b1) in [(s0, s1), (PI - s1, PI - s0)] {
             for (beta, weight) in panels(b0, b1) {
-                let (sin, cos) = beta.sin_cos();
+                let (sin, cos) = det::sin_cos(beta);
                 let p = at(ca + r * cos, cw + r * sin);
                 for (xd, wd) in GAUSS_8 {
                     let depth = t / 2.0 * (1.0 + xd);
                     let (_, stretch) = map(p, depth)?;
                     self.walls +=
-                        weight * r * (sin * sin + (stretch * cos).powi(2)).sqrt() * wd * t / 2.0;
+                        weight * r * (sin * sin + det::powi(stretch * cos, 2)).sqrt() * wd * t
+                            / 2.0;
                 }
             }
         }
