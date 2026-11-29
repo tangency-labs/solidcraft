@@ -142,6 +142,9 @@ pub struct Tool {
     /// held parallel and perpendicular with only the bottom one horizontal. Set with the tool's own
     /// Fixed/Can turn switch; a rectangle tool starts at the choice last made.
     pub rotatable: bool,
+    /// The degree Control Point Spline draws at (#12323): the Degree row of the sketch palette's
+    /// Feature Options, 3 (a cubic) unless changed there.
+    pub spline_degree: u8,
     /// True when the constraint/dimension tool was entered from a valid preselection: once that
     /// single operation commits, the tool unselects itself (`app.tool = None`).
     pub preselected: bool,
@@ -211,6 +214,7 @@ impl Tool {
             classic: false,
             arc_modes: false,
             rotatable: crate::sketch_dims::last_rectangle_rotatable(),
+            spline_degree: 3,
             preselected: false,
             finished: false,
             brush: Default::default(),
@@ -1242,15 +1246,16 @@ fn symmetry_args(picks: &[Value], sketch: Option<&solidcraft_engine::sketch::Ske
     solidcraft_engine::sketch_selection::symmetry_args(picks, sketch)
 }
 
-/// An origin axis as a pick of `tool`, or None when the tool does not take it. Symmetry's third
-/// pick may be an axis along the sketch's own x or y (#1075), which the command names `x` / `y`;
-/// either pick of Coincident, Collinear and Tangent (#15461) may be any origin axis: the sketch's
+/// An origin axis as a pick of `tool`, or None when the tool does not take it. Any pick of
+/// Symmetry may be an axis along the sketch's own x or y (#1075), which the command names `x` /
+/// `y`: an axis can only be the line the other two mirror about, whenever it is picked (#24226).
+/// Either pick of Coincident, Collinear and Tangent (#15461) may be any origin axis: the sketch's
 /// own `x` / `y`, otherwise its reference, which the command projects.
 fn axis_pick(app: &SolveApp, tool: &Tool, name: &str) -> Option<String> {
     match tool.cmd {
         // Symmetry takes no axis reference, so the axis isn't taken when a curve or point of the
         // sketch has its `x` / `y` as id: the command would read that entity instead.
-        "sketch.constraint.symmetry" if tool.picks.len() == 2 => own_axis(app, name).map(str::to_string),
+        "sketch.constraint.symmetry" => own_axis(app, name).map(str::to_string),
         cmd if cmd == "sketch.constraint.coincident" || takes_axis_curve(cmd) => axis_operand(app, name).map(|v| match v {
             Value::String(id) => id,
             other => other.to_string(),
@@ -1313,6 +1318,11 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
         app.tool = Some(tool);
         return false;
     };
+    // The same axis twice is one pick, as a second click on it in the view is.
+    if tool.picks.contains(&id) {
+        app.tool = Some(tool);
+        return true;
+    }
     tool.picks.push(id);
     if tool.picks.len() >= n {
         let applied = run_pick(app, &tool);
@@ -1672,7 +1682,11 @@ pub(crate) fn preview_curve(
                 CurveKind::Spline {
                     pts: indices,
                     control: t.cmd != "sketch.spline.fit_point",
-                    degree: if t.cmd == "sketch.spline.control_point_5" { 5 } else { 3 },
+                    degree: match t.cmd {
+                        "sketch.spline.control_point_5" => 5,
+                        "sketch.spline.control_point" => t.spline_degree,
+                        _ => 3,
+                    },
                     periodic,
                     nurbs: None,
                     handles: Vec::new(),

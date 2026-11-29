@@ -850,7 +850,8 @@ impl App {
         self.recovery.lost = None;
         self.solve.device_replaced();
         let inputs = self.recovery.inputs;
-        let setup = gpu_setup(&mut self.solve, rs, inputs.saved_samples, inputs.safe, inputs.cpu_renderer || software);
+        let saved_samples = recovery_msaa(self.solve.services.graphics_path.as_deref(), inputs.safe_mode);
+        let setup = gpu_setup(&mut self.solve, rs, saved_samples, inputs.safe, inputs.cpu_renderer || software);
         self.recovery.setup = Some(setup);
         self.solve.graphics.replaced = self.recovery.losses;
         self.solve.graphics.software = software;
@@ -1642,10 +1643,19 @@ fn scene_sample_choices(depth_bits: u8, stencil_bits: u8, query: impl FnOnce(Opt
 
 /// An explicitly saved anti-aliasing choice, absent until Graphics changes it.
 fn msaa() -> Option<u16> {
-    graphics()
-        .and_then(|v| v.get("msaa").and_then(serde_json::Value::as_u64))
-        .and_then(|m| u16::try_from(m).ok())
-        .filter(|m| [1, 2, 4, 8].contains(m))
+    graphics().as_ref().and_then(msaa_in)
+}
+
+/// The anti-aliasing choice in the contents of `graphics.json`.
+fn msaa_in(graphics: &serde_json::Value) -> Option<u16> {
+    graphics.get("msaa").and_then(serde_json::Value::as_u64).and_then(|m| u16::try_from(m).ok()).filter(|m| [1, 2, 4, 8].contains(m))
+}
+
+/// The anti-aliasing a new device is set up with after a lost one: the choice saved now, which
+/// Graphics may have changed since the start. None in safe mode, as at the start.
+fn recovery_msaa(graphics_path: Option<&str>, safe_mode: bool) -> Option<u16> {
+    let text = std::fs::read_to_string(graphics_path.filter(|_| !safe_mode)?).ok()?;
+    serde_json::from_str(&text).ok().as_ref().and_then(msaa_in)
 }
 
 /// Windows and Linux: no OS title bar; the application bar is the title bar
@@ -1706,12 +1716,32 @@ impl Drop for DriverClient {
     }
 }
 
+/// Ends the process with the CLI's status.
+///
+/// `main` returns the window's [`eframe::Result`], which carries no status of its own, and
+/// `process::exit` skips the flush the runtime does when `main` returns.
+#[cfg(unix)]
+fn cli_exit(code: std::process::ExitCode) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(if code == std::process::ExitCode::SUCCESS { 0 } else { 1 })
+}
+
 fn main() -> eframe::Result {
     // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
     // before anything else: no window, no crash handler, nothing written.
     if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
+    }
+    // One engine binary serves the window and the CLI on macOS, Linux and FreeBSD: each package's
+    // `solidcraft-cli` starts this program with `--cli` (packaging/*/package.*). Windows keeps the
+    // real CLI, which must start on a headless Server Core box. The CLI never enters the watchdog:
+    // it has no window to lose and no design to restore.
+    #[cfg(unix)]
+    if solidcraft_cli::invoked_as_cli() {
+        cli_exit(solidcraft_cli::run());
     }
     // macOS: the helper that starts the app again after a crash; it never shows anything.
     #[cfg(target_os = "macos")]
@@ -2442,7 +2472,7 @@ fn main() -> eframe::Result {
             gpu_job: None,
             recovery: device_recovery::Recovery {
                 software: Some(software_wgpu_options),
-                inputs: device_recovery::Inputs { saved_samples, safe, cpu_renderer },
+                inputs: device_recovery::Inputs { safe, safe_mode, cpu_renderer },
                 on_software: cpu_renderer,
                 ..Default::default()
             },
@@ -3608,6 +3638,27 @@ mod msaa_tests {
             assert_eq!(normal.app.preferences.graphics_adapter, "Selected GPU");
             assert_eq!(normal.app.preferences.display_quality, "fine", "normal startup still restores UI settings");
         }
+    }
+
+    /// A new device after a lost one takes the choice made during the session, not the one the
+    /// app started with.
+    #[test]
+    fn a_recovered_device_takes_the_antialiasing_saved_now() {
+        use serde_json::json;
+        use solidcraft_ui_egui::scenario::Harness;
+
+        let mut h = Harness::new();
+        let path = h.dir.join("graphics.json");
+        std::fs::write(&path, json!({"msaa": 4}).to_string()).unwrap();
+        let file = path.to_string_lossy().into_owned();
+        h.app.services.graphics_path = Some(file.clone());
+        super::restore_graphics_preferences(&mut h.app, Some(&json!({"msaa": 4})));
+        assert_eq!(super::recovery_msaa(Some(&file), false), Some(4));
+
+        assert_eq!(h.call("ui.prefs", json!({"msaa": 1}))["ok"], true);
+        assert_eq!(super::recovery_msaa(Some(&file), false), Some(1));
+        assert_eq!(super::recovery_msaa(Some(&file), true), None, "safe mode ignores the saved choice, as at the start");
+        assert_eq!(super::recovery_msaa(None, false), None);
     }
 
     #[test]

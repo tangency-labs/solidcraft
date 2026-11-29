@@ -743,6 +743,130 @@ fn whole_body_overlap_contradicted_rejects_pocket_seated_disk_and_accepts_embedd
     assert_eq!(super::unchecked_overlap_invalid(&disk_mass, disk, solid_block), None);
 }
 
+fn cube(s: &mut Session, name: &str, size: f64, corner: [f64; 3]) {
+    run(s, "solid.box", json!({"length": size, "width": size, "height": size, "corner": corner, "operation": "new", "body_name": name}));
+}
+
+/// The sorted pairs `{a, b}` of the interferences listed, sorted by name.
+fn hit_pairs(i: &Value) -> Vec<[String; 2]> {
+    let mut v: Vec<[String; 2]> = i["interferences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let mut p = [h["a"].as_str().unwrap_or("").to_string(), h["b"].as_str().unwrap_or("").to_string()];
+            p.sort();
+            p
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn pair_of(a: &str, b: &str) -> [String; 2] {
+    [a.to_string(), b.to_string()]
+}
+
+/// `against` keeps the pairs with one body in `bodies` and the other in `against`, each pair once
+/// and never a body with itself, as `inspect.clearance` does: A and B share 200 mm³, B and C
+/// share 200 mm³, A and C are apart, and Far touches nothing.
+#[test]
+fn against_limits_the_pairs_to_bodies_and_against() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [8.0, 0.0, 0.0]);
+    cube(&mut s, "C", 10.0, [16.0, 0.0, 0.0]);
+    cube(&mut s, "Far", 10.0, [100.0, 0.0, 0.0]);
+    let all = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(hit_pairs(&all), vec![pair_of("A", "B"), pair_of("B", "C")], "{all}");
+    for (p, want) in [
+        (json!({"bodies": ["A"], "against": ["B", "C"]}), vec![pair_of("A", "B")]),
+        (json!({"bodies": ["B"], "against": ["A", "C"]}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+        (json!({"bodies": ["A"], "against": ["C"]}), vec![]),
+        (json!({"bodies": ["A"], "against": "B"}), vec![pair_of("A", "B")]),
+        // Without `bodies`: every body but those in `against`.
+        (json!({"against": ["B"]}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+        (json!({"against": ["A"]}), vec![pair_of("A", "B")]),
+        // A body in both lists pairs with either, and the pair A-B is listed once.
+        (json!({"bodies": ["A", "B"], "against": ["B", "C"]}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+        (json!({"bodies": ["A", "B"], "against": ["A", "B"]}), vec![pair_of("A", "B")]),
+        // An empty `against` pairs nothing; `null` is left out.
+        (json!({"against": []}), vec![]),
+        (json!({"against": null}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+    ] {
+        let r = run(&mut s, "inspect.interference", p.clone());
+        assert_eq!(hit_pairs(&r), want, "{p}: {r}");
+        assert_eq!(r["count"].as_u64(), Some(want.len() as u64), "{p}: {r}");
+    }
+    // `checked` counts the bodies of `bodies` with `against`.
+    let r = run(&mut s, "inspect.interference", json!({"bodies": ["A", "B"], "against": ["C"]}));
+    assert_eq!(r["checked"], 2, "{r}");
+    // Only the pairs between the two lists are candidates: A-B is left out, B-C stays.
+    assert_eq!(r["pairs_candidate"], 1, "{r}");
+    // A name that is no body, in `against`, is refused as in `bodies`.
+    let e = s.execute("inspect.interference", &json!({"against": ["Nope"]})).unwrap_err().to_string();
+    assert!(e.contains("Nope"), "{e}");
+    assert!(s.execute("inspect.interference", &json!({"against": 5})).is_err());
+}
+
+/// Without `against` and `skip_within` (or with them `null`) the reply is what it was: the same
+/// hits in the same order and the same counts.
+#[test]
+fn without_against_and_skip_within_the_reply_is_unchanged() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [8.0, 0.0, 0.0]);
+    cube(&mut s, "C", 10.0, [16.0, 0.0, 0.0]);
+    let plain = run(&mut s, "inspect.interference", json!({}));
+    let nulls = run(&mut s, "inspect.interference", json!({"against": null, "skip_within": null}));
+    for k in [
+        "interferences",
+        "count",
+        "checked",
+        "unchecked",
+        "truncated",
+        "skipped_pairs",
+        "pairs_candidate",
+        "pairs_cleared",
+        "pairs_intersected",
+        "pairs_not_checked",
+        "pairs_excluded",
+        "budget_exceeded",
+    ] {
+        assert_eq!(plain[k], nulls[k], "{k}: {plain} against {nulls}");
+    }
+    assert_eq!(plain["checked"], 3, "{plain}");
+    assert_eq!(plain["pairs_candidate"], 2, "{plain}");
+}
+
+/// `skip_within` leaves out the pairs inside one component (two bodies made to touch, as the
+/// parts of a bought component do) and keeps those between components, as in `inspect.clearance`,
+/// also together with `against`.
+#[test]
+fn skip_within_leaves_out_a_components_own_pairs() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bought"}));
+    cube(&mut s, "Housing", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Insert", 4.0, [8.0, 3.0, 3.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    cube(&mut s, "Plate", 10.0, [-9.5, 0.0, 0.0]);
+    let all = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(hit_pairs(&all), vec![pair_of("Housing", "Insert"), pair_of("Housing", "Plate")], "{all}");
+    for mode in ["component", "occurrence"] {
+        let r = run(&mut s, "inspect.interference", json!({"skip_within": mode}));
+        assert_eq!(hit_pairs(&r), vec![pair_of("Housing", "Plate")], "{mode}: {r}");
+        assert!((f(&r["interferences"][0]["volume_mm3"]) - 50.0).abs() < 1e-6, "{r}");
+        let r = run(&mut s, "inspect.interference", json!({"skip_within": mode, "bodies": ["Housing"], "against": ["Insert", "Plate"]}));
+        assert_eq!(hit_pairs(&r), vec![pair_of("Housing", "Plate")], "{mode}: {r}");
+    }
+    let r = run(&mut s, "inspect.interference", json!({"skip_within": null}));
+    assert_eq!(hit_pairs(&r), hit_pairs(&all), "{r}");
+    for bad in [json!({"skip_within": "body"}), json!({"skip_within": 1})] {
+        assert!(s.execute("inspect.interference", &bad).is_err(), "{bad}");
+    }
+}
+
 /// Whole-body overlap verification also rejects a fabricated 100%-volume overlap when the smaller
 /// body lies inside the larger body's bounding box and partially overlaps it (e.g. a screw whose
 /// shank overlaps a tapped hole while its head sits in an empty counterbore pocket): some interior

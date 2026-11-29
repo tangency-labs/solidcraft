@@ -242,6 +242,10 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::AlongNormal { curve } => invalid(format!("{} runs along its face's normal", label(curve))),
         R::NoOutward { curve } => invalid(format!("the face along {} has no outward direction", label(curve))),
         R::CrossEndAndPartway => invalid("a curve crosses the others at the end of some and partway along others".into()),
+        R::CrossOppositeEnds { curve } => invalid(format!(
+            "{} crosses the other curves at opposite ends (the start of one, the end of another): a single crossing curve must meet them all at the same end or all partway along; add another crossing curve",
+            label(curve)
+        )),
         R::CrossOutOfOrder => invalid("the curves cross out of order".into()),
         R::SamePlace => invalid("two curves cross the others at the same place".into()),
         R::OnEachOther { a, b } => invalid(format!("{} and {} lie on each other", label(a), label(b))),
@@ -274,17 +278,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                     if segs.is_empty() || segs.len() > MAX_CHAIN_CURVES {
                         return Err(KernelError::Invalid(format!("{} has no curves, or too many", c.label)));
                     }
-                    let named = |e: KernelError| match e {
-                        KernelError::Invalid(why) => KernelError::Invalid(format!("{}: {why}", c.label)),
-                        other => other,
-                    };
-                    let mut pieces = Vec::with_capacity(segs.len());
-                    // A segment of no length adds nothing to the chain: it is left out, as the
-                    // chain measured by length always passed over it.
-                    for s in segs.iter().filter(|s| s.length() != 0.0) {
-                        let (curve, _) = crate::freeform::segment(plane, s).map_err(named)?;
-                        pieces.push((curve, crate::freeform::INTERVAL));
-                    }
+                    let pieces: Vec<_> = sketch_pieces(&c.label, plane, segs)?.into_iter().map(|curve| (curve, crate::freeform::INTERVAL)).collect();
                     if pieces.is_empty() {
                         return Err(KernelError::Invalid(format!("{} has no length", c.label)));
                     }
@@ -369,6 +363,18 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
     }
 }
 
+/// The curves of the sketch segments `segs` of the curve `label` on `plane`, each on
+/// [`crate::freeform::INTERVAL`]: the pieces both the network and the proof of the face's sides
+/// take. A segment of no length adds nothing to the chain: it is left out, as the chain measured
+/// by length always passed over it. A segment the curve maker refuses is refused naming `label`.
+fn sketch_pieces(label: &str, plane: &Plane, segs: &[Seg2]) -> Result<Vec<solidcore_record::brep::Curve>> {
+    let named = |e: KernelError| match e {
+        KernelError::Invalid(why) => KernelError::Invalid(format!("{label}: {why}")),
+        other => other,
+    };
+    segs.iter().filter(|s| s.length() != 0.0).map(|s| crate::freeform::segment(plane, s).map(|(curve, _)| curve).map_err(named)).collect()
+}
+
 /// The record curve `c` as a spline on its own parameter over `interval` (a line as a degree-1
 /// spline whose knots span `interval`, its parameter as the line's: `start + t * (end - start)`,
 /// which an edge's interval need not keep inside `[0, 1]`); `None` for a curve with no spline form
@@ -393,12 +399,11 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
     let mut out = Vec::new();
     match &c.source {
         CurveSource::Sketch { plane, segs } => {
-            for s in segs {
-                let (curve, _) = crate::freeform::segment(plane, s)?;
-                let Some(curve) = as_spline(curve, [0.0, 1.0]) else {
+            for curve in sketch_pieces(&c.label, plane, segs)? {
+                let Some(curve) = as_spline(curve, crate::freeform::INTERVAL) else {
                     return Err(unproved(&c.label, "a curve has no spline form"));
                 };
-                out.push((curve, [0.0, 1.0]));
+                out.push((curve, crate::freeform::INTERVAL));
             }
         }
         CurveSource::Points(pts) => {
@@ -1316,10 +1321,10 @@ mod tests {
 
     /// Sketch segments of no length (one between two others, one at the end) in a curve inside
     /// the network are left out of their chain, as the chain measured by length always passed
-    /// over them: the loft is the one without them. (A side's curves are also proved against
-    /// the face, which takes each segment as a curve, as it did before.) A chain of nothing but
-    /// such segments has no length. A segment the curve maker refuses (an arc turning more than
-    /// once) is refused naming its curve.
+    /// over them: the loft is the one without them. A side's curves are proved against the face
+    /// without them too: the square with one is the square without it (#24162). A chain of
+    /// nothing but such segments has no length. A segment the curve maker refuses (an arc
+    /// turning more than once) is refused naming its curve.
     #[test]
     fn sketch_segments_of_no_length_are_left_out() {
         let seg = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
@@ -1330,6 +1335,16 @@ mod tests {
         let plain = vec![seg([0.0, 0.0], [5.0, 0.0]), seg([5.0, 0.0], [10.0, 0.0])];
         let without = boundary_surface(&[near(), sketch("plain", Plane::XY, plain), far()], &[]).unwrap();
         assert_eq!(with.record().faces[0].surface, without.record().faces[0].surface);
+        // A side's curve: the square (0,0)–(10,0)–(10,10)–(0,10) with a line of no length at
+        // the end of its first side is the flat square, as without it (#24162).
+        let square = |first: Vec<Seg2>| {
+            let u = [sketch("u1", Plane::XY, first), sketch("u2", Plane::XY, vec![seg([0.0, 10.0], [10.0, 10.0])])];
+            let v = [sketch("v1", Plane::XY, vec![seg([0.0, 0.0], [0.0, 10.0])]), sketch("v2", Plane::XY, vec![seg([10.0, 0.0], [10.0, 10.0])])];
+            boundary_surface(&u, &v)
+        };
+        let with = square(vec![seg([0.0, 0.0], [10.0, 0.0]), seg([10.0, 0.0], [10.0, 0.0])]).unwrap();
+        let without = square(vec![seg([0.0, 0.0], [10.0, 0.0])]).unwrap();
+        assert_eq!(with.record(), without.record());
         let e = boundary_surface(&[sketch("dot", Plane::XY, vec![seg([1.0, 1.0], [1.0, 1.0])]), far()], &[]).unwrap_err();
         assert_eq!(e.to_string(), KernelError::Invalid("dot has no length".into()).to_string());
         let spin = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 3.0 * std::f64::consts::PI };

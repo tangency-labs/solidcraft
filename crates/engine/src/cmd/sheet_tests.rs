@@ -11890,13 +11890,18 @@ fn a_fold_builds_with_an_outline_vertex_a_hair_beside_the_zone_edge() {
 /// Our .063 rule (T 1.6002, R 0.889, K 0.48) on a 100 × 60 base, a 90° flange 17.5962 high on the
 /// edge y = 0 (a 15.107 leg).
 fn a063_flange(s: &mut Session, position: &str, ends: [f64; 4]) -> Result<Value, String> {
+    a063_flanges(s, json!([[50, 0, 1.6002]]), position, ends)
+}
+
+/// [`a063_flange`] on the base's `edges`, one feature.
+fn a063_flanges(s: &mut Session, edges: Value, position: &str, ends: [f64; 4]) -> Result<Value, String> {
     run(
         s,
         "sheet.manage_rules",
         json!({"name": "A063", "thickness": "1.6002 mm", "k_factor": 0.48, "bend_radius": "0.889 mm", "relief_width": "0.8 mm", "relief_depth": "1 mm", "active": true}),
     );
     base(s, 100.0, 60.0);
-    let mut p = json!({"edges": [[50, 0, 1.6002]], "height": "17.5962 mm", "position": position});
+    let mut p = json!({"edges": edges, "height": "17.5962 mm", "position": position});
     for (key, v) in ["start_setback", "end_setback", "start_extension", "end_extension"].iter().zip(ends) {
         if v != 0.0 {
             p[*key] = json!(format!("{v} mm"));
@@ -11909,7 +11914,7 @@ fn a063_flange(s: &mut Session, position: &str, ends: [f64; 4]) -> Result<Value,
 fn edge_flange_set_backs_and_extensions_match_freecad() {
     // FreeCAD's SMBendWall (gap1, gap2, extend1, extend2 on the same part, run as a separate
     // program): the volume, the least and greatest x and the flat's area.
-    let cases: [(&str, [f64; 4], f64, (f64, f64), f64); 7] = [
+    let cases: [(&str, [f64; 4], f64, (f64, f64), f64); 10] = [
         ("outside", [0.0; 4], 12443.192, (0.0, 100.0), 7770.996),
         ("outside", [0.5, 0.5, 0.0, 0.0], 12414.772, (0.0, 100.0), 7753.286),
         ("outside", [0.0, 0.0, 2.4892, 2.4892], 12563.541, (-2.4892, 102.4892), 7846.205),
@@ -11917,6 +11922,11 @@ fn edge_flange_set_backs_and_extensions_match_freecad() {
         ("outside", [1.0, 0.0, 3.0, 0.0], 12487.295, (-2.0, 100.0), 7798.607),
         ("inside", [2.0, 2.0, 0.0, 0.0], 11938.19, (0.0, 100.0), 7455.61),
         ("inside", [0.0, 0.0, 2.4892, 2.4892], 12165.219, (-2.4892, 102.4892), 7597.285),
+        // Set-backs narrower than the 0.8 relief: the plate beside each is cut back to the
+        // bend's tangent line, nothing of it left against the bend's end.
+        ("inside", [0.2, 0.2, 0.0, 0.0], 12033.503, (0.0, 100.0), 7514.992),
+        ("inside", [0.5, 0.5, 0.0, 0.0], 12016.451, (0.0, 100.0), 7504.366),
+        ("inside", [0.2, 0.2, 0.2, 0.2], 12043.172, (0.0, 100.0), 7521.035),
     ];
     for (position, ends, vol, (x0, x1), area) in cases {
         let what = format!("{position} {ends:?}");
@@ -11951,6 +11961,40 @@ fn an_extension_adds_only_its_strip_of_flat_leg_and_a_set_back_shortens_the_bend
     let saved = serde_json::to_value(gap.doc.features.last().map(|f| f.kind.clone())).unwrap_or_default();
     assert_eq!(saved["end_setback"], "3 mm");
     assert!(saved.get("start_setback").is_none() && saved.get("start_extension").is_none(), "{saved}");
+}
+
+#[test]
+fn a_flange_round_three_edges_takes_its_ends_at_its_free_ends_only() {
+    // A U of walls on the base's edges y = 0, x = 0 and x = 100, inside, the corners at y = 0
+    // mitred. FreeCAD's SMBendWall on the same edges: a 0.5 gap at each end takes 28.420 off,
+    // as on the one edge, the corners left as they are.
+    let (t, leg) = (1.6002, 15.107);
+    let u = || json!([[50, 0, 1.6002], [0, 30, 1.6002], [100, 30, 1.6002]]);
+    let built = |ends: [f64; 4]| {
+        let mut s = Session::default();
+        a063_flanges(&mut s, u(), "inside", ends).unwrap_or_else(|e| panic!("{ends:?}: {e}"));
+        s
+    };
+    let corner = [[0.25, 0.25, 0.8], [0.8, 0.8, 10.0], [0.1, 1.0, 0.8], [1.0, 0.1, 0.8], [99.75, 0.25, 0.8], [99.2, 0.8, 10.0]];
+    let at = |s: &Session| corner.map(|p| contains(s, p));
+    let mut plain = built([0.0; 4]);
+    let (v0, c0) = (volume(&mut plain), at(&plain));
+    let mut gap = built([0.5, 0.5, 0.0, 0.0]);
+    assert!((volume(&mut gap) - (v0 - 28.42)).abs() < 1e-3, "set-back: {} from {v0}", volume(&mut gap));
+    assert_eq!(at(&gap), c0, "the corners stay as they are");
+    // Beside each free end the base is cut back to the bend's tangent line (x 2.4892 in).
+    assert!(!contains(&gap, [1.0, 59.75, 0.8]) && !contains(&gap, [99.0, 59.75, 0.8]) && contains(&gap, [3.0, 59.75, 0.8]));
+    let ext = 2.0 * 0.5 * leg * t;
+    let mut run_on = built([0.0, 0.0, 0.5, 0.5]);
+    assert!(rel(volume(&mut run_on), v0 + ext) < 1e-9, "extension: {} from {v0}", volume(&mut run_on));
+    assert_eq!(at(&run_on), c0, "the corners stay as they are");
+    assert!(contains(&run_on, [0.8, 60.25, 10.0]) && contains(&run_on, [99.2, 60.25, 10.0]));
+    // The same set-back and extension at each end builds, the two adding up.
+    let mut both = built([0.2, 0.2, 0.2, 0.2]);
+    let mut gap = built([0.2, 0.2, 0.0, 0.0]);
+    let less = volume(&mut gap) - v0;
+    let ext = 2.0 * 0.2 * leg * t;
+    assert!((volume(&mut both) - (v0 + less + ext)).abs() < 1e-6, "both: {} from {v0}", volume(&mut both));
 }
 
 #[test]

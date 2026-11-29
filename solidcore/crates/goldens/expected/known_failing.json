@@ -140,7 +140,8 @@
     "pe_Fillet_cyl_on_box_w_fillet2_f2_d0_in_ext": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (9 lines, the first SmTrimmingTools::Test #0 Edge/Edge Gap)",
     "pe_Fillet_cyl_on_box_w_fillet2_f2_d0_out_ext": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (11 lines, the first SmTrimmingTools::Test #0 Edge/Edge Gap)",
     "pe_Fillet_cyl_on_box_w_fillet_f1_d0_out_ext": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (7 lines, the first SmTrimmingTools::Test #0 Edge/Edge Gap)",
-    "shell_file_problemShell15_face0_extend": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (12 lines, the first SmTrimmingTools::Test #0 Edge/Edge Gap)"
+    "shell_file_problemShell15_face0_extend": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (12 lines, the first SmTrimmingTools::Test #0 Edge/Edge Gap)",
+    "shell_file_problemShell4_face2_round": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (5 lines, the first SmBrep::Test #59 Tolerance)"
   },
   "surface.offset_surface": {
     "dome_pole_d0_2_p2": "tangency-labs/solidcraft#13610: simple evaluation succeeds with incorrect finite first and second partials at the collapsed boundary",

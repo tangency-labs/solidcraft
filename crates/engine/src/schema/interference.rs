@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::clearance::{Overlap, ThreadEngagement, Unchecked};
+use super::clearance::{Overlap, SkipWithin, ThreadEngagement, Unchecked};
 use super::config::NameList;
 use super::motion::{PartPlace, PartRef};
 
@@ -26,10 +26,19 @@ const MAX_BUDGET_S: f64 = 86_400.0;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct InterferenceParams {
-    /// The bodies to check, by name. Default (or `null`): every body. A name that is no body is
-    /// refused.
+    /// The bodies to check, by name. Default (or `null`): every body (but those in `against`,
+    /// when it is given). A name that is no body is refused.
     #[serde(default)]
     pub bodies: Option<NameList>,
+    /// Only pairs with one body in `bodies` and the other here, as in `inspect.clearance`. A
+    /// name that is no body is refused. Default (or `null`): every pair of `bodies`.
+    #[serde(default)]
+    pub against: Option<NameList>,
+    /// Pairs not to check: of bodies of one occurrence (`occurrence`), or inside one placed
+    /// component, its subcomponents included (`component`), as in `inspect.clearance`. Default
+    /// (or `null`): every pair.
+    #[serde(default)]
+    pub skip_within: Option<SkipWithin>,
     /// The seconds the exact checks may take, above 0, at most 86400 (a day). Pairs not finished
     /// by then are listed in `unchecked`, and the call returns. Default (or `null`): 240.
     #[serde(default, deserialize_with = "budget_s")]
@@ -119,7 +128,7 @@ pub struct InterferenceResult {
     /// `ignore_thread_engagement`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thread_engagements: Vec<ThreadEngagement>,
-    /// How many solid bodies were checked.
+    /// How many solid bodies were checked (with `against`: those of `bodies`).
     pub checked: usize,
     /// The pairs that couldn't be checked, with the reason (a boolean that failed, or the time
     /// budget ran out), and each mesh body (`b` is then `null`).

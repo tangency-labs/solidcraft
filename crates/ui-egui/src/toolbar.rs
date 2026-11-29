@@ -3086,14 +3086,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // A quick chord can press and release all modifiers in one frame. Dispatch each key
     // with its own modifiers, not the final frame state (an unbound Ctrl+Shift+A is not A).
-    let keys: Vec<_> = ctx.input(|i| {
-        i.events
-            .iter()
-            .filter_map(
-                |e| if let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = e { Some((*key, *repeat, *modifiers)) } else { None },
-            )
-            .collect()
-    });
+    // AltGr+T on Windows is Ctrl+Alt+T, not T (#23867).
+    let keys: Vec<_> =
+        ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).map(|c| (c.key, c.repeat, c.modifiers)).collect());
     // A theme pasted on the Interface page is a theme, not copied components (#8226).
     crate::prefs::take_theme_paste(app, ctx);
     // Home hides the design: only New, Open and Preferences work there.

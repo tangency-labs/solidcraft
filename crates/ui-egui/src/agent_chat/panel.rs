@@ -344,14 +344,22 @@ pub fn toggle_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
 fn toggle_pressed(ctx: &egui::Context, keys: &[String]) -> bool {
     let typing = ctx.egui_wants_keyboard_input();
     ctx.input_mut(|input| {
+        // One per key event, in order: AltGr held on Windows is Ctrl+Alt (#23867).
+        let mut chords = crate::keymap::chord_keys(input).into_iter();
         let mut pressed = false;
         input.events.retain(|event| {
-            if let egui::Event::Key { key, modifiers, pressed: true, repeat, .. } = event {
-                if typing && !modifiers.command && !modifiers.ctrl && !modifiers.alt {
+            if !matches!(event, egui::Event::Key { .. }) {
+                return true;
+            }
+            let Some(chord) = chords.next() else { return true };
+            if chord.pressed {
+                // In a text field AltGr types (AltGr+Q is `@`): judge that by egui's own modifiers.
+                let raw = chord.raw;
+                if typing && !raw.command && !raw.ctrl && !raw.alt {
                     return true;
                 }
-                if keys.contains(&crate::keymap::key_name(*key, *modifiers)) {
-                    pressed |= !repeat;
+                if keys.contains(&crate::keymap::key_name(chord.key, chord.modifiers)) {
+                    pressed |= !chord.repeat;
                     return false;
                 }
             }

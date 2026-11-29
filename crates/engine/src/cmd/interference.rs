@@ -83,21 +83,36 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let budget = std::time::Duration::from_secs_f64(budget_s);
     let want = string_list(cmd, p, "bodies")?;
+    // `against`, as in inspect.clearance: only pairs with one body in `bodies` and the other
+    // here. Absent or `null`: every pair of `bodies`. An empty list pairs nothing.
+    let against = if p.get("against").is_none_or(Value::is_null) { None } else { Some(string_list(cmd, p, "against")?) };
+    let skip = super::clearance::read_skip_within(p, cmd)?;
     let use_envelopes = super::envelopes::use_envelopes(p, cmd)?;
     let ignore_engaged = super::thread_engagement::ignore_requested(p, cmd)?;
     let st = s.world_state()?;
     // A name that is no body is refused, as inspect.clearance refuses it. Dropped, a misspelled
     // body was never checked and the answer read as no interference (#9740).
-    if let Some(n) = want.iter().find(|n| st.body(n).is_none()) {
+    if let Some(n) = want.iter().chain(against.iter().flatten()).find(|n| st.body(n).is_none()) {
         return Err(bad(cmd, super::no_body(n, st.bodies.iter().map(|b| b.name.as_str()))));
     }
     // Component envelopes are left out unless named; with `envelopes`, each stands in for the
     // bodies inside it, a body named inside one meaning it.
     let envelopes = super::envelopes::Envelopes::of(s, &st);
-    let want: Vec<String> = if use_envelopes { want.iter().map(|n| envelopes.standing_in(n).to_string()).collect() } else { want };
-    let taken = |name: &String| if want.is_empty() { envelopes.by_default(name, use_envelopes) } else { want.contains(name) };
+    let stand = |names: Vec<String>| -> Vec<String> {
+        if use_envelopes { names.iter().map(|n| envelopes.standing_in(n).to_string()).collect() } else { names }
+    };
+    let want: Vec<String> = stand(want);
+    let against: Option<Vec<String>> = against.map(stand);
+    let in_against = |name: &String| against.as_ref().is_some_and(|a| a.contains(name));
+    // Without `bodies`, every body but those in `against`; a body named in both is in both.
+    let is_subject = |name: &String| {
+        if want.is_empty() { envelopes.by_default(name, use_envelopes) && !in_against(name) } else { want.contains(name) }
+    };
+    let taken = |name: &String| is_subject(name) || in_against(name);
     let (meshes_left, bodies): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) =
         st.bodies.iter().filter(|b| taken(&b.name)).partition(|b| b.body.is_mesh());
+    // Each body's roles, for `against`.
+    let roles: Vec<(bool, bool)> = bodies.iter().map(|b| (is_subject(&b.name), in_against(&b.name))).collect();
 
     // Prune by bounding boxes first (sort and sweep), so the cost follows the pairs that can
     // touch rather than the square of the body count.
@@ -108,10 +123,23 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         bodies.iter().map(body_box).collect()
     };
-    let (pairs, skipped) = super::joints::overlapping_pairs(&boxes, MAX_INTERFERENCE_PAIRS);
     // Where each body sits (#5963): its occurrence path, for `exclude_pairs` and the reply.
     let paths: HashMap<String, Vec<u64>> = s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
     let path_of = |name: &str| paths.get(name).map_or(&[][..], Vec::as_slice);
+    // `against` and `skip_within` as inspect.clearance applies them: with `against`, a pair has
+    // one body in `bodies` and the other in `against` (a body in both pairs with either); each
+    // unordered pair is listed once, never a body with itself. `skip_within` drops the pairs
+    // inside one occurrence or one placed component. Neither given: every pair stays.
+    let in_scope = |&(i, j): &(usize, usize)| {
+        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { return true };
+        let paired = against.is_none() || {
+            let (ri, rj) = (roles.get(i).copied().unwrap_or_default(), roles.get(j).copied().unwrap_or_default());
+            (ri.0 && rj.1) || (rj.0 && ri.1)
+        };
+        paired && super::clearance::skip_keeps_pair(skip, path_of(&a.name), path_of(&b.name))
+    };
+    // The cap counts only the pairs in scope.
+    let (pairs, skipped) = super::joints::overlapping_pairs_where(&boxes, MAX_INTERFERENCE_PAIRS, |i, j| in_scope(&(i, j)));
     let excluded = excluded_pairs(s, p, &st, cmd)?;
     // With `envelopes`, a body named in a pair means the envelope standing in for it.
     let matches = |side: &Side, name: &str| match side {
@@ -243,7 +271,8 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         count: hits.len(),
         thread_engagements,
         interferences: hits,
-        checked: bodies.len(),
+        // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
+        checked: if against.is_some() { roles.iter().filter(|r| r.0).count() } else { bodies.len() },
         unchecked,
         truncated: skipped > 0,
         skipped_pairs: skipped,
