@@ -301,8 +301,12 @@ fn the_acceptance_bulkhead_pairs_its_drafted_walls_and_reports_its_lofts() {
             .map(|n| n.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
             .unwrap_or_default()
     };
-    assert_eq!(review.iter().filter(|p| notes(p).iter().any(|n| n.starts_with("competes"))).count(), 2, "{review:?}");
-    assert_eq!(review.iter().filter(|p| notes(p).iter().any(|n| n.starts_with("unchecked"))).count(), 1, "{review:?}");
+    // Three distinct decisions: two pairs that compete (and are not unchecked), and a third,
+    // unchecked, that competes with nothing.
+    let has = |p: &Value, start: &str| notes(p).iter().any(|n| n.starts_with(start));
+    let competing = review.iter().filter(|p| has(p, "competes") && !has(p, "unchecked")).count();
+    let unchecked = review.iter().filter(|p| has(p, "unchecked") && !has(p, "competes")).count();
+    assert!(competing == 2 && unchecked == 1, "{review:?}");
     // The lofted faces are reported, nothing is left out unaccounted, and no candidate failed.
     let leftovers = a.get("leftovers").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
     let reason = |r: &str| leftovers.iter().filter(|l| l.get("reason").and_then(Value::as_str) == Some(r)).count();

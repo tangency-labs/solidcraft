@@ -431,8 +431,15 @@ impl Query {
                 continue;
             };
             for s in met {
+                if !(s > accept && s <= reach) {
+                    continue;
+                }
                 let q = o + d * s;
-                if s > accept && s <= reach && self.face_contains(f, q, accept) {
+                // A face whose parameters cannot be read cannot say whether the meeting is on
+                // it: untested, not passed over.
+                if matches!(self.surfaces.get(f), Some(None)) {
+                    untested = untested.or(Some(f));
+                } else if self.face_contains(f, q, accept) {
                     out.push((s, f, q));
                 }
             }
@@ -1063,7 +1070,9 @@ fn ray_surface(surface: &Surface, o: Vec3, d: Vec3) -> Option<Vec<f64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{enclosing_box, ray_crossings, ray_reaches_box, ray_surface, Hom};
+    use super::{
+        enclosing_box, ray_crossings, ray_reaches_box, ray_surface, Face, Hom, Query, Record,
+    };
     use crate::eval::{Frame, Surface};
     use crate::math::{Vec2, Vec3};
 
@@ -1257,5 +1266,37 @@ mod tests {
             enclosing_box(&torus),
             Some((Vec3::new(-5., -4., -3.), Vec3::new(7., 8., 9.)))
         );
+    }
+
+    #[test]
+    fn a_face_the_ray_meets_but_cannot_evaluate_is_untested_not_passed_over() {
+        // One face on the plane z = 1 with no parameters the kernel can read: the ray up from
+        // the origin meets its surface 1 out but cannot say whether the point is on the face.
+        let plane = Surface::Plane {
+            origin: [0., 0., 1.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: None,
+                surface: Some(plane),
+                domain: [[-1., 1.], [-1., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(
+            q.ray_known(Vec3::ZERO, Vec3::Z, 1e-9, 5.0),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(q.ray(Vec3::ZERO, Vec3::Z, 1e-9, 5.0), Err(0));
+        // Short of it, or away from it, nothing is in doubt.
+        assert_eq!(
+            q.ray_known(Vec3::ZERO, Vec3::Z, 1e-9, 0.5),
+            (Vec::new(), None)
+        );
+        assert_eq!(q.ray(Vec3::ZERO, -Vec3::Z, 1e-9, 5.0), Ok(Vec::new()));
     }
 }

@@ -39,6 +39,16 @@ pub const MAX_FACES: usize = 20_000;
 /// flat wall.
 pub const MAX_DRAFT_DEGREES: f64 = 10.0;
 
+/// How far past [`MAX_DRAFT_DEGREES`] a draft read from two faces' normals may come out and still
+/// be at it (degrees): the rounding of the kernel's angle (an arctangent of two normals' products,
+/// in degrees), far below any draft a part is drawn with, so a wall drawn at 10 degrees pairs.
+const DRAFT_ROUNDING_DEGREES: f64 = 1e-9;
+
+/// Whether faces `degrees` apart lean further than a drafted wall's faces may.
+fn past_largest_draft(degrees: f64) -> bool {
+    degrees > MAX_DRAFT_DEGREES + DRAFT_ROUNDING_DEGREES
+}
+
 /// Past this draft (degrees) two planar faces are not looked at as a wall at all, not even to
 /// report them steep: they are a chamfer, a slope or a corner, not a wall's two sides.
 const STEEP_LOOK_DEGREES: f64 = 45.0;
@@ -323,10 +333,12 @@ fn inside_point(body: &Body, q: &Query, f: usize, flat: Option<&Flat>, axis: Opt
 /// Face `f`'s loops read in `frame` as closed polygons through its edges' exact points (a
 /// straight edge gives its two ends; a curved one the kernel's points at `sag`, a sample, not a
 /// bound: an S-bend in a spline edge can stand off its chords by more), in each loop's order:
-/// the largest loop the outline, the others its holes. A loop whose points at `sag` are fewer
-/// than three (a lens-shaped hole of two shallow arcs, each read as its two ends) is read again
-/// at a quarter of the sag, and again, until it has three. `None` when an edge cannot be read or
-/// a loop still has fewer than three points: never a loop left out.
+/// the largest loop the outline, the others its holes. A loop whose points at `sag` enclose no
+/// area (fewer than three: a lens-shaped hole of two shallow arcs, each read as its two ends; or
+/// three in a line: a shallow arc's start and the two halves of a straight chord across it) is
+/// read again at a quarter of the sag, and again, until its polygon encloses some (more than a
+/// millionth of `sag` squared). `None` when an edge cannot be read or a loop still encloses
+/// none: never a loop left out, nor one kept with no area.
 fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region2> {
     let face = q.record().faces.get(f)?;
     let read_loop = |edges: &[solidcore_record::brep::OrientedEdge], sag: f64| -> Option<Vec<Vec2>> {
@@ -351,7 +363,7 @@ fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<Region
         let points = std::iter::successors(Some(sag), |s| Some(s * 0.25))
             .take(12)
             .map(|s| read_loop(edges, s))
-            .find(|p| p.as_ref().is_none_or(|p| p.len() >= 3))??;
+            .find(|p| p.as_ref().is_none_or(|p| p.len() >= 3 && Loop2::polygon(p).signed_area().abs() > sag * sag * 1e-6))??;
         loops.push(Loop2::polygon(&points));
     }
     loops.sort_by(|x, y| y.signed_area().abs().total_cmp(&x.signed_area().abs()));
@@ -722,7 +734,8 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
                         Ok(Drafted::Pair(p)) => pairs.push(*p),
                         // Too thick and past the largest draft: said as too thick, but no
                         // thickness limit could take it.
-                        Ok(Drafted::Missed(gap)) => missed(f, g, gap, None, d.draft_degrees <= MAX_DRAFT_DEGREES),
+                        Ok(Drafted::Missed(gap)) => missed(f, g, gap, None, !past_largest_draft(d.draft_degrees)),
+                        Ok(Drafted::Apart(gap)) => missed(f, g, gap, None, false),
                         Ok(Drafted::Steep { draft, gap }) => missed(f, g, gap, Some(draft), false),
                         Ok(Drafted::NoWall) => {}
                         Err(e) => {
@@ -1087,7 +1100,9 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
         // within the angular tolerance stand off by more than `gap` far along the wall.
         let here = facing_planes(&OutwardPlane { point: on_a, outward: array(a.out) }, &outward(b)).ok().flatten().map_or(gap, |f| f.thickness);
         // A face found before one the kernel could not test is still a blocker.
-        let (hits, untested) = ray_answered(q, vec3(on_a), -a.out, tol.max(1e-6), here);
+        // From `tol` out (or 1e-6, the face test's own reach, when that is nearer): every face
+        // the filter below takes is asked for.
+        let (hits, untested) = ray_answered(q, vec3(on_a), -a.out, tol.min(1e-6), here);
         match hits.iter().find(|(s, f, _)| *s > tol && *s < here - tol && *f != faces[0] && *f != faces[1]) {
             Some((s, f, _)) => Ok(Some((*s, *f))),
             None => untested.map_or(Ok(None), Err),
@@ -1189,9 +1204,12 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
 enum Drafted {
     /// A drafted wall.
     Pair(Box<Pair>),
-    /// They overlap across material, but the wall's thinnest or thickest lies past the limits, or
-    /// they share no area: as a flat wall's miss, at that thickness (mm).
+    /// They overlap across material, but the wall's thinnest or thickest lies past the limits: as a
+    /// flat wall's miss, at that thickness (mm).
     Missed(f64),
+    /// They face each other across material but share no area (mm: the gap where they come
+    /// closest): said as a miss at that gap, but no thickness limit could make them a wall.
+    Apart(f64),
     /// A wall within the limits, but its faces lean further apart than [`MAX_DRAFT_DEGREES`].
     Steep { draft: f64, gap: f64 },
     /// No wall: air between them, or the two cross where they overlap.
@@ -1279,7 +1297,8 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         for way in [vec3(d.bisector.outward), -vec3(d.bisector.outward)] {
             // Only as far as the faces, half the wall either way; a face found before one the
             // kernel could not test is still the answer.
-            let (hits, refused) = ray_answered(q, vec3(on), way, tol.max(1e-6), half);
+            // From `tol` out (or 1e-6 when that is nearer), as the filter below asks.
+            let (hits, refused) = ray_answered(q, vec3(on), way, tol.min(1e-6), half);
             if let Some((s, f, _)) = hits.iter().find(|(s, f, _)| *s > tol && *s < half - tol && !faces.contains(f)) {
                 return Ok(Ok(Some((*s, *f))));
             }
@@ -1292,7 +1311,7 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     if outline.iter().map(Region2::area).sum::<f64>() <= tol * tol {
         // Sharing nothing: a gap without overlap when material lies between them, measured; air
         // between (no thickness anywhere) is no wall at all.
-        return Ok(if least > tol { Drafted::Missed(least) } else { Drafted::NoWall });
+        return Ok(if least > tol { Drafted::Apart(least) } else { Drafted::NoWall });
     }
     // The wall's thickness at every corner of what the two share (an arc's points too): linear
     // across the bisector, so its least and greatest are there.
@@ -1320,7 +1339,7 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     if thickest > opts.max_thickness + tol {
         return Ok(Drafted::Missed(thickest));
     }
-    if d.draft_degrees > MAX_DRAFT_DEGREES {
+    if past_largest_draft(d.draft_degrees) {
         // One wall only when nothing stands between the two faces: two plates apart, one tilted,
         // have their own faces in between, and air.
         // When a face could not be tested, whether the two bound one wall is not known: the
@@ -1381,7 +1400,7 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     let shared = if through.is_empty() { outline } else { boolean(&outline, &through, BoolOp::Cut)? };
     let overlap_area: f64 = shared.iter().map(Region2::area).sum();
     if overlap_area <= tol * tol {
-        return Ok(Drafted::Missed(thinnest));
+        return Ok(Drafted::Apart(thinnest));
     }
     // Linear across the sheet: its mean is its value at the sheet's centroid, each piece's
     // weighed by its area.
@@ -3515,6 +3534,47 @@ mod tests {
         let drafted = face_at(&body, [-200.0, y(-200.0), 20.0]).unwrap();
         let reason = a.leftovers.iter().find(|l| l.face == drafted).map(|l| l.reason.clone());
         assert!(matches!(reason, Some(Reason::NoOverlap { gap }) if (gap - 2.0).abs() < 0.1), "{reason:?}: {a:?}");
+    }
+
+    #[test]
+    fn drafted_faces_that_share_nothing_do_not_hold_the_suggested_limit_down() {
+        // The Z-shaped part as above, its drafted face 5.5 from the bottom where they come
+        // closest, beside a 4 mm plate, analysed up to 5. The two faces are said as a miss at
+        // 5.5 (past the limit), but no limit could make them a wall: the suggested limit is the
+        // plate's, 4 x 1.5 = 6, not halfway to 5.5 (4.75).
+        let t = 3.0_f64.to_radians().tan();
+        let y = |x: f64| 5.5 + x * t;
+        let pts = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(400.0, 0.0),
+            Vec2::new(400.0, 30.0),
+            Vec2::new(-1.0, 30.0),
+            Vec2::new(-1.0, y(-1.0)),
+            Vec2::new(-390.0, y(-390.0)),
+            Vec2::new(-390.0, -30.0),
+            Vec2::new(0.0, -30.0),
+        ];
+        let part = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
+        let body = union(&part, &cuboid([500.0, 0.0, 0.0], [540.0, 4.0, 40.0]));
+        let a = analyze(&body, &opts(5.0)).unwrap();
+        let drafted = face_at(&body, [-200.0, y(-200.0), 20.0]).unwrap();
+        let reason = a.leftovers.iter().find(|l| l.face == drafted).map(|l| l.reason.clone());
+        assert!(matches!(reason, Some(Reason::OutOfRange { gap }) if (gap - 5.5).abs() < 0.1), "{reason:?}");
+        assert!(a.beyond.is_some_and(|b| b > 6.0), "{:?}", a.beyond);
+        let c = thickness_clusters(&a);
+        assert!(c.len() == 1 && (c[0].suggested_limit - 6.0).abs() < 1e-9, "{c:?}");
+    }
+
+    #[test]
+    fn a_wall_drafted_exactly_the_largest_draft_pairs() {
+        // 10 degrees, 20 long: 2 to 5.5 thick. Read from the two faces' normals the draft may
+        // come out a few units in the last place past 10; it still pairs.
+        let a = analyze(&wedge(20.0, 10.0), &opts(10.0)).unwrap();
+        assert_eq!(a.pairs.len(), 1, "{a:?}");
+        assert!((a.pairs[0].draft - 10.0).abs() < 1e-9, "{:?}", a.pairs[0]);
+        // A hundredth of a degree past it does not.
+        let a = analyze(&wedge(20.0, 10.01), &opts(10.0)).unwrap();
+        assert!(a.pairs.is_empty() && a.leftovers.iter().any(|l| matches!(l.reason, Reason::Steep { .. })), "{a:?}");
     }
 
     #[test]
