@@ -727,6 +727,43 @@ pub(crate) fn numbered_rebuilt(body: Body, feature: u64) -> Traced {
     Traced { lineage: Some(Lineage::of(&body, Operand::Rebuilt { roles, feature })), body, recipe: None }
 }
 
+/// [`numbered_rebuilt`] with face `k` named `face:<numbers[k]>` ([`section_numbers`]).
+pub(crate) fn numbered_rebuilt_as(body: Body, feature: u64, numbers: &[usize]) -> Traced {
+    let roles = numbers.iter().map(|k| vec![format!("face:{k}")]).collect();
+    Traced { lineage: Some(Lineage::of(&body, Operand::Rebuilt { roles, feature })), body, recipe: None }
+}
+
+/// For each face of `body`, an extrusion of one region of `segments` segments (outer loop, then
+/// holes), its number by what it was built from: the side swept from segment `s` is `s`, the
+/// start cap `segments` and the end cap `segments + 1` (#23812). The kernel's own face order can
+/// change with the extrusion's length, so a face numbered by it can take another face's number
+/// when the body is built again; this numbering doesn't. `None` unless the body's history gives
+/// each face exactly one origin and no two faces the same one.
+pub(crate) fn section_numbers(body: &Body, segments: usize) -> Option<Vec<usize>> {
+    let history = body.history()?;
+    if history.operands != 0 || history.faces.len() != body.face_count() {
+        return None;
+    }
+    let mut taken = vec![false; segments + 2];
+    history
+        .faces
+        .iter()
+        .map(|face| {
+            let k = match face.origins.as_slice() {
+                [FaceOrigin::Profile { segment }] if *segment < segments => *segment,
+                [FaceOrigin::Cap { end }] => segments + usize::from(*end),
+                _ => return None,
+            };
+            let slot = taken.get_mut(k)?;
+            if *slot {
+                return None;
+            }
+            *slot = true;
+            Some(k)
+        })
+        .collect()
+}
+
 /// The role of an extrude's cap at `height` along the sketch normal: on the sketch plane, above
 /// it or below it.
 pub(crate) fn extrude_cap_role(height: f64) -> String {

@@ -129,7 +129,7 @@ pub(super) fn section(
 
 /// Build a member: its section run along its line, each end square at the line's end or cut in
 /// its plane (`ends`, normals out of the member).
-fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
+fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, bool)) -> Result<Traced> {
     // The extrusion range, and which ends are then cut at a slant (the kernel's: the ends must
     // leave the whole section between them).
     let data::Extent { from, to, cut: [s_cut, e_cut] } = solidcraft_kernel::member_extent(&m.member, ends).map_err(|why| refused(&m.id, why))?;
@@ -145,7 +145,17 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], feature: u64) -> Result<Traced> {
             h.faces.iter().position(|face| face.origins.iter().any(|o| matches!(o, kernel::history::FaceOrigin::Cap { end } if *end == high)))
         })
     });
-    let mut body = crate::lineage::numbered_rebuilt(body, feature);
+    // Each face numbered by what it was built from, as Frame Member numbers it (#23812), where
+    // the history says so; else, and for a member of an older design
+    // (`Feature::kernel_face_order`), by the kernel's order.
+    let segments = std::iter::once(&m.region.outer).chain(&m.region.holes).map(|l| l.segs.len()).sum();
+    let numbers = if kernel_order { None } else { crate::lineage::section_numbers(&body, segments) };
+    let number = |k: usize| numbers.as_ref().and_then(|n| n.get(k).copied()).unwrap_or(k);
+    let caps = caps.map(|cap| cap.map(number));
+    let mut body = match &numbers {
+        Some(n) => crate::lineage::numbered_rebuilt_as(body, feature, n),
+        None => crate::lineage::numbered_rebuilt(body, feature),
+    };
     for ((end, cut), cap) in ends.iter().zip([s_cut, e_cut]).zip(caps) {
         if let (Some(pl), true) = (end, cut) {
             // Keep the side the normal points away from. The half-space tool's end cap is
@@ -268,7 +278,8 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 *e = Some(Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid("the cut plane is degenerate".into()))?);
             }
         }
-        let body = build(laid, &ends, rec.feature)?;
+        let kernel_order = doc.feature(rec.feature).is_some_and(|f| f.kernel_face_order);
+        let body = build(laid, &ends, (rec.feature, kernel_order))?;
         let i = st.bodies.iter().position(|b| b.name == rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
         let Some(mb) = st.bodies.get(i) else { return Err(DocError::Unknown(format!("body `{}`", rec.body))) };
         let made = record(rec.feature, &rec.line, &rec.body, ends, &body.body);

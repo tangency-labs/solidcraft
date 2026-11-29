@@ -982,6 +982,40 @@ fn mitred_members_keep_their_names() {
     assert_eq!(names, ["Rect Tube 40x40x3", "Rect Tube 40x40x3 (2)", "Rect Tube 40x40x3 (3)", "Rect Tube 40x40x3 (4)"]);
 }
 
+/// #23812: a tube face keeps its name when the frame's rectangle is resized. The rectangle is the
+/// issue's, 977.9 × 469.9 and then 1000 × 490, with mitred corners. The kernel numbers a rounded
+/// tube's faces in an order that changes with the tube's length, so each tube once took new face
+/// names at the new size, and an extrude stopping at a tube face lost its face.
+#[test]
+fn tube_faces_keep_their_names_when_the_frame_is_resized() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "977.9 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "469.9 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], ["W", 0], ["W", "H"], [0, "H"]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": tube(), "corner": "mitre", "fit_ends": true}));
+    // The middle of each side of each tube: the four lines' midpoints, 20 out across the line in the
+    // sketch plane and 20 up and down.
+    let sides = |w: f64, h: f64| -> Vec<solidcore_record::Vec3> {
+        let p = solidcore_record::Vec3::new;
+        let mids = [
+            (p(w / 2.0, 0.0, 0.0), p(0.0, 1.0, 0.0)),
+            (p(w, h / 2.0, 0.0), p(1.0, 0.0, 0.0)),
+            (p(w / 2.0, h, 0.0), p(0.0, 1.0, 0.0)),
+            (p(0.0, h / 2.0, 0.0), p(1.0, 0.0, 0.0)),
+        ];
+        let up = p(0.0, 0.0, 1.0);
+        mids.iter().flat_map(|&(m, across)| [m + across * 20.0, m - across * 20.0, m + up * 20.0, m - up * 20.0]).collect()
+    };
+    let before = solidcraft_doc::naming::face_names_at(&s.model.state(), &sides(977.9, 469.9));
+    assert!(before.iter().all(|n| n.contains("face:")), "{before:?}");
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "1000 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "490 mm"}));
+    let after = solidcraft_doc::naming::face_names_at(&s.model.state(), &sides(1000.0, 490.0));
+    assert_eq!(after, before);
+}
+
 /// The rectangle frame's bottom (600) and left (400) members, by their boxes.
 fn bottom_and_left(s: &mut Session) -> (Measured, Measured) {
     let bs = bodies(s);
@@ -3323,6 +3357,18 @@ fn auto_overrides_at_three_ends() {
     assert!(near3(bs["c"].0, c.0) && near3(bs["c"].1, c.1), "{bs:?}");
 }
 
+/// `s`'s design as a design saved before #23812 opens: each frame member keeps the kernel's face numbering
+/// (`kernel_face_order`), as the format step marks it.
+fn as_older_design(s: &Session) -> Session {
+    let mut doc = solidcraft_doc::Document::clone(&s.doc);
+    for f in &mut doc.features {
+        if matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. }) {
+            f.kernel_face_order = true;
+        }
+    }
+    Session::new(doc)
+}
+
 /// Each body's volume and box, and its sorted face names, by body name.
 type Built = (std::collections::BTreeMap<String, (f64, [f64; 3], [f64; 3])>, std::collections::BTreeMap<String, Vec<String>>);
 
@@ -3378,6 +3424,17 @@ fn a_non_auto_frame_is_unchanged() {
 /// A × its line: A·600 = 252493.80, A·400 = 168329.20.
 fn assert_stage_one_mitre_rectangle(s: &mut Session) {
     let (got, faces) = built(s);
+    // A frame member made now names each tube side by the section segment it was swept from (#23812): the tube's
+    // 16 sides, then its caps, 16 and 17, which the mitres cut away.
+    let mut now: Vec<String> = ["corner_end", "corner_start"].iter().map(|n| format!("F2:{n}")).collect();
+    now.extend((0..16).map(|k| format!("F2:face:{k}")));
+    now.sort();
+    for name in faces.keys() {
+        assert_eq!(faces[name], now, "{name}");
+    }
+    // Recorded before #23812, the names of a design saved then: the kernel's face order.
+    let (got_older, faces) = built(&mut as_older_design(s));
+    assert_eq!(got_older, got);
     let want = [
         ("Rect Tube 40x40x3", 252_493.801_996_584_55, [-20.0, -20.0, -20.0], [620.0, 20.0, 20.0]),
         ("Rect Tube 40x40x3 (2)", 168_329.201_030_185_65, [580.0, -20.0, -20.0], [620.0, 420.0, 20.0]),
@@ -4520,7 +4577,9 @@ fn frames_without_overlaps_are_unchanged() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "frame.member", json!({"sketch": "Tower", "profile": tube(), "corner": "auto"}));
     designs.push(("auto 3d sketch", s));
-    let got: Vec<(&str, Vec<String>, String)> = designs.into_iter().map(|(what, mut s)| (what, exactly(&mut s), face_digest(&mut s))).collect();
+    // Recorded before #23812: the face names of designs saved then, which keep the kernel's face order.
+    let got: Vec<(&str, Vec<String>, String)> =
+        designs.into_iter().map(|(what, s)| (what, as_older_design(&s))).map(|(what, mut s)| (what, exactly(&mut s), face_digest(&mut s))).collect();
     let faces = [
         ("auto x brace", "244e5f6024b03c47 74"),
         ("mitre cross-member", "9f808806e6399040 90"),
