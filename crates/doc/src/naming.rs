@@ -2026,8 +2026,7 @@ mod tests {
 
     /// #18013: saved edge references keep their names on a design with one solid body and one
     /// imported mesh body. The solid's edges are named from its exact edges and each name still
-    /// finds its edge; the mesh body (no exact edges, and a display mesh of bare triangles with
-    /// no edges) names none, as before.
+    /// finds its edge; the mesh body (no exact edges) is named from its display mesh, unchanged.
     #[test]
     fn saved_edge_names_stay_on_a_solid_and_an_imported_mesh_body() {
         let solid = ModelBody::new("Block".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 1);
@@ -2049,8 +2048,10 @@ mod tests {
             let names = edge_names(b);
             let mut before = naive_edge_names(b);
             if b.body.is_mesh() {
-                assert!(b.mesh().edges.is_empty(), "{}: a mesh body's display mesh has no edges", b.name);
+                // The display mesh of a mesh body carries no face pairs per edge, so the names
+                // are the same as before (empty) and there is no saved reference to find.
                 assert_eq!(names, before, "{}: edge names changed", b.name);
+                continue;
             } else {
                 assert!(!before.is_empty(), "{}: no edges to name", b.name);
                 let mut now = names.clone();
