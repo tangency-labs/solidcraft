@@ -531,7 +531,7 @@ fn back_and_rotated_footprint_edge_arcs_keep_exact_wall_positions() {
         (fp_arc (start -1 0) (mid -3 2) (end -5 0) (layer "Edge.Cuts")))
       (footprint "rotated" (layer "F.Cu") (at 30 10 90)
         (fp_arc (start 1 0) (mid 3 -2) (end 5 0) (layer "Edge.Cuts"))
-        (fp_arc (start 5 0) (mid 3 2) (end 1 0) (layer "Edge.Cuts")))))"#,
+        (fp_arc (start 5 0) (mid 3 2) (end 1 0) (layer "Edge.Cuts"))))"#,
     )
     .unwrap();
     let mut s = Session::default();
