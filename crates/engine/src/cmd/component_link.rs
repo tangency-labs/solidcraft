@@ -762,6 +762,17 @@ pub(super) fn read_left_out_bodies(
     validation: solidcraft_kernel::Validation,
     which: LinkedRead,
 ) -> Vec<String> {
+    read_left_out_bodies_with_repairs(doc, from, validation, which, &mut Vec::new())
+}
+
+/// Read omitted bodies, retaining source repairs separately from other open warnings.
+pub(super) fn read_left_out_bodies_with_repairs(
+    doc: &mut Document,
+    from: Option<&str>,
+    validation: solidcraft_kernel::Validation,
+    which: LinkedRead,
+    repairs: &mut Vec<String>,
+) -> Vec<String> {
     let links: Vec<(u64, DesignLink)> = doc.links.iter().filter(|(comp, link)| left_out(doc, **comp, link)).map(|(c, l)| (*c, l.clone())).collect();
     if links.is_empty() {
         return Vec::new();
@@ -1051,6 +1062,7 @@ pub(super) fn read_left_out_bodies(
         let step_file = link.step_names.is_some();
         // Repairs affect the bodies on every open; ordinary read warnings only repeat
         // when the source changed. Shared reads retain the two lists separately.
+        repairs.extend(repair_notes.iter().cloned());
         warnings.extend(repair_notes);
         if changed {
             warnings.extend(feature.warnings.iter().cloned());
@@ -1784,7 +1796,7 @@ fn evaluate_parsed_design(
     }
     // The evaluation cache serializes the repaired document, so retain the notes from
     // the source bytes before adopting its cached document.
-    let load_warnings: Vec<String> = doc.load_warnings.iter().map(|note| format!("{}: {note}", doc.name)).collect();
+    let mut load_warnings: Vec<String> = doc.load_warnings.iter().map(|note| format!("{}: {note}", doc.name)).collect();
     let file = source.file();
     let store = if reuse && saved.is_none() && configuration.is_none() && doc.links.is_empty() {
         file.and_then(|f| linked_evaluation(f, bytes))
@@ -1803,7 +1815,9 @@ fn evaluate_parsed_design(
     // that holds it.
     let path = file.map(|f| f.display().to_string());
     let outside = READING.with(|reading| reading.borrow().outside);
-    let mut part = Session::opened_at_validating(doc, saved.as_ref(), path.as_deref(), validation);
+    let design_name = doc.name.clone();
+    let (mut part, nested_repairs) = Session::opened_at_validating_with_repairs(doc, saved.as_ref(), path.as_deref(), validation);
+    load_warnings.extend(nested_repairs.into_iter().map(|note| format!("{design_name}: {note}")));
     if READING.with(|reading| reading.borrow().outside) != outside {
         // Part of the design would pass for the whole of it.
         return Err(EngineError::Other(format!(
@@ -5142,13 +5156,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn linked_spline_repairs_are_reported_on_insert_and_unchanged_opens() {
+    fn save_design_with_damaged_spline(part: &Path) {
         use solidcraft_sketch::{CurveKind, Sketch};
-        let dir = std::env::temp_dir().join(format!("solidcraft-linked-spline-repair-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let part = dir.join("part.sc");
-        let parent = dir.join("parent.sc");
         let mut source = Session::default();
         run(&mut source, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
         source.doc_mut().name = "Repaired part".into();
@@ -5181,7 +5190,16 @@ mod tests {
         let mut data = serde_json::to_value(&source.doc).unwrap();
         let feature = data["features"].as_array_mut().unwrap().last_mut().unwrap();
         feature["sketch"]["curves"].as_array_mut().unwrap().retain(|c| c["id"] != "h3");
-        std::fs::write(&part, data.to_string()).unwrap();
+        std::fs::write(part, data.to_string()).unwrap();
+    }
+
+    #[test]
+    fn linked_spline_repairs_are_reported_on_insert_and_unchanged_opens() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-linked-spline-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("part.sc");
+        let parent = dir.join("parent.sc");
+        save_design_with_damaged_spline(&part);
         let expected = "Repaired part: Sketch3: spline s1 was missing 1 tangent line; it was restored";
         let assert_note = |reply: &Value| {
             assert!(reply["warnings"].as_array().unwrap().iter().any(|note| note.as_str() == Some(expected)), "{reply}");
@@ -5193,6 +5211,32 @@ mod tests {
             let mut reopened = Session::default();
             let reply = run(&mut reopened, "doc.open", json!({"path": parent}));
             assert_note(&reply);
+            assert_eq!(reply["warnings"], json!([expected]), "{reply}");
+            assert_eq!(run(&mut reopened, "component.links", json!({}))["links"][0]["changed"], false);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nested_linked_spline_repairs_are_reported_on_insert_and_unchanged_opens() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-nested-linked-spline-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let damaged = dir.join("damaged.sc");
+        let middle = dir.join("middle.sc");
+        let parent = dir.join("parent.sc");
+        save_design_with_damaged_spline(&damaged);
+        let mut b = Session::default();
+        b.doc_mut().name = "B".into();
+        run(&mut b, "component.insert_design", json!({"path": damaged}));
+        run(&mut b, "file.save", json!({"path": middle, "linked_bodies": false}));
+        let expected = "B: Repaired part: Sketch3: spline s1 was missing 1 tangent line; it was restored";
+        let mut assembly = Session::default();
+        let inserted = run(&mut assembly, "component.insert_design", json!({"path": middle}));
+        assert_eq!(inserted["warnings"], json!([expected]), "{inserted}");
+        run(&mut assembly, "file.save", json!({"path": parent, "linked_bodies": false}));
+        for _ in 0..2 {
+            let mut reopened = Session::default();
+            let reply = run(&mut reopened, "doc.open", json!({"path": parent}));
             assert_eq!(reply["warnings"], json!([expected]), "{reply}");
             assert_eq!(run(&mut reopened, "component.links", json!({}))["links"][0]["changed"], false);
         }
