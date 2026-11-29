@@ -682,7 +682,9 @@ impl Cone {
                     "the cylinder polar endpoints do not enclose its meridian",
                 ));
             }
-            let chord = norm([x / length - Ivl::from(1.0), y / length, Ivl::from(0.0)]);
+            // Rationalize 1 - x / length to keep a zero transverse
+            // coefficient at zero, even when x carries rounding width.
+            let chord = Ivl::from(2.0).sqrt() * Ivl::from(y.mag()) / (length * (length + x)).sqrt();
             seam_error = seam_error.max((radial_scale * chord).hi);
         }
         let seam_budget = context_approx_tol_3d(k, None, SmallTopoType::NormalSize);

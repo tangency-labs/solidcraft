@@ -3276,6 +3276,27 @@ mod tests {
     }
 
     #[test]
+    fn checked_cylinder_keeps_an_aligned_seam_at_large_radius() {
+        let k = k();
+        let radius = 1e9;
+        let cone = Cone::create_canonical(
+            &k,
+            &Axis2Placement::IDENTITY,
+            radius,
+            radius,
+            10.0,
+            false,
+            false,
+        )
+        .unwrap();
+        let domain = cone.rev().base().natural_uv_domain();
+        for u in [domain.u_min(), domain.u_max()] {
+            let uv = Point2::new(u, domain.v_min());
+            assert_eq!(cone.evaluate_point(&k, uv).unwrap(), Vec3::X * radius);
+        }
+    }
+
+    #[test]
     fn checked_cylinder_keeps_near_seam_point_and_rejects_snapped_candidate() {
         let k = Kernel::default();
         let cone = Cone::create_canonical(
