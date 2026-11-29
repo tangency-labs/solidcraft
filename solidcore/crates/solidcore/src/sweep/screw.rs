@@ -1024,7 +1024,8 @@ fn sweep_meeting_turns(
     if frac > eps && frac < TAU - eps {
         breaks.push(frac);
     }
-    if radius.iter().any(|&r| r > 0.0) {
+    // A half turn within a sliver of `frac` is the same break: the cylinders stop at `frac`.
+    if radius.iter().any(|&r| r > 0.0) && (0.5 * TAU - frac).abs() * reach > tol_b {
         breaks.push(0.5 * TAU);
     }
     breaks.sort_by(f64::total_cmp);

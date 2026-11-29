@@ -301,6 +301,29 @@ mod tests {
         assert!(sweep_helix(&pl, &region, Vec3::ZERO, Vec3::ZERO, 8.0, 3.0).is_err());
     }
 
+    #[test]
+    fn a_coil_of_half_turns_plus_a_sliver_builds_the_same_volume_as_the_half_turns() {
+        let pl = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let region = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(10.0, -0.5), Vec2::new(11.0, -0.5), Vec2::new(11.0, 0.5), Vec2::new(10.0, 0.5)]),
+            holes: vec![],
+        };
+        let exact = sweep_helix(&pl, &region, Vec3::ZERO, Vec3::Z, 0.5, 3.5).unwrap();
+        let sliver = sweep_helix(&pl, &region, Vec3::ZERO, Vec3::Z, 0.5, 3.5 + 1e-8).unwrap();
+        let want = crate::measure(&exact).unwrap().volume;
+        let got = crate::measure(&sliver).unwrap().volume;
+        assert!((got - want).abs() <= 1e-6 * want, "{got} vs {want}");
+    }
+
+    #[test]
+    fn a_radial_law_whose_turns_overlap_is_refused_as_running_into_itself() {
+        let pl = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let region = Region2 { outer: Loop2::circle(Vec2::new(20.0, 0.0), 2.0), holes: vec![] };
+        let err = sweep_helix_radial(&pl, &region, Vec3::ZERO, Vec3::Z, 3.0, 3.0, &[(0.0, 0.0), (3.0, 0.0)], true).err();
+        let text = err.map(|e| e.to_string()).unwrap_or_default();
+        assert!(text.contains("the coil runs into itself"), "{text}");
+    }
+
     /// A tube (radius 7 to 12, 10 long along X) cut by a coil whose V-section is 1.7 wide at
     /// radius 6 and 0.6 wide at radius 8, at pitch 1.6, 8 turns: the section is wider than the
     /// pitch, so its turns overlap and the cut removes their union. In the wall (r in [7, 8]) the
