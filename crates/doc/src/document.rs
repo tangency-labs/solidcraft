@@ -608,6 +608,9 @@ pub struct Extent {
     /// keep the bodies they were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_level: bool,
+    /// Keep the level start used before From Object followed curved faces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_curved_level: bool,
     /// A Join To Object leaves the body it runs to as its own body, joining only its targets.
     /// Designs saved before a Join also took that body (format 39 and older, #8151) open with
     /// it set, so they keep the bodies they were built with.
@@ -5484,6 +5487,9 @@ pub fn is_counted_body_name(name: &str) -> bool {
 /// The document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
+    /// Repairs made while opening this design, reported by `doc.open`; never saved.
+    #[serde(skip)]
+    pub load_warnings: Vec<String>,
     /// Set when a newer SolidCraft saved the file this came from: what to tell the user, and what
     /// this build couldn't read and keeps for the next save ([`crate::newer_file`]).
     #[serde(skip)]
@@ -5950,6 +5956,7 @@ impl Document {
 
     pub fn new(name: &str) -> Self {
         Document {
+            load_warnings: Vec::new(),
             newer_file: None,
             render: Default::default(),
             format: default_format(),

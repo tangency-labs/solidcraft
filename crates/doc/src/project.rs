@@ -2773,7 +2773,13 @@ fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &
         let mut probe = sk.clone();
         let Ok(update) = probe.update_link_detail(&l.id, &r.geom) else { return false };
         let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
-        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance)
+        // A circle's radius, a conic's rho or a spline's knots are kept on the curve, not on a
+        // point: a read that moved none of the points can still have changed them.
+        let same_values = sk.link_curves(&l.id).iter().all(|i| match (sk.curves.get(*i), probe.curves.get(*i)) {
+            (Some(held), Some(now)) => held.kind.same_values(&now.kind),
+            _ => false,
+        });
+        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance) && same_values
     };
     let mut same = crate::name_lookup::faces_at_saved_point(target, at).into_iter().filter(|(index, p)| unchanged(*index, *p));
     let found = same.next()?;

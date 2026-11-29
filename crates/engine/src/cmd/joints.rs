@@ -679,24 +679,51 @@ pub(crate) fn occurrence_at(s: &Session, p: Vec3) -> Option<u64> {
 /// tie, the smaller path (the earlier occurrences) wins.
 pub(crate) fn placement_at(s: &Session, p: Vec3) -> Option<Vec<u64>> {
     let st = s.model.state();
-    let placements = s.doc.placements();
+    let placements = s.doc.placements_moved(&s.pending_moves);
     let mut of: BTreeMap<u64, Vec<&(u64, Vec<u64>, solidcraft_doc::Mat)>> = BTreeMap::new();
     for placement in &placements {
         of.entry(placement.0).or_default().push(placement);
     }
-    let mut best: Option<(f64, &Vec<u64>)> = None;
+    let mut candidates = Vec::new();
     for b in &st.bodies {
         // Which body a pick is on is a model decision: its exact box, not its display mesh's.
         let Ok(bb) = b.body.exact_bounds() else { continue };
+        let offset = s.doc.model_body_offset(b);
         for (_, path, t) in of.get(&s.doc.model_body_component(b)).into_iter().flatten() {
+            let bm = match offset {
+                Some(o) => solidcraft_doc::mat_mul(t, o),
+                None => *t,
+            };
             // A placement that can't be undone (a hand-edited file) is skipped, not every pick.
-            let Some(inv) = solidcraft_doc::mat_inverse(t) else { continue };
+            let Some(inv) = solidcraft_doc::mat_inverse(&bm) else { continue };
             let q = solidcraft_doc::apply_point(&inv, p);
             let c = Vec3::new(q.x.clamp(bb.min.x, bb.max.x), q.y.clamp(bb.min.y, bb.max.y), q.z.clamp(bb.min.z, bb.max.z));
-            let d = c.dist(q);
-            if best.is_none_or(|(bd, bp)| d < bd || (d == bd && path < bp)) {
-                best = Some((d, path));
+            candidates.push((c.dist(q), path, b, q));
+        }
+    }
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next().map(|(_, path, _, _)| path.clone());
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let mut best: Option<(f64, &Vec<u64>)> = None;
+    for (bb_d, path, b, q) in candidates {
+        // The exact box distance is a lower bound on the body's exact surface distance.
+        if best.is_some_and(|(bd, _)| bb_d > bd + 1e-9) {
+            break;
+        }
+        let d = if b.body.is_mesh() {
+            bb_d
+        } else {
+            match best {
+                Some((bd, _)) => match b.body.face_and_dist_at(q, bd + 1e-9) {
+                    Some((d, _)) => d,
+                    None => continue,
+                },
+                None => b.body.nearest_face(q).map_or(bb_d, |(d, _)| d),
             }
+        };
+        if best.is_none_or(|(bd, bp)| d < bd || (d == bd && path < bp)) {
+            best = Some((d, path));
         }
     }
     best.map(|(_, path)| path.clone())
@@ -1228,8 +1255,17 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             // The face's name, which it is found by from then on (a circle's is its wall's).
             let face = joints::face_name_at(&s.doc, &st, component, pick, what == "circle");
             let x = x_param(s, v, component, &inv, cmd)?;
-            let round = what == "circle" || face.as_deref().is_some_and(|n| joints::face_is_round(&s.doc, &st, component, pick, n));
-            if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } }
+            // A circle given by its centre, where no face lies (#393): the round end centred
+            // there, by its face's name and its end's, before the nearest wall could take it and
+            // keep only the pick (which would not follow the hole as the part changes).
+            let centred = if what == "circle" && face.is_none() { joints::round_end_at(&s.doc, &st, component, pick) } else { None };
+            match centred {
+                Some(Snap::CircleCenter { pick, face, end, .. }) => Snap::CircleCenter { pick, face, end, x },
+                _ => {
+                    let round = what == "circle" || face.as_deref().is_some_and(|n| joints::face_is_round(&s.doc, &st, component, pick, n));
+                    if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } }
+                }
+            }
         }
         "faces" => {
             let [wa, wb] = faces.ok_or_else(|| bad(cmd, "`faces` must be two points, one on each face: [[x, y, z], [x, y, z]]"))?;
@@ -3411,7 +3447,8 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         }
     }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
-    // is now (a relation's angle is its tilt, which stays; an angle expression keeps driving it).
+    // is now, keeping the turn the joint was given within a half turn (#22215). A relation's
+    // angle is its tilt, which stays; an angle expression keeps driving it.
     if sides
         && p.get("angle").is_none()
         && let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id).filter(|j| !j.kind.is_relation() && j.exprs.angle.is_none()).cloned()

@@ -504,6 +504,13 @@ pub trait PluginHost {
     fn is_cancelled(&self) -> bool {
         false
     }
+    /// Tests only (feature `test-support`): `true` stops the clock this call's time limit
+    /// (`deadline_ms`) reads, so how busy the machine is cannot change a test's result. Fuel,
+    /// memory and call counts still stop the plugin. The app's hosts never stop it.
+    #[cfg(feature = "test-support")]
+    fn time_limit_clock_stopped(&self) -> bool {
+        false
+    }
     /// Opens `design`, a design file an importer made, in a private session apart from every open
     /// design and every file, for [`PluginHost::evaluate_run`] (capability `evaluate@0.1`). An app
     /// that doesn't check designs refuses, as here.
