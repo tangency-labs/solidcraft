@@ -694,11 +694,10 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
         } else {
             // Only the rows in sight are laid out, and only their pictures drawn.
             // The panel's outer size decides, not the body's room left after the header rows.
-            let is_wide = app.preferences.parts_library_row
-                && match panel_outer(app) {
-                    Some(outer) => wide(outer.width(), outer.height()),
-                    None => wide(ui.available_width(), ui.available_height()),
-                };
+            let is_wide = match panel_outer(app) {
+                Some(outer) => wide(outer.width(), outer.height()),
+                None => wide(ui.available_width(), ui.available_height()),
+            };
             let grid = card_size(app.preferences.library_size).map(|size| {
                 if is_wide {
                     Grid::one_row(size, entries.len())
@@ -737,7 +736,7 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 if tall {
-                                    wheel_sideways(ui);
+                                    crate::ui_kit::plain_wheel_sideways(ui);
                                 }
                                 list_view(app, ui, acts, &entries, 0..1)
                             })
@@ -757,20 +756,6 @@ fn contents(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts) -> f32 {
     }
     footer(ui);
     ui.cursor().top() - top + hidden
-}
-
-/// Over the row, on top of any popup, a plain wheel moves the row sideways. Shift and the scroll bar
-/// still scroll up and down, as does a wheel anywhere else.
-fn wheel_sideways(ui: &egui::Ui) {
-    let over_row =
-        ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| ui.clip_rect().contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()));
-    if over_row {
-        ui.input_mut(|i| {
-            if !i.modifiers.shift && i.smooth_scroll_delta.x == 0.0 {
-                i.smooth_scroll_delta = egui::vec2(i.smooth_scroll_delta.y, 0.0);
-            }
-        });
-    }
 }
 
 /// The cards fade out at the list's foot while more of them lie below.
@@ -1864,16 +1849,14 @@ mod tests {
     }
 
     /// The library is a shared panel: docked left, in its own column at the window's edge outside
-    /// the Browser, hugging its contents (a shorter folder, a shorter panel), with its controls
-    /// inside it.
+    /// the Browser, filling the column's height whatever its folder holds, with its controls inside
+    /// it.
     #[test]
     fn the_library_is_a_shared_panel_left_of_the_browser() {
         let mut h = crate::scenario::Harness::new();
         parts(&h.dir);
         h.app.home.open = false;
         h.app.ui.show_browser = true;
-        // The content-height side dock is the old behaviour, behind the row preference.
-        h.app.preferences.parts_library_row = false;
         control(&mut h.app, &json!({"folder": h.dir.to_string_lossy()})).unwrap();
         h.frames(6);
         assert!(requested_open(&h), "the toggle opens the shared panel");
@@ -1890,14 +1873,8 @@ mod tests {
         control(&mut h.app, &json!({"subfolder": "Fasteners"})).unwrap();
         h.frames(6);
         let (_, card) = placed(&h, "parts-library").expect("the library's section");
-        assert!(card.bottom() < bottom, "fewer parts, a shorter panel: {bottom} -> {}", card.bottom());
+        assert!((card.bottom() - bottom).abs() < 0.5, "fewer parts, the same column's height: {bottom} -> {}", card.bottom());
         assert!(crate::scenario::handle_at("library:up").is_some_and(|at| card.contains(at)), "Up inside the panel");
-        // With the row preference on, the side dock keeps the column's height whatever the folder holds.
-        let content = card;
-        h.app.preferences.parts_library_row = true;
-        h.frames(6);
-        let (_, full) = placed(&h, "parts-library").expect("the library's section");
-        assert!(full.height() > content.height() + 1.0, "with the row preference on, the column's height: {content:?} -> {full:?}");
     }
 
     /// `view.parts_library` opens and closes the panel; closing it from the shared host clears

@@ -1548,12 +1548,12 @@ impl PanelController for ProductionController {
 }
 
 /// Whether a product's panel fills its side column: the Browser while it holds compact history, the
-/// Parts library while its row preference is on and it is docked at the left or right. Floating or
-/// in a window, the library keeps sizing to its content.
+/// Parts library while it is docked at the left or right. Floating or in a window, the library keeps
+/// sizing to its content.
 fn panel_fills(app: &crate::SolveApp, product: Product) -> bool {
     match product {
         Product::Browser => crate::browser::holds_compact_history(app),
-        Product::PartsLibrary => app.preferences.parts_library_row && parts_library_at_side(app),
+        Product::PartsLibrary => parts_library_at_side(app),
         _ => false,
     }
 }
