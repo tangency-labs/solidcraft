@@ -90,6 +90,9 @@ fn picked_references_place_the_tool() {
     placing(&mut app, &["Pin"]);
     let labels: Vec<&str> = app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
     assert!(labels.contains(&TOOL_REFERENCE) && labels.contains(&TARGET_REFERENCE), "{labels:?}");
+    // The first pick goes to the tool's reference, as the hint asks.
+    let d = app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.get(d.active).map(|i| i.label), Some(TOOL_REFERENCE), "{labels:?}");
     let text = shown(&mut app);
     assert!(text.iter().any(|t| t == tr("ui.combine_placement_hint")), "{text:?}");
     // A rule already added (the pin's top flush with the plate's top), and one picked.

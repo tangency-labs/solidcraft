@@ -6813,8 +6813,33 @@ impl Model {
         // A tool of a further placement is not in the model: the size only scales the solver's
         // start values, so the target's does as well.
         let size = tools.first().and_then(|t| st.body(t)).unwrap_or(target_body).body.size();
-        let vals = evaluation_values(doc).0;
+        // The values the Combine itself is evaluated with: a driven dimension of a sketch at or
+        // after it, or of one that did not solve, is refused as the feature refuses it.
+        let driven = doc.driven_params();
+        let (vals, perr) = match doc.features.iter().position(|g| g.id == id) {
+            Some(i) if !driven.is_empty() => evaluation_values_for_state(doc, i, &st, &doc.param_defs(), &driven),
+            _ => evaluation_values(doc),
+        };
+        if let Some(e) = param_names(f).into_iter().find_map(|n| perr.get(&n).map(|e| format!("parameter `{n}`: {e}"))) {
+            return Some(Err(DocError::Invalid(e)));
+        }
         Some(combine_tool_placement(doc, &vals, &st, &body_world(doc, target_body), size, placement))
+    }
+
+    /// Where Combine `id`'s placement moves its first tool's copy, as a transform of that tool
+    /// body's own coordinates (the frame its mesh is in): for a preview to show the copy where it
+    /// cuts. `None` without a placement, or when it can't be met.
+    pub fn combine_tool_move(&self, doc: &Document, id: u64) -> Option<Mat> {
+        let f = doc.features.iter().find(|f| f.id == id)?;
+        let FeatureKind::Combine { target, tools, .. } = &f.kind else { return None };
+        let placed = self.combine_placement(doc, id)?.ok()?;
+        let st = self.state_before(id);
+        let target_world = body_world(doc, st.body(target)?);
+        let tool_world = body_world(doc, st.body(tools.first()?)?);
+        // The tool's coordinates into the target's, where the placement moves it, and back.
+        let into_target = crate::mat_mul(&crate::mat_inverse(&target_world)?, &tool_world);
+        let back = crate::mat_inverse(&into_target)?;
+        Some(crate::mat_mul(&back, &crate::mat_mul(&placed.world, &into_target)))
     }
 
     /// Show a sketch's new solution before the model is evaluated again (the frames of an

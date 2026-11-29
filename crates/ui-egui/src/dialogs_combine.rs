@@ -126,8 +126,17 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, f: &mut PlacementForm, inp
             status_line(ui, tr("ui.combine_placement_one_tool"), StatusTone::Dim);
         }
         let shown = f.on && one;
+        let had = inputs.iter().any(|i| i.label == TOOL_REFERENCE);
         crate::dialogs::set_object_accepting(inputs, active, TOOL_REFERENCE, SNAPS, shown);
         crate::dialogs::set_object_accepting(inputs, active, TARGET_REFERENCE, SNAPS, shown);
+        // Just shown: the first pick is the tool's, as the hint asks (adding Target Reference made
+        // it the active one). Later, the input the user chose stays active.
+        if shown
+            && !had
+            && let Some(at) = inputs.iter().position(|i| i.label == TOOL_REFERENCE)
+        {
+            *active = at;
+        }
         if !shown {
             return;
         }

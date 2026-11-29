@@ -605,6 +605,40 @@ impl JointOrigin {
     }
 }
 
+impl Snap {
+    /// The persistent names of the faces the snap itself is on (a face's, a hole's, an edge's
+    /// face, a between-faces pick's two walls), not those that only turn it.
+    fn own_faces(&self) -> Vec<&String> {
+        match self {
+            Snap::FaceCenter { face, .. } | Snap::CircleCenter { face, .. } | Snap::Edge { face, .. } => face.iter().collect(),
+            Snap::BetweenFaces { a, b, snap } => {
+                let mut out = vec![&a.face, &b.face];
+                out.extend(snap.iter().flat_map(|inner| inner.own_faces()));
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl ModelState {
+    /// The bodies of this state a joint origin's own faces are on, by name (#23542): what a
+    /// Combine's placement checks its references against. A face whose name no one body has (a
+    /// name several share, or one saved before format 14) adds none; nor does an origin on no
+    /// body's face (a plane, an axis, a sketch point, a frame).
+    pub fn origin_bodies(&self, o: &JointOrigin) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for name in o.snap.own_faces() {
+            if let Some(b) = crate::name_lookup::face_body(self, name)
+                && !out.contains(&b.name.as_str())
+            {
+                out.push(b.name.as_str());
+            }
+        }
+        out
+    }
+}
+
 /// A named joint origin (Joint Origin command), referenced by joints by name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NamedOrigin {
