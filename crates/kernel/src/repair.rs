@@ -8,6 +8,8 @@
 //!    length cut out. Each edit is certified and grows no tolerance. The healed part is kept
 //!    when its check fails fewer tests and no kind of test more often (not only when it
 //!    passes); a heal that cannot run is skipped and the steps below go on.
+//!    A closed one-shell solid whose faces all face inward (its volume proved negative) is
+//!    then turned outward, its geometry unchanged (`reoriented` in the report).
 //! 1. A face SMLib refuses on its own is rebuilt from its own surface, its geometry unchanged: a
 //!    cylinder, cone, sphere or torus face on a NURBS form SMLib rejects goes as the analytic
 //!    surface it is, which SMLib parameterises on its own form (the form's control net is the
@@ -137,12 +139,15 @@ pub struct RepairReport {
     /// The heal of those defects failed inside the kernel (a panic it caught), and this is
     /// why: the repair went on without it, from the part as it was.
     pub heal_failed: Option<String>,
+    /// The part was a closed solid inside out (its volume proved negative): its faces were
+    /// turned over, so that it faces outward (#21738).
+    pub reoriented: bool,
 }
 
 impl RepairReport {
     /// Whether the repair changed anything.
     pub fn changed(&self) -> bool {
-        self.healed.is_some() || !self.rebuilt.is_empty() || !self.sewn.is_empty() || self.holes.iter().any(|h| h.patched)
+        self.reoriented || self.healed.is_some() || !self.rebuilt.is_empty() || !self.sewn.is_empty() || self.holes.iter().any(|h| h.patched)
     }
 }
 
@@ -202,6 +207,12 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         None => std::borrow::Cow::Borrowed(body),
     };
     let body: &Body = &body;
+
+    // 0a. A closed solid proved inside out (a negative volume, #21738), healed as step 0 says,
+    // is turned outward: SMLib takes it and its AssertValid passes, so nothing below would find it.
+    let turned = turned_outward(body);
+    report.reoriented = turned.is_some();
+    let body: &Body = turned.as_ref().unwrap_or(body);
     let before = body.record();
 
     // 1. Faces SMLib refuses on their own, rebuilt from their surfaces.
@@ -279,6 +290,36 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     report.closed = !after.faces.is_empty() && after.edges.iter().all(|e| e.uses.len() >= 2);
     report.modelling = current.smlib().is_ok();
     Ok((current, report))
+}
+
+/// `body` with every shell's faces turned over, when it is a closed solid whose volume is proved
+/// negative (`solidcore_ops::Body::check_solid`: [`solidcore_ops::SolidTest::VolumeNegative`]) and
+/// the turned body passes that check; `None` for anything else (an open part, a mesh, a solid
+/// facing out, or one that fails another test), which is left as it is, and for any failure to
+/// turn it: that never stops the repair. Known limit: a body of exactly one shell only; a solid
+/// with voids (several shells) is left as it is.
+fn turned_outward(body: &Body) -> Option<Body> {
+    let r = body.record();
+    if body.is_mesh() || body.is_surface() || r.shells.len() != 1 || r.faces.is_empty() || !r.edges.iter().all(|e| e.uses.len() >= 2) {
+        return None;
+    }
+    let inside_out = |b: &Body| b.ops_body().and_then(|form| form.0.check_solid().err()).and_then(|e| e.not_solid_test());
+    if inside_out(body) != Some(solidcore_ops::SolidTest::VolumeNegative) {
+        return None;
+    }
+    let mut record = r.clone();
+    for shell in &mut record.shells {
+        if let b::Shell::Faces { faces, .. } = shell {
+            for side in faces {
+                side.forward = !side.forward;
+            }
+        }
+    }
+    // The edges' uses follow the faces' sides: canonical order walks them again.
+    let record = record.canonical().ok()?.brep;
+    let turned = Body::from_record(record).ok()?.with_color(body.color());
+    let outward = turned.ops_body().is_some_and(|form| form.0.check_solid().is_ok());
+    outward.then_some(turned)
 }
 
 fn largest_tolerance(r: &Brep) -> f64 {
@@ -704,5 +745,28 @@ mod tests {
                 "the operation failed: SMLib's check fails the part, and none of it is what the repair fixes (faces SMLib refuses, gaps, holes): {failure}"
             )
         );
+    }
+
+    /// #21738: a closed solid inside out (every face turned over, its volume negative) was
+    /// "nothing to repair". The repair turns it outward and says so; a solid facing out is not
+    /// touched.
+    #[test]
+    fn an_inside_out_solid_is_turned_outward_not_called_nothing_to_repair() {
+        let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let r = good.record();
+        let all_turned: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, true)).collect();
+        let inside_out = crate::surfaces::taken(&good, r, &all_turned).unwrap();
+        let form = inside_out.ops_body().unwrap();
+        assert_eq!(form.0.check_solid().err().and_then(|e| e.not_solid_test()), Some(solidcore_ops::SolidTest::VolumeNegative));
+        let opts = RepairOptions { gap: 0.2, patch_holes: false, heal_first: true };
+        let (fixed, report) = repair(&inside_out, &opts).unwrap();
+        assert!(report.reoriented && report.changed(), "{report:?}");
+        assert!(report.closed && report.modelling && report.sewn.is_empty() && report.holes.is_empty(), "{report:?}");
+        assert_eq!(report.faces, [6, 6]);
+        assert!((measure(&fixed).unwrap().volume - 6000.0).abs() < 1e-6);
+        assert_eq!(fixed.classify_point(Vec3::new(5.0, 10.0, 15.0)).unwrap(), crate::PointClass::Inside);
+        assert_eq!(fixed.classify_point(Vec3::new(50.0, 10.0, 15.0)).unwrap(), crate::PointClass::Outside);
+        // Repaired, it faces out: there is nothing left to repair.
+        assert_eq!(repair(&fixed, &opts).unwrap_err(), KernelError::Repair(RepairRefusal::NothingToRepair));
     }
 }
