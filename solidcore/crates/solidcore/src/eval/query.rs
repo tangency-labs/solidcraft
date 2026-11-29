@@ -317,15 +317,38 @@ impl Query {
     }
 
     /// Whether `p`, a point of face `f`'s surface, lies on the face, as [`Query::face_contains`]
-    /// decides it, or `None` where that cannot be decided: the face's parameters cannot place the
-    /// point, or its loops cannot be read (or refuse, `p` on one within rounding) and `p` is on
-    /// none of its edges.
+    /// decides it, or `None` where that cannot be decided. Off the face's parameter net (the
+    /// net's nearest point to `p` is further than `accept`) is off the face, when the face's
+    /// domain lies within the net's; `None` where the net cannot place the point (no parameters
+    /// read, a projection that fails). On the net: inside its loops, or on one of its edges; `None`
+    /// where its loops cannot be read (or refuse, `p` on one within rounding) and `p` is on none
+    /// of its edges. The loops are read first: an inside point needs no look at the edges.
     fn face_holds(&self, f: usize, p: Vec3, accept: f64) -> Option<bool> {
-        let uv = self.face_uv(f, p, accept)?;
-        if self.on_loops(f, p, accept) {
-            return Some(true);
+        let s = self.surfaces.get(f)?.as_ref()?;
+        let face = self.record.faces.get(f)?;
+        // Within `accept` first (the usual case, and quick); failing that, the net's nearest
+        // point however far (a spline's projection gives none past `accept`).
+        let uv = s
+            .project(p, None, accept)
+            .or_else(|| s.project(p, None, f64::INFINITY))?;
+        let near = s.point(uv)?;
+        if near.dist(p) > accept {
+            let range = s.domain().range;
+            let within = range.iter().zip(&face.domain).all(|(r, [lo, hi])| match r {
+                None => true,
+                Some((a, b)) => {
+                    let slack = 1e-9 * (b - a).abs() + 1e-12;
+                    *lo >= a - slack && *hi <= b + slack
+                }
+            });
+            return within.then_some(false);
         }
-        self.inside(f, uv)
+        let uv = self.face_uv(f, p, accept)?;
+        match self.inside(f, uv) {
+            Some(true) => Some(true),
+            other if self.on_loops(f, p, accept) => Some(true).or(other),
+            other => other,
+        }
     }
 
     /// The faces `p` lies on (see [`Query::face_contains`]), nearest first, each with how far
@@ -1281,6 +1304,44 @@ mod tests {
         assert_eq!(
             enclosing_box(&torus),
             Some((Vec3::new(-5., -4., -3.), Vec3::new(7., 8., 9.)))
+        );
+    }
+
+    #[test]
+    fn a_ray_meeting_a_faces_plane_off_its_net_misses_it() {
+        // A face on the plane z = 1 whose parameter net covers only x = 2 to 3 (y = 0 to 1): the
+        // ray up from x = 0 meets the plane, but off the net, so off the face: a definite miss,
+        // not an untested face.
+        let plane = Surface::Plane {
+            origin: [0., 0., 1.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        };
+        let net = Surface::Spline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![
+                vec![[2., 0., 1.], [2., 1., 1.]],
+                vec![[3., 0., 1.], [3., 1., 1.]],
+            ],
+        };
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(net),
+                surface: Some(plane),
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(
+            q.ray_known(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 2.0),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            q.ray(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 2.0),
+            Ok(Vec::new())
         );
     }
 
