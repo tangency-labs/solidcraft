@@ -2312,6 +2312,39 @@ mod tests {
             cut_bar_holds_its_setbacks(0.0, 0.2, 8);
         }
 
+        /// The square cut bar's volume, chamfered by setbacks d = 0.2 all round its rim. Before
+        /// the chamfer: the section's area 40 × 6 − 4 (1 − π/4) = 236 + π over the 20 the
+        /// cut leaves of the bar's 40. Every station plane holds the rim's normal there, so
+        /// the removed section is the right triangle of legs d and d (one along the cut, one
+        /// along the face beside it, both square to the rim): along the eight straight
+        /// stretches (38 + 38 + 4 + 4 = 84) a prism, d²/2 each unit; along the four quarter
+        /// arcs of radius 1 about lines along y, the triangle (r, y) = (1, 20), (1 − d, 20),
+        /// (1, 20 + d) turned about its arc's axis, whose centroid is at r = 1 − d/3, so
+        /// Pappus gives (π/2) (1 − d/3) d²/2 each. The removed volume is
+        /// d² (42 + π (1 − d/3)), and the whole:
+        /// V = 20 (236 + π) − d² (42 + π (1 − d/3)) = 4781.034567... at d = 0.2.
+        #[test]
+        fn the_square_cut_bar_s_rim_chamfered_by_setbacks_takes_its_pappus_volume() {
+            let d = 0.2;
+            let mut k = fixed_kernel();
+            let mut b = cut_bar(&mut k, 0.0);
+            let rim = bar_rim(&k, &b);
+            assert_eq!(rim.len(), 8);
+            let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+            s.prepare_chamfers_along(&k, &rim, &[ChamferSize::Distances([d, d])], &[])
+                .unwrap();
+            s.create_corners(&k, None).unwrap();
+            for corner in s.fillet_corners().unwrap() {
+                s.set_corner_bevel(corner, true).unwrap();
+            }
+            s.do_filleting(&mut k, None).unwrap();
+            drop(s);
+            assert!(closed(&b));
+            let want = 20.0 * (236.0 + PI) - d * d * (42.0 + PI * (1.0 - d / 3.0));
+            let got = volume(&k, &mut b);
+            assert!((got - want).abs() <= 1e-9 * want, "{got} against {want}");
+        }
+
         /// The end's rim edges of a cut bar: the edges on the cut (y >= 18), by their points.
         fn bar_rim(k: &Kernel, b: &Brep) -> Vec<EdgeId> {
             crate::topology::brep::p1::edges(b, None)

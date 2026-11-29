@@ -1091,9 +1091,11 @@ fn pass(
         return pass_kept(k, b, p, stopped, &[], &mut Notes::default());
     }
     // (#13710) a chamfer chain routed through setbacks that the setback path refuses, for any
-    // reason, is built as today's chamfer of offsets, and logged for the caller's warning
-    // with that reason: the pass again on the body put back as it came in, that chain kept,
-    // once per chain at most. A refusal with no chain routed is the pass's, offsets' own.
+    // reason of the chain's own, is built as today's chamfer of offsets, and logged for the
+    // caller's warning with that reason: the pass again on the body put back as it came in,
+    // that chain kept, once per chain at most. A refusal with no chain routed is the pass's,
+    // offsets' own; so is one that is no answer on the chain ([`Notes::through`]: a stop, a
+    // spent budget, an unported call, the overflow-first stop), which passes as it came.
     let mut kept: Vec<EdgeId> = Vec::new();
     let mut kept_log: Vec<(EdgeId, SetbacksKept)> = Vec::new();
     loop {
@@ -1103,9 +1105,9 @@ fn pass(
                 let done = pass_kept(k, b, p.clone(), stopped, &kept, &mut notes)?;
                 Ok((done, notes))
             },
-            |r| !matches!(r, Ok((Err(_), n)) if !n.routed.is_empty()),
+            |r| !matches!(r, Ok((Err(_), n)) if !n.routed.is_empty() && !n.through),
         )?;
-        if done.is_ok() || notes.routed.is_empty() {
+        if done.is_ok() || notes.routed.is_empty() || notes.through {
             if let (true, Some(log)) = (done.is_ok(), k.setbacks_cross_log.as_mut()) {
                 log.extend(kept_log);
                 log.extend(notes.routing);
@@ -1137,6 +1139,24 @@ struct Notes {
     routing: Vec<(EdgeId, SetbacksKept)>,
     /// The chains routed through setbacks, each its edges.
     routed: Vec<Vec<EdgeId>>,
+    /// The failure is no answer of the setback path on its chain, so no retry as offsets
+    /// stands for it: a stop or a spent budget, an unported call
+    /// ([`SolidError::is_unported_or_cancelled`] anywhere in its causes), or the session's
+    /// overflow-first stop, whose overflowing edges the caller reads.
+    through: bool,
+}
+
+/// Whether `e` or any of its causes is a failure no fallback may answer
+/// ([`SolidError::is_unported_or_cancelled`]: a stop, a spent budget, an unported call).
+fn passes_through(e: &SolidError) -> bool {
+    let mut at = Some(e);
+    while let Some(x) = at {
+        if x.is_unported_or_cancelled() {
+            return true;
+        }
+        at = x.cause();
+    }
+    false
 }
 
 /// Why the setback path refused, as the warning names it: `Cross` where its setbacks were
@@ -1232,9 +1252,11 @@ fn pass_kept(
                 Ok(()) => s.corner_patch_faces().map(|marked| Ok((set_back, marked))),
                 Err(e) => {
                     notes.failed = Some((failed_edge(&s), setbacks_kept_why(&e)));
+                    notes.through = passes_through(&e);
                     if p.overflow.is_some()
                         && s.error_info().code == FilletErrorType::OverflowFirst as i32
                     {
+                        notes.through = true;
                         stopped.overflow = Some(s.overflow_edges());
                         stopped.mitred = s.mitred_edges();
                     }
@@ -1247,6 +1269,7 @@ fn pass_kept(
             Ok(Err(refusal)) => Ok(Err(refusal)),
             Err(e) => {
                 notes.failed = Some((failed_edge(&s), setbacks_kept_why(&e)));
+                notes.through = passes_through(&e);
                 if let Some(why) = refused_turn {
                     Ok(Err(Refused::Error(crate::session::noted(&e, why))))
                 } else {

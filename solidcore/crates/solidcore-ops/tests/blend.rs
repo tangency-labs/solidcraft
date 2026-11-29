@@ -3875,6 +3875,48 @@ fn a_chain_the_setback_path_refuses_builds_as_offsets_and_says_why() {
     );
 }
 
+/// A stop is no refusal of a routed chain's own (#13710): the setback path of the 5835 basin's
+/// rim (routed, and refused there: `a_chain_the_setback_path_refuses_builds_as_offsets_and_says_why`)
+/// cancelled from its token's `m`-th poll returns `Cancelled` with the token polled exactly once
+/// after that poll (as `a_cancelled_long_fillet_stops_promptly` reads it). A retry as offsets
+/// would poll the cancelled token again. `m` runs over fractions of the whole call's polls
+/// (counted on a token that never cancels), so some fall in the setback path's try, before
+/// its refusal.
+#[test]
+fn a_cancel_in_a_routed_chain_s_setback_path_passes_through_with_no_retry() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "5835-chamfer-sloped-basin-1-mm-rim-2-two-edges.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b12"].clone()).unwrap();
+    let load = || Body::from_record(&record, true).unwrap().0;
+    let b = load();
+    let rim = [
+        nearest_edge(&b, [50.0, 1.0, 30.0]),
+        nearest_edge(&b, [80.0, 25.5, 30.0]),
+    ];
+    let chamfer = |b: &Body| blend(b, Blend::Chamfer, &rim, &[2.0, 2.0], &[], Corners::Filled);
+    let whole = CancelToken::after_polls(u64::MAX);
+    within(&whole, || chamfer(&b)).unwrap();
+    let total = whole.polls().unwrap();
+    eprintln!("the routed chamfer polled {total}");
+    for m in [total / 32, total / 8, total / 3] {
+        let token = CancelToken::after_polls(m);
+        let fresh = load();
+        let r = within(&token, || chamfer(&fresh));
+        assert_eq!(r.map(|_| ()), Err(Error::Cancelled), "cancelled at {m}");
+        assert_eq!(token.polls(), Some(m + 1), "cancelled at {m} of {total}");
+    }
+}
+
 #[test]
 fn a_round_larger_than_its_faces_is_refused_with_the_size_that_fits() {
     all_fixes();
@@ -10313,4 +10355,98 @@ fn the_volume_is_continuous_where_the_side_edge_stops_reaching_the_rail() {
         vec![48.13],
         "the band where the cap would be thinner than the tolerance"
     );
+}
+
+/// A routed chain's chamfer rolls over onto the next face where its foot crosses a tangent
+/// seam mid-edge (#13710, the deferred Join in `fillet_corner/topology/join.rs`). The 18823
+/// window case s1p65-top5p1: the chain of four edges along the wall's top chamfered 0.4 runs
+/// over the top's tangent seams (slope to r1 round, round to groove). Built as today's chamfer
+/// of offsets it has 27 faces, 70 edges and 46 vertices (the case's derivation). Its setbacks
+/// put the top's foot across each of the two seams partway along an edge, where the Join on
+/// the seam is deferred and the chamfer rolls onto the next face. Each such piece adds one
+/// face, its rib (one edge), the wall rail split at the rib's foot (an edge and a vertex),
+/// the top rail split at its other foot (an edge and a vertex) and the seam cut at that foot
+/// (an edge): +1 face, +3 edges, +2 vertices; two pieces give 29, 76 and 50, the genus kept
+/// (4 - 6 + 2 = 0). The body is closed and valid, with no warning.
+#[test]
+fn a_routed_chain_rolls_over_onto_the_next_face_at_each_seam_its_foot_crosses() {
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "18823-chain-and-wall-window-s1p65-top5p1-d0p4-bands-apart.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b38"].clone()).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let chain: Vec<usize> = [
+        [2.2579133505932862, -9.31067840417481, 5.689321595825189],
+        [2.0088234181935745, -8.776506367000039, 5.1],
+        [1.6944143898890736, -8.102257875551375, 6.809353988713904],
+        [1.3819266007904916, -7.432129471376564, 7.3393808355079955],
+    ]
+    .into_iter()
+    .map(|p| nearest_edge(&b, p))
+    .collect();
+    let made = blend(&b, Blend::Chamfer, &chain, &[0.4; 4], &[], Corners::Filled).unwrap();
+    assert!(made.setbacks_kept.is_empty(), "{:?}", made.setbacks_kept);
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    assert_eq!(b.counts().unwrap(), [27 + 2, 70 + 6, 46 + 4]);
+}
+
+/// Setbacks proved to cross are retried as offsets and say so (#13710). The 2893 tilted
+/// cylinder's rim (axis (1, 0, 2)/sqrt5 through (0, 0, -10), r 5, cut at z = 10): the ellipse
+/// with semi-axes a = 5 sqrt5 / 2 along x and b = 5 along y, a tangent chain of two arcs and
+/// not in setbacks' exact class (the plane is not square to the axis), so routed. The edge is
+/// planar and horizontal, so every station plane is vertical and holds the ellipse's normal
+/// there: the top's foot is the edge point moved d inward along that normal, the inner
+/// parallel curve at d. That folds where d passes the radius of curvature, least at the x
+/// vertices, b² / a = 2 sqrt5 = 4.4721. An equal chamfer of 4.4 holds its setbacks
+/// everywhere (no warning); one of 4.6 folds by the x vertices, so its setbacks cross
+/// (`NoRoom(SetbacksCross)`): it is built as today's chamfer of offsets (the cylinder taken
+/// in, an ellipse again, no fold), with the `Cross` warning. Both closed and valid.
+#[test]
+fn setbacks_that_cross_past_the_rim_s_curvature_are_retried_as_offsets_and_say_so() {
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "2893-chamfer-two-distances-elliptical-rim.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b12"].clone()).unwrap();
+    let fold = 2.0 * 5.0_f64.sqrt();
+    for (d, crossed) in [(4.4, false), (4.6, true)] {
+        assert_eq!(d > fold, crossed);
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let rim = [
+            nearest_edge(&b, [10.0, 5.0, 10.0]),
+            nearest_edge(&b, [10.0, -5.0, 10.0]),
+        ];
+        assert_ne!(rim[0], rim[1]);
+        let made = blend(&b, Blend::Chamfer, &rim, &[d, d], &[], Corners::Filled).unwrap();
+        let cross = made
+            .setbacks_kept
+            .iter()
+            .any(|&(_, why)| why == SetbacksKept::Cross);
+        assert_eq!(cross, crossed, "{d}: {:?}", made.setbacks_kept);
+        if !crossed {
+            assert!(
+                made.setbacks_kept.is_empty(),
+                "{d}: {:?}",
+                made.setbacks_kept
+            );
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {report:?}");
+    }
 }
