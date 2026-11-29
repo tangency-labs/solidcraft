@@ -19,11 +19,10 @@
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
-use crate::dialogs_surface::{Chain, Surf};
+use crate::dialogs_surface::{Chain, Surf, Vec3};
 use crate::selection::{SelInput, items};
 use crate::ui_kit;
 use crate::ui_kit::BackingTooltipExt as _;
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Continuity;
