@@ -251,12 +251,8 @@ fn recognised_spline_face(b: &Brep, face: usize) -> Option<FaceSurface> {
         Analytic::Plane { point, normal } => {
             let f = b.faces.get(face)?;
             let out = crate::assemble::natural_out(b, face)? != solidcore_ops::label::form_turns(f)?;
-            // the plane's normal on the side of the NURBS's own normal, turned out with the face
-            let s = ExactSurface::of(b, face).ok()?;
-            let [[u0, u1], [v0, v1]] = s.domain();
-            let own = Vec3::from(s.normal([0.5 * (u0 + u1), 0.5 * (v0 + v1)]).ok()?);
-            let n = Vec3::from(normal).normalized()?;
-            let n = if n.dot(own) < 0.0 { -n } else { n };
+            // the plane's normal is on the side of the NURBS's own: turned out with the face
+            let n = Vec3::from(normal);
             let n = if out { n } else { -n };
             FaceSurface::Plane { normal: n.unit()?, point: Vec3::from(point) }
         }

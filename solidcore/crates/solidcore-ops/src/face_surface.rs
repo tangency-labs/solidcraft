@@ -9,7 +9,7 @@
 use solidcore::kernel::Kernel;
 use solidcore::surface::face_evaluation as fe;
 use solidcore::surface::face_surface::{face_surface, FaceSurface as KernelFace};
-use solidcore::surface::implicit::{recognised_implicit, AnalyticSupport, Implicit};
+use solidcore::surface::implicit::{normal_toward, recognised_implicit, AnalyticSupport, Implicit};
 use solidcore::surface::procedural_blend::convert::definition_surface;
 use solidcore::surface::surface::{Surface as KernelSurface, SurfaceKind};
 use solidcore_record::brep::{Brep, Loop, Surface};
@@ -138,7 +138,8 @@ pub enum Exact {
         bound: f64,
     },
     /// A B-spline or NURBS surface that is exactly one of the analytic surfaces (a plane,
-    /// cylinder, cone, sphere or torus, its whole net proved on it): the face's
+    /// cylinder, cone, sphere or torus, its whole net proved on it; a plane's normal is on the
+    /// side of the face's own normal): the face's
     /// (u, v) stay its NURBS's.
     Recognised(Analytic),
     /// A B-spline or NURBS surface: the face is its NURBS.
@@ -319,6 +320,21 @@ impl FaceSurface {
             };
             Ok(Ok(FaceSurface { face: made, exact }))
         })?
+        .map(FaceSurface::with_plane_normal_along_face)
+    }
+
+    /// A recognised plane's normal turned to the side of the face's own normal
+    /// (`dS/du x dS/dv`, at the middle of its (u, v) box), as the face's NURBS runs.
+    fn with_plane_normal_along_face(mut self) -> Self {
+        let [[u0, u1], [v0, v1]] = self.domain();
+        let own = self.normal([u0.midpoint(u1), v0.midpoint(v1)]);
+        if let (Exact::Recognised(Analytic::Plane { normal, .. }), Ok(own)) = (&mut self.exact, own)
+        {
+            let v = |a: [f64; 3]| solidcore::Vec3::new(a[0], a[1], a[2]);
+            let turned = normal_toward(v(*normal), v(own));
+            *normal = [turned.x, turned.y, turned.z];
+        }
+        self
     }
 
     /// What the face's exact surface is.

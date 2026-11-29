@@ -3063,6 +3063,17 @@ pub fn recognised_implicit(k: &Kernel, form: &BSplineSurface) -> Option<Implicit
     None
 }
 
+/// The unit `normal` turned, if need be, to the side `toward` points to (its own where square
+/// to it).
+#[must_use]
+pub fn normal_toward(normal: Vec3, toward: Vec3) -> Vec3 {
+    if normal.dot(toward) < 0.0 {
+        -normal
+    } else {
+        normal
+    }
+}
+
 /// The cylinder of a cone's middle radius over the net's axial extent: within `|t| h / 2` of
 /// the cone, for slope `t` and extent `h` (the caller proves the net within the tolerance of it).
 fn flatten_slight_cone(form: &BSplineSurface, found: Implicit) -> Implicit {
