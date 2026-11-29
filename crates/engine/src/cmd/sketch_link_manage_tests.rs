@@ -1283,10 +1283,10 @@ fn a_frozen_projection_after_its_hole_is_resized_is_stale_and_reprojects_cleanly
     run(&mut s, "sketch.freeze_link", json!({"link":face}));
     run(&mut s, "sketch.finish", json!({}));
     let constraints = s.doc.sketch(sketch).unwrap().constraints.len();
-    // sketch.solve works on the sketch being edited: open it for the call, then leave it as it was.
-    run(&mut s, "sketch.edit", json!({"sketch":sketch}));
-    assert_eq!(run(&mut s, "sketch.solve", json!({"sketch":sketch}))["dof"], 0);
-    run(&mut s, "sketch.finish", json!({}));
+    // sketch.solve works on the sketch being edited only: sketch.inspect reports the same dof of the
+    // evaluated sketch without opening it, so the sketch is never entered and nothing but the
+    // parameter change can move the frozen projection's baseline.
+    assert_eq!(run(&mut s, "sketch.inspect", json!({"sketch":sketch}))["dof"], 0);
     run(&mut s, "parameters.change", json!({"name":"r","expression":"8 mm"}));
     // The rim of the face is now 16 mm across: the frozen projection is stale, by that curve alone.
     let e = reference(&mut s, sketch, &face);
@@ -1310,9 +1310,7 @@ fn a_frozen_projection_after_its_hole_is_resized_is_stale_and_reprojects_cleanly
     assert!((radius - 8.0).abs() < 1e-6, "the curve matches the new edge: {radius}");
     assert_eq!(stored_line_ids(&s, sketch, &face), lines, "the healthy curves keep their ids");
     assert_eq!(s.doc.sketch(sketch).unwrap().constraints.len(), constraints);
-    run(&mut s, "sketch.edit", json!({"sketch":sketch}));
-    assert_eq!(run(&mut s, "sketch.solve", json!({"sketch":sketch}))["dof"], 0);
-    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(run(&mut s, "sketch.inspect", json!({"sketch":sketch}))["dof"], 0);
     let state = s.model.state();
     let evaluated = &state.sketch(sketch).unwrap().sketch;
     let CurveKind::Circle { r, .. } = evaluated.curves[evaluated.curve_index(&own).unwrap()].kind else { panic!("own circle") };
