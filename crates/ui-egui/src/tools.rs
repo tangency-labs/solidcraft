@@ -9,7 +9,6 @@ use solidcraft_engine::geom::prelude::*;
 use crate::SolveApp;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
-use solidcraft_ui_text::tr;
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
@@ -82,6 +81,8 @@ mod centre_align_ui_tests;
 pub enum Kind {
     /// Click points; `n` points complete the shape (0 = chain until finished).
     Draw(usize),
+    /// Draw a freehand stroke with a primary pointer drag.
+    Brush3d,
     /// Pick sketch entities; `n` picks run the command.
     Pick(usize),
     /// Pick one straight line, or two distinct points to align: Horizontal and Vertical (and the
@@ -102,7 +103,8 @@ pub struct Tool {
     /// Picked entity ids.
     pub picks: Vec<String>,
     /// Whether dropping the picks whose curve is gone (the Undo button) emptied the pick list and
-    /// nothing was picked since: a right-click on the view then keeps the tool on.
+    /// nothing was picked since: a right-click on the view then keeps the tool on. Set only for
+    /// the tools that apply on a right-click; the constraint tools end on one whatever they hold.
     pub picks_dropped: bool,
     /// Horizontal/Vertical point references, or the Dimension tool's midpoint snaps.
     pub point_picks: Vec<Value>,
@@ -145,11 +147,13 @@ pub struct Tool {
     pub preselected: bool,
     /// Signals `on_click` not to re-store the tool (used by `Kind::Ext` entity constraints).
     pub finished: bool,
+    pub(crate) brush: crate::brush_3d::Brush,
 }
 
 impl Tool {
     pub fn for_command(id: &str) -> Option<Tool> {
         let (cmd, kind): (&'static str, Kind) = match id {
+            crate::brush_3d::COMMAND => (crate::brush_3d::COMMAND, Kind::Brush3d),
             "sketch.line" => ("sketch.line", Kind::Draw(0)),
             "sketch.rectangle.two_point" => ("sketch.rectangle.two_point", Kind::Draw(2)),
             "sketch.rectangle.center" => ("sketch.rectangle.center", Kind::Draw(2)),
@@ -209,34 +213,37 @@ impl Tool {
             rotatable: crate::sketch_dims::last_rectangle_rotatable(),
             preselected: false,
             finished: false,
+            brush: Default::default(),
         })
     }
 }
 
 pub fn hint(id: &str) -> String {
     match id {
-        "sketch.line" => tr("sketch.hint.line").into(),
-        "sketch.rectangle.two_point" => tr("sketch.hint.rectangle.two_point").into(),
-        "sketch.rectangle.center" => tr("sketch.hint.rectangle.center").into(),
-        "sketch.rectangle.rounded" => tr("sketch.hint.rectangle.rounded").into(),
-        "sketch.rectangle.three_point" => tr("sketch.hint.rectangle.three_point").into(),
-        "sketch.rectangle.edge_center" => tr("sketch.hint.rectangle.edge_center").into(),
-        "sketch.circle.center" => tr("sketch.hint.circle.center").into(),
-        "sketch.arc.three_point" => tr("sketch.hint.arc.three_point").into(),
-        "sketch.arc3d" => tr("sketch.hint.arc3d").into(),
-        "sketch.line3d" => tr("sketch.hint.line3d").into(),
-        "sketch.spline3d" => tr("sketch.hint.spline3d").into(),
-        "sketch.spline3d.control_point" => tr("sketch.hint.spline3d.control_point").into(),
-        "sketch.point3d" => tr("sketch.hint.point3d").into(),
-        "sketch.arc.center_point" => tr("sketch.hint.arc.center_point").into(),
-        "sketch.dimension" => tr("sketch.hint.dimension").into(),
-        "sketch.constraint.horizontal_vertical" => tr("sketch.hint.constraint.horizontal_vertical").into(),
-        "sketch.constraint.horizontal" => tr("sketch.hint.constraint.horizontal").into(),
-        "sketch.constraint.vertical" => tr("sketch.hint.constraint.vertical").into(),
-        "sketch.slot.center_to_center" | "sketch.slot.overall" => tr("sketch.hint.slot").into(),
-        "sketch.constraint.midpoint" => tr("sketch.hint.constraint.midpoint").into(),
-        _ if id.starts_with("sketch.constraint.") => tr("sketch.hint.constraint.generic").into(),
-        _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr("sketch.hint.fallback").into()),
+        crate::brush_3d::COMMAND => tr!("sketch.hint.brush_3d").into(),
+        crate::brush_3d::ERASE => tr!("sketch.hint.erase_ink").into(),
+        "sketch.line" => tr!("sketch.hint.line").into(),
+        "sketch.rectangle.two_point" => tr!("sketch.hint.rectangle.two_point").into(),
+        "sketch.rectangle.center" => tr!("sketch.hint.rectangle.center").into(),
+        "sketch.rectangle.rounded" => tr!("sketch.hint.rectangle.rounded").into(),
+        "sketch.rectangle.three_point" => tr!("sketch.hint.rectangle.three_point").into(),
+        "sketch.rectangle.edge_center" => tr!("sketch.hint.rectangle.edge_center").into(),
+        "sketch.circle.center" => tr!("sketch.hint.circle.center").into(),
+        "sketch.arc.three_point" => tr!("sketch.hint.arc.three_point").into(),
+        "sketch.arc3d" => tr!("sketch.hint.arc3d").into(),
+        "sketch.line3d" => tr!("sketch.hint.line3d").into(),
+        "sketch.spline3d" => tr!("sketch.hint.spline3d").into(),
+        "sketch.spline3d.control_point" => tr!("sketch.hint.spline3d.control_point").into(),
+        "sketch.point3d" => tr!("sketch.hint.point3d").into(),
+        "sketch.arc.center_point" => tr!("sketch.hint.arc.center_point").into(),
+        "sketch.dimension" => tr!("sketch.hint.dimension").into(),
+        "sketch.constraint.horizontal_vertical" => tr!("sketch.hint.constraint.horizontal_vertical").into(),
+        "sketch.constraint.horizontal" => tr!("sketch.hint.constraint.horizontal").into(),
+        "sketch.constraint.vertical" => tr!("sketch.hint.constraint.vertical").into(),
+        "sketch.slot.center_to_center" | "sketch.slot.overall" => tr!("sketch.hint.slot").into(),
+        "sketch.constraint.midpoint" => tr!("sketch.hint.constraint.midpoint").into(),
+        _ if id.starts_with("sketch.constraint.") => tr!("sketch.hint.constraint.generic").into(),
+        _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.fallback").into()),
     }
 }
 
@@ -508,6 +515,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         return;
     }
     match tool.kind {
+        Kind::Brush3d => {}
         Kind::Draw(n) => {
             if let Some(p) = sketch_point_at(app, proj, pos) {
                 // Typed values win over the cursor; lines snap to horizontal/vertical.
@@ -1350,7 +1358,7 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
     let curve = if what == "vertex" { None } else { first("curves") };
     let picked = curve.map(|c| (c, true)).or_else(|| first("points").map(|p| (p, false)));
     if picked.is_some() {
-        app.set_status(solidcraft_ui_text::tr(&format!("sketch.projected_{what}")), false);
+        app.set_status(solidcraft_ui_text::tr_by_id(&format!("sketch.projected_{what}")), false);
     }
     picked
 }
@@ -1418,6 +1426,12 @@ pub fn finish(app: &mut SolveApp) {
         return;
     }
     if crate::sketch_line_arc::finish(app) {
+        return;
+    }
+    if app.tool.take_if(|t| t.kind == Kind::Brush3d).is_some() {
+        if app.status_is_tool_hint {
+            app.status = None;
+        }
         return;
     }
     if let Some(mut t) = app.tool.take_if(|t| t.kind == Kind::Ext) {
@@ -1771,6 +1785,10 @@ fn paint_axis_guide(anchor: Vec2, horizontal: bool, plane: &solidcore_record::Pl
 }
 
 pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
+    if t.kind == Kind::Brush3d {
+        t.brush.paint(painter);
+        return;
+    }
     if crate::sketch3d::preview(app, t, painter, proj) {
         return;
     }

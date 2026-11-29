@@ -82,11 +82,14 @@ pub(crate) struct Draft {
 pub(crate) use imp::loft_piece_by_piece;
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_many_rails,
-    loft_to_point, loft_to_point_with_rails, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_radial, skin_sections,
-    sphere, sweep, sweep_controlled, torus,
+    loft_to_point, loft_to_point_with_rails, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial,
+    skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
-pub(crate) use imp::{extrusion_curves, name_extrusion, name_revolution, revolution_curves};
+pub(crate) use imp::{
+    cylinder_circle, extrusion_curves, loft_curves_of, name_cylinder, name_extrusion, name_loft, name_loft_to_point, name_revolution,
+    name_revolved_primitive, revolution_curves, section_curves,
+};
 
 /// `parts` joined in order in a balanced tree: each part with its neighbour, then each pair with
 /// the next pair, and so on, a part left over at the end of a level carried up as it is. Every
@@ -125,7 +128,7 @@ mod imp {
     use std::collections::BTreeSet;
 
     use solidcore_ops::sweep::Curve as SkinCurve;
-    use solidcore_ops::sweep::railed::{RailFit as SkinFit, RailLoft, RailSection as SkinSection};
+    use solidcore_ops::sweep::railed::{RailFit as SkinFit, RailLoft, SpaceRailSection as SkinSection};
     use solidcraft_smlib::Brep;
     use solidcraft_smlib::sweeps::{Affine, Curve, DraftCorner, Ends, SweepFrame};
 
@@ -459,9 +462,16 @@ mod imp {
     /// right cylinder) while skipping `number_regions`, `broken_at_seams`, and `roles()` curve
     /// sampling. Carries the exact same cap/wall history and construction sources.
     pub(crate) fn cylinder(plane: &Plane, radius: f64, lo: f64, hi: f64, region: &Region2) -> Result<Body> {
-        let distance = hi - lo;
+        let (circle, n) = cylinder_circle(plane, radius, lo);
+        let brep = Brep::extrude(&[circle], n, hi - lo, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
+        let body = body_of(brep, "extrude")?;
+        name_cylinder(body, plane, lo, hi, region)
+    }
+
+    /// The circle [`cylinder`] extrudes, at `lo` along the normal of `plane`, and the unit normal
+    /// it goes along.
+    pub(crate) fn cylinder_circle(plane: &Plane, radius: f64, lo: f64) -> (Curve, [f64; 3]) {
         let base = plane.offset(lo);
-        let top = plane.offset(hi);
         let n = plane.normal();
         let circle = Curve::Arc {
             center: p(base.origin),
@@ -471,8 +481,15 @@ mod imp {
             start: crate::build::SEAM_ANGLE,
             end: crate::build::SEAM_ANGLE + std::f64::consts::TAU,
         };
-        let brep = Brep::extrude(&[circle], p(n), distance, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
-        let body = body_of(brep, "extrude")?;
+        (circle, p(n))
+    }
+
+    /// `body`, a cylinder from `lo` to `hi` along `plane`'s normal, with the history and
+    /// construction sources [`cylinder`] gives its own: the wall swept from the circle, the caps.
+    pub(crate) fn name_cylinder(body: Body, plane: &Plane, lo: f64, hi: f64, region: &Region2) -> Result<Body> {
+        let distance = hi - lo;
+        let base = plane.offset(lo);
+        let top = plane.offset(hi);
         let r = body.record();
         let size = body.size().max(1e-9);
         let tol = (size * 1e-5 + 1e-9).min(0.25 * distance);
@@ -525,7 +542,12 @@ mod imp {
     /// a sphere revolves.
     pub(crate) fn sphere(center: Vec3, radius: f64) -> Result<Body> {
         let brep = Brep::make_sphere(p(center), radius).map_err(|e| failed("sphere", e))?;
-        let body = body_of(brep, "sphere")?;
+        name_revolved_primitive(body_of(brep, "sphere")?)
+    }
+
+    /// A sphere's or torus's history as [`sphere`] and [`torus`] give it: every face swept from
+    /// the one profile segment the solid revolves.
+    pub(crate) fn name_revolved_primitive(body: Body) -> Result<Body> {
         let faces = body.face_count();
         Ok(record::attach(body, &[], Some(vec![record::profile(&[0usize]); faces]), &[]))
     }
@@ -534,9 +556,7 @@ mod imp {
     /// (segment 0) a torus revolves.
     pub(crate) fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
         let brep = Brep::make_torus(p(center), major, minor).map_err(|e| failed("torus", e))?;
-        let body = body_of(brep, "torus")?;
-        let faces = body.face_count();
-        Ok(record::attach(body, &[], Some(vec![record::profile(&[0usize]); faces]), &[]))
+        name_revolved_primitive(body_of(brep, "torus")?)
     }
 
     /// A point a wall is known by: on its edge in the start plane, or inside it; and the piece
@@ -723,6 +743,42 @@ mod imp {
                 }
             })
             .collect())
+    }
+
+    /// The pieces each profile curve of [`curves`] is made of: a piece that joins the one before
+    /// it continues that curve.
+    fn curve_pieces(pieces: &[Piece]) -> Vec<BTreeSet<usize>> {
+        let mut out: Vec<BTreeSet<usize>> = Vec::new();
+        for (i, x) in pieces.iter().enumerate() {
+            match out.last_mut() {
+                Some(run) if x.joins_previous => {
+                    run.insert(i);
+                }
+                _ => out.push(BTreeSet::from([i])),
+            }
+        }
+        out
+    }
+
+    /// The roles with each wall named by the pieces of the profile curve it comes from: `faces[i]`
+    /// is that curve's index for face `i` of the body, `None` for a cap (its role stays).
+    fn named_by_curve(roles: Vec<Role>, faces: &[Option<usize>], pieces: &[Piece]) -> Result<Vec<Role>> {
+        if roles.len() != faces.len() {
+            return Err(KernelError::Failed(format!("sweep history: {} faces, {} profile curves", roles.len(), faces.len())));
+        }
+        let curves = curve_pieces(pieces);
+        roles
+            .into_iter()
+            .zip(faces)
+            .map(|(role, face)| match face {
+                None => Ok(role),
+                Some(k) => curves
+                    .get(*k)
+                    .cloned()
+                    .map(Role::Wall)
+                    .ok_or_else(|| KernelError::Failed(format!("sweep history: profile curve {k} is no piece"))),
+            })
+            .collect()
     }
 
     /// The history the roles give: caps, and walls from their pieces' profile segments.
@@ -1160,10 +1216,12 @@ mod imp {
             })
             .min_by(f64::total_cmp);
         match (&e, tightest) {
-            (solidcraft_smlib::Error::Status(1025), Some(radius)) => KernelError::Invalid(format!(
-                "the profile reaches past the centre of a bend in the path: it must stay inside the radius of every bend it turns towards (the tightest bend here is {} mm)",
-                crate::blend::trimmed_mm(radius)
-            )),
+            (solidcraft_smlib::Error::Status(1025) | solidcraft_smlib::Error::Refused(solidcore_ops::Error::Status(1025)), Some(radius)) => {
+                KernelError::Invalid(format!(
+                    "the profile reaches past the centre of a bend in the path: it must stay inside the radius of every bend it turns towards (the tightest bend here is {} mm)",
+                    crate::blend::trimmed_mm(radius)
+                ))
+            }
             _ => failed("sweep", e),
         }
     }
@@ -2637,6 +2695,20 @@ mod imp {
         loft_roles(body_of(brep, "loft")?, sections, first)
     }
 
+    /// The section curves [`loft`] skins (runs of one curve joined where every section agrees),
+    /// section by section: what another kernel lofts.
+    #[cfg(feature = "backend-occt")]
+    pub(crate) fn loft_curves_of(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<Vec<Curve>>> {
+        loft_section_curves(sections)
+    }
+
+    /// `body`, another kernel's loft of [`loft_curves_of`], with the roles and history [`loft`]
+    /// gives its own.
+    #[cfg(feature = "backend-occt")]
+    pub(crate) fn name_loft(body: Body, sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
+        loft_roles(body, sections, first)
+    }
+
     /// `body`, a loft through `sections` (`first` as [`loft`] takes it), with the roles and the
     /// history its faces and walls have.
     fn loft_roles(body: Body, sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
@@ -2726,7 +2798,7 @@ mod imp {
             cap,
             ..RailLoft::relative(1e-4)
         };
-        let skin = solidcore_ops::sweep::railed::loft_rails(sections, &rail_curves, &how).map_err(|e| KernelError::Invalid(e.to_string()))?;
+        let skin = solidcore_ops::sweep::railed::loft_rails_space(sections, &rail_curves, &how).map_err(|e| KernelError::Invalid(e.to_string()))?;
         let (record, _) = skin.to_record().map_err(|e| KernelError::Invalid(e.to_string()))?;
         Ok(record)
     }
@@ -2746,16 +2818,15 @@ mod imp {
     /// brought to one form, as the one or two rails' loft does (`unified`). Solidcore pairs the
     /// curves by their weights, so a straight curve's weights are solidcore's to give.
     pub(crate) fn skin_sections(matched: &[crate::loft_rails::Section]) -> Result<Vec<SkinSection>> {
-        let unified = crate::loft_rails::unified(matched)?;
+        let unified = crate::loft_rails::resolve_planes(&crate::loft_rails::unified(matched)?);
         Ok(unified
             .iter()
-            .map(|s| {
-                let n = s.plane.normal();
-                SkinSection {
-                    origin: [s.plane.origin.x, s.plane.origin.y, s.plane.origin.z],
-                    normal: [n.x, n.y, n.z],
-                    curves: s.curves.iter().map(skin_nurbs).collect(),
-                }
+            .map(|s| SkinSection {
+                plane: s.plane.map(|pl| {
+                    let n = pl.normal();
+                    ([pl.origin.x, pl.origin.y, pl.origin.z], [n.x, n.y, n.z])
+                }),
+                curves: s.curves.iter().map(skin_nurbs).collect(),
             })
             .collect())
     }
@@ -2771,9 +2842,21 @@ mod imp {
     pub(crate) fn loft_to_point(plane: &Plane, pieces: &[Piece], apex: Vec3) -> Result<Body> {
         let c = curves(plane, pieces)?;
         let brep = Brep::loft_to_point(&c, p(apex)).map_err(|e| failed("loft to a point", e))?;
-        let body = body_of(brep, "loft to a point")?;
+        name_loft_to_point(body_of(brep, "loft to a point")?, plane, pieces)
+    }
+
+    /// `body`, a loft of `pieces` on `plane` to a point, with the roles and history
+    /// [`loft_to_point`] gives its own: the base is the start cap, each wall comes from the
+    /// segment it stands on.
+    pub(crate) fn name_loft_to_point(body: Body, plane: &Plane, pieces: &[Piece]) -> Result<Body> {
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], false)?;
         with_history(body, &roles, pieces)
+    }
+
+    /// The section curves [`loft_to_point`] lofts: what another kernel lofts.
+    #[cfg(feature = "backend-occt")]
+    pub(crate) fn section_curves(plane: &Plane, pieces: &[Piece]) -> Result<Vec<Curve>> {
+        curves(plane, pieces)
     }
 
     /// [`loft_to_point`] following one or two guide `rails` (polylines from the section to the
@@ -2793,16 +2876,22 @@ mod imp {
         with_history(body, &roles, pieces)
     }
 
+    /// Whether the section's pieces lie in one half-plane through the axis: [`screw`]'s own test.
+    pub(crate) fn screw_holds_axis(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3) -> Result<bool> {
+        let c = curves(plane, pieces)?;
+        Brep::screw_section_holds_axis(&c, p(origin), p(axis)).map_err(|e| failed("screw sweep", e))
+    }
+
     /// The profile `pieces` on `plane` carried by a screw motion about the axis through `origin`
     /// along `axis`: `turns` right-handed turns, rising `pitch` per turn.
     pub(crate) fn screw(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
         let c = curves(plane, pieces)?;
         // Walls within a ten-thousandth of the pitch of the true screw surfaces.
         let tolerance = (pitch.abs() * 1e-4).clamp(1e-6, 1e-2);
-        let brep = Brep::screw_sweep(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
+        let (brep, faces) = Brep::screw_sweep_faces(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
         let body = body_of(brep, "screw sweep")?;
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], true)?;
-        with_history(body, &roles, pieces)
+        with_history(body, &named_by_curve(roles, &faces, pieces)?, pieces)
     }
 
     /// [`screw`] with the profile moved `offset(t)` mm off the axis at turn t (negative: towards
