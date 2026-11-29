@@ -361,7 +361,7 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
 /// path begun there, not at the rim's own start at 0°), within the joint test's distance.
 #[test]
 fn a_sweep_round_a_circle_edge_begun_at_a_joint_of_its_pieces_builds() {
-    for scale in [1.0, 10.0] {
+    for scale in [1.0f64, 10.0] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 60.0 * scale}));
@@ -379,7 +379,11 @@ fn a_sweep_round_a_circle_edge_begun_at_a_joint_of_its_pieces_builds() {
         ];
         for (i, (plane, [dx, dy], sided)) in cases.into_iter().enumerate() {
             let (sketch, ring) = (format!("Prof{i}"), format!("Ring{i}"));
-            let (p0, p1) = if i == 0 { ([-60.0 * scale, 30.0 * scale], [-48.0 * scale, 54.0 * scale]) } else { ([48.0 * scale, 30.0 * scale], [60.0 * scale, 54.0 * scale]) };
+            let (p0, p1) = if i == 0 {
+                ([-60.0 * scale, 30.0 * scale], [-48.0 * scale, 54.0 * scale])
+            } else {
+                ([48.0 * scale, 30.0 * scale], [60.0 * scale, 54.0 * scale])
+            };
             let mut params = json!({"plane": plane, "name": sketch});
             if i == 0 {
                 params["flip"] = json!("y");
