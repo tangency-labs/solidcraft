@@ -4,7 +4,9 @@
 //! The loop does what eframe's wgpu integration does: input goes to each window's egui-winit
 //! state, `RedrawRequested` runs that window's pass and paints it, egui's repaint requests (also
 //! from other threads) wake the loop through its proxy, and the viewport commands of each pass
-//! are applied to its window. Every egui viewport gets a native window:
+//! are applied to its window. A hidden or minimized window gets no `RedrawRequested` on Windows,
+//! so the loop paints it itself when its repaint is due, at most every 100 ms. Every egui viewport
+//! gets a native window:
 //! - the main window (`ViewportId::ROOT`) runs [`App::ui`];
 //! - a deferred viewport (`Context::show_viewport_deferred`) runs its own callback in its own pass;
 //! - an immediate viewport (`Context::show_viewport_immediate`) runs inside its parent's pass and
@@ -20,6 +22,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::{
     DeferredViewportUiCallback, ImmediateViewport, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, ViewportIdMap, ViewportIdPair,
@@ -33,6 +36,11 @@ use winit::window::{Window, WindowId};
 
 use crate::painter::Painter;
 use egui_wgpu::{RenderState, WgpuConfiguration, WgpuError};
+
+/// How soon the loop paints a window that the window system will not ask to repaint. eframe uses
+/// the same interval for invisible windows: long enough not to busy-loop, short enough that a
+/// viewport command such as `Visible(true)` is applied promptly.
+const HIDDEN_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// What runs in the main window.
 pub trait App {
@@ -249,6 +257,18 @@ impl Viewport {
     fn ask_repaint(&mut self, when: Instant) {
         self.repaint_at = Some(self.repaint_at.map_or(when, |at| at.min(when)));
     }
+
+    /// Asks for a repaint, but no sooner than [`HIDDEN_WINDOW_REPAINT_INTERVAL`] for a window that
+    /// the window system will not ask to paint: else a pass's own request would paint it in a loop.
+    fn ask_repaint_throttled(&mut self, when: Instant) {
+        self.ask_repaint(throttled_repaint_at(Instant::now(), when, self.paints_itself()));
+    }
+
+    /// Whether the loop paints this viewport itself: a hidden or minimized window gets no
+    /// `RedrawRequested` on Windows.
+    fn paints_itself(&self) -> bool {
+        self.window.as_ref().is_some_and(|window| paints_without_redraw_request(window.is_visible(), window.is_minimized()))
+    }
 }
 
 /// What the loop and the immediate viewport renderer share.
@@ -422,7 +442,7 @@ impl Shared {
                 None => viewport.deferred_commands.extend(commands),
             }
             if repaint_delay < std::time::Duration::MAX {
-                viewport.ask_repaint(Instant::now() + repaint_delay);
+                viewport.ask_repaint_throttled(Instant::now() + repaint_delay);
             }
         }
         // A pass only lists the viewports it showed; the main window always stays.
@@ -682,7 +702,7 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
                     return;
                 }
                 if let Some(v) = shared.viewports.get_mut(&viewport) {
-                    v.ask_repaint(when);
+                    v.ask_repaint_throttled(when);
                 }
             }
         }
@@ -762,14 +782,44 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
             }
         }
         let now = Instant::now();
+        let mut paint_here: Vec<ViewportId> = Vec::new();
+        for (id, viewport) in self.shared.borrow().viewports.iter() {
+            let Some(window) = &viewport.window else { continue };
+            match due_repaint(viewport.repaint_at, now, paints_without_redraw_request(window.is_visible(), window.is_minimized())) {
+                DueRepaint::PaintInLoop => paint_here.push(*id),
+                DueRepaint::AskWindow => window.request_redraw(),
+                DueRepaint::Wait => {}
+            }
+        }
+        for id in paint_here {
+            self.paint(event_loop, id);
+            let after = Instant::now();
+            let mut shared = self.shared.borrow_mut();
+            let Some(viewport) = shared.viewports.get_mut(&id) else { continue };
+            // The window system will not ask again, so keep the next pass at least one interval
+            // away from the one that just ended; the pass may have asked for one of its own.
+            if viewport.paints_itself()
+                && let Some(at) = viewport.repaint_at
+            {
+                viewport.repaint_at = Some(at.max(after + HIDDEN_WINDOW_REPAINT_INTERVAL));
+            }
+        }
+        // A pass sets the deadline of every viewport it showed, not only its own, so collect
+        // every deadline again after the paints.
+        let now = Instant::now();
         let mut next: Option<Instant> = None;
         for viewport in self.shared.borrow().viewports.values() {
-            match (viewport.repaint_at, &viewport.window) {
-                // Still hidden: the next turn of the loop paints it (above).
-                (Some(at), Some(_)) if at <= now && cfg!(windows) && viewport.show_after_paint => next = Some(now),
-                (Some(at), Some(window)) if at <= now => window.request_redraw(),
-                (Some(at), Some(_)) => next = Some(next.map_or(at, |n| n.min(at))),
-                _ => {}
+            let Some(window) = &viewport.window else { continue };
+            match due_repaint(viewport.repaint_at, now, paints_without_redraw_request(window.is_visible(), window.is_minimized())) {
+                // A window the window system will not ask for is painted by the next pass; wake
+                // for it at once.
+                DueRepaint::PaintInLoop => next = Some(now),
+                DueRepaint::AskWindow => window.request_redraw(),
+                DueRepaint::Wait => {
+                    if let Some(at) = viewport.repaint_at {
+                        next = Some(next.map_or(at, |n| n.min(at)));
+                    }
+                }
             }
         }
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
@@ -793,12 +843,94 @@ fn repaint_still_wanted(current: u64, asked_in: u64) -> bool {
     current == asked_in || asked_in.checked_add(1) == Some(current)
 }
 
+/// Whether a window in these states gets no `RedrawRequested` from the window system, so the loop
+/// must paint it itself. A hidden or minimized window gets no such event on Windows.
+fn paints_without_redraw_request(visible: Option<bool>, minimized: Option<bool>) -> bool {
+    visible == Some(false) || minimized == Some(true)
+}
+
+/// What the loop does for a window whose repaint time has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DueRepaint {
+    /// Ask the window system for a `RedrawRequested`.
+    AskWindow,
+    /// Paint it in the loop: the window system will not ask.
+    PaintInLoop,
+    /// The repaint time is still ahead, or the window has none.
+    Wait,
+}
+
+/// The repaint time to keep at `now`: for a window the window system will not ask to paint, no
+/// sooner than one interval away, so a pass's own request cannot paint it in a loop.
+fn throttled_repaint_at(now: Instant, when: Instant, paints_itself: bool) -> Instant {
+    if paints_itself { when.max(now + HIDDEN_WINDOW_REPAINT_INTERVAL) } else { when }
+}
+
+/// Picks the loop's action for one window at `now`. Kept free of [`Window`] so a test can run it
+/// where no window can be opened.
+fn due_repaint(repaint_at: Option<Instant>, now: Instant, paints_itself: bool) -> DueRepaint {
+    match repaint_at {
+        Some(at) if at <= now => {
+            if paints_itself {
+                DueRepaint::PaintInLoop
+            } else {
+                DueRepaint::AskWindow
+            }
+        }
+        _ => DueRepaint::Wait,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use web_time::Instant;
+
+    use super::{DueRepaint, due_repaint, paints_without_redraw_request, throttled_repaint_at};
+
     #[test]
     fn a_repaint_asked_for_during_the_last_pass_still_paints() {
         assert!(super::repaint_still_wanted(7, 7), "asked before the running pass ended");
         assert!(super::repaint_still_wanted(8, 7), "asked during the pass that just ended");
         assert!(!super::repaint_still_wanted(9, 7), "a later pass already met it");
+    }
+
+    #[test]
+    fn a_hidden_or_minimized_window_is_painted_by_the_loop_when_due() {
+        let now = Instant::now();
+        let due = Some(now - Duration::from_millis(1));
+        assert_eq!(due_repaint(due, now, true), DueRepaint::PaintInLoop, "the loop must paint a window the window system will not");
+        assert_eq!(due_repaint(due, now, false), DueRepaint::AskWindow, "a visible window still asks the window system");
+    }
+
+    #[test]
+    fn a_repaint_ahead_is_waited_for() {
+        let now = Instant::now();
+        let later = Some(now + Duration::from_millis(100));
+        assert_eq!(due_repaint(later, now, true), DueRepaint::Wait);
+        assert_eq!(due_repaint(None, now, true), DueRepaint::Wait);
+    }
+
+    #[test]
+    fn a_window_the_system_does_not_ask_for_repaints_no_sooner_than_one_interval() {
+        let now = Instant::now();
+        let asked = now + Duration::from_millis(1);
+        assert_eq!(
+            throttled_repaint_at(now, asked, true),
+            now + super::HIDDEN_WINDOW_REPAINT_INTERVAL,
+            "a pass's own request cannot paint a hidden window in a loop"
+        );
+        assert_eq!(throttled_repaint_at(now, asked, false), asked, "a visible window keeps its time");
+        let later = now + Duration::from_millis(500);
+        assert_eq!(throttled_repaint_at(now, later, true), later, "a later request stays later");
+    }
+
+    #[test]
+    fn only_a_hidden_or_minimized_window_paints_without_a_request() {
+        assert!(paints_without_redraw_request(Some(false), Some(false)), "hidden");
+        assert!(paints_without_redraw_request(Some(true), Some(true)), "minimized");
+        assert!(!paints_without_redraw_request(Some(true), Some(false)), "visible");
+        assert!(!paints_without_redraw_request(None, None), "unknown on this platform");
     }
 }

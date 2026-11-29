@@ -385,12 +385,16 @@ fn geometry(sk: &Sketch, source: usize, forward: bool, d: f64, divisions: usize,
     let cubics = fit_beziers_mode(&points, periodic && closed)?;
     let allowance = (*work).min(65_536);
     let mut budget = allowance;
-    let mut result =
-        restricted.iter().zip(&cubics).try_for_each(|(h, c)| certify(h, c, d, Certificate { tolerance, align_midpoints: false }, 0, &mut budget));
-    if result.is_err() && (divisions == 256 || pieces.len().saturating_mul(divisions.saturating_mul(2)) >= crate::MAX_SPLINE_POINTS) {
-        result =
-            restricted.iter().zip(&cubics).try_for_each(|(h, c)| certify(h, c, d, Certificate { tolerance, align_midpoints: true }, 0, &mut budget));
-    }
+    // Each span stands on its own certificate, and either correspondence proves it. The
+    // parameter-matched proof only converges where the fitted cubic keeps the source's
+    // parameter speed; elsewhere its midpoint error is a speed mismatch, not a distance,
+    // and only node refinement shrank it, so a smooth offset took 64 nodes per source
+    // piece. The aligned proof measures the real distance at every split, so the nodes
+    // stay as few as the tolerance allows (the trimmed offset's fit already does this).
+    let result = restricted.iter().zip(&cubics).try_for_each(|(h, c)| {
+        certify(h, c, d, Certificate { tolerance, align_midpoints: false }, 0, &mut budget)
+            .or_else(|_| certify(h, c, d, Certificate { tolerance, align_midpoints: true }, 0, &mut budget))
+    });
     *work -= allowance - budget;
     result?;
     verify_simple(&points, &cubics, closed)?;
@@ -813,6 +817,63 @@ mod tests {
         assert!(certify(&stationary, &cubic, 2.0, proof, 0, &mut budget).is_err());
     }
 
+    /// The largest distance, sampled densely, between the offset `d` of `source` and the
+    /// cubic interpolant through its exact normal points at `divisions` uniform spans per
+    /// piece: what the stored nodes give at that density, measured apart from the certificate.
+    fn sampled_fit_error(sk: &Sketch, source: usize, d: f64, divisions: usize, periodic: bool) -> f64 {
+        let pieces = sk.exact_segs(source).unwrap();
+        let mut nodes = vec![normal_point(&pieces[0], 0.0, d).unwrap()];
+        for piece in &pieces {
+            for i in 1..=divisions {
+                nodes.push(normal_point(piece, i as f64 / divisions as f64, d).unwrap());
+            }
+        }
+        if periodic {
+            let first = nodes[0];
+            *nodes.last_mut().unwrap() = first;
+        }
+        let mut worst = 0.0_f64;
+        for c in fit_beziers_mode(&nodes, periodic).unwrap() {
+            let cubic = Seg2::Cubic { p0: c[0], p1: c[1], p2: c[2], p3: c[3] };
+            for j in 0..=64 {
+                let p = cubic.point_at(j as f64 / 64.0);
+                let distance = pieces.iter().map(|s| s.point_at(s.closest_param(p)).dist(p)).fold(f64::INFINITY, f64::min);
+                worst = worst.max((distance - d.abs()).abs());
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn a_smooth_spline_offset_takes_no_more_nodes_than_its_tolerance_needs() {
+        // The owner, 2026-11-29: sketch offsets made tons of segments. A 6-point open
+        // spline's offset took 321 nodes (64 per piece) and a 7-point closed one 449,
+        // because only node refinement could shrink the parameter-matched proof.
+        // Within the uniform dyadic node roles, the offset now stops at the first count
+        // whose fit stays within the tolerance: half as many nodes would not.
+        let open = [(0.0, 0.0), (30.0, 20.0), (60.0, -5.0), (95.0, 15.0), (125.0, 0.0), (150.0, 25.0)];
+        let closed = [(0.0, 0.0), (45.0, -15.0), (90.0, 6.0), (105.0, 54.0), (60.0, 84.0), (15.0, 66.0), (-12.0, 30.0)];
+        for (coords, periodic) in [(&open[..], false), (&closed[..], true)] {
+            for distance in [3.0, -3.0, 8.0, 0.5] {
+                let mut sk = Sketch::new();
+                let mut pts: Vec<usize> = coords.iter().map(|(x, y)| sk.add_point(Vec2::new(*x, *y), None).unwrap()).collect();
+                if periodic {
+                    pts.push(pts[0]);
+                }
+                let source =
+                    sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None, handles: Vec::new() }, None).unwrap();
+                let output = sk.add_freeform_offset(source, true, distance).unwrap();
+                let record = sk.freeform_offsets[0].clone();
+                assert_eq!(sk.curves[output].kind.point_ids().len(), record.pieces * record.divisions + 1);
+                assert!(sampled_fit_error(&sk, source, distance, record.divisions, periodic) < OFFSET_TOLERANCE);
+                if record.divisions > 1 {
+                    let coarser = sampled_fit_error(&sk, source, distance, record.divisions / 2, periodic);
+                    assert!(coarser > OFFSET_TOLERANCE, "{periodic} {distance}: {} divisions would have done ({coarser})", record.divisions / 2);
+                }
+            }
+        }
+    }
+
     fn ellipse() -> (Sketch, usize) {
         let mut sketch = Sketch::new();
         let center = sketch.add_point(Vec2::ZERO, None).unwrap();
@@ -835,7 +896,10 @@ mod tests {
                 for span in 0..record.divisions {
                     for t in [0.0, 0.13, 0.41, 0.79, 1.0] {
                         let want = normal_point(source_piece, (span as f64 + t) / record.divisions as f64, -1.0).unwrap();
-                        let got = curve[piece * record.divisions + span].point_at(t);
+                        // A distance, not a parameter match: the certificate proves how far the
+                        // span lies from the offset, not that it runs at the source's speed.
+                        let span = curve[piece * record.divisions + span];
+                        let got = span.point_at(span.closest_param(want));
                         assert!(got.dist(want) <= OFFSET_TOLERANCE, "{got:?} vs {want:?}");
                     }
                 }
@@ -949,7 +1013,8 @@ mod tests {
                 for span in 0..current.divisions {
                     let t = 0.371;
                     let want = normal_point(source, (span as f64 + t) / current.divisions as f64, current.distance).unwrap();
-                    assert!(output_pieces[piece * current.divisions + span].point_at(t).dist(want) < OFFSET_TOLERANCE);
+                    let span = output_pieces[piece * current.divisions + span];
+                    assert!(span.point_at(span.closest_param(want)).dist(want) < OFFSET_TOLERANCE);
                 }
             }
         }
@@ -1002,7 +1067,8 @@ mod tests {
                     for j in 0..record.divisions {
                         for t in [0.0, 0.13, 0.41, 0.79, 1.0] {
                             let exact = normal_point(piece, (j as f64 + t) / record.divisions as f64, record.distance).unwrap();
-                            let got = sk.exact_segs(output).unwrap()[i * record.divisions + j].point_at(t);
+                            let span = sk.exact_segs(output).unwrap()[i * record.divisions + j];
+                            let got = span.point_at(span.closest_param(exact));
                             assert!(got.dist(exact) <= OFFSET_TOLERANCE);
                             if source == 0 {
                                 // Independent ellipse implicit-gradient normal, rather
