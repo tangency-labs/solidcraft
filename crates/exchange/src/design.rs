@@ -115,6 +115,9 @@ impl Design {
                         (Quantity::Length(l), ParameterValue::Quantity(Quantity::Length(_))) => (l.0, " mm"),
                         (Quantity::Angle(a), ParameterValue::Quantity(Quantity::Angle(_))) => (a.0, " rad"),
                         (Quantity::Number(n), ParameterValue::Quantity(Quantity::Number(_))) => (*n, ""),
+                        (Quantity::Mass(m), ParameterValue::Quantity(Quantity::Mass(_))) => (m.0, " g"),
+                        (Quantity::Volume(v), ParameterValue::Quantity(Quantity::Volume(_))) => (v.0, " mm³"),
+                        (Quantity::Area(a), ParameterValue::Quantity(Quantity::Area(_))) => (a.0, " mm²"),
                         (q, ParameterValue::Text(_)) => return Err(bad(format!("a text parameter takes a quoted text, not {q:?}"))),
                         (q, _) => return Err(bad(format!("{q:?} is not of the parameter's kind ({:?})", p.value))),
                     };

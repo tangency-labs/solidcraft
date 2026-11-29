@@ -10,8 +10,8 @@ use common::*;
 use solidcore_record::Vec3;
 use solidcraft_doc::{Document, FeatureKind, Model, Operation, UserMaterial, dir_expr, point_expr};
 use solidcraft_exchange::{
-    BodyName, Elasticity, Error, FaceName, MaterialAxes, Mm, Options, Override, ParameterValue, Point, Property, Quantity, Radians, Snapshot,
-    Surface, Tolerance, from_json, open, to_json,
+    BodyName, Elasticity, Error, FaceName, Grams, MaterialAxes, Mm, Mm2, Mm3, Options, Override, ParameterValue, Point, Property, Quantity, Radians,
+    Snapshot, Surface, Tolerance, from_json, open, to_json,
 };
 
 fn face_names(s: &Snapshot) -> BTreeSet<FaceName> {
@@ -183,6 +183,36 @@ fn materials_carry_density_and_card_properties() {
     let one = open(&bytes(&doc)).unwrap().snapshot(&Options::default().with_bodies(vec![BodyName::from("Body1")])).unwrap();
     assert_eq!(one.bodies.len(), 1);
     assert_eq!(one.materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Steel"]);
+}
+
+#[test]
+fn a_parameter_keeps_its_value_in_its_kinds_unit_whatever_unit_it_shows() {
+    let mut doc = box_doc("20 mm");
+    doc.set_param("M", "2 kg", Some("kg"), None).unwrap();
+    doc.set_param("V", "3 cm³", Some("cm³"), None).unwrap();
+    doc.set_param("A", "4 cm²", Some("cm²"), None).unwrap();
+    doc.set_param("W", "2 cm", Some("cm"), None).unwrap();
+    doc.set_param("T", "0.5 rad", Some("rad"), None).unwrap();
+    let design = open(&bytes(&doc)).unwrap();
+    let value = |snapshot: &Snapshot, name: &str| snapshot.parameters.iter().find(|p| p.name == *name).unwrap().value.clone();
+    let before = design.snapshot(&Options::default()).unwrap();
+    assert_eq!(value(&before, "M"), ParameterValue::Quantity(Quantity::Mass(Grams(2000.0))));
+    assert_eq!(value(&before, "V"), ParameterValue::Quantity(Quantity::Volume(Mm3(3000.0))));
+    assert_eq!(value(&before, "A"), ParameterValue::Quantity(Quantity::Area(Mm2(400.0))));
+    // A parameter shown in another unit than mm or degrees still has its value in mm or radians.
+    assert_eq!(value(&before, "W"), ParameterValue::Quantity(Quantity::Length(Mm(20.0))));
+    let ParameterValue::Quantity(Quantity::Angle(t)) = value(&before, "T") else { panic!("an angle") };
+    assert!((t.0 - 0.5).abs() < 1e-12, "{t:?}");
+    let options = Options::default()
+        .with_override("M", Quantity::Mass(Grams(500.0)))
+        .with_override("V", Quantity::Volume(Mm3(10.0)))
+        .with_override("A", Quantity::Area(Mm2(20.0)));
+    let after = design.snapshot(&options).unwrap();
+    assert_eq!(value(&after, "M"), ParameterValue::Quantity(Quantity::Mass(Grams(500.0))));
+    assert_eq!(value(&after, "V"), ParameterValue::Quantity(Quantity::Volume(Mm3(10.0))));
+    assert_eq!(value(&after, "A"), ParameterValue::Quantity(Quantity::Area(Mm2(20.0))));
+    let refused = design.snapshot(&Options::default().with_override("M", Quantity::Length(Mm(1.0))));
+    assert!(matches!(refused, Err(Error::ParameterValue { .. })), "a length for a mass");
 }
 
 #[test]

@@ -16,6 +16,21 @@ pub struct Mm(pub f64);
 #[serde(transparent)]
 pub struct Radians(pub f64);
 
+/// A mass in grams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Grams(pub f64);
+
+/// A volume in cubic millimetres.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Mm3(pub f64);
+
+/// An area in square millimetres.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Mm2(pub f64);
+
 /// Arithmetic and display for a quantity newtype over `f64`.
 macro_rules! quantity_ops {
     ($($name:ident: $unit:literal;)*) => {$(
@@ -65,6 +80,9 @@ macro_rules! quantity_ops {
 quantity_ops! {
     Mm: "mm";
     Radians: "rad";
+    Grams: "g";
+    Mm3: "mm³";
+    Mm2: "mm²";
 }
 
 impl Mm {
@@ -200,7 +218,8 @@ impl Default for Transform {
     }
 }
 
-/// A number with what it measures. JSON: `{"length": 3.0}`, `{"angle": 0.5}`, `{"number": 4}`.
+/// A number with what it measures. JSON: `{"length": 3.0}`, `{"angle": 0.5}`, `{"number": 4}`,
+/// `{"mass": 7.85}`, `{"volume": 1000.0}`, `{"area": 100.0}`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -209,6 +228,9 @@ pub enum Quantity {
     Angle(Radians),
     /// A count, a factor or another unit-less number.
     Number(f64),
+    Mass(Grams),
+    Volume(Mm3),
+    Area(Mm2),
 }
 
 impl From<Mm> for Quantity {

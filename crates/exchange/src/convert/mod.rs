@@ -11,8 +11,8 @@ use solidcraft_doc::expr::{Kind, unit_info};
 use solidcraft_doc::physical_material::{self as pm, PropertyData, ValidatedCard};
 
 use crate::schema::{
-    Conditions, Elasticity, Material, MaterialAxes, MaterialName, MaterialProperty, Mm, Parameter, ParameterName, ParameterSource, ParameterValue,
-    Property, Quantity, Radians,
+    Conditions, Elasticity, Grams, Material, MaterialAxes, MaterialName, MaterialProperty, Mm, Mm2, Mm3, Parameter, ParameterName, ParameterSource,
+    ParameterValue, Property, Quantity, Radians,
 };
 
 /// What is left of the snapshot's face, triangle and control point limits.
@@ -22,12 +22,15 @@ pub(crate) struct Budget {
     pub(crate) control_points: usize,
 }
 
-/// A value of `kind` in its canonical unit (mm, radians) as a quantity.
+/// A value of `kind` in its canonical unit (mm, radians, grams, mm³, mm²) as a quantity.
 pub(crate) fn quantity(kind: Kind, v: f64) -> Quantity {
     match kind {
         Kind::Length => Quantity::Length(Mm(v)),
         Kind::Angle => Quantity::Angle(Radians(v)),
         Kind::Unitless => Quantity::Number(v),
+        Kind::Mass => Quantity::Mass(Grams(v)),
+        Kind::Volume => Quantity::Volume(Mm3(v)),
+        Kind::Area => Quantity::Area(Mm2(v)),
     }
 }
 
@@ -40,9 +43,11 @@ pub(crate) fn parameters(doc: &Document) -> Vec<Parameter> {
             } else if solidcraft_doc::text_params::is_text_unit(&r.unit) {
                 ParameterValue::Text(r.expression.clone())
             } else {
-                // The table's value is in the unit it shows; the snapshot's in mm or radians.
+                // The table's value is in its kind's canonical unit (mm, grams, mm³, mm²) whatever
+                // unit the row shows, except that an angle is in degrees; the snapshot's is radians.
                 match (r.value.filter(|v| v.is_finite()), unit_info(&r.unit)) {
-                    (Some(v), Some((kind, scale))) => ParameterValue::Quantity(quantity(kind, v * scale)),
+                    (Some(v), Some((Kind::Angle, _))) => ParameterValue::Quantity(quantity(Kind::Angle, v.to_radians())),
+                    (Some(v), Some((kind, _))) => ParameterValue::Quantity(quantity(kind, v)),
                     _ => ParameterValue::Invalid,
                 }
             };

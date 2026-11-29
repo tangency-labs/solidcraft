@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 pub use body::{Body, Bounds, ControlPoint, Curve, Edge, Face, Knots, Mass, Surface, Vertex};
 pub use edit::{AppliedEdit, Edit};
 pub use feature::{Feature, FeatureKind, Input, Operation, Profile, Sketch, SketchCurve};
-pub use geometry::{Direction, Frame, LengthUnit, Mm, Plane, Point, Point2, Quantity, Radians, Transform};
+pub use geometry::{Direction, Frame, Grams, LengthUnit, Mm, Mm2, Mm3, Plane, Point, Point2, Quantity, Radians, Transform};
 pub use ids::{BodyName, EdgeIndex, EdgeName, FaceIndex, FaceName, FeatureId, MaterialName, MeshVertex, ParameterName, VertexIndex, VertexName};
 pub use material::{Conditions, Elasticity, Material, MaterialAxes, MaterialProperty, Property};
 pub use parameter::{Parameter, ParameterSource, ParameterValue};
