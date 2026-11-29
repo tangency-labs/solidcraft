@@ -45,6 +45,7 @@ pub(crate) fn source_sketches(source: &LinkSource) -> Result<std::collections::B
                 sketches.insert(*sketch);
             }
             LinkSource::Intersection { a, b } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
+            LinkSource::FaceOffset { from, .. } => pending.push((from.as_ref(), depth + 1)),
             _ => {}
         }
     }
@@ -365,6 +366,7 @@ enum CacheQuery {
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: Vec<usize> },
     FaceIndices { indices: Vec<usize>, skip: Vec<usize> },
+    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
 }
 
 enum CacheQueryRef<'a> {
@@ -378,6 +380,7 @@ enum CacheQueryRef<'a> {
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
     FaceIndices { indices: &'a [usize], skip: &'a std::collections::BTreeSet<usize> },
+    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
 }
 
 impl CacheQuery {
@@ -397,6 +400,10 @@ impl CacheQuery {
             (Self::FaceIndices { indices, skip }, CacheQueryRef::FaceIndices { indices: q_indices, skip: q_skip }) => {
                 indices.as_slice() == *q_indices && skip_matches(skip, q_skip)
             }
+            (
+                Self::FaceOffset { at, edge, distance, tolerance },
+                CacheQueryRef::FaceOffset { at: q_at, edge: q_edge, distance: q_distance, tolerance: q_tolerance },
+            ) => at == q_at && edge == q_edge && distance == q_distance && tolerance == q_tolerance,
             _ => false,
         }
     }
@@ -451,6 +458,13 @@ impl CacheQueryRef<'_> {
                 indices.hash(state);
                 hash_skip(skip, state);
             }
+            Self::FaceOffset { at, edge, distance, tolerance } => {
+                10u8.hash(state);
+                at.hash(state);
+                edge.hash(state);
+                distance.hash(state);
+                tolerance.hash(state);
+            }
         }
     }
 
@@ -466,6 +480,9 @@ impl CacheQueryRef<'_> {
             Self::NamedEdge { index, near } => CacheQuery::NamedEdge { index: *index, near: *near },
             Self::NamedFace { index, at, skip } => CacheQuery::NamedFace { index: *index, at: *at, skip: skip.iter().copied().collect() },
             Self::FaceIndices { indices, skip } => CacheQuery::FaceIndices { indices: indices.to_vec(), skip: skip.iter().copied().collect() },
+            Self::FaceOffset { at, edge, distance, tolerance } => {
+                CacheQuery::FaceOffset { at: *at, edge: *edge, distance: *distance, tolerance: *tolerance }
+            }
         }
     }
 }
@@ -698,6 +715,21 @@ fn cache_lookup<'a>(
             let (first, side_a) = intersection_side(st, a)?;
             let (second, side_b) = intersection_side(st, b)?;
             (first, Some(second), CacheQueryRef::Intersection { a: side_a, b: side_b })
+        }
+        // An offset from a sketch curve changes with that sketch; one from an edge of the face's
+        // own body changes only with that body.
+        LinkSource::FaceOffset { body, at, from, distance, tolerance } => {
+            let LinkSource::Edge { body: of, at: edge } = from.as_ref() else { return None };
+            if !of.is_empty() && of != body {
+                return None;
+            }
+            let query = CacheQueryRef::FaceOffset {
+                at: vec3_bits(*at),
+                edge: vec3_bits(*edge),
+                distance: distance.to_bits(),
+                tolerance: tolerance.map(f64::to_bits),
+            };
+            (st.body(body)?, None, query)
         }
         _ => return None,
     };
@@ -953,6 +985,12 @@ fn resolve_uncached(
                     exact = vec![Vec::new(); wires.len()];
                 }
             }
+            Vec::new()
+        }
+        LinkSource::FaceOffset { .. } => {
+            let (found, size, offset) = face_offset(st, src)?;
+            source = found;
+            (wires, exact) = joined_wires(offset.curves, size * 1e-6)?;
             Vec::new()
         }
         LinkSource::Spun { body, origin, dir } => {
@@ -1254,6 +1292,62 @@ fn reversed(c: &WireCurve) -> Option<WireCurve> {
 
 /// Curve `ci` of the solved sketch `ss` as its exact pieces in space, in the order its polyline
 /// runs; none where a piece has no record curve.
+/// The offset a [`LinkSource::FaceOffset`] gives in `st` ([`crate::kernel::offset_on_face`]): the
+/// source as found again (the face's point moved onto it, the body named), the size of the face's
+/// body, and the kernel's result: its curves, how far they may be from the true offset, whether
+/// they are exact and whether the face's boundary cut them.
+pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, crate::kernel::FaceOffset)> {
+    let LinkSource::FaceOffset { body, at, from, distance, tolerance } = src else {
+        return Err(DocError::Invalid("not an offset curve".into()));
+    };
+    let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
+    let (bi, mesh) = body_mesh(st, body, *at)?;
+    let (f, q, d) = nearest_face(&mesh, *at).ok_or_else(|| lost("the face"))?;
+    let size = mesh.bounds().diagonal().max(1e-9);
+    if d > size * 0.25 {
+        return Err(lost("the face"));
+    }
+    let target = st
+        .bodies
+        .get(bi)
+        .filter(|b| !b.body.is_mesh())
+        .ok_or_else(|| DocError::Invalid("an offset curve needs a face of a solid or surface body, not a mesh".into()))?;
+    let face = usize::try_from(f).map_err(|_| DocError::Invalid("face index exceeds platform limit".into()))?;
+    let tol = tolerance.unwrap_or(solidcraft_sketch::FACE_OFFSET_TOLERANCE);
+    let (from, offset) = match from.as_ref() {
+        LinkSource::Edge { body: of, at: e } => {
+            if !of.is_empty() && *of != target.name {
+                return Err(DocError::Invalid(format!("the edge must be an edge of the face, on {}, not of {of}", target.name)));
+            }
+            let r = crate::kernel::offset_on_face(&target.body, face, crate::kernel::OffsetFrom::Edge(*e), *distance, q, tol)?;
+            // The edge's point moved onto it, as an edge link's is: the link follows the edge.
+            let at = r.edge_at.unwrap_or(*e);
+            (LinkSource::Edge { body: target.name.clone(), at }, r)
+        }
+        LinkSource::SketchCurve { sketch, curve } => {
+            let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
+            let pieces = match ss.sketch.curve_index(curve) {
+                Some(ci) => sketch_curves(ss, ci),
+                // A 3D curve of that sketch (a wire): its exact pieces.
+                None => {
+                    let wi = ss.sketch.wire_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
+                    let wire = ss.sketch.wires.get(wi).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
+                    if wire.exact.is_empty() { wire.control_curve().into_iter().collect() } else { wire.exact.clone() }
+                }
+            };
+            if pieces.is_empty() {
+                return Err(DocError::Invalid(format!("sketch curve {curve} has no exact form to offset")));
+            }
+            let curves: Vec<(solidcore_record::brep::Curve, [f64; 2])> = pieces.into_iter().map(|w| (w.curve, w.interval)).collect();
+            let r = crate::kernel::offset_on_face(&target.body, face, crate::kernel::OffsetFrom::Curves(&curves), *distance, q, tol)?;
+            (from.as_ref().clone(), r)
+        }
+        _ => return Err(DocError::Invalid("an offset curve is taken from an edge of the face or a curve of another sketch lying on it".into())),
+    };
+    let found = LinkSource::FaceOffset { body: target.name.clone(), at: q, from: Box::new(from), distance: *distance, tolerance: *tolerance };
+    Ok((found, size, offset))
+}
+
 fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<WireCurve> {
     let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
     segs.iter()
@@ -1323,15 +1417,17 @@ fn saved_spline_pieces(sk: &Sketch, id: &str, geom: Vec<LinkGeom>, names: &[Stri
     if held.len() < 2 {
         return (geom, names.to_vec(), Vec::new());
     }
-    let ends: Vec<Vec2> = held.iter().flat_map(|(_, e)| *e).collect();
     let named = names.len() == geom.len();
     let mut out = Vec::with_capacity(geom.len());
     let mut out_names = Vec::with_capacity(names.len());
     let mut pieces_of = Vec::new();
     for (i, g) in geom.into_iter().enumerate() {
         let name = names.get(i).cloned().unwrap_or_default();
+        // Only the held pieces of this edge (by its name) cut it: another edge's end near one
+        // of its knots is no place to cut it.
+        let ends: Vec<Vec2> = held.iter().filter(|(k, _)| !name.is_empty() && held_names.get(*k) == Some(&name)).flat_map(|(_, e)| *e).collect();
         let cut = match &g {
-            LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(n) } => {
+            LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(n) } if ends.len() >= 4 => {
                 let spline = solidcraft_kernel::projection::PlanarSpline {
                     degree: usize::from(*degree),
                     knots: n.knots.clone(),
@@ -1768,10 +1864,16 @@ fn resolve_anchored_face_omitting(
     anchor: &crate::FaceAnchor,
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
-    let body = st.body(&anchor.target.body).ok_or_else(|| lost("anchored projection body"))?;
+    let body = doc.anchored_body(st, &anchor.target).ok_or_else(|| lost("anchored projection body"))?;
     // The sketch's plane says when the face was found by fallback; its projection follows it.
     let (indices, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
-    resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None)
+    let mut resolved = resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None)?;
+    // The link keeps the body it was attached on: a face a join split off with a piece of it is
+    // found there again, and back on that body once the piece rejoins it.
+    if let LinkSource::Face { body, .. } = &mut resolved.source {
+        body.clone_from(&anchor.target.body);
+    }
+    Ok(resolved)
 }
 
 /// Project explicitly selected current face indices, without claiming persistent provenance.
@@ -2326,7 +2428,12 @@ pub fn face_link_edges(
         }
     };
     let LinkSource::Face { body, at } = &source else { return Err(DocError::Invalid("not a face".into())) };
-    let target = st.body(body).ok_or_else(|| lost(&format!("body {body}")))?;
+    // An attached sketch's own face follows the attachment ([`Document::anchored_body`]).
+    let target = match anchor.filter(|_| link.auto_face) {
+        Some(anchor) => doc.anchored_body(st, &anchor.target),
+        None => st.body(body),
+    }
+    .ok_or_else(|| lost(&format!("body {body}")))?;
     if target.body.is_mesh() {
         return Err(DocError::Invalid("a mesh body's edges have no names to keep deleted members by".into()));
     }
@@ -2342,7 +2449,7 @@ pub fn face_link_edges(
     };
     // The face's edges as the link resolves them, so a member is the same edge both ways.
     let mut out = Vec::new();
-    resolve_face_indices(st, &plane, link.kind, body, &indices, &std::collections::BTreeSet::new(), Some(&mut out))?;
+    resolve_face_indices(st, &plane, link.kind, &target.name, &indices, &std::collections::BTreeSet::new(), Some(&mut out))?;
     Ok(out)
 }
 
@@ -2474,7 +2581,7 @@ pub(crate) fn refresh_sketch_links_with(
             std::collections::BTreeSet::new()
         } else {
             let body = match (&source, anchor.filter(|_| l.auto_face)) {
-                (_, Some(anchor)) => anchor.target.body.clone(),
+                (_, Some(anchor)) => doc.anchored_body(st, &anchor.target).map_or_else(|| anchor.target.body.clone(), |body| body.name.clone()),
                 (LinkSource::Face { body, .. }, None) => body.clone(),
                 _ => String::new(),
             };
@@ -2510,10 +2617,25 @@ pub(crate) fn refresh_sketch_links_with(
         } else if l.auto_face {
             anchor
                 .filter(|anchor| {
-                    l.face_name.as_ref() == Some(&anchor.target.name) && matches!(&l.source,LinkSource::Face {body,..} if *body==anchor.target.body)
+                    // Either spelling of the face's name (a design saved before `blend(…)`).
+                    l.face_name.as_deref().is_some_and(|name| crate::persistent_name::same_face(name, &anchor.target.name))
+                        && matches!(&l.source,LinkSource::Face {body,..} if *body==anchor.target.body)
                 })
                 .ok_or_else(|| lost("exact auto-projected attachment"))
-                .and_then(|anchor| resolve_anchored_face_omitting(doc, st, plane, l.kind, anchor, &skip))
+                .and_then(|anchor| match resolve_anchored_face_omitting(doc, st, plane, l.kind, anchor, &skip) {
+                    // The attached face can lose what told it apart while staying the same face: a
+                    // cut that removes nothing, its tool touching the face, leaves the kernel unable
+                    // to tell the face from the tool's cap on its plane (#6065). It is found again
+                    // as its saved point's face only when that face projects to exactly the
+                    // geometry the link holds, as a named face link is (#22919).
+                    Err(error) => {
+                        let LinkSource::Face { body, at } = &source else { return Err(error) };
+                        let (index, at) = unchanged_face_at_saved_point(st, plane, l, sk, body, *at).ok_or(error)?;
+                        warn.push("the outline of the face this sketch sits on was found again at its saved point, with the same edges".into());
+                        resolve_named_face(st, plane, l.kind, body, index, at, &skip)
+                    }
+                    found => found,
+                })
         } else if let Some((body, index, at)) = named_face {
             resolve_named_face(st, plane, l.kind, &body, index, at, &skip)
         } else if let Some((body, index, at)) = named_edge {
@@ -2598,6 +2720,14 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                 }
             }
+            // The outline of the face the sketch is attached to that can't be read again fails the
+            // sketch, as a projection lost by its name does: kept at its last geometry, it would
+            // hand the features after it the face as it was, not as it is. A sketch saved without
+            // its attachment (a design from before attachments) keeps its last outline as before.
+            Err(_) if l.auto_face && anchor.is_some() => {
+                let name = l.face_name.clone().or_else(|| anchor.map(|anchor| anchor.target.name.clone())).unwrap_or_default();
+                lost_by_name.push(lose_named(doc, sk, l, &name, lost_names, &mut warn));
+            }
             Err(e) => {
                 sk.set_link_lost(&l.id, true);
                 warn.push(format!("projected reference lost: {e}"));
@@ -2634,7 +2764,13 @@ fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &
         let mut probe = sk.clone();
         let Ok(update) = probe.update_link_detail(&l.id, &r.geom) else { return false };
         let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
-        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance)
+        // A circle's radius, a conic's rho or a spline's knots are kept on the curve, not on a
+        // point: a read that moved none of the points can still have changed them.
+        let same_values = sk.link_curves(&l.id).iter().all(|i| match (sk.curves.get(*i), probe.curves.get(*i)) {
+            (Some(held), Some(now)) => held.kind.same_values(&now.kind),
+            _ => false,
+        });
+        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance) && same_values
     };
     let mut same = crate::name_lookup::faces_at_saved_point(target, at).into_iter().filter(|(index, p)| unchanged(*index, *p));
     let found = same.next()?;

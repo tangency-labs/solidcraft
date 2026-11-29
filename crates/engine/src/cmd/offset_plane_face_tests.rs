@@ -173,6 +173,54 @@ fn offset_plane_from_a_sheet_flange_face_follows_the_flange() {
     assert!((plane(&reopened, "Out").origin.x - x0 - 80.0).abs() < 1e-9);
 }
 
+/// A Tab on an edge flange's far edge splits the flange's far face into a piece each side of the
+/// tab, and neither piece can keep an attachment. The refusal says where its remedy goes,
+/// `"fixed": true` in the face pick (`base`, not the command), and that pick makes the plane, 5 mm
+/// off the piece where it is now (#23114: `fixed: true` beside `base` was ignored, and the same
+/// refusal came back).
+#[test]
+fn offset_plane_from_a_far_face_piece_beside_a_tab_takes_the_fixed_plane_the_refusal_offers() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [300, 300]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Sketch1"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[120, 300, 0]], "height": 90}));
+    let flange = s.doc.features.last().map_or(0, |f| f.id);
+    let far = |s: &mut Session| -> Vec<Value> {
+        let faces = run(s, "model.faces", json!({"body": "Body1"}));
+        let stem = format!("F{flange}:far:");
+        faces["faces"].as_array().unwrap().iter().filter(|f| f["name"].as_str().is_some_and(|n| n.starts_with(&stem))).cloned().collect()
+    };
+    let whole = far(&mut s);
+    assert_eq!(whole.len(), 1, "one far face before the tab: {whole:?}");
+    let z = whole[0]["point"][2].as_f64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 300, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, z], "p1": [200, z - 20.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.tab", json!({"sketch": "Sketch2"}));
+    let pieces: Vec<Value> = far(&mut s).into_iter().filter(|f| (f["point"][2].as_f64().unwrap() - z).abs() < 1e-6).collect();
+    assert_eq!(pieces.len(), 2, "the tab splits the far face in two: {pieces:?}");
+    for (k, piece) in pieces.iter().enumerate() {
+        let pick = json!({"face": piece["point"], "body": "Body1", "index": piece["index"]});
+        let before = s.doc.to_json();
+        let refused = s.execute("construct.plane.offset", &json!({"base": pick, "offset": "5 mm", "fixed": true})).unwrap_err().to_string();
+        assert!(refused.contains("can't keep an attachment"), "{refused}");
+        assert!(refused.contains("\"fixed\": true to the face pick"), "the refusal says where fixed goes: {refused}");
+        assert_eq!(s.doc.to_json(), before, "a refusal changes nothing");
+        let mut fixed = pick.clone();
+        fixed["fixed"] = json!(true);
+        let name = format!("Out{k}");
+        run(&mut s, "construct.plane.offset", json!({"base": fixed, "offset": "5 mm", "name": name}));
+        let feature = s.doc.find_feature(&name).unwrap();
+        let FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { base, .. } } = &feature.kind else { panic!("offset plane") };
+        assert!(matches!(base.as_ref(), PlaneRef::Custom { .. }), "{name}: a fixed plane: {base:?}");
+        let out = plane(&s, &name);
+        assert!((out.normal().z.abs() - 1.0).abs() < 1e-9, "{out:?}");
+        assert!(((out.origin.z - z).abs() - 5.0).abs() < 1e-9, "{name}: 5 mm off the piece at z = {z}: {out:?}");
+    }
+}
+
 #[test]
 fn plane_at_angle_from_a_planar_face_follows_the_face() {
     let mut s = Session::default();

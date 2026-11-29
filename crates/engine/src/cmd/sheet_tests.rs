@@ -7572,6 +7572,11 @@ fn walls_at_90_and_60_degrees_close_their_corner_either_way_round() {
 /// outside, flipped, their heights to the outer face. The part's volume, its faces, edges and
 /// vertices, and the length of its last bend.
 fn floor_web_and_wall(floor: f64, right: bool, wall: bool) -> (f64, [u64; 3], f64) {
+    floor_web_and_set_back_wall(floor, right, wall, json!({}))
+}
+
+/// [`floor_web_and_wall`] with the wall's set-backs and extensions `ends`.
+fn floor_web_and_set_back_wall(floor: f64, right: bool, wall: bool, ends: Value) -> (f64, [u64; 3], f64) {
     let mut s = Session::default();
     run(&mut s, "sheet.manage_rules", json!({"active": true, "bend_radius": "2.5 mm", "k_factor": 0.325, "name": "Blech", "thickness": "2.5 mm"}));
     run(&mut s, "sketch.create", json!({"name": "S", "offset": -92, "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
@@ -7584,9 +7589,13 @@ fn floor_web_and_wall(floor: f64, right: bool, wall: bool) -> (f64, [u64; 3], f6
     run(&mut s, "sheet.flange", flange([23.75, 92.0, 5.0], floor));
     run(&mut s, "sheet.flange", flange([x(-0.5), 92.0, 45.75], 15.0));
     if wall {
-        run(&mut s, "sheet.flange", flange([x(-5.5), 77.0, 45.75], 33.5));
+        let mut p = flange([x(-5.5), 77.0, 45.75], 33.5);
+        if let (Some(p), Some(ends)) = (p.as_object_mut(), ends.as_object()) {
+            p.extend(ends.clone());
+        }
+        run(&mut s, "sheet.flange", p);
     }
-    let what = format!("floor {floor}, right {right}, wall {wall}");
+    let what = format!("floor {floor}, right {right}, wall {wall}, {ends}");
     assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{what}: {m}");
@@ -7629,6 +7638,27 @@ fn a_wall_on_a_web_mitred_to_a_floor_builds_whatever_the_floor_reaches_under_it(
         assert!(rel(added, added_shallow) < 1e-9, "right {right}: {added} vs {added_shallow}");
         assert_eq!(deep_counts, shallow_counts, "right {right}");
         assert_eq!(deep_without_counts, shallow_without_counts, "right {right}");
+    }
+}
+
+/// The same wall set back at the end where the corner's rip runs up the web: the rip's lap
+/// already holds the wall's bend (g/2)·√2 = 1.767767 off the web's end there, so a set-back up to
+/// that changes nothing, and a longer one shortens the bend by what it reaches past the lap. A
+/// short set-back used to start the strip on the rip's edge, past the lap, and the sew refused it
+/// as #23534 did ("sew: ambiguous edge contact").
+#[test]
+fn a_set_back_shorter_than_a_rips_lap_starts_the_wall_on_the_lap() {
+    let lap = (2.5 / 2.0) * 2.0_f64.sqrt();
+    for right in [false, true] {
+        let key = if right { "start_setback" } else { "end_setback" };
+        let (none, none_counts, none_bend) = floor_web_and_wall(92.0, right, true);
+        for by in [0.1, 1.7] {
+            let (v, counts, bend) = floor_web_and_set_back_wall(92.0, right, true, json!({ key: format!("{by} mm") }));
+            assert!(rel(v, none) < 1e-9 && (bend - none_bend).abs() < 1e-6, "right {right}, {by}: {v} {bend} vs {none} {none_bend}");
+            assert_eq!(counts, none_counts, "right {right}, {by}");
+        }
+        let (_, _, bend) = floor_web_and_set_back_wall(92.0, right, true, json!({ key: "3 mm" }));
+        assert!((bend - (none_bend - (3.0 - lap))).abs() < 1e-6, "right {right}: {bend} vs {none_bend}");
     }
 }
 
@@ -11854,5 +11884,160 @@ fn a_fold_builds_with_an_outline_vertex_a_hair_beside_the_zone_edge() {
     for d in [0.0, 2e-7, -2e-7, -1e-6, 1e-4] {
         let v = folded(Some(d));
         assert!(rel(v, plain) < 1e-9, "vertex {d:e} beside the zone's edge: volume {v}, {plain} without it");
+    }
+}
+
+/// Our .063 rule (T 1.6002, R 0.889, K 0.48) on a 100 × 60 base, a 90° flange 17.5962 high on the
+/// edge y = 0 (a 15.107 leg).
+fn a063_flange(s: &mut Session, position: &str, ends: [f64; 4]) -> Result<Value, String> {
+    a063_flanges(s, json!([[50, 0, 1.6002]]), position, ends)
+}
+
+/// [`a063_flange`] on the base's `edges`, one feature.
+fn a063_flanges(s: &mut Session, edges: Value, position: &str, ends: [f64; 4]) -> Result<Value, String> {
+    run(
+        s,
+        "sheet.manage_rules",
+        json!({"name": "A063", "thickness": "1.6002 mm", "k_factor": 0.48, "bend_radius": "0.889 mm", "relief_width": "0.8 mm", "relief_depth": "1 mm", "active": true}),
+    );
+    base(s, 100.0, 60.0);
+    let mut p = json!({"edges": edges, "height": "17.5962 mm", "position": position});
+    for (key, v) in ["start_setback", "end_setback", "start_extension", "end_extension"].iter().zip(ends) {
+        if v != 0.0 {
+            p[*key] = json!(format!("{v} mm"));
+        }
+    }
+    s.execute("sheet.flange", &p).map_err(|e| e.to_string())
+}
+
+#[test]
+fn edge_flange_set_backs_and_extensions_match_freecad() {
+    // FreeCAD's SMBendWall (gap1, gap2, extend1, extend2 on the same part, run as a separate
+    // program): the volume, the least and greatest x and the flat's area.
+    let cases: [(&str, [f64; 4], f64, (f64, f64), f64); 10] = [
+        ("outside", [0.0; 4], 12443.192, (0.0, 100.0), 7770.996),
+        ("outside", [0.5, 0.5, 0.0, 0.0], 12414.772, (0.0, 100.0), 7753.286),
+        ("outside", [0.0, 0.0, 2.4892, 2.4892], 12563.541, (-2.4892, 102.4892), 7846.205),
+        ("outside", [0.0, 0.0, 4.0, 0.0], 12539.889, (-4.0, 100.0), 7831.424),
+        ("outside", [1.0, 0.0, 3.0, 0.0], 12487.295, (-2.0, 100.0), 7798.607),
+        ("inside", [2.0, 2.0, 0.0, 0.0], 11938.19, (0.0, 100.0), 7455.61),
+        ("inside", [0.0, 0.0, 2.4892, 2.4892], 12165.219, (-2.4892, 102.4892), 7597.285),
+        // Set-backs narrower than the 0.8 relief: the plate beside each is cut back to the
+        // bend's tangent line, nothing of it left against the bend's end.
+        ("inside", [0.2, 0.2, 0.0, 0.0], 12033.503, (0.0, 100.0), 7514.992),
+        ("inside", [0.5, 0.5, 0.0, 0.0], 12016.451, (0.0, 100.0), 7504.366),
+        ("inside", [0.2, 0.2, 0.2, 0.2], 12043.172, (0.0, 100.0), 7521.035),
+    ];
+    for (position, ends, vol, (x0, x1), area) in cases {
+        let what = format!("{position} {ends:?}");
+        let mut s = Session::default();
+        a063_flange(&mut s, position, ends).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!((volume(&mut s) - vol).abs() < 1e-3, "{what}: volume {} want {vol}", volume(&mut s));
+        let b = bbox(&mut s);
+        let (lo, hi) = (b["min"][0].as_f64().unwrap_or(f64::NAN), b["max"][0].as_f64().unwrap_or(f64::NAN));
+        assert!((lo - x0).abs() < 1e-6 && (hi - x1).abs() < 1e-6, "{what}: x {lo}..{hi} want {x0}..{x1}");
+        let got = flat_area(&flat(&mut s));
+        assert!((got - area).abs() < 1e-3, "{what}: flat area {got} want {area}");
+    }
+}
+
+#[test]
+fn an_extension_adds_only_its_strip_of_flat_leg_and_a_set_back_shortens_the_bend() {
+    let (t, leg) = (1.6002, 15.107);
+    let mut plain = Session::default();
+    a063_flange(&mut plain, "inside", [0.0; 4]).unwrap_or_default();
+    let (v0, a0) = (volume(&mut plain), flat_area(&flat(&mut plain)));
+    for e in [0.5, 3.0] {
+        let mut s = Session::default();
+        a063_flange(&mut s, "inside", [0.0, 0.0, e, 0.0]).unwrap_or_default();
+        assert!((flat_area(&flat(&mut s)) - (a0 + e * leg)).abs() < 1e-6, "extension {e}");
+        assert!(rel(volume(&mut s), v0 + e * leg * t) < 1e-9, "extension {e}");
+    }
+    let mut gap = Session::default();
+    a063_flange(&mut gap, "inside", [0.0, 3.0, 0.0, 0.0]).unwrap_or_default();
+    let bends = flat(&mut gap)["bends"].clone();
+    let length = bends[0]["length_mm"].as_f64().or_else(|| bends[0]["length"].as_f64()).unwrap_or(f64::NAN);
+    assert!((length - 97.0).abs() < 1e-6, "the bend stops 3 mm short: {bends}");
+    let saved = serde_json::to_value(gap.doc.features.last().map(|f| f.kind.clone())).unwrap_or_default();
+    assert_eq!(saved["end_setback"], "3 mm");
+    assert!(saved.get("start_setback").is_none() && saved.get("start_extension").is_none(), "{saved}");
+}
+
+#[test]
+fn a_flange_round_three_edges_takes_its_ends_at_its_free_ends_only() {
+    // A U of walls on the base's edges y = 0, x = 0 and x = 100, inside, the corners at y = 0
+    // mitred. FreeCAD's SMBendWall on the same edges: a 0.5 gap at each end takes 28.420 off,
+    // as on the one edge, the corners left as they are.
+    let (t, leg) = (1.6002, 15.107);
+    let u = || json!([[50, 0, 1.6002], [0, 30, 1.6002], [100, 30, 1.6002]]);
+    let built = |ends: [f64; 4]| {
+        let mut s = Session::default();
+        a063_flanges(&mut s, u(), "inside", ends).unwrap_or_else(|e| panic!("{ends:?}: {e}"));
+        s
+    };
+    let corner = [[0.25, 0.25, 0.8], [0.8, 0.8, 10.0], [0.1, 1.0, 0.8], [1.0, 0.1, 0.8], [99.75, 0.25, 0.8], [99.2, 0.8, 10.0]];
+    let at = |s: &Session| corner.map(|p| contains(s, p));
+    let mut plain = built([0.0; 4]);
+    let (v0, c0) = (volume(&mut plain), at(&plain));
+    let mut gap = built([0.5, 0.5, 0.0, 0.0]);
+    assert!((volume(&mut gap) - (v0 - 28.42)).abs() < 1e-3, "set-back: {} from {v0}", volume(&mut gap));
+    assert_eq!(at(&gap), c0, "the corners stay as they are");
+    // Beside each free end the base is cut back to the bend's tangent line (x 2.4892 in).
+    assert!(!contains(&gap, [1.0, 59.75, 0.8]) && !contains(&gap, [99.0, 59.75, 0.8]) && contains(&gap, [3.0, 59.75, 0.8]));
+    let ext = 2.0 * 0.5 * leg * t;
+    let mut run_on = built([0.0, 0.0, 0.5, 0.5]);
+    assert!(rel(volume(&mut run_on), v0 + ext) < 1e-9, "extension: {} from {v0}", volume(&mut run_on));
+    assert_eq!(at(&run_on), c0, "the corners stay as they are");
+    assert!(contains(&run_on, [0.8, 60.25, 10.0]) && contains(&run_on, [99.2, 60.25, 10.0]));
+    // The same set-back and extension at each end builds, the two adding up.
+    let mut both = built([0.2, 0.2, 0.2, 0.2]);
+    let mut gap = built([0.2, 0.2, 0.0, 0.0]);
+    let less = volume(&mut gap) - v0;
+    let ext = 2.0 * 0.2 * leg * t;
+    assert!((volume(&mut both) - (v0 + less + ext)).abs() < 1e-6, "both: {} from {v0}", volume(&mut both));
+}
+
+#[test]
+fn a_set_back_beside_a_wall_counts_from_the_end_of_the_flat_edge() {
+    // FreeCAD's SMBendWall, a wall on the plate's y = 0 edge, then one with 0.5 mm gaps on its
+    // x = 0 edge: the second wall from y 0.5 to 59.5, nothing closed against the first, and the
+    // part's volume.
+    let mut s = Session::default();
+    a063_flange(&mut s, "outside", [0.0; 4]).unwrap_or_else(|e| panic!("{e}"));
+    let p = json!({"edges": [[0, 30, 1.6002]], "height": "17.5962 mm", "position": "outside", "start_setback": "0.5 mm", "end_setback": "0.5 mm"});
+    s.execute("sheet.flange", &p).unwrap_or_else(|e| panic!("{e}"));
+    assert!((volume(&mut s) - 14119.968).abs() < 1e-3, "volume {}", volume(&mut s));
+    let points = json!([[-1.2, 0.45, 10], [-1.2, 0.55, 10], [-1.2, 59.45, 10], [-1.2, 59.55, 10], [0.05, -1.7, 10]]);
+    let got = s.execute("inspect.classify_points", &json!({"body": "Body1", "points": points})).unwrap_or_default();
+    let classes: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+    assert_eq!(classes, ["outside", "inside", "inside", "outside", "inside"], "{got}");
+}
+
+#[test]
+fn flange_set_backs_follow_parameters_and_bad_ones_are_refused() {
+    let mut s = Session::default();
+    a063_flange(&mut s, "outside", [0.0, 0.0, 2.4892, 2.4892]).unwrap_or_default();
+    let width = |s: &mut Session| {
+        let b = bbox(s);
+        b["max"][0].as_f64().unwrap_or(f64::NAN) - b["min"][0].as_f64().unwrap_or(f64::NAN)
+    };
+    assert!((width(&mut s) - 104.9784).abs() < 1e-6);
+    let names = s.doc.features.last().map(|f| f.param_names.clone()).unwrap_or_default();
+    assert_eq!(names.len(), 4, "{names:?}");
+    for name in names.iter().skip(2) {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": "1 mm"}));
+    }
+    assert!((width(&mut s) - 102.0).abs() < 1e-6, "{}", width(&mut s));
+    let features = s.doc.features.len();
+    for (p, why) in [
+        (json!({"edges": [[50, 60, 1.6002]], "height": 20, "start_setback": "-1 mm"}), "zero or more"),
+        (json!({"edges": [[50, 60, 1.6002]], "height": 20, "end_extension": "-1 mm"}), "zero or more"),
+        (json!({"edges": [[50, 60, 1.6002]], "height": 20, "start_setback": "60 mm", "end_setback": "40 mm"}), "no length"),
+        (json!({"edges": [[50, 60, 1.6002]], "height": 20, "start_setback": "banana"}), "start_setback"),
+        (json!({"type": "base", "sketch": "Base", "start_setback": "5 mm"}), "only for edge flanges"),
+    ] {
+        let error = s.execute("sheet.flange", &p).unwrap_err().to_string();
+        assert!(error.contains(why), "{p}: {error}");
+        assert_eq!(s.doc.features.len(), features, "{p}");
     }
 }

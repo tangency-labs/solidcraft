@@ -29,6 +29,10 @@ struct SurfaceState {
     main: bool,
     needs_reconfigure: bool,
     needs_recreate: bool,
+    /// The last configure was refused (the window's swap chain still taken, an unsupported
+    /// size): no frame is taken from it until a configure succeeds, since taking one from a
+    /// surface never configured panics in wgpu.
+    config_failed: bool,
 }
 
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
@@ -45,6 +49,11 @@ pub struct Painter {
 
     instance: wgpu::Instance,
     render_state: Option<RenderState>,
+    /// egui's textures as the device has them, to give a new one after a loss
+    /// ([`Self::reset_device`]).
+    shadow: crate::recovery::TextureShadow,
+    /// A new device starts without egui's textures: the next paint gives it the shadow's.
+    restore_textures: bool,
 
     // Per viewport/window:
     depth_texture_view: ViewportIdMap<wgpu::TextureView>,
@@ -77,6 +86,8 @@ impl Painter {
 
             instance,
             render_state: None,
+            shadow: Default::default(),
+            restore_textures: false,
 
             depth_texture_view: Default::default(),
             surfaces: Default::default(),
@@ -113,7 +124,7 @@ impl Painter {
         }
     }
 
-    fn configure_surface(surface_state: &SurfaceState, render_state: &RenderState, config: &SurfaceConfig) {
+    fn configure_surface(surface_state: &mut SurfaceState, render_state: &RenderState, config: &SurfaceConfig) {
         let SurfaceConfig { present_mode, desired_maximum_frame_latency } = *config;
 
         let width = surface_state.width;
@@ -121,6 +132,7 @@ impl Painter {
 
         let Some(default_config) = surface_state.surface.get_default_config(&render_state.adapter, width, height) else {
             log::warn!("The surface isn't supported by this adapter");
+            surface_state.config_failed = true;
             return;
         };
         let supported = surface_state.surface.get_capabilities(&render_state.adapter).present_modes;
@@ -138,7 +150,24 @@ impl Painter {
             surf_config.desired_maximum_frame_latency = desired_maximum_frame_latency;
         }
 
+        // A refused configure is caught here, not by the device's error handler.
+        let scope = render_state.device.push_error_scope(wgpu::ErrorFilter::Validation);
         surface_state.surface.configure(&render_state.device, &surf_config);
+        let mut popped = std::pin::pin!(scope.pop());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let refused = match std::future::Future::poll(popped.as_mut(), &mut cx) {
+            std::task::Poll::Ready(error) => error,
+            std::task::Poll::Pending => None,
+        };
+        if let Some(error) = &refused {
+            log::error!("graphics: the window's surface could not be configured: {error}");
+        }
+        surface_state.config_failed = refused.is_some();
+    }
+
+    /// The window of `viewport_id` has a surface whose last configure was not refused.
+    pub fn surface_ready(&self, viewport_id: ViewportId) -> bool {
+        self.surfaces.get(&viewport_id).is_some_and(|s| !s.config_failed)
     }
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
@@ -199,6 +228,9 @@ impl Painter {
     ) -> Result<(), egui_wgpu::WgpuError> {
         if self.render_state.is_none() {
             let render_state = RenderState::create(&self.config, &self.instance, Some(&surface), self.options).await?;
+            // Until the app installs its own: a GPU error is logged, not wgpu's default handler,
+            // which panics.
+            render_state.device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log::error!("GPU: {e}")));
             self.render_state = Some(render_state);
         }
         self.install_surface(surface, viewport_id, size.width, size.height, false);
@@ -245,6 +277,7 @@ impl Painter {
                 main: viewport_id == ViewportId::ROOT,
                 needs_reconfigure: false,
                 needs_recreate: false,
+                config_failed: false,
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
@@ -441,9 +474,12 @@ impl Painter {
             return vsync_sec;
         };
 
-        if surface_state.needs_reconfigure {
+        if surface_state.needs_reconfigure || surface_state.config_failed {
             Self::configure_surface(surface_state, render_state, &self.config.surface);
             surface_state.needs_reconfigure = false;
+            if surface_state.config_failed {
+                return vsync_sec;
+            }
         }
 
         let output_frame = {
@@ -501,9 +537,16 @@ impl Painter {
 
         let user_cmd_bufs = {
             let mut renderer = render_state.renderer.write();
+            // A new device first gets every texture the lost one had (`reset_device`).
+            if std::mem::take(&mut self.restore_textures) {
+                for (id, image_delta) in self.shadow.full() {
+                    renderer.update_texture(&render_state.device, &render_state.queue, id, &image_delta);
+                }
+            }
             for (id, image_deltas) in textures_delta.set.drain() {
                 for image_delta in image_deltas {
                     renderer.update_texture(&render_state.device, &render_state.queue, id, &image_delta);
+                    self.shadow.set(id, &image_delta);
                 }
             }
             // The compositor sees the frame's real size before callbacks are prepared.
@@ -635,6 +678,7 @@ impl Painter {
             let mut renderer = render_state.renderer.write();
             for id in textures_delta.free.drain() {
                 renderer.free_texture(&id);
+                self.shadow.free(&id);
             }
         }
 
@@ -660,6 +704,51 @@ impl Painter {
         self.surfaces.retain(|id, _| active_viewports.contains(id));
         self.depth_texture_view.retain(|id, _| active_viewports.contains(id));
         self.msaa_texture_view.retain(|id, _| active_viewports.contains(id));
+    }
+
+    /// The device was lost: forget it and every window's surface, so the next
+    /// [`Self::set_window`] makes a new device (with `config` when given: the software
+    /// renderer's), and the next paint gives it egui's textures again. The windows stay open.
+    ///
+    /// The old device and what was made on it are dropped on a thread of their own: on a lost
+    /// NVIDIA device dropping a swap chain busy-waits in the driver and never returns (#9044).
+    /// They are waited for [`crate::recovery::SURFACE_RELEASE`]; `false` when they were not
+    /// released in that time, and no new surface can be made for those windows then.
+    pub fn reset_device(&mut self, config: Option<WgpuConfiguration>) -> bool {
+        // Everything made on the lost device goes, off this thread: the surfaces first (a window
+        // takes one swap chain at a time, and a swap chain a leaked device still refers to keeps
+        // the window from getting a new one on Direct3D 12), then what was drawn with and the
+        // device itself. The app still holds clones of the old render state until it is handed
+        // the new one; those are only references to the device.
+        let surfaces = std::mem::take(&mut self.surfaces);
+        let views = (std::mem::take(&mut self.depth_texture_view), std::mem::take(&mut self.msaa_texture_view));
+        let capture = self.screen_capture_state.take();
+        let render_state = self.render_state.take();
+        let resources = render_state.as_ref().map(|rs| std::mem::take(&mut rs.renderer.write().callback_resources));
+        let (done, finished) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("lost device".into()).spawn(move || {
+            drop(surfaces);
+            // The swap chains go only once the device lets go of the frames it last presented,
+            // which it does when it is polled; nothing polls it any more but this. Until then
+            // Direct3D 12 refuses the window a new swap chain ("Access is denied"). A device the
+            // driver removed answers at once.
+            if let Some(rs) = &render_state {
+                let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            drop(views);
+            drop(capture);
+            drop(resources);
+            drop(render_state);
+            let _ = done.send(());
+        });
+        let released = spawned.is_ok() && finished.recv_timeout(crate::recovery::SURFACE_RELEASE).is_ok();
+        if let Some(config) = config {
+            let instance = pollster::block_on(config.wgpu_setup.new_instance());
+            std::mem::forget(std::mem::replace(&mut self.instance, instance));
+            self.config = config;
+        }
+        self.restore_textures = true;
+        released
     }
 
     pub fn destroy(&mut self) {

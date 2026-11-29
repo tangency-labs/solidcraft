@@ -260,7 +260,10 @@ pub(crate) fn start_source(app: &mut SolveApp, pipe: bool) {
             state.bodies.iter().any(|b| !b.body.is_mesh() && !b.body.is_surface())
         };
         if !available {
-            app.set_status(app.tr(if pipe { "forms.prototype.pipe_source_required" } else { "forms.prototype.surface_required" }).to_owned(), true);
+            app.set_status(
+                (if pipe { tr!(app, "forms.prototype.pipe_source_required") } else { tr!(app, "forms.prototype.surface_required") }).to_owned(),
+                true,
+            );
             return;
         }
         if !run(app, "form.prototype.create", json!({})) {
@@ -436,14 +439,14 @@ pub(crate) fn install_validation_input_for_test(app: &mut SolveApp, input: Arc<s
 
 pub(crate) fn repair_prompt(app: &mut SolveApp, ctx: &egui::Context) {
     let Some((feature, error)) = app.forms_prototype.repair_offer.clone() else { return };
-    let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("forms_repair_offer"), "edit", app.tr("forms.repair.title"))
-        .actions(app.tr("forms.repair.open"), app.tr("forms.prototype.cancel"), None)
+    let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique("forms_repair_offer"), "edit", tr!(app, "forms.repair.title"))
+        .actions(tr!(app, "forms.repair.open"), tr!(app, "forms.prototype.cancel"), None)
         .show(ctx, app.forms_prototype.repair_entry.is_none(), |ui| {
-            ui.add(egui::Label::new(app.tr("forms.repair.offer")).wrap());
+            ui.add(egui::Label::new(tr!(app, "forms.repair.offer")).wrap());
             if app.forms_prototype.repair_entry.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(app.tr("forms.prototype.previewing"));
+                    ui.label(tr!(app, "forms.prototype.previewing"));
                 });
             }
             ui.add(egui::Label::new(egui::RichText::new(&error).color(Tokens::get().error)).wrap());
@@ -493,7 +496,7 @@ fn repair_entry_tick(app: &mut SolveApp) {
     let result = match pending.done.try_recv() {
         Ok(result) => result,
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
-        Err(_) => Err(app.tr("forms.prototype.preview_stopped").to_owned()),
+        Err(_) => Err(tr!(app, "forms.prototype.preview_stopped").to_owned()),
     };
     app.forms_prototype.repair_entry = None;
     // ComputedCommands also checks exact document/draft/authoring context.
@@ -853,7 +856,7 @@ fn begin_drag_hit(app: &mut SolveApp, proj: &Proj, pos: Pos2, mods: egui::Modifi
         app.forms_prototype.drag = None;
         selection::pressed(app, hit, mods.shift);
         selection::blocked_drag(app, toggle);
-        app.set_status(app.tr("forms.fill.cap_rim_editing").to_owned(), false);
+        app.set_status(tr!(app, "forms.fill.cap_rim_editing").to_owned(), false);
         return;
     }
     let dirs = match basis(app) {
@@ -861,7 +864,7 @@ fn begin_drag_hit(app: &mut SolveApp, proj: &Proj, pos: Pos2, mods: egui::Modifi
         Err(key) => {
             selection::pressed(app, hit, mods.shift);
             selection::blocked_drag(app, toggle);
-            app.set_status(app.tr(key).to_owned(), true);
+            app.set_status(app.tr_by_id(key).to_owned(), true);
             return;
         }
     };
@@ -981,7 +984,7 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
     };
     if shift_extrude && surface::cap_selected(app) {
         crate::gizmo::cancel(ui.ctx(), id);
-        app.set_status(app.tr("forms.fill.cap_rim_editing").to_owned(), false);
+        app.set_status(tr!(app, "forms.fill.cap_rim_editing").to_owned(), false);
         return true;
     }
     if event.started || app.forms_prototype.gizmo_drag.is_none() {
@@ -1095,7 +1098,7 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
             })
             .collect();
         let Some(positions) = positions else {
-            let error = app.tr("forms.prototype.invalid_number").to_owned();
+            let error = tr!(app, "forms.prototype.invalid_number").to_owned();
             end_failed_snap_gizmo(app, ui.ctx(), id, error);
             return true;
         };
@@ -3136,7 +3139,7 @@ mod tests {
     fn exact_face_click_uses_one_released_press_and_preserves_the_source() {
         let (mut h, point, projection) = exact_face_press_fixture();
         let at = projection.to_screen(point).unwrap();
-        h.app.set_status(h.app.tr("forms.face_pick.unresolved").to_owned(), true);
+        h.app.set_status(tr!(h.app, "forms.face_pick.unresolved").to_owned(), true);
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let _permit = face_press::hold_for_test(&h.app).unwrap();
         let empty = egui::pos2(projection.rect.left() + 12.0, projection.rect.center().y);

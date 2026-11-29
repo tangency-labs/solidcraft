@@ -1828,6 +1828,100 @@ fn equal_over_a_list_refuses_bad_lists_and_conflicts_without_changing_the_sketch
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// Two ellipses, a circle, a line and two fit-point splines, for Equal (#24228).
+fn equal_kinds_sketch() -> Session {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [30, 0], "minor_radius": 15, "axes": false}));
+    run(&mut s, "sketch.ellipse", json!({"center": [60, 0], "major": [80, 5], "minor_radius": 8, "axes": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 50], "radius": 6, "id": "c1"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 50], [40, 50]], "ids": ["l1"]}));
+    for (id, y) in [("s1", 80), ("s2", 100)] {
+        let made = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, y], [10, y + 5], [20, y]]}));
+        let made = ids(&made["curves"]);
+        assert_eq!(made, [id], "the splines' ids");
+    }
+    s
+}
+
+/// #24228: Equal makes two ellipses the same size, both half-axes, as a pair or in a list. Before,
+/// it was accepted as redundant and did nothing.
+#[test]
+fn equal_makes_two_ellipses_the_same_size() {
+    for params in [json!({"a": "e1", "b": "e2"}), json!({"curves": ["e1", "e2"]})] {
+        let mut s = equal_kinds_sketch();
+        let before = run(&mut s, "sketch.inspect", json!({}))["dof"].as_u64().unwrap();
+        let out = run(&mut s, "sketch.constraint.equal", params.clone());
+        assert_eq!(out["sketch"]["dof"].as_u64(), Some(before - 2), "{params}: two half-axes");
+        let sk = sketch(&s);
+        let axes = |id: &str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+            solidcraft_sketch::CurveKind::Ellipse { c, m, r } => (sk.point(c).unwrap().dist(sk.point(m).unwrap()), r),
+            ref other => panic!("{id}: {other:?}"),
+        };
+        let ((major1, minor1), (major2, minor2)) = (axes("e1"), axes("e2"));
+        assert!((major1 - major2).abs() < 1e-6 && (minor1 - minor2).abs() < 1e-6, "{params}: {major1} {minor1} / {major2} {minor2}");
+    }
+}
+
+/// #24228: two selected ellipses take Equal from the selection, as two lines or two circles do;
+/// an ellipse with a circle doesn't.
+#[test]
+fn two_selected_ellipses_take_equal_from_the_selection() {
+    let mut s = equal_kinds_sketch();
+    let curve = |id: &str| crate::Sel::SketchCurve { id: id.into(), sketch: None };
+    let equal = crate::find_command("sketch.constraint.equal").unwrap();
+    s.selection = vec![curve("e1"), curve("e2")];
+    assert_eq!(equal.for_selection(&s), Some(json!({"a": "e1", "b": "e2"})));
+    s.selection = vec![curve("e1"), curve("c1")];
+    assert_eq!(equal.for_selection(&s), None);
+}
+
+/// #24228: Equal refuses two curves it can't compare, and leaves the sketch as it was. It read an
+/// ellipse's or a spline's radius as 0: with a circle it shrank the circle ("that would shrink c1
+/// to a point"), and two splines it accepted and left as they were.
+#[test]
+fn equal_refuses_curves_it_cannot_compare() {
+    let mut s = equal_kinds_sketch();
+    let before = s.doc.to_json();
+    for (a, b) in [("e1", "c1"), ("c1", "e1"), ("e1", "l1"), ("s1", "s2"), ("c1", "s1"), ("e1", "s1")] {
+        for params in [json!({"a": a, "b": b}), json!({"curves": [a, b]})] {
+            let refused = s.execute("sketch.constraint.equal", &params).unwrap_err().to_string();
+            assert!(refused.contains("Equal takes two lines, two circles or arcs, or two ellipses"), "{params}: {refused}");
+            assert_eq!(s.doc.to_json(), before, "{params}");
+        }
+    }
+}
+
+/// #24228: a design saved with an Equal between two splines (the command took it then, and it did
+/// nothing) still opens and solves, with the splines where they were.
+#[test]
+fn a_saved_equal_between_two_splines_still_evaluates() {
+    let mut s = equal_kinds_sketch();
+    let sid = s.active_sketch.unwrap();
+    let mut doc = (*s.doc).clone();
+    {
+        let sk = doc.sketch_mut(sid).unwrap();
+        let (a, b) = (sk.curve_index("s1").unwrap(), sk.curve_index("s2").unwrap());
+        sk.constraints.push(solidcraft_sketch::Constraint {
+            id: "k_saved_equal".into(),
+            kind: ConstraintKind::Equal { a, b },
+            param: None,
+            driven: false,
+            driven_param: None,
+            text: None,
+        });
+    }
+    let spline_points = |s: &Session| {
+        let sk = sketch(s);
+        sk.curves[sk.curve_index("s2").unwrap()].kind.point_ids().iter().map(|p| sk.point(*p).unwrap()).collect::<Vec<Vec2>>()
+    };
+    let before = spline_points(&s);
+    s.set_doc(doc);
+    s.refresh();
+    run(&mut s, "sketch.point", json!({"point": [50, 50]}));
+    assert!(sketch(&s).constraints.iter().any(|c| c.id == "k_saved_equal"), "kept");
+    assert!(before.iter().zip(&spline_points(&s)).all(|(a, b)| a.dist(*b) < 1e-9), "the spline stays");
+}
+
 /// MidPoint on a point and a line, picked either way round: the point goes to the line's
 /// middle and the line stays. Picked point first, the line used to turn about its far end to
 /// bring its middle to the point (the end of another line clicked, then the line).
