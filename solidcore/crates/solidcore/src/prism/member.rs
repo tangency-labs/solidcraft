@@ -231,6 +231,11 @@ impl Member {
 /// How far along `dir` from `p` the line crosses `plane`.
 fn crossing(dir: Vec3, p: Point3, plane: &Frame) -> Result<f64, Refusal> {
     let (o, _, _, n) = axes(plane);
+    crossing_at(dir, p, o, n)
+}
+
+/// [`crossing`] of the plane through `o` with normal `n`.
+fn crossing_at(dir: Vec3, p: Point3, o: Point3, n: Vec3) -> Result<f64, Refusal> {
     if !(n.dot(dir).abs() >= MIN_CROSSING) {
         return Err(Refusal::RunsAlong);
     }
@@ -350,11 +355,16 @@ pub fn to_plane(
     plane: &Frame,
     gap: f64,
 ) -> Option<(usize, Cut)> {
-    let t = crossing(m.dir, axis.centre, plane).ok()?;
+    let (o, _, _, n) = axes(plane);
+    cut_at(m, axis, end, o, n, gap)
+}
+
+/// [`to_plane`] of the plane through `o` with normal `n` (any length).
+fn cut_at(m: &Member, axis: &Axis, end: End, o: Point3, n: Vec3, gap: f64) -> Option<(usize, Cut)> {
+    let t = crossing_at(m.dir, axis.centre, o, n).ok()?;
     let which = which_end(t, axis, end);
     // The member stays on the side its kept end is: the normal turned towards it.
     let keep = if which == 0 { m.dir } else { -m.dir };
-    let (o, _, _, n) = axes(plane);
     let n = n.unitize().ok()?;
     let n = if n.dot(keep) < 0.0 { -n } else { n };
     Some((
@@ -364,6 +374,38 @@ pub fn to_plane(
             normal: -n,
         },
     ))
+}
+
+/// The end of `m` (axis `axis`) that moves to the plane square to it through `at`, and where it
+/// is then cut: `gap` short of that plane, its normal out of the member. `None` for a point that
+/// is not finite.
+#[must_use]
+pub fn to_point(m: &Member, axis: &Axis, end: End, at: Point3, gap: f64) -> Option<(usize, Cut)> {
+    cut_at(m, axis, end, at, m.dir, gap)
+}
+
+/// The end of `m` (axis `axis`) that moves to the plane through the line at `at` along `along`
+/// that comes nearest square to `m`: its normal is `m`'s direction less its part along the line,
+/// so a line square to `m` gives a square end and a slanted line a slanted end through it. Cut
+/// `gap` short of that plane, its normal out of the member.
+///
+/// # Errors
+/// [`Refusal::RunsAlong`] when the line runs along `m` (no such plane crosses it), and
+/// [`Refusal::Degenerate`] when `along` has no direction.
+pub fn to_line(
+    m: &Member,
+    axis: &Axis,
+    end: End,
+    at: Point3,
+    along: Vec3,
+    gap: f64,
+) -> Result<Option<(usize, Cut)>, Refusal> {
+    let along = along.unitize().map_err(|_| Refusal::Degenerate)?;
+    let n = m.dir - along * m.dir.dot(along);
+    if !(n.length() >= MIN_CROSSING) {
+        return Err(Refusal::RunsAlong);
+    }
+    Ok(cut_at(m, axis, end, at, n, gap))
 }
 
 /// The end of `m` (axis `axis`) that butts against a side of `target` (axis `target_axis`), and
