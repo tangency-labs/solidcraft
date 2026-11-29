@@ -687,18 +687,18 @@ fn cpu_and_peak_memory() -> Option<(std::time::Duration, u64, u64)> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     // utime and stime, in clock ticks (100 a second on Linux), after the command's name.
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-    let ticks: u64 = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+    let ticks = fields.get(11)?.parse::<u64>().ok()?.checked_add(fields.get(12)?.parse::<u64>().ok()?)?;
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let peak = proc_status_bytes(&status, "VmHWM")?;
     let resident = proc_status_bytes(&status, "VmRSS")?;
-    Some((std::time::Duration::from_millis(ticks * 10), peak, resident))
+    Some((std::time::Duration::from_millis(ticks.checked_mul(10)?), peak, resident))
 }
 
 /// One `Vm*:` field from `/proc/self/status`, in bytes (the kB figure times 1024).
 fn proc_status_bytes(status: &str, field: &str) -> Option<u64> {
     let prefix = format!("{field}:");
     let kb: u64 = status.lines().find_map(|line| line.strip_prefix(&prefix))?.trim().trim_end_matches("kB").trim().parse().ok()?;
-    Some(kb * 1024)
+    kb.checked_mul(1024)
 }
 
 fn own_work_memory_error(hwm_before: u64, rss_before: u64, hwm_after: u64, rss_after: u64) -> Option<String> {
@@ -735,6 +735,10 @@ fn neighbour_len() -> usize {
 /// Bytes of neighbour this process has already written and freed. Each leaves its size in the
 /// peak-minus-resident gap, which the next neighbour must not cover again (it grew to 2.1 GiB).
 static FREED_NEIGHBOURS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Held by [`in_own_process`] while its child measures, so two such tests of one test process
+/// never hold neighbour buffers at once.
+static OWN_PROCESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Set in the child process that [`in_own_process`] runs a test in.
 const OWN_PROCESS: &str = "SOLIDCRAFT_TEST_OWN_PROCESS";
@@ -907,7 +911,7 @@ impl Drop for OwnProcessChild {
 /// growth is bounded too, so a reading of this process still fails when the peak was already
 /// higher than the cap.
 fn in_own_process(test: &str) -> Option<OwnProcess> {
-    use std::io::{BufRead, Read, Write};
+    use std::io::{BufRead, Write};
     if is_own_process_child(test) {
         return Some(OwnProcess);
     }
@@ -920,6 +924,9 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
         std::env::var(OWN_PROCESS).unwrap_or_default(),
         std::env::temp_dir().display()
     );
+    // One neighbour at a time: parallel tests of this binary would otherwise each hold a buffer of
+    // over a gibibyte in this process while their children measure.
+    let _alone = OWN_PROCESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let nonce = own_process_nonce();
     let _proof = OwnProcessProof::create(&nonce, test);
     // `--include-ignored` always: the parent was selected, ignored or not, and `--` keeps the name
@@ -935,12 +942,7 @@ fn in_own_process(test: &str) -> Option<OwnProcess> {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stderr = child.take_stderr().unwrap();
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
+    let errors = drain_pipe(child.take_stderr());
     let mut stdin = child.take_stdin();
     let mut stdout = std::io::BufReader::new(child.take_stdout().unwrap());
     let (mut text, mut line, mut neighbour) = (String::new(), String::new(), None);
@@ -3120,32 +3122,36 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
     assert!((joined - want).abs() < 1e-6, "{joined} against {want} (cradle {cradle})");
 }
 
-/// `Some` when `child` exits within `limit`. The 20 ms sleep is only how a hang is noticed.
-fn wait_child_for(child: &mut std::process::Child, limit: std::time::Duration) -> Option<std::process::ExitStatus> {
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return Some(status);
+/// Reads `pipe` to its end on its own thread, so a child that fills a pipe's buffer (about 64 KiB)
+/// is never left blocked on a write. Bytes that are not UTF-8 are replaced, not an error.
+fn drain_pipe<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
         }
-        if start.elapsed() >= limit {
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
 }
 
-/// Stdout and stderr, read only after the child has exited or been killed.
-fn child_pipes(child: &mut std::process::Child) -> (String, String) {
-    use std::io::Read;
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_string(&mut stdout).unwrap();
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_string(&mut stderr).unwrap();
-    }
-    (stdout, stderr)
+/// The exit status of `child` (`None` if it did not exit within `limit` and was killed and reaped),
+/// with its stdout and stderr, both read while it runs. The 20 ms sleep is only how a hang is noticed.
+fn wait_child_output(child: &mut std::process::Child, limit: std::time::Duration) -> (Option<std::process::ExitStatus>, String, String) {
+    let stdout = drain_pipe(child.stdout.take());
+    let stderr = drain_pipe(child.stderr.take());
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    (status, stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default())
 }
 
 /// One `Vm*:` field of a `/proc` status file, in bytes.
@@ -3183,18 +3189,14 @@ fn own_process_leaked_env_does_not_hang_or_drop_isolation() {
     // Never written: the child branch blocks in `measuring`.
     let leaked = "1";
     let mut hung = spawn(leaked, std::process::Stdio::piped());
-    if wait_child_for(&mut hung, std::time::Duration::from_secs(45)).is_none() {
-        let _ = hung.kill();
-        let _ = hung.wait();
-        panic!("leaked SOLIDCRAFT_TEST_OWN_PROCESS={leaked:?} hung on an open stdin");
-    }
+    let (status, stdout, stderr) = wait_child_output(&mut hung, std::time::Duration::from_secs(45));
+    assert!(status.is_some(), "leaked SOLIDCRAFT_TEST_OWN_PROCESS={leaked:?} hung on an open stdin\nstdout:\n{stdout}\nstderr:\n{stderr}");
     for value in [leaked, "", probe, "zzzz"] {
         let mut child = spawn(value, std::process::Stdio::null());
-        let status = child.wait().unwrap();
-        let (stdout, stderr) = child_pipes(&mut child);
+        let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(45));
         assert!(
-            status.success() && stdout.contains("probe-parent"),
-            "leaked SOLIDCRAFT_TEST_OWN_PROCESS={value:?} status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            status.is_some_and(|s| s.success()) && stdout.contains("probe-parent"),
+            "leaked SOLIDCRAFT_TEST_OWN_PROCESS={value:?} status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }
@@ -3222,17 +3224,11 @@ fn own_process_ignored_child_runs() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let status = match wait_child_for(&mut child, std::time::Duration::from_secs(90)) {
-            Some(status) => status,
-            None => {
-                let _ = child.kill();
-                let status = child.wait().unwrap();
-                let (stdout, stderr) = child_pipes(&mut child);
-                panic!("flag {flag} timed out, status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
-            }
-        };
-        let (stdout, stderr) = child_pipes(&mut child);
-        assert!(status.success() && stdout.contains("ignored-parent"), "flag {flag} status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(90));
+        assert!(
+            status.is_some_and(|s| s.success()) && stdout.contains("ignored-parent"),
+            "flag {flag} status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 }
 
@@ -3249,17 +3245,8 @@ fn own_process_neighbour_clears_a_high_water_gap() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let status = match wait_child_for(&mut child, std::time::Duration::from_secs(120)) {
-            Some(status) => status,
-            None => {
-                let _ = child.kill();
-                let status = child.wait().unwrap();
-                let (stdout, stderr) = child_pipes(&mut child);
-                panic!("high-water gap child timed out, status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
-            }
-        };
-        let (stdout, stderr) = child_pipes(&mut child);
-        assert!(status.success(), "high-water gap child status {status}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(120));
+        assert!(status.is_some_and(|s| s.success()), "high-water gap child status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
         return;
     }
 
@@ -3302,6 +3289,70 @@ fn own_process_memory_bound_counts_resident_growth() {
 
 const PROBE: &str = "boolean_regression_tests::own_process_probe_is_isolated";
 
+/// The helper reads both pipes while the child runs: a child that writes far more than a pipe holds
+/// (64 KiB), bytes that are not UTF-8 included, to both of them, neither blocks nor loses output.
+/// Read only after the exit, as the helper once did, it waits on a full pipe until the limit
+/// kills it. The limit is only how a hang is noticed.
+#[test]
+fn own_process_helper_drains_large_and_non_utf8_output() {
+    let name = "boolean_regression_tests::own_process_helper_drains_large_and_non_utf8_output";
+    if std::env::var_os("SOLIDCRAFT_LARGE_PIPE_PROBE").is_some() {
+        use std::io::Write;
+        let payload = vec![b'a'; 256 * 1024];
+        let mut out = std::io::stdout().lock();
+        out.write_all(b"\xff\n").unwrap();
+        out.write_all(&payload).unwrap();
+        out.flush().unwrap();
+        let mut err = std::io::stderr().lock();
+        err.write_all(b"\xfe\n").unwrap();
+        err.write_all(&payload).unwrap();
+        err.flush().unwrap();
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", "--test-threads=1", "--", name])
+        .env("SOLIDCRAFT_LARGE_PIPE_PROBE", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(60));
+    assert!(
+        status.is_some_and(|s| s.success()),
+        "status {status:?} (None: it blocked on a full pipe), stdout {} B, stderr {} B",
+        stdout.len(),
+        stderr.len()
+    );
+    assert!(stdout.len() >= 256 * 1024 && stdout.contains('\u{FFFD}'), "stdout is {} B", stdout.len());
+    assert!(stderr.len() >= 256 * 1024 && stderr.contains('\u{FFFD}'), "stderr is {} B", stderr.len());
+}
+
+/// A child that outlives its limit is killed and reaped, and what it wrote so far is returned.
+#[cfg(unix)]
+#[test]
+fn own_process_helper_kills_and_reaps_a_child_past_its_limit() {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "echo started; exec sleep 1000"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (status, stdout, _) = wait_child_output(&mut child, std::time::Duration::ZERO);
+    assert!(status.is_none(), "{status:?}");
+    // Reaped: a second wait finds the status already taken, with no process left to signal.
+    assert!(child.try_wait().unwrap().is_some_and(|s| !s.success()));
+    assert!(stdout.is_empty() || stdout == "started\n", "{stdout:?}");
+}
+
+/// The `/proc` readings refuse a number that would overflow instead of wrapping to a small one.
+#[test]
+fn own_process_proc_readings_refuse_an_overflowing_number() {
+    assert_eq!(proc_status_bytes("VmHWM:\t18446744073709551615 kB\n", "VmHWM"), None);
+    assert_eq!(proc_status_bytes("VmHWM:\t64 kB\n", "VmHWM"), Some(65536));
+}
+
 /// A fresh temp dir for one own-process regression run.
 fn own_process_scratch(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("solidcraft-own-process-test-{label}-{}", std::process::id()));
@@ -3327,12 +3378,7 @@ fn own_process_stale_proof_with_a_leaked_nonce_is_not_a_child() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let status = wait_child_for(&mut child, std::time::Duration::from_secs(90));
-        if status.is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let (stdout, stderr) = child_pipes(&mut child);
+        let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(90));
         assert!(
             status.is_some_and(|s| s.success()) && stdout.contains("probe-parent"),
             "stale proof {body:?}: status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -3351,12 +3397,7 @@ fn own_process_skip_value_ignored_is_not_the_flag() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let status = wait_child_for(&mut child, std::time::Duration::from_secs(90));
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    let (stdout, stderr) = child_pipes(&mut child);
+    let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(90));
     assert!(status.is_some_and(|s| s.success()) && stdout.contains("probe-parent"), "status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
 }
 
@@ -3383,6 +3424,7 @@ fn own_process_child_with_an_unreadable_proof_fails_and_does_not_respawn() {
         .spawn()
         .unwrap();
     let group = child.id();
+    let (out, err) = (drain_pipe(child.stdout.take()), drain_pipe(child.stderr.take()));
     let start = std::time::Instant::now();
     let (mut status, mut runaway) = (None, false);
     while status.is_none() {
@@ -3396,8 +3438,9 @@ fn own_process_child_with_an_unreadable_proof_fails_and_does_not_respawn() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let _ = child.wait();
     let proofs = std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
-    let (stdout, stderr) = child_pipes(&mut child);
+    let (stdout, stderr) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     let as_root = std::process::Command::new("id").arg("-u").output().is_ok_and(|out| out.stdout.starts_with(b"0"));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!runaway, "the own-process chain kept spawning (killed)\nstdout:\n{stdout}\nstderr:\n{stderr}");
@@ -3426,12 +3469,7 @@ fn own_process_second_neighbour_does_not_grow() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let status = wait_child_for(&mut child, std::time::Duration::from_secs(180));
-        if status.is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let (stdout, stderr) = child_pipes(&mut child);
+        let (status, stdout, stderr) = wait_child_output(&mut child, std::time::Duration::from_secs(180));
         assert!(status.is_some_and(|s| s.success()), "status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
         return;
     }
