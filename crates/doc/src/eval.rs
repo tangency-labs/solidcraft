@@ -224,7 +224,7 @@ impl ModelBody {
         self.cached_section(parent, Some(line), || {
             let bounds = self.body.exact_bounds()?;
             let half = bounds.size() * 0.5;
-            let span = |axis: Vec3| half.dot(Vec3::new(axis.x.abs(), axis.y.abs(), axis.z.abs()));
+            let span = |axis: Vec3| kernel::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);
             let center = parent.to_local(bounds.center());
             let reach = Vec2::new(span(parent.x), span(parent.y));
             let region = line.kept(solidcraft_geom::Aabb2 { min: center - reach, max: center + reach })?;

@@ -134,7 +134,7 @@ impl CoplanarFace {
     /// the jog's height coordinates. A wall can cover just the upper part of the edge.
     fn spans_at(&self, start: Vec3, first: &Plane, tol: f64) -> Vec<[f64; 2]> {
         let x = self.plane.to_local(start).x;
-        let shift = (self.plane.origin - first.origin).dot(first.y);
+        let shift = first.to_local(self.plane.origin).y;
         self.material
             .iter()
             .flat_map(Region2::loops)
@@ -238,23 +238,12 @@ fn lines_across(regions: &[Region2], angle: f64, spacing_mm: f64, offset: bool) 
 /// then uses the same hatch lines, separated from near-vertex crossings in the polygon clipper.
 fn offset_hatch_origin(polygons: &[Region2], angle: f64, spacing_mm: f64) -> Vec2 {
     let normal = Vec2::from_angle(angle).perp();
-    let mut heights: Vec<_> = polygons
-        .iter()
-        .flat_map(Region2::loops)
-        .flat_map(|ring| &ring.segs)
-        .map(|edge| normal.dot(edge.start()).rem_euclid(spacing_mm))
-        .filter(|height| height.is_finite())
-        .collect();
-    heights.sort_unstable_by(f64::total_cmp);
-    let first = heights.first().copied().unwrap_or_default();
-    let next = heights.iter().copied().skip(1).chain(std::iter::once(first + spacing_mm));
-    let phase = heights
-        .iter()
-        .copied()
-        .zip(next)
-        .max_by(|(a, b), (c, d)| (b - a).total_cmp(&(d - c)))
-        .map_or(0.0, |(a, b)| ((a + b) * 0.5).rem_euclid(spacing_mm));
-    normal * phase
+    let starts = polygons.iter().flat_map(Region2::loops).flat_map(|ring| &ring.segs).map(|edge| {
+        let start = edge.start();
+        [start.x, start.y]
+    });
+    let [x, y] = solidcraft_kernel::hatch_origin([normal.x, normal.y], starts, spacing_mm);
+    Vec2::new(x, y)
 }
 
 /// `region` with each loop followed to within [`FLATTEN_MM`] by straight sides, each starting exactly
@@ -398,13 +387,13 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
         // The cutting planes meet in a line. A jog can meet an uncut wall on a curve,
         // whose interior can reach heights beyond its endpoints.
         let line_heights = (leg.is_some() || matches!(edge_record.curve, Curve::Line { .. }))
-            .then(|| [start.point, end.point].map(|p| (Vec3::from(p) - first.origin).dot(first.y)));
+            .then(|| [start.point, end.point].map(|p| first.to_local(Vec3::from(p)).y));
         if line_heights.is_some_and(|[a, b]| (b - a).abs() <= record.tolerance) {
             continue;
         }
         // The leg's position along the jog distinguishes its sides even when the same leg
         // plane occurs more than once in a cutting line, or the jog faces have different orientations.
-        let along_jog = |p: Vec3| (p - jog_plane.origin).dot(jog_plane.x);
+        let along_jog = |p: Vec3| jog_plane.to_local(p).x;
         let cut_side = leg.map(|_| along_jog(Vec3::from(start.point)) > 0.5 * along_jog(next_leg.origin));
         let (Ok(f0), Ok(f1)) = (u32::try_from(a), u32::try_from(b)) else { continue };
         let generated = !proof.origins.iter().any(|origin| matches!(origin, EdgeOrigin::Edge { operand: 0, .. }));
@@ -440,7 +429,7 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
         // after its generated edges are omitted. Only clip the silhouette on the jog itself,
         // between the legs and at the heights where both cut material.
         if let Some((plane, next_leg)) = planes.get(jog).zip(planes.get(jog + 1)) {
-            let shift = (plane.origin - first.origin).dot(first.y);
+            let shift = first.to_local(plane.origin).y;
             let heights = covered.iter().map(|&[lo, hi]| [lo - shift, hi - shift]).collect();
             if let Some(clip) = SilhouetteClip::new(plane.origin, next_leg.origin, first.y, heights, record.tolerance) {
                 joins.silhouettes.push(clip);
@@ -455,8 +444,8 @@ pub(super) fn offset_joins(body: &Body, planes: &[Plane], telling: Option<&CutFa
                         body.exact_bounds().map_or([f64::NEG_INFINITY, f64::INFINITY], |bounds| {
                             let axis = first.y;
                             let half = bounds.size() * 0.5;
-                            let radius = Vec3::new(axis.x.abs(), axis.y.abs(), axis.z.abs()).dot(half);
-                            let centre = (bounds.center() - first.origin).dot(axis);
+                            let radius = solidcraft_kernel::box_reach([half.x, half.y, half.z], [axis.x, axis.y, axis.z]);
+                            let centre = first.to_local(bounds.center()).y;
                             [centre - radius, centre + radius]
                         })
                     })
@@ -539,7 +528,8 @@ fn facing_out_on(body: &Body, index: usize, plane: &Plane, tol: f64) -> bool {
 }
 
 fn facing_out_on_plane(on: &Plane, plane: &Plane, tol: f64) -> bool {
-    on.normal().dot(plane.normal()) <= -FACING && plane.height(on.origin).abs() <= tol
+    let (n, m) = (on.normal(), plane.normal());
+    solidcraft_kernel::directions_aligned([-n.x, -n.y, -n.z], [m.x, m.y, m.z], FACING, false) && plane.height(on.origin).abs() <= tol
 }
 
 /// The cut faces of `body`, a section, told as `telling` says ([`cut_faces`]): its faces that lie in
