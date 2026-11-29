@@ -137,14 +137,15 @@ impl Rng {
 pub struct Caches {
     /// Not upstream (#2568): the results of `SmBSplineCurve::AssertValid`'s global
     /// property analyses by the exact content of their inputs, so a curve checked again
-    /// is not solved again. A [`RefCell`] so the check can fill it through the `&Kernel`
-    /// it takes (the kernel stays `Send`; it is not shared between threads).
-    pub(crate) curve_analysis: RefCell<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>,
+    /// is not solved again. Behind a [`Mutex`] so the check can fill it through the
+    /// `&Kernel` it takes, and in an [`Arc`] so kernels may share it ([`SharedMemos`]): a
+    /// hit is what the analysis computes, on any kernel.
+    pub(crate) curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
     /// Not upstream (#22467): exact-input memo of trim-image gap outcomes
     /// (`query::curve_surface_gap::TrimBoundMemo`), keyed by the pair's data and bound
     /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
-    /// changes no result, only speed.
-    pub(crate) trim_move_bounds: RefCell<crate::query::curve_surface_gap::TrimBoundMemo>,
+    /// changes no result, only speed. Shared as [`Self::curve_analysis`] is ([`SharedMemos`]).
+    pub(crate) trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     /// Not upstream (#20158): content-keyed memo of [`crate::topology::edgeuse::p3::fit_tolerance`]'s
     /// uncached edge/face gap measurements (`topology::edgeuse::p3::FitGapMemo`). Shared through
     /// an [`Arc`] so boolean worker cache kernels reuse gaps already measured by their parent
@@ -185,8 +186,8 @@ pub struct Caches {
 impl Default for Caches {
     fn default() -> Self {
         Self {
-            curve_analysis: RefCell::default(),
-            trim_move_bounds: RefCell::default(),
+            curve_analysis: Arc::default(),
+            trim_move_bounds: Arc::default(),
             fit_gap_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: false,
@@ -1609,14 +1610,15 @@ pub struct Kernel {
     /// stations and the definition solve through `&Kernel`; it is never borrowed across a
     /// solve, and a hit returns what a fresh solve of the same order and u gives.
     pub blend_w_memo: RefCell<crate::blend::fillet_section::section::ThumbweightMemo>,
-    /// Not upstream: the memo of the loop area signs this kernel certified
-    /// ([`crate::mass::loop_area::LoopAreaMemo`]), on with [`Kernel::memoize_curve_caches`].
+    /// Not upstream: the memo of the loop area signs this kernel certified, or the kernels
+    /// it shares it with ([`SharedMemos`]; [`crate::mass::loop_area::LoopAreaMemo`]), on
+    /// with [`Kernel::memoize_curve_caches`].
     /// A [`RefCell`]: the certificate runs through `&Kernel`; it is never borrowed across a
     /// certificate, and a hit returns what certifying the loop again returns.
     pub loop_area_memo: RefCell<crate::mass::loop_area::LoopAreaMemo>,
-    /// Not upstream: the memo of the vertex use parameters and edge use binormals worked
-    /// out on one unchanged B-rep value ([`crate::geom::check_memo::CheckMemo`]), on with
-    /// [`Kernel::memoize_curve_caches`]. A [`RefCell`]: it is never borrowed across a
+    /// Not upstream: the memo of the neighbourhoods a check found clean (its own, or a set
+    /// it shares: [`SharedMemos`]) and of the body its check is running on
+    /// ([`crate::geom::check_memo::CheckMemo`]), on with [`Kernel::memoize_curve_caches`]. A [`RefCell`]: it is never borrowed across a
     /// computation, and a hit returns what working it out again returns.
     pub check_memo: RefCell<crate::geom::check_memo::CheckMemo>,
     /// Not upstream: the memo of the procedural blends this kernel recertified as it gave a
@@ -1701,6 +1703,70 @@ impl Default for Kernel {
     }
 }
 
+/// Not upstream: the memos whose entries are facts about content, true on any kernel, so
+/// that kernels may share them: the procedural blends recertified
+/// ([`Kernel::recertify_memo`]), the loop area signs certified
+/// ([`crate::mass::loop_area::LoopAreaMemo`]), the neighbourhoods a check found clean
+/// ([`crate::geom::check_memo`]), and of [`Caches`] the curves' property analyses, the trim
+/// gap bounds and the edge/face fit gaps. Each entry is keyed by every bit of what its answer
+/// reads: the content it answers for, and the kernel inputs where it reads any (the trim gap
+/// bounds evaluate their pure NURBS pair only, and so carry none). A hit on a kernel that did
+/// not make it so returns what working it out again there returns. An application whose work moves between the kernels
+/// of a pool (an operation on one, the check of its result on another) gives each kernel
+/// the same [`SharedMemos`] ([`Kernel::share_memos`]); otherwise each kernel meets only what
+/// it happened to work out itself. A kernel's per-call state (the body its check is on, the
+/// stations a blend solved last) stays its own.
+#[derive(Debug, Default)]
+pub struct SharedMemos {
+    recertify: Arc<Mutex<crate::surface::procedural_blend::convert::RecertifyMemo>>,
+    loop_area: crate::mass::loop_area::LoopAreaMemo,
+    check_clean: crate::geom::check_memo::CleanDigests,
+    curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
+    trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
+    fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+}
+
+impl Clone for SharedMemos {
+    /// The same memos: what a kernel holding either works out, both answer.
+    fn clone(&self) -> Self {
+        SharedMemos {
+            recertify: Arc::clone(&self.recertify),
+            loop_area: self.loop_area.shared(),
+            check_clean: Arc::clone(&self.check_clean),
+            curve_analysis: Arc::clone(&self.curve_analysis),
+            trim_move_bounds: Arc::clone(&self.trim_move_bounds),
+            fit_gap_memo: Arc::clone(&self.fit_gap_memo),
+        }
+    }
+}
+
+impl Kernel {
+    /// The memos this kernel shares or could share ([`SharedMemos`]): handing them to
+    /// another kernel ([`Kernel::share_memos`]) makes the two answer from the same entries.
+    #[must_use]
+    pub fn shared_memos(&self) -> SharedMemos {
+        SharedMemos {
+            recertify: Arc::clone(&self.recertify_memo),
+            loop_area: self.loop_area_memo.borrow().shared(),
+            check_clean: self.check_memo.borrow().clean_digests(),
+            curve_analysis: Arc::clone(&self.caches.curve_analysis),
+            trim_move_bounds: Arc::clone(&self.caches.trim_move_bounds),
+            fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
+        }
+    }
+
+    /// Reads and keeps the entries of `memos` from now on, in place of this kernel's own
+    /// ([`SharedMemos`]). Its per-call state is untouched.
+    pub fn share_memos(&mut self, memos: &SharedMemos) {
+        self.recertify_memo = Arc::clone(&memos.recertify);
+        *self.loop_area_memo.get_mut() = memos.loop_area.shared();
+        self.check_memo.get_mut().share_clean(&memos.check_clean);
+        self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
+        self.caches.trim_move_bounds = Arc::clone(&memos.trim_move_bounds);
+        self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
+    }
+}
+
 impl Kernel {
     /// The existing read-only cache snapshot, preserving caller settings/seed.
     /// Notification records, traversal identities and owned caches are local.
@@ -1711,6 +1777,9 @@ impl Kernel {
             seed: k.seed,
             caches: Caches {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
+                // (shared with the parent, as the fit gaps: a hit is what working it out gives)
+                curve_analysis: Arc::clone(&k.caches.curve_analysis),
+                trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
                 ..Caches::default()
             },
@@ -1731,8 +1800,12 @@ impl Kernel {
                 crate::topology::topology::NotifyRecords::new(),
             ),
             blend_w_memo: RefCell::default(),
-            loop_area_memo: RefCell::default(),
-            check_memo: RefCell::default(),
+            // (shared with the parent, as the recertify memo below: a hit returns what
+            // certifying the loop again, or testing the clean neighbourhood again, returns)
+            loop_area_memo: RefCell::new(k.loop_area_memo.borrow().shared()),
+            check_memo: RefCell::new(crate::geom::check_memo::CheckMemo::sharing(
+                &k.check_memo.borrow().clean_digests(),
+            )),
             // (shared with the parent: a hit returns what recertifying the same blend again
             // returns, so the certificates the parent finished serve the copy's workers too)
             recertify_memo: Arc::clone(&k.recertify_memo),

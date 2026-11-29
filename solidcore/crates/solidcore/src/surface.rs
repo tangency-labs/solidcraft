@@ -33,6 +33,7 @@ pub mod recognise;
 pub mod ruled_strip;
 pub mod side;
 pub mod sphere;
+pub mod spline_seam;
 pub mod srf_in_volume;
 pub mod step_seam;
 pub mod step_window;
