@@ -22,7 +22,6 @@ use super::ChamferLocation;
 use super::FilletLocation;
 use super::LightenConfig;
 use super::PocketDepthSpec;
-use solidcore::math::det;
 
 pub(super) trait Vec2Ext {
     fn len(self) -> f64;
