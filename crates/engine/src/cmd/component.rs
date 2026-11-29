@@ -304,7 +304,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<OccurrenceAlignResult>)
         .params(
             "occurrence?, occurrences?, path?, paths?: placements to move together; from | from_face | from_plane; to | to_face | to_plane; \
-             flip?: bool; capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
+             flip?: bool; coaxial?: bool (two circle_center sides: onto the target's axis, keeping the place along it); capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
              world coordinates without changing shared component geometry; a placement inside a component placed more than once moves in \
              every placement of it, and the reply's `shared` lists those paths",
         ),

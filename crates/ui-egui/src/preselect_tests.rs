@@ -2680,6 +2680,7 @@ fn align_takes_sketch_frames_and_joint_origins() {
     d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
     let bottom = face(&app, Vec3::new(20.0, 15.0, 0.0));
     d.inputs[1].items = vec![bottom.clone()];
+    d.extra.insert("from_snap".into(), json!("picked"));
     d.active = 2;
     let ring = d.candidate(
         &app.session,
@@ -2723,14 +2724,21 @@ fn align_with_cleared_axes_and_a_face_pick_says_what_axes_are_for() {
     let error = apply_commands(&app, &d).unwrap_err();
     assert!(error.contains("X, Y and Z limit a move between points"), "{error}");
     assert!(!error.contains("from_face"), "{error}");
-    // Both ends points: the axes go to the command.
+    // A face's centre faces a way too, as the command takes it: said the same.
     d.extra.insert("from_snap".into(), json!("center"));
     d.extra.insert("to_snap".into(), json!("center"));
+    let error = apply_commands(&app, &d).unwrap_err();
+    assert!(error.contains("X, Y and Z limit a move between points"), "{error}");
+    // Both ends points: the axes go to the command.
+    let saved = d.inputs.clone();
+    d.inputs[1].items = vec![Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 0.0, 0.0) }];
+    d.inputs[2].items = vec![Sel::Vertex { body: "Body1".into(), point: Vec3::new(40.0, 30.0, 20.0) }];
     let p = apply_commands(&app, &d).unwrap().remove(0).1;
     assert_eq!(p["axes"], json!([false, true, false]));
-    // All three ticked: faces align as before.
-    d.extra.remove("from_snap");
-    d.extra.remove("to_snap");
+    d.inputs = saved;
+    // All three ticked: faces as picked align as before.
+    d.extra.insert("from_snap".into(), json!("picked"));
+    d.extra.insert("to_snap".into(), json!("picked"));
     if let Kind::Align { axes, .. } = &mut d.kind {
         *axes = [true; 3];
     }
@@ -2746,6 +2754,7 @@ fn align_accepts_a_plane_click() {
     let mut d = start(&mut app, vec![], "solid.align");
     d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
     d.inputs[1].items = vec![face(&app, Vec3::new(20.0, 15.0, 0.0))];
+    d.extra.insert("from_snap".into(), json!("picked"));
     let plane = crate::viewport::Hit::Plane { name: "XZ".into(), point: Vec3::ZERO };
     d.active = 2;
     let sel = d.candidate(&app.session, &plane);
@@ -2781,6 +2790,7 @@ fn align_onto_a_faces_plane_moves_along_its_normal_only() {
     d.inputs[0].items = vec![Sel::Body { name: "Pad".into() }];
     d.inputs[1].items = vec![pad_bottom];
     d.inputs[2].items = vec![face(&app, Vec3::new(20.0, 15.0, 20.0))];
+    d.extra.insert("from_snap".into(), json!("picked"));
     d.extra.insert("to_snap".into(), json!("plane"));
     let p = apply_commands(&app, &d).unwrap().remove(0).1;
     assert_eq!(p["to_plane"], json!({"origin": [20.0, 15.0, 20.0], "normal": [0.0, 0.0, 1.0]}), "{p}");

@@ -324,6 +324,11 @@ pub struct OccurrenceAlignParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub flip: Option<bool>,
+    /// Line up two round sides (circle_center snaps) on the target's axis only, keeping the place
+    /// along it (default: `false`, the picked rims meet).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub coaxial: Option<bool>,
     /// Capture the aligned position immediately (default: `true`); `false` leaves it pending.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]

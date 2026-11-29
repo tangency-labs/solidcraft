@@ -177,6 +177,8 @@ pub struct Built {
     pub joints: Vec<solidcraft_engine::schema::joints::ReachedJoint>,
     /// The last view command from a previewed plugin run, applied with its first drawn result.
     pub plugin_view: Option<Value>,
+    /// An Align's move of its bodies in the world: the preview eases them there (#21331).
+    pub align_motion: Option<solidcraft_engine::doc::Mat>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
 }
@@ -241,8 +243,25 @@ struct PreviewWork {
     fallback: Option<Vec<(String, Value)>>,
 }
 
+/// Align's eased move (#21331): its bodies shown going from where they were shown (`from`, a
+/// move in the world) to where the preview puts them (`to`), over [`ALIGN_EASE_MS`] from `start`;
+/// `built` is the preview shown once there.
+struct AlignEase {
+    key: u64,
+    start: f64,
+    from: solidcraft_engine::doc::Mat,
+    to: solidcraft_engine::doc::Mat,
+    built: Built,
+}
+
+/// How long Align's eased move takes: quick, never slow.
+const ALIGN_EASE_MS: f64 = 200.0;
+
 #[derive(Default)]
 pub struct PreviewState {
+    /// Align's eased move in progress, and the move its bodies are shown at now.
+    align_ease: Option<AlignEase>,
+    align_pose: Option<solidcraft_engine::doc::Mat>,
     pub interaction: Option<JointInteraction>,
     retain_joint_pose: bool,
     /// Key of the commands whose result (or error) is shown.
@@ -448,6 +467,8 @@ impl PreviewState {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.align_ease = None;
+        self.align_pose = None;
         self.retain_joint_pose = false;
         self.straight.clear();
         self.moving.clear();
@@ -540,6 +561,32 @@ impl PreviewState {
     }
 
     fn apply(&mut self, key: u64, job: Job) {
+        // An Align's result is eased to from where its bodies are shown (`step_align`).
+        if let Ok(b) = &job
+            && b.error.is_none()
+            && let Some(to) = b.align_motion
+            && let Ok(built) = job
+        {
+            // From where the same bodies are shown; other bodies start where they stand.
+            let same = self.align_ease.as_ref().map_or(&self.replaced, |e| &e.built.replaced) == &built.replaced;
+            let from = self.align_pose.filter(|_| same).unwrap_or(solidcraft_engine::doc::IDENTITY);
+            self.shown_key = Some(key);
+            self.align_ease = Some(AlignEase { key, start: crate::now_ms(), from, to, built });
+            return;
+        }
+        // Anything else ends an eased move, and the part is shown where it stands again.
+        self.align_ease = None;
+        self.align_pose = None;
+        self.show(key, job);
+    }
+
+    /// Whether Align's eased move is under way, and the move in the world its bodies are shown at.
+    #[cfg(test)]
+    pub(crate) fn align_ease(&self) -> (bool, Option<solidcraft_engine::doc::Mat>) {
+        (self.align_ease.is_some(), self.align_pose)
+    }
+
+    fn show(&mut self, key: u64, job: Job) {
         self.shown_key = Some(key);
         self.ms = crate::now_ms() - self.started;
         match job {
@@ -819,7 +866,8 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
         colors.glass_new = true;
     }
     // Scale shows only its result, in the body's own colour: every face of a scaled body is new.
-    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Scale { .. })) {
+    // Align too: the part itself is shown where it lands, with nothing left where it was.
+    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Scale { .. } | crate::dialogs::Kind::Align { .. })) {
         colors.replaced_ghost = false;
         colors.tint_new = false;
     }
@@ -838,6 +886,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
         return;
     }
+    step_align(app, ctx);
     crate::dialogs_assembly::update_alignment_order(app);
     app.preview.retain_joint_pose = app.dialog.as_ref().is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d));
     // A Mirror's operation follows whether a copy meets the body it was made from: Join when one
@@ -959,6 +1008,48 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
     crate::dialogs_frame::settle_pick(app);
+}
+
+/// Align's eased move (#21331): while one runs, its bodies are drawn moved part of the way, eased
+/// out over [`ALIGN_EASE_MS`]; then the preview computed for the Align is shown, exactly where the
+/// feature puts them. A move too small to see is shown at once. Without an Align open, nothing is
+/// kept.
+fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
+    if !app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Align { .. })) {
+        app.preview.align_ease = None;
+        app.preview.align_pose = None;
+        return;
+    }
+    let Some(ease) = app.preview.align_ease.take() else { return };
+    let t = (crate::now_ms() - ease.start) / ALIGN_EASE_MS;
+    let bodies = ease.built.replaced.clone();
+    let centre = {
+        let st = crate::open_meshing::session_world(&app.session);
+        bodies.iter().filter_map(|n| st.body(n)).fold(Aabb3::EMPTY, |b, x| b.union(&x.mesh().bounds()))
+    };
+    let tiny = crate::dialogs_align::near_pose(&ease.from, &ease.to);
+    let pose = (!centre.is_empty() && t < 1.0 && !tiny).then(|| crate::dialogs_align::eased_pose(&ease.from, &ease.to, centre.center(), t));
+    let Some(pose) = pose else {
+        app.preview.align_pose = Some(ease.to);
+        let AlignEase { key, built, .. } = ease;
+        app.preview.show(key, Ok(built));
+        return;
+    };
+    // Its own look, nothing left where it was.
+    let colors = Colors { cut_tint: false, ..colors(app) };
+    let mut moving = std::mem::take(&mut app.preview.moving);
+    let shown = moving.compute_world(app, &bodies, pose, colors);
+    app.preview.moving = moving;
+    let Some(Ok(shown)) = shown else {
+        app.preview.align_pose = Some(ease.to);
+        let AlignEase { key, built, .. } = ease;
+        app.preview.show(key, Ok(built));
+        return;
+    };
+    app.preview.show(ease.key, Ok(shown));
+    app.preview.align_pose = Some(pose);
+    app.preview.align_ease = Some(ease);
+    ctx.request_repaint();
 }
 
 /// The Insert SVG/DXF preview is imported once at the sketch's origin and drawn where the window
@@ -1126,6 +1217,7 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
             b.centrelines = crate::dialogs_frame::centrelines(&p);
             b.placed = combine_freedom(cmds, &p);
+            b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
             if let Some((command, params)) = cmds.first() {
                 let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
                 if command == "sheet.flange"
@@ -1336,6 +1428,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
+        align_motion: None,
         centrelines: Vec::new(),
     }
 }
@@ -1396,6 +1489,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
+        align_motion: None,
         centrelines: Vec::new(),
     }
 }
@@ -1736,6 +1830,7 @@ fn build_scene(
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
+        align_motion: None,
         centrelines: Vec::new(),
     }
 }
@@ -2218,6 +2313,7 @@ mod tests {
             layer: None,
             joints: Vec::new(),
             plugin_view: None,
+            align_motion: None,
             centrelines: Vec::new(),
         }
     }

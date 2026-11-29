@@ -2177,7 +2177,8 @@ fn occurrence_align_moves_only_selected_instance_including_90_degree_face_mate()
     let b2 = st.body("Beam (Extrusion:2)").unwrap().mesh().bounds();
     assert!((b2.min.x - 10.0).abs() < 1e-5 && (b2.max.x - 70.0).abs() < 1e-5, "{b2:?}");
     assert!((b2.min.y - 0.0).abs() < 1e-5 && (b2.max.y - 10.0).abs() < 1e-5, "{b2:?}");
-    assert!((b2.min.z - 25.0).abs() < 1e-5 && (b2.max.z - 35.0).abs() < 1e-5, "{b2:?}");
+    // Onto the side face's plane only: the bottom keeps its height (#21331).
+    assert!((b2.min.z + 5.0).abs() < 1e-5 && (b2.max.z - 5.0).abs() < 1e-5, "{b2:?}");
 
     // Grounded first part refuses without move_grounded, leaving both placements untouched.
     let doc_before = s.doc.clone();
@@ -3682,4 +3683,31 @@ fn a_body_look_on_a_mesh_in_a_component_replaces_the_look_on_its_one_face() {
     let block = world.body("Block").unwrap();
     assert_eq!(s.doc.face_colors(block).iter().map(|(_, l)| l.color).collect::<Vec<_>>(), [[0, 255, 0]], "a solid keeps its face look");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `coaxial` (Gabe, round 3): a pin's side onto a hole's side lines the pin up on the hole's axis,
+/// turning the least way (here none) and keeping its place along it; without it the picked rims
+/// meet.
+#[test]
+fn occurrence_align_coaxial_keeps_the_place_along_the_axis() {
+    for (coaxial, z) in [(false, [10.0, 16.0]), (true, [0.0, 6.0])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 12, "base": [45, 20, -1], "operation": "cut", "targets": ["Plate"]}));
+        let pin = run(&mut s, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 6, "base": [100, 20, 0], "body_name": "Pin"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let p = json!({
+            "occurrence": pin,
+            "from": {"snap": "circle_center", "at": [104, 20, 4]},
+            "to": {"snap": "circle_center", "at": [49, 20, 7]},
+            "coaxial": coaxial,
+            "move_grounded": true
+        });
+        run(&mut s, "occurrence.align", p);
+        let b = s.world_state().unwrap().body("Pin").unwrap().mesh().bounds();
+        let why = format!("coaxial {coaxial}: {b:?}");
+        assert!((b.center().x - 45.0).abs() < 1e-5 && (b.center().y - 20.0).abs() < 1e-5, "{why}");
+        assert!((b.min.z - z[0]).abs() < 1e-5 && (b.max.z - z[1]).abs() < 1e-5, "{why}");
+    }
 }

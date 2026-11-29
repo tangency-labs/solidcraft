@@ -1414,7 +1414,7 @@ fn cell_grid_edit_sends_a_re_picked_anchor_even_at_the_point_it_showed() {
 
 form_case!(replace_face, "solid.replace_face", []);
 form_case!(boundary_fill, "solid.boundary_fill", ["Cells", "Operation"]);
-form_case!(align, "solid.align", ["Object Type", "From Snap", "To Snap"]);
+form_case!(align, "solid.align", ["Object Type"]);
 
 /// Edit Feature opens Cell Grid with every stored value, and OK without a change makes the same
 /// feature again: the shape, the grid, the clip, the anchor and the targets.

@@ -524,6 +524,8 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     } else if matches!(d.kind, Kind::PatternRect { .. }) {
         // Each direction's pick shows in its own group, with its quantity and spacing (#9634).
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 0..1);
+    } else if matches!(d.kind, Kind::Align { .. }) {
+        enter |= align_rows(app, d, ui);
     } else if matches!(d.kind, Kind::Move { .. }) {
         // Object (above), Selection, then the Move Type and its own picks.
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 0..1);
@@ -1314,6 +1316,50 @@ fn degrees(text: &str) -> Option<f64> {
     matches!(kind, solidcraft_engine::doc::expr::Kind::Angle).then(|| value * per_unit * 180.0 / std::f64::consts::PI)
 }
 
+/// Align (#21331): From, To, Flip and Angle on top; the snaps, the axes, Object Type and the
+/// bodies or components that move besides the From pick's under Options.
+fn align_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
+    let names = app.preferences.origin_plane_names;
+    input_rows_range(d, ui, &app.session, names, 1..d.inputs.len().min(3));
+    let blocked = crate::dialogs_align::flip_blocked(app, d);
+    let Kind::Align { flip, components, axes, angle } = &mut d.kind else { return false };
+    let (mut on, components, mut xyz, mut turn) = (*flip, *components, *axes, angle.clone());
+    crate::dialogs_align::flip_row(ui, &mut on, blocked);
+    // A turn about the target's direction after the move (#6257).
+    let enter = !components && hint_row(ui, "Angle", &mut turn, tr("none"));
+    if let Kind::Align { flip, angle, .. } = &mut d.kind {
+        (*flip, *angle) = (on, turn);
+    }
+    let snaps = &crate::dialogs_align::SNAPS[..if components { 2 } else { 3 }];
+    ui_kit::section(ui, "align_options", "Options", true, |ui| {
+        if !components {
+            let [x, y, z] = &mut xyz;
+            ui_kit::checkbox_grid_enabled(ui, &mut [("X", x), ("Y", y), ("Z", z)], 3, |_| true);
+        }
+        align_object_type_row(d, ui);
+        input_rows_range(d, ui, &app.session, names, 0..1);
+    });
+    // Auto takes what each pick is: a face its plane, a round edge or face its circle, a point
+    // itself. The snaps only change that for a face (its centre, or a joint origin).
+    ui_kit::section(ui, "align_advanced", "Advanced", false, |ui| {
+        for (label, key) in [("From Snap", "from_snap"), ("To Snap", "to_snap")] {
+            form_row(ui, label, |ui| {
+                extra_choice(ui, &mut d.extra, key, key, snaps);
+            });
+        }
+    });
+    if let Kind::Align { axes, .. } = &mut d.kind {
+        *axes = xyz;
+    }
+    // A part inside a subassembly placed more than once sits where that shared definition says:
+    // aligning it moves it in every placement.
+    if components && align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
+        let t = Tokens::get();
+        ui.add(egui::Label::new(RichText::new(tr(ALIGN_SHARED_WARNING)).color(t.warning).size(t.font_small)).wrap());
+    }
+    enter
+}
+
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(ui, app, d);
@@ -1518,41 +1564,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             enter |= hint_row(ui, "Angle", angle, tr("none"));
             ui.add(egui::Label::new(tr!("ui.emboss_wrap_note")).wrap());
         }
-        Kind::Align { flip, components, axes: [ax, ay, az], angle } => {
-            // Where on the picked face or edge to snap: as picked (a face turns to meet
-            // the other, an edge at its middle), its center, a round one's center, or, for bodies,
-            // the joint origin the Joint dialog makes of it (found again as the part changes, #6257).
-            let snaps: &[(&str, &str)] = if *components {
-                &[("As Picked", "picked"), ("Center", "center"), ("Circle Center", "circle")]
-            } else {
-                &[("As Picked", "picked"), ("Center", "center"), ("Circle Center", "circle"), ("Joint Origin", "origin")]
-            };
-            // A planar To face as the plane it lies in: the moved face comes onto it along its
-            // normal only, without sliding across to the picked point.
-            let to_snaps: &[(&str, &str)] = if *components {
-                snaps
-            } else {
-                &[("As Picked", "picked"), ("Center", "center"), ("Circle Center", "circle"), ("Joint Origin", "origin"), ("Onto Plane", "plane")]
-            };
-            for (label, key, choices) in [("From Snap", "from_snap", snaps), ("To Snap", "to_snap", to_snaps)] {
-                form_row(ui, label, |ui| {
-                    extra_choice(ui, &mut d.extra, key, key, choices);
-                });
-            }
-            if *components {
-                ui_kit::options(ui, "feature_options", &mut [("Flip", flip)]);
-            } else {
-                // A turn about the target's direction after the move (#6257).
-                enter |= hint_row(ui, "Angle", angle, tr("none"));
-                ui_kit::options(ui, "feature_options", &mut [("Flip", flip), ("X", ax), ("Y", ay), ("Z", az)]);
-            }
-            // A part inside a subassembly placed more than once sits where that shared
-            // definition says: aligning it moves it in every placement.
-            if *components && align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
-                let t = Tokens::get();
-                ui.add(egui::Label::new(RichText::new(tr(ALIGN_SHARED_WARNING)).color(t.warning).size(t.font_small)).wrap());
-            }
-        }
+        // Its rows are drawn with its picks (`align_rows`).
+        Kind::Align { .. } => {}
         Kind::BoundaryFill { operation, cells, .. } => {
             form_row(ui, "Cells", |_| {});
             if cells.is_empty() {

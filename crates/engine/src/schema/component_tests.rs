@@ -24,6 +24,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<OccurrenceAlignParams>(),
         &[
             "capture",
+            "coaxial",
             "flip",
             "from",
             "from_face",

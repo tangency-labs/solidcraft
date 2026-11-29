@@ -5261,6 +5261,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     crate::sketch3d::drawing(app).hash(&mut h);
     app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept).hash(&mut h);
     crate::snap_wake::pivot_face(app).is_some().hash(&mut h);
+    crate::dialogs_align::faces_over_snaps(app).hash(&mut h);
     crate::hole_place::snapping(app).hash(&mut h);
     crate::drag_snap::suppressed().hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
@@ -6019,7 +6020,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         // on a line's middle stays the sketch point.
         .partition(|(dd, ..)| *dd + 1.0 < point_near);
     hits.splice(after_points..after_points, behind_points.into_iter().map(|x| x.1));
-    hits.splice(0..0, woken.into_iter().map(|x| x.1));
+    // Align's From and To mean the face under the pointer when that face's centre, or the
+    // middle of one of its edges, snaps there (`dialogs_align::snap_as_face`).
+    let face_under = bestf.as_ref().map(|(_, h)| h);
+    let woken = woken.into_iter().map(|(_, h, kind)| match (face_under, &h) {
+        (Some(face), Hit::Vertex { point, .. }) if crate::dialogs_align::snap_as_face(app, *point, kind, face) => face.clone(),
+        _ => h,
+    });
+    hits.splice(0..0, woken);
     hits.extend(bestv.hits());
     // Visible point-cloud points (#8933): respect filters (including playing sliders), section
     // clipping, and body/cap occlusion. Large clouds building their index off the window thread
@@ -7617,6 +7625,10 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     } else {
         false.hash(&mut h);
     }
+    for (item, colour) in crate::dialogs_align::coloured_picks(app) {
+        hash_sel(&item, &mut h);
+        colour.to_array().hash(&mut h);
+    }
     lights_hovered_edge(app).hash(&mut h);
     // Which mesh lights a face follows how the model draws its body (see `shown_mesh`), and at
     // which display quality its plan and edges are made (this window's).
@@ -8190,6 +8202,12 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             }
         }
     }
+    // Align's From and To faces and edges, each in its own colour (drawn after the rest).
+    let mut align_picks = crate::dialogs_align::coloured_picks(app);
+    if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
+        align_picks.retain(|(x, _)| !crate::selection::same_item(x, item));
+    }
+    sel.retain(|x| !align_picks.iter().any(|(y, _)| crate::selection::same_item(x, y)));
     // A picked item whose dialog row is under the pointer shows as hovered, not as picked.
     if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
         let lit = displayed_selection(app, item);
@@ -8686,6 +8704,27 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                         for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0) {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let align_lit = if crate::dialogs_align::picked_both(app) { &[][..] } else { &align_picks[..] };
+    for (x, colour) in align_lit {
+        match x {
+            Sel::Face { body, index, .. } => {
+                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {
+                    face_tris(&mut feedback, &shown(b), *index, c4(*colour), true);
+                    hidden_face_outline(&mut feedback, &drawn(b), *index, *colour);
+                }
+            }
+            Sel::Edge { body, index, point } => {
+                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !moving(body)) {
+                    let m = drawn(b);
+                    if let Some(e) = edge_of(&m, *index, *point) {
+                        let cols = EdgeColours::new(&mut feedback, *colour, *colour);
+                        edge_lines(&mut feedback, e, cols, 3.5, &edge_normals(&m, e));
                     }
                 }
             }

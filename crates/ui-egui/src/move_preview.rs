@@ -281,32 +281,7 @@ impl MovePreview {
         for path in &components {
             names.extend(app.session.occurrence_bodies(path, true).ok()?);
         }
-        let hidden_edges = app.preferences.show_selected_hidden_edges;
-        if self.cached.as_ref().is_none_or(|c| {
-            c.revision != app.session.revision || !Arc::ptr_eq(&c.document, &app.session.doc) || c.names != names || c.hidden_edges != hidden_edges
-        }) {
-            let state = crate::open_meshing::session_world(&app.session);
-            let drawn: Vec<&solidcraft_engine::doc::ModelBody> = names.iter().map(|n| state.body(n)).collect::<Option<_>>()?;
-            let meshes: Vec<Arc<Mesh>> = drawn.iter().map(|b| b.mesh()).collect();
-            let looks: Vec<Look> = drawn.iter().map(|b| crate::viewport::body_face_rgba(app, b)).collect();
-            let triangles = meshes.iter().map(|m| m.triangles.len()).sum();
-            // A component's copy moves in the world (`occurrence.move`), so its bodies take the world's.
-            let mut frames = placed_frames(app, &bodies);
-            frames.resize(names.len(), IDENTITY);
-            self.cached = Some(Cached {
-                document: app.session.doc.clone(),
-                revision: app.session.revision,
-                names: names.clone(),
-                meshes,
-                triangles,
-                looks,
-                hidden_edges,
-                frames,
-                serial: CACHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                rest: None,
-                points: None,
-            });
-        }
+        self.take(app, &names, &bodies)?;
         let cache = self.cached.as_mut()?;
         // The move in the world as a body in `frame` takes it: about the given origin and axis,
         // which are in the world; without an origin, about the frame's origin and, without an
@@ -325,6 +300,61 @@ impl MovePreview {
         let motion = |frame: &Mat| if edit { Some(mat_mul(&mat_mul(frame, &in_first), &mat_inverse(frame)?)) } else { Some(world(frame)) };
         let motions: Vec<Mat> = cache.frames.iter().map(motion).collect::<Option<_>>()?;
         let replaced = if copy { Vec::new() } else { bodies };
+        Self::built(app, cache, &motions, colors, copy, replaced)
+    }
+
+    /// The preview of `bodies` (by their world names) moved by `motion` in the world, as a Move
+    /// shows them: Align's eased move draws its part along the way with it (#21331).
+    pub(crate) fn compute_world(&mut self, app: &SolveApp, bodies: &[String], motion: Mat, colors: Colors) -> Option<Result<Built, String>> {
+        self.take(app, bodies, bodies)?;
+        let cache = self.cached.as_mut()?;
+        let motions = vec![motion; cache.names.len()];
+        Self::built(app, cache, &motions, colors, false, bodies.to_vec())
+    }
+
+    /// Keeps the meshes, looks and frames of the bodies `names` (`bodies` of them listed by name,
+    /// the rest a copied component's) for the design shown.
+    fn take(&mut self, app: &SolveApp, names: &[String], bodies: &[String]) -> Option<()> {
+        let names = names.to_vec();
+        let hidden_edges = app.preferences.show_selected_hidden_edges;
+        if self.cached.as_ref().is_none_or(|c| {
+            c.revision != app.session.revision || !Arc::ptr_eq(&c.document, &app.session.doc) || c.names != names || c.hidden_edges != hidden_edges
+        }) {
+            let state = crate::open_meshing::session_world(&app.session);
+            let drawn: Vec<&solidcraft_engine::doc::ModelBody> = names.iter().map(|n| state.body(n)).collect::<Option<_>>()?;
+            let meshes: Vec<Arc<Mesh>> = drawn.iter().map(|b| b.mesh()).collect();
+            let looks: Vec<Look> = drawn.iter().map(|b| crate::viewport::body_face_rgba(app, b)).collect();
+            let triangles = meshes.iter().map(|m| m.triangles.len()).sum();
+            // A component's copy moves in the world (`occurrence.move`), so its bodies take the world's.
+            let mut frames = placed_frames(app, bodies);
+            frames.resize(names.len(), IDENTITY);
+            self.cached = Some(Cached {
+                document: app.session.doc.clone(),
+                revision: app.session.revision,
+                names: names.clone(),
+                meshes,
+                triangles,
+                looks,
+                hidden_edges,
+                frames,
+                serial: CACHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                rest: None,
+                points: None,
+            });
+        }
+        Some(())
+    }
+
+    /// The preview of the cached bodies moved by `motions` (one for each), standing in for
+    /// `replaced`: a layer moved on the GPU where the view draws one, else built where they land.
+    fn built(
+        app: &SolveApp,
+        cache: &mut Cached,
+        motions: &[Mat],
+        colors: Colors,
+        copy: bool,
+        replaced: Vec<String>,
+    ) -> Option<Result<Built, String>> {
         let built = |scene: GpuScene, bounds: Aabb3, layer: Option<Layer>| Built {
             interaction: None,
             scene,
@@ -347,12 +377,13 @@ impl MovePreview {
             layer,
             joints: Vec::new(),
             plugin_view: None,
+            align_motion: None,
         };
         // One motion for every body that the GPU can take, in a view that draws a layer, of
         // bodies a layer draws as finely as building them does: nothing is built at this change
         // unless the bodies, the colours or the ghost changed since the scenes were made.
         if layered(app)
-            && let Some(motion) = common(&motions)
+            && let Some(motion) = common(motions)
             && drawable(&motion)
             && cache.within_reach()
         {
@@ -367,7 +398,7 @@ impl MovePreview {
         let mut scene = GpuScene::default();
         let removed = scene.color(colors.removed);
         let mut bounds = Aabb3::EMPTY;
-        for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(&motions) {
+        for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(motions) {
             draw(&mut scene, mesh, look, m, colors, cache.hidden_edges, &mut bounds);
             if !copy && colors.cut_tint {
                 ghost(&mut scene, mesh, removed);
