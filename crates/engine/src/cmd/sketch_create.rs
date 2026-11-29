@@ -22,11 +22,11 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, req_vec2, str_, string_list, vec2_list};
 use crate::schema::sketch_create::{
     ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
-    ControlKnotsSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams, FitPointSplineParams,
-    InfiniteLineParams, LineTypeResult, MidpointLineParams, SketchTextParams, SlotCenterPointParams, SplineControlPolygonParams, SplineHandlesParams,
-    SplineHandlesResult, SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult,
-    SplineResetHandlesParams, SplineResetHandlesResult, SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions,
-    TextResult, ThreeTangentCircleParams, ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
+    ControlKnotsSplineParams, ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams,
+    FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SketchTextParams, SlotCenterPointParams,
+    SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult, SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams,
+    SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult, SplineReverseParams, SplineReverseResult, TextChange,
+    TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams, ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -50,6 +50,7 @@ const ELLIPSE_CONTRACT: TypedContract<EllipseParams> = TypedContract::new();
 const SPLINE_FIT_CONTRACT: TypedContract<FitPointSplineParams> = TypedContract::new();
 const SPLINE_FIT_TOLERANCE_CONTRACT: TypedContract<ToleranceSplineParams> = TypedContract::new();
 const SPLINE_CONTROL_CONTRACT: TypedContract<ControlPointSplineParams> = TypedContract::new();
+const SPLINE_CONTROL_DEGREE_CONTRACT: TypedContract<ControlPointDegreeSplineParams> = TypedContract::new();
 const SPLINE_KNOTS_CONTRACT: TypedContract<ControlKnotsSplineParams> = TypedContract::new();
 const CONIC_CONTRACT: TypedContract<ConicParams> = TypedContract::new();
 const BLEND_CONTRACT: TypedContract<BlendCurveParams> = TypedContract::new();
@@ -161,9 +162,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "CREATE")
         .icon("spline_cv")
         .enabled(in_sketch)
-        .contract(&SPLINE_CONTROL_CONTRACT)
+        .contract(&SPLINE_CONTROL_DEGREE_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("points: control points (2…500), cubic; periodic?: boolean (default false): closes the control polygon into a loop (at least 4 points); control_polygon?: create selectable construction sides (default false)", created_doc!())),
+        .params(concat!("points: control points (2…500); degree?: whole number 1…9 (default 3, a cubic; fewer than degree + 1 points take the highest degree they allow); periodic?: boolean (default false): closes the control polygon into a loop (degree 3 to 9, at least degree + 1 points); control_polygon?: create selectable construction sides (default false)", created_doc!())),
     CommandSpec::new("sketch.spline.control_point_5", "Control Point Spline (Degree 5)", crate::checked!("sketch.spline.control_point_5", spline_cv5))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -1071,8 +1072,19 @@ fn spline_fit_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     })
 }
+/// `sketch.spline.control_point`: a control point spline of the degree it is given, a cubic
+/// without one (#12323).
 fn spline_cv3(s: &mut Session, p: &Value) -> Result<Value> {
-    spline(s, p, "sketch.spline.control_point", true, 3, None)
+    let cmd = "sketch.spline.control_point";
+    let degree = match p.get("degree") {
+        None => 3,
+        Some(d) => d
+            .as_u64()
+            .and_then(|d| u8::try_from(d).ok())
+            .filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+            .ok_or_else(|| bad(cmd, "`degree` must be a whole number from 1 to 9"))?,
+    };
+    spline(s, p, cmd, true, degree, None)
 }
 fn spline_cv5(s: &mut Session, p: &Value) -> Result<Value> {
     spline(s, p, "sketch.spline.control_point_5", true, 5, None)
@@ -2234,3 +2246,7 @@ mod knots_tests;
 #[cfg(test)]
 #[path = "sketch_fit_tolerance_tests.rs"]
 mod fit_tolerance_tests;
+
+#[cfg(test)]
+#[path = "sketch_spline_degree_tests.rs"]
+mod spline_degree_tests;
