@@ -254,6 +254,54 @@ fn a_pcurve_support_may_extend_past_its_edge_interval() {
     );
 }
 
+/// A pcurve whose last span is shorter than the kernel's zero for its knots
+/// (`EFF_ZERO (1 + |t|)`, the scaled zero of its end knots) goes round: the kernel takes knots
+/// that close as one, so the span is empty and its control point bears on no parameter of the
+/// curve's domain. It is dropped, so no knot of the record repeats more than degree + 1 times.
+/// The span is the one a STEP import cut onto the parameter it computed for a vertex at a knot
+/// of a circle's form (NIST `nist_ftc_09_asme1_rd.stp` #5384: edge end `2 + 1.2785e-12` on the
+/// form's knot 2; solidcore#3387).
+#[test]
+fn a_pcurve_span_shorter_than_the_kernels_knot_zero_goes_round() {
+    let d = 2.000_000_000_001_278_5 - 2.0;
+    let mut record = square(1.0);
+    record.edges[0].interval = [0.0, 1.0 + d];
+    record.faces[0].loops = match &record.faces[0].loops[..] {
+        [Loop::Edges { edges }] => {
+            let mut edges = edges.clone();
+            edges[0].pcurve = Curve2::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d],
+                points: vec![[0.0, 0.0], [1.0, 0.0], [1.0 + d, 0.0]],
+            };
+            vec![Loop::Edges { edges }]
+        }
+        _ => panic!("square loop"),
+    };
+    record.validate().unwrap();
+    let mut k = kernel();
+    let (mut body, _) = to_kernel(&mut k, &record, true).unwrap();
+    let (saved, _) = to_record(&mut k, &mut body).unwrap();
+    assert_eq!(
+        [saved.faces.len(), saved.edges.len(), saved.vertices.len()],
+        [1, 4, 4]
+    );
+    let [Loop::Edges { edges }] = &saved.faces[0].loops[..] else {
+        panic!("saved loop")
+    };
+    let pcurve = &edges.iter().find(|u| u.edge == 0).unwrap().pcurve;
+    assert_eq!(
+        *pcurve,
+        Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [1.0, 0.0]],
+        }
+    );
+    let (mut back, _) = to_kernel(&mut k, &saved, true).unwrap();
+    valid(&mut k, &mut back);
+    let (again, _) = to_record(&mut k, &mut back).unwrap();
+    assert_eq!(again, saved);
+}
+
 #[test]
 fn records_the_conversion_cannot_carry_are_refused() {
     let mut k = kernel();
@@ -948,6 +996,70 @@ fn analytic_records_carry_labels_on_their_forms() {
             }
             other => panic!("a {other:?} edge"),
         }
+    }
+}
+
+/// A circle or ellipse edge whose label is off its NURBS form is read as that form, and the body
+/// is still read (#23062): the rims of the cylinder above, labelled as circles and as ellipses
+/// of equal radii, read back as those labels; with each label made 1e-9 larger than its form,
+/// each rim reads as its form with no label, and the record is otherwise the same.
+#[test]
+fn a_conic_edge_off_its_form_reads_as_its_nurbs() {
+    let mut k = kernel();
+    let mut b = primitives::create_cylinder(&mut k, Vec3::new(0.0, 0.0, 0.0), 2.0, 5.0).unwrap();
+    // the cylinder of radius 2 and height 5
+    let solid = 20.0 * core::f64::consts::PI;
+    let v = volume(&k, &mut b);
+    assert!((v - solid).abs() <= 1e-9 * solid, "{v}");
+    let (circles, _) = to_record(&mut k, &mut b).unwrap();
+    let rims: Vec<usize> = (0..circles.edges.len())
+        .filter(|&i| {
+            matches!(circles.edges[i].curve, Curve::Circle { .. })
+                && circles.edges[i].nurbs.is_some()
+        })
+        .collect();
+    assert_eq!(rims.len(), 2);
+    let mut ellipses = circles.clone();
+    for &i in &rims {
+        if let Curve::Circle { frame, radius } = &circles.edges[i].curve {
+            ellipses.edges[i].curve = Curve::Ellipse {
+                frame: frame.clone(),
+                radii: [*radius; 2],
+            };
+        }
+    }
+    // the rims as their forms, under no label
+    let mut forms = circles.clone();
+    for &i in &rims {
+        let e = &mut forms.edges[i];
+        e.curve = e.nurbs.take().unwrap();
+    }
+    let read = |k: &mut Kernel, name: &str, r: &Record| {
+        r.validate_built().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (mut back, order) = to_kernel(k, r, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        order_is_total(&order, r, &back);
+        valid(k, &mut back);
+        let v = volume(k, &mut back);
+        assert!((v - solid).abs() <= 1e-9 * solid, "{name}: {solid} -> {v}");
+        to_record(k, &mut back)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .0
+    };
+    for (name, r) in [("circles", &circles), ("ellipses", &ellipses)] {
+        assert_eq!(read(&mut k, name, r), *r, "{name}: on their forms");
+        let mut off = r.clone();
+        for &i in &rims {
+            match &mut off.edges[i].curve {
+                Curve::Circle { radius, .. } => *radius += 1e-9,
+                Curve::Ellipse { radii, .. } => {
+                    for x in radii {
+                        *x += 1e-9;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(read(&mut k, name, &off), forms, "{name}: off their forms");
     }
 }
 

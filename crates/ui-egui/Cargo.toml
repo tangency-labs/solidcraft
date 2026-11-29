@@ -36,6 +36,8 @@ solidcraft-look = { workspace = true }
 solidcraft-ui-registry = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-ui-text = { workspace = true }
+# `msg!`: a message id the English catalog lacks does not compile, and becomes a number.
+solidcraft-ui-text-macros = { workspace = true }
 # The token contract every component draws with; the theme system here resolves and sets it.
 solidcraft-theme = { workspace = true }
 egui = { workspace = true }
@@ -82,7 +84,8 @@ winreg = "0.56"
 egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }
-solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile"] }
+# test-support: the harness stops the clock its plugin calls' time limits read (see scenario::Harness::new).
+solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile", "test-support"] }
 # Parse the source guard structurally, including code after inline test modules.
 syn = { workspace = true, features = ["visit"] }
 # The catalog guard reads every UI source file as Rust tokens; already in the tree through
@@ -108,5 +111,7 @@ wat = "1"
 
 [build-dependencies]
 serde_json = { workspace = true }
-# Packs the message catalogs the app embeds (build.rs).
+# The catalogs packed as tables of numbered texts (`solidcraft_ui_text::numbered`), in display order.
+solidcraft-ui-text = { workspace = true }
+# Deflates the tables of the message catalogs the app embeds (build.rs).
 flate2 = { workspace = true }
