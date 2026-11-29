@@ -466,7 +466,8 @@ fn uv_at(v: &[f64], i: usize, op: &'static str) -> Result<Point2> {
 
 /// Whether two surface evaluations (matrices with two derivatives) match in position,
 /// normal and the normal curvatures in the directions of the first surface's first
-/// derivatives (`smsurf_CheckShapeMatch`).
+/// derivatives (`smsurf_CheckShapeMatch`) and, not upstream (#19957), in the direction
+/// between them, so that the whole second fundamental form is compared.
 ///
 /// # Errors
 ///
@@ -517,6 +518,19 @@ pub fn check_shape_match(
 
     let kappa0 = smsurf_evaluate_normal_section(pvv0, dir2)?.1;
     let kappa1 = smsurf_evaluate_normal_section(pvv1, dir2)?.1;
+    if (flip * kappa0 - kappa1).abs() > ang_tol_rad {
+        return Ok(false);
+    }
+
+    // Not upstream (#19957): and in a third direction, between the two. The normal
+    // curvature is a quadratic form in the direction (Euler's theorem), with three
+    // coefficients; two directions fix only two of them, and surfaces that differ only
+    // in the third (twist) pass. Two saddles z = c x y and z = -c x y touching at the
+    // origin both have zero normal curvature along x and y: in the diagonal they have
+    // c and -c.
+    let dir3 = dir1.unitize()? + dir2.unitize()?;
+    let kappa0 = smsurf_evaluate_normal_section(pvv0, dir3)?.1;
+    let kappa1 = smsurf_evaluate_normal_section(pvv1, dir3)?.1;
     if (flip * kappa0 - kappa1).abs() > ang_tol_rad {
         return Ok(false);
     }
