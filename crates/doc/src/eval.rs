@@ -1641,6 +1641,73 @@ impl ModelState {
     }
 }
 
+/// Whether Split Face by sketch `id` with no 3D curves named splits with its 3D curves: it has
+/// no planar curves to split with (construction geometry aside) and has 3D curves. A sketch
+/// with planar curves splits with them, as it always has.
+fn sketch_splits_with_wires(st: &ModelState, id: u64) -> bool {
+    st.sketch(id).is_some_and(|ss| !ss.sketch.wires.is_empty() && ss.sketch.curves.iter().all(|c| c.construction))
+}
+
+/// The 3D curves `ids` of `ss` (every one when empty), each as its exact segments end to end for
+/// Split Face: a drawn arc as its arc, a drawn control point spline as its B-spline's spans, a
+/// drawn spline through three or more points as its spans, a drawn line as itself, a linked curve
+/// held exactly (an included edge or sketch curve, an intersection curve) as its curves. A point,
+/// and a curve known only as points (projected onto a face, an iso curve), is refused: its sweep
+/// would not be the curve's.
+fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
+    let picked: Vec<&solidcraft_sketch::Wire> = if ids.is_empty() {
+        ss.sketch.wires.iter().collect()
+    } else {
+        ids.iter()
+            .map(|id| {
+                ss.sketch
+                    .wire_index(id)
+                    .and_then(|i| ss.sketch.wires.get(i))
+                    .ok_or_else(|| DocError::Unknown(format!("3D curve `{id}` in sketch `{}`", ss.name)))
+            })
+            .collect::<Result<_>>()?
+    };
+    if picked.is_empty() {
+        return Err(DocError::Invalid(format!("sketch `{}` has no 3D curves to split with", ss.name)));
+    }
+    let mut out = Vec::with_capacity(picked.len());
+    for w in picked {
+        let segs = match w {
+            solidcraft_sketch::Wire { arc: Some(arc), .. } => {
+                vec![kernel::PathSeg::Arc { a: arc.start, center: arc.center, axis: arc.normal, angle: solidcraft_sketch::arc_sweep(arc) }]
+            }
+            w if w.control.is_some() => {
+                let c = w.control_curve().ok_or_else(|| DocError::Invalid(format!("3D control point spline `{}` has no curve", w.id)))?;
+                kernel::curve_path(&c.curve, c.interval)?
+            }
+            w if w.fit.len() >= 3 => kernel::PathPiece::Spline { fit: w.fit.clone(), reversed: false }.spans()?.unwrap_or_default(),
+            solidcraft_sketch::Wire { fit, .. } if fit.len() == 2 => match fit.as_slice() {
+                [a, b] => vec![kernel::PathSeg::Line { a: *a, b: *b }],
+                _ => Vec::new(),
+            },
+            w if !w.exact.is_empty() => {
+                let mut segs = Vec::new();
+                for c in &w.exact {
+                    segs.extend(kernel::curve_path(&c.curve, c.interval)?);
+                }
+                segs
+            }
+            w if w.fit.len() == 1 => return Err(DocError::Invalid(format!("3D point `{}` cannot split a face: pick a curve", w.id))),
+            w => {
+                return Err(DocError::Invalid(format!(
+                    "not supported yet: splitting along 3D curve `{}`, which is known only as points (a projected or iso curve)",
+                    w.id
+                )));
+            }
+        };
+        if segs.is_empty() {
+            return Err(DocError::Invalid(format!("3D curve `{}` has no segments to split with", w.id)));
+        }
+        out.push(segs);
+    }
+    Ok(out)
+}
+
 /// The role of each face of `split` (Split Face's result, `from` the face of the body before
 /// each came from) that is a piece of one of the faces `picked`: which side of the tool it lies
 /// on (`+`/`-` of a plane or a tool face, `in`/`out` of a closed sketch curve, `left`/`right` of
@@ -2278,6 +2345,12 @@ fn param_names(f: &Feature) -> Vec<String> {
     }
     if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
         names.extend(joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).flat_map(|e| expr::references(e)));
+    }
+    match &f.kind {
+        FeatureKind::Thread { designation: Some(e), .. } | FeatureKind::Hole { thread: Some(e), .. } => {
+            names.extend(crate::params::thread_size_references(e));
+        }
+        _ => {}
     }
     names.sort();
     names.dedup();
@@ -5736,6 +5809,20 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
             for b in tool_bodies {
                 reads.placed_body(st, b);
             }
+        }
+        // Split Face by 3D curves moves the curves (from their sketch's frame) and its direction
+        // (from its own) into the frame the target body is stored in, its offset included: moving
+        // the body, or the sketch's component, relative to this feature splits it again. Without
+        // a named body it splits the one nearest its faces, so every body's placement is read.
+        FeatureKind::SplitFace { body, tool: None, sketch: Some(sid), wires, .. }
+            if !wires.is_empty() || st.is_none_or(|st| sketch_splits_with_wires(st, sid.0)) =>
+        {
+            match (st, body) {
+                (_, Some(name)) => reads.placed_body(st, name),
+                (Some(st), None) => reads.bodies.extend(st.bodies.iter().map(|b| b.name.clone())),
+                (None, None) => reads.all = true,
+            }
+            read_mapped_sketch(&mut reads, sid.0);
         }
         FeatureKind::FrameCope { member, tools, .. } => {
             reads.placed_body(st, member);
@@ -12361,10 +12448,23 @@ struct HoleTool {
     point_role: Option<String>,
 }
 
+/// The saved drill size, or the current tap drill of a thread driven by a text expression.
+fn hole_diameter(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, saved: &crate::Expr) -> Result<crate::Expr> {
+    if let FeatureKind::Hole { thread: Some(source), auto_thread_diameter: true, .. } = &f.kind {
+        let text = doc.eval_thread_designation(source, vals);
+        let size = crate::parse_tapped_thread(&text).ok_or_else(|| {
+            DocError::Invalid(format!("unknown tapped thread `{text}` (ISO metric or a catalogued UNC/UNF, G, Rp, Rc or NPT size)"))
+        })?;
+        return Ok(crate::Expr::new(format!("{} mm", size.tap_drill)));
+    }
+    Ok(saved.clone())
+}
+
 /// The cutting tools of a hole feature at every spot, each with its exact geometry when it is a
 /// straight cylinder (see [`hole_tools_and_prisms`]).
 fn hole_feature_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<HoleTool>> {
     let FeatureKind::Hole { diameter, depth, hole, to, .. } = &f.kind else { return Err(DocError::Invalid("not a hole".into())) };
+    let diameter = hole_diameter(doc, vals, f, diameter)?;
     // A hole at sketch points is drilled in its sketch's frame: the bodies it cuts are met where
     // they are shown, so a body of another, moved component is drilled only where the hole
     // reaches it there (#17623).
@@ -12381,7 +12481,7 @@ fn hole_feature_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &Model
         let depth = hole_depth_to(st, &spot.at, dir, &to.map(Vec3::from), depth)?;
         let prefix = spot.point.map(hole_point_role);
         tools.extend(
-            hole_tools_and_prisms(vals, st, &spot.at, dir, diameter, &depth, hole, kept_inside, mesh_scope)?
+            hole_tools_and_prisms(vals, st, &spot.at, dir, &diameter, &depth, hole, kept_inside, mesh_scope)?
                 .into_iter()
                 .map(|(tool, prism)| HoleTool { traced: tool.with_part_prefix(prefix.as_deref()), prism, point_role: prefix.clone() }),
         );
@@ -17774,6 +17874,7 @@ fn replay(
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
         if let FeatureKind::Hole { diameter, depth, hole, to, .. } = &src.kind {
+            let diameter = hole_diameter(doc, vals, src, diameter)?;
             // A hole is drilled again at each copy of its spot (found on the surface there), so
             // a blind hole's depth counts from the face at the copy, not from the bottom of the
             // original hole under the original spot. It meets its bodies where its sketch's frame
@@ -17871,7 +17972,7 @@ fn replay(
                     let to = to.map(|t| crate::apply_point(m, carried_to.as_ref().map_or(t.0, |c| crate::apply_point(c, t.0))));
                     let depth = hole_depth_to(st, &at, d, &to, depth)?;
                     reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
-                    let reach = hole_reach(vals, st, &at, d, diameter, &depth, hole, !from_inside, mesh_scope)?;
+                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, !from_inside, mesh_scope)?;
                     let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                         Some(b) => {
                             let to_here = translation(at - b.at);
@@ -17882,7 +17983,7 @@ fn replay(
                         }
                         None => {
                             let tools: Vec<Traced> =
-                                hole_tools_reaching(vals, st, &at, d, diameter, &depth, hole, &reach)?.into_iter().map(|(tool, _)| tool).collect();
+                                hole_tools_reaching(vals, st, &at, d, &diameter, &depth, hole, &reach)?.into_iter().map(|(tool, _)| tool).collect();
                             if movable {
                                 built = Some(HoleBuilt { at, dir: d, depth: depth.clone(), reach, tools: tools.clone() });
                             }
@@ -18049,7 +18150,7 @@ fn replay(
             *missed += m + cut.iter().filter(|c| **c == CopyCut::Missed).count();
             *total += t + (instances.len() - unsure.len());
         }
-        let unthreaded = hole_threads_copies(vals, st, src, f.id, &axes, &reaches)?;
+        let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &axes, &reaches)?;
         if unthreaded > 0 {
             append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
         }
@@ -18127,7 +18228,7 @@ fn replay(
             *total += t + (entry.instances.len() - unsure.len());
         }
         for entry in &batch.entries {
-            let unthreaded = hole_threads_copies(vals, st, entry.src, scoped.id, &entry.axes, &entry.reaches)?;
+            let unthreaded = hole_threads_copies(doc, vals, st, entry.src, scoped.id, &entry.axes, &entry.reaches)?;
             if unthreaded > 0 {
                 append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
             }
@@ -18712,6 +18813,7 @@ pub use surface::refined_symmetric_uses_half_walls;
 /// is left unthreaded and counted in the result.
 #[allow(clippy::too_many_arguments)]
 fn hole_threads(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &mut ModelState,
     src: &Feature,
@@ -18723,9 +18825,12 @@ fn hole_threads(
     collect: Option<&mut TapBatch>,
 ) -> Result<usize> {
     let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, modeled, ease_out, .. } = &src.kind else { return Ok(0) };
+    let evaluated = doc.eval_thread_designation(d, vals);
+    let d = evaluated.as_str();
     let thread_depth = thread_depth.as_ref().map(|d| val(vals, d, Kind::Length)).transpose()?;
     // Find the bore beyond any entry recess, including shallow and through holes.
-    let r = val(vals, diameter, Kind::Length)? / 2.0;
+    let diameter = hole_diameter(doc, vals, src, diameter)?;
+    let r = val(vals, &diameter, Kind::Length)? / 2.0;
     // A pipe thread's wall must be found: no fallback place on a guessed wall.
     let pipe = crate::parse_tapped_thread(d).is_some_and(|t| {
         matches!(
@@ -18866,6 +18971,7 @@ struct TapBatch {
 /// Threads the hole copies at every axis group of one source: the modelled taps that lie apart
 /// are cut together, the rest one by one. The count is the copies left unthreaded.
 fn hole_threads_copies(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &mut ModelState,
     src: &Feature,
@@ -18878,7 +18984,7 @@ fn hole_threads_copies(
         let mut batch = TapBatch::default();
         for (on, reach) in axes.iter().zip(reaches) {
             if let Some((_, d)) = on.first() {
-                hole_threads(vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, Some(&mut batch))?;
+                hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, Some(&mut batch))?;
             }
         }
         if !batch.failed
@@ -18891,7 +18997,7 @@ fn hole_threads_copies(
     let mut unthreaded = 0;
     for (on, reach) in axes.iter().zip(reaches) {
         if let Some((_, d)) = on.first() {
-            unthreaded += hole_threads(vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, None)?;
+            unthreaded += hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, None)?;
         }
     }
     Ok(unthreaded)
@@ -20567,7 +20673,8 @@ fn eval_feature_kind(
             }
             // A class the command would refuse (a hand-edited file) fails the hole, saying why.
             // An unknown thread fails where the thread is cut, with its own reason.
-            match (thread_class, thread) {
+            let evaluated_thread = thread.as_deref().map(|t| doc.eval_thread_designation(t, vals));
+            match (thread_class, &evaluated_thread) {
                 (None, _) => {}
                 (Some(_), None) => return Err(DocError::Invalid("a thread class needs a tapped hole".into())),
                 (Some(class), Some(t)) => {
@@ -20642,7 +20749,7 @@ fn eval_feature_kind(
             } else {
                 apply_beside_sheet_cut(doc, st, f, tools, Operation::Cut, &[], &handled)?;
             }
-            hole_threads(vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, false, None)?;
+            hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, false, None)?;
             Ok(())
         }
         FeatureKind::Thread { .. } => thread::eval(doc, vals, f, st, warning),
@@ -20934,7 +21041,7 @@ fn eval_feature_kind(
             }
             apply_traced(doc, st, f, made, *operation, &[])
         }
-        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops } => {
+        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, wires, direction } => {
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mut picked: Vec<usize> = Vec::new();
@@ -20951,6 +21058,19 @@ fn eval_feature_kind(
                     let face = crate::appearance::face_index_at(tb, t.point.0)
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the tool point", t.body)))?;
                     kernel::SplitTool::Face { body: &tb.body, face }
+                }
+                (None, Some(sid)) if !wires.is_empty() || sketch_splits_with_wires(st, sid.0) => {
+                    let ss = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid}")))?;
+                    // The 3D curves, and the direction (given in this feature's frame), in the
+                    // frame the target body is stored in (its component's placement and its own
+                    // offset), each curve as its exact segments.
+                    let inverse = crate::mat_inverse(&body_world(doc, &mb))
+                        .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))?;
+                    let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
+                    let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
+                    let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
+                    let picked_wires = split_wires(&ss, wires)?;
+                    kernel::curves3d_tool(&mb.body, &picked, picked_wires, direction.map(|d| crate::apply_vector(&along, d.0)))?
                 }
                 (None, Some(sid)) => {
                     let ss = st.sketch(sid.0).ok_or_else(|| DocError::Unknown(format!("sketch {sid}")))?;
@@ -20969,7 +21089,7 @@ fn eval_feature_kind(
                     if curves.is_empty() {
                         return Err(DocError::Invalid(format!("sketch `{}` has no curves to split with", ss.name)));
                     }
-                    kernel::SplitTool::Curves { plane: ss.plane, curves, along: None }
+                    kernel::SplitTool::Curves { plane: ss.plane, curves, along: direction.map(|d| d.0) }
                 }
                 (None, None) => kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?),
             };

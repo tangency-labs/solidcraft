@@ -177,6 +177,14 @@ leaves the design and undo history unchanged.
 ## Installing
 
 **Install plugin…** in **Preferences > Plugins** (desktop only) picks a plugin `.zip`.
+**Install from URL…** beside it takes a repository on GitHub. Paste it and choose
+**Review package** to download its release package, then review it on the same confirmation screen.
+Accepted forms are `owner/repo` or `owner/repo@<tag>`, and `https://github.com/owner/repo`,
+optionally followed by `/releases/latest`, `/releases/tag/<tag>` or `/tree/<tag>`. A tag must be one
+safe URL path segment. Other hosts, protocols and URL forms are refused. The repository must have
+exactly one plugin `.zip` among the release's files, in a stable, versioned release, served from the
+repository's own release downloads. Missing or ambiguous packages are refused; source archives are not installed.
+GitHub lists a SHA256 digest for each file and the download must match it, as for plugin updates.
 One confirmation screen shows its name, version, summary, requested permissions and entry placements.
 Each command group explains its access in plain words: files, designs, application settings or other plugins.
 Use **Browse…** to choose each requested folder, or type or paste its absolute local path.
@@ -228,7 +236,8 @@ files or grants. The response includes an `approval` hash of the exact manifest 
 It also includes `archive`, a hash of the whole `.zip`, which covers the plugin's other files too.
 Send both as `approval` and `archive` when installing the reviewed package. A changed package returns
 a typed `invalid_input` error for `approval` or `archive` before any files or grants are written. The dialog always
-sends both hashes; programmatic callers may omit it to install directly without a prior review.
+sends both hashes; programmatic callers installing a local `path` may omit them to install directly
+without a prior review.
 Replacing an installed plugin with the same id requires `"replace": true`.
 The response includes name, version, description, required `capabilities`, `min_host_version`,
 `optional_capabilities`, `granted_capabilities`, `extensions`, permissions, requested `limits`, the app's
@@ -241,10 +250,36 @@ with `granted_capabilities` to see which optional features this host supports. C
 describe host API availability; the separate `approve` object still controls command groups,
 folders and memory. `extensions` contains inert plugin metadata.
 
+For a URL install, give exactly one of `path` or `url`. First call `plugin.install` with the URL and
+`"dry_run": true`, review the returned package and permissions, then install with the same URL,
+both returned hashes and the selected approvals:
+
+```json
+{"url": "https://github.com/maker/gears", "dry_run": true}
+```
+
+```json
+{
+  "url": "https://github.com/maker/gears",
+  "approval": "COPY_THE_APPROVAL_FROM_THE_REVIEWED_DRY_RUN",
+  "archive": "COPY_THE_ARCHIVE_FROM_THE_REVIEWED_DRY_RUN",
+  "approve": {"command_groups": []}
+}
+```
+
+URL installation requires both hashes. The reply's `source` names the repository (`github.com/owner/repo`). It fetches the package again and refuses to install if either
+hash has changed since review. The same zip checks, limits and permission review apply. The host
+stores the selected `owner/repo` for later updates even if the manifest has no `updates.github`.
+Later updates retain that repository; a package naming a different repository is refused.
+For a downloaded update installed from a local `path`, `repository` can name the reviewed
+`owner/repo` to retain; the returned approval covers that metadata too. URL installs infer it from `url`.
+These calls never open a dialog, and neither review nor installation runs plugin code.
+
 A zip holds one plugin, with `plugin.json` and its component at the top or inside one top-level folder.
 The existing `solidcraft_io::safe_zip` reader refuses absolute paths, `..`, symlinks and device entries.
 The installer limits the archive to 256 entries, each file to 16 MiB (an importer component may be up to 64 MiB), and input and unpacked content to
-64 MiB. The manifest has a separate 64 KiB cap. Before publication, the host checks
+64 MiB. The manifest has a separate 64 KiB cap. Panel layout files have their own limits:
+256 KiB per file and 1 MiB across distinct layout files in one plugin. Before publication, the host checks
 `min_host_version`, then parses and validates the manifest. It refuses unknown or incompatible
 required capabilities; unsupported optional capabilities are left ungranted. It unpacks into a
 hidden `.install-…` folder beside the installed plugins, then renames it to `plugins/<id>/`.
@@ -253,7 +288,7 @@ The entries resolve immediately, with no restart.
 ## Updates
 
 A plugin can name the GitHub repository it is released from, and SolidCraft 0.49 and later offer its
-new versions on its card. Older versions refuse a manifest with this field.
+new versions on its card. Installing from a URL also records that repository for updates. Older versions refuse a manifest with this field.
 
 ```json
 {"id": "gears", "name": "Gears", "version": "1.0.0", "updates": {"github": "maker/gears"}}
@@ -289,7 +324,7 @@ The command surface exposes management without opening dialogs:
 | Command | Parameters | Result |
 |---|---|---|
 | `plugin.check` | `{path}`: a package folder or `.zip` | `{ok, id, name, version, kind, approval, entries, problems: [{severity, field, problem, fix}]}`; installs nothing |
-| `plugin.install` | `{path, approval?, archive?, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}], fuel?, memory_mib?, input_folder?}}` | Package description and installation status, including declared `entry_points` |
+| `plugin.install` | `{path?, url?, approval?, archive?, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}], fuel?, memory_mib?, input_folder?}}`; exactly one of `path` or `url`; URL installation requires both reviewed hashes | Package description and installation status, including declared `entry_points` |
 | `plugin.list` | `{}` | `{plugins: [{manifest, commands, disabled}]}` |
 | `plugin.remove` | `{id, remove_user_data?: bool}` (default: false) | `{id, removed: true}` |
 | `plugin.grants` | `{}` | `{grants: [{id, status, package_hash, command_groups, folders, fuel?, memory_mib?, input_folder?}]}` |
@@ -598,7 +633,8 @@ listeners and viewport overlays remain follow-up work.
 ## Integration APIs
 
 Preferences and the Plugins menu share `plugin_install::start(app)` in
-`crates/ui-egui/src/plugin_install.rs`. It selects a zip, calls `plugin.install` with `dry_run: true`,
+`crates/ui-egui/src/plugin_install.rs`. The local path selects a zip, and the URL form supplies a
+repository (`owner/repo[@ref]` or a GitHub URL). Both call `plugin.install` with `dry_run: true`,
 draws the confirmation screen and submits `plugin.install` with the reviewed `approval` and `archive` hashes and selected `approve` object.
 Successful installation persists grants in desktop preferences and the shared grant store; successful
 removal and `plugin.revoke` delete them. `SolveApp::share_plugin_grants`, called once after the
@@ -1041,8 +1077,7 @@ key is the argument the plugin receives. The design follows the
   is only `{"type": "object"}`.
 - **Reserved lists.** Without the annotation, `bodies` and `body_ids` take bodies and send their
   names (`items` may be `{"type": "string"}`), and `selection`, `target` and `targets` take edges,
-  faces and bodies as references. A list of options to tick (`items` a string `oneOf`, see
-  "Icons and pictures") is not a selection field. Any other array still leaves Run off.
+  faces and bodies as references. Any other array still leaves Run off.
 - **Picking.** The first selection field takes the viewport's picks when the dialog opens, and
   starts with what is selected that it takes. The other fields start empty, so one selection never
   fills two fields. Clicking a field makes it the one that picks; its clear button, its list of
@@ -1082,30 +1117,6 @@ relative path to an `.svg` file inside the package:
   entry has the generic plugin icon. Importers use the same image checks and fallback as commands.
 - On a `oneOf` option it is that option's picture in the dropdown. Pictures show when every option
   of the choice names one that passed the check below; otherwise the dropdown shows the titles alone.
-- **Icon buttons.** `"x-solidcraft-choice": {"version": 1, "style": "buttons"}` on the choice
-  draws its options as a row of icon buttons instead of the dropdown. Each button's tooltip is the
-  option's title. The selected button has the dialog's accent fill, and its icon is drawn with the
-  lighter lines the app uses on a dark surface, so it follows the theme, the accent and the
-  colour-vision setting. The dialog draws the dropdown instead when an option has no picture that
-  passed the check, or when the row is wider than the dialog.
-- **Toggle buttons.** On an `array` with `uniqueItems: true` whose `items` is exactly
-  `{"type": "string", "oneOf": [...]}`, the same annotation draws one toggle button per option.
-  The value is the list of the selected consts, in the order of the options; `minItems` and
-  `maxItems` are the counts Run checks, and `default` is a list of consts. Without the annotation,
-  or when the buttons cannot be drawn, the list shows one checkbox per option. Options of such a
-  list take no `x-solidcraft-when`.
-
-  ```json
-  "sides": {"type": "array", "title": "Edge banding", "uniqueItems": true, "default": ["front"],
-    "x-solidcraft-choice": {"version": 1, "style": "buttons"},
-    "items": {"type": "string", "oneOf": [
-      {"const": "front", "title": "Front", "x-solidcraft-icon": "icons/front.svg"},
-      {"const": "back", "title": "Back", "x-solidcraft-icon": "icons/back.svg"}
-    ]}}
-  ```
-
-  The annotation changes only how the dialog draws the field. The manifest check refuses any other
-  `version` or `style`, and the annotation on a property that is not one of these two.
 - The image is drawn like the app's own icons, and must be one: SolidCraft's icon SVG subset
   (the check the built-in icons pass, see `crates/look/icons/design/tools/lint_icons.py`).
   `viewBox="0 0 64 64"`; absolute `M L C Q A Z` paths, circles, groups with a clip or opacity,
@@ -1412,6 +1423,17 @@ workspaces' placements and does not cancel a command already running.
 
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
+A panel can keep its layout in a separate JSON file in the package:
+`"layout": {"file": "layouts/operations.json"}`. The file contains the same
+`{"root": 0, "nodes": [...]}` object as an inline layout. Inline layouts keep working.
+Workspace panels use these same declarations, so they can use layout files too.
+Paths follow the icon package rules: relative paths with forward slashes, plain names,
+no `.` or `..` components, no links, at most 128 characters, ending in `.json`.
+The host reads and validates files when it loads the manifest, before install review,
+dialogs or the runtime `describe` comparison. Missing, unreadable, oversized or invalid
+files refuse the manifest with a message naming the file. Each file is at most 256 KiB;
+all distinct layout files together are at most 1 MiB, separate from plugin.json's 64 KiB cap.
+
 Panels are transient view state, cleared when a design closes or the plugin is disabled.
 The host remembers placement by plugin id, panel id and dock zones. Code and data updates keep
 that placement. Changing the allowed zones or initial zone opens a new section in a legal dock.

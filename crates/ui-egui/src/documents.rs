@@ -41,23 +41,23 @@ pub struct DocSlot {
     pub(crate) session: Session,
     pub(crate) autosave: Option<solidcraft_engine::recovery::Autosaver>,
     pub(crate) big_operation: bool,
-    cam: Camera,
+    pub(crate) cam: Camera,
     forms: Option<Box<crate::forms_prototype::State>>,
     pub(crate) pending_feature_edit: Option<crate::feature_edit::PendingFeatureEdit>,
     pre_sketch_cam: Option<crate::PreSketchView>,
-    sketch_last_views: crate::SketchLastViews,
+    pub(crate) sketch_last_views: crate::SketchLastViews,
     pre_sketch_component: Option<crate::PreSketchComponent>,
     pre_edit_component: Option<crate::PreEditComponent>,
     view: DocView,
     reveals: crate::browser::PendingReveals,
-    agent_chat: crate::agent_chat::AgentChat,
+    pub(crate) agent_chat: crate::agent_chat::AgentChat,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
     link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
     edit_in_place: Option<crate::edit_in_place::PartContext>,
     /// The dialog or tool it had open and its toolbar tab, kept while another design is shown.
     work: DocWork,
     /// What it has computing off the window thread or waiting its turn.
-    jobs: crate::deferred::DocJobs,
+    pub(crate) jobs: crate::deferred::DocJobs,
     /// Which tab it is ([`next_tab`]): the same for as long as the tab is open.
     pub(crate) tab: u64,
     /// The views of the design (its sub-tabs), kept while another design is shown.
@@ -538,10 +538,29 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         app.viewport.hover = None;
         crate::design_properties::close_object(app);
         crate::sketch_attachment_ui::clear(app);
-        if shared_chat && app.agent_chat.following_document {
-            crate::agent_chat::merge_active_turn_for_switch(app);
-        } else {
-            crate::agent_chat::leave_document(app);
+        if shared_chat {
+            if app.agent_chat.following_document {
+                crate::agent_chat::merge_active_turn_for_switch(app);
+            } else {
+                crate::agent_chat::leave_document(app);
+            }
+        } else if let Some(turn) = app.agent_chat.active_turn() {
+            if let Some(extracted) = app.agent.take_chat_job(&turn) {
+                match extracted {
+                    crate::agent_cursor::ExtractedChatJob::Job(job) if app.chat_jobs.job.is_none() => {
+                        app.chat_jobs.job = Some(*job);
+                    }
+                    crate::agent_cursor::ExtractedChatJob::Job(job) => {
+                        if let Some(req) = job.into_requeued_request() {
+                            app.chat_jobs.held.push_front(req);
+                        }
+                    }
+                    crate::agent_cursor::ExtractedChatJob::Held(req) => {
+                        app.chat_jobs.held.push_front(req);
+                    }
+                }
+            }
+            app.shots.refuse_turn(&turn, crate::control::background_screenshot_refusal());
         }
         app.edit_anchor_hint = None;
     }
@@ -2496,7 +2515,9 @@ pub fn close(app: &mut SolveApp, i: usize, force: bool) {
         let next = if i + 1 < n { i + 1 } else { i - 1 };
         switch(app, next);
     }
-    if let Some(slot) = app.docs.slots.remove(i) {
+    if let Some(mut slot) = app.docs.slots.remove(i) {
+        slot.agent_chat.disconnect_document(&mut slot.session, false);
+        slot.jobs.chat_jobs.cancel_all();
         slot.session.stop_computing();
         if let Some(a) = slot.autosave {
             a.discard();
@@ -2523,10 +2544,12 @@ pub(crate) fn reset_chat(app: &mut SolveApp) {
     // design: it starts over in place, and its agent stays connected.
     if !app.agent_chat.items.iter().any(|i| matches!(i, crate::agent_chat::Item::User { .. })) {
         crate::agent_chat::new_chat(app);
+        app.chat_jobs.cancel_all();
         app.agent_chat.input.clear();
         return;
     }
     crate::agent_chat::leave_document(app);
+    app.chat_jobs.cancel_all();
     app.agent_chat.swap_document(&mut crate::agent_chat::AgentChat::default());
 }
 
@@ -2537,6 +2560,7 @@ pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
     }
     for slot in app.docs.background_mut() {
         slot.agent_chat.disconnect_document(&mut slot.session, wait);
+        slot.jobs.chat_jobs.cancel_all();
     }
 }
 
@@ -2546,7 +2570,9 @@ pub(crate) fn disconnect_background_endpoint(app: &mut SolveApp, id: &str) {
         chat.disconnect_endpoint(&mut app.session, id);
     }
     for slot in app.docs.background_mut() {
-        slot.agent_chat.disconnect_endpoint(&mut slot.session, id);
+        if slot.agent_chat.disconnect_endpoint(&mut slot.session, id) {
+            slot.jobs.chat_jobs.cancel_all();
+        }
     }
 }
 
