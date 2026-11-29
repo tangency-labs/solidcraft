@@ -549,12 +549,6 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The one tool placed against the target by assembly constraints (#23542).
                 placement: Box<crate::dialogs_combine::PlacementForm>,
             },
-            FingerJoint {
-                count: String,
-                clearance: String,
-                inverted: bool,
-                edge_offset: String,
-            },
             /// Face-based weight-reduction pocketing (`solid.lighten`).
             Lighten {
                 wall_offset: String,
@@ -567,6 +561,12 @@ crate::dialog_descriptor::dialog_descriptors! {
                 auto_chamfer_enabled: bool,
                 auto_chamfer_size: String,
                 auto_chamfer_loc: usize,
+            },
+            FingerJoint {
+                count: String,
+                clearance: String,
+                inverted: bool,
+                edge_offset: String,
             },
             EditParam {
                 name: String,
