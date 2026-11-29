@@ -2850,7 +2850,7 @@
   "forms.prototype.selection_filter": "Sélection",
   "forms.prototype.separate_forms": "Créer des formes séparées",
   "forms.prototype.sharp_rims": "Contours vifs",
-  "forms.prototype.sharpness": "Vivacité (0–10)",
+  "forms.prototype.sharpness": "Netteté du pli (0–10)",
   "forms.prototype.short_help": "Faites glisser pour tirer. Maj+glisser sur une face ou une arête de contour pour l’extruder. Ctrl+clic bascule la sélection ; Maj+clic étend la sélection à une plage topologique. Double-cliquez sur une arête pour sélectionner sa boucle.",
   "forms.prototype.show_combination": "Afficher le résultat combiné",
   "forms.prototype.show_points": "Afficher les points de la surface",
