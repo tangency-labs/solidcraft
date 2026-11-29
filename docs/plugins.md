@@ -1446,7 +1446,7 @@ Lists and tables scroll virtually.
 With `"ui_version": 2`, a layout node may be a `controls` widget: a tree of the app's own UI kit
 controls, drawn by the same functions as the built-in panels. The design is in
 [design/plugin-ui.md](design/plugin-ui.md), and every control with its props is listed in
-[plugin-ui/generated/controls.md](plugin-ui/generated/controls.md), generated from the kit.
+[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md), generated from the kit.
 
 ```json
 {"widget": {"controls": {"root":
@@ -1464,7 +1464,7 @@ text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` na
 `runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
 naming a control or prop the app doesn't have draws the "needs a newer SolidCraft" placeholder.
 Rust plugins can build the tree with the generated `panel!` macro in
-[plugin-ui/generated/solidcraft_ui.rs](plugin-ui/generated/solidcraft_ui.rs). Up to 512 nodes and
+[crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
 16 levels.
 
 ## Commands and permissions

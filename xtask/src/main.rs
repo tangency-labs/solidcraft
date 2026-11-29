@@ -61,7 +61,7 @@ commands:
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide
                   and build them for wasm32-unknown-unknown; --run also wraps each as a component
                   and runs solidcraft-cli plugin test --require-cases on its package
-  plugin-ui       write docs/plugin-ui/generated/ (the plugin UI schema, author types, panel! macro
+  plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema, author types, panel! macro
                   and reference page) from the UI kit's plugin controls
   features        list SolidCraft's commands by area in docs/features.md (from the registry)
   python          the Python client's generated bindings in python/src/solidcraft/_generated/ [--cli PATH] [--out DIR]
@@ -284,7 +284,7 @@ fn cmd_plugin_ui() -> Result<(), String> {
     let mut c = cargo();
     c.args(["test", "-p", "solidcraft-ui-kit", "--lib", "plugin_ui::tests::generated_plugin_ui_files_are_current", "--", "--exact"])
         .env("SOLIDCRAFT_WRITE_PLUGIN_UI", "1");
-    run(c, "cargo test -p solidcraft-ui-kit (writes docs/plugin-ui/generated)")
+    run(c, "cargo test -p solidcraft-ui-kit (writes crates/ui-kit/plugin-ui)")
 }
 
 pub fn cargo() -> Command {

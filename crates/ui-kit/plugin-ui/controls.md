@@ -2,7 +2,7 @@
 
 # Plugin UI controls
 
-The controls a plugin's `controls` panel may use, plugin UI version 2. Each is drawn by the app's own UI kit, so it looks and works like the app's panels. The design is in [docs/design/plugin-ui.md](../../design/plugin-ui.md). Every node has `control` and `id`; a prop marked *bindable* may also be `{"bind": "/path"}`, read from the panel's data.
+The controls a plugin's `controls` panel may use, plugin UI version 2. Each is drawn by the app's own UI kit, so it looks and works like the app's panels. The design is in [docs/design/plugin-ui.md](../../../docs/design/plugin-ui.md). Every node has `control` and `id`; a prop marked *bindable* may also be `{"bind": "/path"}`, read from the panel's data.
 
 ## `column`
 

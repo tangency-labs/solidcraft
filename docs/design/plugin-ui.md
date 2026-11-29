@@ -229,7 +229,7 @@ against it. The engine uses it at install, in `plugin test` and on every `set-co
 the app uses the same function before it draws. A kit test fails when a marker and the table
 disagree. So the CLI and the app refuse exactly the same trees.
 
-From the same table, the xtask also writes `docs/plugin-ui/generated/`:
+From the same table, the xtask also writes the kit crate's `plugin-ui/` folder (inside the crate, so it builds on its own):
 
 1. `solidcraft-ui.v<N>.schema.json`, a JSON Schema per version, for editors and authors. It
    describes shapes and values; the rules a schema can't express (unique ids, caps, declared
