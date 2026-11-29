@@ -343,6 +343,18 @@ impl Locale {
         numbered::lookup(self.0.table(), Msg::of(id)?)
     }
 
+    /// The message with the id `id` in reading order, as the catalog holds it, in this language
+    /// only: `None` when the language lacks it. What a design stores, where [`Self::text`] is what
+    /// egui draws (right-to-left lines in display order). A catalog that embeds its JSON reads it;
+    /// one that left it out (a release build) reads its table, which holds reading order for every
+    /// language but a right-to-left one, so those must embed their JSON.
+    pub fn reading(self, id: &str) -> Option<&'static str> {
+        if !self.0.source.is_empty() {
+            return self.0.messages().get(id).map(String::as_str);
+        }
+        numbered::lookup(self.0.table(), Msg::of(id)?)
+    }
+
     /// The message with the id `id`: in this language, then in English, then the id itself. For
     /// an id built at run time; one written in the code is `tr!("id")`, which checks it.
     pub fn text(self, id: &str) -> &str {
