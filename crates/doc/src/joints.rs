@@ -256,7 +256,7 @@ pub type SecondaryAxisRef = AlignmentRef;
 impl<'de> Deserialize<'de> for XRef {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         use serde::de::Error;
-        let value = serde_json::Value::deserialize(d)?;
+        let value = crate::json_budget::deserialize_bounded_value(d, crate::json_budget::MAX_SMALL_VALUE_BYTES)?;
         if value.get("reference").is_some() {
             let typed: SecondaryAlignmentX = serde_json::from_value(value).map_err(D::Error::custom)?;
             return Ok(Self::Reference { reference: typed.reference, reverse: typed.reverse });
@@ -603,6 +603,40 @@ impl JointOrigin {
     /// Every occurrence the origin needs: it is lost when any of them goes.
     pub fn occurrences(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.occurrence).chain(self.inside.iter().copied())
+    }
+}
+
+impl Snap {
+    /// The persistent names of the faces the snap itself is on (a face's, a hole's, an edge's
+    /// face, a between-faces pick's two walls), not those that only turn it.
+    fn own_faces(&self) -> Vec<&String> {
+        match self {
+            Snap::FaceCenter { face, .. } | Snap::CircleCenter { face, .. } | Snap::Edge { face, .. } => face.iter().collect(),
+            Snap::BetweenFaces { a, b, snap } => {
+                let mut out = vec![&a.face, &b.face];
+                out.extend(snap.iter().flat_map(|inner| inner.own_faces()));
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl ModelState {
+    /// The bodies of this state a joint origin's own faces are on, by name (#23542): what a
+    /// Combine's placement checks its references against. A face whose name no one body has (a
+    /// name several share, or one saved before format 14) adds none; nor does an origin on no
+    /// body's face (a plane, an axis, a sketch point, a frame).
+    pub fn origin_bodies(&self, o: &JointOrigin) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for name in o.snap.own_faces() {
+            if let Some(b) = crate::name_lookup::face_body(self, name)
+                && !out.contains(&b.name.as_str())
+            {
+                out.push(b.name.as_str());
+            }
+        }
+        out
     }
 }
 

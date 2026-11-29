@@ -121,6 +121,9 @@ fn a_shell_keeps_its_rounds_as_blends_of_the_moved_radius() {
                 | solidcore_record::brep::blend::RadiusRecord::EqualSetback => continue,
             },
             solidcore_record::brep::blend::BlendDefinition::ExactRound(d) => d.radius,
+            // an offset sheet is no round: it has no radius
+            solidcore_record::brep::blend::BlendDefinition::Offset(_)
+            | solidcore_record::brep::blend::BlendDefinition::BlendOffset(_) => continue,
         });
     }
     radii.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -435,6 +438,96 @@ fn a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form
         rel(removed, cavity) < 1e-9,
         "the shell took {removed:.17} away, the cavity is {cavity:.17}"
     );
+}
+
+/// A Ø20 x 50 cylinder about +Z with a Ø2.4 x 10 notch cut into its top rim, the notch's axis
+/// on the rim `at` degrees round from +X (#18285), each cylinder's seam turned `seam` radians
+/// about its axis (SolidCraft's cylinders have it at 0.6131).
+#[allow(clippy::disallowed_methods)] // the seams' turn and the notch's place, not ops geometry
+fn notched_cylinder(at: f64, seam: f64) -> Body {
+    let (s, c) = det::sin_cos(seam);
+    let turned = |x: f64, y: f64, z: f64| {
+        [
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, y, z, 1.0],
+        ]
+    };
+    let (sa, ca) = det::sin_cos(at.to_radians());
+    let base = make_cylinder([0.0; 3], 10.0, 50.0).unwrap();
+    base.transform(&turned(0.0, 0.0, 0.0)).unwrap();
+    let notch = make_cylinder([0.0; 3], 1.2, 10.0).unwrap();
+    notch
+        .transform(&turned(10.0 * ca, 10.0 * sa, 40.0))
+        .unwrap();
+    crate::boolean::boolean(base, notch, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The notched cylinder shelled 1 in, open at its top, is the same part wherever the notch
+/// is round the axis (stress corpus S0440, #18285). Before, two seam events refused it:
+/// - The outer side's seam 6.9° to 11.9° round from the notch's middle (the notch's corner on
+///   the rim, 2 asin 0.06, and on the offset rim, acos(176.16 / 180)): the seam's top end moves
+///   off the rim onto the notch's offset floor, and the rim's piece between the seam and the
+///   notch closes to nothing (`LoopGapUncertified`; the notch at 25° and 45° with the seam at
+///   35.13°, at 10° and 350° with it at 0°).
+/// - The notch wall's seam 93.4° to 122.8° round from the notch's outward line (the wall's end
+///   on the rim, acos -0.06, and its offset's, acos(-23.84 / 44)): the wall is split at the seam
+///   into two faces, and the sliver's offset is empty (`EdgeVanishes`; the notch at 135°, 150°
+///   and 280° with the seam at 35.13°, at 120° and 240° with it at 0°).
+///
+/// The shell is the body less the cavity: the r 9 cylinder from z = 1 up to the top less the
+/// notch grown by 1 (r 2.2, from z = 39 up), each section's lens two discs' overlap, so
+/// π·100·50 − 10·L(10, 1.2) − [π·81·49 − 11·L(9, 2.2)] = 3251.0557752506 at every angle.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
+    crate::test_corpus::rig_fixes();
+    let want = PI * 100.0 * 50.0
+        - 10.0 * discs_overlap(10.0, 1.2, 10.0)
+        - (PI * 81.0 * 49.0 - 11.0 * discs_overlap(9.0, 2.2, 10.0));
+    assert!(
+        rel(want, 3_251.055_775_250_6) < 1e-12,
+        "the closed form {want}"
+    );
+    for (seam, at) in [
+        (0.6131, 0.0),
+        (0.6131, 25.0),
+        (0.6131, 45.0),
+        (0.6131, 90.0),
+        (0.6131, 135.0),
+        (0.6131, 150.0),
+        (0.6131, 280.0),
+        (0.0, 10.0),
+        (0.0, 120.0),
+        (0.0, 240.0),
+        (0.0, 350.0),
+    ] {
+        let body = notched_cylinder(at, seam);
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+        });
+        shell(&body, &o, &[top], -1.0)
+            .unwrap_or_else(|e| panic!("seam {seam}, notch at {at}: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "seam {seam}, notch at {at}: {}",
+            report.text
+        );
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "seam {seam}, notch at {at}"
+        );
+        let got = volume(&body);
+        assert!(
+            rel(got, want) < 1e-9,
+            "seam {seam}, notch at {at}: {got:.13} want {want:.13}"
+        );
+    }
 }
 
 /// A frustum on the z axis, r 10 at z = 0 to r 4 at z = 20 (its side falls 0.3 per mm), with

@@ -28,6 +28,20 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
             continue;
         }
         let (Some(id), Some(raw)) = (feature.get("id").and_then(Value::as_u64), feature.get("sketch")) else { continue };
+        // Only a bounded sketch holding an automatic face projection is of interest: leave the rest
+        // alone, unjudged.
+        let bounded = raw.get("curves").and_then(Value::as_array).is_some_and(|curves| curves.len() <= solidcraft_sketch::MAX_LINK_ENTITIES);
+        let projects_a_face = raw
+            .get("links")
+            .and_then(Value::as_array)
+            .is_some_and(|links| links.iter().any(|link| link.get("auto_face").and_then(Value::as_bool) == Some(true)));
+        if !bounded || !projects_a_face {
+            continue;
+        }
+        // The design is only validated once upgraded: judge this sketch by the same validator first.
+        if crate::format::validate_design_value(&json!({"features": [feature]})).is_err() {
+            continue;
+        }
         if let Some(face) = face_only_sketch(raw) {
             faces.insert(id, face);
         }
