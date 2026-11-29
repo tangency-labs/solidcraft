@@ -29,6 +29,7 @@
 //! continue, and a piece the bisection cannot close all give `None`: the gap is then not
 //! enclosed.
 
+use crate::math::det;
 use core::cell::{Cell, RefCell};
 use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -2046,7 +2047,8 @@ fn nurbs_uv_box(n: &NurbsCurve) -> Option<[[f64; 2]; 2]> {
         }
     }
     let big = b.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
-    let pad = (Ivl::from(big) * Ivl::from(2f64.powi(-40)) + Ivl::from(2f64.powi(-1000))).hi;
+    let pad =
+        (Ivl::from(big) * Ivl::from(det::powi(2f64, -40)) + Ivl::from(det::powi(2f64, -1000))).hi;
     for [lo, hi] in &mut b {
         *lo = (Ivl::from(*lo) - Ivl::from(pad)).lo;
         *hi = (Ivl::from(*hi) + Ivl::from(pad)).hi;
@@ -2213,7 +2215,9 @@ pub(crate) fn curve_surface_gap_bound_within(
 /// Not upstream (#20373): [`plane_gap_bound`] of the curve data `cn` over `range` against the
 /// net of `surface`, for a plane or a B-spline surface (whose net is the surface, as
 /// [`NetSurface::of`] takes it) whose net agrees with the surface at its four corners. `None`
-/// for other kinds, a net that is not bilinear, and where [`plane_gap_bound`] gives none.
+/// for other kinds, a net that is not bilinear, and where [`plane_gap_bound`] gives none. A cone
+/// or cylinder takes [`cone_residual::cone_curve_gap_bound`] instead (its STEP domain for the
+/// box).
 ///
 /// It bounds the distance to the surface over its whole parameter box (the net's), not over
 /// the face's `uv_domain`. That is sound: it is the quantity [`curve_face_gap_bound_within`]
@@ -2232,6 +2236,10 @@ fn plane_face_gap_bound(
     range: [f64; 2],
 ) -> Result<Option<f64>> {
     use crate::surface::surface::SurfaceKind;
+    // (not upstream, tangency-labs/solidcraft#23213: a cone's or cylinder's in closed form)
+    if let SurfaceKind::Cone(cone) = surface.kind() {
+        return Ok(cone_residual::cone_curve_gap_bound(cone, cn, range));
+    }
     if !matches!(
         surface.kind(),
         SurfaceKind::Plane(_) | SurfaceKind::BSpline(_)
@@ -3178,10 +3186,31 @@ fn row_piece_gap_bound(
             .map(|i| hom(raw(&net.pw, i)?))
             .collect::<Option<Vec<_>>>()?
     };
-    // (the row restricted to `[u_lo, u_hi]`: each segment it meets, cut to its part there,
-    // and the piece's distinct knots)
+    // (a trim whose end is a rounding off one of the row's knots, as a trim along a piece
+    // between two of a screw wall's stations can be, is compared as the trim between those
+    // knots, and the bound adds the row's speed times how far an end moved: `W(s)` and the
+    // moved trim's `W'(s)` are both linear in `s`, so `|W(s) - W'(s)|` is at most the larger
+    // end move, and both lie on the row between the outermost of their ends, where
+    // `|S(W) - S(W')|` is at most the row's speed there ([`row_speed`]) times that. Cut at the
+    // trim's own ends, the piece would start or end with a segment a rounding wide, and its
+    // segments would no longer face the curve's)
     let mut breaks = net.u.clone();
     breaks.dedup();
+    let (trim_lo, trim_hi) = (u_lo, u_hi);
+    let snapped = |u: f64| -> f64 {
+        breaks
+            .iter()
+            .copied()
+            .find(|&r| r != u && (r - u).abs() <= ROW_KNOT_SNAP * r.abs().max(1.0))
+            .unwrap_or(u)
+    };
+    let (u_lo, u_hi) = (snapped(u_lo), snapped(u_hi));
+    if !(nu0 <= u_lo && u_lo < u_hi && u_hi <= nu1) {
+        return None;
+    }
+    let slip = (u_lo - trim_lo).abs().max((u_hi - trim_hi).abs());
+    // (the row restricted to `[u_lo, u_hi]`: each segment it meets, cut to its part there,
+    // and the piece's distinct knots)
     let mut piece: Vec<[Ivl; 4]> = Vec::new();
     let mut piece_knots = vec![u_lo];
     for (j, pair) in breaks.windows(2).enumerate() {
@@ -3286,7 +3315,67 @@ fn row_piece_gap_bound(
         let lip = row_lipschitz(&curve, &cn.u, p)?;
         worst = (Ivl::from(worst) + Ivl::from(lip) * Ivl::from(shift)).hi;
     }
+    if slip > 0.0 {
+        let reach = [trim_lo.min(u_lo), trim_hi.max(u_hi)];
+        let speed = row_speed(&row, &breaks, p, reach)?;
+        worst = (Ivl::from(worst) + Ivl::from(speed) * Ivl::from(slip)).hi;
+    }
     worst.is_finite().then_some(Ok(worst))
+}
+
+/// How far, relative to the knot (and at least absolutely), an end of a trim along a row may
+/// be from one of the row's knots and still be compared as the trim from that knot
+/// ([`row_piece_gap_bound`]): a few roundings. The bound counts the move, so any value would be
+/// sound; this only says where the move is tried.
+const ROW_KNOT_SNAP: f64 = 64.0 * f64::EPSILON;
+
+/// Not upstream: an upper bound on the speed `|r'|` of the row `row` (its homogeneous control
+/// points, enclosed: a chain of rational Bézier segments of degree `p` over the distinct knots
+/// `breaks`) over the segments that meet `[a, b]`, as [`row_lipschitz`] bounds a chain's:
+/// `2p w_max diam / ((r_1 - r_0) w_min)` on a segment over `[r_0, r_1]`. `None` for data not
+/// of that shape (a weight not positive) or a bound that is not finite.
+fn row_speed(row: &[[Ivl; 4]], breaks: &[f64], p: usize, [a, b]: [f64; 2]) -> Option<f64> {
+    let mut most = 0.0_f64;
+    for (j, pair) in breaks.windows(2).enumerate() {
+        let &[r0, r1] = pair else {
+            return None;
+        };
+        if r1 < a || r0 > b {
+            continue;
+        }
+        let seg = row.get(j * p..=j * p + p)?;
+        let span = Ivl::from(r1) - Ivl::from(r0);
+        if !span.is_positive() {
+            return None;
+        }
+        let (mut w_max, mut w_min) = (0.0_f64, f64::INFINITY);
+        let mut points = Vec::new();
+        for &[x, y, z, w] in seg {
+            if !w.is_positive() {
+                return None;
+            }
+            w_max = w_max.max(w.hi);
+            w_min = w_min.min(w.lo);
+            points.push(V3 {
+                x: x / w,
+                y: y / w,
+                z: z / w,
+            });
+        }
+        if w_min.is_nan() || w_min <= 0.0 {
+            return None;
+        }
+        let mut diam = 0.0_f64;
+        for x in &points {
+            for y in &points {
+                diam = diam.max(norm_upper(minus(*x, *y))?);
+            }
+        }
+        let speed = Ivl::from(2.0 * p as f64) * Ivl::from(w_max) * Ivl::from(diam)
+            / (span * Ivl::from(w_min));
+        most = most.max(speed.hi);
+    }
+    most.is_finite().then_some(most)
 }
 
 /// `s a + t b` of two homogeneous points, enclosed: one step of de Casteljau for
@@ -3917,7 +4006,7 @@ fn binomial(n: usize, k: usize) -> Option<f64> {
 
 /// The Bernstein coefficients over `[0, 1]` of the product of two polynomials given by
 /// theirs, enclosed: `c_m = Σ_{i+k=m} C(a, i) C(b, k) / C(a + b, m) x_i y_k`.
-fn bernstein_product(x: &[Ivl], y: &[Ivl]) -> Option<Vec<Ivl>> {
+pub(super) fn bernstein_product(x: &[Ivl], y: &[Ivl]) -> Option<Vec<Ivl>> {
     let (a, b) = (x.len().checked_sub(1)?, y.len().checked_sub(1)?);
     let mut out = vec![Ivl::from(0.0); a + b + 1];
     for (i, &xi) in x.iter().enumerate() {
@@ -4054,6 +4143,20 @@ fn bisected_surface_gap_bound(
         let drop = ignored(surface.drop_point::<NoObject>(k, point, domain, &opts))?;
         Ok(drop.filter(|d| d.success).map(|d| d.result_uv))
     };
+    // (not upstream, tangency-labs/solidcraft#23213) a straight curve on a ruled net is bounded
+    // by one piece between its ends' nearest points first, as the plane bound is taken first
+    // ([`ruled_line_gap_bound`]): taken where it is within `enough`, else the bisection below
+    // (only where the caller asks whether it is within a finite `enough`, as for the plane bound)
+    if enough.is_finite() && line_on_ruled_net(k, surface, &cn, lo, hi)? {
+        if let (Some(a), Some(b)) = (drop_at(lo, None)?, drop_at(hi, None)?) {
+            if let Some(g) = ruled_line_gap_bound(k, surface, &cn, [lo, hi], [a, b])? {
+                if g <= enough && g <= over {
+                    pieces.set(pieces.get() + 1);
+                    return Ok(Some(g));
+                }
+            }
+        }
+    }
     // The first pieces' ends: equally spaced, and every kink of the curve, so no first piece
     // has a corner inside it ([`certified_gap`]); their nearest points are followed from the
     // middle out to each end, each drop started from its neighbour's ([`correspondence`]).
@@ -4178,6 +4281,121 @@ fn bisected_surface_gap_bound(
     } else {
         bound
     }))
+}
+
+/// Not upstream (tangency-labs/solidcraft#23213): whether `cn` over `[lo, hi]` is one
+/// polynomial span (no knot inside the range) and straight there ([`straight_over`]: a line,
+/// of whatever degree its B-spline has) and `surface`'s net is of
+/// degree 1 in `u` or in `v`: a ruled net, each of whose iso lines in that direction is a
+/// straight segment (a plane's, a cylinder's or a cone's rulings, an extrusion's). There
+/// [`bisected_surface_gap_bound`] first takes the one piece between the curve's ends
+/// ([`ruled_line_gap_bound`]). Only whether that is tried depends on it, never the bound's
+/// soundness: `dist(C, S) <= |C - S(W)|` for any `W`.
+///
+/// For a line lying along a ruling, its ends' nearest points `(u, v0)` and `(u, v1)` are on
+/// that ruling and the straight map between them runs along it: `S(W)` is then the ruling
+/// itself (the net's points along a degree-1 direction are affine in its parameter where the
+/// two rows' weights agree), `g = C - S(W)` is linear where the line's parameter is (its
+/// control points evenly spaced, as a line's B-spline has them), its second derivative
+/// vanishes up to rounding, and the one piece is bounded by its ends. The bisection's start
+/// (thirty-two pieces, each end's nearest point dropped) costs thirty-three drops and as many
+/// piece bounds on an edge whose bound already holds from its two ends.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn line_on_ruled_net(
+    k: &Kernel,
+    surface: &Surface,
+    cn: &NurbsCurve,
+    lo: f64,
+    hi: f64,
+) -> Result<bool> {
+    // (one polynomial span only: no knot strictly inside the range, of any multiplicity, since
+    // across one the curve's derivatives may jump, which the one piece's second-order term does
+    // not see; such a curve is bisected as before)
+    if cn.u.iter().any(|&x| lo < x && x < hi) || !straight_over(cn, lo, hi) {
+        return Ok(false);
+    }
+    Ok(NetSurface::of(k, surface, &[])?.is_some_and(|s| s.net.p == 1 || s.net.q == 1))
+}
+
+/// Not upstream (tangency-labs/solidcraft#23213): the bound of the one piece `range` of the
+/// curve data `cn` against `surface`'s net, matched to it by the straight map between the
+/// nearest points `feet` of its ends ([`surface_piece`]: the larger end value plus the
+/// second-order term), with the net's own distance to the surface added
+/// ([`bisection_residual`]), rounded up: the bisection's bound of that piece, so proved as it
+/// is. For a straight curve along a ruling of a ruled net ([`line_on_ruled_net`]) the second
+/// term vanishes up to rounding and the bound is the ends'. `None` where the net or a piece
+/// enclosure is not had.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn ruled_line_gap_bound(
+    k: &Kernel,
+    surface: &Surface,
+    cn: &NurbsCurve,
+    range: [f64; 2],
+    feet: [Point2; 2],
+) -> Result<Option<f64>> {
+    let [lo, hi] = range;
+    let Some(net) = NetSurface::of(k, surface, &feet)? else {
+        return Ok(None);
+    };
+    let piece = match surface_piece(cn, range, &net, feet, lo, hi) {
+        Ok(Some(p)) => p,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let Some(to_surface) = bisection_residual(k, surface, &net, None)? else {
+        return Ok(None);
+    };
+    let bound = (Ivl::from(piece.ends) + Ivl::from(piece.with_slack) + Ivl::from(to_surface)).hi;
+    Ok(bound.is_finite().then_some(bound))
+}
+
+/// Not upstream (tangency-labs/solidcraft#23213): whether the control points of `cn` whose
+/// basis functions may not vanish in `[lo, hi]` have one weight and lie on the line through
+/// the first and the last of them, each within `1e-9` of that segment's length (the relative
+/// scale [`NetSurface::of`] probes to): the curve is then that line there. A choice of the
+/// bisection's first pieces only ([`line_on_ruled_net`]), so a rounding either way costs time,
+/// never the bound.
+fn straight_over(cn: &NurbsCurve, lo: f64, hi: f64) -> bool {
+    let mut points: Vec<[f64; 4]> = Vec::new();
+    for i in 0..cn.n {
+        let (Some(&a), Some(&b)) = (cn.u.get(i), cn.u.get(i + cn.p + 1)) else {
+            return false;
+        };
+        if !(a <= hi && b >= lo) {
+            continue;
+        }
+        let Some(s) = cn.pw.get(4 * i..4 * i + 4) else {
+            return false;
+        };
+        let (Some(&x), Some(&y), Some(&z), Some(&w)) = (s.first(), s.get(1), s.get(2), s.get(3))
+        else {
+            return false;
+        };
+        points.push([x, y, z, w]);
+    }
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let w = first[3];
+    if !(w.is_finite() && w > 0.0) || points.iter().any(|q| q[3] != w) {
+        return false;
+    }
+    let at = |q: [f64; 4]| crate::math::Vec3::new(q[0] / w, q[1] / w, q[2] / w);
+    let (a, b) = (at(first), at(last));
+    let along = b - a;
+    let length = along.length();
+    if !(length.is_finite() && length > 0.0) {
+        return false;
+    }
+    points
+        .iter()
+        .all(|&q| (at(q) - a).cross(along).length() <= 1e-9 * length * length)
 }
 
 /// The correspondence `W` of `curve` over `[lo, hi]` on `surface` (module docs): a cubic
@@ -5986,23 +6204,32 @@ fn bound_trim_pair(
                 }
             }
         }
-        // (#22273, #22820: at equal parameters — and for `fitted` callers that treat all bounds
-        // `<= enough` identically, since a same-parameter bound also bounds Hausdorff distance —
-        // where those cases give no bound or one above the cutoffs, a trim along a piece of a
-        // row is bounded on that piece ([`row_piece_pair_bound`], the same slack and residual
-        // added): a full row's check of a trim along a piece of it compares the piece's ends
-        // with the row's. The smaller of the two certified bounds is the answer where it meets
-        // the cutoffs)
-        if !fitted || any_within_enough {
-            if let Some(piece) = row_piece_pair_bound(k, to_surface, cn, c_slack, wn, net, range)? {
-                let bound = structured.map_or(piece, |s| s.min(piece));
-                if meets(bound) {
-                    return Ok(TrimBoundOutcome::Proved(bound));
-                }
+        // (#22273, #22820: where those cases give no bound or one above the cutoffs, a trim
+        // along a piece of a row is bounded on that piece ([`row_piece_pair_bound`], the same
+        // slack and residual added): a full row's check of a trim along a piece of it compares
+        // the piece's ends with the row's. The smaller of the two certified bounds (`structured`
+        // includes #23142's ruling bound) is the answer where it meets the cutoffs. The piece's
+        // bound is at equal parameters, and it is a certified bound on the gap as sets too:
+        // that gap is taken over the reparametrisations `ψ`, and the identity is one of them
+        // where the curve and the trim share `range`, as the piece's bound asks. So it is taken
+        // for a fitted trim as for one at equal parameters, whatever `any_within_enough`
+        // (#22820 took it for a fitted trim only where that is set, and the stitch cover does
+        // not set it, so it bisected every flank trim). For a fitted trim it can be tighter
+        // than the bound bisection stops at (`topology.brep_mirror` mat0019, mat0032 and
+        // mat0049's edge 42, through the mirror's move cover, which sets `any_within_enough`
+        // since #22820). A screw sweep's joined flank holds such a trim, along half a turn of
+        // its row, for each cylinder piece beside it, and each was bisected down to just under
+        // its tolerance without it: stress corpus S0252, a modelled M100x6 thread, 22 turns)
+        if let Some(piece) = row_piece_pair_bound(k, to_surface, cn, c_slack, wn, net, range)? {
+            let bound = structured.map_or(piece, |s| s.min(piece));
+            if meets(bound) {
+                return Ok(TrimBoundOutcome::Proved(bound));
             }
         }
     }
-    if !fitted {
+    if fitted {
+        k.work_counters.add_fitted_trim_bisection();
+    } else {
         k.work_counters.add_same_parameter_bisection();
     }
     // (#22467: pure exact-input memoisation of `bound_trim_pair` for NURBS-evaluated move pairs.
@@ -6655,7 +6882,7 @@ fn recentre(cn: &NurbsCurve) -> Option<[f64; 3]> {
     let [l0, l1, l2] = lo;
     let [h0, h1, h2] = hi;
     let t = [0.5 * (l0 + h0), 0.5 * (l1 + h1), 0.5 * (l2 + h2)];
-    let size = ((h0 - l0).powi(2) + (h1 - l1).powi(2) + (h2 - l2).powi(2)).sqrt();
+    let size = (det::powi(h0 - l0, 2) + det::powi(h1 - l1, 2) + det::powi(h2 - l2, 2)).sqrt();
     let far = t.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
     (far.is_finite() && size.is_finite() && far > size).then_some(t)
 }
@@ -7513,7 +7740,7 @@ mod tests {
             |t| Some(if (0.7..=0.71).contains(&t) { 1.0 } else { 0.5 }),
             |t| (!(0.3..0.4).contains(&t)).then_some(0.5),
             |t| (!(0.3..0.4).contains(&t)).then_some(if t > 0.9 { 2.0 } else { 0.5 }),
-            |t| Some(0.75 - 1.0e-4 * (40.0 * t).sin()),
+            |t| Some(0.75 - 1.0e-4 * det::sin(40.0 * t)),
             |_| Some(0.75),
         ];
         let cuts: Vec<f64> = (1..1000).map(|i| f64::from(i) / 1000.0 + 1.0e-7).collect();
@@ -8129,8 +8356,8 @@ mod tests {
         let (t0, t1) = (base.u[base.p], base.u[base.n]);
         let th = deg.to_radians();
         let (a, b) = (
-            Point3::new(r * th.cos(), -r * th.sin(), 0.0),
-            Point3::new(r * th.cos(), r * th.sin(), 0.0),
+            Point3::new(r * det::cos(th), -r * det::sin(th), 0.0),
+            Point3::new(r * det::cos(th), r * det::sin(th), 0.0),
         );
         let chord = Curve::from(
             Line::create_line_segment(
@@ -8141,7 +8368,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let sagitta = r * (1.0 - th.cos());
+        let sagitta = r * (1.0 - det::cos(th));
         let g = curve_piece_gap_bound(
             &k,
             &arc,
@@ -8255,6 +8482,148 @@ mod tests {
             }
         }
         (k, b, out)
+    }
+
+    /// tangency-labs/solidcraft#23213: the walls of a capped extrusion of a 6 x 4 section whose
+    /// two short sides are arcs (planes and partial cylinders, as SolidCraft runs it with every
+    /// fix on). Every edge of every wall and cap is bounded against each of its faces without
+    /// the bisection: an arc or a ruling on a cylinder in closed form
+    /// ([`cone_residual::cone_curve_gap_bound`]), a line on a plane's border in the one piece
+    /// between its ends ([`ruled_line_gap_bound`]), an arc in a cap by the plane bound. Before,
+    /// the bisection cut the cap arcs on the cylinders into 192 pieces and the plane walls' side
+    /// lines into their 32 first pieces, once for each join the stitch's covers proved.
+    #[test]
+    fn an_extrusion_with_arcs_bounds_its_edges_without_bisecting_them() {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::curve::p2::CurveKind;
+        use crate::curve::ellipse::Ellipse;
+        use crate::math::Vec3;
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let (w, h) = (3.0_f64, 2.0_f64);
+        let r = (w * w + h * h).sqrt();
+        let half = det::atan(h / w);
+        let pi = core::f64::consts::PI;
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            Curve::from(
+                crate::primitive::api_curves::create_line_segment(
+                    Point3::new(a.0, a.1, 0.0),
+                    Point3::new(b.0, b.1, 0.0),
+                )
+                .unwrap(),
+            )
+        };
+        let arc = |k: &Kernel, start: f64, end: f64| {
+            let d = ArcDefinition {
+                centre: Point3::ZERO,
+                axis: Vec3::Z,
+                reference: Vec3::X,
+                radius: r,
+                start,
+                end,
+            };
+            Curve::from(Ellipse::arc(k, &d).unwrap())
+        };
+        let profile = [
+            line((-w, -h), (w, -h)),
+            arc(&k, -half, half),
+            line((w, h), (-w, h)),
+            arc(&k, pi - half, pi + half),
+        ];
+        let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+        let b = crate::sweep::api_brep::create_linear_sweep(&mut k, &refs, Vec3::Z, 46.0, true)
+            .unwrap();
+        let mut checked = (0, 0);
+        for e in crate::query::api_queries::get_edges(&b).unwrap() {
+            let rec = b.edge(e).unwrap();
+            let curve = match rec.curve.as_ref().map(Curve::kind) {
+                Some(CurveKind::Line(l)) => l.base_with_nurb().unwrap().into_owned(),
+                Some(CurveKind::Ellipse(el)) => el.base().clone_exact(),
+                Some(CurveKind::BSpline(bs)) => bs.clone_exact(),
+                _ => continue,
+            };
+            let range = [rec.interval.min(), rec.interval.max()];
+            for f in crate::topology::edge::faces(&b, e, None).unwrap() {
+                let on_cylinder = matches!(
+                    b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    crate::surface::surface::SurfaceKind::Cone(_)
+                );
+                let within = [1e-5, f64::INFINITY];
+                let (g, pieces) =
+                    curve_face_gap_bound_within_counted(&k, &b, f, &curve, range, 1e-8, within)
+                        .unwrap();
+                assert!(
+                    g.is_some_and(|g| (0.0..=1e-9).contains(&g)),
+                    "{e:?} on {f:?}: {g:?}"
+                );
+                assert!(pieces <= 1, "{e:?} on {f:?}: {pieces} pieces");
+                if on_cylinder {
+                    checked.0 += 1;
+                } else {
+                    checked.1 += 1;
+                }
+            }
+        }
+        // two cylinder walls and two plane walls of four edges each, two caps of four
+        assert_eq!(checked, (8, 16), "edge-face pairs on cylinders and planes");
+    }
+
+    /// tangency-labs/solidcraft#23213: a straight degree-1 curve with a knot inside its range,
+    /// its speed along the line jumping there, is not taken as one piece by the ruled-net bound (the
+    /// piece's second-order term would not see the jump), nor is a quadratic with a simple
+    /// interior knot, while the same line as one span is; and a curve 1 off the plane at its
+    /// interior knot is bounded by at least 1.
+    #[test]
+    fn a_line_with_an_interior_knot_is_not_one_ruled_piece() {
+        let (k, b, caps) = cap_circles();
+        let (f, _, _) = caps.first().unwrap();
+        let surface = b.face(*f).unwrap().surface.clone().unwrap();
+        let cn = |pw: Vec<f64>, u: Vec<f64>| NurbsCurve {
+            p: 1,
+            n: pw.len() / 4,
+            u,
+            pw,
+        };
+        // along x on the cap's plane (z = 0 or 50), its speed jumping at t = 0.5
+        let z = surface.evaluate_point(&k, Point2::new(0.5, 0.5)).unwrap().z;
+        let kinked = cn(
+            vec![0.0, 0.0, z, 1.0, 1.0, 0.0, z, 1.0, 10.0, 0.0, z, 1.0],
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        );
+        assert!(!line_on_ruled_net(&k, &surface, &kinked, 0.0, 1.0).unwrap());
+        let span = cn(
+            vec![0.0, 0.0, z, 1.0, 10.0, 0.0, z, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        assert!(line_on_ruled_net(&k, &surface, &span, 0.0, 1.0).unwrap());
+        // a simple interior knot of a quadratic (no kink there) counts as well
+        let quadratic = NurbsCurve {
+            p: 2,
+            n: 4,
+            u: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            pw: vec![
+                0.0, 0.0, z, 1.0, 1.0, 0.0, z, 1.0, 4.0, 0.0, z, 1.0, 10.0, 0.0, z, 1.0,
+            ],
+        };
+        assert!(!line_on_ruled_net(&k, &surface, &quadratic, 0.0, 1.0).unwrap());
+        // and a degree-1 curve 1 off the cap's plane at its interior knot is bounded by at
+        // least that gap
+        let lifted = NurbCurve::new(
+            vec![
+                CPoint::new(-2.0, 0.0, z, NOW),
+                CPoint::new(0.0, 0.0, z + 1.0, NOW),
+                CPoint::new(2.0, 0.0, z, NOW),
+            ],
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let lifted = BSplineCurve::from_nurb(lifted, 3, false);
+        let within = [1e-5, f64::INFINITY];
+        let g = curve_face_gap_bound_within(&k, &b, *f, &lifted, [0.0, 1.0], 1e-8, within).unwrap();
+        assert!(g.is_none_or(|g| g >= 1.0), "{g:?}");
     }
 
     /// `cn` rebuilt as a B-spline with each control point moved by `dz` along z.
@@ -9333,7 +9702,7 @@ mod tests {
                 let c = curve.evaluate_point(k, t).unwrap();
                 let w = trim.evaluate_point(k, t).unwrap();
                 let p = s.evaluate_point(k, Point2::new(w.x, w.y)).unwrap();
-                ((c.x - p.x).powi(2) + (c.y - p.y).powi(2) + (c.z - p.z).powi(2)).sqrt()
+                (det::powi(c.x - p.x, 2) + det::powi(c.y - p.y, 2) + det::powi(c.z - p.z, 2)).sqrt()
             })
             .fold(0.0, f64::max)
     }
@@ -9512,6 +9881,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A trim along a piece of a row whose ends are a rounding off the row's knots, as a screw
+    /// sweep's flank holds one along each half turn beside a cylinder piece (stress corpus
+    /// S0252, a modelled M100x6 thread): the quarter of a cylinder's end circle between two of
+    /// its row's knots, under the iso line from an ulp before the first knot to an ulp past
+    /// the second. It is proved on that piece of the row by its control points at once, the
+    /// ends' move counted: at equal parameters and as sets (where the stitch's and a move's
+    /// covers ask), no bisection runs, and the bound at equal parameters is at least the gap
+    /// sampled there. Cut at the trim's own ends, the piece began and ended with a segment an
+    /// ulp wide, its segments no longer faced the circle's, and each trim was bisected down to
+    /// just under its tolerance.
+    #[test]
+    fn a_trim_along_a_piece_of_a_row_a_rounding_off_its_knots_is_proved_on_the_piece() {
+        let (k, s, net, row) = side_row();
+        let v1 = net.v[net.v.len() - 1];
+        // (the row's first two interior knots, and the circle's parameters there: its knots
+        // are the row's over the last)
+        let mut knots = net.u.clone();
+        knots.dedup();
+        let (k1, k2, last) = (knots[1], knots[2], knots[knots.len() - 1]);
+        let range = [k1 / last, k2 / last];
+        let mut piece = Curve::from(row)
+            .create_by_split_curve(&k, range[0])
+            .unwrap();
+        let _rest = piece.create_by_split_curve(&k, range[1]).unwrap();
+        let c = NurbCurve::new(
+            vec![
+                CPoint::new(k1.next_down(), v1, 0.0, 1.0),
+                CPoint::new(k2.next_up(), v1, 0.0, 1.0),
+            ],
+            1,
+            vec![range[0], range[0], range[1], range[1]],
+        )
+        .unwrap();
+        let along = Curve::from(BSplineCurve::from_nurb(c, 2, false));
+        let (same, fitted) = (
+            k.work_counters.same_parameter_bisections(),
+            k.work_counters.fitted_trim_bisections(),
+        );
+        let at_equal = trim_same_parameter_gap_bound_within(
+            &k,
+            &s,
+            &piece,
+            &along,
+            range,
+            1e-8,
+            [1e-5, 1e-5],
+            Some(MAX_PIECES),
+        )
+        .unwrap()
+        .unwrap();
+        let as_sets = trim_image_gap_bound_within(
+            &k,
+            &s,
+            &piece,
+            &along,
+            range,
+            1e-8,
+            [1e-5, f64::INFINITY],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (
+                k.work_counters.same_parameter_bisections(),
+                k.work_counters.fitted_trim_bisections()
+            ),
+            (same, fitted),
+            "a bound was bisected"
+        );
+        assert!(
+            at_equal <= 1e-9 && as_sets <= 1e-9,
+            "{at_equal:e}, {as_sets:e}"
+        );
+        let sampled = sampled_same_parameter_gap(&k, &s, &piece, &along, range);
+        assert!(
+            at_equal >= sampled,
+            "{at_equal:e} under the sampled {sampled:e}"
+        );
     }
 
     /// #22273 review: a trim along a piece of a row that keeps the whole row's structure. The
@@ -9856,7 +10306,7 @@ mod tests {
         use crate::nurbs::srf_basic::Surface as NurbSurface;
         use crate::surface::offset_surface::OffsetSurface;
         let k = Kernel::default();
-        let (tilt, d) = (10.0_f64.to_radians().tan(), 5.0);
+        let (tilt, d) = (det::tan(10.0_f64.to_radians()), 5.0);
         let rows = [
             [[0.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 1.0, 0.0]],
             [[1.0, 0.0, 0.0], [1.0, 0.5, 0.0], [1.0, 1.0, 0.0]],

@@ -2950,8 +2950,18 @@ impl Surface {
                             }
                         }
 
-                        // fix boundary tangents
-                        if !preserve_uv {
+                        // fix boundary tangents (not upstream: with the traced jets kept, only
+                        // a tangent at an end on the boundary, or within the UV tolerance of
+                        // it, that would take the span out of the domain, before the span is
+                        // tested, #22816)
+                        if preserve_uv {
+                            let _fix_bt_change = start.keep_boundary_tangents_inside(
+                                &s_uv_domain,
+                                &mut end,
+                                uv_tol_x,
+                                uv_tol_y,
+                            );
+                        } else {
                             let _fix_bt_change = start.fix_boundary_tangents(
                                 &s_uv_domain,
                                 &mut end,
@@ -3637,6 +3647,7 @@ mod tests {
     use super::*;
     use crate::error::SM_ERR;
     use crate::geom::vector2d::Vec2;
+    use crate::math::det;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW};
@@ -4382,7 +4393,7 @@ mod tests {
                         let uv = uv_c.evaluate_point(&k, t).unwrap();
                         let srf_pt = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
                         let crv_pt = line.evaluate_point(&k, t).unwrap();
-                        let rad = crv_pt.x.hypot(crv_pt.y);
+                        let rad = det::hypot(crv_pt.x, crv_pt.y);
                         let want = Point3::new(r * crv_pt.x / rad, r * crv_pt.y / rad, crv_pt.z);
                         assert!(
                             srf_pt.distance(want) < 5.0 * tol,
@@ -4460,7 +4471,7 @@ mod tests {
                 let uv = uv_c.evaluate_point(&k, t).unwrap();
                 let srf_pt = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
                 let crv_pt = wave.evaluate_point(&k, t).unwrap();
-                let rad = crv_pt.x.hypot(crv_pt.y);
+                let rad = det::hypot(crv_pt.x, crv_pt.y);
                 let want = Point3::new(10.0 * crv_pt.x / rad, 10.0 * crv_pt.y / rad, crv_pt.z);
                 assert!(
                     srf_pt.distance(want) < 5e-6,
@@ -4835,7 +4846,7 @@ mod tests {
                 );
                 let srf_pt = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
                 let crv_pt = bounce.evaluate_point(&k, t).unwrap();
-                let rad = crv_pt.x.hypot(crv_pt.y);
+                let rad = det::hypot(crv_pt.x, crv_pt.y);
                 let want = Point3::new(10.0 * crv_pt.x / rad, 10.0 * crv_pt.y / rad, crv_pt.z);
                 assert!(
                     srf_pt.distance(want) < 5e-6,
@@ -4997,7 +5008,7 @@ mod tests {
                     let uv = uv_c.evaluate_point(&k, t).unwrap();
                     let srf_pt = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
                     let crv_pt = curve_2nd.evaluate_point(&k, t).unwrap();
-                    let rad = crv_pt.x.hypot(crv_pt.y);
+                    let rad = det::hypot(crv_pt.x, crv_pt.y);
                     let want = Point3::new(10.0 * crv_pt.x / rad, 10.0 * crv_pt.y / rad, crv_pt.z);
                     assert!(
                         srf_pt.distance(want) < 5e-6,
@@ -5213,7 +5224,7 @@ mod tests {
             let p = uv.evaluate_point(&k, t).unwrap();
             let c = curve.evaluate_point(&k, t).unwrap();
             assert!(
-                (p.x - c.x).hypot(p.y - c.y) <= tol,
+                det::hypot(p.x - c.x, p.y - c.y) <= tol,
                 "at {t}: uv {p:?}, curve {c:?}"
             );
         }
