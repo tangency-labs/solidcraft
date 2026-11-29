@@ -492,7 +492,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "connection": {"type": "integer", "description": "Another client's connection, from `running`"},
-                    "id": {"type": ["integer", "string"], "description": "That connection's request id, from `running`"}
+                    "id": {"type": "integer", "description": "That connection's request id, from `running`"}
                 }),
                 &[],
             ),
