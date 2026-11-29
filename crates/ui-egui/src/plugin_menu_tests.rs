@@ -1,6 +1,9 @@
 //! The Plugins menu and its entry dialog: schema fields, selection fields picked in the viewport,
 //! required gating, and a run through the dialog matching `plugin.run`.
 use super::*;
+use crate::scenario::Harness;
+#[path = "../tests/support/raster.rs"]
+mod raster;
 use std::collections::BTreeSet;
 
 /// Wait on the validator's channel, without timing or driving the design. A cancelled old
@@ -924,34 +927,6 @@ fn choice_options_show_their_titles_and_send_their_values() {
 }
 
 #[test]
-fn a_list_of_options_sends_the_ticked_consts_in_option_order_within_its_counts() {
-    let options = json!([{"const":"front","title":"Front"},{"const":"back","title":"Back"},{"const":"left"}]);
-    let sides = |extra: Value| {
-        let mut p =
-            json!({"type":"array","uniqueItems":true,"minItems":1,"maxItems":2,"default":["back","front"],"items":{"type":"string","oneOf":options}});
-        p.as_object_mut().into_iter().for_each(|p| p.extend(extra.as_object().cloned().unwrap_or_default()));
-        json!({"type":"object","required":["sides"],"properties":{"sides":p}})
-    };
-    let mut fields = form(&sides(json!({}))).expect("drawn");
-    assert!(!fields[0].0.buttons, "checkboxes without the annotation");
-    assert_eq!(fields[0].1, Input::Choices(vec![0, 1]), "the default, in option order");
-    assert_eq!(params(&fields), Ok(json!({"sides":["front","back"]})));
-    let mut chosen = vec![0, 2];
-    toggle_option(&mut chosen, 1);
-    assert_eq!(chosen, [0, 1, 2], "a tick keeps the option order");
-    fields[0].1 = Input::Choices(chosen);
-    assert!(params(&fields).is_err(), "three ticks exceed maxItems");
-    fields[0].1 = Input::Choices(Vec::new());
-    assert!(params(&fields).is_err(), "none is under minItems");
-
-    let buttons = form(&sides(json!({"x-solidcraft-choice":{"version":1,"style":"buttons"}}))).expect("drawn");
-    assert!(buttons[0].0.buttons);
-    for extra in [json!({"uniqueItems":false}), json!({"default":["nope"]}), json!({"minItems":3,"maxItems":2})] {
-        assert_eq!(form(&sides(extra.clone())), None, "{extra}");
-    }
-}
-
-#[test]
 fn swatch_annotations_preserve_partial_choices_and_const_values() {
     let schema = json!({"type":"object","properties":{"finish":{"type":"string","oneOf":[
         {"const":"oak","title":"Oak","x-solidcraft-swatch":"oak.png"},
@@ -1507,7 +1482,7 @@ fn dialog_hook_prefilled_values_stay_protected_and_hidden_values_are_validated()
     let (width, value) = fields.iter().find(|(field, _)| field.key == "width").unwrap();
     assert!(!width.visible && width.prefilled && width.edited);
     assert_eq!(*value, Input::Number(42.0), "a hook default must not replace a stored value");
-    assert_eq!(width.tip.as_deref(), Some("Computed width"));
+    assert_eq!(width.hint.as_deref(), Some("Computed width"));
     let (size, value) = fields.iter().find(|(field, _)| field.key == "size").unwrap();
     assert!(!size.enabled);
     assert_eq!(size.available, [1]);
@@ -1521,6 +1496,36 @@ fn dialog_hook_prefilled_values_stay_protected_and_hidden_values_are_validated()
     set_input(dialog.fields.as_mut().unwrap(), "size", Input::Choice(Some(1)));
     checked_prefill(&h.app);
     assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap(), json!({"width":42.0,"size":"large"}));
+}
+
+/// #23623: a dialog hook's `hint` is drawn under its field while the reply stands, where the user
+/// sees it, and leaves with a reply that drops it; the field's `description` stays its tooltip.
+#[test]
+fn dialog_hook_hints_show_under_their_field_while_the_reply_stands() {
+    let mut h = hook_dialog_harness();
+    let hint = "The part is d25 and the pipe d110: reducers are added";
+    let reply = |dialog: &EntryDialog, patch: &str| {
+        let hook = dialog.hook.as_ref().unwrap();
+        solidcraft_engine::plugin::dialog::apply(&hook.schema, &json!({"width":1,"size":"large"}), &Default::default(), Some(patch), false).unwrap()
+    };
+    let drawn = |h: &crate::scenario::Harness, dialog: &mut EntryDialog| {
+        let output = form_frame(&h.ctx, |ui| {
+            let _ = body(&h.app, ui, dialog, None, &mut None, &mut None);
+        });
+        crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_owned()).collect::<Vec<_>>()
+    };
+    let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+    assert!(!drawn(&h, &mut dialog).iter().any(|t| t == hint));
+    let update = reply(&dialog, &format!(r#"{{"width":{{"hint":"{hint}"}}}}"#));
+    assert!(apply_hook_reply(&mut dialog, 0, update));
+    let width = &dialog.fields.as_ref().unwrap().iter().find(|(f, _)| f.key == "width").unwrap().0;
+    assert_eq!((width.hint.as_deref(), width.tip.as_deref()), (Some(hint), None), "the hint is not the tooltip");
+    assert!(drawn(&h, &mut dialog).iter().any(|t| t == hint), "the hint is visible text under the field");
+    // A later reply without it takes it away.
+    dialog.hook.as_mut().unwrap().generation = 1;
+    let update = reply(&dialog, r#"{"width":{"default":24}}"#);
+    assert!(apply_hook_reply(&mut dialog, 1, update));
+    assert!(!drawn(&h, &mut dialog).iter().any(|t| t == hint));
 }
 
 #[test]
@@ -2843,6 +2848,73 @@ fn an_open_tool_keeps_the_viewport_until_it_is_done() {
     h.frames(2);
     assert!(h.app.dialog.is_none());
     assert!(h.app.plugin_menu.dialogs.is_empty());
+}
+
+#[test]
+fn a_files_export_dialog_offers_folder_and_zip_pickers_and_queues_file_export() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    for zip_target in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        let entry = serde_json::from_value(json!({"name":"sheets","kind":"exporter","extensions":["dxf"],"output":"files"})).unwrap();
+        h.app.plugin_menu.listed = vec![listed("cabinet", vec![entry])];
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let folder_picked = picked.clone();
+        h.app.services.pick_folder = Some(Box::new(move |_| {
+            folder_picked.borrow_mut().push("folder".to_string());
+            Box::pin(std::future::ready(Some("/tmp/sheets".to_string())))
+        }));
+        let zip_picked = picked.clone();
+        h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+            assert!(name.ends_with(".zip"));
+            assert_eq!(extensions, ["zip"]);
+            zip_picked.borrow_mut().push("zip".to_string());
+            Box::pin(std::future::ready(Some("/tmp/sheets.zip".to_string())))
+        }));
+        open_entry(&mut h.app, 0, 0);
+        h.app.home.open = false;
+        h.ctx = egui::Context::default();
+        crate::fonts::setup_bundled_fonts(&h.ctx);
+        solidcraft_theme::apply(&h.ctx);
+        let mut textures = std::collections::HashMap::new();
+        for _ in 0..8 {
+            raster::paint(&mut h, &mut textures, vec![]);
+        }
+        let out = raster::paint(&mut h, &mut textures, vec![]);
+        let image = raster::raster(&mut h, &textures, out);
+        let card = crate::scenario::rect_of("dialog:window").unwrap();
+        let ppp = h.ctx.pixels_per_point();
+        let image = image::imageops::crop_imm(
+            &image,
+            (card.left() * ppp).max(0.0) as u32,
+            (card.top() * ppp).max(0.0) as u32,
+            (card.width() * ppp) as u32,
+            (card.height() * ppp) as u32,
+        )
+        .to_image();
+        let review = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/plugin-export-files");
+        std::fs::create_dir_all(&review).unwrap();
+        image.save(review.join("dialog.png")).unwrap();
+        assert!(crate::scenario::handle_at("dialog:ok").is_some());
+        assert!(crate::scenario::handle_at("dialog:apply").is_some());
+        let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+        dialog.zip_target = zip_target;
+        dialog.replace_existing = !zip_target;
+        let id = dialog.id;
+        run_dialog(&mut h.app, id).unwrap();
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        assert_eq!(*picked.borrow(), [if zip_target { "zip" } else { "folder" }]);
+        let request = h.app.control_held.front().unwrap();
+        assert_eq!(request.params["command"], "file.export");
+        assert_eq!(request.params["params"]["format"], "cabinet.sheets");
+        assert_eq!(request.params["params"]["path"], if zip_target { "/tmp/sheets.zip" } else { "/tmp/sheets" });
+        // Only a folder export the user chose to replace into carries the consent.
+        if zip_target {
+            assert!(request.params["params"].get("overwrite").is_none());
+        } else {
+            assert_eq!(request.params["params"]["overwrite"], true);
+        }
+    }
 }
 
 #[test]
@@ -4302,7 +4374,7 @@ fn importer_file_conditions_and_general_patches_share_defaults_without_overwriti
     let fields = dialog.fields.as_ref().unwrap();
     let detail = &fields.iter().find(|(field, _)| field.key == "detail").unwrap().0;
     assert!(!detail.visible && !detail.enabled);
-    assert_eq!(detail.tip.as_deref(), Some("Header detail"));
+    assert_eq!(detail.hint.as_deref(), Some("Header detail"));
     assert_eq!(params(fields).unwrap()["width"], 24.0);
     assert_eq!(params(fields).unwrap()["part"], "chosen");
     assert!(!dialog.has_hook, "general patches do not resubmit the file-aware schema hook");

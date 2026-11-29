@@ -26,6 +26,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::InsertAirfoil(_) => Some("sketch.insert_airfoil"),
         Kind::ShaftSpline(_) => Some(crate::dialogs_shaft_spline::COMMAND),
         Kind::Sketch => Some("sketch.create"),
+        Kind::ScaleInk { .. } => Some(crate::brush_3d::SCALE),
+        Kind::EditInk(_) => Some(crate::brush_3d::EDIT),
         Kind::SketchIntersect { .. } => Some("sketch.intersect"),
         Kind::SketchProject { .. } => Some("sketch.project"),
         Kind::SketchModify(k) => Some(crate::sketch_modify_ui::command(k)),
@@ -56,6 +58,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Split { .. } => Some("solid.split_body"),
         Kind::DeleteFaces { .. } => Some("face.delete"),
         Kind::Move { .. } => Some("solid.move"),
+        Kind::TransformFace { .. } => Some("solid.transform_face"),
         Kind::Thread { .. } => Some("solid.thread"),
         Kind::ReplaceFace => Some("solid.replace_face"),
         Kind::BoundaryFill { .. } => Some("solid.boundary_fill"),
@@ -75,6 +78,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_surface::Surf::Blend { .. } => "surface.blend",
             crate::dialogs_surface::Surf::Boundary { .. } => "surface.boundary",
             crate::dialogs_surface::Surf::Patch { .. } => "surface.patch",
+            crate::dialogs_surface::Surf::RefinedWeld => "form.refined_weld",
             crate::dialogs_surface::Surf::Unstitch => "surface.unstitch",
             crate::dialogs_surface::Surf::ReverseNormal => "surface.reverse_normal",
             crate::dialogs_surface::Surf::Ruled { .. } => "surface.ruled",
@@ -98,6 +102,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Frame(_) => Some("frame.member"),
         Kind::EndCap(_) => Some("frame.end_cap"),
         Kind::Dogbone(_) => Some("solid.dogbone"),
+        Kind::TabSlot(_) => Some("solid.tab_slot"),
         Kind::CellGrid(_) => Some("solid.cell_grid"),
         Kind::Weld(_) => Some("weld.create"),
         Kind::RotateMember(_) => Some("frame.rotate_member"),
@@ -159,7 +164,12 @@ fn fillet_corner_tip() -> String {
 /// What `solid.fillet` does with a radius too large for the faces beside an edge (`fit`): stop
 /// and say so (the default), round every edge with the largest radius that fits, or keep the
 /// radius and narrow it only where the faces run out.
-const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.fillet_fit_reduce", "reduce"), ("ui.fillet_fit_taper", "taper")];
+const FILLET_FITS: [(&str, &str); 4] = [
+    ("ui.fillet_fit_exact", "exact"),
+    ("ui.fillet_fit_reduce", "reduce"),
+    ("ui.fillet_fit_taper", "taper"),
+    ("ui.fillet_fit_keep_edge", "keep_edge"),
+];
 
 /// How two rounds turn where they meet at a sharp corner edge (`turn`): swept round the edge
 /// where the rolling ball can pass it and mitred elsewhere (the default, `auto`, not sent), in a
@@ -288,7 +298,7 @@ fn fillet_fit_rows(app: &SolveApp, ui: &mut egui::Ui, extra: &mut serde_json::Ma
     let t = Tokens::get();
     let before = extra.get("fit").cloned();
     let row = ui.scope(|ui| form_row(ui, "ui.fillet_fit", |ui| extra_choice(ui, extra, "fi_fit", "fit", &FILLET_FITS)));
-    row.response.backing_on_hover_text(tr("ui.fillet_fit_tip"));
+    row.response.backing_on_hover_text(format!("{}\n{}", tr("ui.fillet_fit_tip"), tr("ui.fillet_fit_keep_edge_tip")));
     let fit = row.inner;
     if extra.get("fit") != before.as_ref() {
         settle_fillet_options(extra, "fit", setback);
@@ -523,6 +533,25 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         crate::dialogs_move::type_row(app, d, ui);
         let n = d.inputs.len();
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 1..n);
+    } else if matches!(d.kind, Kind::TransformFace { .. }) {
+        input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 0..1);
+        let mode = if transform_face::pivot_input(d).is_some() {
+            2
+        } else {
+            usize::from(matches!(d.kind, Kind::TransformFace { explicit_pivot: true, .. }))
+        };
+        let mut selected = mode;
+        choice_row(ui, "Pivot", "transform_face_pivot", &mut selected, &["Picked point", "Custom", transform_face::PICK_ON_FACE]);
+        if selected != mode {
+            transform_face::set_pivot_mode(d, selected);
+            if selected == 2 {
+                surrender_keyboard_focus(ui);
+                app.preview.clear();
+            }
+        }
+        if selected == 2 && !sels(d, 0).is_empty() {
+            input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 1..2);
+        }
     } else if matches!(d.kind, Kind::ShaftSpline(_)) {
         // The face a part's teeth start from shows once the part's round face is picked (#17693).
         for rows in crate::dialogs_shaft_spline::shown_picks(&d.inputs) {
@@ -662,6 +691,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             distance2,
             taper,
             taper_present,
+            taper2,
             to_offset,
             start,
             offset_start,
@@ -794,7 +824,9 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                     }
                 }
             });
-            let advanced = *offset_start || object_on(&d.inputs, FROM_OBJECT) || *taper_present;
+            let advanced = *offset_start || object_on(&d.inputs, FROM_OBJECT) || *taper_present || !taper2.trim().is_empty();
+            // Taper Angle 2 belongs to a Distance second side (All and To Object take no taper).
+            let second_distance = !*all2 && !object_on(&d.inputs, TO_OBJECT2);
             ui_kit::section(ui, "extrude_advanced", "Advanced", advanced, |ui| {
                 let old = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
                 let mut st = old;
@@ -817,7 +849,9 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                         form_row(ui, "Symmetric Offset", |ui| check(ui, symmetric_offset));
                     }
                 }
-                if *direction < 2 {
+                // Every side is drafted by the taper; the second of two sides by its own when
+                // Taper Angle 2 is filled in (empty: the same as Taper Angle).
+                if crate::dialogs::extrude_taper_shown(*direction, *thin, st == 1 && *symmetric_offset) {
                     form_row(ui, "Taper Angle", |ui| {
                         let before = taper.clone();
                         enter |= ui_kit::stepped_field(ui, taper, "", "1 deg", |text, delta| angle_step(text, delta, 1.0, None));
@@ -825,6 +859,14 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
                             *taper_present = !taper.trim().is_empty();
                         }
                     });
+                    if two_sided(*direction) && second_distance {
+                        form_row(ui, "ui.taper_angle_2", |ui| {
+                            let first = taper.clone();
+                            enter |= ui_kit::stepped_field(ui, taper2, &first, "1 deg", |text, delta| {
+                                angle_step(if text.trim().is_empty() { &first } else { text }, delta, 1.0, None)
+                            });
+                        });
+                    }
                 }
             });
         }
@@ -955,7 +997,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             // Each option shows the hole it makes while hovered (dialogs_hole::preview).
             let preview = |ui: &mut egui::Ui, choice| {
                 if let Some((form, to_object)) = &hole_form {
-                    crate::dialogs_hole::preview(ui, form, *to_object, choice, &eval);
+                    crate::dialogs_hole::preview(doc, ui, form, *to_object, choice, &eval);
                 }
             };
             use crate::dialogs_hole::Choice;
@@ -1022,7 +1064,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
-            enter |= crate::dialogs_hole::rows(ui, &mut d.kind, to_object, &eval);
+            enter |= crate::dialogs_hole::rows(doc, ui, &mut d.kind, to_object, &eval);
         }
         _ => enter |= additional_rows(app, d, ui),
     }
@@ -1574,6 +1616,14 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::Stock { margin } => {
             enter |= expr_row(ui, "Margin", margin);
         }
+        Kind::ScaleInk { factor, .. } => {
+            enter |= expr_row_positive(ui, "Scale factor", factor);
+            if let Err(message) = ink_scale_factor(app, factor) {
+                let t = Tokens::get();
+                ui.add(egui::Label::new(RichText::new(message).color(t.warning).size(t.font_small)).wrap());
+            }
+        }
+        Kind::EditInk(edit) => edit.show(app, ui),
         Kind::Scale { factor, per_axis, factor_y, factor_z } => {
             form_row(ui, "Type", |ui| {
                 let mut i = usize::from(*per_axis);
@@ -1597,6 +1647,25 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         }
         Kind::OffsetFaces { distance } => {
             enter |= expr_row(ui, "Distance", distance);
+        }
+        Kind::TransformFace { translate, axis, custom_axis, angle, explicit_pivot, origin } => {
+            for (label, v) in ["X Distance", "Y Distance", "Z Distance"].into_iter().zip(translate) {
+                enter |= expr_row(ui, label, v);
+            }
+            form_row(ui, "Axis", |ui| {
+                ui_kit::segmented(ui, axis, &["X", "Y", "Z", "Custom"], Default::default());
+            });
+            if *axis == 3 {
+                for (label, v) in ["X", "Y", "Z"].into_iter().zip(custom_axis) {
+                    enter |= ui_kit::text_row(ui, label, v, "").0;
+                }
+            }
+            enter |= expr_row(ui, "Angle", angle);
+            if *explicit_pivot {
+                for (label, v) in ["ui.transform_face.pivot_x", "ui.transform_face.pivot_y", "ui.transform_face.pivot_z"].into_iter().zip(origin) {
+                    enter |= expr_row(ui, label, v);
+                }
+            }
         }
         Kind::Thread { designation, length, suggested, of, options, .. } => {
             let mut modeled = d.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false);
@@ -1705,7 +1774,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
             crate::op_auto::op_row(ui, "pr_op", operation);
         }
-        Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius } => {
+        Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {
             form_row(ui, "Operation", |ui| {
                 let mut op = operation.saturating_sub(1);
                 combo(ui, "cb_op", &OP_LABELS[1..], &mut op);
@@ -1730,6 +1799,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
                 }
             }
             crate::dialogs::set_combine_offset_faces(&mut d.inputs, &mut d.active, *operation == 2 && *picked_faces);
+            // The one tool placed against the target by assembly constraints (#23542).
+            let tools = d.inputs.get(1).map_or(0, |i| i.items.body_names().len());
+            enter |= crate::dialogs_combine::rows(app, ui, placement, &mut d.inputs, &mut d.active, tools);
             ui_kit::section(ui, "combine_options", "Options", true, |ui| {
                 let mut new_component = d.extra.get("new_component").and_then(Value::as_bool).unwrap_or(false);
                 let before = new_component;
@@ -1766,6 +1838,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, ui, k, &d.inputs),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, ui, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, ui, k),
+        Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, ui, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, ui, k, &d.inputs),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, ui, k, &mut d.inputs),
         Kind::FrameTrim(k) => enter |= crate::dialogs_frame::trim_rows(ui, k),

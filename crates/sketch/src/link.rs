@@ -86,6 +86,17 @@ pub enum LinkSource {
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
     /// `v` (along it) or an explicit direction `[x, y, z]` (as text).
     Iso { body: String, at: Vec3, dir: String },
+    /// The curve on the face through `at` lying `distance` mm from `from` measured along the face,
+    /// on the side of `from` that `at` is on: `from` is an `Edge` of that face or a `SketchCurve`
+    /// lying on it. Fitted within `tolerance` mm (none: [`FACE_OFFSET_TOLERANCE`]). 3D curves.
+    FaceOffset {
+        body: String,
+        at: Vec3,
+        from: Box<LinkSource>,
+        distance: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tolerance: Option<f64>,
+    },
     /// The outline of a body spun about an axis (world line), laid into the sketch plane.
     Spun { body: String, origin: Vec3, dir: Vec3 },
     /// Text: baseline start `at` (sketch coordinates), capital height and angle (radians), in
@@ -182,6 +193,7 @@ impl LinkSource {
             LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe(), b.describe()),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
+            LinkSource::FaceOffset { body, distance, .. } => of_body(&format!("offset curve {distance} mm along a face"), body),
             LinkSource::Text { text, .. } => format!("text \"{}\"", text.chars().take(20).collect::<String>()),
         }
     }
@@ -202,6 +214,11 @@ impl LinkSource {
                 bodies.extend(b.bodies());
                 bodies
             }
+            LinkSource::FaceOffset { body, from, .. } => {
+                let mut bodies = vec![body.as_str()];
+                bodies.extend(from.bodies().into_iter().filter(|b| *b != body.as_str()));
+                bodies
+            }
             LinkSource::SketchCurve { .. }
             | LinkSource::SketchPoint { .. }
             | LinkSource::Origin
@@ -220,6 +237,10 @@ impl LinkSource {
 fn of_body(kind: &str, body: &str) -> String {
     if body.is_empty() { kind.to_string() } else { format!("{kind} of {body}") }
 }
+
+/// How far (mm) a [`LinkSource::FaceOffset`]'s fitted curve may stray from the true offset when
+/// the link names no tolerance.
+pub const FACE_OFFSET_TOLERANCE: f64 = 0.01;
 
 /// Half length of the line a sketch axis link produces.
 pub const SKETCH_AXIS_HALF: f64 = 100.0;
@@ -1260,6 +1281,14 @@ impl Sketch {
 
     /// [`Sketch::update_link_named`], also reporting constraints removed by a rebuild.
     pub fn update_link_named_detail(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
+        self.update_link_named_pieces(id, geom, names, &[])
+    }
+
+    /// [`Sketch::update_link_named_detail`], with `pieces` saying which held curve of the link
+    /// each of some pieces of `geom` is (held curve index in [`Sketch::link_curves`] order, piece
+    /// index): the pieces a saved link holds one edge in, given back cut where it held them,
+    /// share that edge's name, which alone cannot tell them apart.
+    pub fn update_link_named_pieces(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)]) -> Result<LinkUpdate> {
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -1293,12 +1322,22 @@ impl Sketch {
             }
             map
         };
-        let identities = if stored.len() == self.link_curves(id).len() && names.len() == geom.len() {
+        let mut identities = if stored.len() == self.link_curves(id).len() && names.len() == geom.len() {
             let (old, fresh) = (indices(&stored), indices(&names));
             old.iter().filter_map(|(name, i)| Some(((*i)?, fresh.get(name).copied().flatten()?))).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
+        // The cut pieces of one held edge are known by place along it (only when `geom` was not
+        // reordered by name, which keeps the given piece indices).
+        if by_name.is_none() {
+            let held = self.link_curves(id).len();
+            for &(old, fresh) in pieces {
+                if old < held && fresh < geom.len() && !identities.iter().any(|(o, f)| *o == old || *f == fresh) {
+                    identities.push((old, fresh));
+                }
+            }
+        }
         let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),

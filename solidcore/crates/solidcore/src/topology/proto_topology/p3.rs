@@ -475,8 +475,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // but touch at one point (docs/booleans.md §6, "Circles a hair less than tangent"):
         // a point the surface intersection found where their lens meets the other face, one
         // of the two crossings `2√(2δ r1 r2 / (r1 ± r2))` apart, is that touching point.
-        if crossing.is_none() {
-            touch_of_edges(k, geometry, pc1, pc2)?;
+        // Not upstream (solidcraft#22787): the same holds where the curve is the edge one of
+        // the two points lies on (a wire or lamina edge's own curve against the other B-rep,
+        // `intersect_wire_lamina_edges`): the point is that edge's crossing of the other,
+        // and two edges that overlap past touching by the contact rule touch there. The
+        // touch a surface intersection placed beside a corner (`meeting_beside`) is no
+        // reading of such a crossing: the edge's own curve fixed it.
+        match crossing {
+            None => touch_of_edges(k, geometry, pc1, pc2, true)?,
+            Some((curve, _))
+                if on_edge_curve(geometry, pc1, curve) || on_edge_curve(geometry, pc2, curve) =>
+            {
+                touch_of_edges(k, geometry, pc1, pc2, false)?;
+            }
+            Some(_) => {}
         }
 
         // sm_FindPositionFromPCs (status ignored upstream, the position staying SM_UNDEF
@@ -3383,13 +3395,28 @@ fn crossing_sine<O: ClassObject>(
     Ok(sine1.min(sine2))
 }
 
+/// Not upstream (solidcraft#22787): whether `pc` lies on an edge whose curve is `curve`.
+fn on_edge_curve<O: ClassObject>(
+    geometry: &impl ProtoBrep<O>,
+    pc: &PointClassification<O>,
+    curve: O,
+) -> bool {
+    pc.point_class() == PointClassType::Edge
+        && pc
+            .edge_object()
+            .and_then(|e| geometry.edge_curve(e))
+            .flatten()
+            == Some(curve)
+}
+
 /// Not upstream: moves `pc1` and `pc2`, a point classified onto an edge of each B-rep, to
 /// where those two edges touch when they are circles in one plane that the contact rule
 /// takes for touching (`circle_coplanar_circle_intersect_in_contact` at `contact_tol_3d`,
 /// as the edge/curve intersections of the boolean read them), or (#15049) a circle and a
 /// line in its plane a hair inside it ([`line_touch`]) or meeting it at one point near which
-/// the surface intersection put its touch ([`meeting_beside`]), and the touching point lies
-/// on both edges within their intersection tolerance. Any other pair is left as it is.
+/// the surface intersection put its touch ([`meeting_beside`], only with `beside`: a point
+/// with no curve through it), and the touching point lies on both edges within their
+/// intersection tolerance. Any other pair is left as it is.
 ///
 /// # Errors
 ///
@@ -3399,6 +3426,7 @@ fn touch_of_edges<O: ClassObject>(
     geometry: &impl ClassGeometry<O>,
     pc1: &mut PointClassification<O>,
     pc2: &mut PointClassification<O>,
+    beside: bool,
 ) -> Result<()> {
     if pc1.point_class() != PointClassType::Edge || pc2.point_class() != PointClassType::Edge {
         return Ok(());
@@ -3451,6 +3479,7 @@ fn touch_of_edges<O: ClassObject>(
         (CurveKind::Ellipse(c), CurveKind::Line(l)) if c.is_circle() => {
             match line_touch(k, (curve1, c, &ivl1), (l, &ivl2), tol)? {
                 Some(p) => p,
+                None if !beside => return Ok(()),
                 None => match meeting_beside(
                     k,
                     geometry,
@@ -3467,6 +3496,7 @@ fn touch_of_edges<O: ClassObject>(
         (CurveKind::Line(l), CurveKind::Ellipse(c)) if c.is_circle() => {
             match line_touch(k, (curve2, c, &ivl2), (l, &ivl1), tol)? {
                 Some(p) => p,
+                None if !beside => return Ok(()),
                 None => match meeting_beside(
                     k,
                     geometry,
@@ -3690,6 +3720,7 @@ mod tests {
     use crate::error::SM_ERR;
     use crate::geom::extent2d::Extent2d;
     use crate::intersect::point_class::PointClassType;
+    use crate::math::det;
     use crate::math::{Point2, Point3};
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::surface::surface::Surface;
@@ -4383,7 +4414,7 @@ mod tests {
         use crate::curve::curve::Curve;
         let point = |i: usize| {
             let t = core::f64::consts::TAU * i as f64 / n as f64;
-            Vec3::new(30.0 * t.cos(), 30.0 * t.sin(), z0)
+            Vec3::new(30.0 * det::cos(t), 30.0 * det::sin(t), z0)
         };
         let curves: Vec<Curve> = (0..n)
             .map(|i| {
