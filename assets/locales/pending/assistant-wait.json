@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.agent_tool.assistant_wait": "Wait for an Assistant"
+  },
+  "ar": {
+    "ui.agent_tool.assistant_wait": "انتظار المساعد"
+  },
+  "he": {
+    "ui.agent_tool.assistant_wait": "המתנה לעוזר"
+  },
+  "ja": {
+    "ui.agent_tool.assistant_wait": "アシスタントを待機"
+  },
+  "vi": {
+    "ui.agent_tool.assistant_wait": "Chờ Trợ lý"
+  },
+  "zh": {
+    "ui.agent_tool.assistant_wait": "等待助手"
+  }
+}

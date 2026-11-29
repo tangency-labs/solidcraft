@@ -24,6 +24,7 @@ pub const MESSAGE_TOOLS: &[&str] = &[
     "assistant_read",
     "assistant_send",
     "assistant_stop",
+    "assistant_wait",
     "batch",
     "body_topology",
     "call_command",

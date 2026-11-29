@@ -443,7 +443,7 @@ saying they need the desktop app. Confined clients cannot start persistent `them
 ### Delegating to the per-tab Assistant
 
 A harness can hand small local CAD work to the desktop app's built-in Assistant (one conversation
-per design tab) and read back what it did. Four tools, for external clients connected to the
+per design tab) and read back what it did. Five tools, for external clients connected to the
 desktop app only:
 
 - `assistant_list {}` lists the tabs this client may use, each with `document` (the design's id),
@@ -451,17 +451,26 @@ desktop app only:
   `revision` and `shared_session`. A tab whose design lies outside the server's folders
   (`--allow-path`) is not listed.
 - `assistant_read {document?, since?, limit?}` returns the tab's state, a page of its transcript
-  (`items` with their `index`; `next` is the `since` of the next page; without `since` the newest
-  `limit`), `changes` (the summary of each turn's changes), `waiting_approvals`, `failures` (failed
-  tool calls and error notices, with `command`, `params`, `error`, `document_id` and `revision`)
-  and `feature_errors` (the features that fail to build now). `document` is a document id, tab id,
-  path or title; the active tab when left out.
+  (`items` with their monotonic `index`; `next` is the `since` of the next page; `truncated` is
+  true when items ahead of `since` were evicted from the transcript buffer; without `since` the
+  newest `limit`), `changes` (the summary of each turn's changes), `waiting_approvals`, `failures`
+  (failed tool calls and error notices, with `command`, `params`, `error`, `document_id` and
+  `revision`) and `feature_errors` (the features that fail to build now). `document` is a document
+  id, tab id, path or title; the active tab when left out.
 - `assistant_send {prompt, document?}` sends a prompt as if it had been typed in that tab's
   Assistant: it starts at once when the Assistant is ready, queues behind a running turn, and starts
-  the agent first when it is not running. It returns at once with a `status`; read the outcome with
-  `assistant_read`. A lost reply is never sent again by the server, so read the conversation before
-  sending twice.
-- `assistant_stop {document?}` stops the running turn, as the Stop button does.
+  the agent first when it is not running. It returns at once with a `status`; wait for completion
+  with `assistant_wait` or read the outcome with `assistant_read`. A lost reply is never sent again
+  by the server, so read the conversation before sending twice.
+- `assistant_stop {document?}` stops the running turn, as the Stop button does. A lost reply is
+  never sent again by the server so a stale stop cannot cancel a later turn.
+- `assistant_wait {document?, documents?, since?, timeout_ms?, limit?}` waits without polling until
+  the watched Assistant tab(s) settle (idle, failed, exited, sign-in required, or paused awaiting
+  approval), emit items past `since`, close, or `timeout_ms` elapses (0 to 120000 ms, default
+  30000). Single-tab returns the `assistant_read` snapshot plus `timed_out`, `closed` and
+  `awaiting_approval`; multi-tab (`documents`, 1 to 64 tabs, mutually exclusive with `document` and
+  `since`) returns `{timed_out, shared_session, tabs}` as soon as any watched tab settles, asks for
+  approval or closes.
 
 `assistant_read` returns the conversation as the Assistant had it, including its tool inputs and
 outputs, which may name files the Assistant reached with its own permissions rather than this
@@ -480,7 +489,7 @@ Headless servers return an error saying they need the desktop app.
 
 Each tool says what it may do, for clients that ask before running tools (or auto-approve on
 these hints). `list_commands`, `describe_command`, `find_commands`, `inspect_design`, `measure`, `body_topology`,
-`skill_reference`, `crash_reports`, `assistant_list`, `assistant_read`, `pending` and `running` are read-only. `assistant_send` and `assistant_stop`
+`skill_reference`, `crash_reports`, `assistant_list`, `assistant_read`, `assistant_wait`, `pending` and `running` are read-only. `assistant_send` and `assistant_stop`
 change the app (not read-only, not destructive). `set_parameter`, `undo` and `redo`
 change the design undoably, and so does `check_parameters` (it changes the design and puts it back:
 not read-only, not destructive). `new_design` replaces it (destructive). `documents` and `quit_app` are also destructive because forced closes can discard unsaved work.

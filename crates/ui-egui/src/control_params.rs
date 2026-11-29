@@ -432,7 +432,7 @@ pub(crate) struct Quit {
 #[derive(Deserialize)]
 pub(crate) struct AssistantRead {
     pub document: Option<IdOrName>,
-    pub since: Option<usize>,
+    pub since: Option<u64>,
     pub limit: Option<usize>,
 }
 
@@ -447,6 +447,18 @@ pub(crate) struct AssistantSend {
 #[derive(Deserialize)]
 pub(crate) struct AssistantStop {
     pub document: Option<IdOrName>,
+}
+
+/// `assistant.wait {document?, documents?, since?, timeout_ms?, limit?}` (#24085): wait without
+/// polling until an Assistant tab settles, pauses for approval, emits items past `since`, closes,
+/// or `timeout_ms` elapses.
+#[derive(Deserialize)]
+pub(crate) struct AssistantWait {
+    pub document: Option<IdOrName>,
+    pub documents: Option<Vec<IdOrName>>,
+    pub since: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub limit: Option<usize>,
 }
 
 /// `ui.worldToScreen {points}`, `ui.sketchToScreen {points}`: the first 1000 points.

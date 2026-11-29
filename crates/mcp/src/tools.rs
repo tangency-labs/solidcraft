@@ -508,8 +508,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              small local CAD work in that design): `document` (id), `tab_id`, `title`, `path`, `active`, `connected`, `running` (a turn is in \
              progress), `queued` (messages waiting), `waiting_approvals_count` (questions waiting for the person), `revision` and \
              `shared_session`. Tabs whose design lies outside this server's folders are not listed. Use it to pick the `document` for \
-             `assistant_read`, `assistant_send` and `assistant_stop`. External MCP clients only; not available in the in-app Assistant. \
-             Needs the desktop app: headless returns an error.",
+             `assistant_read`, `assistant_wait`, `assistant_send` and `assistant_stop`. External MCP clients only; not available in the \
+             in-app Assistant. Needs the desktop app: headless returns an error.",
             object(json!({}), &[]),
             Effect::ReadOnly,
         ),
@@ -517,13 +517,14 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "assistant_read",
             "Read an Assistant's conversation",
             "What the built-in Assistant of a design tab said and did: the tab's state (as `assistant_list`), a page of its transcript \
-             (`items`, each with its `index`; `next` is the `since` of the following page), `changes` (a summary of the changes each \
-             turn made: `summary` lines, `steps`, `features`, `undone`), `waiting_approvals` (questions the person still has to answer in \
-             the window; this client cannot answer them), `failures` (failed tool calls and error notices, each with `command`, `params`, \
-             `error`, `document_id` and the design's `revision` now) and `feature_errors` (the features of the design that fail to build \
-             now, with their `error`). Without `since` it returns the newest `limit` items. Read it after `assistant_send` to see what \
-             the Assistant did and whether the design builds. External MCP clients only; not available in the in-app Assistant. Needs \
-             the desktop app: headless returns an error.",
+             (`items`, each with its `index`; `next` is the `since` of the following page; `truncated` is true when items ahead of `since` \
+             were evicted from the transcript ring buffer), `changes` (a summary of the changes each turn made: `summary` lines, `steps`, \
+             `features`, `undone`), `waiting_approvals` (questions the person still has to answer in the window; this client cannot answer \
+             them), `failures` (failed tool calls and error notices, each with `command`, `params`, `error`, `document_id` and the design's \
+             `revision` now) and `feature_errors` (the features of the design that fail to build now, with their `error`). Without `since` \
+             it returns the newest `limit` items. Read it after `assistant_send` (or use `assistant_wait` to block until done) to see what \
+             the Assistant did and whether the design builds. External MCP clients only; not available in the in-app Assistant. Needs the \
+             desktop app: headless returns an error.",
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
@@ -539,13 +540,13 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Send a prompt to an Assistant",
             "Give a small local CAD task to the built-in Assistant of a design tab, as if the person had typed it there: its turn starts \
              now when it is ready, the prompt queues behind a turn that is running, and an Assistant that is not running is started \
-             first. Returns at once with `status` (`started`, `queued`, `waiting_for_agent` or `connecting`); read the outcome with \
-             `assistant_read`. The person's approvals stay in force: what the Assistant's permission mode asks about waits for them in \
-             the window, and this client cannot answer. The person's message box and attachments are left alone. Refused for a tab \
-             that is not the active one when Preferences > Keep one chat across design tabs is on, while the person has messages \
-             waiting in that Assistant, and while it needs a sign-in. A lost reply is never sent again by this server: read the \
-             conversation before sending twice. External MCP clients only; not available in the in-app Assistant. Needs the desktop \
-             app: headless returns an error.",
+             first. Returns at once with `status` (`started`, `queued`, `waiting_for_agent` or `connecting`); wait for the outcome with \
+             `assistant_wait` or read it with `assistant_read`. The person's approvals stay in force: what the Assistant's permission mode \
+             asks about waits for them in the window, and this client cannot answer. The person's message box and attachments are left \
+             alone. Refused for a tab that is not the active one when Preferences > Keep one chat across design tabs is on, while the \
+             person has messages waiting in that Assistant, and while it needs a sign-in. A lost reply is never sent again by this server: \
+             read the conversation before sending twice. External MCP clients only; not available in the in-app Assistant. Needs the \
+             desktop app: headless returns an error.",
             object(
                 json!({
                     "prompt": {"type": "string", "minLength": 1, "description": "The task, in plain words"},
@@ -560,8 +561,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Stop an Assistant's turn",
             "Stop the turn the built-in Assistant of a design tab is working on, as its Stop button does: questions waiting for the \
              person are declined, and messages queued meanwhile stay queued. A prompt still waiting for the agent to start is taken \
-             back. Nothing happens when it is idle. External MCP clients only; not available in the in-app Assistant. Needs the desktop \
-             app: headless returns an error.",
+             back. Nothing happens when it is idle. A lost reply is never sent again by this server so a stale stop cannot cancel a later \
+             turn. External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
             object(
                 json!({
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
@@ -569,6 +570,34 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 &[],
             ),
             Effect::Edits,
+        ),
+        tool(
+            "assistant_wait",
+            "Wait for an Assistant",
+            "Wait without polling until one or more design tabs' built-in Assistants settle (idle, failed, exited, sign-in required, or \
+             paused awaiting the person's approval), close, emit transcript items past `since`, or `timeout_ms` elapses (default 30000, \
+             at most 120000 ms). Single-tab (`document`, or the active tab when neither `document` nor `documents` is given) returns the \
+             same snapshot as `assistant_read` plus `timed_out`, `closed` and `awaiting_approval`. Multi-tab (`documents`, 1 to 64 tabs, \
+             mutually exclusive with `document` and `since`) returns `{timed_out, shared_session, tabs}` as soon as any watched tab settles, \
+             asks for approval or closes. External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless \
+             returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Single tab to watch: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab; mutually exclusive with `documents`)"},
+                    "documents": {
+                        "type": "array",
+                        "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "description": "Tabs to watch at once (1 to 64; mutually exclusive with `document` and `since`): wakes as soon as any tab settles, asks for approval or closes",
+                    },
+                    "since": {"type": "integer", "minimum": 0, "description": "Single-tab only: wake early if transcript items past this index exist or arrive while the turn is running (mutually exclusive with `documents`)"},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 120000, "description": "Maximum wait time in milliseconds (0 to 120000; default 30000)"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Single-tab only: most transcript items to return (default 100)"},
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
         ),
         tool(
             "running",
@@ -1413,7 +1442,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             }
             b.call("ui.agent_cursor", params)
         }
-        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" => assistant(b, name, a),
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_wait" => assistant(b, name, a),
         "undo" => exec(b, "edit.undo", json!({})),
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
@@ -1423,9 +1452,10 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
     }
 }
 
-/// `assistant_list`, `assistant_read`, `assistant_send` and `assistant_stop` (#23624): the desktop
-/// app's per-tab Assistant, over the `assistant.*` control methods. They are the app's own, so a
-/// headless session says so at once; `assistant_send` is never sent twice (see `Remote`).
+/// `assistant_list`, `assistant_read`, `assistant_send`, `assistant_stop` and `assistant_wait`
+/// (#23624, #24085): the desktop app's per-tab Assistant, over the `assistant.*` control methods.
+/// They are the app's own, so a headless session says so at once; `assistant_send` and
+/// `assistant_stop` are never sent twice (see `Remote`).
 fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<Value, String> {
     if !b.has_ui() {
         return Err(format!("{tool}: needs the desktop app (headless has no design tabs, so no per-tab Assistant)"));
@@ -1434,10 +1464,23 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
         "assistant_list" => ("assistant.list", &[]),
         "assistant_read" => ("assistant.read", &["document", "since", "limit"]),
         "assistant_send" => ("assistant.send", &["prompt", "document"]),
+        "assistant_wait" => ("assistant.wait", &["document", "documents", "since", "timeout_ms", "limit"]),
         _ => ("assistant.stop", &["document"]),
     };
     if tool == "assistant_send" && str_arg(a, "prompt").is_none_or(|p| p.trim().is_empty()) {
         return Err("assistant_send: `prompt` must be a non-empty string".into());
+    }
+    if tool == "assistant_wait" {
+        let has = |k: &str| a.get(k).is_some_and(|v| !v.is_null());
+        if has("document") && has("documents") {
+            return Err("assistant_wait: give either `document` or `documents`, not both".into());
+        }
+        if has("documents") && has("since") {
+            return Err("assistant_wait: `since` cannot be combined with `documents`".into());
+        }
+        if a.get("timeout_ms").and_then(Value::as_u64).is_some_and(|ms| ms > 120_000) {
+            return Err("assistant_wait: `timeout_ms` must be at most 120000".into());
+        }
     }
     b.call(method, pick(a, keys))
 }
@@ -1697,7 +1740,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "quit_app" => Err("`quit_app` is a tool, not a command: call it on its own".into()),
         "preferences" => Err("`preferences` is a tool, not a command: call it on its own".into()),
         "agent_cursor" => Err("`agent_cursor` is a tool, not a command: call it on its own".into()),
-        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" => {
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_wait" => {
             Err(format!("`{command}` is a tool, not a command: call it on its own"))
         }
         "version" => Err("`version` is a tool, not a command: call it on its own".into()),
@@ -1713,6 +1756,7 @@ const TOOL_STEPS: &[&str] = &[
     "assistant_read",
     "assistant_send",
     "assistant_stop",
+    "assistant_wait",
     "batch",
     "body_topology",
     "call_command",
