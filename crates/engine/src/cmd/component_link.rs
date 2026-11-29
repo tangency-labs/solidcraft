@@ -5222,7 +5222,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-nested-linked-spline-repair-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let damaged = dir.join("damaged.sc");
-        let middle = dir.join("middle.sc");
+        let middle = dir.join("B.sc"); // file and document both named B: main names a linked design by either
         let parent = dir.join("parent.sc");
         save_design_with_damaged_spline(&damaged);
         let mut b = Session::default();
