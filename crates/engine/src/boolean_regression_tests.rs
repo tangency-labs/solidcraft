@@ -2786,3 +2786,28 @@ fn a_notch_through_a_thin_round_on_a_large_half_torus_is_cut() {
     assert_eq!(class(0.0, 500.46, 0.05), Outside, "the notch");
     assert_eq!(class(0.0, 500.38, 0.05), Inside, "beside the notch");
 }
+
+/// #6472: a cradle whose trough, a cylinder of radius 100 along y with its axis at x = 109,
+/// z = 100, touches the bottom plane along x = 109 (where the cradle's bottom is split), is
+/// joined with a box [20, 198] x [20, 70] x [0, 25] that fills the trough. The bottom face of the
+/// cradle inside the box lies on the box's bottom, and every point the union classifies on its
+/// edges is on the box's boundary; a ray fired from the one on the split line runs along the
+/// box's edge there, missed its start and found the box's inside, so the union deleted the face
+/// and refused the join ("the union deleted face 8 and the solid it bounded merged into the
+/// outside"). Points on the other body's boundary are not classified to a region now, and the
+/// join builds. It adds the trough's 50 mm between y = 20 and 70: its cross-section is the
+/// circle's segment below z = 25, 75 from the axis, S = 100² acos(0.75) - 75 sqrt(100² - 75²).
+/// The design is the reporter's `YooPai_FilBox_4L_Cradle` up to that join.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    let joined = volume(&s, "Body1");
+    s.execute("timeline.roll_to", &json!({"feature": "Extrude3"})).unwrap();
+    let cradle = volume(&s, "Body1");
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let want = cradle + 50.0 * segment;
+    assert!((joined - want).abs() < 1e-6, "{joined} against {want} (cradle {cradle})");
+}
