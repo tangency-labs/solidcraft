@@ -619,6 +619,7 @@ pub fn says_newer(text: &str) -> bool {
 
 /// The checks of a design's JSON that need nothing outside the part of it they are given.
 pub(crate) fn check_raw(v: &Value, version: u32) -> Result<Vec<(usize, usize)>> {
+    validate_top_level_counts(v)?;
     check_design_numbers(v)?;
     crate::config::validate_rules_json(v)?;
     crate::config::validate_styles_json(v)?;
@@ -630,6 +631,21 @@ pub(crate) fn check_raw(v: &Value, version: u32) -> Result<Vec<(usize, usize)>> 
     validate_sketch_sizes(v)?;
     crate::format_offsets::validate_raw(v)?;
     validate_wires(v, version)
+}
+
+/// Bound top-level record lists before format upgrades run, so crafted older designs with
+/// oversized feature, parameter, component, occurrence or folder lists fail in O(1).
+fn validate_top_level_counts(value: &Value) -> Result<()> {
+    let too_many = |key: &str, max: usize| value.get(key).and_then(Value::as_array).is_some_and(|list| list.len() > max);
+    if too_many("features", crate::document::MAX_FEATURES)
+        || too_many("params", crate::document::MAX_PARAMS)
+        || too_many("components", crate::document::MAX_FEATURES)
+        || too_many("occurrences", crate::assembly::MAX_OCCURRENCES)
+        || too_many("timeline_groups", crate::document::MAX_FEATURES)
+    {
+        return Err(DocError::Invalid("document too large".into()));
+    }
+    Ok(())
 }
 
 /// [`check_raw`], the upgrade and the typed record alone: what a piece of a design must pass by
@@ -847,12 +863,37 @@ pub(crate) fn decode(
     // These lists used to allocate independently. Keep their existing identities, but never
     // let a later deletion make them available again after loading an older design.
     d.next_id = d.next_item_id()?;
+    mint_plate_keys(&mut d)?;
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, &unit_words)?;
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
     d.format = format_string(FORMAT);
     d.format_pending = pending_names();
     Ok(d)
+}
+
+/// Gives every Tab and Slot plate pick without a key one, as `next_id` is made safe above: a
+/// hand-edited or generated file may leave keys out or `next_plate_key` stale. Runs on every load,
+/// not as a format step. A keyless pick takes the next key in list order, tab plates first, and
+/// `next_plate_key` ends one past the largest key, so no key is handed out twice. Duplicate keys
+/// are left for the rebuild to report.
+fn mint_plate_keys(d: &mut Document) -> Result<()> {
+    let exhausted = || DocError::Invalid("damaged design: the plate key space of a tab and slot is exhausted".into());
+    for feature in &mut d.features {
+        let crate::FeatureKind::TabSlot { tab_plates, slot_plates, next_plate_key, .. } = &mut feature.kind else { continue };
+        let largest = tab_plates.iter().chain(slot_plates.iter()).filter_map(|p| p.key).max();
+        let mut next = match largest {
+            Some(k) => k.checked_add(1).ok_or_else(exhausted)?,
+            None => 1,
+        }
+        .max(*next_plate_key);
+        for pick in tab_plates.iter_mut().chain(slot_plates.iter_mut()).filter(|p| p.key.is_none()) {
+            pick.key = Some(next);
+            next = next.checked_add(1).ok_or_else(exhausted)?;
+        }
+        *next_plate_key = next;
+    }
+    Ok(())
 }
 
 /// Take a plain JSON design's drawings out of its JSON and read each, before the design's own
@@ -2001,7 +2042,7 @@ mod tests {
         let a = sketch.add_point(solidcore_record::Vec2::ZERO, None).unwrap();
         let b = sketch.add_point(solidcore_record::Vec2::new(30.0, 0.0), None).unwrap();
         let line = sketch.add_line_pts(a, b, None).unwrap();
-        let dimension = doc.new_model_param("qqlb * 3", "mm");
+        let dimension = doc.new_model_param("qqlb * 3", "mm").unwrap();
         sketch.add_constraint(solidcraft_sketch::ConstraintKind::Length { l: line, value: 30.0 }, Some(dimension.clone())).unwrap();
         doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
         doc.rename_param(&dimension, "qqml").unwrap();
@@ -2144,6 +2185,8 @@ mod tests {
             corner_relief: size.map(Into::into),
             height_from: None,
             bend_relief_shape: None,
+            corners: Vec::new(),
+            offset: None,
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.
@@ -2157,7 +2200,7 @@ mod tests {
         let opened = read(&file.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         let mut kept = plain.features.clone();
-        kept.iter_mut().for_each(|f| f.kernel_piece_order = true);
+        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order) = (true, true));
         assert_eq!(opened.features, kept);
         // One that chooses its relief says so in the file, which is stamped 24 and keeps it.
         let mut own = Document::new("A");
@@ -2354,7 +2397,9 @@ mod tests {
                         symmetric_offset: false,
                         through_all: false,
                         second_follows_first: false,
+                        through_all_to_corner: false,
                         taper: Some("0 deg".into()),
+                        taper2: None,
                         corner: Default::default(),
                         to: Some(crate::FacePick(solidcore_record::Vec3::new(0.0, 0.0, 10.0))),
                         to_offset: Some("offset + 1 mm".into()),
@@ -2366,6 +2411,9 @@ mod tests {
                         from_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
+                        to_ref: None,
+                        from_ref: None,
+                        extend_to_face: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -2711,12 +2759,82 @@ mod tests {
     }
 
     #[test]
+    fn configuration_joint_suppression_roundtrips() {
+        use crate::config::{Column, ConfigRow};
+        use crate::joints::{Joint, JointExprs, JointKind, JointOrigin, Snap};
+        let mut d = Document::new("configured joint");
+        let joint_id = d.allocate_id().unwrap();
+        let origin = Snap::Frame { origin: solidcore_record::Vec3::ZERO, z: solidcore_record::Vec3::Z, x: None };
+        d.assembly.joints.push(Joint {
+            id: joint_id,
+            name: "Angle1".into(),
+            kind: JointKind::Rigid,
+            a: JointOrigin::new(0, origin.clone()),
+            b: JointOrigin::new(1, origin),
+            values: Vec::new(),
+            limits: Vec::new(),
+            flip: false,
+            offset: 0.0,
+            offset_xy: [0.0; 2],
+            angle: 0.0,
+            suppressed: false,
+            exprs: JointExprs::default(),
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            constraint: None,
+            dynamics: Vec::new(),
+        });
+        d.configs.columns = vec![Column::SuppressJoint(joint_id)];
+        d.configs.rows = vec![
+            ConfigRow { id: d.allocate_id().unwrap(), name: "Fixed".into(), cells: vec!["false".into()] },
+            ConfigRow { id: d.allocate_id().unwrap(), name: "Free".into(), cells: vec!["true".into()] },
+        ];
+        d.apply_configuration("Free").unwrap();
+        let opened = read(&d.to_json()).unwrap();
+        assert_eq!(opened, d);
+        assert!(opened.joint(joint_id).unwrap().suppressed);
+        assert!(opened.configuration_matches());
+    }
+
+    #[test]
+    fn configuration_folder_suppression_roundtrips() {
+        use crate::config::{Column, ConfigRow};
+        let mut d = Document::new("folder suppression");
+        let feature = d
+            .add_feature(
+                crate::FeatureKind::Box {
+                    corner: ["0".into(), "0".into(), "0".into()],
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: crate::Operation::NewBody,
+                    centred: false,
+                },
+                Some("Box1"),
+            )
+            .unwrap();
+        let group = d.allocate_id().unwrap();
+        d.timeline_groups.push(crate::TimelineGroup { id: group, name: "Details".into(), parent: None, features: vec![feature], joints: Vec::new() });
+        d.configs.columns = vec![Column::SuppressFolder(group)];
+        d.configs.rows = vec![
+            ConfigRow { id: d.allocate_id().unwrap(), name: "On".into(), cells: vec!["false".into()] },
+            ConfigRow { id: d.allocate_id().unwrap(), name: "Off".into(), cells: vec!["true".into()] },
+        ];
+        d.apply_configuration("Off").unwrap();
+        let opened = read(&d.to_json()).unwrap();
+        assert_eq!(opened, d);
+        assert!(opened.feature(feature).unwrap().suppressed);
+        assert!(opened.configuration_matches());
+    }
+
+    #[test]
     fn version_seven_origin_sketch_keeps_geometry_dimension_ids_and_expressions() {
         use solidcore_record::Vec2;
         use solidcraft_sketch::{ConstraintKind, Sketch};
         let mut d = Document::new("legacy origin dimensions");
         d.set_param("reach", "25 mm", Some("mm"), None).unwrap();
-        let dim = d.new_model_param("reach", "mm");
+        let dim = d.new_model_param("reach", "mm").unwrap();
         let mut sketch = Sketch::new();
         let end = sketch.add_point(Vec2::new(25.0, 0.0), Some("tip")).unwrap();
         let line = sketch.add_line_pts(0, end, Some("edge")).unwrap();
@@ -2746,9 +2864,9 @@ mod tests {
         use solidcore_record::Vec2;
         use solidcraft_sketch::{ConstraintKind, Sketch};
         let mut d = Document::new("persistent typed dimensions");
-        let heading = d.new_model_param("45 deg", "deg");
-        let sweep = d.new_model_param("180 deg", "deg");
-        let overall = d.new_model_param("10 mm", "mm");
+        let heading = d.new_model_param("45 deg", "deg").unwrap();
+        let sweep = d.new_model_param("180 deg", "deg").unwrap();
+        let overall = d.new_model_param("10 mm", "mm").unwrap();
         let mut sketch = Sketch::new();
         let end = sketch.add_point(Vec2::new(2.0, 2.0), None).unwrap();
         let line = sketch.add_line_pts(0, end, None).unwrap();
@@ -3677,5 +3795,28 @@ mod tests {
         assert_eq!(serde_json::to_value(&k).unwrap(), new);
         let parallel: SweepOrientation = serde_json::from_value(serde_json::json!("parallel")).unwrap();
         assert_eq!(parallel, SweepOrientation::Parallel);
+    }
+
+    #[test]
+    fn pre_upgrade_bounds_reject_oversized_legacy_designs_and_u64_max_occurrence_id() {
+        let too_many_components: Vec<Value> = (1..=crate::document::MAX_FEATURES + 1).map(|i| serde_json::json!({"id": i, "name": "C"})).collect();
+        let v = serde_json::json!({
+            "format": "solidcraft/56",
+            "name": "oversized",
+            "params": [],
+            "components": too_many_components,
+            "features": [],
+        });
+        assert!(check_raw(&v, 56).unwrap_err().to_string().contains("document too large"));
+
+        let u64_max_legacy = serde_json::json!({
+            "format": "solidcraft/56",
+            "name": "exhausted",
+            "params": [],
+            "components": [{"id": 1, "name": "A", "parent": 0}, {"id": 2, "name": "B", "parent": 0}],
+            "occurrences": [{"id": u64::MAX, "component": 1, "parent": 0, "name": "A:1"}],
+            "features": [],
+        });
+        assert!(read(&u64_max_legacy.to_string()).is_err());
     }
 }
