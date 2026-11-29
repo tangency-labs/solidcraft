@@ -6276,7 +6276,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
         FeatureKind::FrameTrim { to, .. } => {
             let planes = to.iter().filter_map(|t| match t {
                 crate::frame::TrimTarget::Plane { plane } => Some(plane),
-                crate::frame::TrimTarget::Member { .. } => None,
+                crate::frame::TrimTarget::Member { .. } | crate::frame::TrimTarget::Point { .. } | crate::frame::TrimTarget::Line { .. } => None,
             });
             for plane in planes {
                 let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) else { continue };
@@ -6373,6 +6373,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
     // ponytail: read as everything, so any placement change rebuilds it; collect the bodies and
     // sketches its pairs name if that shows in a large assembly.
     if matches!(&f.kind, FeatureKind::FrameMember { pairs, .. } if !pairs.is_empty()) {
+        reads.all = true;
+    }
+    // A trim's points and lines are found the same way, so they are read the same way.
+    if let FeatureKind::FrameTrim { to, .. } = &f.kind
+        && to.iter().any(|t| matches!(t, crate::frame::TrimTarget::Point { .. } | crate::frame::TrimTarget::Line { .. }))
+    {
         reads.all = true;
     }
     reads.paths.extend(datums);

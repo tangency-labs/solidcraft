@@ -5188,7 +5188,9 @@ mod member {
     use crate::eval::Frame;
     use crate::geom::vector3d::{Point3, Vec3};
     use crate::math::Vec2;
-    use crate::prism::member::{axis, butt, extent, to_plane, End, Member, Refusal, Side};
+    use crate::prism::member::{
+        axis, butt, extent, to_line, to_plane, to_point, End, Member, Refusal, Side,
+    };
 
     fn frame(o: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Frame {
         Frame {
@@ -5381,6 +5383,67 @@ mod member {
             0.0
         )
         .is_none());
+    }
+
+    /// A bar from 0 to 100 along x. A point at (150, 30, 7): its end moves to the plane square to
+    /// it there, x = 150 (148 with a gap of 2). A line through (150, −50) and (250, 50) in z = 0:
+    /// the plane through it nearest square to the bar has normal x less its part along the line,
+    /// (1, −1, 0) / √2, so the cut crosses the bar's middle line at x = 200. A line along the bar
+    /// gives no end; one with no direction is refused.
+    #[test]
+    fn a_trim_to_a_point_or_a_line_cuts_square_or_through_the_line() {
+        let m = bar_along_x(0.0, 100.0, 10.0);
+        let a = axis(&m, &[None, None]).unwrap();
+        let (which, cut) =
+            to_point(&m, &a, End::Nearer, Point3::new(150.0, 30.0, 7.0), 2.0).unwrap();
+        assert_eq!(which, 1);
+        assert!(
+            near(cut.origin.x, 148.0) && near(cut.normal.dot(Vec3::new(1.0, 0.0, 0.0)), 1.0),
+            "{cut:?}"
+        );
+        let along = Vec3::new(1.0, 1.0, 0.0);
+        let (which, cut) = to_line(
+            &m,
+            &a,
+            End::Nearer,
+            Point3::new(150.0, -50.0, 0.0),
+            along,
+            0.0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(which, 1);
+        let n = Vec3::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0);
+        assert!(near(cut.normal.dot(n), 1.0), "{cut:?}");
+        // On the cut plane, where it crosses the middle line: (200, 0, 0).
+        assert!(
+            near((Point3::new(200.0, 0.0, 0.0) - cut.origin).dot(n), 0.0),
+            "{cut:?}"
+        );
+        assert_eq!(
+            to_line(
+                &m,
+                &a,
+                End::Nearer,
+                Point3::new(0.0, 30.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                0.0
+            )
+            .unwrap_err(),
+            Refusal::RunsAlong
+        );
+        assert_eq!(
+            to_line(
+                &m,
+                &a,
+                End::Nearer,
+                Point3::new(0.0, 30.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0
+            )
+            .unwrap_err(),
+            Refusal::Degenerate
+        );
     }
 
     /// A 45 × 45 post along +y at x = 0 (its section's x is world −x, y up) and a rail along +x
