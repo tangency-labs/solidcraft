@@ -1027,7 +1027,7 @@ fn beads_together(
         // a toe at the wall's own foot lies on the wall's plane to rounding only
         let slack = 1e-9 * (1.0 + legs[0].max(legs[1]));
         let params = span_parameters(k, &blend, &spans)?;
-        blend.toes_on_faces_except(k, target, legs, &params, &|p: Point3| {
+        blend.toes_on_faces_except(k, target, legs, &params, ends, &|p: Point3| {
             cuts.iter().any(|c| c.holds(p, slack))
         })?;
         // an arc only on supports where its bound is proved: refused here, before any

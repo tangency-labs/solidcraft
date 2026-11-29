@@ -1681,11 +1681,12 @@ impl FootBlend {
         })
     }
 
-    /// Checks that each toe lies on its face of `target` at the legs `legs`: at
-    /// [`FootBlend::check_stations`] of `within` (sampled), each foot's parameters
+    /// Checks that each toe lies on its face of `target` at the legs `legs`, with square ends:
+    /// at [`FootBlend::check_stations`] of `within` (sampled), each foot's parameters
     /// classified on its face (trims included; `weld_bead`'s `face_holds`, on a copy of the
     /// part where the classification would make a trim curve in it). Stations not made are
-    /// skipped (the build refuses them). `target` is left as it came in.
+    /// skipped (the build refuses them). `target` is left as it came in. Shaped ends:
+    /// [`Self::toes_on_faces_except`].
     ///
     /// # Errors
     ///
@@ -1704,30 +1705,47 @@ impl FootBlend {
         legs: [f64; 2],
         within: &[[f64; 2]],
     ) -> Result<()> {
-        self.toes_on_faces_except(k, target, legs, within, &|_| false)
+        self.toes_on_faces_except(k, target, legs, within, [BeadEnd::Square; 2], &|_| false)
     }
 
-    /// [`Self::toes_on_faces`], a toe for which `excused` holds counting as on its face: a
-    /// bead's toe inside the block a neighbour's wall cuts from it afterwards at an inside
-    /// corner, so just what the cut removes. The hook weakens the toe check, so it stays in
-    /// the crate.
+    /// [`Self::toes_on_faces`] for a weld whose spans end as `ends` says, a toe for which
+    /// `excused` holds counting as on its face: a bead's toe inside the block a neighbour's
+    /// wall cuts from it afterwards at an inside corner, so just what the cut removes. The
+    /// hook weakens the toe check, so it stays in the crate.
+    ///
+    /// In a shaped end's zone each station's toes are those of the zone's own legs there
+    /// ([`FootBlend::toe_laws`]: the zones a flat bead of these legs takes, the shortest any
+    /// sagitta gives, so no station's leg is below the bead's own and the check does not
+    /// depend on the sagitta, which is read after the legs). A zone's station where a leg has
+    /// fallen below the smallest the body builds ([`is_radius_supported`]) is passed over:
+    /// its toe lies that close to the root, on the joint edge both faces share. A size named
+    /// for a toe off its face is searched the same way: each leg tried on that side takes
+    /// the zones of the legs it gives, so a retry at it passes this check.
     ///
     /// # Errors
     ///
-    /// Those of [`Self::toes_on_faces`].
+    /// Those of [`Self::toes_on_faces`], the size named searched under the ends' leg laws.
     pub(crate) fn toes_on_faces_except(
         &self,
         k: &Kernel,
         target: &mut Brep,
         legs: [f64; 2],
         within: &[[f64; 2]],
+        ends: [BeadEnd; 2],
         excused: &dyn Fn(Point3) -> bool,
     ) -> Result<()> {
         check_legs(legs)?;
-        // shortcut: a tapered or rounded end is checked at the span's full legs, so one whose
-        // smaller legs would fit near a face's end is refused; check the end's own legs when
-        // such a refusal comes up
         let ts = self.check_stations(within)?;
+        let laws = self.toe_laws(k, legs, within, ends)?;
+        // in a zone, a leg below the body's resolution: its toe is at the root
+        let resolution = target.tolerance();
+        let passed = |law: &LegLaw, t: f64| {
+            law.ramp.is_some()
+                && law
+                    .at(t)
+                    .iter()
+                    .any(|&z| !is_radius_supported(z, resolution))
+        };
         // each support's domain and periods: a foot past a periodic support's seam is moved
         // into the domain by whole periods before it is classified
         let mut frames = Vec::new();
@@ -1746,7 +1764,11 @@ impl FootBlend {
         let mut off: Option<(usize, Point3)> = None;
         let mut near: Option<FootStation> = None;
         'stations: for &t in &ts {
-            let Ok(s) = self.try_station(k, t, legs, near.as_ref())? else {
+            let law = law_at(&laws, legs, t);
+            if passed(&law, t) {
+                continue;
+            }
+            let Ok(s) = self.try_station(k, t, law.at(t), near.as_ref())? else {
                 continue;
             };
             for (i, side) in self.sides.iter().enumerate() {
@@ -1766,15 +1788,28 @@ impl FootBlend {
         };
         let face = self.sides.get(i).and_then(|s| s.face);
         let z = legs.get(i).copied().unwrap_or(0.0);
-        // the largest leg on that side whose toes stay on the face, halved down from the leg
+        // the largest leg on that side whose toes stay on the face, halved down from the leg,
+        // each leg tried under the zones of the legs it gives
         let holds = |target: &mut Brep, leg: f64| -> Result<bool> {
             let Some(face) = face else {
                 return Ok(true);
             };
+            let mut tried = legs;
+            if let Some(own) = tried.get_mut(i) {
+                *own = leg;
+            }
+            let laws = self.toe_laws(k, tried, within, ends)?;
             let mut near: Option<FootStation> = None;
             for &t in &ts {
+                let law = law_at(&laws, tried, t);
+                if passed(&law, t) {
+                    continue;
+                }
+                let Some(at) = law.leg(i, t) else {
+                    continue;
+                };
                 let (root, tangent) = self.root_at(k, t)?;
-                let Ok((p, uv, r)) = self.foot(k, i, root, tangent, leg, near.as_ref())? else {
+                let Ok((p, uv, r)) = self.foot(k, i, root, tangent, at, near.as_ref())? else {
                     return Ok(false);
                 };
                 if !excused(p) && !on_face(target, i, face, uv)? {
@@ -1836,6 +1871,60 @@ impl FootBlend {
         })
         .with_fit(Fit::new(lo, FitMeasure::Leg, edge))
         .into_error())
+    }
+
+    /// The shaped ends' zones a weld's toes are checked under ([`Self::toes_on_faces_except`]):
+    /// the segments with a leg law of each span of `within` (none: the whole interval), as
+    /// [`FootBlend::add_span_capped`] cuts them for the ends `ends`, with no shaped end where
+    /// two spans meet across a closed joint's seam ([`FootBlend::meets_across_seam`]) and none
+    /// on a ring. Each zone is the one a flat bead of the legs `legs` takes: a zone's length is
+    /// the whole section's height or reach at the span's end, the most of the section's
+    /// points, which a concave arc (between the chord and the root) leaves at the feet and a
+    /// convex one raises, so the flat zone is the shortest of any sagitta, and its share at
+    /// each station the largest. A span whose zones are not made (too short for them, or a
+    /// station refused) is checked at its whole legs: the build refuses it.
+    ///
+    /// # Errors
+    ///
+    /// The defects of the lengths and the end sections.
+    fn toe_laws(
+        &self,
+        k: &Kernel,
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+        ends: [BeadEnd; 2],
+    ) -> Result<Vec<(f64, f64, Option<FootRamp>)>> {
+        if ends == [BeadEnd::Square; 2] {
+            return Ok(Vec::new());
+        }
+        let whole = [[self.interval.min(), self.interval.max()]];
+        let spans: &[[f64; 2]] = if within.is_empty() { &whole } else { within };
+        let across = self.meets_across_seam(spans);
+        let mut laws = Vec::new();
+        for (j, &span) in spans.iter().enumerate() {
+            if self.cuts(span).1 {
+                continue;
+            }
+            let [start, end] = ends;
+            let shapes = [
+                if across && j == 0 {
+                    BeadEnd::Square
+                } else {
+                    start
+                },
+                if across && j + 1 == spans.len() {
+                    BeadEnd::Square
+                } else {
+                    end
+                },
+            ];
+            match self.span_segments(k, legs, 0.0, span, shapes) {
+                Ok(segments) => laws.extend(segments.into_iter().filter(|s| s.2.is_some())),
+                Err(e) if !e.is_defect() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(laws)
     }
 
     /// Refuses a convex arc where another face of `target` stands over the bead beyond a toe
@@ -2011,6 +2100,16 @@ fn wrapped(domain: &Extent2d, periods: [Option<f64>; 2], uv: Point2) -> Point2 {
     };
     let [pu, pv] = periods;
     Point2::new(wrap(uv.x, lo.x, pu), wrap(uv.y, lo.y, pv))
+}
+
+/// The weld's legs `legs` at the leader's parameter `t` under the zones `laws`
+/// ([`FootBlend::toe_laws`]): the zone's law where `t` is in one, else the legs themselves.
+fn law_at(laws: &[(f64, f64, Option<FootRamp>)], legs: [f64; 2], t: f64) -> LegLaw {
+    let ramp = laws
+        .iter()
+        .find(|&&(a, b, _)| a.min(b) <= t && t <= a.max(b))
+        .and_then(|&(_, _, ramp)| ramp);
+    LegLaw { legs, ramp }
 }
 
 /// Legs finite and positive.

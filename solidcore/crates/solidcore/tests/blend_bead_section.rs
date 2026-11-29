@@ -2997,6 +2997,84 @@ fn a_toe_in_a_notch_of_its_face_is_refused_with_the_leg_that_fits() {
     assert!(smb(&k, &b) == before, "the part changed");
 }
 
+/// A tapered end's toes are checked under its leg law (#18495's review, finding 3): at each
+/// station of the end's zone with the zone's own legs, not the span's full legs. The square
+/// corner's +x arm is cut back over the last 20 mm of the edge (z from 80), and a bead of legs
+/// 35 runs the whole edge, flat. Its taper is as long as the bead is high, h = 35 / sqrt(2) =
+/// 24.75 mm, so at z 80 its legs have fallen to 35 (100 - 80) / h = 28.3 mm and less beyond.
+///
+/// - The arm cut back to 30 mm: with square ends a toe lies in the cut, refused
+///   `LegPastFace` naming 30 mm (the toes at full legs, as before); with both ends tapered
+///   every toe in the cut is below 28.3 mm, so the bead builds.
+/// - The arm cut back to 20 mm: the tapered bead is still refused `LegPastFace`, naming the
+///   face, and the leg named is searched under the leg law, each leg tried with its own zone
+///   (the zone of legs [L, 35] is 1225 / sqrt(L^2 + 1225) long, so L (100 - z) / that is the
+///   toe at z): above 25 mm, where square ends would name 20 mm. A retry at it along that
+///   face builds.
+///
+/// The part is unchanged.
+#[test]
+fn a_tapered_end_s_toes_are_checked_under_its_leg_law() {
+    use solidcore::blend::fillet_executive::NoRoomReason;
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::error::{ErrorKind, FitMeasure};
+    use solidcore::primitive::api_primitives::create_box;
+    let tapers = [BeadEnd::Taper, BeadEnd::Taper];
+    let size = ChamferSize::Distances([35.0, 35.0]);
+    let refused_past_face = |err: &SolidError| {
+        assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
+        assert!(
+            matches!(
+                err.blend_failure(),
+                Some(BlendFailure::NoRoom(NoRoomReason::LegPastFace))
+            ),
+            "{err:?}"
+        );
+        let fit = err.fit().unwrap();
+        assert_eq!(fit.measure, FitMeasure::Leg, "{err:?}");
+        let face = err
+            .site()
+            .and_then(|s| s.face)
+            .map(solidcore::error::TargetFace::id);
+        (fit.size, face.unwrap())
+    };
+    // the arm cut back to 30 mm: square ends refused, tapered ends built
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let cut = create_box(&mut k, Point3::new(30.0, -12.0, 80.0), 15.0, 13.0, 25.0).unwrap();
+    let mut b = boolean_difference(&mut k, b, cut).unwrap();
+    let edge = pick(&k, &b, at);
+    let before = smb(&k, &b);
+    let err = weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &[], SQUARE)
+        .err()
+        .unwrap();
+    let (fit, _) = refused_past_face(&err);
+    assert!(fit > 29.9 && fit <= 30.0 + 1e-3, "{err:?}");
+    if let Err(e) = weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &[], tapers) {
+        panic!("the tapered bead, its toes in the cut below 28.3 mm: {e:?}");
+    }
+    assert!(smb(&k, &b) == before, "the part changed");
+    // the arm cut back to 20 mm: tapered ends refused, the leg named under the leg law
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let cut = create_box(&mut k, Point3::new(20.0, -12.0, 80.0), 25.0, 13.0, 25.0).unwrap();
+    let mut b = boolean_difference(&mut k, b, cut).unwrap();
+    let edge = pick(&k, &b, at);
+    let before = smb(&k, &b);
+    let err = weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &[], tapers)
+        .err()
+        .unwrap();
+    let (fit, face) = refused_past_face(&err);
+    println!("a tapered bead of legs 35 by a cut at 20 mm: {fit} fits along {face:?}");
+    assert!(fit > 25.0 && fit < 35.0, "{err:?}");
+    let along = [Some(face)];
+    let fits = ChamferSize::Distances([fit, 35.0]);
+    if let Err(e) = weld_bead_body(&mut k, &mut b, &[edge], &[fits], 0.0, &along, &[], tapers) {
+        panic!("refused at the leg named, {fit}: {e:?}");
+    }
+    assert!(smb(&k, &b) == before, "the part changed");
+}
+
 // ---- the feet proved over a segment (the certificate, step 1) ----
 
 /// Between planes at 60, 90 and 120 degrees (equal and unequal legs) and round the tube
