@@ -387,6 +387,18 @@ mod tests {
     use solidcraft_ui_text::*;
     use std::collections::BTreeMap;
 
+    /// A release build embeds no JSON for most languages. A command still takes its own entry
+    /// there, not another message with the same English text: "Chain" the dimension command is
+    /// "Maßkette" in German, while the plain label "Chain" is "Kette".
+    #[test]
+    fn a_command_takes_its_own_entry_when_the_catalog_has_no_json() {
+        static GERMAN_AS_RELEASED: Catalog = Catalog::numbered("de", "Deutsch", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/de.tbl.z")));
+        install();
+        let released = Locale::new(&GERMAN_AS_RELEASED).command("drawing.dimension.chain", "Chain");
+        assert_eq!(released, Locale::for_language("de").command("drawing.dimension.chain", "Chain"));
+        assert_ne!(released, Locale::new(&GERMAN_AS_RELEASED).label("Chain"), "the label differs, or this test proves nothing");
+    }
+
     /// The system's locale tags pick a catalog: exact tag, then base language, then English (#10138).
     #[test]
     fn panel_direction_follows_effective_catalog_including_missing_message_fallback() {

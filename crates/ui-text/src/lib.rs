@@ -396,7 +396,7 @@ impl Locale {
         let english = english().messages();
         for key in [format!("cmd.{id}"), format!("cmd.{}", id.replace('.', "_"))] {
             if english.get(&key).is_some_and(|text| text == label) {
-                if let Some(text) = self.0.shown().get(&key) {
+                if let Some(text) = self.own(&key) {
                     return text;
                 }
                 break;
