@@ -10,7 +10,7 @@ kit itself. The rest of RFC 0015 stays: data binding with `set-data`, `repeat` a
 A plugin panel should look and behave exactly like a built-in one. Today the widget kinds are a
 second, hand-written list (`craft_plugin::ui::Widget`) with its own mapping onto kit calls in
 `crates/ui-egui/src/panel_runtime/plugin.rs`. Each new plugin need grows that list, or a JSON
-Schema annotation such as `x-solidcraft-choice` (#23421), one widget at a time. Each is a contract
+Schema annotation (`x-solidcraft-choice`, #23421, since reverted), one widget at a time. Each is a contract
 we keep forever, and each drifts a little from the kit control it imitates.
 
 So the kit becomes the vocabulary. A plugin names the kit control it wants and gives its props.
@@ -308,8 +308,9 @@ for it. Some controls are new kit-backed entries; the table names the kit functi
 **Plugin dialogs (the JSON Schema forms of entries)** stay as they are for authors: an entry's
 `input_schema` still makes its dialog. Underneath, the host builds the dialog as a control tree from
 the schema (a `number` property is a `number`, a string `oneOf` a `choice`, and so on), so dialogs
-and panels share one vocabulary and one renderer. `x-solidcraft-choice` (#23421) becomes the mapping
-"this property is drawn by the `icon_choices` control" and is kept for the plugins that use it. New
+and panels share one vocabulary and one renderer. A row of icon buttons for a choice is a
+presentation of the kit's own choice control, not a schema annotation (`x-solidcraft-choice`,
+#23421, was reverted before it shipped). New
 presentations are chosen by naming a control, never by a new `x-solidcraft-*` annotation. Later an
 entry may ship an optional `dialog` layout (a control tree bound to its schema's properties) for a
 dialog that wants sections or another order.

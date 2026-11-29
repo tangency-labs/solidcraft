@@ -1498,6 +1498,20 @@ pub fn check_regions<'a>(
 /// twice (`same` keys for two of its segments) into loops that pass every point once. Each split
 /// leaves two shorter loops, so the work is bounded by the segment count.
 pub fn simple_loops<K: Clone>(segs: Vec<(K, Seg2)>, same: impl Fn(&K, &K) -> bool) -> Vec<Loop2> {
+    simple_loops_with_data(
+        segs.into_iter().map(|(key, seg)| (key, seg, ())).collect(),
+        same,
+    )
+    .into_iter()
+    .map(|(lp, _)| lp)
+    .collect()
+}
+
+/// The same construction, carrying data through each segment subsequence.
+pub fn simple_loops_with_data<K: Clone, T: Clone>(
+    segs: Vec<(K, Seg2, T)>,
+    same: impl Fn(&K, &K) -> bool,
+) -> Vec<(Loop2, Vec<T>)> {
     let mut todo = vec![segs];
     let mut out = Vec::new();
     while let Some(segs) = todo.pop() {
@@ -1508,23 +1522,21 @@ pub fn simple_loops<K: Clone>(segs: Vec<(K, Seg2)>, same: impl Fn(&K, &K) -> boo
                 .find(|(_, b)| same(&a.0, &b.0))
                 .map(|(j, _)| (i, j))
         });
-        match repeat {
-            Some((i, j)) => {
-                // segments i..j close a loop of their own; the rest, from j round to i, another
-                let inner: Vec<(K, Seg2)> = segs.get(i..j).map(<[_]>::to_vec).unwrap_or_default();
-                let rest: Vec<(K, Seg2)> = segs
-                    .get(j..)
-                    .into_iter()
-                    .flatten()
-                    .chain(segs.get(..i).into_iter().flatten())
-                    .cloned()
-                    .collect();
-                todo.push(inner);
-                todo.push(rest);
-            }
-            None => out.push(Loop2 {
-                segs: segs.into_iter().map(|(_, s)| s).collect(),
-            }),
+        if let Some((i, j)) = repeat {
+            // segments i..j close a loop of their own; the rest, from j round to i, another
+            let inner: Vec<(K, Seg2, T)> = segs.get(i..j).map(<[_]>::to_vec).unwrap_or_default();
+            let rest: Vec<(K, Seg2, T)> = segs
+                .get(j..)
+                .into_iter()
+                .flatten()
+                .chain(segs.get(..i).into_iter().flatten())
+                .cloned()
+                .collect();
+            todo.push(inner);
+            todo.push(rest);
+        } else {
+            let (segs, data) = segs.into_iter().map(|(_, s, data)| (s, data)).unzip();
+            out.push((Loop2 { segs }, data));
         }
     }
     out

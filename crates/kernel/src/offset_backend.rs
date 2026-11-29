@@ -33,6 +33,10 @@ fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
 /// thickness, where it has one.
 fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
     match e {
+        // Offset Face has no wall: what it moves in is the picked face.
+        SmError::NoRoom if op == "offset faces" => {
+            KernelError::Invalid(format!("{op}: the face moves in too far: it leaves no room inside the body"))
+        }
         SmError::NoRoom => KernelError::Invalid(format!("{op}: the wall is too thick: it leaves no room inside the body")),
         // The walls just meet: thinner they stay apart, thicker they cross and merge.
         SmError::WallsTouch => {
