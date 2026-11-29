@@ -22,18 +22,19 @@ pub struct FormatSlot {
     pub input_schema: Value,
     /// Export only: the export would read the design's plugin data (not passed yet).
     pub needs_plugin_data: bool,
+    pub output: ExportOutput,
     /// The installed package's folder.
     pub folder: String,
 }
 /// An import slot.
 pub type Importer = FormatSlot;
 
-/// Reads only `plugin.json` from a package folder, through the caller's file scope.
+/// Reads `plugin.json` and its layout files from a package folder, through the caller's file scope.
 pub(super) fn read_manifest(folder: &str) -> Result<Manifest> {
     let dir = Path::new(folder);
     let id = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let bytes = solidcraft_io::vfs::read(&dir.join("plugin.json").to_string_lossy(), MAX_MANIFEST_BYTES).map_err(|e| error(e.to_string()))?;
-    parse_manifest(&bytes, id)
+    parse_package_manifest(&bytes, id, dir)
 }
 
 /// The installed plugins' folders, by id: the plugins folder, plus packages inspected this session.
@@ -75,6 +76,7 @@ pub fn format_slots(session: &Session, kind: EntryKind) -> Vec<FormatSlot> {
                 extensions: entry.extensions.clone(),
                 input_schema: entry.input_schema.clone(),
                 needs_plugin_data: entry.needs_plugin_data,
+                output: entry.output,
                 folder: folder.clone(),
             });
         }
@@ -183,7 +185,7 @@ pub fn open_filters(session: &Session) -> Vec<(String, Vec<String>)> {
 pub fn describe(session: &Session) -> Vec<ImporterInfo> {
     importers(session)
         .into_iter()
-        .map(|i| ImporterInfo { id: i.id, name: i.name, label: i.label, extensions: i.extensions, input_schema: i.input_schema })
+        .map(|i| ImporterInfo { id: i.id, name: i.name, label: i.label, extensions: i.extensions, input_schema: i.input_schema, output: None })
         .collect()
 }
 
@@ -266,6 +268,26 @@ fn run_importer<R>(
         let user_storage = package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@"));
         let mut scratch = Session::default();
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
+        let prompt = session.plugin_state.user.import_prompt.take();
+        if runtime.permissions.input_folder
+            && !input_folder
+            && Path::new(path).parent().is_some_and(|folder| solidcraft_io::vfs::check(&folder.to_string_lossy()).is_ok())
+            && let Some(prompt) = prompt
+            && let Some(root) = session.plugin_state.plugins_dir()
+        {
+            let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
+            grants.input_folder = true;
+            grants.package_hash = Some(package.approval.clone());
+            package::validate_grants(&package.manifest, &grants)?;
+            scratch.plugin_state.user.import_prompt = Some(prompt.for_import(
+                package.manifest.name.clone(),
+                Path::new(path).parent().unwrap_or_else(|| Path::new(".")).display().to_string(),
+                root,
+                package.manifest.id.clone(),
+                grants,
+            ));
+        }
+
         scratch.plugin_state.user.user_storage_caller = user_storage.then(|| package.manifest.id.clone());
         scratch.plugin_state.user.defer_user_settings = session.plugin_state.user.defer_user_settings;
         scratch.plugin_state.user.pending_user_settings = session.plugin_state.user.pending_user_settings.clone();

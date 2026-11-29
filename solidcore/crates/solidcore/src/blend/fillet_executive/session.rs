@@ -8463,7 +8463,8 @@ impl SessionObjects<'_> {
     /// The end of `SmFilletNx1Corner::MakeCornerTopology` for a mixed-convexity end
     /// face spanning several faces: the corner's vertex geometry and the two new side
     /// edges' geometry (statuses ignored, as upstream), then the coincidence of the
-    /// kept extended end surface with the end cap's piece of the other side edge.
+    /// kept extended end surface with the end cap's piece of the other side edge (none
+    /// where the cap has no edge along it).
     fn nx1_end_gap_checks(
         &mut self,
         k: &Kernel,
@@ -8546,14 +8547,28 @@ impl SessionObjects<'_> {
         // the whole edge, so an edge running on past the extension gets a G0 corner patch
         // although the cap lies on the extended surface). Where that edge got no curve
         // (its geometry's status is ignored above) the whole edge is tested, as upstream.
+        // (not upstream, solidcore#3330) Where neither of the cap's edges has OtherSideEdge as
+        // its edge, the cap meets that side edge only at the vertex: the cap edge on that side is
+        // `OnExtendEdge` along the picked edge (its rail made to end on the end face's extended
+        // surface by `rail_ends_on_end_face`, or a tangent side), computed on the extended
+        // surface by `calc_edge_on_extended_edge` once the trace has placed its rail end, and
+        // the other is `OnEdge` along the picked edge, which the end face holds. Nothing is left
+        // to test, as at a side edge of the blend's convexity (`finish_nx1_end`). Testing the
+        // whole edge (a tapered block's corner edge, which leaves the end face's plane at the
+        // vertex) dropped the extended surface and the end was refused.
+        let mut along = false;
         for edge in [gaps.edge1, gaps.edge2] {
             if self.pseudo.fillet_edge(edge)?.original_edge() != Some(other_edge) {
                 continue;
             }
+            along = true;
             if let Some(piece) = crate::topology::edge::curve(self.pseudo.brep(), edge)? {
                 curve = piece;
                 interval = piece.natural_interval();
             }
+        }
+        if !along {
+            return Ok(());
         }
         let surface = self.extended_surfaces.get(&face).ok_or_else(|| {
             null_defect(

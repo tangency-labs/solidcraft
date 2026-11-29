@@ -2,6 +2,8 @@ newer_file_feature
 frame_end_cap
   moves: ends[0].plane.axis_dir[0], ends[0].plane.axis_dir[1], ends[0].plane.axis_origin[0], ends[0].plane.axis_origin[1], ends[0].plane.axis_origin[2]
 frame_member_turn
+form
+  moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
 dogbone
   moves: along[0], along[2], edges[0][0], edges[0][1], edges[0][2], faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
@@ -118,7 +120,7 @@ construction_point_planes
 construction_point_along
   moves: def.path.at[0], def.path.at[1], def.path.at[2]
 split_face
-  moves: faces[0][0], faces[0][1], faces[0][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2], tool.point[0], tool.point[1], tool.point[2]
+  moves: direction[0], direction[1], direction[2], faces[0][0], faces[0][1], faces[0][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2], tool.point[0], tool.point[1], tool.point[2]
   face points: [0, 0, 0]
 scale
   moves: origin[0], origin[1], origin[2]

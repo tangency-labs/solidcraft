@@ -1,0 +1,34 @@
+{
+  "en": {
+    "graphics.probe_failed": "Using software rendering because the graphics driver failed a start-up test",
+    "graphics.probe_try_again": "Try again"
+  },
+  "ar": {
+    "graphics.probe_failed": "يُستخدم العرض البرمجي لأن برنامج تشغيل الرسومات أخفق في اختبار بدء التشغيل",
+    "graphics.probe_try_again": "إعادة المحاولة"
+  },
+  "de": {
+    "graphics.probe_failed": "Softwaredarstellung aktiv, weil der Grafiktreiber einen Starttest nicht bestanden hat",
+    "graphics.probe_try_again": "Erneut versuchen"
+  },
+  "he": {
+    "graphics.probe_failed": "נעשה שימוש בעיבוד תוכנה כי מנהל ההתקן הגרפי נכשל בבדיקת הפעלה",
+    "graphics.probe_try_again": "נסו שוב"
+  },
+  "ja": {
+    "graphics.probe_failed": "グラフィックスドライバーが起動時テストに失敗したため、ソフトウェアレンダリングを使用しています",
+    "graphics.probe_try_again": "再試行"
+  },
+  "ko": {
+    "graphics.probe_failed": "그래픽 드라이버가 시작 테스트에 실패하여 소프트웨어 렌더링을 사용합니다",
+    "graphics.probe_try_again": "다시 시도"
+  },
+  "vi": {
+    "graphics.probe_failed": "Đang dùng kết xuất phần mềm vì trình điều khiển đồ họa không vượt qua bài kiểm tra khởi động",
+    "graphics.probe_try_again": "Thử lại"
+  },
+  "zh": {
+    "graphics.probe_failed": "图形驱动程序未通过启动测试，因此正在使用软件渲染",
+    "graphics.probe_try_again": "重试"
+  }
+}

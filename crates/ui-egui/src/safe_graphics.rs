@@ -12,6 +12,10 @@ use crate::SolveApp;
 /// The record's key in `graphics.json`, shared with the desktop host.
 const KEY: &str = "safe_graphics";
 
+/// The desktop host's kept result of its graphics start-up test, beside `graphics.json`
+/// (`gpu_probe` in the app). Try again removes it, so the next start tests again.
+pub const PROBE_RECORD: &str = "gpu-probe.json";
+
 /// Ambient occlusion is drawn: on in the settings and not in safe graphics mode.
 pub(crate) fn ambient_occlusion(app: &SolveApp) -> bool {
     app.preferences.ambient_occlusion && !app.safe_graphics
@@ -41,6 +45,9 @@ pub(crate) fn path_tracer(app: &SolveApp) -> bool {
 /// What the line over the view shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Line {
+    /// The graphics driver failed the start-up test, so this launch draws on the software
+    /// renderer, with Try again.
+    ProbeFailed,
     /// "Started in safe graphics mode" with Try full graphics.
     Started,
     /// Try full graphics was clicked: the next start uses full graphics; Restart now.
@@ -49,6 +56,9 @@ pub(crate) enum Line {
 
 /// The line due this frame, if any.
 pub(crate) fn line(app: &SolveApp) -> Option<Line> {
+    if app.graphics_probe_failed && !app.safe_graphics_dismissed {
+        return Some(Line::ProbeFailed);
+    }
     if !app.safe_graphics || app.safe_graphics_dismissed {
         return None;
     }
@@ -58,6 +68,10 @@ pub(crate) fn line(app: &SolveApp) -> Option<Line> {
 /// The line's text and its one button (none when the host cannot restart).
 pub(crate) fn line_text(app: &SolveApp, line: Line) -> (&'static str, Option<&'static str>) {
     match line {
+        Line::ProbeFailed => (
+            solidcraft_ui_text::tr("graphics.probe_failed"),
+            app.services.graphics_restart.is_some().then(|| solidcraft_ui_text::tr("graphics.probe_try_again")),
+        ),
         Line::Started => (solidcraft_ui_text::tr("graphics.safe_mode_started"), Some(solidcraft_ui_text::tr("graphics.safe_mode_try_full"))),
         Line::FullNext => (
             solidcraft_ui_text::tr("graphics.safe_mode_full_next"),
@@ -69,6 +83,11 @@ pub(crate) fn line_text(app: &SolveApp, line: Line) -> (&'static str, Option<&'s
 /// The line's button was clicked.
 pub(crate) fn act(app: &mut SolveApp, line: Line) {
     match line {
+        Line::ProbeFailed => {
+            if let Err(error) = test_graphics_again(app).and_then(|()| crate::prefs::request_graphics_restart(app)) {
+                app.set_status(error, true);
+            }
+        }
         Line::Started => match try_full_graphics(app) {
             Ok(()) => app.safe_graphics_full_next = true,
             Err(error) => app.set_status(error, true),
@@ -91,6 +110,16 @@ pub fn try_full_graphics(app: &mut SolveApp) -> Result<(), String> {
     })?;
     app.safe_graphics_next = false;
     Ok(())
+}
+
+/// Try again after a failed start-up test: forget its kept result, so the next start tests the
+/// graphics driver again.
+pub fn test_graphics_again(app: &SolveApp) -> Result<(), String> {
+    let path = app.services.graphics_path.as_deref().ok_or_else(|| app.tr("prefs.graphics_api_unavailable").to_string())?;
+    match std::fs::remove_file(std::path::Path::new(path).with_file_name(PROBE_RECORD)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+        _ => Ok(()),
+    }
 }
 
 /// Preferences › Graphics › Start in safe graphics mode: the next launch only.

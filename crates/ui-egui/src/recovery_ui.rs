@@ -600,6 +600,36 @@ mod tests {
     }
 
     #[test]
+    fn a_recovered_form_is_ready_to_edit_and_its_panel_belongs_to_its_tab() {
+        let (mut app, dir) = app("forms", Duration::ZERO);
+        app.run("form.prototype.create", json!({"size":12,"segments":[1,1,1],"levels":1})).unwrap();
+        app.run("form.prototype.set_vertices", json!({"vertices":[0],"positions":[[-6,-6,-8]]})).unwrap();
+        let before = app.session.execute("form.prototype.inspect", &json!({})).unwrap()["points"].clone();
+        app.forms_prototype.projected = vec![(0, solidcore_record::Vec3::ZERO, egui::pos2(40.0, 40.0))];
+        documents::new_tab(&mut app);
+        assert!(app.forms_prototype.projected.is_empty());
+        assert!(app.session.forms_prototype.is_none());
+        tick_and_wait(&mut app);
+        documents::switch(&mut app, 0);
+        assert_eq!(app.forms_prototype.projected, vec![(0, solidcore_record::Vec3::ZERO, egui::pos2(40.0, 40.0))]);
+        drop(app);
+
+        let mut recovered = restart(&dir);
+        let entry = recovered.recoverable.first().unwrap();
+        recovered.run("doc.recover", json!({"dir":dir,"id":entry.id})).unwrap();
+        assert!(!recovered.home.open);
+        assert!(recovered.cam.distance < 60.0, "the Form is framed even though its document has no bodies");
+        let inspected = recovered.session.execute("form.prototype.inspect", &json!({})).unwrap();
+        assert_eq!(inspected["points"], before);
+        recovered.run("form.prototype.undo", json!({})).unwrap();
+        assert_ne!(recovered.session.execute("form.prototype.inspect", &json!({})).unwrap()["points"], before);
+        recovered.run("form.prototype.close", json!({})).unwrap();
+        assert!(!recovered.session.is_dirty());
+        drop(recovered);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn switching_to_a_clean_tab_keeps_the_background_entry_and_its_id() {
         let (mut app, dir) = app("clean-tab", Duration::ZERO);
         edit(&mut app);

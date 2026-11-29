@@ -1293,6 +1293,83 @@ fn exact_edges(body: &crate::ModelBody, plane: &Plane, edges: &[usize]) -> Resul
         .collect()
 }
 
+/// `geom` with each spline cut where link `id` holds it in pieces, and `names` with each cut
+/// piece's name repeated for its pieces. A sketch saved before a projected edge was read as one
+/// spline (a fillet's rail was hundreds of Hermite pieces, split by the sketch's control budget)
+/// holds it as two or more splines meeting end to end, and names them from outside the link: a
+/// profile's loop names `s1` and `s2`. The fresh reading is cut at its knot nearest each end the
+/// held pieces meet at (it is the same curve, its knot copies fewer, so a knot is there), within
+/// a thousandth of the spline's size: the saved pieces and everything built on them stay, as a
+/// saved circle's halves do, also after an edit moved the edge a little. `geom` as it is when the
+/// link holds fewer than two splines, when no spline passes through their ends at a knot, and
+/// for a spline that would come out in more pieces than the link holds. With them, which held
+/// curve each cut piece is (held index among the link's curves, piece index in the result): the
+/// held pieces of that edge in order, when there are as many. They share the edge's name, which
+/// alone cannot tell them apart, so they keep their ids by this.
+fn saved_spline_pieces(sk: &Sketch, id: &str, geom: Vec<LinkGeom>, names: &[String]) -> (Vec<LinkGeom>, Vec<String>, Vec<(usize, usize)>) {
+    let held_curves = sk.link_curves(id);
+    let held_names = sk.link(id).map(|l| l.curve_edges.clone()).unwrap_or_default();
+    // The held splines, by their index among the link's curves, with their ends.
+    let held: Vec<(usize, [Vec2; 2])> = held_curves
+        .iter()
+        .enumerate()
+        .filter_map(|(k, ci)| match &sk.curves.get(*ci)?.kind {
+            CurveKind::Spline { pts, control: true, periodic: false, nurbs: Some(_), .. } => {
+                Some((k, [sk.point(*pts.first()?)?, sk.point(*pts.last()?)?]))
+            }
+            _ => None,
+        })
+        .collect();
+    if held.len() < 2 {
+        return (geom, names.to_vec(), Vec::new());
+    }
+    let ends: Vec<Vec2> = held.iter().flat_map(|(_, e)| *e).collect();
+    let named = names.len() == geom.len();
+    let mut out = Vec::with_capacity(geom.len());
+    let mut out_names = Vec::with_capacity(names.len());
+    let mut pieces_of = Vec::new();
+    for (i, g) in geom.into_iter().enumerate() {
+        let name = names.get(i).cloned().unwrap_or_default();
+        let cut = match &g {
+            LinkGeom::Spline { pts, control: true, degree, periodic: false, nurbs: Some(n) } => {
+                let spline = solidcraft_kernel::projection::PlanarSpline {
+                    degree: usize::from(*degree),
+                    knots: n.knots.clone(),
+                    points: pts.clone(),
+                    weights: n.weights.clone(),
+                };
+                solidcraft_kernel::projection::split_spline_at(&spline, &ends, 1e-3).ok().flatten().filter(|pieces| pieces.len() <= held.len())
+            }
+            _ => None,
+        };
+        let Some(pieces) = cut else {
+            out.push(g);
+            out_names.push(name);
+            continue;
+        };
+        // The held pieces of the same edge, in the link's order (the order along the edge the
+        // saved reading cut them in): the cut pieces are those, one for one, when as many.
+        let same_edge: Vec<usize> = held.iter().map(|(k, _)| *k).filter(|k| !name.is_empty() && held_names.get(*k) == Some(&name)).collect();
+        if same_edge.len() == pieces.len() {
+            pieces_of.extend(same_edge.iter().enumerate().map(|(n, k)| (*k, out.len() + n)));
+        }
+        for p in pieces {
+            out.push(LinkGeom::Spline {
+                pts: p.points,
+                control: true,
+                degree: u8::try_from(p.degree).unwrap_or(3),
+                periodic: false,
+                nurbs: Some(solidcraft_sketch::Nurbs { knots: p.knots, weights: p.weights }),
+            });
+            out_names.push(name.clone());
+        }
+    }
+    if !named {
+        out_names = names.to_vec();
+    }
+    (out, out_names, pieces_of)
+}
+
 /// Store the modelling operation's geometric images as document link state.
 fn projection_links(geometry: Vec<solidcraft_kernel::projection::Projection>) -> Result<Vec<LinkGeom>> {
     use solidcraft_kernel::projection::Projection;
@@ -2475,10 +2552,11 @@ pub(crate) fn refresh_sketch_links_with(
                     let back = m.inverse();
                     geom = geom.iter().map(|g| back.geom(g)).collect();
                 }
+                let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                 // Match a face by its saved model-edge names while retaining the occurrence
                 // motion and the exact list of constraints a rebuild removed.
                 let updated = if l.kind == LinkKind::Project {
-                    sk.update_link_named_detail(&l.id, &geom, &r.edge_names)
+                    sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
                 } else {
                     sk.update_link_detail(&l.id, &geom)
                 };

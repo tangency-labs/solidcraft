@@ -2331,7 +2331,7 @@ fn remove_exact_joint_knot_together(joined: &mut [(BSplineCurve, f64); 3]) -> Re
 /// # Errors
 ///
 /// Those of the control-point queries.
-fn joint_knot_tolerance(curve: &BSplineCurve) -> Result<f64> {
+pub(crate) fn joint_knot_tolerance(curve: &BSplineCurve) -> Result<f64> {
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
     for i in 0..curve.number_control_points()? {

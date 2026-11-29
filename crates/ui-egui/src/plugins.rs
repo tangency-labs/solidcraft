@@ -198,7 +198,7 @@ fn read_package_listed(dir: &Path, folder: &str) -> Result<(solidcraft_engine::p
     static LISTED: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (ListedKey, String)>>> = std::sync::Mutex::new(None);
     let key = || -> Option<(solidcraft_engine::plugin::Manifest, ListedKey)> {
         let bytes = std::fs::read(dir.join("plugin.json")).ok()?;
-        let manifest = solidcraft_engine::plugin::parse_manifest(&bytes, folder).ok()?;
+        let manifest = solidcraft_engine::plugin::parse_package_manifest(&bytes, folder, dir).ok()?;
         let component = match &manifest.runtime {
             Some(runtime) => {
                 let meta = std::fs::metadata(dir.join(&runtime.module)).ok()?;
@@ -206,7 +206,9 @@ fn read_package_listed(dir: &Path, folder: &str) -> Result<(solidcraft_engine::p
             }
             None => None,
         };
-        Some((manifest, (bytes, component)))
+        let mut key_bytes = bytes;
+        key_bytes.extend(serde_json::to_vec(&manifest).ok()?);
+        Some((manifest, (key_bytes, component)))
     };
     let known = key();
     if let Some((manifest, key)) = &known
@@ -383,6 +385,12 @@ pub(crate) fn host_limits(p: &crate::prefs::Prefs) -> solidcraft_engine::plugin:
     }
 }
 pub(crate) fn sync_policy(app: &mut SolveApp) {
+    app.session.plugin_state.http = app
+        .services
+        .http_get
+        .clone()
+        .zip(app.services.http_download.clone())
+        .map(|(get, download)| solidcraft_engine::plugin::github::Client { get, download });
     // A failed write is retried by the next sync; the command that changed the grants reports it.
     if let Err(e) = sync_store(app) {
         log::warn!("plugins: {e}");
@@ -874,12 +882,18 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
             crate::scenario::publish_target("prefs:plugins:guide", guide.rect);
             ui.add_space(8.0);
         }
-        // Install plugin…: pick a .zip, review what it asks for, install it.
-        let install = crate::ui_kit::icon_label_button(ui, solidcraft_ui_text::tr("plugin_install.menu"), "import", !busy(app), false);
-        crate::scenario::publish_target("prefs:plugins:install", install.rect);
-        if install.clicked() {
-            crate::plugin_install::start(app);
-        }
+        ui.horizontal_wrapped(|ui| {
+            let install = crate::ui_kit::icon_label_button(ui, solidcraft_ui_text::tr("plugin_install.menu"), "import", !busy(app), false);
+            crate::scenario::publish_target("prefs:plugins:install", install.rect);
+            if install.clicked() {
+                crate::plugin_install::start(app);
+            }
+            let url = crate::ui_kit::icon_label_button(ui, solidcraft_ui_text::tr("plugin_install.url_menu"), "import", !busy(app), false);
+            crate::scenario::publish_target("prefs:plugins:install_url", url.rect);
+            if url.clicked() {
+                app.plugin_install.url = Some(String::new());
+            }
+        });
         ui.add_space(8.0);
         let t = solidcraft_theme::Tokens::get();
         let path = dir.display().to_string();

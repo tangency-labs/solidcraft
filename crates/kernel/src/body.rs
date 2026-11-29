@@ -6,7 +6,7 @@ use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
-use crate::{KernelError, Result, guard};
+use crate::{EdgeOnFace, KernelError, Result, SideEdges, guard};
 
 #[path = "planar_regularize.rs"]
 mod planar_regularize;
@@ -950,6 +950,11 @@ impl Body {
             RecordCell::Held(h) => Some((h.made(), h.reads())),
             RecordCell::Ready(_) | RecordCell::Moved(_) => None,
         }
+    }
+
+    /// Share this immutable record with a query that outlives the body handle.
+    pub fn shared_record(&self) -> std::sync::Arc<Brep> {
+        self.record.arc().clone()
     }
 
     /// The body in SMLib, built from its record the first time it is asked for. The record is
@@ -2059,6 +2064,18 @@ impl Body {
         }
     }
 
+    /// Display-only paths embedded as actual triangle sides on certified native
+    /// spline rectangles. Leaves the body's CAD record and topology unchanged.
+    pub fn mesh_with_guides(&self, t: &MeshTolerance, guides: &[crate::DisplayGuide]) -> Result<crate::GuidedMesh> {
+        if self.is_mesh() {
+            return Err(KernelError::Invalid("a mesh body has no native charts for display guides".into()));
+        }
+        let mut result =
+            guard("guided display mesh", || solidcore_tess::mesh_with_guides(&self.record, t, self.size(), guides).map_err(KernelError::from))?;
+        result.mesh = self.flagged(result.mesh)?;
+        Ok(result)
+    }
+
     fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcraft_geom::tess::TessPlan> {
         if self.is_mesh() {
             return Err(KernelError::Invalid("a mesh body has no surfaces to mesh".into()));
@@ -2854,6 +2871,32 @@ impl Body {
         let form = self.exact_form("direction into a face")?;
         let (body, order) = &*form;
         body.edge_inward(order, edge, face).map_err(|e| ops_failure("direction into a face", e))
+    }
+
+    /// The body's straight edges with exactly two planar faces, in record indices, for
+    /// [`Body::edges_on_faces`] on another body and for [`crate::flush_edges`]
+    /// ([`solidcore_ops::Body::side_edges`]). The body is only read.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a `tol` that is not finite and positive; [`KernelError::Failed`]
+    /// for a mesh body and the kernel's failure.
+    pub fn side_edges(&self, tol: f64) -> Result<SideEdges> {
+        let form = self.exact_form("straight edges")?;
+        let (body, order) = &*form;
+        body.side_edges(order, tol).map_err(|e| ops_failure("straight edges", e))
+    }
+
+    /// Another body's straight edges (from [`Body::side_edges`]) lying on this body's planar faces
+    /// within `reach` at both ends of the stretch over the face, in an open inside corner
+    /// ([`solidcore_ops::Body::edges_on_faces`]). This body is only read.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a `reach` that is not finite and at least 0 or a `tol` that is
+    /// not finite and positive; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn edges_on_faces(&self, edges: &SideEdges, reach: f64, tol: f64) -> Result<Vec<EdgeOnFace>> {
+        let form = self.exact_form("edges on faces")?;
+        let (body, order) = &*form;
+        body.edges_on_faces(order, edges, reach, tol).map_err(|e| ops_failure("edges on faces", e))
     }
 
     /// The closest points of `p` and faces `faces` (as trimmed) and edges `edges` (over their

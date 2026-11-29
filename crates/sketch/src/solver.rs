@@ -3044,10 +3044,28 @@ fn chord_arcs(sk: &Sketch, lay: &Layout, x: &[f64]) -> Vec<ChordArc> {
 
 /// Move the centres of the arcs a little off their chord: their radius is at a turning point
 /// there, and a radius dimension on them has no direction to work with.
+///
+/// The arcs that share a centre lift it together: the lift of a centre is the sum of the lifts
+/// of the arcs that use it, so that it leaves every chord it lies on. The last lift written
+/// used to win, and the first arc's centre stayed on its own chord whenever the chords were
+/// not parallel.
 fn lift_arc_centres(lay: &Layout, x: &mut [f64], arcs: &[ChordArc]) {
+    // The centre's variable, where it is now, the sum of the lifts of the arcs that use it, and
+    // the first of those lifts.
+    let mut lifts: Vec<(usize, Vec2, Vec2, Vec2)> = Vec::new();
     for a in arcs {
         let Some(v) = lay.pvar.get(a.centre).copied().flatten() else { continue };
-        set_point(x, v, a.at + a.off * (a.radius * ARC_LIFT));
+        let d = a.off * (a.radius * ARC_LIFT);
+        match lifts.iter_mut().find(|(w, _, _, _)| *w == v) {
+            Some((_, _, sum, _)) => *sum += d,
+            None => lifts.push((v, a.at, d, d)),
+        }
+    }
+    for (v, at, sum, first) in lifts {
+        // The lifts of two arcs whose chords are the same line cancel each other: the first one
+        // is kept then, so that the centre still leaves that line.
+        let d = if sum.len() > first.len() * 1e-9 { sum } else { first };
+        set_point(x, v, at + d);
     }
 }
 

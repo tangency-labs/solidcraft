@@ -301,6 +301,10 @@ enum Lean {
     /// On a cylinder lying along the panel, its axis square to the fibers: a point of its axis,
     /// the axis, and its radius.
     Lying(Vec3, Vec3, f64),
+    /// A plane or a cylinder at a slant so slight that, across the panel's thickness, it moves
+    /// no farther than ten times the body's tolerance, the distance a cut's outline is joined
+    /// within.
+    Slight,
     /// Leaning otherwise: a plane or a cylinder at a slant, a cone, a ball, a torus.
     Leaning,
 }
@@ -308,14 +312,17 @@ enum Lean {
 /// How face `f` of `b` lies to a flat panel whose material lies toward `z` (see [`Lean`]): a
 /// direction is along `z`, or square to it, within the body's tolerance across it, as
 /// [`on_panel`] reads a face parallel to the panel.
-fn lean(b: &Body, f: usize, z: Vec3, tol: f64) -> Lean {
+fn lean(b: &Body, f: usize, z: Vec3, t: f64, tol: f64) -> Lean {
     let size = b.size();
     let along = |v: Vec3| v.cross(z).len() * size <= tol;
     let across = |v: Vec3| v.dot(z).abs() * size <= tol;
+    let slight = |sin: f64, cos: f64| cos > 0.0 && t * sin <= tol * 10.0 * cos;
     match face_surface(b, f) {
         Some(FaceSurface::Plane { normal, .. }) if along(normal.vec()) || across(normal.vec()) => Lean::Square,
         Some(FaceSurface::Cylinder { axis, .. }) if along(axis.vec()) => Lean::Square,
         Some(FaceSurface::Cylinder { origin, axis, radius }) if across(axis.vec()) => Lean::Lying(origin, axis.vec(), radius),
+        Some(FaceSurface::Plane { normal, .. }) if slight(normal.vec().dot(z).abs(), normal.vec().cross(z).len()) => Lean::Slight,
+        Some(FaceSurface::Cylinder { axis, .. }) if slight(axis.vec().cross(z).len(), axis.vec().dot(z).abs()) => Lean::Slight,
         Some(_) => Lean::Leaning,
         None => Lean::Square,
     }
@@ -342,13 +349,13 @@ fn lying(
     tol: f64,
 ) -> std::result::Result<(Vec<Region2>, BTreeSet<usize>), String> {
     let (mut bands, mut read) = (Vec::new(), BTreeSet::new());
-    if !here.iter().any(|f| matches!(lean(now, *f, frame.z, tol), Lean::Lying(..))) {
+    if !here.iter().any(|f| matches!(lean(now, *f, frame.z, t, tol), Lean::Lying(..))) {
         return Ok((bands, read));
     }
     let size = now.size();
     let parallel = |u: Vec3, v: Vec3| u.cross(v).len() * size <= tol;
     for group in components(q, here).map_err(|e| e.to_string())? {
-        let Some((o, a, r)) = group.iter().find_map(|f| match lean(now, *f, frame.z, tol) {
+        let Some((o, a, r)) = group.iter().find_map(|f| match lean(now, *f, frame.z, t, tol) {
             Lean::Lying(o, a, r) => Some((o, a, r)),
             _ => None,
         }) else {
@@ -1826,7 +1833,13 @@ fn onto_panels(
         let (before, after) = (read(was, &qa)?, read(now, &qb)?);
         let cs_faces: BTreeSet<usize> = after.countersinks.iter().flat_map(|(_, faces)| faces.iter().copied()).collect();
         let others: Vec<usize> = here.iter().copied().filter(|f| !bored.contains(f) && !cs_faces.contains(f)).collect();
-        let leaning = others.iter().any(|f| !matches!(lean(now, *f, frame.z, tol), Lean::Square));
+        // A wall that leans by so little that it moves no farther across the thickness than the
+        // outline's ends are joined within ([`Lean::Slight`]) is square, its faces' outlines one
+        // within that: its shadow would step aside by less than that where its lean turns (a cut
+        // drawn on a plane tilted 1e-7 rad, #23743).
+        let leans: Vec<Lean> = others.iter().map(|f| lean(now, *f, frame.z, t, tol)).collect();
+        let leaning = leans.iter().any(|l| !matches!(l, Lean::Square | Lean::Slight));
+        let slight = leans.iter().any(|l| matches!(l, Lean::Slight));
         // The panel's flat material before the cut, and each face's after it (its own face, or
         // a floor seen from it).
         let all = |o: &OnPanel| {
@@ -1896,7 +1909,7 @@ fn onto_panels(
         let (near_floors, far_floors) = (floors(after.near_floors)?, floors(after.far_floors)?);
         // Faces with the same loops see material at the same places: square walls, unless one
         // leans.
-        let same_faces = !leaning && same_regions(&near, &far, tol);
+        let same_faces = !leaning && same_regions(&near, &far, if slight { tol * 10.0 } else { tol });
         let square = same_faces || (!leaning && off_outline(&near, &far)? <= slack && off_outline(&far, &near)? <= slack);
         // Through: the flat material no face sees any longer, or, where the walls are not
         // square, their shadow; and each bore's band.
@@ -2170,7 +2183,7 @@ fn flat_gone(
     walls: &[usize],
     tol: f64,
 ) -> std::result::Result<Option<Vec<Region2>>, String> {
-    if walls.iter().any(|f| !matches!(lean(now, *f, sk.flat.z, tol), Lean::Square)) {
+    if walls.iter().any(|f| !matches!(lean(now, *f, sk.flat.z, sk.sheet.thickness, tol), Lean::Square)) {
         return Ok(None);
     }
     let t = sk.sheet.thickness;
