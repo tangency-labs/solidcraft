@@ -217,8 +217,8 @@ pub fn find_style_in(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> 
         let stem = p.file_stem().map(|s| normalize(&s.to_string_lossy())).unwrap_or_default();
         stem.len() >= 3 && (stem.contains(&want) || want.contains(&stem))
     });
+    let mut best: Option<(u32, PathBuf, u32, bool, bool)> = None;
     for group in [likely, rest] {
-        let mut best: Option<(u32, PathBuf, u32, bool, bool)> = None;
         for path in group {
             for face in face_names(path).iter() {
                 let score = face.score(&want, bold, italic);
@@ -230,10 +230,15 @@ pub fn find_style_in(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> 
                 break;
             }
         }
-        if let Some((_, path, index, face_bold, face_italic)) = best {
-            let bytes = read_font(&path).map_err(|e| SketchError::Invalid(format!("font file `{}`: {e}", path.display())))?;
-            return Ok(Some((FontData { bytes: FontBytes::File(path, bytes), index, weight: None }, face_bold, face_italic)));
+        // A regular match cannot satisfy a bold request. Search the other
+        // filenames before falling back to that face (which may be variable).
+        if best.as_ref().is_some_and(|b| !bold || b.3) {
+            break;
         }
+    }
+    if let Some((_, path, index, face_bold, face_italic)) = best {
+        let bytes = read_font(&path).map_err(|e| SketchError::Invalid(format!("font file `{}`: {e}", path.display())))?;
+        return Ok(Some((FontData { bytes: FontBytes::File(path, bytes), index, weight: None }, face_bold, face_italic)));
     }
     Ok(None)
 }
@@ -864,7 +869,10 @@ mod tests {
         // bold style flag. Its outlines are immaterial to font selection.
         let root = std::env::temp_dir().join(format!("solidcraft-liberation-bold-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let file = root.join("LiberationSans-Bold.ttf");
+        let regular_dir = root.join("regular");
+        std::fs::create_dir_all(&regular_dir).unwrap();
+        std::fs::write(regular_dir.join("LiberationSans-Regular.ttf"), DEFAULT_FONT).unwrap();
+        let file = root.join("CustomBold.ttf");
         let mut bytes = DEFAULT_FONT.to_vec();
         let table_count = usize::from(u16::from_be_bytes(bytes[4..6].try_into().unwrap()));
         let os2 = (0..table_count).map(|i| 12 + 16 * i).find(|&i| bytes.get(i..i + 4) == Some(b"OS/2")).unwrap();
@@ -874,14 +882,14 @@ mod tests {
         assert!(ttf_parser::Face::parse(&bytes, 0).unwrap().is_bold());
         std::fs::write(&file, &bytes).unwrap();
 
-        let dirs = || vec![root.clone()];
+        let dirs = || vec![regular_dir.clone(), root.clone()];
         let (data, slanted) = font_data_styled_in(Some("Liberation Sans"), true, false, dirs).unwrap();
         assert_eq!(data.path(), Some(file.as_path()));
         assert!(!slanted);
         assert!(ttf_parser::Face::parse(data.bytes(), data.index).unwrap().is_bold());
         assert!(font_data_styled_in(Some("Liberation Sans"), false, false, dirs).unwrap().0.path().is_none());
         assert!(font_data_styled_in(None, true, false, dirs).is_err());
-        let missing = font_data_styled_in(Some("Liberation Sans"), true, false, Vec::new).err().unwrap();
+        let missing = font_data_styled_in(Some("Liberation Sans"), true, false, || vec![regular_dir.clone()]).err().unwrap();
         assert!(missing.to_string().contains("Liberation Sans Bold"));
         std::fs::remove_dir_all(&root).unwrap();
     }
