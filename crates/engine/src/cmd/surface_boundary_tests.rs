@@ -192,6 +192,63 @@ fn g1_and_g2_networks_meet_a_body_across_its_edge() {
     assert!(jumps[1] < 0.01 / r, "G2 carries the cylinder's curvature across: jump {}", jumps[1]);
 }
 
+/// A tangent strength per curve (#24168), on the loft from the cylinder's open top edge (G1:
+/// the surface leaves it straight up, +z) to the line at (y, z) = (3, 12). Both are straight and
+/// the step between them, `D = (0, −7, 12)` with `|D| = a = √193`, is the same all along, so the
+/// section is the quadratic with tangent `σ a` up: `z(v) = σ a v + (12 − σ a) v²`. Its top is
+/// the line's height 12 until `σ a > 24`, where `z` turns inside the section, at
+/// `(σ a)² / (4 (σ a − 12))`: 12.227 mm at σ = 2, 14.632 mm at σ = 3. The body's box takes its
+/// extent from its measure, within 0.01 mm. The strength saves as given (a number or an
+/// expression that follows a parameter), a strength of 1 and none save nothing, and a design
+/// read back builds the same and follows the parameter.
+#[test]
+fn a_tangent_strength_is_built_saved_and_reloaded() {
+    let a = 193.0_f64.sqrt();
+    let want = |sigma: f64| {
+        let t = sigma * a;
+        if t > 24.0 { t * t / (4.0 * (t - 12.0)) } else { 12.0 }
+    };
+    let mut s = Session::default();
+    let (sheet, top) = cylinder_and_line(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "2", "unit": ""}));
+    let height = |s: &mut Session, name: &str| {
+        run(s, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["bbox"]["max"][2].as_f64().unwrap_or(f64::NAN)
+    };
+    let cases: Vec<(&str, Option<Value>, f64, Option<&str>)> = vec![
+        ("Plain", None, 1.0, None),
+        ("One", Some(json!(1)), 1.0, None),
+        ("Half", Some(json!(0.5)), 0.5, Some("0.5")),
+        ("Follows", Some(json!("k")), 2.0, Some("k")),
+        ("Full", Some(json!(3)), 3.0, Some("3")),
+    ];
+    for (name, strength, sigma, saved) in &cases {
+        let mut edge = json!({"body": sheet, "edges": [[5.0, 10.0, 0.0]], "continuity": "g1"});
+        if let Some(v) = strength {
+            edge["strength"] = v.clone();
+        }
+        run(&mut s, "surface.boundary", json!({"u": [edge, {"sketch": "Top", "curves": [top]}], "name": name, "body_name": name}));
+        let z = height(&mut s, name);
+        eprintln!("{name}: strength {sigma}, top {z} mm (want {})", want(*sigma));
+        assert!((z - want(*sigma)).abs() < 0.01, "{name}: top {z}, want {}", want(*sigma));
+        let feature = s.doc.find_feature(name).map(|f| f.kind.clone());
+        let Some(solidcraft_doc::FeatureKind::SurfaceNetwork { u, .. }) = feature else { panic!("{name}: {feature:?}") };
+        assert_eq!(u[0].strength.as_ref().map(|e| e.as_str()), *saved, "{name}");
+        let json = serde_json::to_string(&u[0]).unwrap_or_default();
+        assert_eq!(json.contains("\"strength\""), saved.is_some(), "{name}: {json}");
+    }
+    let mut loaded = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
+    loaded.refresh();
+    assert!(loaded.model.results.iter().all(|f| f.error.is_none()), "{:?}", loaded.model.results);
+    for (name, _, sigma, _) in &cases {
+        assert_eq!(loaded.doc.find_feature(name).map(|f| &f.kind), s.doc.find_feature(name).map(|f| &f.kind), "{name}");
+        let z = height(&mut loaded, name);
+        assert!((z - want(*sigma)).abs() < 0.01, "{name} read back: top {z}, want {}", want(*sigma));
+    }
+    run(&mut loaded, "parameters.change", json!({"name": "k", "expression": "3"}));
+    let z = height(&mut loaded, "Follows");
+    assert!((z - want(3.0)).abs() < 0.01, "k = 3: top {z}, want {}", want(3.0));
+}
+
 /// Networks that cannot be built are refused with a reason — by the command's own checks or by the
 /// kernel — and leave nothing behind; none of them panics.
 #[test]
@@ -207,6 +264,7 @@ fn hostile_networks_are_refused() {
     let ring = first(&run(&mut s, "sketch.circle.center", json!({"center": [50, 50], "radius": 3}))["created"]["curves"]);
     let bodies = s.world_state().unwrap().bodies.len();
     let edge = |g: &str| json!({"body": sheet, "edges": [[5.0, 10.0, 0.0]], "continuity": g});
+    let strong = |strength: Value| json!({"body": sheet, "edges": [[5.0, 10.0, 0.0]], "continuity": "g1", "strength": strength});
     let many: Vec<Value> = (0..33).map(|_| json!(a)).collect();
     let cases: Vec<(Value, &str)> = vec![
         (json!({"u": "l1"}), "list"),
@@ -224,6 +282,19 @@ fn hostile_networks_are_refused() {
         (json!({"u": [{"curves": [a], "continuity": "g1"}, b]}), "body's edges"),
         (json!({"u": [edge("g3"), {"sketch": "Top", "curves": [top]}]}), "not supported yet"),
         (json!({"u": [edge("g9"), {"sketch": "Top", "curves": [top]}]}), "continuity"),
+        // A tangent strength only on a body's edges with g1 or g2, from 0.1 to 3, unit-less.
+        (json!({"u": [{"curves": [a], "strength": 0.5}, b]}), "u[0]: `strength` applies to a curve on a body's edges with g1 or g2"),
+        (json!({"u": [{"body": sheet, "edges": [[5.0, 10.0, 0.0]], "strength": 0.5}, {"sketch": "Top", "curves": [top]}]}), "`strength` applies"),
+        (
+            json!({"u": [{"body": sheet, "edges": [[5.0, 10.0, 0.0]], "continuity": "g0", "strength": 2}, {"sketch": "Top", "curves": [top]}]}),
+            "`strength` applies",
+        ),
+        (json!({"u": [strong(5.0.into()), {"sketch": "Top", "curves": [top]}]}), "u[0].strength must be from 0.1 to 3, not 5"),
+        (json!({"u": [strong(0.into()), {"sketch": "Top", "curves": [top]}]}), "u[0].strength must be from 0.1 to 3, not 0"),
+        (json!({"u": [strong("10 / 2".into()), {"sketch": "Top", "curves": [top]}]}), "u[0].strength must be from 0.1 to 3, not 5"),
+        (json!({"u": [strong("nope".into()), {"sketch": "Top", "curves": [top]}]}), "u[0].strength: "),
+        (json!({"u": [strong("2 mm".into()), {"sketch": "Top", "curves": [top]}]}), "u[0].strength: "),
+        (json!({"u": [strong(true.into()), {"sketch": "Top", "curves": [top]}]}), "u[0].strength must be a number or an expression"),
         (json!({"u": many}), "at most"),
         (json!({"u": [a, b], "curves": [a, b]}), "loop"),
         (json!({"u": [a, b], "crown": 1}), "loop"),
