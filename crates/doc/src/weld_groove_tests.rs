@@ -1031,7 +1031,7 @@ fn offset_notes(notes: &[WeldNote]) -> Vec<&WeldNote> {
 /// T202: butt plates not level are filled from toe to toe, from the higher toe down to the lower
 /// plate's underside; a notice says where the offset is past ISO 5817 level B (0.8 mm on 8 mm
 /// plates), never a warning. The depth s runs from the lower plate's surface (Q59), and blended
-/// toes are refused until T142.
+/// toes are built on the two levels (T142, #23749).
 #[test]
 fn plates_not_level_are_filled_toe_to_toe_with_a_notice_past_iso_5817_level_b() {
     for (drop, notice) in [(0.6, false), (2.0, true), (-2.0, true)] {
@@ -1054,9 +1054,13 @@ fn plates_not_level_are_filled_toe_to_toe_with_a_notice_past_iso_5817_level_b() 
     let partial = FillOptions { depth: Some(4.0), ..flat() };
     let (lo, _) = bounds(&weld(&parts, &faces, &partial).unwrap().body);
     assert!((lo[1] + 6.0).abs() < 1e-6, "{lo:?}");
+    // blended toes on plates at two levels (T142, #23749): built, over the flat face and the upper toe
     let blended = FillOptions { face: Contour::ConvexBlended { height: 1.0, overlap: 2.0 }, ..flat() };
-    let got = weld(&parts, &faces, &blended).unwrap_err();
-    assert!(matches!(got, GrooveRefusal::Fill { why: FillFailure::BlendedToesOffChord { .. }, .. }), "{got:?}");
+    let got = weld(&parts, &faces, &blended).unwrap();
+    let flush = weld(&parts, &faces, &flat()).unwrap();
+    let (volume, flat_volume) = (got.body.volume_at(1e-9).unwrap(), flush.body.volume_at(1e-9).unwrap());
+    let (_, hi) = bounds(&got.body);
+    assert!(volume > flat_volume && hi[1] > 1e-6, "{volume} {flat_volume} {hi:?}");
 }
 
 /// T202: plates of different thickness (8 and 10, an I groove with a gap of 1) whose tops are 1 apart

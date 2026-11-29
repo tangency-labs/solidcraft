@@ -1436,6 +1436,7 @@ fn a_combine_with_a_placed_copys_tool_keeps_its_result_when_other_placements_are
         offset_edges: OffsetEdges::Sharp,
         offset_faces: Vec::new(),
         offset_radius: None,
+        placement: Vec::new(),
     };
     let combine = doc.add_feature(kind, None).unwrap();
     model.evaluate(&doc);
@@ -2673,6 +2674,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2732,6 +2734,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(id)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::Y),
@@ -2772,6 +2775,122 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
     let body = &result.state.body("Part").unwrap().body;
     assert!(!super::checked_thread_output(body), "the pattern's receipt ends with its scope");
     kernel::check_kept(body).unwrap();
+}
+
+/// Different points on the same cylindrical interval create just one marking.
+fn tapped_plate() -> Document {
+    let mut doc = Document::new("tapped plate");
+    block(&mut doc, "Plate", Vec3::ZERO, [90.0, 30.0, 10.0]);
+    doc
+}
+
+/// Centres of the seed and its three +X copies on the top face.
+fn tapped_spots() -> [Vec3; 4] {
+    [10.0, 30.0, 50.0, 70.0].map(|x| Vec3::new(x, 10.0, 10.0))
+}
+
+/// An M8 hole at `at`, drilled 8 mm deep with the metric tap drill. `modelled` cuts the groove
+/// (thread depth 6 mm); otherwise the hole is the same drill with no thread.
+fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
+    let diameter = crate::metric_tap_drill(8.0, 1.25).to_string();
+    FeatureKind::Hole {
+        position: FacePick(at),
+        at: None,
+        direction: crate::dir_expr(-Vec3::Z),
+        diameter: diameter.into(),
+        depth: Some("8".into()),
+        hole: HoleKind::default(),
+        points: None,
+        auto_thread_diameter: false,
+        thread: modelled.then(|| "M8".into()),
+        thread_depth: modelled.then(|| "6".into()),
+        hand: crate::thread_forms::ThreadHand::Right,
+        thread_class: None,
+        modeled: modelled,
+        ease_out: None,
+        to: None,
+        references: Vec::new(),
+        old_surface_start: false,
+        hardware: None,
+    }
+}
+
+/// Rectangular pattern of `feature` only: +X, four instances, 20 mm apart.
+fn pattern_along_x(feature: u64) -> FeatureKind {
+    FeatureKind::Pattern {
+        body_name_template: None,
+        features: vec![FeatureId(feature)],
+        pattern: PatternKind::Rectangular {
+            dir1: Dir(Vec3::X),
+            count1: "4".into(),
+            spacing1: "20".into(),
+            dir2: None,
+            count2: None,
+            spacing2: None,
+            alignment: solidcraft_sketch::PatternAlignment::Right,
+            alignment2: Default::default(),
+            reversed: false,
+            reversed2: false,
+            distance1: Default::default(),
+            distance2: Default::default(),
+            extent1: None,
+            extent2: None,
+            copy_at_end1: false,
+            copy_at_end2: false,
+            spacing_list1: Vec::new(),
+            spacing_list2: Vec::new(),
+        },
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: Vec::new(),
+        occurrences: Vec::new(),
+        join: false,
+    }
+}
+
+fn built(doc: &Document) -> Model {
+    let mut model = Model::new();
+    model.evaluate(doc);
+    assert!(model.results.iter().all(|result| result.error.is_none()), "{:?}", model.results);
+    model
+}
+
+/// Every modelled copy of a tapped hole on one plate shares one thread boolean.
+#[test]
+fn a_pattern_of_modelled_tapped_holes_cuts_each_body_once() {
+    let mut doc = tapped_plate();
+    let hole = doc.add_feature(m8_hole(Vec3::new(10.0, 10.0, 10.0), true), None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_eq!(model.result(hole).unwrap().error, None);
+    let pattern = doc.add_feature(pattern_along_x(hole), None).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    assert_eq!(model.result(pattern).unwrap().error, None);
+    let grooved = volume(&model, "Plate");
+    let mut plain = tapped_plate();
+    for at in tapped_spots() {
+        plain.add_feature(m8_hole(at, false), None).unwrap();
+    }
+    let plain = volume(&built(&plain), "Plate");
+    assert!(plain - grooved >= 1.0, "grooves remove material the plain bores do not: plain {plain}, grooved {grooved}");
+    assert_eq!(work.thread_cuts, 1, "every copy on one body shares one cut, got {}", work.thread_cuts);
+}
+
+/// The patterned plate matches four separate modelled holes at the same spots.
+#[test]
+fn a_pattern_of_modelled_tapped_holes_matches_separate_holes() {
+    let mut patterned = tapped_plate();
+    let hole = patterned.add_feature(m8_hole(Vec3::new(10.0, 10.0, 10.0), true), None).unwrap();
+    patterned.add_feature(pattern_along_x(hole), None).unwrap();
+    let patterned = built(&patterned);
+    let mut separate = tapped_plate();
+    for at in tapped_spots() {
+        separate.add_feature(m8_hole(at, true), None).unwrap();
+    }
+    let separate = built(&separate);
+    let (patterned_volume, separate_volume) = (volume(&patterned, "Plate"), volume(&separate, "Plate"));
+    let scale = patterned_volume.abs().max(separate_volume.abs());
+    assert!((patterned_volume - separate_volume).abs() < 1e-6 * scale, "{patterned_volume} vs {separate_volume}");
 }
 
 /// Different points on the same cylindrical interval create just one marking.
@@ -3241,6 +3360,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        auto_thread_diameter: false,
         hardware: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -3386,6 +3506,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         to: None,
         references: Vec::new(),
         old_surface_start: false,
+        auto_thread_diameter: false,
         hardware: None,
     };
     let (work, threads) = marking_work(&mut doc, hole);
@@ -3472,6 +3593,11 @@ fn a_flange_lays_its_sheet_out_once() {
         height_from: None,
         bend_relief_shape: None,
         corners: Vec::new(),
+        offset: None,
+        start_setback: None,
+        end_setback: None,
+        start_extension: None,
+        end_extension: None,
     };
     for p in [Vec3::new(75.0, 0.0, 2.5), Vec3::new(75.0, 100.0, 2.5), Vec3::new(0.0, 50.0, 2.5), Vec3::new(150.0, 50.0, 2.5)] {
         // The pick is named as the engine names it, on the model as it is.
@@ -4357,6 +4483,58 @@ fn a_hole_whose_run_on_column_cannot_be_built_keeps_its_run_on() {
     assert!(near.is_empty());
 }
 
+#[test]
+fn form_face_names_use_the_author_frame_and_only_the_named_support_body() {
+    for placed in [false, true] {
+        let mut doc = Document::new("Form support naming");
+        let author = if placed {
+            let component = doc.add_component(Some("Author"), 0).unwrap();
+            place(&mut doc, component, rigid(Vec3::new(80.0, 20.0, 5.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2));
+            component
+        } else {
+            0
+        };
+        let mut state = ModelState::default();
+        let support = kernel::box_solid(Vec3::new(78.0, 17.0, 0.0), Vec3::new(88.0, 27.0, 2.0)).unwrap();
+        state.bodies.push(ModelBody::new("Support".into(), support, 100));
+        let framed = crate::eval::state_in_frame(&doc, &state, author).unwrap();
+        let body = framed.body("Support").unwrap();
+        let top = (0..body.body.face_count()).find(|&i| body.body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        let (profile, cage) = forms::Profile::seed(body, top, [2, 2], 0).unwrap();
+        let forms::SupportRef::Face { name, .. } = &profile.source else {
+            panic!("face support");
+        };
+        let expected = name.clone();
+        let distractor = ModelBody::new("Flush unrelated".into(), body.body.clone(), 200);
+        drop(framed);
+        doc.body_components.insert("Flush unrelated".into(), author);
+        state.bodies.insert(0, distractor);
+        let kind = FeatureKind::Form {
+            definition: Box::new(forms::Definition {
+                cage,
+                parameters: Default::default(),
+                profile: Some(Box::new(profile)),
+                imported: None,
+                pipe: None,
+                matching: None,
+                placement: Default::default(),
+                symmetry: None,
+                hierarchy: None,
+            }),
+            tolerance: "0.01 mm".into(),
+            operation: Operation::NewBody,
+            targets: vec![],
+        };
+        assert_eq!(face_point_names(&doc, &state, &kind, author).unwrap(), vec![expected]);
+        state.bodies.retain(|body| body.name != "Support");
+        assert_eq!(
+            face_point_names(&doc, &state, &kind, author).unwrap(),
+            vec![String::new()],
+            "a missing support must not fall through to the flush body"
+        );
+    }
+}
+
 /// A cover can shorten the run-on below a nearer piece. The hole still checks whether its
 /// shortened tool reaches the piece before subtracting it.
 #[test]
@@ -4411,6 +4589,7 @@ fn boxes_joined(n: usize, pitch: f64) -> (Model, u64, Counts) {
                 offset_edges: OffsetEdges::Sharp,
                 offset_faces: Vec::new(),
                 offset_radius: None,
+                placement: Vec::new(),
             },
             None,
         )
@@ -4723,6 +4902,79 @@ fn a_save_while_an_import_is_checked_keeps_no_model_and_does_not_wait() {
     assert_eq!(feature["warning"], serde_json::json!(crate::eval::import_warning(&["fails SMLib's check"])));
     assert_eq!(feature["import_report"]["issues"][0]["detail"], "fails SMLib's check", "kept with what the check found");
     assert_eq!(saved.records, model.saved(&doc).unwrap().records, "as a save that waited keeps it");
+}
+
+/// The operations panel's Cancel of an import's check: its run ends stopped, nothing it found
+/// is kept (the import stays as read, and is checked again when it is evaluated), and it is not
+/// shown as a warning or a repair.
+#[test]
+fn a_cancelled_import_check_keeps_nothing_it_found() {
+    let doc = placed_imports(1);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let import = doc.features[0].id;
+    let end = model.running_import_check_for_tests(import);
+    let (id, checks) = model.running_import_checks().next().expect("the check is an operation");
+    assert_eq!(id, import);
+    assert!(checks.progress().is_some(), "the operations panel has its progress");
+    assert!(model.cancel_import_check(import));
+    assert!(checks.cancelling(), "the row says it is stopping");
+    let issue = kernel::ImportIssue {
+        kind: kernel::IssueKind::NeedsRepair,
+        item: Some(1),
+        part: String::new(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "would need repair".into(),
+    };
+    end(vec![issue]);
+    assert!(!model.checking_imports());
+    model.settle_import_checks();
+    let r = model.result(import).expect("the import is still there");
+    assert!(r.import_report.as_ref().is_none_or(|i| i.issues.is_empty()), "nothing it found is kept: {:?}", r.import_report);
+    assert!(r.warning.as_deref().is_none_or(|w| !w.contains("would need repair")), "{:?}", r.warning);
+    assert!(r.stale, "the import is evaluated again, so a replacement check runs");
+    assert!(model.saved_if_checked(&doc).is_none(), "no model until it is checked again");
+}
+
+/// A feature-check batch that ends within a second never shows an operations row, so a short
+/// check after an edit does not flash over the view.
+#[test]
+fn a_short_feature_check_does_not_show_a_row() {
+    let mut doc = Document::new("short feature check");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let end = model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+    assert!(model.checking_features(), "the check runs");
+    assert!(model.running_feature_checks().is_none(), "under a second: no row");
+    assert!(model.cancel_feature_checks(), "the batch can still be cancelled");
+    model.settle_feature_checks(true);
+    assert!(!model.checking_features());
+    drop(end);
+}
+
+/// The operations panel's Cancel of the SMLib checks of the last features' bodies: the batch
+/// stops, its held results are dropped, and the features are marked stale to be checked again,
+/// so no model is kept until then.
+#[test]
+fn a_cancelled_feature_check_marks_the_features_stale_and_keeps_no_model() {
+    let mut doc = Document::new("cancelled feature check");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(!model.checking_features(), "the evaluation waited for its check");
+    let end = model.running_feature_checks_for_tests(std::time::Duration::from_secs(2));
+    let progress = model.running_feature_checks().expect("the check is an operation");
+    assert_eq!((progress.done, progress.total, progress.cancelling), (0, 1, false));
+    assert!(model.cancel_feature_checks());
+    assert!(model.running_feature_checks().expect("still running").cancelling, "the row says it is stopping");
+    model.settle_feature_checks(true);
+    assert!(!model.checking_features());
+    assert!(model.is_stale(), "the feature is checked again");
+    assert!(model.saved_if_checked(&doc).is_none(), "no model until it is checked again");
+    drop(end);
 }
 
 /// #20633: a window is woken once when an import's check of its parts ends, and not at all while
@@ -5894,6 +6146,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
     let pattern_b = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(thread_b)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -6129,6 +6382,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
     let pat_c = doc
         .add_feature(
             FeatureKind::Pattern {
+                body_name_template: None,
                 features: vec![FeatureId(cut_c)],
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -6252,6 +6506,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         (sk, id)
     };
     let rect_pattern = |src: u64| FeatureKind::Pattern {
+        body_name_template: None,
         features: vec![FeatureId(src)],
         pattern: PatternKind::Rectangular {
             dir1: Dir(Vec3::Y),
@@ -6832,6 +7087,64 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     assert_ne!(legacy_after, legacy_before, "uncaptured legacy FaceAnchor must stay live across motion");
 }
 
+/// An offset curve in a face (`LinkSource::FaceOffset`) whose source is a foreign sketch pinned in
+/// `Link::sketch_placements` reads that sketch at its captured placement, as a direct or
+/// intersected sketch curve does: moving the sketch's component leaves the offset's placement
+/// digest alone, while the same offset with no pin still follows the moved sketch.
+#[test]
+fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
+    use solidcraft_sketch::{LinkKind, LinkSource, SketchPlacement};
+
+    let mut doc = Document::new("offset of a pinned foreign sketch");
+    let housing = doc.add_component(Some("Housing"), 0).unwrap();
+    let cap = doc.add_component(Some("Cap"), 0).unwrap();
+    let housing_box = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-20.0, -20.0, -20.0)),
+                length: "40".into(),
+                width: "40".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+            },
+            Some("HousingBody"),
+        )
+        .unwrap();
+    doc.feature_mut(housing_box).unwrap().component = housing;
+    let cap_sketch_id = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(6.0, 4.0)), Some("CapSketch")).unwrap();
+    doc.feature_mut(cap_sketch_id).unwrap().component = cap;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let housing_body = state.bodies.iter().find(|b| b.feature == housing_box).unwrap().name.clone();
+    let cap_curve = doc.sketch(cap_sketch_id).unwrap().curves[0].id.clone();
+    let from = LinkSource::SketchCurve { sketch: cap_sketch_id, curve: cap_curve };
+    let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &from).unwrap();
+    let offset = LinkSource::FaceOffset { body: housing_body, at: Vec3::new(1.0, 1.0, 0.0), from: Box::new(from), distance: 2.0, tolerance: None };
+
+    let offset_sketch = |pinned: bool, name: &str, doc: &mut Document| {
+        let mut sk = Sketch::new();
+        let id = sk.add_link(LinkKind::Project, offset.clone(), &resolved.geom).unwrap();
+        if pinned && let Some(link) = sk.links.iter_mut().find(|l| l.id == id) {
+            link.sketch_placements.push(SketchPlacement { sketch: cap_sketch_id, placement: IDENTITY });
+        }
+        let f = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some(name)).unwrap();
+        doc.feature_mut(f).unwrap().component = housing;
+        f
+    };
+    let pinned = offset_sketch(true, "PinnedOffset", &mut doc);
+    let unpinned = offset_sketch(false, "UnpinnedOffset", &mut doc);
+    model.evaluate(&doc);
+
+    let digest = |doc: &Document, id: u64| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)));
+    let (pinned_before, unpinned_before) = (digest(&doc, pinned), digest(&doc, unpinned));
+    place(&mut doc, cap, rigid(Vec3::new(0.0, 0.0, -30.0), Vec3::ZERO, Vec3::Z, 0.0));
+    assert_eq!(digest(&doc, pinned), pinned_before, "moving the pinned sketch's component must not rebuild the offset");
+    assert_ne!(digest(&doc, unpinned), unpinned_before, "an offset of an unpinned foreign sketch must follow its component");
+}
+
 /// Appending features to a growing multi-body timeline must not make `Model::release_left`
 /// rescan every historical state's bodies on each command; editing an earlier feature so a body
 /// actually leaves the model still scans and releases departed forms.
@@ -7052,6 +7365,144 @@ fn fast_path_model_renames_clear_last_recomputed() {
     renamed_body.feature_mut(feature).unwrap().body_names = vec!["PlateBody".into()];
     assert!(model.rename_body(&renamed_body, "Body1", "PlateBody"));
     assert_eq!((model.last_recomputed, model.last_restored), (0, 0));
+}
+
+/// Zero-allocation hashing in `EvalKey::new` (threads, component ancestry via `ComponentDigests`,
+/// and body-name collision checks via `HashSet`) distinguishes every relevant change while keeping
+/// unrelated sibling components and unrelated body threads out of the `relative` key.
+#[test]
+fn eval_key_distinguishes_threads_components_and_body_names() {
+    use crate::thread_forms::{ThreadForm, ThreadHand};
+
+    let mut doc = Document::new("eval key hashing");
+    let grand = doc.add_component(Some("Grand"), 0).unwrap();
+    let parent = doc.add_component(Some("Parent"), grand).unwrap();
+    let child = doc.add_component(Some("Child"), parent).unwrap();
+    let mut unrelated = 0u64;
+    for k in 0..10 {
+        unrelated = doc.add_component(Some(&format!("Sibling{k}")), 0).unwrap();
+    }
+
+    let make_box = |doc: &mut Document, comp: u64, name: &str, corner: Vec3| -> u64 {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(corner),
+                    length: "20".into(),
+                    width: "20".into(),
+                    height: "20".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                },
+                None,
+            )
+            .unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        f.body_names = vec![name.into()];
+        id
+    };
+    make_box(&mut doc, child, "Target", Vec3::ZERO);
+    make_box(&mut doc, unrelated, "Other", Vec3::new(100.0, 0.0, 0.0));
+
+    let cut_id = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(5.0, 5.0, -1.0)),
+                length: "5".into(),
+                width: "5".into(),
+                height: "22".into(),
+                operation: Operation::Cut,
+                centred: false,
+            },
+            None,
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(cut_id).unwrap();
+        f.component = child;
+        f.participants = vec!["Target".into()];
+        // More than 4 body names exercises the `HashSet<&str>` body-name collision path.
+        f.body_names = vec!["Out1".into(), "Out2".into(), "Out3".into(), "Out4".into(), "Out5".into()];
+    }
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    // State immediately before `cut_id`.
+    let before = (*model.results[1].state).clone();
+    let steps = super::ImportDigests::default();
+
+    let eval_key = |doc: &Document, st: &ModelState| {
+        let vals = super::evaluation_values(doc).0;
+        let comps = super::ComponentDigests::of(doc);
+        let constructions = super::construction_indices(doc);
+        let f = doc.feature(cut_id).unwrap();
+        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, Some(st), &constructions);
+        let k = super::EvalKey::new(doc, &vals, f, fp, 11, 22, st, &steps, &constructions, &comps);
+        (k.reads.map(|(h, _)| h).unwrap(), k.relative.unwrap())
+    };
+
+    let base = eval_key(&doc, &before);
+
+    // 1. Thread changes: thread on `Target` changes both `reads` and `relative`; thread on
+    //    unrelated `Other` changes `reads` only.
+    let sample_thread = |body: &str, designation: &str| ThreadInfo {
+        feature: 99,
+        body: body.into(),
+        designation: designation.into(),
+        major_diameter: 8.0,
+        radius: 4.0,
+        pitch: 1.25,
+        internal: true,
+        axis_point: Vec3::ZERO,
+        axis: solidcraft_geom::UnitVec3::Z,
+        start: 0.0,
+        end: 10.0,
+        form: ThreadForm::Metric,
+        hand: ThreadHand::Right,
+        starts: 1,
+    };
+    let mut with_other_thread = before.clone();
+    with_other_thread.threads.push(sample_thread("Other", "M8"));
+    let k_other_thread = eval_key(&doc, &with_other_thread);
+    assert_ne!(k_other_thread.0, base.0, "unrelated thread still changes `reads`");
+    assert_eq!(k_other_thread.1, base.1, "unrelated thread does not change `relative`");
+
+    let mut with_target_thread = before.clone();
+    with_target_thread.threads.push(sample_thread("Target", "M8"));
+    let k_target_m8 = eval_key(&doc, &with_target_thread);
+    assert_ne!(k_target_m8.0, base.0);
+    assert_ne!(k_target_m8.1, base.1);
+
+    with_target_thread.threads[0].pitch = 1.0;
+    let k_target_fine = eval_key(&doc, &with_target_thread);
+    assert_ne!(k_target_fine.0, k_target_m8.0);
+    assert_ne!(k_target_fine.1, k_target_m8.1);
+
+    // 2. Component ancestry changes: renaming `Grand` (depth 2 ancestor) or `Child` changes
+    //    `relative`; renaming an unrelated sibling does not.
+    let mut doc_sibling = doc.clone();
+    doc_sibling.components.iter_mut().find(|c| c.id == unrelated).unwrap().name = "RenamedSibling".into();
+    assert_eq!(eval_key(&doc_sibling, &before).1, base.1, "unrelated component does not change `relative`");
+
+    let mut doc_ancestor = doc.clone();
+    doc_ancestor.components.iter_mut().find(|c| c.id == grand).unwrap().name = "RenamedGrand".into();
+    assert_ne!(eval_key(&doc_ancestor, &before).1, base.1, "ancestor rename must invalidate `relative`");
+
+    let mut doc_child = doc.clone();
+    doc_child.components.iter_mut().find(|c| c.id == child).unwrap().name = "RenamedChild".into();
+    assert_ne!(eval_key(&doc_child, &before).1, base.1, "component rename must invalidate `relative`");
+
+    // 3. Body-name collision check (> 4 names): renaming an unrelated body to another non-colliding
+    //    name keeps `relative`, while renaming it to match `f.body_names` invalidates both keys.
+    let mut renamed_unrelated = before.clone();
+    renamed_unrelated.bodies[1].name = "StillUnrelated".into();
+    assert_eq!(eval_key(&doc, &renamed_unrelated).1, base.1, "non-colliding unrelated rename must keep `relative`");
+    let mut colliding = before.clone();
+    colliding.bodies[1].name = "Out5".into();
+    let k_colliding = eval_key(&doc, &colliding);
+    assert_ne!(k_colliding.0, base.0);
+    assert_ne!(k_colliding.1, base.1);
 }
 
 /// Multi-body `join` pre-filters targets by inflated exact bounds before calling `Body::meets`,

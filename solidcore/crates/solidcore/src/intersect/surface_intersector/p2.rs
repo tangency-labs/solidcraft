@@ -1153,8 +1153,10 @@ impl SurfaceIntersector<'_> {
     /// singular and coincident points are not. A crossing point is degenerate only
     /// when it lies on a natural boundary tangent to the other surface (normal
     /// perpendicular to the boundary within `SM_DEG2RAD(2)`, taken as degrees by
-    /// `IsPerpendicularTo`) and, on both sides, the boundary/surface gap function
-    /// diverges monotonically from the point (or the side is too short to sample).
+    /// `IsPerpendicularTo`; on a closed direction's seam, the boundary along the
+    /// intersection curve, [`SurfaceIntersector::boundary_tangency`]) and, on both sides,
+    /// the boundary/surface gap function diverges monotonically from the point (or the
+    /// side is too short to sample).
     ///
     /// # Errors
     ///
@@ -1279,25 +1281,58 @@ impl SurfaceIntersector<'_> {
     /// The natural boundaries of surface `s` the point is on and whether they are
     /// tangent to the other surface (the first part of
     /// `ClassifyBoundaryStartPointIntersection`).
+    ///
+    /// Not upstream (solidcraft#19692): on the seam of a closed direction the boundary is
+    /// tangent only where it runs along the intersection curve, its tangent parallel to
+    /// the crossing point's curve direction (`n1 x n2`); an end of the domain keeps
+    /// upstream's test, the boundary's tangent perpendicular to the other surface's normal.
+    /// The tangent lies in this surface's tangent plane, so its dot with the other normal
+    /// is the sine of the angle between the normals times the sine of the tangent's angle
+    /// to the curve: wherever the two surfaces cross at less than the tolerance (a
+    /// cylinder 1e-4 inside a sphere crosses it at 4.3e-4 rad) every boundary passes
+    /// upstream's test, one the curve crosses square on too. At an end of the domain that
+    /// is what keeps two surfaces hugging each other within the tolerance from starting a
+    /// curve there (tube ends meeting a hair off coincident, `wr579`, `wr580`: the
+    /// crossing's own direction is off the end circle by 0.3 to 1.5 rad there, the normals
+    /// 2.4e-5 apart). Across a seam the surface goes on and so does the curve, so a crossing
+    /// of the seam is no end of it: taken for a touching point, the sphere's seam crossing
+    /// was traced to from the curve's pieces on the seam's two sides, which stopped short
+    /// of it at different points (their place across the curve is resolved only to the
+    /// tolerance over the angle), and the faces they cut did not close. A tangent parallel
+    /// to the curve is perpendicular to both normals, so the seams this takes as tangent
+    /// are among upstream's.
     fn boundary_tangency(&self, point: &TsectPnt, s: SrfIndex) -> BoundaryTangency {
-        // IsPerpendicularTo takes degrees: upstream passes the radian value as is
+        // upstream's SM_DEG2RAD(2), which IsPerpendicularTo takes as degrees (kept as is)
         let angle_tol = deg2rad(2.0);
         let uv = point.uv_pos(s);
         let domain = self.domain(s);
         let other_norm = point.srf_norm(other(s));
+        let curve = point.crv_deriv();
+        let (closed_u, closed_v) = match s {
+            SrfIndex::First => (self.closed_u[0], self.closed_v[0]),
+            SrfIndex::Second => (self.closed_u[1], self.closed_v[1]),
+        };
+        // a seam runs along the curve; an end lies along the other surface
+        let tangent = |boundary: Vec3, seam: bool| {
+            if seam {
+                boundary.is_parallel_to(curve, angle_tol)
+            } else {
+                other_norm.is_perpendicular_to(boundary, angle_tol)
+            }
+        };
         let tan_u = point.srf_du(s);
         let tan_v = point.srf_dv(s);
         let u = if are_same(domain.min().x, uv.x) {
-            Some((other_norm.is_perpendicular_to(tan_v, angle_tol), tan_u))
+            Some((tangent(tan_v, closed_u), tan_u))
         } else if are_same(domain.max().x, uv.x) {
-            Some((other_norm.is_perpendicular_to(tan_v, angle_tol), -tan_u))
+            Some((tangent(tan_v, closed_u), -tan_u))
         } else {
             None
         };
         let v = if are_same(domain.min().y, uv.y) {
-            Some((other_norm.is_perpendicular_to(tan_u, angle_tol), tan_v))
+            Some((tangent(tan_u, closed_v), tan_v))
         } else if are_same(domain.max().y, uv.y) {
-            Some((other_norm.is_perpendicular_to(tan_u, angle_tol), -tan_v))
+            Some((tangent(tan_u, closed_v), -tan_v))
         } else {
             None
         };
