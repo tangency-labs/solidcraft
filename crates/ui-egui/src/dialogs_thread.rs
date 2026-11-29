@@ -27,7 +27,7 @@ use solidcraft_kernel::threads as kernel_threads;
 use crate::dialogs::{Dialog, HoleOpts, Kind, combo, edge_sel, face_sel, form_row, object_point, plane_sel, put, set_object_accepting};
 use crate::selection::{Accept, EDGES, FACES, PLANES, SelInput};
 use crate::ui_kit::{StatusTone, choice_row, expr_row, hint_row, text_row};
-use solidcraft_ui_text::tr;
+use solidcraft_ui_text::tr_by_id;
 
 // ---------------------------------------------------------------------------------------------
 // The thread service, as the dialogs read it
@@ -453,7 +453,7 @@ pub(crate) fn hole_rows(ui: &mut egui::Ui, doc: &Document, opts: &mut HoleOpts) 
         opts.custom_rows = None;
         enter |= size_rows(ui, doc, series, opts);
     }
-    let hint = if custom { tr("thread.custom_hint") } else { "M5, M5x0.5, 1/4-20 UNC" };
+    let hint = if custom { tr!("thread.custom_hint") } else { "M5, M5x0.5, 1/4-20 UNC" };
     let response = form_row(ui, "Designation", |ui| crate::ui_kit::cell_editor(ui, designation_id, &mut opts.thread, hint, false));
     if response.changed() {
         if evaluated_designation(doc, &opts.thread) != opts.thread {
@@ -504,10 +504,10 @@ pub(crate) fn hole_rows(ui: &mut egui::Ui, doc: &Document, opts: &mut HoleOpts) 
             drill_enter = submitted;
         }
         (Some(_), None) => {
-            ui.label(tr("hole.no_drill"));
+            ui.label(tr!("hole.no_drill"));
         }
         (None, _) => {
-            ui.label(tr("thread.select_size"));
+            ui.label(tr!("thread.select_size"));
         }
     });
     // The hole the class allows, one line under the drill: the drills the class accepts, its limits
@@ -964,7 +964,7 @@ impl CustomRows {
         use solidcraft_engine::doc::expr::Kind as Quantity;
         let value = |row: &str, text: &str, kind: Quantity| {
             doc.eval(&doc.with_design_unit(text.trim(), kind), kind)
-                .map_err(|e| solidcraft_ui_text::format("thread.custom_row_error", &[("row", tr(row)), ("why", &e.to_string())]))
+                .map_err(|e| solidcraft_ui_text::format("thread.custom_row_error", &[("row", tr_by_id(row)), ("why", &e.to_string())]))
         };
         let chosen = CUSTOM_PROFILES.get(self.profile).map_or(CustomProfile::V(60.0), |(_, profile)| *profile);
         let profile =
@@ -1103,7 +1103,7 @@ pub(crate) fn rows(
 
     let hint = if custom {
         enter |= custom_rows(ui, doc, designation, suggested, &mut o.custom, side.diameter);
-        tr("thread.custom_hint").to_string()
+        tr!("thread.custom_hint").to_string()
     } else {
         // The size list shows the size the designation comes to now; a size chosen from it takes
         // the place of a text parameter or expression.
@@ -1113,7 +1113,7 @@ pub(crate) fn rows(
         if evaluated != before {
             *designation = evaluated;
         }
-        solidcraft_ui_text::format("thread.fits_the_face", &[("example", &example(s, internal == Some(true)))])
+        tr!("thread.fits_the_face", example = &example(s, internal == Some(true)))
     };
     let (submitted, changed) = text_row(ui, "Designation", designation, &hint);
     enter |= submitted;
@@ -1181,11 +1181,11 @@ pub(crate) fn rows(
             o.tip = c.1;
         }
         if o.tip != ThreadTip::None {
-            enter |= hint_row(ui, "Chamfer Angle", &mut o.chamfer_angle, tr("ui.iso_4753"));
+            enter |= hint_row(ui, "Chamfer Angle", &mut o.chamfer_angle, tr!("ui.iso_4753"));
             // ISO 4753 gives an ISO metric shaft's depth (the catalogue's `tip`); every other
             // thread's default goes as far past its root, which the thread works out.
             let iso_4753 = !internal.unwrap_or(false) && entry(s).tip == Some(TipStandard::Iso4753);
-            enter |= hint_row(ui, "Chamfer Depth", &mut o.chamfer_depth, if iso_4753 { tr("ui.iso_4753") } else { "" });
+            enter |= hint_row(ui, "Chamfer Depth", &mut o.chamfer_depth, if iso_4753 { tr!("ui.iso_4753") } else { "" });
         }
         enter |= end_rows(ui, &mut o.ease_out);
         // A square end of a modelled thread can run down to a blind hole's bottom (#22616).
@@ -1251,7 +1251,7 @@ pub(crate) fn end_rows(ui: &mut egui::Ui, ease: &mut Ease) -> bool {
     if !ease.fade {
         return false;
     }
-    let hint = if ease.short { tr("thread.fade_short") } else { tr("thread.fade_standard") };
+    let hint = if ease.short { tr!("thread.fade_short") } else { tr!("thread.fade_standard") };
     hint_row(ui, "Fade Length", &mut ease.length, hint)
 }
 

@@ -274,6 +274,12 @@ impl Document {
         if let Some(err) = self.driven_timeline_violations().1 {
             return Err(DocError::Expr(err));
         }
+        // A sketch's dimension that would depend on itself through a driven dimension of the same
+        // sketch (#11138). Checked here, before a change is kept, and not on every evaluation of
+        // the parameters: it solves the sketches that do this.
+        if let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self)) {
+            return Err(DocError::Expr(err));
+        }
         Ok(())
     }
 
@@ -294,7 +300,9 @@ impl Document {
         for (name, e, _) in self.all_param_exprs() {
             refs_map.insert(name, expr::references(&e));
         }
-        let first_bad = |start: &[String], feat_idx: usize| -> Option<String> {
+        // `own`: a driven dimension of the feature itself is allowed (a sketch's planar
+        // dimensions, #11138; `own_driven_problem` refuses the loops).
+        let first_bad_in = |start: &[String], feat_idx: usize, own: bool| -> Option<String> {
             let mut stack: Vec<String> = start.to_vec();
             let mut seen: BTreeSet<String> = BTreeSet::new();
             while let Some(cur) = stack.pop() {
@@ -303,6 +311,7 @@ impl Document {
                 }
                 if let Some(&(owner_idx, owner_name)) = driven_owner.get(cur.as_str())
                     && owner_idx >= feat_idx
+                    && !(own && owner_idx == feat_idx)
                 {
                     return Some(if owner_idx == feat_idx {
                         format!("circular reference: driven dimension `{cur}` cannot be used in the sketch `{owner_name}` that defines it")
@@ -318,6 +327,7 @@ impl Document {
             }
             None
         };
+        let first_bad = |start: &[String], feat_idx: usize| first_bad_in(start, feat_idx, false);
         let mut param_errors: BTreeMap<String, String> = BTreeMap::new();
         let mut first_error: Option<String> = None;
         for (feat_idx, f) in self.features.iter().enumerate() {
@@ -337,8 +347,10 @@ impl Document {
                 }
             }
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                for p in sketch.dimension_params() {
-                    if let Some(err) = first_bad(std::slice::from_ref(p), feat_idx) {
+                let planar = sketch.constraints.iter().filter_map(|c| c.param.as_ref()).map(|p| (p, true));
+                let wire = sketch.wire_constraints.iter().filter_map(|c| c.param.as_ref()).map(|p| (p, false));
+                for (p, own) in planar.chain(wire) {
+                    if let Some(err) = first_bad_in(std::slice::from_ref(p), feat_idx, own) {
                         param_errors.entry(p.clone()).or_insert_with(|| err.clone());
                         first_error.get_or_insert(err);
                     }

@@ -337,8 +337,8 @@ fn the_series_lists_are_the_catalogues_under_its_groups() {
     for c in &catalogue {
         let label = series_label(c.item);
         assert_eq!(label, format!("thread.series.{}", threads::series_key(c.item)));
-        assert_ne!(solidcraft_ui_text::tr(label), label, "{label}: a message of its own");
-        assert_ne!(solidcraft_ui_text::tr(group_label(c.group)), group_label(c.group), "{}", c.group_name);
+        assert_ne!(solidcraft_ui_text::tr_by_id(label), label, "{label}: a message of its own");
+        assert_ne!(solidcraft_ui_text::tr_by_id(group_label(c.group)), group_label(c.group), "{}", c.group_name);
         assert_eq!(group_of(c.item), Some(c.group));
     }
     let mut h = shaft();
