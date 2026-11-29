@@ -103,7 +103,7 @@ fn unknown(id: &str) -> Verdict {
 }
 
 /// Parameter names that hold a file or folder and nothing else.
-const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", "filename", "target_path"];
+const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", "filename", "target_path", "output_path"];
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
 /// pattern's curve ids, an occurrence's ids; `source`: a feature or body). They name a file only
@@ -461,8 +461,13 @@ mod tests {
             ("solid.box", json!({"path": "../x.step"})),
             ("solid.box", json!({"paths": ["a/b.step"]})),
             ("solid.box", json!({"dir": "out"})),
+            ("motion.simulate", json!({"duration": 1, "output_path": "run.json"})),
         ] {
             assert!(matches!(exec(id, p.clone()), Verdict::Ask(_)), "{id} {p}");
+        }
+        // A simulation that writes no file runs without a question.
+        for p in [json!({"duration": 1}), json!({"duration": 1, "output_path": null})] {
+            assert!(!matches!(exec("motion.simulate", p.clone()), Verdict::Ask(_)), "{p}");
         }
     }
 
@@ -501,7 +506,7 @@ mod tests {
     /// spellings exists either.
     #[test]
     fn the_assistant_bridge_is_never_the_agents() {
-        for m in ["assistant.list", "assistant.read", "assistant.send", "assistant.stop"] {
+        for m in ["assistant.list", "assistant.read", "assistant.send", "assistant.stop", "assistant.reset", "assistant.wait"] {
             assert!(!METHODS.contains(&m), "{m}");
             for params in [json!({}), json!({"document": "x"}), json!({"prompt": "hello", "document": "x"})] {
                 assert!(matches!(request(m, &params, 0), Verdict::Refuse(e) if e.contains(m)), "{m} {params}");
@@ -511,7 +516,7 @@ mod tests {
             assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
         }
         // Nor as a step of an engine call: a batch or `engine.execute` runs commands only.
-        for m in ["assistant.send", "assistant.stop"] {
+        for m in ["assistant.send", "assistant.stop", "assistant.reset", "assistant.wait"] {
             assert!(!matches!(exec(m, json!({"prompt": "x"})), Verdict::Run { .. }), "{m} as a command");
             let batch = json!({"commands": [{"command": "solid.box"}, {"command": m, "params": {"prompt": "x"}}]});
             assert!(!matches!(request("engine.batch", &batch, 0), Verdict::Run { .. }), "{m} in a batch");
