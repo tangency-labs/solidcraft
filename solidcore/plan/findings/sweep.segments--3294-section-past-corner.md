@@ -33,6 +33,31 @@ than the arc's omitted-corner band (the reach the closed path's sweep still take
 axis) makes the sweep a refusal. A section reaching the axis exactly (its inner wall closing to
 an edge) is not past and builds as before.
 
+**The old bodies, measured.** At `main` f9b6d73f25, with `SweepFrame::Follow` and `cap`, the
+curve sweep built each case below with `check(CheckLevel::All)` valid: round a closed path
+`sweep_placed` (route `Curve(Follow)`) and `curve_sweep` gave the same body; along an open path
+`curve_sweep` built it and `sweep_placed` took the exact route, which refused with status 1025,
+as `sweep_round_closed_path` did round every closed path here. The union is taken from the geometry, not from a sweep: each slice `z` of
+the section is one interval `[a, b]` in from the path with `a < R`; round a quarter corner the
+straight walls overlap in a `(b - R)^2` square that Pappus counts twice, and the part past the
+axis sweeps a quarter disc of radius `b - R` that Pappus counts negatively, so the union is
+Pappus less `(1 - pi/4) (b - R)^2` per corner and slice. For the #23824 frame that is the
+offset rounded rectangle less the sharp-cornered inner rectangle.
+
+| Case (path) | Old body | Faces | Pappus | Union |
+|---|---|---|---|---|
+| #3294 lip (R3, closed) | 2104.934593 | 56 | 2104.934593 | 2104.563761 |
+| #23824 w = 2.1 (R2, closed) | 489.578757 | 36 | 489.578757 | 489.570173 |
+| #23824 w = 3 (R2, closed) | 699.398224 | 36 | 699.398224 | 698.539816 |
+| pipe r = 2.5 (R2, closed) | 2288.775335 | 9 | 2288.775335 | 2288.421266 |
+| w = 2.1 (R2, open) | 130.794689 | 14 | 130.794689 | 130.792543 |
+| R3 then R1.5, w = 2 (open) | 162.274334 | 22 | 162.274334 | 162.220683 |
+
+Every old body is the Pappus value, overlap counted twice, so these routes are refused. In
+SolidCraft a profile past a bend never reaches them: `crates/kernel/src/smlib_sweeps.rs`
+(`swept_run`, `bends_reached`) cuts the profile along each bend's axis it crosses, turns each
+side on its own and joins them with the runs between (solidcraft#12126), which builds the union.
+
 **Not covered.** A section that overlaps a far part of the path (a hairpin, or one wider than
 the loop), paths with spline pieces (where the same bound is `1 / kappa` at the curvature's
 largest), upright sweeps (`SweepFrame::Upright`), paths of arcs about one axis (a revolve,
