@@ -210,6 +210,12 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             if continuity == ops_net::Continuity::G2 { "G2" } else { "G1" },
             label(uc)
         )),
+        R::LeansOffFace { curve, boundary, degrees } => {
+            let (c, b) = (label(curve), label(boundary));
+            invalid(format!(
+                "{c} leaves the face of {b} at {degrees:.2}° where it meets it: make {c} tangent to the face there, or set {b} to Position"
+            ))
+        }
         R::TurnsBack { v: vc, u: uc } => invalid(format!("{} turns back over the face of {} where it meets it", label(vc), label(uc))),
         R::CurvatureOff { v: vc, u: uc, got, want } => invalid(format!(
             "{} meets the G2 boundary {} with a normal curvature of {got:.5} /mm where the face has {want:.5} /mm: it must follow the face's curvature there",
@@ -762,6 +768,21 @@ mod tests {
     fn sheet() -> Body {
         let sq = Loop2::polygon(&[Vec2::new(0.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 0.0), Vec2::new(0.0, 0.0)]);
         patch_region(&Plane::XY, &Region2 { outer: sq, holes: vec![] }).unwrap()
+    }
+
+    /// A curve that leans out of a conditioned face is named with that face's curve, the angle,
+    /// and what to change.
+    #[test]
+    fn a_curve_leaning_off_a_face_is_described() {
+        let u = [line3("U1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0))];
+        let v = [line3("V1", Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0))];
+        let r = NetworkSurfaceRefusal::LeansOffFace {
+            curve: CurveId { family: Family::V, index: 0 },
+            boundary: CurveId { family: Family::U, index: 0 },
+            degrees: 0.5,
+        };
+        let KernelError::Invalid(m) = describe(r, &u, &v) else { panic!("not an invalid input") };
+        assert_eq!(m, "V1 leaves the face of U1 at 0.50° where it meets it: make V1 tangent to the face there, or set U1 to Position");
     }
 
     /// A Coons patch of four lines bounding the hyperbolic paraboloid z = x·y/10: every point of

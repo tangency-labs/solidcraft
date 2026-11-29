@@ -126,6 +126,14 @@ const DIRECTION_SAMPLES: [f64; 2] = [0.25, 0.75];
 /// peak (computed for 0 to 12 halvings, with spans beyond the graded ones from a quarter to
 /// four times as wide as the last of them).
 const CORNER_PEAK: f64 = 0.171;
+/// The largest value in a fit's end span, in units of the span's width `h`, of the cubic spline
+/// with values 0 at every break, slope 1 at that end and slope `m₁` at the next break: the
+/// misfit a slope error of 1 at the end leaves there ([`fit_direction`]). In the end span it
+/// is `h (τ (1 − τ)² − m₁ τ² (1 − τ))`. The continuity of the second derivative at the next
+/// break gives `2 (h + h₁) m₁ = −h₁ − h m₂`; with `|m₂|` below `|m₁|` (each slope a fraction of
+/// the one before), `|m₁| < 1/2` for any next span `h₁` (`2 − √3` on even spans), and the cubic
+/// stays below `0.193 h`.
+const LEAN_PEAK: f64 = 0.2;
 /// Fewest spans the fitting starts with in one direction.
 const MIN_SPANS: usize = 8;
 /// Samples of a curve's arc-length table (its joints are added to them).
@@ -424,6 +432,18 @@ pub enum NetworkSurfaceRefusal {
         /// The conditioned curve's continuity.
         continuity: Continuity,
         /// The angle to the face (degrees).
+        degrees: f64,
+    },
+    /// A curve that crosses a conditioned curve with its tangent leaning out of that curve's
+    /// face by less than [`NetworkSurfaceRefusal::LeavesFace`] refuses, but by more than its
+    /// fit can take: the curve is fitted with the face's tangent as its end derivative, so the
+    /// lean is a slope error at its end ([`LEAN_PEAK`]).
+    LeansOffFace {
+        /// The curve that leans.
+        curve: CurveId,
+        /// The conditioned curve whose face it leans out of.
+        boundary: CurveId,
+        /// The angle between its tangent and the face's tangent plane (degrees).
         degrees: f64,
     },
     /// A crossing curve that turns back over the face of the conditioned curve.
@@ -1077,10 +1097,25 @@ struct Target<'f> {
     tol: f64,
     /// The sharpest joint of the curve it follows, named when it cannot be fitted.
     joint: Option<(Vec3, f64)>,
+    /// At each end, where the curve crosses a conditioned curve: how its own tangent leans out
+    /// of that curve's face.
+    lean: [Option<Lean>; 2],
 }
 
-/// The worst fit so far: how far past its tolerance, what, how far off, and the joint to name.
-type Worst = (f64, Fitted, f64, Option<(Vec3, f64)>);
+/// How a curve's tangent leans out of a conditioned face where it crosses it: the conditioned
+/// curve, the tangent's part along the face's normal (`|d1| sin θ`, per unit of the network
+/// parameter: the slope error of the curve's fit there, which takes the face's tangent as end
+/// derivative) and the angle `θ` (degrees).
+#[derive(Clone, Copy, Debug)]
+struct Lean {
+    boundary: CurveId,
+    slope: f64,
+    degrees: f64,
+}
+
+/// The worst fit so far: how far past its tolerance, what, how far off, the joint to name, and
+/// the lean that accounts for it ([`fit_direction`]).
+type Worst = (f64, Fitted, f64, Option<(Vec3, f64)>, Option<Lean>);
 
 /// The interpolation of one pattern of end conditions in a direction's space: values at the
 /// breaks, the derivatives a target gives at each end, and in place of each derivative it does
@@ -1206,11 +1241,23 @@ fn fit_direction(
                 .collect::<Step<_>>()?;
             let ctrl = fit.interp.fit(&data)?;
             for k in 0..spans {
+                let h = br(k + 1) - br(k);
+                // A lean at the crossing this span ends at, if it accounts for a misfit here:
+                // the end slope error leaves at most LEAN_PEAK h |d1| sin θ in the end span, and
+                // that is at least the part of the misfit past the tolerance, so without the lean
+                // the span would be within it.
+                let end = match (k == 0, k + 1 == spans) {
+                    (true, _) => Some(0),
+                    (_, true) => Some(1),
+                    _ => None,
+                };
+                let lean = end.and_then(|e| tg.lean.get(e).copied().flatten());
                 for q in DIRECTION_SAMPLES {
-                    let t = br(k) + (br(k + 1) - br(k)) * q;
+                    let t = br(k) + h * q;
                     let off = space.eval(&ctrl, t, 0)?.distance((tg.value)(t)?);
                     if off > tg.tol && worst.as_ref().is_none_or(|(w, ..)| off / tg.tol > *w) {
-                        worst = Some((off / tg.tol, tg.what, off, tg.joint));
+                        let lean = lean.filter(|l| LEAN_PEAK * h * l.slope >= off - tg.tol);
+                        worst = Some((off / tg.tol, tg.what, off, tg.joint, lean));
                     }
                 }
             }
@@ -1218,7 +1265,15 @@ fn fit_direction(
         }
         match worst {
             None => return Ok((space, ctrls)),
-            Some((_, what, off, joint)) if spans * 2 > MAX_SPANS => {
+            Some((_, what, off, joint, lean)) if spans * 2 > MAX_SPANS => {
+                // A curve whose misfit its lean out of a face accounts for is refused as leaning.
+                if let (Fitted::Curve(curve), Some(l)) = (what, lean) {
+                    return refuse(NetworkSurfaceRefusal::LeansOffFace {
+                        curve,
+                        boundary: l.boundary,
+                        degrees: l.degrees,
+                    });
+                }
                 // A joint is named only when it turns: pieces that meet tangent are no corner.
                 return refuse(NetworkSurfaceRefusal::NotFitted {
                     what,
@@ -1802,6 +1857,22 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
     }
     // The fitting tolerance of each field (first cross derivative): 1e-4 of its size.
     let mut field_tols: Vec<f64> = Vec::new();
+    // How each curve leans out of the faces of the conditioned curves it crosses, at its ends.
+    let (u_ids, v_ids): (Vec<CurveId>, Vec<CurveId>) = (
+        us.iter().map(|t| t.id).collect(),
+        vs.iter().map(|t| t.id).collect(),
+    );
+    let leans = |ends: &[Option<EndCondition>], ids: &[CurveId], k: usize| {
+        [0, 1].map(|e| {
+            let c = ends.get(e)?.as_ref()?;
+            let &(slope, degrees) = c.lean.get(k)?;
+            Some(Lean {
+                boundary: *ids.get(c.curve)?,
+                slope,
+                degrees,
+            })
+        })
+    };
 
     // Fit the u-direction: the u-curves, then each condition's first and second derivatives.
     // The fields take no derivative at their ends: at a corner the surface's twist is not theirs.
@@ -1845,6 +1916,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                 ders,
                 tol: tol.fit,
                 joint,
+                lean: leans(&ends_v, &v_ids, i),
             });
         }
         for cond in ends.iter().flatten() {
@@ -1870,6 +1942,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                     ders: [Vec::new(), Vec::new()],
                     tol: tolerance,
                     joint: None,
+                    lean: [None, None],
                 });
             }
         }
@@ -1945,6 +2018,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                 ders,
                 tol: tol.fit,
                 joint,
+                lean: leans(&ends, &u_ids, j),
             });
         }
         for cond in ends_v.iter().flatten() {
@@ -1966,6 +2040,7 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
                 ders: [Vec::new(), Vec::new()],
                 tol: tolerance,
                 joint: None,
+                lean: [None, None],
             });
         }
         fit_direction(&base_v, end_order, &mut targets)?
@@ -2330,6 +2405,7 @@ fn end_conditions(
             neighbour: None,
             at: Vec::new(),
             corr: [None, None, None, None],
+            lean: Vec::new(),
         };
         if nu >= 2 {
             let k = if end == 0 { 1 } else { nu - 2 };
@@ -2350,8 +2426,9 @@ fn end_conditions(
             if !gt(len, 0.0) {
                 return refuse(NetworkSurfaceRefusal::NoDirection { v: vl, u: ul });
             }
-            if d1.dot(frame.n).abs() > det::sin(TANGENT_TOL) * len {
-                let degrees = det::asin((d1.dot(frame.n).abs() / len).clamp(0.0, 1.0)).to_degrees();
+            let lean = d1.dot(frame.n).abs();
+            let degrees = det::asin((lean / len).clamp(0.0, 1.0)).to_degrees();
+            if lean > det::sin(TANGENT_TOL) * len {
                 return refuse(NetworkSurfaceRefusal::LeavesFace {
                     v: vl,
                     u: ul,
@@ -2383,6 +2460,7 @@ fn end_conditions(
                 kt = d2.dot(frame.t);
             }
             values.push([a, c, kb, kt]);
+            cond.lean.push((lean, degrees));
         }
         cond.at = values;
         if let Some(slot) = ends.get_mut(end) {
@@ -2889,6 +2967,8 @@ struct EndCondition {
     neighbour: Option<(usize, f64)>,
     at: Vec<[f64; 4]>,
     corr: [Option<Vec<f64>>; 4],
+    /// Each crossing curve's lean out of the face there: `|d1| sin θ` and `θ` (degrees).
+    lean: Vec<(f64, f64)>,
 }
 
 impl EndCondition {
@@ -4650,22 +4730,66 @@ mod tests {
                 (s, c),
             )
         };
-        // 0.5°: each curve is fitted with the crossing face's field as its end derivative, so
-        // its own tangent, 0.5° out of the other face, is a misfit at its end that no number
-        // of spans takes (as on main for a crossing curve that leans out of its face within
-        // the 1°). Taking the curve's lean into the field is a follow-up.
+        // 0.05°: builds. 0.5°: each curve is fitted with the crossing face's field as its end
+        // derivative, so its own tangent, 0.5° out of the other face, is a misfit at its end
+        // that no number of spans takes (as on main for a crossing curve that leans out of its
+        // face within the 1°): refused as leaning, naming the first u-curve and the first
+        // v-curve's face. Taking the curve's lean into the field is a follow-up.
+        let (us, vs, _) = net(0.05);
+        built(us, vs);
         let (us, vs, _) = net(0.5);
-        let r = network_surface(us, vs, TOL).unwrap();
+        let r = refused(us, vs);
         assert!(
-            matches!(r, Err(NetworkSurfaceRefusal::NotFitted { what: Fitted::Curve(id), .. }) if id == u_id(0)),
-            "{:?}",
-            r.map(|_| "built")
+            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, degrees }
+                if curve == u_id(0) && boundary == v_id(0) && (degrees - 0.5).abs() < 1e-6),
+            "{r:?}"
         );
         let (us, vs, _) = net(5.0);
         let r = refused(us, vs);
         assert!(
             matches!(r, NetworkSurfaceRefusal::CreasedCorner { u, v, degrees }
                 if u == u_id(0) && v == v_id(0) && (degrees - 5.0).abs() < 1e-6),
+            "{r:?}"
+        );
+    }
+
+    /// A crossing curve that leans out of a G1 face by less than the 1° that
+    /// [`NetworkSurfaceRefusal::LeavesFace`] refuses (#23840): the first u-curve G1 against the
+    /// plane z = 0, the first v-curve a straight line rising at `θ` from it. Its fit takes the
+    /// face's tangent as end derivative, a slope error of `10 sin θ` per unit, which leaves
+    /// `0.17 h · 10 sin θ` in the end span of width `h` (at least 1/512): within the 1e-5 mm
+    /// fit tolerance for 0.05° (1.4e-6 at 1/128 already), not for 0.5° (2.9e-5 at 1/512). So
+    /// 0.05° builds and 0.5° is refused as leaning, naming both curves and the angle. A curve
+    /// with a kink that meets the face tangent to it is still not fitted.
+    #[test]
+    fn a_curve_leaning_out_of_a_face_is_refused_as_leaning() {
+        let net = |theta: f64, kink: f64| {
+            let rise = 10.0 * det::tan(theta.to_radians());
+            let u0 = NetworkCurve {
+                curve: Box::new(F(|t: f64| v(10.0 * t, 0.0, 0.0))),
+                condition: Some((Continuity::G1, Box::new(Plane) as Box<dyn CrossFace>)),
+            };
+            // straight, then bending up by `kink` per unit past 0.3
+            let v0 = curve(move |t: f64| v(0.0, 10.0 * t, rise * t + kink * (t - 0.3).max(0.0)));
+            let top = rise + 0.7 * kink;
+            (
+                vec![u0, line(v(0.0, 10.0, top), v(10.0, 10.0, 0.0))],
+                vec![v0, line(v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0))],
+            )
+        };
+        let (us, vs) = net(0.05, 0.0);
+        built(us, vs);
+        let (us, vs) = net(0.5, 0.0);
+        let r = refused(us, vs);
+        assert!(
+            matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, degrees }
+                if curve == v_id(0) && boundary == u_id(0) && (degrees - 0.5).abs() < 1e-3),
+            "{r:?}"
+        );
+        let (us, vs) = net(0.0, 6.0);
+        let r = refused(us, vs);
+        assert!(
+            matches!(r, NetworkSurfaceRefusal::NotFitted { what: Fitted::Curve(id), .. } if id == v_id(0)),
             "{r:?}"
         );
     }
