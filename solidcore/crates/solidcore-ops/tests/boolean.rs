@@ -6510,3 +6510,41 @@ fn mirrored_tabs_join_opposite_curved_wall_of_hollow_cylinder() {
         volume(&via_all)
     );
 }
+
+/// #23821: box `[-13, 3] × [-13, 13] × [0, 10]` less a cylinder of radius 3 about +Z through
+/// (0, 0), z -1..11, that touches the box face x = 3 along its line y = 0 and lies inside the
+/// box elsewhere: the bore goes through, `V = 16·26·10 − π·3²·10`. With the cylinder's seam
+/// turned a hair off that line (here by -1e-7 to -2e-6 rad, as a revolve sketch turned by as
+/// much puts it), the seam and the touching point on the box edge are one proto vertex, and
+/// the top and bottom faces cut each crossing circle there into a piece shorter than the
+/// tolerance and the rest of the circle, both between that one vertex. The rest was taken for
+/// the short piece's edge (only the short piece's midpoint was tested against it), made no
+/// edge, and the cut kept the box whole with the cylinder inside it as a void,
+/// `16·26·10 − π·3²·12`, without an error. At scale 0.05 the same held from -1e-7 to -5e-5
+/// rad, and -1e-4 was refused as a missed intersection.
+#[test]
+fn a_bore_tangent_to_a_box_face_with_its_seam_a_hair_off_the_tangent_line_cuts_through() {
+    all_fixes();
+    let seams_rad: [(f64, &[f64]); 2] = [
+        (1.0, &[0.0, -1e-7, -5e-7, -1e-6, -2e-6]),
+        (
+            0.05,
+            &[0.0, -1e-7, -1e-6, -5e-6, -1e-5, -2e-5, -5e-5, -1e-4],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (s, seams) in seams_rad {
+        let expected = s * s * s * (16.0 * 26.0 * 10.0 - PI * 9.0 * 10.0);
+        for &rad in seams {
+            let b = make_box([-13.0 * s, -13.0 * s, 0.0], [16.0 * s, 26.0 * s, 10.0 * s]).unwrap();
+            let c = cylinder_with_seam([0.0, 0.0, -s], 3.0 * s, 12.0 * s, rad * 180.0 / PI);
+            match boolean(b, c, BooleanOp::Subtract) {
+                Ok(Some(r)) if ((volume(&r) - expected) / expected).abs() < 1e-9 => {}
+                Ok(Some(r)) => wrong.push((s, rad, format!("{} of {expected}", volume(&r)))),
+                Ok(None) => wrong.push((s, rad, "empty".to_string())),
+                Err(e) => wrong.push((s, rad, e.to_string())),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

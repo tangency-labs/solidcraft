@@ -3770,7 +3770,70 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 return Ok((false, false));
             }
         }
+        // Not upstream (#23821): the same test the other way round. The midpoint test above
+        // reads only the stored definition's midpoint, so a short piece and the long rest of
+        // one closed curve, cut where it touches an edge a hair from its own seam, have the
+        // same two ends (one proto vertex) and the short piece's midpoint lies on the long
+        // piece's curve: the long piece was taken for the short one's edge, made none, and a
+        // cylinder cut tangent to a box face lost both its crossing circles. The incoming
+        // interval's midpoint is another branch where it lies provably farther than
+        // `TWO_BRANCHES_BEYOND_REACH` reaches from the stored piece (outside its certified
+        // box by that much) and outside both end balls.
+        if identical
+            && d.xsect_curve_3d != tgt_curve
+            && self
+                .incoming_midpoint_off_piece(k, geometry, d, tgt_curve, tgt_domain, start, end)?
+        {
+            return Ok((false, false));
+        }
         Ok((true, identical))
+    }
+
+    /// Not upstream (#23821): whether the midpoint of the incoming interval `tgt_curve` over
+    /// `tgt_domain` lies provably farther than [`TWO_BRANCHES_BEYOND_REACH`] times the two
+    /// curves' tolerances (the stored definition `d`'s and the manager's) from `d`'s piece of
+    /// curve, and outside the balls of the end proto vertices `start` and `end`. The distance
+    /// is bounded below by the distance to the piece's certified bounding box, shrunk by
+    /// `γ_4` for its rounding (three differences, a sum of squares, a root). `false` when the
+    /// midpoint or the box cannot be had: nothing is decided then.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a missing curve or a deleted proto vertex; those of
+    /// the certified box.
+    #[allow(clippy::too_many_arguments)]
+    fn incoming_midpoint_off_piece(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        d: &EdgeDefinition<O>,
+        tgt_curve: Option<O>,
+        tgt_domain: &Extent1d,
+        start: Option<ProtoVertexId>,
+        end: Option<ProtoVertexId>,
+    ) -> Result<bool> {
+        let Some(mid) = eval_point_or_no(k, curve_of(geometry, tgt_curve)?, tgt_domain.mid())?
+        else {
+            return Ok(false);
+        };
+        let Some(Some(piece)) = ignored(
+            curve_of(geometry, d.xsect_curve_3d)?.certified_bounding_box(k, &d.xsect_interval),
+        )?
+        else {
+            return Ok(false);
+        };
+        if !piece.is_defined() || piece.has_negative_volume() {
+            return Ok(false);
+        }
+        let reach = d.tolerance(k) + self.tolerance(k);
+        let apart = piece
+            .min_distance_squared(&crate::geom::extent3d::Extent3d::from_points(mid, mid))
+            .sqrt()
+            * (1.0 - gamma(4));
+        if apart.is_nan() || apart <= TWO_BRANCHES_BEYOND_REACH * reach {
+            return Ok(false);
+        }
+        Ok(!self.point_in_end_ball(k, mid, start, end)?)
     }
 
     /// Not upstream (#18475): whether the midpoint of the definition `d`'s interval lies
@@ -3796,9 +3859,24 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         else {
             return Ok(false);
         };
+        self.point_in_end_ball(k, mid, start, end)
+    }
+
+    /// Whether `p` lies within the ball (tolerance) of the proto vertex `start` or `end`.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted proto vertex.
+    fn point_in_end_ball(
+        &self,
+        k: &Kernel,
+        p: Point3,
+        start: Option<ProtoVertexId>,
+        end: Option<ProtoVertexId>,
+    ) -> Result<bool> {
         for pv in [start, end] {
             let v = self.pv(pv)?;
-            if mid.distance(v.position()) <= v.tolerance(k) {
+            if p.distance(v.position()) <= v.tolerance(k) {
                 return Ok(true);
             }
         }
