@@ -37,6 +37,7 @@ pub mod dogbone;
 pub mod drafting_profile;
 pub mod drawing;
 pub mod drawing_view;
+mod driven_own;
 pub mod end_cap;
 mod envelope;
 mod eval;
@@ -177,6 +178,7 @@ pub mod weld_spot;
 pub mod weld_stake;
 pub mod weld_stud;
 pub mod weld_surfacing;
+pub mod weld_tack;
 pub mod weld_tolerance;
 
 pub use assembly::BomType;
@@ -493,6 +495,9 @@ mod tab_slot_tests;
 mod tests;
 #[cfg(test)]
 mod tolerance_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod weld_motion_tests;
 
 mod anchor_frame;
 pub use anchor_frame::state_in_face_anchor_frame;
