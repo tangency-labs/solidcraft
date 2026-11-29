@@ -4675,3 +4675,37 @@ fn a_stretch_face_picked_first_on_y_takes_the_default_from_x() {
     // X typed: X stays, then Y.
     assert_eq!(start(Some("15 mm")), ["+x", "+y"]);
 }
+
+/// Stretch opened on a selected face (clicked before the tool): the face picks the body and is
+/// the face the cut is measured from, so a top face (Z) gives only the Z cut plane, parallel to
+/// it, and a side face only Y; the default X is not stretched (#20512).
+#[test]
+fn stretch_opened_on_a_selected_face_stretches_along_that_face_only() {
+    let opened_on = |normal: Vec3, point: Vec3| -> Vec<String> {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let st = h.app.session.model.state();
+        let body = st.bodies[0].name.clone();
+        let b = &st.bodies[0].body;
+        let face =
+            b.faces((b.size() * 2e-3).max(1e-3)).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| (n - normal).len() < 1e-6)).unwrap();
+        h.app.session.selection = vec![Sel::Face { body: body.clone(), index: face.index, point }];
+        let d = Dialog::for_command(&h.app, "solid.stretch").unwrap();
+        assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Body { name }] if *name == body), "{:?}", d.inputs[0].items);
+        assert_eq!(d.inputs[1].items.len(), 1, "the face is the cut's: {:?}", d.inputs[1].items);
+        h.app.dialog = Some(d);
+        h.frame();
+        let d = h.app.dialog.as_ref().unwrap();
+        let commands = apply_commands(&h.app, d).unwrap();
+        let p = commands
+            .iter()
+            .map(|(_, p)| if p.get("params").is_some() { p["params"].clone() } else { p.clone() })
+            .find(|p| p.get("stretches").is_some())
+            .unwrap_or_else(|| panic!("no stretch in {commands:?}"));
+        p["stretches"].as_array().unwrap().iter().map(|s| s["direction"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(opened_on(Vec3::new(0.0, 0.0, 1.0), Vec3::new(20.0, 15.0, 20.0)), ["+z"]);
+    assert_eq!(opened_on(Vec3::new(0.0, -1.0, 0.0), Vec3::new(20.0, 0.0, 10.0)), ["-y"]);
+    // An X face keeps X, toward it.
+    assert_eq!(opened_on(Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 15.0, 10.0)), ["-x"]);
+}

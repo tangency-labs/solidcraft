@@ -1749,6 +1749,17 @@ impl Dialog {
                 }
                 continue;
             }
+            // Stretch opened on a selected flat face: the face is the one the cut is measured from
+            // as well as the body's pick, so its axis is the one stretched, with the cut plane
+            // parallel to it, from the start (#20512).
+            if matches!(d.kind, Kind::Stretch { .. })
+                && let Sel::Face { body, index, .. } = sel
+                && planar_face(s, body, *index).is_some()
+                && let Some(faces) = d.inputs.get_mut(1)
+                && !faces.items.contains(sel)
+            {
+                faces.items.push(sel.clone());
+            }
             let as_body = match sel {
                 Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => Some(Sel::Body { name: body.to_string() }),
                 _ => None,
