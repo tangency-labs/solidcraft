@@ -943,6 +943,7 @@ impl Reader {
         }
         if !self.contour.is_empty() {
             let contour = std::mem::take(&mut self.contour);
+            self.placed = self.placed.saturating_add(1);
             self.items.push(Item { clear: self.clear, shape: Shape::Region(contour) });
         }
     }
@@ -979,7 +980,9 @@ impl Reader {
             });
         }
         if self.in_region {
-            self.count(1)?;
+            if (self.contour.len() as u64).saturating_add(self.placed) >= MAX_ENTITIES as u64 {
+                return Err(IoError::Invalid(format!("the Gerber layer has more than {MAX_ENTITIES} objects")));
+            }
             self.contour.push(seg);
             return Ok(());
         }

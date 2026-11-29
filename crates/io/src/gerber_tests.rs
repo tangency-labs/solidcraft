@@ -332,10 +332,11 @@ fn step_and_repeat_places_its_block_at_every_position() {
         Ok(r) => panic!("expected a refusal, got {} objects", r.items.len()),
         Err(e) => assert!(e.to_string().contains("step and repeat"), "{e}"),
     }
-    // One count for every segment of the layer, in a block or not. A region of 6/10 of the limit
-    // drawn once and one of 1/4 repeated twice are 11/10 of it: refused before the copy is made
-    // (counting the block's 1/2 alone would let it pass). The large region and the block alone,
-    // or the large region with 1/5 repeated twice (the limit exactly), stay within it.
+    // A region drawn once is one object, as on main, so a layer with no `%SR%` is never refused
+    // for the segments of its regions; a block's copies still count every segment. A region of
+    // 6/10 of the limit drawn once and one of 1/4 repeated twice are one object plus half the
+    // limit: within it, like the large region and the block alone, or the large region with 1/5
+    // repeated twice.
     let region = |n: usize| {
         let mut r = String::from("G36*X0Y0D02*");
         for k in 1..n {
@@ -349,10 +350,7 @@ fn step_and_repeat_places_its_block_at_every_position() {
     assert!(super::read(&format!("{head}{big}M02*"), true).is_ok());
     assert!(super::read(&format!("{head}%SRX2Y1I10J0*%{half}%SR*%M02*"), true).is_ok());
     assert!(super::read(&format!("{head}{big}%SRX2Y1I10J0*%{less}%SR*%M02*"), true).is_ok());
-    match super::read(&format!("{head}{big}%SRX2Y1I10J0*%{half}%SR*%M02*"), true) {
-        Ok(r) => panic!("expected a refusal, got {} objects", r.items.len()),
-        Err(e) => assert!(e.to_string().contains("step and repeat"), "{e}"),
-    }
+    assert!(super::read(&format!("{head}{big}%SRX2Y1I10J0*%{half}%SR*%M02*"), true).is_ok());
 }
 
 #[test]
