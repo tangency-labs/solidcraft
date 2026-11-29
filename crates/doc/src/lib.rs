@@ -172,6 +172,7 @@ pub mod weld_groove_revolved;
 pub mod weld_joints;
 pub mod weld_passes;
 pub mod weld_plug;
+pub mod weld_process;
 pub mod weld_projection;
 pub mod weld_seam;
 pub mod weld_spot;
