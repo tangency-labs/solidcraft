@@ -353,6 +353,54 @@ fn moving_one_hole_leaves_the_other_edges_clean() {
     assert_eq!(edges, others, "edges clean after the move");
 }
 
+/// Two kernels sharing their memos (`Kernel::share_memos`), as an application's pools of
+/// kernels do when an operation runs on one kernel and the check of its result on another: a
+/// plate checked clean on the first leaves its neighbourhoods clean for the second, whose
+/// check of the same plate skips what the first kernel's own second check skips, and gives
+/// the full check's lines. A kernel that shares
+/// nothing finds nothing clean. The plate with a corner moved and a body tolerance of 1e-7
+/// ([`another_body_tolerance_is_tested_again`]) is then tested again on the second kernel and
+/// refused there as in full, though the first found the plate it looks like clean.
+#[test]
+fn a_kernel_sharing_memos_skips_what_another_found_clean_and_reports_the_same() {
+    let make = || plate(2);
+    let want = full(&make);
+    assert!(want.is_empty(), "the plate is valid: {want:?}");
+    let mut first = Kernel::default();
+    let mut second = Kernel::default();
+    second.share_memos(&first.shared_memos());
+    assert_eq!(on(&mut first, &make), want, "the first kernel");
+    assert_eq!(on(&mut second, &make), want, "the second kernel");
+    let shared = second.check_memo.borrow().last_clean();
+    assert_eq!(on(&mut first, &make), want, "the first kernel again");
+    let again = first.check_memo.borrow().last_clean();
+    assert_eq!(
+        shared, again,
+        "the second kernel skips what the first skips checking the plate again"
+    );
+    assert!(
+        shared.iter().all(|&n| n > 0),
+        "nothing was clean: {shared:?}"
+    );
+    let mut alone = Kernel::default();
+    assert_eq!(on(&mut alone, &make), want, "a kernel of its own");
+    assert_eq!(alone.check_memo.borrow().last_clean(), [0, 0, 0]);
+    let tight = || {
+        let mut b = plate(2);
+        let v = b.vertex_list()[0];
+        move_vertex(&mut b, v, 3e-4);
+        b.set_tolerance(1e-7);
+        b
+    };
+    let refused = full(&tight);
+    assert!(!refused.is_empty(), "the tight plate fails the full check");
+    assert_eq!(
+        on(&mut second, &tight),
+        refused,
+        "the tight plate on the second kernel"
+    );
+}
+
 #[test]
 fn every_vendored_body_checks_the_same_incrementally() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

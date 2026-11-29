@@ -2659,6 +2659,106 @@ fn a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut() {
     }
 }
 
+/// SolidCraft's cone of #22814, as `solid.cone` and `solid.fillet` build it (the operands its
+/// boolean was handed, `data/issue_22814_*.smb`): the frustum of
+/// [`a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut`], its top rim rounded r 0.05,
+/// less the r 0.06 notch from z = 999.5 to the top, centred on the r 0.5 circle at the angle
+/// (0.06 + d) / 0.5 from the seam (the half plane y = 0, x > 0), for d = 2e-5 (the issue's
+/// script), turned about +z to d = 1e-5, 0 and -1e-5. The notch's wall dips across the round's
+/// seam by up to 1.2e-4 between where it meets the seam at the round's foot and higher up the
+/// round. Its curve runs within tolerance of the seam from the foot and is kept on the seam
+/// there; that run ends where the curve leaves the seam, 3.5e-5 from it, and the boolean puts
+/// the run's end vertex on the seam. The step after the merge's cleanup that moves a vertex onto
+/// the corner its faces define then moved that vertex 3.5e-5 off the seam, onto the wall's
+/// corner with the round, and the round's seam test refused the result (test 36, "Face Near
+/// missing Seam"). Each turn is one valid solid of 7 faces, 16 edges and 11 vertices (15 edges
+/// and 10 vertices at d = -1e-5).
+/// V = the rounded frustum less the notch: the frustum up to where the round meets the cone and
+/// the round's torus above it, by Pappus in closed form, less the integral over z of the area
+/// the notch's disc shares with the profile's circle there (two circles' lens, in closed form),
+/// by Simpson's rule (over z on the cone and over the round's angle on the torus, where z would
+/// have a square-root end). Turning the notch about the axis leaves V as it is.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_round_notch_beside_a_rounded_cone_rims_seam_is_cut() {
+    all_fixes();
+    let read = |smb: &[u8]| Body::from_smb(smb.to_vec(), false).unwrap();
+    let (r_base, r_top, height, round, r) = (3.0, 0.5, 1000.0_f64, 0.05, 0.06);
+    // the cone's slope, the round's centre circle (radius `rc` at height `zc`) and where it
+    // meets the cone (height `zt`): the centre lies `round` from the top and from the cone
+    let slope = (r_base - r_top) / height;
+    let norm = det::hypot(1.0, slope);
+    let zc = height - round;
+    let rc = r_top + slope * round - round * norm;
+    let zt = zc + round * slope / norm;
+    let cone_at = |z: f64| r_top + slope * (height - z);
+    let (a, b) = (r_base, cone_at(zt));
+    let frustum = PI * zt / 3.0 * (a * a + a * b + b * b);
+    // the integral over t = z - zc of π (rc + sqrt(round² - t²))²
+    let torus = |t: f64| {
+        let root = (round * round - t * t).max(0.0).sqrt();
+        (rc * rc + round * round) * t - t * t * t / 3.0
+            + rc * (t * root + round * round * det::asin(t / round))
+    };
+    let rounded = frustum + PI * (torus(round) - torus(zt - zc));
+    let c = [0.496_401_923_285_664_5, 0.059_875_959_769_286_58];
+    let d = det::hypot(c[0], c[1]);
+    let lens = |big: f64| {
+        let a = big * big * det::acos((d * d + big * big - r * r) / (2.0 * d * big));
+        let b = r * r * det::acos((d * d + r * r - big * big) / (2.0 * d * r));
+        let k = (-d + big + r) * (d + big - r) * (d - big + r) * (d + big + r);
+        a + b - 0.5 * k.sqrt()
+    };
+    let simpson = |f: &dyn Fn(f64) -> f64, lo: f64, hi: f64| {
+        let n = 2000;
+        let h = (hi - lo) / f64::from(n);
+        (0..=n)
+            .map(|i| {
+                let w = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                w * f(lo + f64::from(i) * h)
+            })
+            .sum::<f64>()
+            * h
+            / 3.0
+    };
+    let on_cone = simpson(&|z| lens(cone_at(z)), height - 0.5, zt);
+    let on_round = simpson(
+        &|th| lens(rc + round * det::cos(th)) * round * det::cos(th),
+        det::asin((zt - zc) / round),
+        PI / 2.0,
+    );
+    let want = rounded - on_cone - on_round;
+    let cone = include_bytes!("data/issue_22814_rounded_cone.smb");
+    for (d, counts) in [
+        (2e-5, [7, 16, 11]),
+        (1e-5, [7, 16, 11]),
+        (0.0, [7, 16, 11]),
+        (-1e-5_f64, [7, 15, 10]),
+    ] {
+        let notch = read(include_bytes!("data/issue_22814_notch.smb"));
+        // the turn about +z that takes the notch's centre from d = 2e-5 to d (`p' = p·A`)
+        let (s, co) = det::sin_cos((d - 2e-5) / r_top);
+        notch
+            .transform(&[
+                [co, s, 0.0, 0.0],
+                [-s, co, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        let cut = boolean(read(cone), notch, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        one_valid_solid_of_volume(&cut, counts, want, 1e-9);
+    }
+}
+
 /// The half roll less the r 6 ball about (0, 50 + δ, 20), its poles δ off the roll's outside:
 /// 1e-6 inside it and 1e-6 outside, within the tolerance the trace refines with, in the four
 /// frames of the walls' cylinders that failed above. The line where the ball crosses the wall
@@ -6098,6 +6198,83 @@ fn a_fitted_loft_insert_with_a_knife_on_the_floor_gets_through_imprint_and_relat
                 "{e:?}: {detail}"
             );
         }
+    }
+}
+
+/// Cutting a pocket whose top face is coplanar with the target and whose boundary has two
+/// parallel edges separated by `d in (1e-5, 2e-5]` must not split the pocket's own edge at
+/// unrelated vertices across the gap during coincident face-pair classification, regardless of
+/// whether either operand was round-tripped through `to_record`/`from_record` (which puts the
+/// coplanar cap face first in canonical order).
+#[test]
+fn coplanar_pocket_with_narrow_gap_cuts_cleanly_across_record_roundtrip() {
+    all_fixes();
+    let d = 1.3169768e-5;
+    let b1 = make_box([-16.5, -47.5, -102.25], [33.0, 95.0, 102.25]).unwrap();
+    // Build a C-shaped pocket at 10x scale so the narrow wall (10*d > 2e-5) is cleanly
+    // preserved by the setup cut, then scale by 0.1 so the two parallel edges on z = 0 are
+    // separated by d = 1.3169768e-5 (in (1e-5, 2e-5]).
+    let s = 10.0;
+    let b2_outer = make_box(
+        [-14.625 * s, -45.375 * s, -100.5 * s],
+        [29.25 * s, 90.75 * s, 100.5 * s],
+    )
+    .unwrap();
+    let notch = make_box(
+        [-20.0 * s, 37.875 * s, -101.0 * s],
+        [(34.625 - d) * s, 2.0 * s, 102.0 * s],
+    )
+    .unwrap();
+    let b2 = boolean(b2_outer, notch, BooleanOp::Subtract)
+        .unwrap()
+        .expect("non-empty pocket");
+    let inv = 1.0 / s;
+    b2.transform(&[
+        [inv, 0.0, 0.0, 0.0],
+        [0.0, inv, 0.0, 0.0],
+        [0.0, 0.0, inv, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    assert_eq!(
+        b2.counts().unwrap(),
+        [10, 24, 16],
+        "pocket must keep its narrow wall"
+    );
+    // Closed-form volume: b1 (33 * 95 * 102.25) - (b2_outer (29.25 * 90.75 * 100.5) - notch
+    // ((29.25 - d) * 2 * 100.5)) = 59662.03125 - 201 * d. The narrow wall's volume is
+    // 201 * d ~= 2.65e-3, so a 1e-4 bound catches wall loss.
+    let expected_vol = 59662.03125 - 201.0 * d;
+    let (rec1, _) = b1.to_record().unwrap();
+    let (rec2, _) = b2.to_record().unwrap();
+    let (b1_rt, _) = Body::from_record(&rec1, true).unwrap();
+    let (b2_rt, _) = Body::from_record(&rec2, true).unwrap();
+    for (name, a, b) in [
+        ("native_native", b1.copy().unwrap(), b2.copy().unwrap()),
+        ("rt_native", b1_rt.copy().unwrap(), b2.copy().unwrap()),
+        ("native_rt", b1.copy().unwrap(), b2_rt.copy().unwrap()),
+        ("rt_rt", b1_rt, b2_rt),
+    ] {
+        let r = boolean(a, b, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            .expect("non-empty cut");
+        let rep = r.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{name}: {}", rep.text);
+        assert!(r.is_manifold_solid().unwrap(), "{name}: not manifold solid");
+        let vol = volume(&r);
+        assert!(
+            (vol - expected_vol).abs() < 1e-4,
+            "{name}: got {vol}, want {expected_vol} (b2_counts={:?}, r_counts={:?})",
+            b2.counts(),
+            r.counts()
+        );
+        // 6 outer faces + 1 pocket floor + 8 C-shaped pocket walls = 15 faces, 36 edges, 24 verts.
+        assert_eq!(
+            r.counts().unwrap(),
+            [15, 36, 24],
+            "{name}: unexpected counts (b2_counts={:?})",
+            b2.counts()
+        );
     }
 }
 
