@@ -20,6 +20,7 @@
 
 pub mod line_family;
 
+use crate::math::det;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::curve::curve::Curve;
@@ -28,6 +29,7 @@ use crate::curve::line::Line;
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::certified::Bounded;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -58,7 +60,7 @@ pub fn counterclockwise_sweep(center: Point2, start: Point2, end: Point2) -> Opt
     {
         return None;
     }
-    Some((by.atan2(bx) - ay.atan2(ax)).rem_euclid(TAU))
+    Some((det::atan2(by, bx) - det::atan2(ay, ax)).rem_euclid(TAU))
 }
 
 /// The margin (degrees) kept from the circle builder's angle windows ([`CONIC_ANGLE_TOL_DEG`],
@@ -253,6 +255,105 @@ impl Region2 {
             bound: bound + gamma(self.holes.len() + 2) * size,
         })
     }
+
+    /// Its extent along the unit direction `d`: the least and the greatest `d · p` over the
+    /// points `p` of its outer loop (its holes lie inside it). Lines and arcs exactly; conics
+    /// and Béziers to within `eps`, by halving their spans until the control points'
+    /// projections bound the extreme that tightly.
+    ///
+    /// `None` for a non-finite or non-unit `d`, an `eps` that is not finite and positive, an
+    /// empty or malformed loop, or a span that will not tighten within [`MAX_EXTENT_PIECES`].
+    #[must_use]
+    pub fn extent_along(&self, d: Vec2, eps: f64) -> Option<(f64, f64)> {
+        if !(finite2(d) && (d.length() - 1.0).abs() <= 8.0 * f64::EPSILON) {
+            return None;
+        }
+        if !(eps.is_finite() && eps > 0.0) || self.outer.segs.is_empty() {
+            return None;
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for seg in &self.outer.segs {
+            hi = hi.max(seg_max_along(seg, d, eps)?);
+            lo = lo.min(-seg_max_along(seg, -d, eps)?);
+        }
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+}
+
+/// The most pieces [`Region2::extent_along`] halves one span into before it gives up.
+pub const MAX_EXTENT_PIECES: usize = 4096;
+
+/// The greatest `d · p` over the points `p` of `seg` (`d` a unit vector).
+fn seg_max_along(seg: &Seg2, d: Vec2, eps: f64) -> Option<f64> {
+    match *seg {
+        Seg2::Line { a, b } => (finite2(a) && finite2(b)).then(|| d.dot(a).max(d.dot(b))),
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => {
+            if !(finite2(center)
+                && radius.is_finite()
+                && radius > 0.0
+                && start.is_finite()
+                && sweep.is_finite())
+            {
+                return None;
+            }
+            let ends = d.dot(seg.start()).max(d.dot(seg.end()));
+            // The circle's point furthest along `d` is at angle `atan2(d)`; the arc holds it
+            // when that angle lies within its sweep.
+            let toward = det::atan2(d.y, d.x);
+            let into = ((toward - start) * sweep.signum()).rem_euclid(TAU);
+            Some(if into <= sweep.abs() {
+                d.dot(center) + radius
+            } else {
+                ends
+            })
+        }
+        _ => {
+            let mut best = f64::NEG_INFINITY;
+            for span in seg.spans()? {
+                best = best.max(span_max_along(span, d, eps)?);
+            }
+            Some(best)
+        }
+    }
+}
+
+/// The greatest `d · p` over a homogeneous Bézier span with positive weights, within `eps`: the
+/// span lies in its control points' hull, so their greatest projection bounds it above and its
+/// ends' bound it below; halve until the two meet.
+fn span_max_along(span: Vec<H2>, d: Vec2, eps: f64) -> Option<f64> {
+    let along = |q: &H2| d.dot(point_of(*q));
+    let ends = |s: &[H2]| Some(along(s.first()?).max(along(s.last()?)));
+    let hull = |s: &[H2]| s.iter().map(along).fold(f64::NEG_INFINITY, f64::max);
+    if span.len() < 2
+        || !span
+            .iter()
+            .all(|q| q[2] > 0.0 && q.iter().all(|c| c.is_finite()))
+    {
+        return None;
+    }
+    let mut best = ends(&span)?;
+    let mut stack = vec![span];
+    let mut pieces = 0usize;
+    while let Some(s) = stack.pop() {
+        pieces += 1;
+        if pieces > MAX_EXTENT_PIECES {
+            return None;
+        }
+        best = best.max(ends(&s)?);
+        if hull(&s) <= best + eps {
+            continue;
+        }
+        let (left, right) = halves(&s);
+        stack.push(left);
+        stack.push(right);
+    }
+    best.is_finite().then_some(best)
 }
 
 /// A homogeneous control point `[x w, y w, w]`.
@@ -266,7 +367,7 @@ pub(crate) fn cross2(a: Vec2, b: Vec2) -> f64 {
 }
 
 fn unit(angle: f64) -> Vec2 {
-    Vec2::new(angle.cos(), angle.sin())
+    Vec2::new(det::cos(angle), det::sin(angle))
 }
 
 fn finite2(p: Point2) -> bool {
@@ -402,6 +503,32 @@ impl Seg2 {
         }
     }
 
+    /// Move its control geometry without changing its shape or parameter.
+    pub(crate) fn translate(&mut self, shift: Vec2) {
+        match self {
+            Self::Line { a, b } => {
+                *a += shift;
+                *b += shift;
+            }
+            Self::Arc { center, .. } => *center += shift,
+            Self::Conic { a, apex, b, .. } => {
+                for p in [a, apex, b] {
+                    *p += shift;
+                }
+            }
+            Self::Cubic { p0, p1, p2, p3 } => {
+                for p in [p0, p1, p2, p3] {
+                    *p += shift;
+                }
+            }
+            Self::Bezier { p, .. } => {
+                for q in p {
+                    *q += shift;
+                }
+            }
+        }
+    }
+
     /// The same segment run the other way.
     #[must_use]
     pub fn reversed(&self) -> Seg2 {
@@ -468,7 +595,7 @@ impl Seg2 {
                 #[allow(clippy::cast_precision_loss)]
                 let step = sweep / n as f64;
                 let half = step * 0.5;
-                let w = half.cos();
+                let w = det::cos(half);
                 (0..n)
                     .map(|i| {
                         #[allow(clippy::cast_precision_loss)]
@@ -525,18 +652,39 @@ impl Seg2 {
                 start,
                 sweep,
             } => {
-                // the chord's term from the arc's ends as `start` and `end` give them, plus the
-                // segment between the arc and its chord, `r^2 (θ - sin θ) / 2` (θ the sweep):
-                // the sums then hold terms of the size of the ends' coordinates squared, not the
-                // `r |c|` of the integral over `c + r u(t)`, whose terms cancel for a nearly
-                // straight arc of a large radius far from the origin
+                // Two readings of the term, each with its proved bound; the tighter is kept.
+                // About the centre: P = c + r u(t), P x P' = r^2 + r (c.x cos t + c.y sin t).
+                // Its terms are of the size `r |c|`: tight for a small arc far from the origin,
+                // but they cancel for a nearly straight arc of a large radius (its centre far
+                // off, the arc near the origin).
+                let end = start + sweep;
+                let (s0, c0, s1, c1) = (
+                    det::sin(start),
+                    det::cos(start),
+                    det::sin(end),
+                    det::cos(end),
+                );
+                let terms = [r * r * sweep, r * c.x * (s1 - s0), -(r * c.y * (c1 - c0))];
+                let size = r * r * sweep.abs() + 2.0 * r * (c.x.abs() + c.y.abs());
+                // the end's angle `start + sweep` is rounded, by up to gamma(1) |start + sweep|;
+                // sin and cos move by no more than their angle, so `r (c.x s1 - c.y c1)` by up to
+                // `r (|c.x| + |c.y|)` times that (from 2^53 a sweep of 1 rounds away entirely)
+                let turn = gamma(1) * r * end.abs();
+                // libm's sin and cos within two ulps; gamma covers the products and the sums
+                let about_centre = (
+                    terms.iter().sum::<f64>() * 0.5,
+                    (gamma(16) * size + turn * (c.x.abs() + c.y.abs())) * 0.5,
+                );
+                // From the chord: the chord's term from the arc's ends as `start` and `end` give
+                // them, plus the segment between the arc and its chord, `r^2 (θ - sin θ) / 2`
+                // (θ the sweep). Its terms are of the size of the ends' coordinates squared:
+                // tight for that nearly straight arc, loose for a small arc far from the origin.
                 let (a, b) = (self.start(), self.end());
                 let (p, q) = (a.x * b.y, a.y * b.x);
                 // each end within gamma(4) (|c| + r) of the exact one in each coordinate (libm's
                 // sin and cos within two ulps, the product and the sum one each); the end's
                 // angle `start + sweep` is rounded too, by up to gamma(1) |start + sweep|
                 let (ax, ay) = (gamma(4) * (c.x.abs() + r), gamma(4) * (c.y.abs() + r));
-                let turn = gamma(1) * r * (start + sweep).abs();
                 let (bx, by) = (ax + turn, ay + turn);
                 // (A + dA) x (B + dB) - A x B, the ends' errors dA, dB
                 let ends = ax * b.y.abs()
@@ -555,13 +703,18 @@ impl Seg2 {
                     * 0.5
                     * (g.abs() + if direct { sweep.abs() + 1.0 } else { 0.0 });
                 let value = (p - q) * 0.5 + segment;
-                Some((
+                let from_chord = (
                     value,
                     gamma(3) * (p.abs() + q.abs()) * 0.5
                         + ends * 0.5
                         + seg_err
                         + gamma(2) * value.abs(),
-                ))
+                );
+                Some(if from_chord.1 < about_centre.1 {
+                    from_chord
+                } else {
+                    about_centre
+                })
             }
             Seg2::Conic { a, apex, b, w } => {
                 // Green of a conic arc = the chord's term + T f(w), T the signed area of the
@@ -599,7 +752,7 @@ impl Seg2 {
 /// whose next term is below `θ³/6` times `2⁻⁵⁹` there.
 fn theta_less_sine(theta: f64) -> (f64, bool) {
     if theta.abs() >= 0.5 {
-        return (theta - theta.sin(), true);
+        return (theta - det::sin(theta), true);
     }
     let t2 = theta * theta;
     // θ³/6 (1 - θ²/20 (1 - θ²/42 (1 - θ²/72 (1 - θ²/110 (1 - θ²/156 (1 - θ²/210))))))
@@ -643,15 +796,15 @@ pub(super) fn conic_factor(w: f64) -> Option<(f64, f64)> {
         return Some((f, 2.0 * w * (tail + gamma(512) * size)));
     }
     let (f, terms) = if w < 1.0 {
-        let phi = w.acos();
-        let s = phi.sin();
+        let phi = det::acos(w);
+        let s = det::sin(phi);
         (
             w * (phi - w * s) / (s * s * s),
             w * (phi + w * s) / (s * s * s),
         )
     } else {
-        let psi = w.acosh();
-        let s = psi.sinh();
+        let psi = det::acosh(w);
+        let s = det::sinh(psi);
         (
             w * (w * s - psi) / (s * s * s),
             w * (w * s + psi) / (s * s * s),
@@ -776,7 +929,9 @@ impl Loop2 {
     }
 
     /// Its signed area (positive counter-clockwise), the sum of its segments' Green terms, with a
-    /// proved bound on its rounding.
+    /// proved bound on its rounding. Where a segment ends apart from where the next starts (a
+    /// join left open within its tolerance), the gap counts as the straight chord across it, so
+    /// the area does not depend on where the loop lies; a closed loop has no such terms.
     ///
     /// # Errors
     ///
@@ -785,15 +940,22 @@ impl Loop2 {
         let mut value = 0.0;
         let mut bound = 0.0;
         let mut size = 0.0_f64;
-        for s in &self.segs {
-            let (v, b) = s
-                .area_term()
-                .ok_or_else(|| SolidError::invalid_input(OP_AREA, "a malformed segment"))?;
-            value += v;
-            bound += b;
-            size += v.abs();
+        let mut terms = 0;
+        let nexts = self.segs.iter().cycle().skip(1);
+        for (s, next) in self.segs.iter().zip(nexts) {
+            let (end, start) = (s.end(), next.start());
+            let chord = (end != start).then_some(Seg2::Line { a: end, b: start });
+            for t in std::iter::once(s).chain(chord.as_ref()) {
+                let (v, b) = t
+                    .area_term()
+                    .ok_or_else(|| SolidError::invalid_input(OP_AREA, "a malformed segment"))?;
+                value += v;
+                bound += b;
+                size += v.abs();
+                terms += 1;
+            }
         }
-        bound += gamma(self.segs.len() + 1) * size;
+        bound += gamma(terms + 1) * size;
         if !(value.is_finite() && bound.is_finite()) {
             return Err(SolidError::invalid_input(
                 OP_AREA,
@@ -883,6 +1045,366 @@ fn crossings_odd(span: Vec<H2>, p: Point2) -> Option<bool> {
         todo.push((r, depth + 1));
     }
     Some(odd)
+}
+
+/// Most halvings of one boundary span in [`regions_overlap`].
+const MAX_OVERLAP_DEPTH: u32 = 40;
+
+/// Most pieces one boundary walk in [`pieces_against`] takes; past it the overlap is not decided.
+/// Two boundaries running side by side closer than `eps` but not within `eps / 2` keep halving
+/// along their whole length (about `length / eps` pieces), so the walk stops here instead.
+const MAX_OVERLAP_PIECES: usize = 1 << 18;
+
+/// The Bézier spans of a region's loops, with a straight join wherever a span ends away from
+/// where the next starts (as [`Loop2::holds`] closes them).
+fn boundary_spans(r: &Region2) -> Option<Vec<Vec<H2>>> {
+    let mut out = Vec::new();
+    for lp in r.loops() {
+        let mut spans: Vec<Vec<H2>> = Vec::new();
+        for s in &lp.segs {
+            spans.extend(s.spans()?);
+        }
+        for (here, next) in spans.iter().zip(spans.iter().cycle().skip(1)) {
+            let end = point_of(*here.last()?);
+            let start = point_of(*next.first()?);
+            out.push(here.clone());
+            if end != start {
+                out.push(vec![[end.x, end.y, 1.0], [start.x, start.y, 1.0]]);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The box of a span's control points, `(lo, hi)`.
+fn hull_box(c: &[H2]) -> (Point2, Point2) {
+    let inf = f64::INFINITY;
+    c.iter().map(|q| point_of(*q)).fold(
+        (Point2::new(inf, inf), Point2::new(-inf, -inf)),
+        |(lo, hi), p| {
+            (
+                Point2::new(lo.x.min(p.x), lo.y.min(p.y)),
+                Point2::new(hi.x.max(p.x), hi.y.max(p.y)),
+            )
+        },
+    )
+}
+
+fn boxes_meet(a: (Point2, Point2), b: (Point2, Point2), m: f64) -> bool {
+    a.0.x <= b.1.x + m && b.0.x <= a.1.x + m && a.0.y <= b.1.y + m && b.0.y <= a.1.y + m
+}
+
+/// Whether `r` holds `p` by the even–odd rule over all its loops; `None` on its boundary.
+fn region_holds(r: &Region2, p: Point2) -> Option<bool> {
+    let mut odd = false;
+    for lp in r.loops() {
+        odd ^= lp.holds(p)?;
+    }
+    Some(odd)
+}
+
+/// The distance from `p` to the segment `s`–`e`.
+fn distance_to_segment(p: Point2, s: Point2, e: Point2) -> f64 {
+    let d = Point2::new(e.x - s.x, e.y - s.y);
+    let len2 = d.x * d.x + d.y * d.y;
+    let t = if len2 > 0.0 {
+        (((p.x - s.x) * d.x + (p.y - s.y) * d.y) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    det::hypot(p.x - s.x - t * d.x, p.y - s.y - t * d.y)
+}
+
+/// The chord of a span when the span lies within `tol` of it (its control points do, and by
+/// the convex hull of a span with positive weights so does the span); `None` otherwise.
+fn flat_chord(c: &[H2], tol: f64) -> Option<(Point2, Point2)> {
+    let (s, e) = (point_of(*c.first()?), point_of(*c.last()?));
+    c.iter()
+        .all(|q| q[2] > 0.0 && distance_to_segment(point_of(*q), s, e) <= tol)
+        .then_some((s, e))
+}
+
+/// Two points: a box `(lo, hi)` or a chord `(start, end)`.
+type Segment2 = (Point2, Point2);
+
+/// A region's boundary halved until each piece lies within `tol` of its chord, or after
+/// [`MAX_OVERLAP_DEPTH`] halvings: the pieces' boxes (all of them, so together they cover the
+/// boundary) and the chords of the flat ones, each within `tol` of the boundary.
+///
+/// Cost: halving a span shrinks how far its control points stray from its chord about four
+/// times a level, so a span whose control points stray `d` from its chord gives about
+/// `sqrt(d / tol)` pieces (a quarter circle of radius 0.5 at 2.5e-7: about 2^10).
+fn flat_pieces(r: &Region2, tol: f64) -> Option<(Vec<Segment2>, Vec<Segment2>)> {
+    let (mut boxes, mut chords) = (Vec::new(), Vec::new());
+    let mut todo: Vec<(Vec<H2>, u32)> = boundary_spans(r)?.into_iter().map(|c| (c, 0)).collect();
+    while let Some((c, depth)) = todo.pop() {
+        if let Some(chord) = flat_chord(&c, tol) {
+            boxes.push(hull_box(&c));
+            chords.push(chord);
+        } else if depth < MAX_OVERLAP_DEPTH {
+            let (l, r) = halves(&c);
+            todo.push((l, depth + 1));
+            todo.push((r, depth + 1));
+        } else {
+            boxes.push(hull_box(&c));
+        }
+    }
+    Some((boxes, chords))
+}
+
+/// The parameters `t` (any real) where `lo <= alpha + beta * t <= hi`, as `(from, to)`; empty
+/// when `from > to`.
+fn band_params(alpha: f64, beta: f64, lo: f64, hi: f64) -> (f64, f64) {
+    if beta == 0.0 {
+        return if (lo..=hi).contains(&alpha) {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            (1.0, 0.0)
+        };
+    }
+    let (t0, t1) = ((lo - alpha) / beta, (hi - alpha) / beta);
+    (t0.min(t1), t0.max(t1))
+}
+
+/// The parameters along `s`–`e` (`s + t · (e − s)`) of the points within `r` of the segment
+/// `p`–`q`, as `(from, to)` (an interval: the band round a segment is convex); `None` when there
+/// are none.
+fn capsule_params(s: Point2, e: Point2, p: Point2, q: Point2, r: f64) -> Option<(f64, f64)> {
+    let d = Point2::new(e.x - s.x, e.y - s.y);
+    let dd = d.x * d.x + d.y * d.y;
+    // within r of an end of p–q: |s + t d − c|² <= r²
+    let disc = |c: Point2| -> (f64, f64) {
+        let f = Point2::new(s.x - c.x, s.y - c.y);
+        let (b, cc) = (f.x * d.x + f.y * d.y, f.x * f.x + f.y * f.y - r * r);
+        if dd == 0.0 {
+            return if cc <= 0.0 {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            } else {
+                (1.0, 0.0)
+            };
+        }
+        let root = b * b - dd * cc;
+        if root < 0.0 {
+            return (1.0, 0.0);
+        }
+        let w = root.sqrt();
+        ((-b - w) / dd, (-b + w) / dd)
+    };
+    let mut parts = vec![disc(p), disc(q)];
+    // beside p–q: the projection on it within its ends, the offset from its line within r
+    let u = Point2::new(q.x - p.x, q.y - p.y);
+    let uu = u.x * u.x + u.y * u.y;
+    if uu > 0.0 {
+        let (fx, fy) = (s.x - p.x, s.y - p.y);
+        let (a0, a1) = band_params(fx * u.x + fy * u.y, d.x * u.x + d.y * u.y, 0.0, uu);
+        let side = r * uu.sqrt();
+        let (b0, b1) = band_params(u.x * fy - u.y * fx, u.x * d.y - u.y * d.x, -side, side);
+        parts.push((a0.max(b0), a1.min(b1)));
+    }
+    let (from, to) = parts
+        .into_iter()
+        .filter(|(lo, hi)| lo <= hi)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (a, b)| {
+            (lo.min(a), hi.max(b))
+        });
+    (from <= to).then_some((from, to))
+}
+
+/// Whether every point of the segment `s`–`e` lies within `r` of one of `chords`: the
+/// parameter intervals of the bands round the chords near it cover `[0, 1]`.
+fn segment_within(s: Point2, e: Point2, chords: &[(Point2, Point2)], r: f64) -> bool {
+    let bx = (
+        Point2::new(s.x.min(e.x), s.y.min(e.y)),
+        Point2::new(s.x.max(e.x), s.y.max(e.y)),
+    );
+    let mut spans: Vec<(f64, f64)> = chords
+        .iter()
+        .filter(|(p, q)| {
+            let cb = (
+                Point2::new(p.x.min(q.x), p.y.min(q.y)),
+                Point2::new(p.x.max(q.x), p.y.max(q.y)),
+            );
+            boxes_meet(bx, cb, r)
+        })
+        .filter_map(|&(p, q)| capsule_params(s, e, p, q, r))
+        .filter(|&(lo, hi)| hi >= 0.0 && lo <= 1.0)
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut reach = 0.0;
+    for (lo, hi) in spans {
+        if lo > reach {
+            return false;
+        }
+        reach = f64::max(reach, hi);
+        if reach >= 1.0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Consecutive chords (one ending where the next starts) joined while every point of the run
+/// stays within `eps` of the joined chord.
+fn merge_collinear(chords: Vec<(Point2, Point2)>, eps: f64) -> Vec<(Point2, Point2)> {
+    let mut out: Vec<(Point2, Point2)> = Vec::new();
+    let mut run: Vec<Point2> = Vec::new();
+    for (s, e) in chords {
+        let joins = out.last().is_some_and(|last| {
+            last.1 == s
+                && run
+                    .iter()
+                    .chain(std::iter::once(&s))
+                    .all(|q| distance_to_segment(*q, last.0, e) <= eps)
+        });
+        match out.last_mut() {
+            Some(last) if joins => {
+                run.push(s);
+                last.1 = e;
+            }
+            _ => {
+                run.clear();
+                out.push((s, e));
+            }
+        }
+    }
+    out
+}
+
+/// What halving `a`'s boundary against `b`'s found: a piece clear of `b`'s boundary lying
+/// inside `b`, and the pieces left within `eps` of `b`'s boundary (as chords, in boundary order,
+/// collinear neighbours merged).
+///
+/// Cost: `b`'s boundary is flattened once ([`flat_pieces`] at `eps / 4`: `n` pieces, about
+/// `sqrt(d / tol)` per span, one per straight span). A piece of `a` is halved only while it
+/// meets the box of one of them and is not flat within `eps / 4` with its chord wholly within
+/// `eps / 2` of `b`'s chords ([`segment_within`], which may run over several of them). A stretch
+/// running along `b`'s boundary, straight or curved, is therefore kept whole once it is flat,
+/// and only the pieces at a place where the boundaries meet, cross or part go on halving, one
+/// or two per level, at most [`MAX_OVERLAP_DEPTH`] levels. So with `m` such places on a span
+/// and `f` halvings to flatten it, the span gives at most `2^f + 4 · MAX_OVERLAP_DEPTH · (m + 1)`
+/// pieces, each tested against the `n` boxes and chords: `O(n)` work per piece, not the
+/// `length / eps` pieces (about 2^21 per millimetre at 1e-6) that halving down to `eps` gave
+/// (`prism::tests::regions_overlap_keeps_shared_edges_whole` checks the count).
+pub(super) fn pieces_against(
+    a: &Region2,
+    b: &Region2,
+    eps: f64,
+) -> Option<(bool, Vec<(Point2, Point2)>)> {
+    let (other, other_chords) = flat_pieces(b, 0.25 * eps)?;
+    let mut near = Vec::new();
+    let mut todo: Vec<(Vec<H2>, u32)> = boundary_spans(a)?
+        .into_iter()
+        .rev()
+        .map(|c| (c, 0))
+        .collect();
+    let mut taken = 0usize;
+    while let Some((c, depth)) = todo.pop() {
+        taken += 1;
+        if taken > MAX_OVERLAP_PIECES {
+            return None;
+        }
+        let bx = hull_box(&c);
+        if !other.iter().any(|o| boxes_meet(bx, *o, eps)) {
+            if region_holds(b, point_of(casteljau(&c, 0.5)))? {
+                return Some((true, near));
+            }
+            continue;
+        }
+        // flat within eps / 4 and its chord within eps / 2 of b's chords (which are within
+        // eps / 4 of b): the whole piece is within eps of b's boundary
+        if let Some((s, e)) = flat_chord(&c, 0.25 * eps) {
+            if segment_within(s, e, &other_chords, 0.5 * eps) {
+                near.push((s, e));
+                continue;
+            }
+        }
+        let (lo, hi) = bx;
+        if (hi.x - lo.x).max(hi.y - lo.y) <= eps || depth >= MAX_OVERLAP_DEPTH {
+            near.push((point_of(*c.first()?), point_of(*c.last()?)));
+            continue;
+        }
+        // right first so the left half is taken next: the near chords come in boundary order
+        let (l, r) = halves(&c);
+        todo.push((r, depth + 1));
+        todo.push((l, depth + 1));
+    }
+    Some((false, merge_collinear(near, eps)))
+}
+
+/// Whether two regions (outer loops counter-clockwise, holes clockwise) share area beyond a
+/// band of `eps` (mm) round their boundaries. Each boundary is halved until each piece is clear
+/// of the other boundary by `eps` or within `eps` of it; a clear piece inside the other region
+/// has its region's inside next to it, so the two share area there. When no clear piece is
+/// inside, they still share area where their boundaries run together the same way (the insides
+/// on the same side), as for two equal regions, provided a point just inside them lies in both.
+/// `None` when a point cannot be decided, a region is malformed, the boundary walk passes
+/// [`MAX_OVERLAP_PIECES`], or boundaries run together where that point is not in both (as for
+/// regions thinner than `2 eps`).
+pub fn regions_overlap(a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
+    if !(eps.is_finite() && eps > 0.0) {
+        return None;
+    }
+    let (a_in_b, a_near) = pieces_against(a, b, eps)?;
+    if a_in_b {
+        return Some(true);
+    }
+    let (b_in_a, b_near) = pieces_against(b, a, eps)?;
+    if b_in_a {
+        return Some(true);
+    }
+    let along = |(s, e): &(Point2, Point2)| Point2::new(e.x - s.x, e.y - s.y);
+    // boundaries running together prove shared area only when a point `2 eps` inside (to the
+    // left of the chord) lies in both regions; two regions thinner than that touching along an
+    // edge also have boundaries running together the same way, so a pair failing it leaves the
+    // answer undecided rather than shared
+    let mut undecided = false;
+    let shared_area = a_near.iter().any(|pa| {
+        let da = along(pa);
+        b_near.iter().any(|pb| {
+            let db = along(pb);
+            let meet = boxes_meet(
+                (
+                    Point2::new(pa.0.x.min(pa.1.x), pa.0.y.min(pa.1.y)),
+                    Point2::new(pa.0.x.max(pa.1.x), pa.0.y.max(pa.1.y)),
+                ),
+                (
+                    Point2::new(pb.0.x.min(pb.1.x), pb.0.y.min(pb.1.y)),
+                    Point2::new(pb.0.x.max(pb.1.x), pb.0.y.max(pb.1.y)),
+                ),
+                eps,
+            );
+            let (la, lb) = (da.length(), db.length());
+            if !(meet && la > 0.0 && lb > 0.0 && da.dot(db) > 0.5 * la * lb) {
+                return false;
+            }
+            // they must lie side by side, not end to end (as at a shared corner)
+            let u = Point2::new(da.x / la, da.y / la);
+            let at = |q: Point2| (q.x - pa.0.x) * u.x + (q.y - pa.0.y) * u.y;
+            let (s, e) = (at(pb.0), at(pb.1));
+            let (from, to) = (e.min(s).max(0.0), e.max(s).min(la));
+            if to - from <= 0.25 * la.min(lb) {
+                return false;
+            }
+            let t = 0.5 * (from + to);
+            let probe = Point2::new(
+                pa.0.x + u.x * t - u.y * 2.0 * eps,
+                pa.0.y + u.y * t + u.x * 2.0 * eps,
+            );
+            if let (Some(true), Some(true)) = (region_holds(a, probe), region_holds(b, probe)) {
+                true
+            } else {
+                undecided = true;
+                false
+            }
+        })
+    });
+    if shared_area {
+        Some(true)
+    } else if undecided {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 /// Why a profile is refused ([`check_regions`]).
@@ -976,6 +1498,20 @@ pub fn check_regions<'a>(
 /// twice (`same` keys for two of its segments) into loops that pass every point once. Each split
 /// leaves two shorter loops, so the work is bounded by the segment count.
 pub fn simple_loops<K: Clone>(segs: Vec<(K, Seg2)>, same: impl Fn(&K, &K) -> bool) -> Vec<Loop2> {
+    simple_loops_with_data(
+        segs.into_iter().map(|(key, seg)| (key, seg, ())).collect(),
+        same,
+    )
+    .into_iter()
+    .map(|(lp, _)| lp)
+    .collect()
+}
+
+/// The same construction, carrying data through each segment subsequence.
+pub fn simple_loops_with_data<K: Clone, T: Clone>(
+    segs: Vec<(K, Seg2, T)>,
+    same: impl Fn(&K, &K) -> bool,
+) -> Vec<(Loop2, Vec<T>)> {
     let mut todo = vec![segs];
     let mut out = Vec::new();
     while let Some(segs) = todo.pop() {
@@ -986,23 +1522,21 @@ pub fn simple_loops<K: Clone>(segs: Vec<(K, Seg2)>, same: impl Fn(&K, &K) -> boo
                 .find(|(_, b)| same(&a.0, &b.0))
                 .map(|(j, _)| (i, j))
         });
-        match repeat {
-            Some((i, j)) => {
-                // segments i..j close a loop of their own; the rest, from j round to i, another
-                let inner: Vec<(K, Seg2)> = segs.get(i..j).map(<[_]>::to_vec).unwrap_or_default();
-                let rest: Vec<(K, Seg2)> = segs
-                    .get(j..)
-                    .into_iter()
-                    .flatten()
-                    .chain(segs.get(..i).into_iter().flatten())
-                    .cloned()
-                    .collect();
-                todo.push(inner);
-                todo.push(rest);
-            }
-            None => out.push(Loop2 {
-                segs: segs.into_iter().map(|(_, s)| s).collect(),
-            }),
+        if let Some((i, j)) = repeat {
+            // segments i..j close a loop of their own; the rest, from j round to i, another
+            let inner: Vec<(K, Seg2, T)> = segs.get(i..j).map(<[_]>::to_vec).unwrap_or_default();
+            let rest: Vec<(K, Seg2, T)> = segs
+                .get(j..)
+                .into_iter()
+                .flatten()
+                .chain(segs.get(..i).into_iter().flatten())
+                .cloned()
+                .collect();
+            todo.push(inner);
+            todo.push(rest);
+        } else {
+            let (segs, data) = segs.into_iter().map(|(_, s, data)| (s, data)).unzip();
+            out.push((Loop2 { segs }, data));
         }
     }
     out
@@ -1038,6 +1572,54 @@ pub fn to_local(frame: &Frame, q: Point3) -> Point2 {
 pub fn height(frame: &Frame, q: Point3) -> f64 {
     let (o, _, _, n) = axes(frame);
     (q - o).dot(n)
+}
+
+/// Which side of `frame`'s plane `q` lies on, past `tol`, proved: `Some(true)` where its
+/// [`height`] is proved above `tol` (on the side the normal `x × y` points to), `Some(false)`
+/// where it is proved below `-tol`, and `None` where neither is: within `tol` of the plane, or
+/// so near `tol` that the rounding of the height cannot tell, and for numbers that are not
+/// finite or a `tol` that is negative.
+///
+/// The rounding of the height `(q - o)·(x × y)` as [`height`] computes it, against the same
+/// expression exact on the given numbers (Higham §3.1): each component of `w = q - o` rounds
+/// once, by at most `u |w_i|`; each component of `n = x × y` is a difference of two products
+/// and within `gamma_2 c_i` of exact, `c_i` the sum of those products' sizes; the dot product's
+/// three products and two sums move it by at most `gamma_3 Σ |w_i n_i|`, over the computed `w`
+/// and `n`. With `|exact w_i| <= |w_i| / (1 - u)`, the computed height is within
+/// `gamma_4 Σ |w_i n_i| + gamma_3 Σ |w_i| c_i` of the exact one. The bound's own roundings,
+/// at most eight in a chain, take `1 + gamma_10`, and products that underflow, each off by at
+/// most half the least subnormal, are covered by `f64::MIN_POSITIVE (2 + |w|_1)`.
+#[must_use]
+pub fn side(frame: &Frame, q: Point3, tol: f64) -> Option<bool> {
+    if !(tol >= 0.0) {
+        return None;
+    }
+    let (o, x, y, n) = axes(frame);
+    let w = q - o;
+    let c = Vec3::new(
+        (x.y * y.z).abs() + (x.z * y.y).abs(),
+        (x.z * y.x).abs() + (x.x * y.z).abs(),
+        (x.x * y.y).abs() + (x.y * y.x).abs(),
+    );
+    let terms = (w.x * n.x).abs() + (w.y * n.y).abs() + (w.z * n.z).abs();
+    let crossed = w.x.abs() * c.x + w.y.abs() * c.y + w.z.abs() * c.z;
+    let size = w.x.abs() + w.y.abs() + w.z.abs();
+    let h = Bounded {
+        value: w.dot(n),
+        bound: (gamma(4) * terms + gamma(3) * crossed) * (1.0 + gamma(10))
+            + f64::MIN_POSITIVE * (2.0 + size),
+    };
+    let below = Bounded {
+        value: -h.value,
+        ..h
+    };
+    if h.above(tol).is_yes() {
+        Some(true)
+    } else if below.above(tol).is_yes() {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Whether `frame`'s axes are unit and square to each other, to within 1e-12.
@@ -1104,7 +1686,7 @@ pub fn curve_on_frame(k: &Kernel, frame: &Frame, level: f64, seg: &Seg2) -> Resu
             // The arc's own circle, its angle 0 at the arc's start: two arcs of one circle are
             // two curves, so a boolean keeps the points where they meet, and the trim never
             // crosses the circle's seam nor runs past a whole turn, whatever the start.
-            let (c, s) = (s0.cos(), s0.sin());
+            let (c, s) = (det::cos(s0), det::sin(s0));
             let placement = Axis2Placement::new(at(center), x * c + y * s, y * c - x * s);
             // The closed circle is asked for outright, so the builder's own full-turn window is
             // never what decides it.

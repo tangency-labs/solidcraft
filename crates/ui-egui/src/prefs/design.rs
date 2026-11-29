@@ -1,5 +1,6 @@
 //! New-design defaults, with inline precision specimens.
 use super::*;
+use solidcraft_ui_kit::BackingTooltipExt as _;
 
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
@@ -12,6 +13,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         "prefs.origin_plane_size",
         "prefs.stand_up_unknown",
         "prefs.export_name",
+        "prefs.slicer_file_name",
         "prefs.designs_folder",
         "prefs.exports_folder",
     ]
@@ -276,6 +278,31 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         export_name(app, ui, label_width);
         folders(app, ui, label_width);
         origin_plane_names(app, ui, label_width);
+        ui_kit::settings_section(ui, "forms", tr!(app, "prefs.forms"), |ui| {
+            let response = setting::forms_compact_editor(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_compact_editor_help"));
+            crate::scenario::publish_target("prefs:forms_compact_editor", response.rect);
+            let response = setting::forms_drag_feedback(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_drag_feedback_help"));
+            crate::scenario::publish_target("prefs:forms_drag_feedback", response.rect);
+            if cfg!(not(target_arch = "wasm32")) {
+                let response = setting::forms_exact_face_picking(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_exact_face_picking_help"));
+                crate::scenario::publish_target("prefs:forms_exact_face_picking", response.rect);
+            }
+            setting::forms_greedy_selection(app, ui);
+            let response = setting::forms_preserve_selection(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_preserve_selection_help"));
+            crate::scenario::publish_target("prefs:forms_preserve_selection", response.rect);
+            let response = setting::forms_region_selection(app, ui).backing_on_hover_text(tr!(app, "forms.prototype.region_help"));
+            crate::scenario::publish_target("prefs:forms_region_selection", response.rect);
+            setting::forms_match_adjacent(app, ui);
+            setting::forms_surface_partition(app, ui);
+            let response = setting::forms_mesh_while_dragging(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_mesh_while_dragging_help"));
+            crate::scenario::publish_target("prefs:forms_mesh_while_dragging", response.rect);
+            ui_kit::settings_form(ui, label_width, |ui| {
+                ui_kit::settings_row_help(ui, tr!(app, "prefs.forms_cad_tolerance"), tr!(app, "prefs.forms_cad_tolerance_help"), |ui| {
+                    let response = ui_kit::settings_number(ui, &mut app.preferences.forms_cad_tolerance, 0.000001..=1.0, 0.001);
+                    crate::scenario::publish_target("prefs:forms_cad_tolerance", response.rect);
+                });
+            });
+        });
         ui_kit::settings_section(ui, "linked_designs", tr!(app, "prefs.linked_designs"), |ui| {
             let response = setting::update_changed_links(app, ui);
             crate::scenario::publish_target("prefs:update_changed_links", response.rect);
@@ -315,6 +342,20 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             });
         });
+        ui_kit::settings_section(ui, "weld_symbol_standard", tr!(app, "ui.weld.standard"), |ui| {
+            let ids = solidcraft_engine::doc::weld::SYMBOL_STANDARDS;
+            let labels = [tr!(app, "ui.weld.standard.iso_a"), tr!(app, "ui.weld.standard.iso_b"), tr!(app, "ui.weld.standard.aws")];
+            let mut selected = ids.iter().position(|id| *id == app.preferences.weld_symbol_standard).unwrap_or(0);
+            let locked = app.policy.locks("weld_symbol_standard");
+            crate::policy::row(ui, locked, |ui| ui_kit::choice_row(ui, tr!(app, "ui.weld.standard"), "weld_symbol_standard", &mut selected, &labels));
+            if let Some(id) = ids.get(selected) {
+                app.preferences.weld_symbol_standard = (*id).into();
+            }
+            ui_kit::text(ui, tr!(app, "ui.weld.standard.help"), ui_kit::Text::Hint("weld_symbol_standard"));
+            for id in ["ui.weld.standard.jis", "ui.weld.standard.gb", "ui.weld.standard.gost"] {
+                ui.add_enabled_ui(false, |ui| ui_kit::text(ui, app.tr_by_id(id), ui_kit::Text::Inline));
+            }
+        });
     });
 }
 
@@ -333,6 +374,19 @@ fn export_name(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
             let body = crate::export_name::first_body(app);
             let sample = crate::export_name::offered(app, body.as_deref(), &app.session.doc.name);
             ui_kit::text(ui, &tr!("prefs.export_name_sample", name = &format!("{sample}.step")), ui_kit::Text::Hint("export_name"));
+        }
+        // The name of the file Send to Slicer writes (`slicer_file_name`, #16440).
+        ui_kit::settings_form(ui, label_width, |ui| {
+            let tip = tr!("prefs.slicer_file_name_tip", placeholders = &crate::export_name::placeholder_list());
+            ui_kit::settings_row_help(ui, tr!(app, "prefs.slicer_file_name"), &tip, |ui| {
+                let hint = template!(app, "prefs.export_name_hint").to_string();
+                let (_, response) = ui_kit::text_field_reserving(ui, &mut app.preferences.slicer_file_name, &hint, 0.0);
+                crate::scenario::publish_target("prefs:slicer_file_name", response.rect);
+            });
+        });
+        let body = crate::export_name::first_body(app);
+        if let Some(sample) = crate::export_name::sent(app, body.as_deref()) {
+            ui_kit::text(ui, &tr!("prefs.slicer_file_name_sample", name = &format!("{sample}.3mf")), ui_kit::Text::Hint("slicer_file_name"));
         }
         // GLB export's node tree (#5296); off writes the flat file of SolidCraft 0.40.
         ui.horizontal_wrapped(|ui| {

@@ -6,7 +6,6 @@
 use crate::SolveApp;
 use crate::ui_kit;
 use crate::ui_kit::BackingTooltipExt as _;
-use crate::ui_kit::{Container, Surface};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const COMMIT: &str = env!("SOLIDCRAFT_COMMIT");
@@ -30,27 +29,38 @@ pub struct HelpState {
 
 /// One line per fact, for bug reports.
 pub fn diagnostics(app: &SolveApp) -> String {
-    let renderer = if app.viewport.gpu.is_some() { "GPU" } else { "CPU" };
+    diagnostics_for_session(app.viewport.gpu.is_some(), app.help.gpu.as_deref(), app.custom_titlebar, &app.policy, &app.session)
+}
+
+/// [`diagnostics`] for a specific design session (including a background tab).
+pub(crate) fn diagnostics_for_session(
+    has_gpu: bool,
+    gpu: Option<&str>,
+    custom_titlebar: bool,
+    policy: &crate::policy::Policy,
+    session: &solidcraft_engine::Session,
+) -> String {
+    let renderer = if has_gpu { "GPU" } else { "CPU" };
     let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     format!(
         "SolidCraft {VERSION} ({COMMIT}, built {BUILD_DATE})\nOS: {} {}\nRenderer: {renderer}{}\nWindow: {}\nDesign: {} ({}, {}){}",
         std::env::consts::OS,
         std::env::consts::ARCH,
-        app.help.gpu.as_ref().map(|g| format!(", {g}")).unwrap_or_default(),
-        if app.custom_titlebar { "custom title bar" } else { "system title bar" },
-        app.session.doc.name,
-        count(app.session.doc.features.len(), "feature", "features"),
-        count(crate::open_meshing::session_world(&app.session).bodies.len(), "body", "bodies"),
-        policy_line(app),
+        gpu.map(|g| format!(", {g}")).unwrap_or_default(),
+        if custom_titlebar { "custom title bar" } else { "system title bar" },
+        session.doc.name,
+        count(session.doc.features.len(), "feature", "features"),
+        count(crate::open_meshing::session_world(session).bodies.len(), "body", "bodies"),
+        policy_line_for(policy),
     )
 }
 
 /// The diagnostics' Policy line while an organization's policy is set: what it locks, not its name.
-fn policy_line(app: &SolveApp) -> String {
-    if !app.policy.managed() {
+fn policy_line_for(policy: &crate::policy::Policy) -> String {
+    if !policy.managed() {
         return String::new();
     }
-    let locked = app.policy.locked();
+    let locked = policy.locked();
     format!("\nPolicy: managed; locks {}", if locked.is_empty() { "nothing".to_string() } else { locked.join(", ") })
 }
 
@@ -144,62 +154,45 @@ fn connect(app: &mut SolveApp, ctx: &egui::Context) {
 /// The Help menu under the ? button, and the About window.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
     if app.help.menu {
-        let mut pick: Option<&str> = None;
-        let mut plugin_picked = false;
-        let resp = Container::new(ctx, Surface::Popup)
-            .area(egui::Id::unique("sc_help_menu"))
-            .fixed_pos(anchor)
-            .constrain(true)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                crate::ui_kit::menu::menu_frame(ui, |ui| {
-                    for (id, label, icon) in [
-                        ("docs", "Documentation", "library"),
-                        ("about", "About SolidCraft", "help"),
-                        ("updates", tr!("update.check_for_updates"), "update"),
-                        ("shortcuts", "Keyboard Shortcuts", "list"),
-                        ("messages", "Messages…", "list"),
-                        ("report", "Report an Issue…", "bug_report"),
-                        ("crashes", "Crash Reports…", "status_error"),
-                        ("connect", "Connect AI assistants…", "settings"),
-                        ("install_cli", "Install solidcraft-cli command", "settings"),
-                    ]
-                    .into_iter()
-                    .filter(|(id, ..)| *id != "install_cli" || cfg!(target_os = "macos"))
-                    {
-                        let item = crate::ui_kit::Item::action(id, label, icon).on_if(available(app, id));
-                        if crate::ui_kit::menu::list_row(ui, &item).is_some() {
-                            pick = Some(id);
-                        }
-                        // A layout without the version in the application bar lists it here.
-                        if id == "about" && app.header.version == crate::toolbar::VersionPlace::HelpMenu {
-                            let label = tr!("help.version", version = crate::update::current_version());
-                            if crate::ui_kit::menu::list_row(ui, &crate::ui_kit::Item::action("version", &label, "update")).is_some() {
-                                pick = Some("version");
-                            }
-                        }
-                    }
-                    // Support and community: always here, whether or not the status bar shows their buttons.
-                    crate::ui_kit::Menu::separator(ui);
-                    for link in crate::links::LINKS {
-                        let item = crate::ui_kit::Item::action(link.id, solidcraft_ui_text::tr_by_id(link.menu), link.icon);
-                        if crate::ui_kit::menu::list_row(ui, &item).is_some() {
-                            pick = Some(link.id);
-                        }
-                    }
-
-                    plugin_picked = crate::plugin_slots::menu_rows(app, ui, "Help");
-                })
-            });
-        if plugin_picked {
+        use crate::ui_kit::{Item, Menu, MenuAnchor};
+        let mut items = Vec::new();
+        for (id, label, icon) in [
+            ("docs", "Documentation", "library"),
+            ("about", "About SolidCraft", "help"),
+            ("updates", tr!("update.check_for_updates"), "update"),
+            ("shortcuts", "Keyboard Shortcuts", "list"),
+            ("messages", "Messages…", "list"),
+            ("report", "Report an Issue…", "bug_report"),
+            ("crashes", "Crash Reports…", "status_error"),
+            ("connect", "Connect AI assistants…", "settings"),
+            ("install_cli", "Install solidcraft-cli command", "settings"),
+        ]
+        .into_iter()
+        .filter(|(id, ..)| *id != "install_cli" || cfg!(target_os = "macos"))
+        {
+            items.push(Item::action(id, label, icon).on_if(available(app, id)));
+            if id == "about" && app.header.version == crate::toolbar::VersionPlace::HelpMenu {
+                let label = tr!("help.version", version = crate::update::current_version());
+                items.push(Item::action("version", &label, "update"));
+            }
+        }
+        items.push(Item::sep());
+        items.extend(crate::links::LINKS.iter().map(|link| Item::action(link.id, solidcraft_ui_text::tr_by_id(link.menu), link.icon)));
+        let plugins = crate::plugin_slots::items(app, crate::plugin_slots::Slot::Menu("Help"));
+        if !plugins.is_empty() {
+            items.push(Item::sep());
+        }
+        items.extend(plugins.iter().map(|entry| Item::action(&entry.command, &entry.label, &entry.icon)));
+        let just_opened = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_help_opened")).unwrap_or(false));
+        let out = Menu::popup(ctx, egui::Id::unique("sc_help_menu"), MenuAnchor::Point(anchor), &items, just_opened);
+        if out.close {
             app.help.menu = false;
         }
-        if let Some(p) = pick {
-            run(app, ctx, p);
-        } else if ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)) && !resp.response.contains_pointer() {
-            // Pressed elsewhere (the ? button toggles it itself).
-            if !ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_help_opened")).unwrap_or(false)) {
-                app.help.menu = false;
+        if let Some(picked) = out.picked {
+            if plugins.iter().any(|entry| entry.command == picked.id) {
+                crate::plugin_slots::begin(app, &picked.id);
+            } else {
+                run(app, ctx, &picked.id);
             }
         }
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_help_opened"), false));
@@ -216,7 +209,7 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_about"), "help", solidcraft_ui_text::tr_label("About SolidCraft"))
         .cards(2.0)
-        .actions("", "Close", None)
+        .actions("", "ui.close", None)
         .show(ctx, true, |ui| {
             ui_kit::text(ui, &tr!("help.build", version = VERSION, commit = COMMIT, date = BUILD_DATE), ui_kit::Text::Report("version", false));
             ui_kit::text(
