@@ -1516,6 +1516,42 @@ impl SavedModel {
 }
 
 impl Model {
+    /// A model that only shows `state`, the final state of a model another build computed for
+    /// `doc` (a stale model cache, whose per-feature results this build cannot take): every
+    /// feature has that state as its result, and none was evaluated here. For a design that is
+    /// only looked at while this build evaluates it: it is never current, so a save keeps
+    /// nothing of it ([`Model::saved_now`]), and it is never evaluated ([`Model::evaluate`]).
+    pub fn showing(doc: &Document, state: Arc<ModelState>) -> Model {
+        let results = doc
+            .features
+            .iter()
+            .map(|f| FeatureResult {
+                id: f.id,
+                name: f.name.clone(),
+                error: None,
+                error_code: None,
+                internal: false,
+                warning: None,
+                import_report: None,
+                repair: None,
+                lost_projections: None,
+                ms: 0.0,
+                skipped: false,
+                stale: false,
+                fingerprint: 0,
+                unkept: false,
+                unkept_error: false,
+                state: state.clone(),
+            })
+            .collect();
+        Model { results, shown_only: true, ..Model::default() }
+    }
+
+    /// Whether this model only shows another build's state ([`Model::showing`]).
+    pub fn is_shown_only(&self) -> bool {
+        self.shown_only
+    }
+
     /// The model a design file kept for `doc` ([`Model::saved`]), taken as `doc`'s evaluation:
     /// every feature's result as saved, nothing evaluated but the features whose state the file
     /// did not keep ([`SavedModel::thinned`]), under the check mode it was evaluated in

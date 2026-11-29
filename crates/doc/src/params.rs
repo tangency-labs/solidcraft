@@ -25,7 +25,33 @@ pub(crate) enum ExprRole {
     Placement,
 }
 
+/// References in a thread size, using the same literal precedence as evaluation.
+pub(crate) fn thread_size_references(source: &str) -> Vec<String> {
+    if is_literal_thread_size(source) { Vec::new() } else { crate::text_params::references(source) }
+}
+
+fn is_literal_thread_size(source: &str) -> bool {
+    crate::parse_tapped_thread(source).is_some()
+        || crate::thread_forms::ThreadForm::of_designation(source).is_some_and(|form| form.parse(source, 1).is_ok())
+}
+
 impl FeatureKind {
+    fn thread_size(&self) -> Option<&str> {
+        match self {
+            Self::Thread { designation, .. } => designation.as_deref(),
+            Self::Hole { thread, .. } => thread.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn thread_size_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::Thread { designation, .. } => designation.as_mut(),
+            Self::Hole { thread, .. } => thread.as_mut(),
+            _ => None,
+        }
+    }
+
     /// The feature's numeric inputs: (label, expression, kind), in a fixed order.
     pub fn inputs_mut(&mut self) -> Vec<(&'static str, &mut Expr, Kind)> {
         let mut v = Vec::new();
@@ -682,11 +708,13 @@ impl Document {
         // feature once per text parameter.
         let mut text_readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for f in &self.features {
+            let mut names = BTreeSet::new();
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                let names: BTreeSet<String> = sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)).collect();
-                for n in names {
-                    text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
-                }
+                names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
+            }
+            names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
+            for n in names {
+                text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
             }
         }
         let mut rows = Vec::new();
@@ -1288,6 +1316,9 @@ impl Document {
                     }
                 }
             }
+            if f.kind.thread_size().is_some_and(|e| thread_size_references(e).iter().any(|r| r == name)) {
+                out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: "Thread size".into() });
+            }
             // A placement expression is a point that places the feature (a length), or a
             // primitive's axis (unitless, #18822).
             let (mut position, mut axis) = (false, false);
@@ -1461,6 +1492,20 @@ impl Document {
                 )));
             }
         }
+        // Check before mutating any parameter, expression or feature.
+        for f in &self.features {
+            if let Some(source) = f.kind.thread_size()
+                && thread_size_references(source).iter().any(|r| r == old)
+            {
+                let rewritten = crate::text_params::rename_reference(source, old, new);
+                if is_literal_thread_size(&rewritten) {
+                    return Err(DocError::Invalid(format!(
+                        "renaming `{old}` to `{new}` would make {}'s size the literal {rewritten}; pick another name",
+                        f.name
+                    )));
+                }
+            }
+        }
         let mut n = 0;
         let text = self.text_param(old).is_some();
         for p in &mut self.text_params {
@@ -1497,6 +1542,12 @@ impl Document {
                     *e = r.into();
                     n += 1;
                 }
+            }
+            if let Some(e) = f.kind.thread_size_mut()
+                && thread_size_references(e).iter().any(|r| r == old)
+            {
+                *e = crate::text_params::rename_reference(e, old, new);
+                n += 1;
             }
             if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
                 n += rename_param_in_sketch_with(sketch, old, new, rename);
@@ -1636,6 +1687,7 @@ impl Document {
     /// read comes from [`Document::rule_reads`], worked out once for all the features.
     fn feature_reads(f: &crate::Feature, rules: &RuleReads) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
+        names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
@@ -1691,6 +1743,7 @@ impl Document {
             let mut hit = f.param_names.iter().any(|n| affected.contains(n));
             hit |= sheet || plastic;
             hit |= f.kind.expressions().iter().any(|e| expr::references(e).iter().any(|r| affected.contains(r)));
+            hit |= f.kind.thread_size().is_some_and(|e| thread_size_references(e).iter().any(|r| affected.contains(r)));
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 hit |= sketch.dimension_params().into_iter().any(|p| affected.contains(p));
                 hit |= sketch.patterns.iter().flat_map(|p| p.expressions.values()).any(|e| expr::references(e).iter().any(|r| affected.contains(r)));
@@ -1992,7 +2045,7 @@ pub(crate) mod param_rows_tests {
     use solidcore_record::Vec3;
     use solidcraft_sketch::{Link, Sketch};
 
-    use super::ParamRow;
+    use super::{ParamRow, thread_size_references};
     use crate::expr::{self, Expr, Kind};
     use crate::plastic::PlasticRule;
     use crate::sheet::{SheetRule, rule_references};
@@ -2326,6 +2379,62 @@ pub(crate) mod param_rows_tests {
         doc.features =
             (0..sketches).map(|i| feature(&template, i as u64 + 1, &format!("S{i}"), sketch(vec![text_link(0, "t0", "5")]), Vec::new())).collect();
         doc
+    }
+
+    #[test]
+    fn thread_size_rename_refuses_literal_collisions_without_changing_document() {
+        for (kind, field) in [
+            (json!({"type": "thread", "face": [0, 0, 0], "designation": "size_name"}), "designation"),
+            (json!({"type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5", "thread": "size_name"}), "thread"),
+        ] {
+            for new in ["M8", "M6x1"] {
+                let mut doc = Document::new("rename collision");
+                doc.set_text_param("size_name", "M6x1", None).unwrap();
+                doc.add_feature(serde_json::from_value(kind.clone()).unwrap(), Some("Thread1")).unwrap();
+                let before = doc.to_json();
+                let error = doc.rename_param("size_name", new).unwrap_err().to_string();
+                assert!(
+                    error.contains("Thread1") && error.contains(new) && error.contains("literal") && error.contains("pick another name"),
+                    "{error}"
+                );
+                assert_eq!(doc.to_json(), before);
+            }
+            // Renaming a parameter sharing a literal's name must leave the literal alone.
+            let mut doc = Document::new("literal rename");
+            doc.set_text_param("M8", "M6x1", None).unwrap();
+            let mut literal = kind;
+            literal[field] = json!("M8");
+            let id = doc.add_feature(serde_json::from_value(literal).unwrap(), Some("Thread1")).unwrap();
+            doc.rename_param("M8", "other_size").unwrap();
+            let saved = serde_json::to_value(&doc.feature(id).unwrap().kind).unwrap();
+            assert_eq!(saved[field], "M8");
+        }
+    }
+
+    #[test]
+    fn thread_size_expressions_track_parameter_users_and_renames() {
+        for (kind, field) in [
+            (json!({"type": "thread", "face": [0, 0, 0], "designation": "size_name + ''"}), "designation"),
+            (json!({"type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5", "thread": "size_name + ''"}), "thread"),
+        ] {
+            let mut doc = Document::new("thread references");
+            doc.set_text_param("size_name", "M6x1", None).unwrap();
+            let kind: FeatureKind = serde_json::from_value(kind).unwrap();
+            let id = doc.add_feature(kind, Some("Tap")).unwrap();
+            let row = doc.param_rows().into_iter().find(|r| r.name == "size_name").unwrap();
+            assert_eq!(row.used_by, ["Feature:Tap"]);
+            assert_eq!(doc.param_users("size_name").len(), 1);
+            assert_eq!(doc.features_using_param("size_name"), [id]);
+            assert!(doc.remove_param("size_name").is_err());
+            doc.rename_param("size_name", "new_size").unwrap();
+            let saved = serde_json::to_value(&doc.feature(id).unwrap().kind).unwrap();
+            assert_eq!(saved[field], "new_size + ''");
+            assert_eq!(doc.param_users("new_size").len(), 1);
+            assert!(doc.param_users("size_name").is_empty());
+        }
+        // A literal designation takes precedence over a parameter of the same name.
+        assert!(thread_size_references("M8").is_empty());
+        assert_eq!(thread_size_references("'M' + number(size)"), ["size"]);
     }
 
     /// Building the rows reads each sketch text's words twice, however many text parameters
