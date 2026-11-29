@@ -8,6 +8,7 @@
 //! | `tangent_directions` | none: the directions test 9 reads round such an edge |
 //! | `Section`, `choose_step` (private) | none: the faces' sections square to the edge and the certified step |
 //! | `clearance`, `boundary_clearance` (private) | none: the ball round the edge point no other boundary enters |
+//! | `curve_clearance` (private) | none: an edge's distance from the point, from certified boxes of its halved pieces |
 //!
 //! Deviations: not upstream. WR-540 reads every face of an edge with tangent sectors at
 //! its point 20 edge tolerances into the face. Two faces tangent along the edge that dip
@@ -32,8 +33,9 @@
 use crate::math::det;
 use std::cmp::Ordering;
 
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol};
 use crate::geom::vector2d::Vec2;
@@ -550,6 +552,59 @@ fn vertex_clearance(b: &Brep, edge: EdgeId, p: Point3, free: &mut f64) -> Result
     Ok(())
 }
 
+/// The most pieces [`curve_clearance`] splits one curve's span into.
+const CLEARANCE_PIECES: usize = 64;
+
+/// A lower bound on the distance of the curve over `interval` from the point box `at`,
+/// from certified boxes of its pieces: a piece whose box comes nearer `at` than the box's
+/// own size is halved, up to [`CLEARANCE_PIECES`] pieces, so an edge that leaves the
+/// point's edge at its vertex, or passes near it without coming in, is not read as
+/// entering the ball because its whole box does. `None` where a piece has no certified
+/// box.
+///
+/// # Errors
+///
+/// Those of the boxes.
+fn curve_clearance(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    at: &Extent3d,
+) -> Result<Option<f64>> {
+    let Some(bx) = curve.certified_bounding_box(k, interval)? else {
+        return Ok(None);
+    };
+    let mut open = vec![(*interval, bx)];
+    let mut pieces = 1;
+    let mut best = f64::INFINITY;
+    while let Some((span, bx)) = open.pop() {
+        let d = at.min_distance(&bx);
+        if d >= best {
+            continue;
+        }
+        let loose = d < bx.size().length();
+        let mid = span.mid();
+        if !loose || pieces + 1 > CLEARANCE_PIECES || !(span.min() < mid && mid < span.max()) {
+            best = d;
+            continue;
+        }
+        let halves = [
+            Extent1d::from_min_max(span.min(), mid),
+            Extent1d::from_min_max(mid, span.max()),
+        ];
+        let mut split = Vec::new();
+        for half in halves {
+            let Some(hb) = curve.certified_bounding_box(k, &half)? else {
+                return Ok(None);
+            };
+            split.push((half, hb));
+        }
+        pieces += 1;
+        open.extend(split);
+    }
+    Ok(Some(best))
+}
+
 /// [`clearance`] over `e`'s vertices and the edges of `faces` other than `e` and their
 /// vertices: `None` where an edge has no curve or no certified box.
 ///
@@ -576,10 +631,10 @@ fn boundary_clearance(
             let Some(curve) = rec.curve.as_ref() else {
                 return Ok(None);
             };
-            let Some(bx) = curve.certified_bounding_box(k, &rec.interval)? else {
+            let Some(distance) = curve_clearance(k, curve, &rec.interval, &at)? else {
                 return Ok(None);
             };
-            free = free.min(at.min_distance(&bx) - tedge::tolerance(b, edge)?);
+            free = free.min(distance - tedge::tolerance(b, edge)?);
             vertex_clearance(b, edge, p, &mut free)?;
         }
     }

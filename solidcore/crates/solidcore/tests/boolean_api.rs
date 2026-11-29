@@ -21,6 +21,7 @@ use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::primitive::api_primitives as api;
 use solidcore::primitive::primitive_creation::model::PrimitiveModel;
 use solidcore::sweep::api_brep::create_linear_sweep;
+use solidcore::sweep::api_brep::create_rotational_sweep;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::proto_topology::p1::api_transform::{api_rotate, TransformObject};
 use solidcore::topology::Brep;
@@ -2702,4 +2703,111 @@ fn a_vertex_near_an_edge_end_inside_the_end_vertex_tolerance_unions() {
     assert!(near(p(x2, 0.0, d / 2.0)) < 1e-9, "{points:?}");
     assert!(near(p(x1, 0.0, 0.0)) < 0.005, "{points:?}");
     assert!(near(p(x1 + 0.9 * d, 0.3 * d, 0.0)) < 0.005, "{points:?}");
+}
+
+/// A through cut whose tool has a vertex on a body edge. The body is a thin
+/// cone wall, the revolve of (4,0) (12,8) (12,9) (4,1) about Z (volume 128 pi by
+/// Pappus: area 8, centroid radius 8). Its lower rim is the circle r = 4 at z = 0. The
+/// tool is a 3 mm square prism turned 45 degrees with a corner at radius `corner_r` (at
+/// 45 degrees), one side along the radius and the other square to it, tangent to the
+/// circle of that radius, so the square lies outside r = 4 but for a lens at most
+/// 1e-5 deep. Where the wall is r in [4, 12] its vertical thickness is 1, so the
+/// cut removes the square's area, 9, and leaves 128 pi - 9 (the lens's area is under
+/// 1e-7). A `corner_r` of 0 is a reported script, its square written to six digits (its
+/// corner 3e-7 inside the circle).
+#[allow(clippy::approx_constant)] // the script's own six digits of 0.707107
+fn cone_wall_cut_by_square(corner_r: f64) -> Result<(), String> {
+    let mut k = Kernel::default();
+    let seg = |a: [f64; 3], b: [f64; 3]| {
+        Curve::from(
+            solidcore::primitive::api_curves::create_line_segment(Point3::from(a), Point3::from(b))
+                .unwrap(),
+        )
+    };
+    let profile = [
+        seg([4.0, 0.0, 0.0], [12.0, 0.0, 8.0]),
+        seg([12.0, 0.0, 8.0], [12.0, 0.0, 9.0]),
+        seg([12.0, 0.0, 9.0], [4.0, 0.0, 1.0]),
+        seg([4.0, 0.0, 1.0], [4.0, 0.0, 0.0]),
+    ];
+    let refs: Vec<_> = profile.iter().map(Some).collect();
+    let wall = create_rotational_sweep(&mut k, &refs, Point3::ZERO, Vec3::Z, 360.0, true).unwrap();
+    let c = corner_r * std::f64::consts::FRAC_1_SQRT_2;
+    let h = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    // Corner, then the two tangent directions and the far corner.
+    let q = if corner_r == 0.0 {
+        // The reported script, to the six digits it writes.
+        [
+            [2.828427, 2.828427, -5.0],
+            [4.949747, 4.949747, -5.0],
+            [2.828427, 7.071068, -5.0],
+            [0.707107, 4.949747, -5.0],
+        ]
+    } else {
+        [
+            [c, c, -5.0],
+            [c + h, c + h, -5.0],
+            [c, c + 2.0 * h, -5.0],
+            [c - h, c + h, -5.0],
+        ]
+    };
+    let sides: Vec<Curve> = q
+        .iter()
+        .zip(q.iter().cycle().skip(1))
+        .map(|(a, b)| seg(*a, *b))
+        .collect();
+    let srefs: Vec<_> = sides.iter().map(Some).collect();
+    let tool = create_linear_sweep(&mut k, &srefs, Vec3::Z, 20.0, true).unwrap();
+    let mut out = boolean_difference(&mut k, wall, tool)
+        .map_err(|e| format!("corner at r = {corner_r}: {e}"))?;
+    let lines = check_brep(&mut k, &mut out, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    if !lines.is_empty() {
+        return Err(format!("corner at r = {corner_r}: {lines:?}"));
+    }
+    let want = 128.0 * PI - 9.0; // (the six-digit square has area 9 to 1e-6)
+    let store = AttributeStore::new();
+    let key_of = |_| ObjectKey(0);
+    let attrs = PropertyAttributes {
+        store: &store,
+        key_of: &key_of,
+    };
+    let v = brep_volume(&k, &mut out, 1e-7, &attrs).unwrap();
+    if (v - want).abs() > VOLUME_REL_TOL * want {
+        return Err(format!("corner at r = {corner_r}: {v} against {want}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cut_whose_tool_corner_lies_on_a_rim_leaves_a_valid_body() {
+    let mut failed = Vec::new();
+    for r in [
+        0.0,
+        4.0 - 3e-7,
+        4.0 + 3e-7,
+        4.0 - 1e-7,
+        4.0 - 1e-6,
+        4.0 + 1e-6,
+        4.0 + 1e-7,
+        4.0,
+        4.0 - 1e-5,
+        4.0 - 3e-5,
+        4.0 + 1e-9,
+        4.0 + 1e-3,
+        4.0 - 1e-9,
+        4.0 - 3e-10,
+        4.0 - 1e-10,
+        4.0 - 3e-9,
+        4.0 - 1e-11,
+        4.0 - 1e-12,
+        4.0 + 1e-12,
+        4.0 + 1e-10,
+    ] {
+        if let Err(e) = cone_wall_cut_by_square(r) {
+            failed.push(e);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
