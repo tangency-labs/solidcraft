@@ -92,10 +92,11 @@ const ROWS: &str = include_str!("trim_tolerance_rows.jsonl");
 ///   bound of a trim at the raise, where that bound is loose (its reparametrisation off the
 ///   correspondence over a short stretch, #19784's trim 3), so this test's enclosure of the
 ///   trims as kept shows none past the old tolerance; every enclosed trim is within the new
-///   one, and a line trim on a B-spline surface stays open as in `line-trim` (the same edge
-///   of `Solids/nurb_fillet.smb`, raised to 1.7e-3: `topology.brep_local_operation`'s four
-///   `fc` cases, edge 93, its trim on face 39 enclosed at 1.7e-6; `topology.brep_mirror`'s
-///   `mat0019`, `mat0049` and `mat0094`, edge 46);
+///   one, and a line trim on a B-spline surface stays open as in `line-trim` (left:
+///   `gen0014`'s edge 2). The edge of `Solids/nurb_fillet.smb` this class held, raised to 1.7e-3
+///   (`topology.brep_local_operation`'s four `fc` cases, edge 93; `topology.brep_mirror`'s
+///   `mat0019`, `mat0049` and `mat0094`, edge 46), is lowered to about 1e-5 by the drop's
+///   curve-knot rule (tangency-labs/solidcraft#22201) and certified;
 /// - `face-bound-loose`: an edge whose B-rep keeps no UV trim, whose face-gap enclosure
 ///   exceeds the new tolerance.
 /// - `blend-surface`: an edge with a trim on a procedural blend surface, which has no exact
@@ -224,7 +225,11 @@ fn open_tolerance(unit: &str, key: &(String, usize, String)) -> Option<f64> {
 ///   (`stubs4-delete-edge-bottle-e8-r0.1`'s centroid x, `Izz` and products zx and xy also
 ///   carry, by at most 1e-15, the move of the integration's origin, the middle of the body's
 ///   exact box, 1.53e-5 in x once the round's exact box divides at its net's knots and no
-///   longer counts a point outside the face: checked the same way);
+///   longer counts a point outside the face: checked the same way;
+///   `issue_2176_tabbed_plate_tab_side_r0_5`'s centroid x and products 10 and 11 carry the
+///   same kind of move, by at most 4.1e-11, the origin 2.15e-6 in x once the tight box of its
+///   B-spline face 7 searches within the face's trims and ends at x = -25 instead of
+///   -25.0000043, #21660: checked the same way);
 /// - `padding`: a box coordinate padded by an edge's tolerance (`query.brep`'s tight box
 ///   expanded by its entities' tolerances): it moved inward by exactly a moved edge's
 ///   `o - n` (to four units in the last place), that edge certified as every other;

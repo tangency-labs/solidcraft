@@ -2,7 +2,7 @@
 
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
@@ -123,7 +123,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MotionStudySaved>)
         .params(
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys: [{joint, index?, points: [[step, value], …]}] \
-         (values: degrees for angles, mm for distances, or expressions)",
+         (values: degrees for angles, mm for distances, or expressions; expressions naming parameters are kept and re-evaluated when parameters or configurations change)",
         ),
     CommandSpec::new("motion.play", "Play Motion Study", crate::checked!("motion.play", play))
         .icon("play")
@@ -689,9 +689,11 @@ fn drive_with_contact_within(
         }
         place_holding(s, &held)
     };
-    // Loops already open at the start stay as they are; a loop the motion opens stops it.
-    let open_at_start: BTreeSet<u64> = set(s, 0.0).conflicts.iter().map(|c| c.0).collect();
-    let opened = |sol: &joints::Solution| sol.conflicts.iter().find(|c| !open_at_start.contains(&c.0)).map(|c| c.1.clone());
+    // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip
+    // the t = 0 solve unless the target pose has conflicts and needs to distinguish pre-existing
+    // open loops from newly opened ones.
+    let mut open_at_start: Option<BTreeSet<u64>> =
+        if s.doc.assembly.contact_enabled { Some(set(s, 0.0).conflicts.iter().map(|c| c.0).collect()) } else { None };
     let cache = if s.doc.assembly.contact_enabled { Some(contact_sweep::ContactGeometry::new(s)?) } else { None };
     let mut sol;
     let mut stopped = None;
@@ -797,21 +799,28 @@ fn drive_with_contact_within(
         sol = set(s, 1.0);
     }
     let mut stopped_by_loop = None;
-    if let Some(mut name) = opened(&sol) {
-        // The furthest the loops still close, short of where contact stopped; the joint named is
-        // the one whose loop opens first.
-        let (mut lo, mut hi) = (0.0, stopped.as_ref().and_then(|v| v["fraction"].as_f64()).or(budget_lo).unwrap_or(1.0));
-        for _ in 0..14 {
-            let mid = (lo + hi) / 2.0;
-            match opened(&set(s, mid)) {
-                None => lo = mid,
-                Some(n) => (hi, name) = (mid, n),
+    if !sol.conflicts.is_empty() {
+        let open_at_start = open_at_start.get_or_insert_with(|| {
+            let mut start_s = s.scratch();
+            set(&mut start_s, 0.0).conflicts.iter().map(|c| c.0).collect()
+        });
+        let opened = |sol: &joints::Solution| sol.conflicts.iter().find(|c| !open_at_start.contains(&c.0)).map(|c| c.1.clone());
+        if let Some(mut name) = opened(&sol) {
+            // The furthest the loops still close, short of where contact stopped; the joint named is
+            // the one whose loop opens first.
+            let (mut lo, mut hi) = (0.0, stopped.as_ref().and_then(|v| v["fraction"].as_f64()).or(budget_lo).unwrap_or(1.0));
+            for _ in 0..14 {
+                let mid = (lo + hi) / 2.0;
+                match opened(&set(s, mid)) {
+                    None => lo = mid,
+                    Some(n) => (hi, name) = (mid, n),
+                }
             }
+            sol = set(s, lo);
+            stopped = None;
+            budget_lo = None;
+            stopped_by_loop = Some(json!({"joint": name, "fraction": lo}));
         }
-        sol = set(s, lo);
-        stopped = None;
-        budget_lo = None;
-        stopped_by_loop = Some(json!({"joint": name, "fraction": lo}));
     }
     let values: Vec<Value> = want.iter().map(|(id, _)| json!({"joint": id, "values": effective_values(s, *id)})).collect();
     let mut out = json!({"values": values, "stopped_by_contact": stopped, "stopped_by_loop": stopped_by_loop, "conflicts": sol.conflicts.len()});
@@ -826,14 +835,14 @@ fn drive_with_contact_within(
 const MAX_ADVANCES: usize = 200;
 
 /// Drive one joint (joint.drive), honouring contact sets.
-pub fn drive_joint(s: &mut Session, id: u64, q: Vec<f64>, given: usize, stop_at_budget: bool) -> Result<Value> {
+pub fn drive_joint(s: &mut Session, id: u64, q: Vec<f64>, given: usize, stop_at_budget: bool) -> Result<(Value, joints::Solution)> {
     let given = (0..given.min(q.len())).map(|i| (id, i)).collect();
-    Ok(drive_with_contact_within(s, &[(id, q)], &given, stop_at_budget)?.0)
+    drive_with_contact_within(s, &[(id, q)], &given, stop_at_budget)
 }
 
 /// Drive exactly one coordinate, letting the other values follow loops and preserving expressions.
-pub fn drive_joint_index(s: &mut Session, id: u64, q: Vec<f64>, index: usize, stop_at_budget: bool) -> Result<Value> {
-    Ok(drive_with_contact_within(s, &[(id, q)], &[(id, index)].into_iter().collect(), stop_at_budget)?.0)
+pub fn drive_joint_index(s: &mut Session, id: u64, q: Vec<f64>, index: usize, stop_at_budget: bool) -> Result<(Value, joints::Solution)> {
+    drive_with_contact_within(s, &[(id, q)], &[(id, index)].into_iter().collect(), stop_at_budget)
 }
 
 /// A command's reply as JSON: the contact and motion study commands build their replies from the
@@ -984,15 +993,23 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if pts.is_empty() || pts.len() > 10_000 {
                 return Err(bad(cmd, "a key needs 1…10000 points"));
             }
-            let mut points = Vec::new();
+            let mut raw_points = Vec::new();
             for pt in pts {
                 let (Some(st), Some(v)) = (pt.get(0).and_then(Value::as_f64).filter(|x| x.is_finite() && x.abs() < 1e9), pt.get(1)) else {
                     return Err(bad(cmd, "points are [step, value]"));
                 };
-                points.push((st, value(s, v, kind.is_angle(index), cmd)?));
+                raw_points.push((st, value(s, v, kind.is_angle(index), cmd)?, super::joints::typed(Some(v))));
             }
-            points.sort_by(|a, b| a.0.total_cmp(&b.0));
-            keys.push(StudyKey { joint, index, points });
+            raw_points.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut points = Vec::with_capacity(raw_points.len());
+            let mut exprs = Vec::with_capacity(raw_points.len());
+            for (st, val, expr) in raw_points {
+                points.push((st, val));
+                exprs.push(expr);
+            }
+            let mut key = StudyKey { joint, index, points, exprs };
+            key.normalize_exprs();
+            keys.push(key);
         }
     }
     let doc = s.doc_mut();
@@ -1030,6 +1047,15 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     typed_reply(cmd, MotionStudySaved { study: out.id, name: out.name, steps: out.steps, keys: out.keys.len(), param_warnings: Vec::new() })
+}
+
+/// Resolves any parametric expressions in `m` against `s`'s current parameters.
+pub(crate) fn resolve_study(s: &Session, m: &MotionStudy, cmd: &str) -> Result<MotionStudy> {
+    if !m.keys.iter().any(StudyKey::has_exprs) {
+        return Ok(m.clone());
+    }
+    let params = joints::Params::new(&s.doc);
+    solidcraft_doc::motion::expressed_study(&params, &s.doc, m).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Joint values of a study at a step: (joint, full value vector).
@@ -1088,6 +1114,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.play";
     let i = study_index(s, p, cmd)?;
     let m = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = resolve_study(s, &m, cmd)?;
     let step = p.get("step").and_then(Value::as_f64).filter(|x| x.is_finite()).ok_or_else(|| bad(cmd, "`step` must be a number"))?;
     let want = values_at(s, &m, step.clamp(0.0, f64::from(m.steps)));
     let given = keyed(&m);
@@ -1145,6 +1172,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.export";
     let i = study_index(s, p, cmd)?;
     let m = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = resolve_study(s, &m, cmd)?;
     let samples = match p.get("samples") {
         Some(v) => v.as_f64().filter(|n| n.is_finite() && *n >= 2.0 && *n <= 10_000.0).ok_or_else(|| bad(cmd, "`samples` must be 2…10000"))? as usize,
         None => (m.steps as usize + 1).min(10_000),
@@ -1297,6 +1325,7 @@ fn motion_plan(s: &Session, p: &Value, cmd: &str) -> Result<(usize, BTreeSet<(u6
         (Some(_), Some(_)) => return Err(bad(cmd, "give `study` or `joint`, not both")),
         (Some(_), None) => {
             let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+            let m = resolve_study(s, &m, cmd)?;
             let n = (m.steps as usize).saturating_add(1);
             (n, keyed(&m), Box::new(move |t, k, n| values_at(t, &m, f64::from(m.steps) * k as f64 / (n - 1) as f64)))
         }
@@ -1419,22 +1448,28 @@ fn list_studies(s: &mut Session, _p: &Value) -> Result<Value> {
 /// for angles, mm for distances, like `joint.list`'s values — each key with its joint's name,
 /// so a listed study can be fed back to `motion.study` unchanged.
 fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
+    let params = joints::Params::new(&s.doc);
+    let mut errors = Vec::new();
     let keys = m
         .keys
         .iter()
         .map(|k| {
             let joint = s.doc.assembly.joints.iter().find(|j| j.id == k.joint);
             let angle = joint.is_some_and(|j| j.kind.is_angle(k.index));
+            let (pts, key_errors) = solidcraft_doc::motion::expressed_key_points_lenient(&params, &m.name, k, joint);
+            errors.extend(key_errors);
+            let expressions = if k.has_exprs() { (0..pts.len()).map(|i| k.expr(i).map(str::to_string)).collect() } else { Vec::new() };
             MotionStudyKeyInfo {
                 joint: k.joint,
                 joint_name: joint.map(|j| j.name.clone()).unwrap_or_else(|| k.joint.to_string()),
                 index: k.index,
                 unit: if angle { "deg" } else { "mm" }.into(),
-                points: k.points.iter().map(|(step, v)| [*step, if angle { v.to_degrees() } else { *v }]).collect(),
+                points: pts.into_iter().map(|(step, v)| [step, if angle { v.to_degrees() } else { v }]).collect(),
+                expressions,
             }
         })
         .collect();
-    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys }
+    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys, errors }
 }
 
 fn delete_study(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1450,6 +1485,7 @@ fn delete_study(s: &mut Session, p: &Value) -> Result<Value> {
 /// with a single component, has nothing to separate (#9142).
 const EXPLODE_NEEDS_COMPONENTS: &str =
     "Exploded View pulls components apart, so the design needs two or more of them (New Component, Insert Design or Create Components from Bodies)";
+const MAX_EXPLODE_TRANSLATION: f64 = 1e7;
 
 /// Exploded View is offered once the design has two or more occurrences to move apart (#9142).
 fn has_parts_to_explode(s: &Session) -> std::result::Result<(), String> {
@@ -1490,6 +1526,44 @@ fn centres(s: &Session) -> Vec<(u64, Vec3)> {
     out
 }
 
+/// The unit moves for an automatic exploded view, prepared once for an interactive preview.
+#[derive(Clone, Debug)]
+pub struct AutomaticExplode {
+    moves: Vec<(u64, Mat, Vec3)>,
+}
+
+impl Session {
+    /// Prepare the same view that OK will create. Keep the temporary document and the command's
+    /// model refresh out of subsequent slider updates.
+    pub fn prepare_automatic_explode(&self) -> Result<AutomaticExplode> {
+        let mut scratch = self.scratch();
+        let created = scratch.execute("explode.create", &json!({}))?;
+        let index = view_index(&scratch, &created, "explode.show")?;
+        let view = scratch.doc.assembly.exploded.get(index).ok_or_else(|| bad("explode.show", "view"))?;
+        let placed: BTreeMap<u64, Mat> = scratch.doc.occurrences.iter().filter(|o| o.parent == 0).map(|o| (o.id, o.transform)).collect();
+        let moves = view.moves.iter().filter_map(|(o, t)| Some((*o, *placed.get(o)?, *t))).collect();
+        Ok(AutomaticExplode { moves })
+    }
+}
+
+impl AutomaticExplode {
+    /// The preview placements at `scale`. Apply the translation limit at the scaled distance,
+    /// just as `explode.show` does when called on a view created at that scale.
+    pub fn placements(&self, scale: f64) -> Result<BTreeMap<u64, Mat>> {
+        let scale = explode_scale(Some(scale))?;
+        let scaled = self.moves.iter().map(|(o, m, t)| (*o, *m, *t * scale)).filter(|(_, _, t)| t.len() < MAX_EXPLODE_TRANSLATION);
+        let moves = placements_at(scaled, 1.0);
+        if !moves.values().all(solidcraft_doc::is_placement) {
+            return Err(bad("explode.show", "exploded view moves an occurrence out of range"));
+        }
+        Ok(moves)
+    }
+}
+
+fn explode_scale(scale: Option<f64>) -> Result<f64> {
+    scale.filter(|x| x.is_finite() && x.abs() <= 100.0).ok_or_else(|| bad("explode.create", "`scale` must be a number up to 100"))
+}
+
 fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "explode.create";
     let moves: Vec<(u64, Vec3)> = match p.get("moves") {
@@ -1503,7 +1577,7 @@ fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
                     let t = m
                         .get("translate")
                         .and_then(vec3)
-                        .filter(|v| v.len() < 1e7)
+                        .filter(|v| v.len() < MAX_EXPLODE_TRANSLATION)
                         .ok_or_else(|| bad(cmd, "each move needs `translate`: [x, y, z]"))?;
                     Ok((o, t))
                 })
@@ -1512,7 +1586,7 @@ fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`moves` must be a list")),
         None => {
             let scale = match p.get("scale") {
-                Some(v) => v.as_f64().filter(|x| x.is_finite() && x.abs() <= 100.0).ok_or_else(|| bad(cmd, "`scale` must be a number up to 100"))?,
+                Some(v) => explode_scale(v.as_f64())?,
                 None => 1.0,
             };
             let c = centres(s);
@@ -1576,7 +1650,7 @@ pub(crate) fn explode_moves(s: &Session, v: &ExplodedView) -> Vec<(u64, Mat, Vec
     let placed: std::collections::BTreeMap<u64, (Mat, u64)> = s.doc.occurrences.iter().map(|o| (o.id, (o.transform, o.parent))).collect();
     v.moves
         .iter()
-        .filter(|(_, t)| t.len() < 1e7)
+        .filter(|(_, t)| t.len() < MAX_EXPLODE_TRANSLATION)
         .filter_map(|(o, t)| {
             let (transform, parent) = *placed.get(o)?;
             let Some(frame) = (parent != 0).then(|| s.doc.occurrence_of(parent)).flatten() else {
@@ -1590,15 +1664,18 @@ pub(crate) fn explode_moves(s: &Session, v: &ExplodedView) -> Vec<(u64, Mat, Vec
 
 /// The pending moves that show `moves` `amount` of the way out: 0 assembled, 1 exploded.
 pub(crate) fn exploded_at(moves: &[(u64, Mat, Vec3)], amount: f64) -> std::collections::BTreeMap<u64, Mat> {
+    placements_at(moves.iter().copied(), amount)
+}
+
+fn placements_at(moves: impl Iterator<Item = (u64, Mat, Vec3)>, amount: f64) -> BTreeMap<u64, Mat> {
     let mut out = std::collections::BTreeMap::new();
-    for (o, m, t) in moves {
-        let mut m = *m;
+    for (o, mut m, t) in moves {
         if let Some(r) = m.get_mut(3) {
             r[0] += t.x * amount;
             r[1] += t.y * amount;
             r[2] += t.z * amount;
         }
-        out.insert(*o, m);
+        out.insert(o, m);
     }
     out
 }
