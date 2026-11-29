@@ -1,0 +1,8 @@
+{
+  "en": {
+    "ui.joint_offset_axes_hint": "X and Y: where Component 1's origin sits from Component 2's, along world X and Y (the arrows). Z: along the joint's axis."
+  },
+  "de": {
+    "ui.joint_offset_axes_hint": "X und Y: wo der Ursprung von Komponente 1 vom Ursprung von Komponente 2 aus liegt, entlang Welt-X und -Y (die Pfeile). Z: entlang der Achse der Verbindung."
+  }
+}

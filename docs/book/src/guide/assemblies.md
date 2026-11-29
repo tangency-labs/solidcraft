@@ -196,9 +196,15 @@ expression stops working out (say a parameter becomes an angle), the joint is le
 solve and `joint.solve` gives the reason, instead of placing the part from old numbers. Typing a
 plain number, or driving the value, drops that expression.
 
-**Edit Joint → Position** shows **Offset X**, **Offset Y** and **Offset Z**. X and Y move along
-the saved first attachment's axes, and expressions typed for them follow their parameters just as
-Offset Z does; scripts use `offset_x` and `offset_y`. Older designs keep their saved attachment
+**Edit Joint → Position** shows **Offset X**, **Offset Y** and **Offset Z**. In the dialog, X and Y
+are where Component 1's origin sits from Component 2's, along world X and Y laid onto the joint's
+plane (world Z takes the place of the one the plane faces, as the two arrows at Component 2's
+origin show); on a top or bottom face they are exactly world X and Y. Offset Z goes along the
+joint's axis. The joint keeps X and Y along its first attachment's own axes, which is what
+scripts give as `offset_x` and `offset_y`; the dialog turns one into the other, so designs saved
+before keep their parts where they were. Expressions typed for X and Y follow their parameters
+just as Offset Z does where the plane is square to a world axis; elsewhere the dialog sends their
+values. Older designs keep their saved attachment
 positions, with X and Y initially zero for additional shifts from those positions. Assembly
 constraints keep their existing controls and reference geometry until changed to a plain joint.
 
