@@ -119,7 +119,7 @@ struct Coincidence {
 fn section_form(b: &BSplineCurve, frame: Frame) -> Result<(f64, f64, Vec<Vec<H2>>)> {
     let canon = b.canonical()?;
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut ctrl = Vec::with_capacity(canon.control_points.len());
+    let mut ctrl = Vec::new();
     for (i, p) in canon.control_points.iter().enumerate() {
         let z = frame.zr(*p);
         lo = lo.min(z.x);
@@ -320,7 +320,7 @@ pub(super) fn arrange(
     let n = curves.len();
     let ivs: Vec<Extent1d> = curves.iter().map(Curve::natural_interval).collect();
     for i in 0..n {
-        let next = (i + 1) % n;
+        let next = if i + 1 == n { 0 } else { i + 1 };
         let end = item(&curves, i)?.evaluate_point(k, item(&ivs, i)?.max())?;
         let start = item(&curves, next)?.evaluate_point(k, item(&ivs, next)?.min())?;
         if (end - start).length() > tol {
@@ -436,8 +436,8 @@ pub(super) fn arrange(
     let forms_spans: Vec<Vec<Vec<H2>>> = forms.into_iter().map(|f| f.2).collect();
     let loop_spans: Vec<Vec<H2>> = forms_spans.into_iter().flatten().collect();
     let reach_i = reach as i64;
-    let mut arcs = Vec::with_capacity(raw.len());
-    let mut ends = Vec::with_capacity(raw.len());
+    let mut arcs = Vec::new();
+    let mut ends = Vec::new();
     for (curve, from, to) in raw {
         let mid = 0.5 * (from + to);
         let mid_pt = frame.zr(item(&curves, curve)?.evaluate_point(k, mid)?);

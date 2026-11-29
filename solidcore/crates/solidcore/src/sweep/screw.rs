@@ -1099,7 +1099,7 @@ fn sweep_meeting_turns(
         ));
     }
     let arcs = section.arcs();
-    let mut subs: Vec<Curve> = Vec::with_capacity(arcs.len());
+    let mut subs: Vec<Curve> = Vec::new();
     for arc in arcs {
         let form = Curve::from(at(curves, arc.curve)?.clone());
         subs.push(arc_curve(k, &form, arc.from, arc.to)?);
