@@ -41,10 +41,10 @@
 //!   pointer). `CopyFaces` copies from one B-rep into another one: upstream also allows
 //!   the destination to be the source B-rep, which a shared and a mutable borrow cannot
 //!   express (copy within one B-rep through a clone).
-//! - **Exact pcurves (WR-722, opt-in `keep_exact_pcurves`).** `MakeFaceWithCurves`'s keep
-//!   step flips the orientations it matches the given UV curves by on a face made with its
-//!   surface's orientation opposite, and `CopyFaces` without the merge passes the face's
-//!   own trims on to its copy (`pbOptCrvOnSurf`).
+//! - **Exact pcurves (WR-722).** `MakeFaceWithCurves`'s keep step flips the orientations
+//!   it matches the given UV curves by on a face made with its surface's orientation
+//!   opposite, and `CopyFaces` without the merge passes the face's own trims on to its
+//!   copy (`pbOptCrvOnSurf`).
 //! - **Index checks.** Loop counts that add up to more curves, orientations or edge uses
 //!   than given, and self-intersection UV curve arrays shorter than the 3D curves, are
 //!   [`SolidError::InvalidInput`] (upstream reads past its arrays).
@@ -1307,6 +1307,7 @@ pub(crate) fn make_face_with_curve_owners_at_vertices(
         &mut ed::NotifyState::from_env(env),
         &mut out,
         true,
+        false,
     )?;
     Ok(out)
 }
@@ -1401,6 +1402,46 @@ fn make_face_with_curves_impl(
         state,
         &mut out,
         true,
+        false,
+    )?;
+    Ok(out)
+}
+
+/// [`make_face_with_curves`] with strict vertex matching (`0.0` extra tolerance on top of
+/// `vertex_tolerance(v)`, i.e. `zone_tol` rather than `2 * zone_tol`), so valid narrow faces
+/// whose edges lie in `(zone_tol, 2 * zone_tol]` do not collapse adjacent vertices.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_face_with_curves_strict(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    input: FaceCurvesInput,
+    surface: Surface,
+    uv_domain: &Extent2d,
+    orientation: OrientType,
+    crv_on_surf: Option<bool>,
+    this_face: &dyn Fn(FaceId) -> ObjectRef,
+    env: &mut ed::NotifyEnv<'_>,
+) -> Result<NewFace> {
+    let mut transfer = p6::FaceSurfaceTransfer::new(surface);
+    let mut out = NewFace::default();
+    make_face_with_curves_transfer_impl(
+        k,
+        b,
+        region,
+        input,
+        &mut transfer,
+        uv_domain,
+        orientation,
+        crv_on_surf,
+        this_face,
+        &[],
+        false,
+        &mut Vec::new(),
+        &mut ed::NotifyState::from_env(env),
+        &mut out,
+        true,
+        true,
     )?;
     Ok(out)
 }
@@ -1436,6 +1477,7 @@ pub(crate) fn make_face_with_curves_transfer(
         &mut ed::NotifyState::from_env(env),
         out,
         false,
+        false,
     )
 }
 
@@ -1456,6 +1498,7 @@ fn make_face_with_curves_transfer_impl(
     state: &mut ed::NotifyState<'_>,
     out: &mut NewFace,
     legacy: bool,
+    strict_vertex_tol: bool,
 ) -> Result<()> {
     curve_owners.clear();
     let FaceCurvesInput {
@@ -1674,7 +1717,16 @@ fn make_face_with_curves_transfer_impl(
                     index,
                     distance: 0.0,
                 },
-                _ => find_first_vertex_within_tol_to_pnt(b, &vertices, start_pt, zone_tol)?,
+                // With `strict_vertex_tol`, pass `0.0` so `find_first_vertex_within_tol_to_pnt`
+                // compares against `vertex_tolerance(v)` (`zone_tol`) rather than `2 * zone_tol`,
+                // keeping valid edges in `(zone_tol, 2 * zone_tol]` from collapsing onto adjacent
+                // vertices.
+                _ => find_first_vertex_within_tol_to_pnt(
+                    b,
+                    &vertices,
+                    start_pt,
+                    if strict_vertex_tol { 0.0 } else { zone_tol },
+                )?,
             };
             if !vertices.is_empty() && !m.found {
                 if m.distance < zone_tol * LOOP_GAP_ZONES {
@@ -1723,7 +1775,12 @@ fn make_face_with_curves_transfer_impl(
                     distance: 0.0,
                 }
             } else {
-                find_first_vertex_within_tol_to_pnt(b, &vertices, end_pt, zone_tol)?
+                find_first_vertex_within_tol_to_pnt(
+                    b,
+                    &vertices,
+                    end_pt,
+                    if strict_vertex_tol { 0.0 } else { zone_tol },
+                )?
             };
             if jj + 1 == n && !me.found {
                 if me.distance < zone_tol * 100.0 {
@@ -1876,12 +1933,12 @@ fn make_face_with_curves_transfer_impl(
         let uv: Vec<Curve> = uv_curves
             .ok_or_else(|| null("crv_on_surf without UV curves (upstream dereferences null)"))?;
         // CreateUVTrimCurves(FALSE, &sNewUVCurves, &crCurveOrientations, ..). Not upstream
-        // (WR-722, opt-in): on a face made with its surface's orientation opposite, the
+        // (WR-722): on a face made with its surface's orientation opposite, the
         // upward face use's edge uses run against the loop the orientations are given
         // along, so they are flipped to match them (upstream's tangent test in
         // sm_FindBestUVCurve refuses each exact curve there, and it is projected again)
         let flipped: Vec<OrientType>;
-        let orients = if k.fixes.keep_exact_pcurves && orientation == OrientType::Opposite {
+        let orients = if orientation == OrientType::Opposite {
             flipped = orientations
                 .iter()
                 .map(|&o| {
@@ -2232,6 +2289,20 @@ pub(crate) fn glue_edges_general_searching(
 
         let surv_eus = ed::edgeuses(b, surv, None, None)?;
         ed::add_oriented_eu_pair(b, surv, deu1, deu2, Some(sector))?;
+        // The moved edge uses now reference `surv`'s curve, interval and orientation, so
+        // any gaps cached against `del` are stale (#21432).
+        for moved in [deu1, deu2] {
+            let use_ = b.edgeuse_mut(moved)?;
+            use_.max_edge_face_gap.reset();
+            use_.edge_ccw_edge_gap.reset();
+            let (cw, vu) = (use_.cw, use_.vertexuse);
+            if let Some(cw) = cw {
+                b.edgeuse_mut(cw)?.edge_ccw_edge_gap.reset();
+            }
+            if let Some(vu) = vu {
+                b.vertexuse_mut(vu)?.vertex_edge_gap.reset();
+            }
+        }
 
         // the surviving edge was a wire: drop its wire edge uses and their vertex uses
         if surv_wire {
@@ -2770,10 +2841,21 @@ fn copy_faces_named(
             all_ok = false;
             continue;
         };
+        // Not upstream (#22584): the copy keeps the face's edges, and the B-rep's check
+        // holds each edge and its vertices within half the edge's tolerance of the face
+        // (`SmBrep::UpdateAndValidateTolerances`), so an analytic surface in place of the
+        // face's B-spline must give its points within half the tightest of those
+        // tolerances. A drafted wall that a plane nearly fits otherwise becomes a plane
+        // that misses the wall's corner by more than that, though within the zone
+        // tolerance.
+        let mut within = f64::INFINITY;
+        for e in crate::topology::face::p4::edges(src, f, None, false, None)? {
+            within = within.min(0.5 * ed::tolerance(src, e)?);
+        }
         let s1 = fp2::surface(src, f)?.ok_or_else(|| null("face without surface"))?;
         // (status ignored upstream, which then dereferences the null copy; fork 60a8a51
         // passes it on)
-        let s2 = s1.copy_and_add_analytics(k)?;
+        let s2 = s1.copy_and_add_analytics_within(k, within)?;
         let dom = s2.natural_uv_domain_with_nurb(k)?;
         let input = FaceCurvesInput {
             loops: curves
@@ -2786,9 +2868,9 @@ fn copy_faces_named(
             orientations: curves.curve_orients,
             loop_points: Vec::new(),
         };
-        // Not upstream (WR-722, opt-in): the copy keeps the face's own trims
-        // (`pbOptCrvOnSurf`), not projected again later
-        let keep = (k.fixes.keep_exact_pcurves && input.uv_curves.is_some()).then_some(true);
+        // Not upstream (WR-722): the copy keeps the face's own trims (`pbOptCrvOnSurf`),
+        // not projected again later
+        let keep = input.uv_curves.is_some().then_some(true);
         match make_face_with_curves(
             k,
             dest,

@@ -14,7 +14,7 @@ use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_io::{SheetView, ShownBody};
 
-use super::{DimensionEntry, Drawn, DrawnFill, DrawnSketch, Entry, SketchContext, SourceInputs, SourceKey, Status, ThreadInfo, Vec2};
+use super::{DimensionEntry, Drawn, DrawnFill, DrawnSketch, DrawnView, Entry, SketchContext, SourceInputs, SourceKey, Status, ThreadInfo, Vec2};
 
 /// Each closed drawing's last lines, by drawing.
 #[derive(Default)]
@@ -112,16 +112,20 @@ pub(super) fn from_file(d: &Drawing, bytes: &[u8]) -> Kept {
             hatches: Vec::new(),
         };
         let shows = Some(Arc::new(SourceKey(shows)));
+        // With its own choices alone: the file doesn't say what the design hid, so a view that shows
+        // only what the design shows is drawn again before its lines are current.
+        let view = DrawnView::own(view);
         Some((saved.view, Entry { state: gone.clone(), shows, view, drawn, marks: Vec::new(), serial: 0, pixels: BTreeMap::new() }))
     };
     Kept { views: solidcraft_io::sheet_views(bytes).into_iter().filter_map(kept).collect(), ..Kept::default() }
 }
 
-/// View `id` of `d` as its file keeps it, when its entry is current: drawn as `d` draws it now, from a
-/// model that showed `now`. A flat pattern view's lines are quick to draw again, and aren't kept.
-pub(super) fn saved(d: &Drawing, id: u64, entry: &Entry, now: &SourceKey) -> Option<SheetView> {
-    let Entry { view, drawn, shows, .. } = entry;
-    let current = view.flat.is_none() && shows.as_deref() == Some(now) && d.resolve_view(id).ok().as_ref() == Some(view);
+/// View `id` as its file keeps it, when its entry is current: drawn as it draws now (`view`,
+/// [`crate::drawing_view::drawn_view`]), from a model that showed `now`. A flat pattern view's lines
+/// are quick to draw again, and aren't kept.
+pub(super) fn saved(id: u64, entry: &Entry, view: &DrawnView, now: &SourceKey) -> Option<SheetView> {
+    let Entry { drawn, shows, .. } = entry;
+    let current = view.flat.is_none() && shows.as_deref() == Some(now) && entry.view == *view;
     let (true, Status::Drawn, Some(group), Some(_)) = (current, &drawn.status, &drawn.group, drawn.frame) else { return None };
     let shown = |(path, body, reference, geometry, threads): &(Vec<u64>, String, bool, u64, Vec<ThreadInfo>)| ShownBody {
         path: path.clone(),

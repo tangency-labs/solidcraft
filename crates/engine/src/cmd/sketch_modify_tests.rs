@@ -754,6 +754,29 @@ fn trim_circle_makes_an_arc_and_a_profile() {
     assert!(close(a[0], std::f64::consts::PI * 50.0), "{a:?}");
 }
 
+/// The same break given as `points` (the point the picked line ends at) separates the curves too.
+#[test]
+fn break_points_at_a_shared_point_separates_the_curves_that_meet_there() {
+    let mut s = new_sketch();
+    let chain = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 10]]}))["curves"]);
+    let (first, second) = (chain[0].clone(), chain[1].clone());
+    let shared_end = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        sk.curves[sk.curve_index(id).unwrap()].kind.ends().unwrap()
+    };
+    let (_, shared) = shared_end(&s, &first);
+    assert_eq!(shared_end(&s, &second).0, shared, "the chain shares its corner");
+
+    let out = run(&mut s, "sketch.break", json!({"curve": second, "points": [[20, 0]]}));
+    assert_eq!(ids(&out["curves"]), vec![second.clone()], "{out}");
+    let (own, _) = shared_end(&s, &second);
+    let (_, kept) = shared_end(&s, &first);
+    assert_eq!(kept, shared, "the first line keeps the point");
+    assert_ne!(own, shared, "the second line has its own end");
+    let sk = sketch(&s);
+    assert!(sk.point(own).unwrap().dist(Vec2::new(20.0, 0.0)) < 1e-9, "the second line stays put");
+}
+
 /// Trimming half of a center rectangle's diagonal left two points at the centre, one held by
 /// nothing: dragging a corner pulled them apart. Either diagonal, the half that stays ends on the
 /// one centre point, which stays where the diagonals cross.
@@ -1141,14 +1164,9 @@ fn arc_extend_joins_an_end_that_already_carries_geometry_with_a_new_arc() {
     let before = sketch(&s);
     let end = before.resolve_point(&format!("{arc}.end")).expect("the arc's end");
     let line_start = before.resolve_point(&format!("{line}.start")).expect("the line's start");
-    // `connect` ties the line's own point to the arc's end, so the end carries geometry there.
+    // `connect` merges the line's start into the arc's end, so the end carries geometry there.
     assert!(before.point(end).zip(before.point(line_start)).is_some_and(|(a, b)| a.dist(b) < 1e-9));
-    assert!(
-        before
-            .constraints
-            .iter()
-            .any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p, q) == (end, line_start) || (p, q) == (line_start, end)))
-    );
+    assert_eq!(end, line_start, "connect merges the line's start into the arc's end");
     run(&mut s, "sketch.extend", json!({"curve": arc, "at": [0, 10]}));
     let sk = sketch(&s);
     let ci = sk.curve_index(&arc).unwrap();
@@ -5942,6 +5960,23 @@ fn move_copy_drawn_arc_keeps_exact_geometry_and_original() {
     assert_eq!(s.doc.to_json(), after);
     let reopened = solidcraft_doc::format::read(&after).unwrap();
     assert_eq!(reopened.sketch(id).unwrap().wires, s.doc.sketch(id).unwrap().wires);
+}
+
+#[test]
+fn move_copy_joins_ordinary_drawn_ends_without_joining_ink() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let line = ids(&run(&mut s, "sketch.line3d", json!({"points":[[0,0,3],[10,0,3]]}))["curves"])[0].clone();
+    let ink = ids(&run(&mut s, "sketch.brush_3d", json!({"points":[[10,0,3],[20,0,3]],"diameter":2}))["curves"])[0].clone();
+    let ink_copy = ids(&run(&mut s, "sketch.move", json!({"entities":[ink],"translate":[-20,0],"copy":true}))["curves"])[0].clone();
+    let sketch = s.active_sketch.unwrap();
+    assert!(s.doc.sketch(sketch).unwrap().wire_constraints.is_empty());
+    let line_copy = ids(&run(&mut s, "sketch.move", json!({"entities":[line],"translate":[10,0],"copy":true}))["curves"])[0].clone();
+    let sk = s.doc.sketch(sketch).unwrap();
+    assert_eq!(sk.wires[sk.wire_index(&ink_copy).unwrap()].ink_diameter, Some(2.0));
+    assert_eq!(sk.wire_constraints.len(), 1);
+    let joined = sk.wire_constraints[0].kind.wires();
+    assert!(joined.contains(&line.as_str()) && joined.contains(&line_copy.as_str()));
 }
 
 #[test]

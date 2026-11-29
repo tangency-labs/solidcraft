@@ -42,6 +42,8 @@ fn joint(id: u64, a: u64, b: u64) -> Joint {
         exprs: Default::default(),
         offset_xy: [3.0, -4.0],
         captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
         constraint: None,
         dynamics: Vec::new(),
     }
@@ -54,6 +56,7 @@ fn occurrence(id: u64) -> Occurrence {
         parent: 0,
         name: format!("Occurrence{id}"),
         transform: IDENTITY,
+        base_transform: None,
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
@@ -91,7 +94,7 @@ fn documents() -> (Document, Document) {
         ContactSet { id: 1, name: "Internal contact".into(), occurrences: vec![1, 2], suppressed: true },
         ContactSet { id: 2, name: "Cross contact".into(), occurrences: vec![1, 9], suppressed: false },
     ];
-    let key = |joint| StudyKey { joint, index: 0, points: vec![(0.0, 0.0), (10.0, 0.5)] };
+    let key = |joint| StudyKey { joint, index: 0, points: vec![(0.0, 0.0), (10.0, 0.5)], exprs: Vec::new() };
     source.assembly.studies = vec![
         MotionStudy { id: 3, name: "Internal study".into(), steps: 10, keys: vec![key(1), key(2)] },
         MotionStudy { id: 4, name: "Cross study".into(), steps: 10, keys: vec![key(1), key(3)] },

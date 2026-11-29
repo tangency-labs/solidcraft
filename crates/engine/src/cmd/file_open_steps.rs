@@ -42,6 +42,9 @@ pub struct OpenSteps {
     linked_bodies: bool,
     /// The drawings' lines the file keeps, none for a signed file (as its model cache).
     sheets: BTreeMap<u64, Arc<[u8]>>,
+    /// The design as a model cache another build computed has it, to show while it is
+    /// evaluated here ([`Self::take_provisional`]).
+    provisional: Option<Session>,
 }
 
 impl OpenSteps {
@@ -73,6 +76,15 @@ impl OpenSteps {
         super::super::component_link::resolve_design_links(&mut doc, Some(path));
         let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
         let linked = super::super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, which);
+        // A cache another build computed is shown while the design is evaluated, as `doc.open`
+        // gives it; never for a signed file, whose signature does not cover a cache.
+        let provisional =
+            file.stale.as_ref().filter(|_| !file.signed).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(|provisional| {
+                let mut provisional = provisional.located_with(Some(path), chain.clone());
+                provisional.disk = disk;
+                provisional
+            });
+        drop(file.stale);
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
@@ -98,8 +110,15 @@ impl OpenSteps {
             linked,
             linked_bodies,
             sheets: file.sheets,
+            provisional,
         };
         Ok(Some(steps))
+    }
+
+    /// The design as the file's model cache from another build has it ([`Session::provisional`]),
+    /// to show while this build evaluates it: once, and only when the file keeps such a cache.
+    pub fn take_provisional(&mut self) -> Option<Session> {
+        self.provisional.take()
     }
 
     /// The file being opened.

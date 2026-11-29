@@ -817,6 +817,26 @@ fn motion_list_round_trips_key_units_through_motion_study() {
 }
 
 #[test]
+fn automatic_explode_preview_matches_saved_views_at_each_scale() {
+    let mut s = rail();
+    run(&mut s, "explode.create", json!({"name": "__preview", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.show", json!({"view": "__preview"}));
+    let doc = s.doc.clone();
+    let pending = s.pending_moves.clone();
+    let undo = s.undo.len();
+    let preview = s.prepare_automatic_explode().unwrap();
+    for scale in [0.0, 0.125, 1.0, 2.0] {
+        let mut copy = s.scratch();
+        let saved = run(&mut copy, "explode.create", json!({"scale": scale}));
+        run(&mut copy, "explode.show", json!({"view": saved["view"]}));
+        assert_eq!(preview.placements(scale).unwrap(), copy.pending_moves, "scale {scale}");
+    }
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &doc));
+    assert_eq!(s.pending_moves, pending);
+    assert_eq!(s.undo.len(), undo);
+}
+
+#[test]
 fn exploded_views_show_without_changing_the_design() {
     let mut s = rail();
     let before = s.doc.occurrences.clone();
@@ -966,6 +986,12 @@ fn an_animation_has_the_frames_and_the_size_asked_for() {
     let bytes = std::fs::read(&gif).unwrap();
     assert_eq!(r["bytes"].as_u64(), Some(bytes.len() as u64));
     assert_eq!(gif_frames(&bytes), (64, 40, 6));
+    // 24 and 30 aren't a whole number of hundredths a frame: they play at 24 and 30, not 25 and 33.
+    for fps in [24.0, 30.0] {
+        let p = json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 6, "width": 16, "height": 16, "fps": fps});
+        let r = super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
+        assert_eq!(r["fps"], fps, "{r}");
+    }
     // Without samples: the study's steps + 1.
     let r =
         super::animation::export_with(&s, &json!({"study": "Push", "path": gif.to_string_lossy(), "width": 32, "height": 32}), Some(&cpu)).unwrap();
@@ -1638,4 +1664,447 @@ fn occurrence_centres_use_exact_body_bounds() {
     assert_eq!(c.len(), 2);
     assert!((c[0].1.x - 5.0).abs() < 1e-4);
     assert!((c[1].1.x - 35.0).abs() < 1e-4);
+}
+
+#[test]
+fn motion_play_records_pending_joint_bases_across_steps_contact_and_errors() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": [10], "name": "Rail"}));
+    assert!((b_x(&s) - 20.0).abs() < 1e-6);
+    assert!(s.pending_joint_bases.is_empty());
+    let jid = s.doc.assembly.joints[0].id;
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+    // Multi-step play keeps earliest baseline [10.0].
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 25}));
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 50}));
+    assert!((s.doc.assembly.joints[0].values[0] - 2.5).abs() < 1e-6);
+    assert!((b_x(&s) - 12.5).abs() < 1e-6);
+    assert_eq!(s.pending_joint_bases.get(&jid), Some(&(vec![10.0], Vec::new())));
+
+    let cp_id = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.assembly.joints[0].base_values, Some(vec![10.0]));
+    assert!((s.doc.assembly.joints[0].captured.as_ref().unwrap()[0] - 2.5).abs() < 1e-6);
+
+    run(&mut s, "timeline.suppress", json!({"feature": cp_id, "suppressed": true}));
+    assert!((s.doc.assembly.joints[0].values[0] - 10.0).abs() < 1e-6);
+    assert!((b_x(&s) - 20.0).abs() < 1e-6);
+    run(&mut s, "timeline.suppress", json!({"feature": cp_id, "suppressed": false}));
+    assert!((s.doc.assembly.joints[0].values[0] - 2.5).abs() < 1e-6);
+
+    let idx = s.doc.feature_index(cp_id).unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": idx}));
+    assert!((s.doc.assembly.joints[0].values[0] - 10.0).abs() < 1e-6);
+    run(&mut s, "timeline.roll_to", json!({}));
+    assert!((s.doc.assembly.joints[0].values[0] - 2.5).abs() < 1e-6);
+
+    run(&mut s, "timeline.delete", json!({"feature": cp_id}));
+    assert_eq!(s.doc.assembly.joints[0].base_values, None);
+    assert!((s.doc.assembly.joints[0].values[0] - 10.0).abs() < 1e-6);
+    assert!((b_x(&s) - 20.0).abs() < 1e-6);
+
+    // With contact_enabled: true, motion.play stops at contact and capture_position -> suppress restores 10.0.
+    run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
+    let played = run(&mut s, "motion.play", json!({"study": "Push", "step": 100}));
+    assert!(played["stopped_by_contact"].is_object(), "{played}");
+    assert!((b_x(&s) - 10.0).abs() < 2e-3, "{}", b_x(&s));
+    let cp_contact = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.assembly.joints[0].base_values, Some(vec![10.0]));
+    run(&mut s, "timeline.suppress", json!({"feature": cp_contact, "suppressed": true}));
+    assert!((s.doc.assembly.joints[0].values[0] - 10.0).abs() < 1e-6);
+    assert!((b_x(&s) - 20.0).abs() < 1e-6);
+    run(&mut s, "timeline.delete", json!({"feature": cp_contact}));
+
+    // Contact-at-start no-op leaves pending_joint_bases empty, and failing motion.play leaves it unchanged.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 0}));
+    run(&mut s, "component.capture_position", json!({}));
+    assert!(s.pending_joint_bases.is_empty());
+    let noop = run(&mut s, "motion.play", json!({"study": "Push", "step": 100}));
+    assert!(noop["stopped_by_contact"].is_object(), "{noop}");
+    assert!(s.pending_joint_bases.is_empty());
+    assert!(s.execute("motion.play", &json!({"study": "Missing", "step": 10})).is_err());
+    assert!(s.pending_joint_bases.is_empty());
+}
+
+#[test]
+fn motion_play_cylindrical_keying_one_dof_preserves_other_dof_expr() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "dist0", "expression": "5 mm"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "cylindrical", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": [0, "dist0"], "name": "Cyl"}),
+    );
+    run(&mut s, "motion.study", json!({"name": "Spin", "steps": 100, "keys": [{"joint": "Cyl", "index": 0, "points": [[0, 0], [100, 90]]}]}));
+    run(&mut s, "motion.play", json!({"study": "Spin", "step": 50}));
+    assert!((s.doc.assembly.joints[0].values[0] - 45.0_f64.to_radians()).abs() < 1e-6);
+    assert!((s.doc.assembly.joints[0].values[1] - 5.0).abs() < 1e-6);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), None);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(1), Some("dist0"));
+
+    let cp_id = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.assembly.joints[0].base_values, Some(vec![0.0, 5.0]));
+    assert_eq!(s.doc.assembly.joints[0].base_exprs, vec![None, Some("dist0".to_string())]);
+
+    run(&mut s, "timeline.suppress", json!({"feature": cp_id, "suppressed": true}));
+    assert!(s.doc.assembly.joints[0].values[0].abs() < 1e-9);
+    assert!((s.doc.assembly.joints[0].values[1] - 5.0).abs() < 1e-9);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(1), Some("dist0"));
+
+    run(&mut s, "parameters.change", json!({"name": "dist0", "expression": "12 mm"}));
+    assert!((s.doc.assembly.joints[0].values[1] - 12.0).abs() < 1e-9);
+    run(&mut s, "timeline.suppress", json!({"feature": cp_id, "suppressed": false}));
+    assert!((s.doc.assembly.joints[0].values[0] - 45.0_f64.to_radians()).abs() < 1e-6);
+    run(&mut s, "timeline.delete", json!({"feature": cp_id}));
+    assert!(s.doc.assembly.joints[0].values[0].abs() < 1e-9);
+    assert!((s.doc.assembly.joints[0].values[1] - 12.0).abs() < 1e-9);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(1), Some("dist0"));
+}
+
+#[test]
+fn motion_play_clears_keyed_dof_expr_and_restores_across_capture_position() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": ["gap"], "name": "Rail"}));
+    run(&mut s, "motion.study", json!({"name": "Slide", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 5], [100, 25]]}]}));
+    run(&mut s, "motion.play", json!({"study": "Slide", "step": 50}));
+    assert!((s.doc.assembly.joints[0].values[0] - 15.0).abs() < 1e-6);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), None);
+    assert!((b_x(&s) - 25.0).abs() < 1e-6);
+
+    let cp_id = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.assembly.joints[0].base_values, Some(vec![5.0]));
+    assert_eq!(s.doc.assembly.joints[0].base_exprs, vec![Some("gap".to_string())]);
+
+    run(&mut s, "timeline.suppress", json!({"feature": cp_id, "suppressed": true}));
+    assert!((s.doc.assembly.joints[0].values[0] - 5.0).abs() < 1e-6);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
+    assert!((b_x(&s) - 15.0).abs() < 1e-6);
+
+    let idx = s.doc.feature_index(cp_id).unwrap();
+    run(&mut s, "timeline.suppress", json!({"feature": cp_id, "suppressed": false}));
+    run(&mut s, "timeline.rollback", json!({"position": idx}));
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
+    run(&mut s, "timeline.roll_to", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": cp_id}));
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
+    assert!((s.doc.assembly.joints[0].values[0] - 5.0).abs() < 1e-6);
+
+    // Same-value step 0 still clears j.exprs and records base_exprs = [Some("gap")].
+    run(&mut s, "motion.play", json!({"study": "Slide", "step": 0}));
+    assert!((s.doc.assembly.joints[0].values[0] - 5.0).abs() < 1e-6);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), None);
+    let cp_same = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.assembly.joints[0].base_exprs, vec![Some("gap".to_string())]);
+    run(&mut s, "timeline.suppress", json!({"feature": cp_same, "suppressed": true}));
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
+}
+
+#[test]
+fn motion_play_same_value_after_cp1_creates_cp2_and_prevents_expr_resurrection() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": ["gap"], "name": "Rail"}));
+    run(&mut s, "motion.study", json!({"name": "Slide", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 5], [100, 25]]}]}));
+    let _cp_prev = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+
+    // Playing step 0 (same numeric value 5.0) clears "gap"; capture_position {} must create CP_cleared.
+    run(&mut s, "motion.play", json!({"study": "Slide", "step": 0}));
+    assert!((s.doc.assembly.joints[0].values[0] - 5.0).abs() < 1e-6);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), None);
+    let cp_cleared = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+
+    // Changing "gap" must NOT resurrect "gap" onto Rail.
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "20 mm"}));
+    assert!((s.doc.assembly.joints[0].values[0] - 5.0).abs() < 1e-6);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), None);
+
+    // Suppressing CP_cleared restores "gap" (20 mm).
+    run(&mut s, "timeline.suppress", json!({"feature": cp_cleared, "suppressed": true}));
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
+    assert!((s.doc.assembly.joints[0].values[0] - 20.0).abs() < 1e-6);
+}
+
+fn slider_and_hinge_with_params() -> Session {
+    let mut s = rail();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Door"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [0, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "revolute",
+            "name": "Hinge",
+            "flip": true,
+            "a": {"occurrence": "A", "point": [0, 30, 0], "z": [0, 0, 1]},
+            "b": {"occurrence": "Door", "point": [0, 30, 0], "z": [0, 0, 1]}
+        }),
+    );
+    run(&mut s, "parameters.add", json!({"name": "stroke", "expression": "20 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "sweep", "expression": "60 deg"}));
+    s
+}
+
+#[test]
+fn motion_study_key_expressions_follow_parameters_and_configurations() {
+    let mut s = slider_and_hinge_with_params();
+    let hinge_deg = |s: &mut Session| {
+        run(s, "joint.list", json!({}))["joints"]
+            .as_array()
+            .and_then(|a| a.iter().find(|j| j["name"] == "Hinge").cloned())
+            .and_then(|j| j["values"][0]["value"].as_f64())
+            .unwrap_or(f64::NAN)
+    };
+    // Out-of-order points must stay aligned with their sorted expressions.
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Travel",
+            "steps": 10,
+            "keys": [
+                {"joint": "Rail", "points": [[10, "stroke"], [0, 0], [5, "stroke / 2"]]},
+                {"joint": "Hinge", "points": [[0, 0], [10, "sweep"]]}
+            ]
+        }),
+    );
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "stroke / 2", "stroke"]), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [5.0, 10.0], [10.0, 20.0]]), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][1]["expressions"], json!([null, "sweep"]), "{listed}");
+    let hinge_listed = |l: &Value| l["studies"][0]["keys"][1]["points"][1][1].as_f64().unwrap_or(f64::NAN);
+    assert!((hinge_listed(&listed) - 60.0).abs() < 1e-9, "{listed}");
+
+    // Changing parameters updates list, play, export, plot, interference and trace.
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "40 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "90 deg"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [5.0, 20.0], [10.0, 40.0]]), "{listed}");
+    assert!((hinge_listed(&listed) - 90.0).abs() < 1e-9, "{listed}");
+
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 5}));
+    assert!((b_x(&s) - 30.0).abs() < 1e-6, "step 5 expected 30, got {}", b_x(&s));
+    assert!((hinge_deg(&mut s) - 45.0).abs() < 1e-6);
+
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 50.0).abs() < 1e-6, "step 10 expected 50, got {}", b_x(&s));
+    assert!((hinge_deg(&mut s) - 90.0).abs() < 1e-6);
+
+    let exported = run(&mut s, "motion.export", json!({"study": "Travel", "samples": 3}));
+    let bx_last = exported["samples"][2]["positions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|p| p["occurrence"] == "B:1"))
+        .and_then(|p| p["pose"]["origin"][0].as_f64())
+        .unwrap_or(f64::NAN);
+    let bx_first = exported["samples"][0]["positions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|p| p["occurrence"] == "B:1"))
+        .and_then(|p| p["pose"]["origin"][0].as_f64())
+        .unwrap_or(f64::NAN);
+    assert!((bx_last - bx_first - 40.0).abs() < 1e-6, "{exported}");
+
+    let plotted = run(&mut s, "motion.plot", json!({"study": "Travel", "samples": 3}));
+    let rail_vals = &plotted["joints"][0]["value"];
+    assert!((rail_vals[2].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{plotted}");
+    let hinge_vals = &plotted["joints"][1]["value"];
+    assert!((hinge_vals[2].as_f64().unwrap_or(f64::NAN) - 90.0).abs() < 1e-6, "{plotted}");
+
+    let start_x = b_x(&s);
+    let traced = run(&mut s, "motion.trace", json!({"occurrence": "B", "point": [start_x, 0, 0], "study": "Travel", "samples": 3}));
+    let pts = traced["points"].as_array().unwrap();
+    assert!((pts[2][0].as_f64().unwrap() - pts[0][0].as_f64().unwrap() - 40.0).abs() < 1e-6, "{traced}");
+
+    // Add a stop block at x 45..55 to check `motion.interference` sees the updated stroke.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Stop"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [45, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let inter_long = run(&mut s, "motion.interference", json!({"study": "Travel", "occurrences": ["B", "Stop"], "samples": 5}));
+    assert_eq!(inter_long["clear"], false, "{inter_long}");
+
+    // Configuration rows switch parameter values and the study follows immediately.
+    run(&mut s, "config.configure", json!({"params": ["stroke", "sweep"]}));
+    run(&mut s, "config.row", json!({"name": "Short", "values": {"param:stroke": "12 mm", "param:sweep": "30 deg"}}));
+    run(&mut s, "config.row", json!({"name": "Long", "values": {"param:stroke": "50 mm", "param:sweep": "120 deg"}}));
+    run(&mut s, "config.activate", json!({"row": "Short"}));
+    let listed_short = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed_short["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [5.0, 6.0], [10.0, 12.0]]), "{listed_short}");
+    assert!((hinge_listed(&listed_short) - 30.0).abs() < 1e-9, "{listed_short}");
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 22.0).abs() < 1e-6);
+    assert!((hinge_deg(&mut s) - 30.0).abs() < 1e-6);
+    let inter_short = run(&mut s, "motion.interference", json!({"study": "Travel", "occurrences": ["B", "Stop"], "samples": 5}));
+    assert_eq!(inter_short["clear"], true, "{inter_short}");
+
+    run(&mut s, "config.activate", json!({"row": "Long"}));
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 60.0).abs() < 1e-6);
+    assert!((hinge_deg(&mut s) - 120.0).abs() < 1e-6);
+}
+
+#[test]
+fn motion_study_plain_values_omit_exprs_and_editing_drops_exprs() {
+    let mut s = slider_and_hinge_with_params();
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Plain",
+            "steps": 10,
+            "keys": [
+                {"joint": "Rail", "points": [[0, 0], [10, "10 mm"]]},
+                {"joint": "Hinge", "points": [[0, 0], [10, "45 deg"]]}
+            ]
+        }),
+    );
+    assert!(s.doc.assembly.studies[0].keys.iter().all(|k| !k.has_exprs()));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert!(listed["studies"][0]["keys"][0].get("expressions").is_none(), "{listed}");
+    assert!(listed["studies"][0]["keys"][1].get("expressions").is_none(), "{listed}");
+
+    // Make it parametric, then overwrite with a plain number: expression must drop.
+    run(&mut s, "motion.study", json!({"study": "Plain", "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    assert!(s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "motion.study", json!({"study": "Plain", "keys": [{"joint": "Rail", "points": [[0, 0], [10, 15]]}]}));
+    assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "50 mm"}));
+    run(&mut s, "motion.play", json!({"study": "Plain", "step": 10}));
+    assert!((b_x(&s) - 25.0).abs() < 1e-6);
+}
+
+#[test]
+fn motion_study_parameter_rename_users_and_delete_protection() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    let users = run(&mut s, "parameters.users", json!({"name": "stroke"}));
+    assert!(
+        users["users"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|u| u["type"] == "joint" && u["input"].as_str().is_some_and(|i| i.contains("motion study Travel")))),
+        "{users}"
+    );
+    let err = s.execute("parameters.delete", &json!({"name": "stroke"})).unwrap_err().to_string();
+    assert!(err.contains("motion study Travel"), "{err}");
+
+    run(&mut s, "parameters.rename", json!({"name": "stroke", "new_name": "travel_dist"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "travel_dist"]), "{listed}");
+    run(&mut s, "parameters.change", json!({"name": "travel_dist", "expression": "35 mm"}));
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 45.0).abs() < 1e-6);
+}
+
+#[test]
+fn motion_study_broken_expression_errors_on_eval_and_reports_in_list() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "30 deg", "unit": "deg"}));
+
+    for (cmd, p) in [
+        ("motion.play", json!({"study": "Travel", "step": 10})),
+        ("motion.export", json!({"study": "Travel", "samples": 2})),
+        ("motion.plot", json!({"study": "Travel", "samples": 3})),
+        ("motion.interference", json!({"study": "Travel", "samples": 2})),
+        ("motion.trace", json!({"occurrence": "B", "point": [20, 0, 0], "study": "Travel", "samples": 2})),
+    ] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains("Travel") && err.contains("Rail") && err.contains("stroke"), "{cmd}: {err}");
+    }
+
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert!(listed["studies"][0]["errors"].as_array().is_some_and(|e| !e.is_empty()), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 20.0]]), "{listed}");
+
+    // Fixing the unit restores normal evaluation.
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "16 mm", "unit": "mm"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert!(listed["studies"][0].get("errors").is_none(), "{listed}");
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s) - 26.0).abs() < 1e-6);
+}
+
+#[test]
+fn associative_trace_follows_parametric_study_and_warns_when_broken() {
+    let mut s = hinged_plates(0.0);
+    run(&mut s, "parameters.add", json!({"name": "sweep", "expression": "60 deg"}));
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 6, "keys": [{"joint": "Hinge", "points": [[0, 0], [6, "sweep"]]}]}));
+    let kept = run(&mut s, "motion.trace.keep", json!({"occurrence": "Lid", "point": [0, 30, 3], "study": "Turn", "samples": 7}));
+    let sketch_id = kept["sketch"].as_u64().unwrap();
+    let end_point = |s: &Session| s.doc.sketch(sketch_id).unwrap().wires[0].fit.last().copied().unwrap();
+    let before = end_point(&s);
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "120 deg"}));
+    let after = end_point(&s);
+    assert!(before.dist(after) > 10.0, "expected trace endpoint to move: {before:?} -> {after:?}");
+    assert!(s.model.result(sketch_id).and_then(|r| r.warning.as_ref()).is_none());
+
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "10 mm", "unit": "mm"}));
+    let warn = s.model.result(sketch_id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warn.contains("Motion Trace:") && warn.contains("last successful"), "{warn}");
+    assert_eq!(end_point(&s), after, "last successful curve must be retained");
+
+    run(&mut s, "parameters.change", json!({"name": "sweep", "expression": "90 deg", "unit": "deg"}));
+    assert!(s.model.result(sketch_id).and_then(|r| r.warning.as_ref()).is_none());
+}
+
+#[test]
+fn motion_study_exprs_survive_save_open_and_reject_mismatched_lengths() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap();
+    let mut s2 = Session::new(reopened);
+    run(&mut s2, "parameters.change", json!({"name": "stroke", "expression": "28 mm"}));
+    let listed = run(&mut s2, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 28.0]]), "{listed}");
+    assert_eq!(listed["studies"][0]["keys"][0]["expressions"], json!([null, "stroke"]), "{listed}");
+    run(&mut s2, "motion.play", json!({"study": "Travel", "step": 10}));
+    assert!((b_x(&s2) - 38.0).abs() < 1e-6);
+
+    let mut damaged: Value = serde_json::from_str(&saved).unwrap();
+    damaged["assembly"]["studies"][0]["keys"][0]["exprs"] = json!([null, "stroke", "stroke"]);
+    let err = solidcraft_doc::format::read(&damaged.to_string()).unwrap_err().to_string();
+    assert!(err.contains("more expressions than points"), "{err}");
+}
+
+#[test]
+fn joint_edit_type_change_across_units_drops_study_exprs() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    assert!(s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "revolute"}));
+    assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
 }
