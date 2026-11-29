@@ -6207,6 +6207,7 @@ dependencies = [
  "serde_json",
  "solidcore-record",
  "solidcraft-engine",
+ "solidcraft-exchange",
  "solidcraft-gpu",
  "solidcraft-kernel",
  "solidcraft-mcp",
@@ -6349,6 +6350,21 @@ dependencies = [
  "ureq",
  "wat",
  "web-time",
+ "zip",
+]
+
+[[package]]
+name = "solidcraft-exchange"
+version = "0.52.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "solidcore-record",
+ "solidcraft-doc",
+ "solidcraft-geom",
+ "solidcraft-io",
+ "solidcraft-kernel",
+ "thiserror 2.0.21",
  "zip",
 ]
 

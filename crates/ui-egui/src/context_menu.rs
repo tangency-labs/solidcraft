@@ -4029,15 +4029,22 @@ fn workspace_style(item: &Item) -> Option<WorkspaceStyle> {
 /// The workspace menu's rows: its heading, then each workspace as a large row with its
 /// description, its ribbon tabs and a Current badge on the one you are in.
 fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
-    let tr = solidcraft_ui_text::tr_by_id;
     let mut rows = vec![Item::heading(tr!("ui.ribbon_workspace"))];
     rows.extend(list.into_iter().map(|mut item| {
         let Some(style) = workspace_style(&item) else { return item };
         item.aliases.push(format!("workspace:menu:{}", style.slug));
         // Translate each tab even when this composed message falls back to English.
-        let tabs = tr(style.tabs).split('·').map(|label| solidcraft_ui_text::tr_label(label.trim())).collect::<Vec<_>>().join(" · ");
+        let tabs = solidcraft_ui_text::tr_by_id(style.tabs)
+            .split('·')
+            .map(|label| solidcraft_ui_text::tr_label(label.trim()))
+            .collect::<Vec<_>>()
+            .join(" · ");
         let badge = (item.shortcut == "current").then(|| tr!("ui.workspace_current").to_string());
-        item.detail(crate::ui_kit::ItemDetail { lines: vec![tr(style.description).to_string(), tabs], badge, ramp: style.ramp })
+        item.detail(crate::ui_kit::ItemDetail {
+            lines: vec![solidcraft_ui_text::tr_by_id(style.description).to_string(), tabs],
+            badge,
+            ramp: style.ramp,
+        })
     }));
     rows
 }
