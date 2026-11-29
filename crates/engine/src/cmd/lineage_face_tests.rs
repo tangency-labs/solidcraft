@@ -331,6 +331,58 @@ fn a_round_on_a_mirror_copy_of_a_pipe_saved_under_numbered_names_opens() {
     a_copied_pipe_round_saved_under_numbered_names(("solid.mirror", twin), -10.0);
 }
 
+/// #12485: rounds on the two edges where a pipe's middle wall comes out of a block's face, saved
+/// under the pipe's numbered face names (`F2:face:<k>`) and opened again, round those edges. The
+/// pipe bends through the block in a U and out over it; the wall along the U's arc is one of the
+/// pipe's three middle walls, numbered among them (`side#<n>`), and meets the block's face twice
+/// (`~1`, `~2`).
+#[test]
+fn rounds_where_a_pipe_wall_crosses_a_face_twice_saved_under_numbered_names_open() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -20, -10], "length": 80, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 40], [-20, 15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-20, 15], "end": [20, 15], "through": [0, -5]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 15], [20, 25]]}));
+    let half = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 25], "end": [30, 35], "through": [30.0 - half, 25.0 + half]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 35], [50, 35]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = json!(["l1", "a1", "l2", "a2", "l3"]);
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": path, "diameter": 5, "operation": "new", "name": "Tube"}));
+    no_errors(&s);
+    // Each of the pipe's faces' names now, and the name the earlier builds gave it.
+    let state = s.model.state();
+    let tube = state.bodies.iter().find(|b| b.name != "Block").unwrap();
+    let tube_name = tube.name.clone();
+    let names = solidcraft_doc::naming::face_names(tube).to_vec();
+    let pipe = names[0].split_once(':').unwrap().0.to_string();
+    let mut renames: Vec<(String, String)> = names.iter().enumerate().map(|(k, name)| (name.clone(), format!("{pipe}:face:{k}"))).collect();
+    renames.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": [tube_name], "operation": "cut"}));
+    // The arc's middle runs through the block's face y = 10 at x = ±√375, the wall 2.5 mm off it.
+    let x = 375f64.sqrt();
+    run(&mut s, "solid.fillet", json!({"edges": [[-x, 10, 2.5], [x, 10, 2.5]], "radius": 0.5, "name": "Round"}));
+    no_errors(&s);
+    let measure = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap();
+    let made = measure(&s);
+
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").unwrap();
+    for k in 0..2 {
+        let edge = round["edge_names"][k].as_str().unwrap().to_string();
+        let old = renames.iter().fold(edge.clone(), |e, (name, old)| e.replace(name.as_str(), old));
+        let numbered = edge.contains(&format!("{pipe}:side#")) && !edge.contains(&format!("{pipe}:side#["));
+        assert!(numbered && edge.contains('~') && old.contains(":face:"), "{edge} -> {old}");
+        round["edge_names"][k] = json!(old);
+    }
+
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    assert!((measure(&t).volume - made.volume).abs() < 1e-6, "both edges are rounded");
+}
+
 /// #20622: a rib's walls take a sketch, as a thin extrude's walls do: a 2 mm rib along a line
 /// across a shelled box (the issue's steps). Each wall is named by the line and its side, so the
 /// sketches follow the rib when its line moves and keep their faces after a save.
