@@ -8,6 +8,9 @@ use solidcraft_control::Effect;
 /// Control methods that only read: a timed-out one changes nothing when it finishes.
 /// (`ui.screenshot` with a `path`, and `ui.render`, write a file: see [`effect`].)
 const READ_METHODS: &[&str] = &[
+    "assistant.list",
+    "assistant.read",
+    "assistant.wait",
     "control.pending",
     "control.subscribe",
     "document.export",
@@ -171,5 +174,24 @@ mod tests {
         );
         assert!(Effect::Changes.when_done("design").contains("will still apply"));
         assert!(Effect::ReadsOnly.when_done("design").contains("nothing changes"));
+    }
+
+    /// The Assistant bridge (#23624): listing and reading only look; sending and stopping change
+    /// the app, so a timed-out one is never said to be harmless.
+    #[test]
+    fn assistant_bridge_reads_are_told_from_its_changes() {
+        for m in ["assistant.list", "assistant.read", "assistant.wait"] {
+            assert!(reads_only(m, &json!({})), "{m}");
+            assert_eq!(effect(m, &json!({"document": "a"})), Effect::ReadsOnly, "{m}");
+        }
+        for m in ["assistant.send", "assistant.stop", "assistant.reset"] {
+            assert!(!reads_only(m, &json!({})), "{m}");
+            assert_eq!(effect(m, &json!({"prompt": "x"})), Effect::Changes, "{m}");
+        }
+        // Never an approval method: nothing here lets a client answer for the person.
+        for m in ["assistant.approve", "assistant.permission"] {
+            assert_eq!(effect(m, &json!({})), Effect::Changes, "{m}");
+        }
+        assert_eq!(describe("assistant.send", &json!({"prompt": "secret words"})), "`assistant.send`");
     }
 }

@@ -62,6 +62,7 @@ use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::round_room::rounds_cross;
+use solidcore::blend::seam_pieces::chain_off_short_seam_pieces;
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -2443,8 +2444,14 @@ fn blend_on_body(
         }
     }
     // constant rounds between planes, built in closed form ([`exact_round`]); anything it does
-    // not cover, or a result that does not finish, goes to the fillet sessions as before
-    if kind == Blend::Round && turn == Turn::Mitre && back.is_empty() && corners == Corners::Filled
+    // not cover, or a result that does not finish, goes to the fillet sessions as before.
+    // `exact_round::endings` only covers valence-3 vertices with 1 or 3 rounded edges (never a
+    // 2-round sharp-side-edge turn where `Turn::Auto` differs from `Turn::Mitre`), so `Turn::Auto`
+    // is semantically identical here.
+    if kind == Blend::Round
+        && matches!(turn, Turn::Mitre | Turn::Auto)
+        && back.is_empty()
+        && corners == Corners::Filled
     {
         if let Some((rounded, made)) = exact_round::round_on(k, b, &picked, each)? {
             if let Ok((r, _)) = finish_under(k, rounded, expect, contract)? {
@@ -3979,6 +3986,18 @@ fn chamfer_sides_impl(
             }
         }
         let expect = Expect::under(k, b, Proof::default(), contract)?;
+        // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
+        // the seam moved off the chain first, the pieces joined (#19691)
+        let off = chain_off_short_seam_pieces(k, b, &picked, size.right_wedge_reach());
+        let (picked, faces) = match off? {
+            Some(kept) => (
+                kept.iter()
+                    .filter_map(|&i| picked.get(i).copied())
+                    .collect(),
+                kept.iter().filter_map(|&i| faces.get(i).copied()).collect(),
+            ),
+            None => (picked, faces),
+        };
         let p = Pass {
             edges: &picked,
             section: Section::Chamfer {
