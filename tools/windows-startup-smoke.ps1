@@ -1,20 +1,27 @@
 # Start the Windows app under different graphics settings and check each one gets its window up,
-# draws a frame and quits cleanly, with no crash report. The CI runner has no GPU: the default case
-# shows what eframe's and wgpu's own choice picks there, and the D3D12 cases run on WARP.
+# draws a frame and quits cleanly, with no crash report. The CI runner has no GPU: Automatic starts
+# D3D12 alone on Windows (no Vulkan or OpenGL driver is loaded), so the default cases run on WARP
+# like the D3D12 ones.
 #
 # Usage: tools/windows-startup-smoke.ps1 -Exe target\ci\solidcraft.exe
 param([Parameter(Mandatory = $true)][string]$Exe)
 $ErrorActionPreference = 'Stop'
 
 $cases = @(
-    @{ Name = 'default (wgpu picks)'; Graphics = $null; Env = @{}; Args = @(); Expect = 'SolidCraft graphics: ' },
+    @{ Name = 'default (Automatic: D3D12 alone)'; Graphics = $null; Env = @{}; Args = @(); Expect = 'graphics: Dx12' },
     # The default again, after a warm start.
-    @{ Name = 'default, warm'; Graphics = $null; Env = @{}; Args = @(); Expect = 'SolidCraft graphics: ' },
+    @{ Name = 'default, warm'; Graphics = $null; Env = @{}; Args = @(); Expect = 'graphics: Dx12' },
     @{ Name = 'saved 8x anti-aliasing'; Graphics = '{"msaa":8}'; Env = @{}; Args = @(); Expect = '(requested 8x)' },
     @{ Name = 'saved 2x, backend preference dx12'; Graphics = '{"msaa":2,"backend":"dx12"}'; Env = @{}; Args = @(); Expect = '(requested 2x)' },
     @{ Name = 'damaged graphics.json'; Graphics = '{"msaa":'; Env = @{}; Args = @(); Expect = 'SolidCraft graphics: ' },
     @{ Name = 'WGPU_BACKEND=dx12 with FXC'; Graphics = $null; Env = @{ WGPU_BACKEND = 'dx12'; WGPU_DX12_COMPILER = 'fxc' }; Args = @(); Expect = 'graphics: Dx12' },
-    @{ Name = 'safe mode'; Graphics = '{"msaa":8,"backend":"vulkan"}'; Env = @{}; Args = @('--safe-mode'); Expect = 'graphics: Dx12' }
+    @{ Name = 'safe mode'; Graphics = '{"msaa":8,"backend":"vulkan"}'; Env = @{}; Args = @('--safe-mode'); Expect = 'graphics: Dx12' },
+    # The graphics start-up test's child crashes, or hangs past its limit: the app still opens, on
+    # the software renderer, and no crash report is written for the child.
+    @{ Name = 'start-up test crashes'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE = 'always'; SOLIDCRAFT_GPU_PROBE_FAKE = 'crash' }; Args = @(); Expect = 'start-up test failed' },
+    @{ Name = 'start-up test hangs'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE = 'always'; SOLIDCRAFT_GPU_PROBE_FAKE = 'hang'; SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS = '2000' }; Args = @(); Expect = 'start-up test failed' },
+    # Our own window runner (opt-in): the same app, settings and control channel without eframe.
+    @{ Name = 'own window runner'; Graphics = $null; Env = @{ SOLIDCRAFT_WINDOW_RUNNER = 'own' }; Args = @(); Expect = 'runs on its own runner' }
 )
 
 $failed = @()
@@ -93,4 +100,85 @@ foreach ($case in $cases) {
     }
     if ($ok) { Write-Host "PASS: $($case.Name)" } else { Write-Host "FAIL: $($case.Name): $why"; $failed += $case.Name }
 }
+
+# The watchdog (apps/solidcraft/src/watchdog.rs): a crash starts the app again by itself, and a
+# quit after that ends the watchdog with exit code 0. The control channel normally turns the
+# watchdog off; SOLIDCRAFT_WATCHDOG=1 keeps it on, and the crash test aborts the app on purpose.
+function Connect-Control([int]$Port, [System.Diagnostics.Process]$Watchdog) {
+    $deadline = (Get-Date).AddSeconds(180)
+    while ((Get-Date) -lt $deadline -and -not $Watchdog.HasExited) {
+        try { return New-Object System.Net.Sockets.TcpClient('127.0.0.1', $Port) } catch { Start-Sleep -Milliseconds 500 }
+    }
+    throw "no control channel (watchdog exited: $($Watchdog.HasExited))"
+}
+function Send-Line($Client, $Message) {
+    $writer = New-Object System.IO.StreamWriter($Client.GetStream())
+    $writer.AutoFlush = $true
+    $writer.WriteLine(($Message | ConvertTo-Json -Compress -Depth 5))
+    return (New-Object System.IO.StreamReader($Client.GetStream()))
+}
+$name = 'watchdog: a crash starts it again'
+$port += 1
+$root = Join-Path $env:RUNNER_TEMP ("smoke-" + $port)
+Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+$settings = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'SolidCraft\data'
+Remove-Item -Recurse -Force $settings -ErrorAction SilentlyContinue
+$local = Join-Path $root 'local'
+$crashes = Join-Path $root 'crashes'
+New-Item -ItemType Directory -Force $settings, $local, $crashes | Out-Null
+$token = -join ((1..64) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = (Resolve-Path $Exe).Path
+foreach ($a in @('--sample', '--control', "$port")) { [void]$psi.ArgumentList.Add($a) }
+$psi.UseShellExecute = $false
+$psi.RedirectStandardError = $true
+$psi.RedirectStandardOutput = $true
+$psi.Environment['LOCALAPPDATA'] = $local
+$psi.Environment['SOLIDCRAFT_CRASH_DIR'] = $crashes
+$psi.Environment['SOLIDCRAFT_CONTROL_TOKEN'] = $token
+$psi.Environment['SOLIDCRAFT_WATCHDOG'] = '1'
+$psi.Environment['SOLIDCRAFT_CRASH_TEST'] = '1'
+$psi.Environment.Remove('WGPU_BACKEND') | Out-Null
+Write-Host "=== $name"
+$p = [System.Diagnostics.Process]::Start($psi)
+$stderr = $p.StandardError.ReadToEndAsync()
+$stdout = $p.StandardOutput.ReadToEndAsync()
+$ok = $false
+$why = ''
+try {
+    $client = Connect-Control $port $p
+    $client.ReceiveTimeout = 120000
+    $reader = Send-Line $client @{ id = 1; token = $token; method = 'engine.execute'; params = @{ command = 'diagnostics.crash_test'; params = @{ mode = 'abort' } } }
+    try { $gone = $reader.ReadLine() } catch { $gone = $null }
+    $client.Close()
+    Write-Host "crash test answered: $gone"
+    if ($p.HasExited) { throw ('the watchdog ended with the app: exit code 0x{0:x}' -f $p.ExitCode) }
+    # The same arguments, so the restarted app opens the same control port.
+    $client = Connect-Control $port $p
+    $client.ReceiveTimeout = 120000
+    $shot = Join-Path $root 'shot.png'
+    $reader = Send-Line $client @{ id = 2; token = $token; method = 'ui.screenshot'; params = @{ path = $shot } }
+    $reply = $reader.ReadLine()
+    Write-Host "screenshot after the restart: $reply"
+    if (-not ($reply -like '*"ok":true*') -or -not (Test-Path $shot)) { throw "no frame drawn after the restart: $reply" }
+    $writer = New-Object System.IO.StreamWriter($client.GetStream())
+    $writer.AutoFlush = $true
+    $writer.WriteLine((@{ id = 3; method = 'app.quit'; params = @{ force = $true } } | ConvertTo-Json -Compress))
+    Write-Host "quit: $($reader.ReadLine())"
+    $client.Close()
+    if (-not $p.WaitForExit(60000)) { throw 'the watchdog did not end after app.quit' }
+    if ($p.ExitCode -ne 0) { throw ('watchdog exit code 0x{0:x} after a quit' -f $p.ExitCode) }
+    $ok = $true
+} catch {
+    $why = $_.Exception.Message
+} finally {
+    if (-not $p.HasExited) { $p.Kill($true); $p.WaitForExit() }
+}
+$err = $stderr.Result
+Write-Host $err
+if ($ok -and -not $err.Contains('crashed (exception 0x')) { $ok = $false; $why = "stderr does not say the watchdog saw the crash" }
+$reports = @(Get-ChildItem -Recurse -Filter report.json $crashes -ErrorAction SilentlyContinue)
+if ($ok -and $reports.Count -ne 1) { $ok = $false; $why = "expected the crash's one report, found $($reports.Count)" }
+if ($ok) { Write-Host "PASS: $name" } else { Write-Host "FAIL: $name`: $why"; $failed += $name }
+
 if ($failed.Count -gt 0) { Write-Error ("failed: " + ($failed -join ', ')) }

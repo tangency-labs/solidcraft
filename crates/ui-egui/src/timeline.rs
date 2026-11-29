@@ -339,6 +339,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Dogbone { .. } => "dogbone",
         FeatureKind::Box { .. } => "box",
         FeatureKind::Cylinder { .. } => "cylinder",
+        FeatureKind::Form { .. } => "surface_patch",
         FeatureKind::Sphere { .. } => "sphere",
         FeatureKind::Torus { .. } => "torus",
         FeatureKind::Cone { .. } => "cone",
@@ -373,7 +374,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Dome { .. } => "dome",
         FeatureKind::Draft { .. } => "draft",
         FeatureKind::Split { .. } => "split",
-        FeatureKind::Move { .. } => "move",
+        FeatureKind::Move { .. } | FeatureKind::TransformFace { .. } => "move",
         FeatureKind::CapturePosition { .. } => "capture",
         FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } | FeatureKind::MeshConvert { .. } => "import",
         FeatureKind::MeshReduce { .. } => "mesh_reduce",
@@ -407,6 +408,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Thicken { .. } => "surface_thicken",
         FeatureKind::SurfaceExtend { .. } => "surface_extend",
         FeatureKind::SurfaceTrim { .. } => "surface_trim",
+        FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => "surface_fillet",
         other => crate::workspace::feature_icon(other).unwrap_or("feature"),
     }
 }
@@ -639,9 +641,13 @@ pub(crate) fn delete_after_marker_item(app: &SolveApp, id: u64, index: usize, ma
 pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let doc = &app.session.doc;
     let (Some(feature), Some(index)) = (doc.feature(id), doc.feature_index(id)) else { return Vec::new() };
-    let (edit, icon) = edit_label(TimelineKind::of(&feature.kind));
     let rule = menu_rule(app, id);
-    let mut v = vec![rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id })))];
+    let refined_weld = matches!(&feature.kind, FeatureKind::Stitch { form_seam: Some(_), .. });
+    let mut v = Vec::new();
+    if !refined_weld {
+        let (edit, icon) = edit_label(TimelineKind::of(&feature.kind));
+        v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
+    }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
         let redefine =
             crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id }).into_iter().filter(|item| item.id == "ui.redefineSketch");
@@ -689,7 +695,11 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(Item::action("ui.copyMessage", label, "copy").with(json!({ "feature": id })));
     }
     v.push(Item::sep());
-    v.push(Item::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
+    if refined_weld && targets.as_slice() == [id] {
+        v.push(Item::action("form.refined_weld.remove", app.tr("cmd.form.refined_weld.remove"), "delete").with(json!({ "feature": id })));
+    } else {
+        v.push(Item::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
+    }
     let marker = doc.marker.unwrap_or(doc.features.len());
     // The features the bar shows (`timeline_scope`), as it draws them.
     let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
@@ -1356,7 +1366,7 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
     // edited or picked component's features, after the path to it (`timeline_scope`).
     let strip = crate::timeline_fold::Strip { marker, from_view, floating, accent };
     crate::timeline_scope::follow(app);
-    let history = crate::timeline_fold::history(app, &strip);
+    let history = crate::timeline_fold::cached(app, ui, &strip);
     // The edited component's last feature, scrolled into view once (`timeline_scope`): the
     // folded chip holding it, its component's own chip, or the feature itself. Read before the
     // path, whose click asks for it in what the next frame shows.
@@ -2030,6 +2040,7 @@ mod tests {
     fn a_path_pattern_keeps_its_path_icon_in_history() {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
+            body_name_template: None,
             features: Vec::new(),
             bodies: Vec::new(),
             placements: Vec::new(),

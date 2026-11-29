@@ -388,6 +388,154 @@ fn panel_manifest() -> Value {
     m
 }
 
+#[test]
+fn layout_file_matches_inline_for_install_and_package_reads() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-layout-file-equivalence-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("sample");
+    std::fs::create_dir_all(dir.join("layouts")).unwrap();
+    let inline = panel_manifest();
+    let layout = serde_json::to_vec(&inline["runtime"]["ui"]["panels"][0]["layout"]).unwrap();
+    let mut external = inline.clone();
+    external["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":"layouts/operations.json"});
+    let text = serde_json::to_vec(&external).unwrap();
+    std::fs::write(dir.join("plugin.json"), &text).unwrap();
+    std::fs::write(dir.join("plugin.wasm"), b"\0asm").unwrap();
+    std::fs::write(dir.join("layouts/operations.json"), &layout).unwrap();
+    let expected = parse_manifest(&serde_json::to_vec(&inline).unwrap(), "sample").unwrap();
+    let package = read_package(&dir.to_string_lossy()).unwrap();
+    let zip = solidcraft_io::safe_zip::write(&[
+        ("plugin.json", text.as_slice()),
+        ("plugin.wasm", b"\0asm"),
+        ("layouts/operations.json", layout.as_slice()),
+    ])
+    .unwrap();
+    let installed = install::unpack(&zip).unwrap();
+    assert_eq!(serde_json::to_value(&package.manifest).unwrap(), serde_json::to_value(&expected).unwrap());
+    assert_eq!(package.manifest.runtime.as_ref().unwrap().ui, installed.manifest.runtime.as_ref().unwrap().ui);
+    assert_eq!(package.approval, installed.approval);
+    assert_eq!(import::read_manifest(&dir.to_string_lossy()).unwrap().runtime.unwrap().ui, expected.runtime.as_ref().unwrap().ui);
+    let inline_text = serde_json::to_vec(&inline).unwrap();
+    assert_eq!(resolved_package_hash(&inline_text, b"\0asm", &expected), package_hash(&inline_text, b"\0asm"));
+    let before = package.approval;
+    let changed = json!({"root":0,"nodes":[{"widget":{"text":"Changed"}}]});
+    std::fs::write(dir.join("layouts/operations.json"), changed.to_string()).unwrap();
+    assert_ne!(before, read_package(&dir.to_string_lossy()).unwrap().approval);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn layout_file_refuses_missing_unreadable_invalid_oversized_and_escaping_paths() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-layout-file-refusals-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("sample");
+    std::fs::create_dir_all(dir.join("layouts")).unwrap();
+    let mut m = panel_manifest();
+    m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":"layouts/operations.json"});
+    let text = serde_json::to_vec(&m).unwrap();
+    let read = || parse_package_manifest(&text, "sample", &dir);
+    assert!(read().unwrap_err().to_string().contains("layouts/operations.json"));
+    let missing = solidcraft_io::safe_zip::write(&[("plugin.json", text.as_slice()), ("plugin.wasm", b"\0asm")]).unwrap();
+    assert!(install::unpack(&missing).unwrap_err().to_string().contains("layouts/operations.json"));
+    // A directory is unreadable as a layout, including when tests run as root.
+    std::fs::create_dir(dir.join("layouts/operations.json")).unwrap();
+    assert!(read().unwrap_err().to_string().contains("layouts/operations.json"));
+    std::fs::remove_dir(dir.join("layouts/operations.json")).unwrap();
+    for bytes in [
+        b"{".to_vec(),
+        vec![255],
+        b"{}".to_vec(),
+        br#"{"root":2,"nodes":[{"widget":{"text":"hi"}}]}"#.to_vec(),
+        vec![b' '; craft_plugin::ui::MAX_LAYOUT_FILE_BYTES + 1],
+    ] {
+        std::fs::write(dir.join("layouts/operations.json"), bytes).unwrap();
+        assert!(read().unwrap_err().to_string().contains("layouts/operations.json"));
+        let zip = solidcraft_io::safe_zip::write(&[
+            ("plugin.json", text.as_slice()),
+            ("plugin.wasm", b"\0asm"),
+            ("layouts/operations.json", std::fs::read(dir.join("layouts/operations.json")).unwrap().as_slice()),
+        ])
+        .unwrap();
+        assert!(install::unpack(&zip).unwrap_err().to_string().contains("layouts/operations.json"));
+    }
+    for path in ["../outside.json", "/outside.json", "layouts/../outside.json", "./outside.json", "layouts//a.json", "C:/a.json", r"layouts\a.json"] {
+        m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":path});
+        let text = serde_json::to_vec(&m).unwrap();
+        let error = parse_package_manifest(&text, "sample", &dir).unwrap_err().to_string();
+        assert!(error.contains(path), "{error}");
+        let zip = solidcraft_io::safe_zip::write(&[("plugin.json", text.as_slice()), ("plugin.wasm", b"\0asm")]).unwrap();
+        assert!(install::unpack(&zip).unwrap_err().to_string().contains(path));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn layout_file_refuses_file_and_directory_links() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-layout-file-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("sample");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(root.join("outside")).unwrap();
+    std::fs::write(root.join("outside/a.json"), r#"{"root":0,"nodes":[{"widget":{"text":"hi"}}]}"#).unwrap();
+    std::os::unix::fs::symlink(root.join("outside"), dir.join("layouts")).unwrap();
+    std::os::unix::fs::symlink(root.join("outside/a.json"), dir.join("a.json")).unwrap();
+    for file in ["layouts/a.json", "a.json"] {
+        let mut m = panel_manifest();
+        m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":file});
+        let error = parse_package_manifest(&serde_json::to_vec(&m).unwrap(), "sample", &dir).unwrap_err().to_string();
+        assert!(error.contains(file), "{error}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
+    let mut m = panel_manifest();
+    let panel = m["runtime"]["ui"]["panels"][0].clone();
+    let mut panels = Vec::new();
+    for i in 0..5 {
+        let mut panel = panel.clone();
+        panel["id"] = json!(format!("panel-{i}"));
+        panel["layout"] = json!({"file":format!("layouts/{i}.json")});
+        panels.push(panel);
+    }
+    m["runtime"]["ui"]["panels"] = json!(panels);
+    let mut bytes = serde_json::to_vec(&panel["layout"]).unwrap();
+    bytes.resize(craft_plugin::ui::MAX_LAYOUT_FILE_BYTES, b' ');
+    let parse = |m: &Value| {
+        craft_plugin::parse_manifest_with_layouts(&serde_json::to_vec(m).unwrap(), "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| {
+            Ok(bytes.clone())
+        })
+    };
+    let error = parse(&m).unwrap_err().to_string();
+    assert!(error.contains("layouts/4.json") && error.contains("1 MiB"), "{error}");
+    m["runtime"]["ui"]["panels"].as_array_mut().unwrap().pop();
+    assert!(parse(&m).is_ok(), "four 256 KiB files fit the separate 1 MiB budget");
+    let package_files = |m: &Value, count: usize| {
+        let mut files = vec![
+            solidcraft_io::safe_zip::File { path: "plugin.json".into(), bytes: serde_json::to_vec(m).unwrap() },
+            solidcraft_io::safe_zip::File { path: "plugin.wasm".into(), bytes: b"\0asm".to_vec() },
+        ];
+        files.extend((0..count).map(|i| solidcraft_io::safe_zip::File { path: format!("layouts/{i}.json"), bytes: bytes.clone() }));
+        files
+    };
+    assert!(install::from_files(package_files(&m, 4), String::new()).is_ok());
+    let mut fifth = m["runtime"]["ui"]["panels"][0].clone();
+    fifth["id"] = json!("panel-4");
+    fifth["layout"] = json!({"file":"layouts/4.json"});
+    m["runtime"]["ui"]["panels"].as_array_mut().unwrap().push(fifth);
+    let error = install::from_files(package_files(&m, 5), String::new()).unwrap_err().to_string();
+    assert!(error.contains("layouts/4.json") && error.contains("1 MiB"), "{error}");
+    for panel in m["runtime"]["ui"]["panels"].as_array_mut().unwrap() {
+        panel["layout"] = json!({"file":"layouts/shared.json"});
+    }
+    assert!(parse(&m).is_ok());
+    let mut oversized = serde_json::to_vec(&m).unwrap();
+    oversized.resize(MAX_MANIFEST_BYTES + 1, b' ');
+    assert!(craft_plugin::parse_manifest_with_layouts(&oversized, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| Ok(Vec::new())).is_err());
+}
+
 fn panel_host() -> SolidCraftHost {
     let package = Package {
         manifest: parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap(),
@@ -1105,6 +1253,39 @@ mod native {
         // Outside any plugin run the command answers too.
         assert_eq!(s.execute("plugin.preview", &json!({})).unwrap()["preview"], json!(false));
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
+    }
+
+    #[test]
+    fn plugin_selection_reaches_the_session_without_a_design_edit() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["select.set"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        // Forward the entry's JSON argument to select.set and return the command's reply.
+        let source = component_template()
+            .replace("solid.box", "select.set")
+            .replace("      call $box\n      call $box\n", "      i32.const 512 i32.const 10 local.get 2 local.get 3 i32.const 0 call $run\n");
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":2,"width":3,"height":4,"body_name":"Block"})).unwrap();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        let args = |items: Value| json!({"path":f.path(),"approval":approval,"entry":"make","params":{"items":items}});
+        let token = s.design_token();
+        let history = s.undo.len();
+        let pick = args(json!([{"type":"body","name":"Block"}]));
+        assert_eq!(s.execute("plugin.run", &pick).unwrap()["result"]["selected"], 1);
+        assert_eq!(s.selection, vec![crate::Sel::Body { name: "Block".into() }]);
+
+        // Select All can hold every body with an empty list of named picks.
+        s.clear_selection();
+        s.selection_all_bodies = true;
+        let prepared = s.scratch().compute_commands(&[("plugin.run".into(), args(json!([])))], None).unwrap();
+        s.accept_commands(prepared).unwrap();
+        assert!(!s.all_bodies_selected());
+        assert!(s.selection.is_empty());
+        assert_eq!(s.design_token(), token);
+        assert_eq!(s.undo.len(), history);
     }
 
     /// A 0.41 plugin runs as before, alone and with a background shader added.
@@ -3044,6 +3225,38 @@ mod native {
         assert_eq!(replies[0].1["result"], now, "{replies:?}");
         assert_eq!(s.doc.features.len(), 2);
         assert_eq!((s.plugin_state.caller_design.as_ref(), s.source_path.as_deref()), (None, None));
+    }
+
+    #[test]
+    fn document_close_in_a_plugin_run_needs_the_doc_grant() {
+        assert_eq!(command_group("document.close"), Some("doc"));
+        let f = Fixture::new("call $box");
+        let command = "document.close";
+        let source = component_template();
+        let arguments = r#"{\22length\22:2,\22width\22:3,\22height\22:4}"#;
+        assert!(source.contains(arguments));
+        let source = source
+            .replace("\"solid.box\"", &format!("\"{command}\""))
+            .replace(
+                "i32.const 9\n      i32.const 1024\n      i32.const 33",
+                &format!("i32.const {}\n      i32.const 1024\n      i32.const 2", command.len()),
+            )
+            .replace(arguments, "{}");
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(&source).unwrap()).unwrap();
+        let mut m = manifest();
+        m["runtime"]["commands"] = json!([command]);
+        let missing_group = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap_err().to_string();
+        assert!(missing_group.contains("needs \"doc\" in runtime.permissions.command_groups"), "{missing_group}");
+        m["runtime"]["permissions"] = json!({"command_groups":["doc"]});
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let file = f.0.join("Saved.sc").to_string_lossy().into_owned();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
+        s.execute("file.save_as", &json!({"path": file})).unwrap();
+        let id_before = s.document_id.clone();
+        let error = f.run(&mut s).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains("`doc`")), "{error}");
+        assert_eq!((s.document_id.as_str(), s.path.as_deref(), s.doc.features.len()), (id_before.as_str(), Some(file.as_str()), 1));
     }
 
     /// `plugin.check` finds what Install and a call would refuse, with a fix for each, and runs
@@ -5004,7 +5217,7 @@ mod exporters {
         let slot = |name: &str, extension: &str| json!({"name":name,"kind":"exporter","extensions":[extension]});
         json!({"id":"smp","name":"Sample Exporter","version":"1","capabilities":["formats@0.1"],"runtime":{
             "module":"exporter.wasm","commands":commands,
-            "entries":[slot("copy","smp"),slot("error","bad"),slot("trap","bad"),slot("loop","bad"),slot("write","bad")],
+            "entries":[slot("copy","smp"),json!({"name":"zip","kind":"exporter","extensions":["bundle"],"output":"files"}),slot("error","bad"),slot("trap","bad"),slot("loop","bad"),slot("write","bad")],
             "limits":{"fuel":10_000_000,"memory_mib":2,"deadline_ms":5000}}})
     }
     struct Fixture(std::path::PathBuf);
@@ -5084,6 +5297,136 @@ mod exporters {
         let mut inspected = s.execute("document.inspect", &json!({})).unwrap();
         inspected["undo"] = json!(0);
         assert_eq!(written, inspected);
+    }
+
+    #[test]
+    fn a_files_export_slot_writes_a_folder_or_the_original_zip_and_lists_files() {
+        let (mut s, root) = installed("multi-file");
+        let before = s.doc.to_json();
+        let listed = s.execute("plugin.list", &json!({})).unwrap();
+        let slot = listed["exporters"].as_array().unwrap().iter().find(|e| e["id"] == "smp.zip").unwrap();
+        assert_eq!(slot["output"], "files");
+        let tools = s.execute("plugin.tools", &json!({"name":"smp.zip"})).unwrap();
+        assert!(tools["tools"][0]["input_schema"]["properties"]["path"]["description"].as_str().unwrap().contains("destination folder"));
+        let schema = &tools["tools"][0]["input_schema"];
+        assert_eq!(schema["properties"]["overwrite"]["type"], "boolean", "a tool call can replace an earlier export's files");
+        assert_eq!(schema["additionalProperties"], false);
+        let reply = s.execute("file.export", &json!({"path":at(&root,"sheets"),"format":"smp.zip"})).unwrap();
+        let destination = std::path::PathBuf::from(at(&root, "sheets"));
+        assert_eq!(reply["files"], json!([destination.join("parts/side.dxf").to_string_lossy(), destination.join("cutlist.csv").to_string_lossy(),]));
+        assert_eq!(std::fs::read(at(&root, "sheets/parts/side.dxf")).unwrap(), b"side");
+        assert_eq!(std::fs::read(at(&root, "sheets/cutlist.csv")).unwrap(), b"part,count\nside,1\n");
+        let reply = s.execute("file.export", &json!({"path":at(&root,"sheets.ZIP"),"format":"smp.zip"})).unwrap();
+        assert_eq!(reply["files"], json!([at(&root, "sheets.ZIP")]));
+        let zip = std::fs::read(at(&root, "sheets.ZIP")).unwrap();
+        assert!(zip.starts_with(b"PK\x03\x04"));
+        let payload = include_str!("exporter_fixture.wat").lines().find(|line| line.ends_with(";; archive payload")).unwrap();
+        let encoded = payload.split('"').nth(1).unwrap();
+        let original: Vec<u8> = encoded.split('\\').filter(|s| !s.is_empty()).map(|s| u8::from_str_radix(s, 16).unwrap()).collect();
+        assert_eq!(zip, original, "a zip target keeps the plugin's archive byte for byte");
+        let unpacked = solidcraft_io::safe_zip::read(
+            &zip,
+            solidcraft_io::safe_zip::Limits { max_entries: 10_000, max_entry_bytes: 256 << 20, max_total_bytes: 256 << 20 },
+        )
+        .unwrap();
+        assert_eq!(unpacked.len(), 2);
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(files(&root), ["sheets", "sheets.ZIP"]);
+        // A folder that already exists receives the files, even when its name ends with .zip.
+        std::fs::create_dir(at(&root, "folder.zip")).unwrap();
+        let reply = s.execute("file.export", &json!({"path":at(&root,"folder.zip"),"format":"smp.zip"})).unwrap();
+        assert_eq!(reply["files"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read(at(&root, "folder.zip/parts/side.dxf")).unwrap(), b"side");
+    }
+
+    fn install_archive(root: &Path, bytes: &[u8]) {
+        let source = include_str!("exporter_fixture.wat");
+        let escaped: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
+        let source = source
+            .lines()
+            .map(|line| {
+                if line.ends_with(";; archive payload") {
+                    format!("    (data (i32.const 4096) \"{escaped}\") ;; archive payload")
+                } else if line.ends_with(";; archive length") {
+                    format!("        i32.const {} ;; archive length", bytes.len())
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (package, version) = API.split_once('@').unwrap();
+        let source = source
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("(memory (;0;) 4)", "(memory (;0;) 64)")
+            .replace("i32.const 8192", "i32.const 2097152");
+        std::fs::write(root.join("plugins/smp/exporter.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut manifest = exporter_manifest(json!(["document.inspect"]));
+        manifest["runtime"]["limits"]["memory_mib"] = json!(8);
+        std::fs::write(root.join("plugins/smp/plugin.json"), manifest.to_string()).unwrap();
+    }
+
+    #[test]
+    fn hostile_export_archives_return_typed_errors_and_write_nothing() {
+        let (mut s, root) = installed("hostile-archives");
+        let zip = |files: &[(&str, &[u8])]| solidcraft_io::safe_zip::write(files).unwrap();
+        let mut archives = vec![b"not a zip".to_vec()];
+        for path in ["../escape", "/absolute", "C:/drive", "a\\b", "nested/../../escape"] {
+            archives.push(zip(&[(path, b"bad")]));
+        }
+        archives.push(zip(&[("Side.dxf", b"a"), ("side.dxf", b"b")]));
+        archives.push(zip(&[("part", b"a"), ("part/side.dxf", b"b")]));
+        let mut link = zip(&[("link", b"elsewhere")]);
+        let central = link.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        link[central + 5] = 3; // Unix creator, with a symlink's type bits.
+        link[central + 38..central + 42].copy_from_slice(&(0o120777u32 << 16).to_le_bytes());
+        archives.push(link);
+        for bytes in archives {
+            install_archive(&root, &bytes);
+            for target in ["sheets", "sheets.zip"] {
+                let failure = s.execute("file.export", &json!({"path":at(&root,target),"format":"smp.zip"})).unwrap_err();
+                assert!(matches!(failure, EngineError::PluginFailed(ref f) if matches!(f.error, HostError::InvalidInput { .. })), "{failure:?}");
+                assert!(files(&root).is_empty());
+            }
+        }
+        let names: Vec<String> = (0..10_001).map(|i| format!("part{i}")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|name| (name.as_str(), &b""[..])).collect();
+        let many = zip(&entries);
+        let mut oversized = zip(&[("part", b"x")]);
+        let central = oversized.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        oversized[central + 24..central + 28].copy_from_slice(&((256u32 << 20) + 1).to_le_bytes());
+        let mut total = zip(&[("part1", b"x"), ("part2", b"x")]);
+        let headers: Vec<usize> = total.windows(4).enumerate().filter_map(|(i, w)| (w == b"PK\x01\x02").then_some(i)).collect();
+        for central in headers {
+            total[central + 24..central + 28].copy_from_slice(&((128u32 << 20) + 1).to_le_bytes());
+        }
+        for bytes in [many, oversized, total] {
+            install_archive(&root, &bytes);
+            for target in ["sheets", "sheets.zip"] {
+                let failure = s.execute("file.export", &json!({"path":at(&root,target),"format":"smp.zip"})).unwrap_err();
+                assert!(matches!(failure, EngineError::PluginFailed(ref f) if matches!(f.error, HostError::LimitExceeded { .. })), "{failure:?}");
+                assert!(files(&root).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_files_export_refuses_existing_files_unless_overwrite_is_requested() {
+        let (mut s, root) = installed("multi-overwrite");
+        std::fs::create_dir_all(at(&root, "sheets/parts")).unwrap();
+        std::fs::write(at(&root, "sheets/parts/side.dxf"), b"old").unwrap();
+        std::fs::write(at(&root, "sheets/keep.txt"), b"keep").unwrap();
+        let params = json!({"path":at(&root,"sheets"),"format":"smp.zip"});
+        assert!(s.execute("file.export", &params).is_err());
+        assert_eq!(std::fs::read(at(&root, "sheets/parts/side.dxf")).unwrap(), b"old");
+        assert!(!Path::new(&at(&root, "sheets/cutlist.csv")).exists());
+        let mut params = params;
+        params["overwrite"] = json!(true);
+        s.execute("file.export", &params).unwrap();
+        assert_eq!(std::fs::read(at(&root, "sheets/parts/side.dxf")).unwrap(), b"side");
+        assert_eq!(std::fs::read(at(&root, "sheets/keep.txt")).unwrap(), b"keep");
+        assert_eq!(files(&root), ["sheets"]);
     }
 
     #[test]
@@ -5358,6 +5701,283 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn release_metadata(archive: &[u8]) -> Value {
+        use sha2::Digest;
+        json!({
+            "tag_name":"v0.1.0", "draft":false, "prerelease":false,
+            "assets":[{"name":"gears.zip",
+                "browser_download_url":"https://github.com/maker/gears/releases/download/v0.1.0/gears.zip",
+                "digest":format!("sha256:{:x}", sha2::Sha256::digest(archive))}]
+        })
+    }
+
+    fn stub_fetch(s: &mut Session, metadata: Value, archive: Vec<u8>) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        stub_host(
+            s,
+            "https://api.github.com/repos/maker/gears/releases/latest",
+            "https://github.com/maker/gears/releases/download/v0.1.0/gears.zip",
+            metadata,
+            archive,
+        )
+    }
+
+    /// Recorded answers: the release API at `api` says `metadata`, and the one asset is at `asset`.
+    fn stub_host(
+        s: &mut Session,
+        api: &'static str,
+        asset: &'static str,
+        metadata: Value,
+        archive: Vec<u8>,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        use crate::plugin::github::{Client, FetchError};
+        let downloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let download_count = downloads.clone();
+        s.plugin_state.http = Some(Client {
+            get: std::sync::Arc::new(move |url| {
+                assert_eq!(url, api);
+                Ok(serde_json::to_vec(&metadata).unwrap())
+            }),
+            download: std::sync::Arc::new(move |url, to, progress| {
+                download_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(url, asset);
+                assert!(progress(archive.len() as u64, Some(archive.len() as u64)));
+                assert!(!progress(crate::plugin::install::MAX_ZIP_BYTES as u64 + 1, None));
+                std::fs::write(to, &archive).map_err(|e| FetchError::Failed(e.to_string()))
+            }),
+        });
+        downloads
+    }
+
+    #[test]
+    fn github_install_sources_accept_only_repository_and_release_urls() {
+        use crate::plugin::github::Source;
+        for (suffix, tag) in [
+            ("", None),
+            ("/", None),
+            (".git", None),
+            ("/releases/latest", None),
+            ("/releases/tag/v0.1.0", Some("v0.1.0")),
+            ("/tree/v0.1.0", Some("v0.1.0")),
+        ] {
+            let source = Source::parse(&format!("https://github.com/maker/gears{suffix}")).unwrap();
+            assert_eq!(source.repository, "maker/gears");
+            assert_eq!(source.tag.as_deref(), tag);
+            assert_eq!(
+                source.release_url(),
+                match tag {
+                    Some(tag) => format!("https://api.github.com/repos/maker/gears/releases/tags/{tag}"),
+                    None => "https://api.github.com/repos/maker/gears/releases/latest".into(),
+                }
+            );
+        }
+        let too_long = format!("https://github.com/maker/gears/tree/{}", "a".repeat(513));
+        for url in [
+            "http://github.com/maker/gears",
+            "https://example.com/maker/gears",
+            "ftp://github.com/maker/gears",
+            "git@github.com:maker/gears.git",
+            "https://github.com.evil.test/maker/gears",
+            "https://github.com@evil.test/maker/gears",
+            "https://user:secret@github.com/maker/gears",
+            "https://github.com:443/maker/gears",
+            "https://github.com/maker/gears?ref=main",
+            "https://github.com/maker/gears#readme",
+            "https://github.com/maker/gears/releases/tag/v0.1.0?download=1",
+            "https://github.com/maker/gears/tree/v0.1.0#file",
+            "https://github.com/maker/ge%61rs",
+            "https://github.com/maker/gears/tree/%2e%2e",
+            "https://github.com/maker/../gears",
+            "https://github.com/maker/gears/tree/..",
+            "https://github.com/maker/gears/tree/.",
+            "https://github.com/maker/gears/tree/v0.1.0/../../other",
+            "https://github.com/maker/gears\\other",
+            "https://github.com/maker",
+            "https://github.com//gears",
+            "maker",
+            "maker/gears@",
+            "maker/gears@../x",
+            "maker/ge ars",
+            "https://gitlab.com/maker",
+            "https://gitlab.com/maker/gears/-/blob/main/plugin.json",
+            "https://gitlab.com/maker/gears/-/releases/v1?download=1",
+            "https://codeberg.org/maker/gears/archive/main.zip",
+            "https://codeberg.org/maker/gears/releases/tag/..",
+            too_long.as_str(),
+        ] {
+            let error = Source::parse(url).unwrap_err();
+            assert!(
+                matches!(error, HostError::InvalidInput { field, reason }
+                if field == "url" && reason.contains("https://github.com/")),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn shorthand_and_github_urls_resolve_to_the_release_api() {
+        use crate::plugin::github::Source;
+        for (input, repository, tag, api) in [
+            ("maker/gears", "maker/gears", None, "https://api.github.com/repos/maker/gears/releases/latest"),
+            ("maker/gears@v0.1.0", "maker/gears", Some("v0.1.0"), "https://api.github.com/repos/maker/gears/releases/tags/v0.1.0"),
+            ("https://github.com/maker/gears.git", "maker/gears", None, "https://api.github.com/repos/maker/gears/releases/latest"),
+        ] {
+            let source = Source::parse(input).unwrap();
+            assert_eq!((source.repository.as_str(), source.tag.as_deref()), (repository, tag), "{input}");
+            assert_eq!(source.release_url(), api, "{input}");
+            assert_eq!(source.display(), format!("github.com/{repository}"));
+        }
+    }
+
+    #[test]
+    fn a_shorthand_with_a_ref_installs_that_githubs_tagged_release() {
+        let (mut s, root) = session("url-shorthand");
+        let archive = gears("0.1.0");
+        let _ = stub_host(
+            &mut s,
+            "https://api.github.com/repos/maker/gears/releases/tags/v0.1.0",
+            "https://github.com/maker/gears/releases/download/v0.1.0/gears.zip",
+            release_metadata(&archive),
+            archive,
+        );
+        let dry = s.execute("plugin.install", &json!({"url":"maker/gears@v0.1.0","dry_run":true})).unwrap();
+        assert_eq!((dry["source"].clone(), dry["repository"].clone()), (json!("github.com/maker/gears"), json!("maker/gears")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn install_url_refuses_unsupported_hosts_with_a_typed_error() {
+        let (mut s, root) = session("url-refusal");
+        for url in [
+            "http://github.com/maker/gears",
+            "https://example.com/maker/gears",
+            "git@github.com:maker/gears.git",
+            "https://gitlab.com/maker/gears",
+            "https://codeberg.org/maker/gears",
+        ] {
+            let error = s.execute("plugin.install", &json!({"url":url,"dry_run":true})).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::InvalidInput { field, reason })
+                if field == "url" && reason.contains("https://github.com/")),
+                "{error}"
+            );
+        }
+        let error = s.execute("plugin.install", &json!({"path":"ignored.zip","url":"https://github.com/maker/gears","dry_run":true})).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::InvalidInput { field, .. }) if field == "url"), "{error}");
+        assert!(!root.join("plugins").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_fetched_url_uses_zip_review_and_records_the_repository_before_approval() {
+        let (mut s, root) = session("url-valid");
+        let archive = gears("0.1.0");
+        let original = unpack(&archive).unwrap();
+        assert!(original.manifest.updates.is_none());
+        let _ = stub_fetch(&mut s, release_metadata(&archive), archive);
+        let url = "https://github.com/maker/gears";
+        let dry = s.execute("plugin.install", &json!({"url":url,"dry_run":true})).unwrap();
+        assert_eq!(dry["repository"], "maker/gears");
+        assert_eq!(dry["installed"], false);
+        assert_ne!(dry["approval"], original.approval, "the repository belongs to the reviewed manifest");
+        assert!(!root.join("plugins").exists());
+        assert!(s.plugin_state.grants.is_empty() && s.plugin_state.packages.is_empty());
+        for missing in [json!({"url":url}), json!({"url":url,"approval":dry["approval"]}), json!({"url":url,"archive":dry["archive"]})] {
+            let error = s.execute("plugin.install", &missing).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::InvalidInput { field, .. })
+                if field == "approval" || field == "archive"),
+                "{error}"
+            );
+            assert!(!root.join("plugins").exists() && s.plugin_state.grants.is_empty());
+        }
+        let installed = s.execute("plugin.install", &json!({"url":url,"approval":dry["approval"],"archive":dry["archive"]})).unwrap();
+        assert_eq!(installed["installed"], true);
+        assert_eq!(installed["repository"], "maker/gears");
+        assert_eq!(installed["approval"], dry["approval"]);
+        assert_eq!(installed["archive"], dry["archive"]);
+        let package = read_package(&root.join("plugins/gears").to_string_lossy()).unwrap();
+        assert_eq!(package.manifest.updates.unwrap().github, "maker/gears");
+        assert_eq!(json!(package.approval), dry["approval"]);
+        assert_eq!(s.plugin_state.grants["gears"].package_hash.as_deref(), dry["approval"].as_str());
+        assert!(s.plugin_state.grants["gears"].command_groups.is_empty());
+        assert!(s.plugin_state.grants["gears"].folders.is_empty());
+        assert_eq!(std::fs::read(root.join("plugins/gears/plugin.wasm")).unwrap(), b"\0asm", "installation runs no guest code");
+        assert!(s.doc.features.is_empty());
+        assert_eq!(std::fs::read_dir(root.join("plugins")).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_url_archive_changed_after_review_is_refused_without_publishing_or_grants() {
+        let (mut s, root) = session("url-changed");
+        let original = gears("0.1.0");
+        let _ = stub_fetch(&mut s, release_metadata(&original), original.clone());
+        let url = "https://github.com/maker/gears";
+        let dry = s.execute("plugin.install", &json!({"url":url,"dry_run":true})).unwrap();
+        let original = unpack(&original).unwrap();
+        let mut files: Vec<_> = original.files.iter().map(|file| (file.path.as_str(), file.bytes.as_slice())).collect();
+        files.push(("extra.txt", b"changed after review"));
+        let changed = zip(&files);
+        let _ = stub_fetch(&mut s, release_metadata(&changed), changed);
+        let error = s.execute("plugin.install", &json!({"url":url,"approval":dry["approval"],"archive":dry["archive"]})).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::InvalidInput { field, .. }) if field == "archive"), "{error}");
+        assert!(!root.join("plugins").exists());
+        assert!(s.plugin_state.grants.is_empty() && s.plugin_state.packages.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fetched_packages_reject_bad_digests_archives_versions_repositories_and_ambiguous_assets() {
+        let archive = gears("0.1.0");
+        let metadata = release_metadata(&archive);
+        let mut bad_digest = metadata.clone();
+        bad_digest["assets"][0]["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        let invalid_zip = b"not a zip archive".to_vec();
+        let wrong_version = gears("0.2.0");
+        let invalid_version = gears("vv0.1.0");
+        let mut manifest: Value = serde_json::from_slice(&manifest_bytes("gears", json!(["commands@0.1"]))).unwrap();
+        manifest["updates"] = json!({"github":"someone/else"});
+        let wrong_repository = zip(&[("plugin.json", &serde_json::to_vec(&manifest).unwrap()), ("plugin.wasm", b"\0asm")]);
+        let mut ambiguous = metadata.clone();
+        let mut second = ambiguous["assets"][0].clone();
+        second["name"] = json!("other.zip");
+        second["browser_download_url"] = json!("https://github.com/maker/gears/releases/download/v0.1.0/other.zip");
+        ambiguous["assets"].as_array_mut().unwrap().push(second);
+        let asset_url = |url: &str| {
+            let mut metadata = metadata.clone();
+            metadata["assets"][0]["browser_download_url"] = json!(url);
+            metadata
+        };
+        let mut missing_digest = metadata.clone();
+        missing_digest["assets"][0].as_object_mut().unwrap().remove("digest");
+        let mut malformed_digest = metadata.clone();
+        malformed_digest["assets"][0]["digest"] = json!("sha256:12345");
+        let mut no_assets = metadata.clone();
+        no_assets["assets"] = json!([]);
+        for (name, metadata, archive, expected_downloads) in [
+            ("digest", bad_digest, archive.clone(), 1),
+            ("zip", release_metadata(&invalid_zip), invalid_zip, 1),
+            ("version", release_metadata(&wrong_version), wrong_version, 1),
+            ("invalid-version", release_metadata(&invalid_version), invalid_version, 1),
+            ("repository", release_metadata(&wrong_repository), wrong_repository, 1),
+            ("ambiguous", ambiguous, archive.clone(), 0),
+            ("dot-traversal", asset_url("https://github.com/maker/gears/releases/download/v0.1.0/../../../other/gears.zip"), archive.clone(), 0),
+            ("escaped-traversal", asset_url("https://github.com/maker/gears/releases/download/v0.1.0/%2e%2e/gears.zip"), archive.clone(), 0),
+            ("asset-host", asset_url("https://evil.test/maker/gears/releases/download/v0.1.0/gears.zip"), archive.clone(), 0),
+            ("missing-digest", missing_digest, archive.clone(), 0),
+            ("malformed-digest", malformed_digest, archive.clone(), 0),
+            ("no-assets", no_assets, archive, 0),
+        ] {
+            let (mut s, root) = session(&format!("url-refused-{name}"));
+            let downloads = stub_fetch(&mut s, metadata, archive);
+            s.execute("plugin.install", &json!({"url":"https://github.com/maker/gears","dry_run":true})).unwrap_err();
+            assert_eq!(downloads.load(std::sync::atomic::Ordering::Relaxed), expected_downloads, "{name}");
+            assert!(!root.join("plugins").exists(), "{name}: no package published");
+            assert!(s.plugin_state.grants.is_empty() && s.plugin_state.packages.is_empty(), "{name}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn a_valid_zip_installs_and_its_entries_resolve() {
         let (mut s, root) = session("valid");
@@ -5560,6 +6180,75 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         assert!(done.recv_timeout(std::time::Duration::from_secs(60)).is_ok(), "the waiting write runs once the lock is free");
         assert!(worker.join().unwrap().is_ok());
         assert!(dir.join("gears").join("plugin.json").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// #23591: a rename or a removal refused because a file in the folder is open for a moment is
+    /// tried again, and gives up after the set number of attempts; any other error is returned at once.
+    #[test]
+    fn a_refused_rename_is_tried_again_while_a_file_is_held() {
+        use crate::plugin::install::retry_while_held;
+        let held = |e: &std::io::Error| e.raw_os_error() == Some(5);
+        let pause = std::time::Duration::from_millis(1);
+        let mut refusals = 2;
+        let mut calls = 0;
+        let result = retry_while_held(
+            || {
+                calls += 1;
+                if refusals > 0 {
+                    refusals -= 1;
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(())
+                }
+            },
+            held,
+            40,
+            pause,
+        );
+        assert!(result.is_ok() && calls == 3, "two refusals, then success: {result:?} after {calls} calls");
+        let mut calls = 0;
+        let result = retry_while_held(
+            || {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            held,
+            4,
+            pause,
+        );
+        assert!(result.is_err() && calls == 4, "gives up after four attempts: {calls}");
+        let mut calls = 0;
+        let result = retry_while_held(
+            || {
+                calls += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))
+            },
+            held,
+            40,
+            pause,
+        );
+        assert!(result.is_err() && calls == 1, "another error is not tried again: {calls}");
+    }
+
+    /// #23591, on Windows: replacing an installed plugin while another thread holds one of its files
+    /// open (as the app's plugin-folder watcher does for a moment) waits for the file and succeeds,
+    /// instead of failing with "Access is denied (os error 5)".
+    #[cfg(windows)]
+    #[test]
+    fn replacing_a_plugin_waits_for_a_file_held_open_in_its_folder() {
+        let (_s, root) = session("replace-held");
+        let dir = root.join("plugins");
+        crate::plugin::install::install(&unpack(&gears("0.1.0")).unwrap(), &dir, false).unwrap();
+        let file = std::fs::File::open(dir.join("gears").join("plugin.json")).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(file);
+        });
+        let replaced = crate::plugin::install::install(&unpack(&gears("0.2.0")).unwrap(), &dir, true);
+        releaser.join().unwrap();
+        assert!(replaced.is_ok(), "{replaced:?}");
+        assert_eq!(read_package(&dir.join("gears").to_string_lossy()).unwrap().manifest.version, "0.2.0");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6580,4 +7269,77 @@ fn a_body_a_plugin_run_hides_stays_hidden_beside_one_hidden_meanwhile() {
     assert_eq!(shown(&live), [true, false, false], "undo takes back the run and keeps the hide made meanwhile");
     live.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(shown(&live), [false, false, true]);
+}
+
+#[test]
+fn importer_folder_answers_persist_only_always() {
+    use super::import_consent::{Answer, Prompt};
+    for answer in [Answer::Once, Answer::Always, Answer::Cancel] {
+        let root = std::env::temp_dir().join(format!("sc-import-consent-{}-{answer:?}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let grants = Grants { input_folder: true, package_hash: Some("a".repeat(64)), ..Default::default() };
+        let installed = Grants { input_folder: false, ..grants.clone() };
+        super::grant_store::write(&root, "sample", &installed).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prompt = Prompt::new(tx).for_import("Importer".into(), root.display().to_string(), root.clone(), "sample".into(), grants.clone());
+        let worker = std::thread::spawn(move || {
+            let first = prompt.ask().unwrap();
+            assert_eq!(prompt.ask().unwrap(), first, "one question per open, including Cancel");
+            first
+        });
+        rx.recv().unwrap().reply.send(answer).unwrap();
+        assert_eq!(worker.join().unwrap(), answer != Answer::Cancel);
+        assert!(rx.try_recv().is_err());
+        let stored = super::grant_store::read_all(&root);
+        if answer == Answer::Always {
+            assert_eq!(stored.get("sample"), Some(&grants));
+        } else {
+            assert_eq!(stored.get("sample"), Some(&installed));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn importer_always_uses_current_permissions_after_the_question() {
+    use super::import_consent::{Answer, Prompt};
+    for change in ["revoke", "remove", "edit"] {
+        let root = std::env::temp_dir().join(format!("sc-import-current-{}-{change}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let installed = Grants { package_hash: Some("a".repeat(64)), fuel: Some(100), ..Default::default() };
+        super::grant_store::write(&root, "sample", &installed).unwrap();
+        let proposed = Grants { input_folder: true, ..installed.clone() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prompt = Prompt::new(tx).for_import("Importer".into(), root.display().to_string(), root.clone(), "sample".into(), proposed);
+        let worker = std::thread::spawn(move || prompt.ask());
+        let question = rx.recv().unwrap();
+        let mut current = installed.clone();
+        current.fuel = None;
+        if change == "revoke" {
+            current.package_hash = None;
+        }
+        if change == "remove" {
+            super::grant_store::delete(&root, "sample").unwrap();
+        } else {
+            super::grant_store::write(&root, "sample", &current).unwrap();
+        }
+        question.reply.send(Answer::Always).unwrap();
+        let result = worker.join().unwrap();
+        let stored = super::grant_store::read_all(&root);
+        if change == "edit" {
+            assert!(result.unwrap());
+            current.input_folder = true;
+            assert_eq!(stored.get("sample"), Some(&current), "only the folder approval is added");
+        } else {
+            assert!(result.unwrap_err().to_string().contains("permissions changed while you were answering"));
+            if change == "remove" {
+                assert!(stored.is_empty());
+            } else {
+                assert_eq!(stored.get("sample"), Some(&current), "revocation stays revoked");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

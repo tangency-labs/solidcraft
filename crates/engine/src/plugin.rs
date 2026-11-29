@@ -3,9 +3,9 @@
 use crate::{EngineError, Result, Session};
 pub use craft_plugin::ui;
 pub use craft_plugin::{
-    API, DesignToken, Effect, Entry, EntryKind, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity, MAX_APPROVED_FUEL,
-    MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot, check_input, conditions,
-    dialog, directory_read_fields, images, shader, swatches, theme, valid_icon_path, valid_id,
+    API, DesignToken, Effect, Entry, EntryKind, ExportOutput, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity,
+    MAX_APPROVED_FUEL, MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot,
+    check_input, conditions, dialog, directory_read_fields, images, shader, swatches, theme, valid_icon_path, valid_id,
 };
 use craft_plugin::{CommandSchema, PluginHost};
 use serde_json::{Value, json};
@@ -78,6 +78,8 @@ pub struct Grants {
 pub struct UserState {
     /// One UI request's consent, never serialised or persisted. Consumed before entering a guest.
     pub dialog_folders: Option<folders::DialogFolders>,
+    /// Trusted interactive open only; never populated from command parameters.
+    pub import_prompt: Option<import_consent::Prompt>,
     /// Settings location supplied by the app or tests; otherwise the user's native settings folder.
     pub user_settings_dir: Option<PathBuf>,
     /// The authenticated command plugin for this run, only when it requests user-storage.
@@ -104,6 +106,8 @@ pub struct AppState {
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
+    /// Host fetch service for URL installation; native CLI/MCP use the bounded GitHub client by default.
+    pub http: Option<github::Client>,
     /// Set by the host for a workspace enter or exit hook: grouped commands that reach files are
     /// refused and no folder is writable, whatever the grant store says. Never guest-visible.
     pub(crate) workspace_hook: bool,
@@ -254,6 +258,43 @@ impl AppState {
 
 pub fn parse_manifest(text: &[u8], folder: &str) -> Result<Manifest> {
     let manifest = craft_plugin::parse_manifest_for_version(text, folder, "SolidCraft", env!("CARGO_PKG_VERSION"))?;
+    validate_manifest(manifest)
+}
+
+/// Parse a manifest with its package's layout files, through the caller's file scope.
+pub fn parse_package_manifest(text: &[u8], folder: &str, dir: &Path) -> Result<Manifest> {
+    let manifest = craft_plugin::parse_manifest_with_layouts(text, folder, "SolidCraft", env!("CARGO_PKG_VERSION"), |file| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let check = |at: &Path| -> craft_plugin::Result<()> {
+                solidcraft_io::vfs::check(&at.to_string_lossy()).map_err(|e| layout_file_error(file, &e.to_string()))?;
+                let meta = std::fs::symlink_metadata(at).map_err(|e| layout_file_error(file, &e.to_string()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(layout_file_error(file, "links are not allowed"));
+                }
+                Ok(())
+            };
+            check(dir)?;
+            let mut at = dir.to_path_buf();
+            for part in file.split('/') {
+                at.push(part);
+                check(&at)?;
+            }
+        }
+        solidcraft_io::vfs::read(&dir.join(file).to_string_lossy(), craft_plugin::ui::MAX_LAYOUT_FILE_BYTES)
+            .map_err(|e| layout_file_error(file, &e.to_string()))
+    })?;
+    validate_manifest(manifest)
+}
+
+fn layout_file_error(file: &str, reason: &str) -> HostError {
+    HostError::InvalidManifest {
+        field: format!("layout {file}"),
+        reason: messages::say("plugin_error.layout_file", &[("file", file), ("reason", reason)]),
+    }
+}
+
+fn validate_manifest(manifest: Manifest) -> Result<Manifest> {
     let refuse = |field: &str, reason: String| -> EngineError { HostError::InvalidManifest { field: field.into(), reason }.into() };
     if let Some(runtime) = &manifest.runtime {
         for entry in &runtime.entries {
@@ -342,10 +383,7 @@ fn input_only_command(id: &str) -> bool {
     )
 }
 
-/// Both the manifest and the user must approve a folder for the intended access.
-/// Writers retain the existing requirement that both read and write are approved.
-/// Whether a plugin run's scratch session `computed` changed what [`Session::accept_computed`]
-/// takes into `live`: the design, the sketch being edited, pending moves or what is shown (#22153).
+/// Whether a plugin changed the design, sketch being edited, pending moves or visibility.
 fn changed_by(live: &Session, computed: &Session) -> bool {
     !std::sync::Arc::ptr_eq(&live.doc, &computed.doc)
         || live.active_sketch != computed.active_sketch
@@ -356,6 +394,27 @@ fn changed_by(live: &Session, computed: &Session) -> bool {
         || live.visibility != computed.visibility
 }
 
+/// Publish a successful plugin transaction. Selection-only runs need a redraw and keep the live model.
+fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
+    live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
+    if changed_by(live, &computed) {
+        return live.accept_computed(computed);
+    }
+    if live.selection != computed.selection || live.selection_all_bodies != computed.selection_all_bodies {
+        live.selection = computed.selection;
+        live.selection_all_bodies = computed.selection_all_bodies;
+        live.refresh_display();
+    }
+    live.plugin_state.link_changes = computed.plugin_state.link_changes;
+    std::sync::Arc::make_mut(&mut live.plugin_state.link_reads).extend(computed.plugin_state.link_reads.iter().copied());
+    for message in computed.log {
+        live.echo(message);
+    }
+    Ok(())
+}
+
+/// Both the manifest and the user must approve a folder for the intended access.
+/// Writers retain the existing requirement that both read and write are approved.
 fn approved_file_folders(granted: &[FileGrant], requested: &[craft_plugin::FilePermission], write: bool) -> Vec<PathBuf> {
     granted
         .iter()
@@ -388,6 +447,10 @@ pub fn command_group(id: &str) -> Option<&'static str> {
     if id == "plugin.preview" {
         return None;
     }
+    // Closing a design blanks the host session and drops its path, like `doc.new`.
+    if id == "document.close" {
+        return Some("doc");
+    }
     let family = id.split_once('.').map_or(id, |(family, _)| family);
     match family {
         "plugin" => Some("plugin"),
@@ -416,14 +479,15 @@ pub fn read_package(path: &str) -> Result<Package> {
     let folder = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let manifest_path = dir.join("plugin.json");
     let bytes = solidcraft_io::vfs::read(&manifest_path.to_string_lossy(), MAX_MANIFEST_BYTES).map_err(|e| error(e.to_string()))?;
-    let manifest = parse_manifest(&bytes, folder)?;
+    let manifest = parse_package_manifest(&bytes, folder, dir)?;
     let component = if let Some(runtime) = &manifest.runtime {
         let module_path = dir.join(&runtime.module);
         solidcraft_io::vfs::read(&module_path.to_string_lossy(), runtime.max_component_bytes()).map_err(|e| error(e.to_string()))?
     } else {
         Vec::new()
     };
-    Ok(Package { manifest, approval: package_hash(&bytes, &component), component })
+    let approval = resolved_package_hash(&bytes, &component, &manifest);
+    Ok(Package { manifest, approval, component })
 }
 
 /// Whether `folder` is an installed package in the app's own plugins folder (`{plugins}/<id>`).
@@ -472,6 +536,26 @@ pub fn revoke(s: &mut Session, id: &str) -> Result<bool> {
 
 /// The most files and folders one plugin folder holds; install and removal both stop there.
 pub(super) const MAX_FILES: usize = 1024;
+
+// Keep inline approvals unchanged. File layouts are part of the reviewed package too.
+pub(super) fn resolved_package_hash(text: &[u8], component: &[u8], manifest: &Manifest) -> String {
+    let external = serde_json::from_slice::<Value>(text).ok().is_some_and(|v| {
+        v.pointer("/runtime/ui/panels")
+            .and_then(Value::as_array)
+            .is_some_and(|panels| panels.iter().any(|panel| panel.pointer("/layout/file").is_some()))
+    });
+    if external {
+        let mut bytes = text.to_vec();
+        if let Some(ui) = manifest.runtime.as_ref().and_then(|r| r.ui.as_ref())
+            && let Ok(layouts) = serde_json::to_vec(ui)
+        {
+            bytes.extend_from_slice(&layouts);
+        }
+        package_hash(&bytes, component)
+    } else {
+        package_hash(text, component)
+    }
+}
 
 pub(super) fn package_hash(manifest: &[u8], component: &[u8]) -> String {
     let mut digest = Sha256::new();
@@ -811,16 +895,7 @@ fn run_package(
         };
         let value = result?;
         session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
-        session.plugin_state.panels.clone_from(&host.session.plugin_state.panels);
-        if changed_by(session, &host.session) {
-            session.accept_computed(host.session)?;
-        } else {
-            session.plugin_state.link_changes = host.session.plugin_state.link_changes;
-            std::sync::Arc::make_mut(&mut session.plugin_state.link_reads).extend(host.session.plugin_state.link_reads.iter().copied());
-            for message in host.session.log {
-                session.echo(message);
-            }
-        }
+        accept_plugin_session(session, host.session)?;
         Ok(crate::schema::plugin::RunResult {
             result: value,
             forms: host.forms,
@@ -845,9 +920,13 @@ pub use events::{LinkChange, design_changed, design_notifications};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;
+pub mod github;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod github_http;
 pub mod grant_store;
 pub use form::form_errors;
 mod import;
+pub mod import_consent;
 pub mod install;
 pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1157,20 +1236,9 @@ impl PluginHost for SolidCraftHost {
         computed.plugin_state.user.pending_user_settings = merged;
         computed.undo.clear();
         computed.redo.clear();
-        self.session.plugin_state.panels.clone_from(&computed.plugin_state.panels);
         // Session::execute(plugin.run) owns the one outer undo step.
-        if changed_by(&self.session, &computed) {
-            self.session
-                .accept_computed(computed)
-                .map_err(|error| HostError::InvalidInput { field: "transaction".into(), reason: error.to_string() })?;
-        } else {
-            self.session.plugin_state.link_changes = computed.plugin_state.link_changes;
-            std::sync::Arc::make_mut(&mut self.session.plugin_state.link_reads).extend(computed.plugin_state.link_reads.iter().copied());
-            for message in computed.log {
-                self.session.echo(message);
-            }
-        }
-        Ok(())
+        accept_plugin_session(&mut self.session, computed)
+            .map_err(|error| HostError::InvalidInput { field: "transaction".into(), reason: error.to_string() })
     }
     fn publish_committed(&mut self) -> craft_plugin::Result<()> {
         if let Some(data) = self.user_data.take() {
@@ -1201,6 +1269,12 @@ impl PluginHost for SolidCraftHost {
     }
     fn granted_command_groups(&self) -> BTreeSet<String> {
         self.groups.clone()
+    }
+    fn request_import_folder(&mut self) -> craft_plugin::Result<bool> {
+        match self.session.plugin_state.user.import_prompt.as_ref() {
+            Some(prompt) => prompt.ask(),
+            None => Ok(false),
+        }
     }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         self.input_folders.clone()
