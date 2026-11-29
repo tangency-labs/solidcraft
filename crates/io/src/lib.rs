@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod airfoil;
+pub mod blend;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(dead_code)]
 #[path = "../build.rs"]
@@ -26,12 +27,14 @@ mod gerber;
 mod gerber_area;
 mod gerber_set;
 mod glb;
+pub use design::CacheStanding;
 pub use design::DesignCompression;
 pub use design::DesignContainerReader;
 pub use design::DesignFile;
 pub use design::DesignPreview;
 pub use design::FileKind;
 pub use design::ImportCache;
+pub use design::MAX_FORM_DRAFT_BYTES;
 pub use design::OpenPgpSignature;
 pub use design::OpenPgpSigner;
 pub use design::ProvenanceChain;
@@ -47,6 +50,7 @@ pub use design::THUMBNAIL_SIZE;
 pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
+pub use design::has_form_recovery_draft;
 pub use design::is_design_container;
 pub use design::large_file_text;
 pub use design::read_container_bytes;
@@ -65,8 +69,10 @@ pub use design::read_design_thumbnail_file;
 pub use design::read_design_with_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
+pub use design::read_recovery_container;
 pub use design::take_last_cache_refusal;
 pub use design::write_design_container;
+pub use design::write_design_container_as_is;
 pub use design::write_design_container_reusing;
 pub use design::write_design_container_with_cache;
 pub use design::write_design_container_with_compression;
@@ -74,6 +80,7 @@ pub use design::write_design_container_with_preview;
 pub use design::write_design_container_with_provenance;
 pub use design::write_design_container_with_thumbnail;
 pub use design::write_drawing_container;
+pub use design::write_recovery_container;
 pub use design::written_design_provenance_chain;
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
@@ -149,6 +156,7 @@ pub use airfoil::MAX_AIRFOIL_POINTS;
 pub use airfoil::read_airfoil;
 pub use dxf::DxfReadProfile;
 pub use dxf::DxfWriteOptions;
+pub use dxf::dxf_text_from_bytes;
 pub use dxf::read_dxf;
 pub use dxf::read_dxf_file;
 pub use dxf::read_dxf_file_with_profile;
@@ -1869,7 +1877,46 @@ pub fn export_with_parts_noted(
 }
 
 /// Most threads an export meshes its bodies on, as many as the model cache encodes them on.
-const EXPORT_THREADS: usize = 16;
+pub(crate) const EXPORT_THREADS: usize = 16;
+
+/// A body's tessellation welded as the tagged 3MF export welds its mesh (docs/formats/3mf-face-tags.md):
+/// vertices within 10⁻⁶ of the body size merged, T-junctions split, counter-clockwise seen from
+/// outside, each triangle with the B-rep face it lies on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaggedMesh {
+    pub positions: Vec<Vec3>,
+    pub triangles: Vec<[u32; 3]>,
+    /// The B-rep face (in the body's own face order) of each triangle.
+    pub tri_faces: Vec<u32>,
+    /// How many B-rep faces the body has (faces without triangles count too); every tag is below it.
+    pub faces: u32,
+}
+
+/// [`TaggedMesh`] of a body at chord tolerance `tolerance` (mm, finite and above zero): at the
+/// export's chord ([`MeshQuality::spec`]) the tagged 3MF export's own mesh.
+pub fn tagged_mesh(body: &solidcraft_kernel::Body, tolerance: f64) -> Result<TaggedMesh> {
+    Ok(tagged_mesh_with_edges(body, tolerance)?.0)
+}
+
+/// [`tagged_mesh`] with the body's B-rep edges, in its edge order: the welded vertices along
+/// each, in order (empty for an edge the mesh does not hold), and the faces it bounds.
+pub fn tagged_mesh_with_edges(body: &solidcraft_kernel::Body, tolerance: f64) -> Result<(TaggedMesh, Vec<Vec<u32>>, Vec<Vec<u32>>)> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(IoError::Invalid(format!("chord tolerance {tolerance} is not a positive number")));
+    }
+    // The mesh path the exports take ([`export_mesh_noted`]), so at the export's chord this is
+    // the tagged 3MF's mesh.
+    let (Mesh { positions, triangles, tri_face, edges, edge_faces, .. }, _) = body.export_mesh(&solidcraft_kernel::MeshSpec::chord(tolerance))?;
+    // Weld with each triangle's own index as its tag: the pieces of a split triangle keep it,
+    // and its face follows from it.
+    let n = u32::try_from(triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
+    let (positions, triangles, origin, paths) =
+        threemf::weld_tagged_lines(&positions, &triangles, &(0..n).collect::<Vec<_>>(), weld_eps(body), &edges);
+    let tri_faces: Vec<u32> = origin.iter().map(|t| tri_face.get(*t as usize).copied().unwrap_or(0)).collect();
+    let most = tri_faces.iter().max().map_or(0, |f| f.saturating_add(1));
+    let faces = u32::try_from(body.face_count()).unwrap_or(u32::MAX).max(most);
+    Ok((TaggedMesh { positions, triangles, tri_faces, faces }, paths, edge_faces))
+}
 
 /// Keep each triangle's source index through welding so its face and colour follow it.
 type TaggedTriangles = (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>);
@@ -2014,7 +2061,7 @@ pub fn write_design(doc: &Document) -> Result<Vec<u8>> {
             binary.join(" and ")
         )));
     }
-    Ok(doc.to_json_checked()?.into_bytes())
+    design::reopens(doc.to_json_checked()?.into_bytes())
 }
 
 /// Parse a binary or ASCII STL (used by tests and round-trip checks): triangles.
@@ -2120,6 +2167,78 @@ mod tests {
     use super::*;
     use solidcore_record::Vec3;
     use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};
+
+    #[test]
+    fn blend_editable_cages_preserve_units_faces_creases_and_multiple_objects() {
+        use solidcraft_geom::subdivision::{EdgeCrease, VertexCrease, primitives::Parameters};
+        let mut cage = Parameters { segments: [1; 3], dimensions: [4., 6., 8.], ..Default::default() }.build().unwrap();
+        let edge = [cage.faces[0][0], cage.faces[0][1]];
+        cage.edge_creases.push(EdgeCrease { edge, sharpness: 2.5 });
+        cage.vertex_creases.push(VertexCrease { vertex: 2, sharpness: 5.625 });
+        let objects = vec![
+            blend::Object { name: "Cage with creases".into(), cage: cage.clone(), levels: 3 },
+            blend::Object { name: "Second".into(), cage, levels: 1 },
+        ];
+        let bytes = blend::write(&objects).unwrap();
+        let check = |bytes: &[u8]| {
+            let result = blend::read(bytes).unwrap();
+            assert!(result.rejected.is_empty(), "{:?}", result.rejected);
+            assert_eq!(result.objects.len(), 2);
+            for (actual, expected) in result.objects.iter().zip(&objects) {
+                assert_eq!(actual.name, expected.name);
+                assert_eq!(actual.levels, expected.levels);
+                assert_eq!(actual.cage.faces, expected.cage.faces);
+                assert!(actual.cage.points.iter().zip(&expected.cage.points).all(|(a, b)| a.dist(*b) < 1e-5));
+                assert!((actual.cage.edge_creases[0].sharpness - 2.5).abs() < 1e-5);
+                assert!((actual.cage.vertex_creases[0].sharpness - 5.625).abs() < 1e-5);
+            }
+        };
+        check(&bytes);
+        let mut compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut compressed, &bytes).unwrap();
+        check(&compressed.finish().unwrap());
+        // The same SDNA/payload is legal in the classic 64-bit little-endian
+        // container, whose block header has a different field order and width.
+        let mut classic = b"BLENDER-v502".to_vec();
+        let mut at = 17;
+        while at < bytes.len() {
+            let h = &bytes[at..at + 32];
+            let n = u64::from_le_bytes(h[16..24].try_into().unwrap()) as usize;
+            classic.extend(&h[..4]);
+            classic.extend((n as u32).to_le_bytes());
+            classic.extend(&h[8..16]);
+            classic.extend(&h[4..8]);
+            classic.extend(&h[24..28]);
+            classic.extend(&bytes[at + 32..at + 32 + n]);
+            at += 32 + n;
+        }
+        check(&classic);
+    }
+
+    #[test]
+    fn blend_hostile_headers_layouts_pointers_and_truncation_are_errors() {
+        let cage = solidcraft_geom::subdivision::primitives::Parameters { segments: [1; 3], ..Default::default() }.build().unwrap();
+        let bytes = blend::write(&[blend::Object { name: "Hostile reference".into(), cage, levels: 2 }]).unwrap();
+        for n in (0..bytes.len()).step_by(37) {
+            assert!(blend::read(&bytes[..n]).is_err(), "truncated at {n}");
+        }
+        for n in [0usize, 7, 9, 16, 21, 33, 41] {
+            let mut altered = bytes.clone();
+            altered[n] = 255;
+            let _ = blend::read(&altered);
+        }
+        assert!(blend::write(&[]).is_err());
+        // Pseudorandom bounded mutation exercises unchecked offsets and SDNA
+        // array counts in the normal test process, including overflow paths.
+        let mut state = 17u64;
+        for _ in 0..300 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut altered = bytes.clone();
+            let n = state as usize % altered.len();
+            altered[n] ^= (state >> 32) as u8;
+            let _ = blend::read(&altered);
+        }
+    }
 
     /// What a flattened import treats as a placeholder: what `generic_name` gives up on, an
     /// exporting translator's own names and a library model's bare number; a part's name is kept.

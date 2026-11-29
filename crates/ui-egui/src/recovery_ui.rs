@@ -14,6 +14,7 @@ pub const BIG_OPERATION_MS: f64 = 1500.0;
 
 /// A tab's autosaver has no clock of its own: [`tick`] tells it when its turn has come.
 const SHARED_CADENCE: Duration = Duration::MAX;
+const MIN_CADENCE_DELAY: Duration = Duration::from_millis(100);
 
 /// Shared settings and cadence; each tab owns its own entry and change tracking.
 pub struct Autosaves {
@@ -21,25 +22,150 @@ pub struct Autosaves {
     pub interval: Duration,
     pub(crate) active: Option<Autosaver>,
     last_at: Instant,
+    /// The desktop app's crash restart (`apps/solidcraft/src/watchdog.rs`): every change a design
+    /// takes is copied at once (on the autosave worker, one write at a time), and the design files
+    /// open are recorded, so a restart after a crash comes back with nothing lost. Off with
+    /// autosave off.
+    pub keep_current: bool,
+    /// What was last recorded of the open designs ([`recovery::record_open_designs`]), and when.
+    recorded: Option<(recovery::OpenDesigns, Instant)>,
+    /// When a copy last failed to write: copies after every change wait [`COPY_RETRY`] after it.
+    copy_failed: Option<Instant>,
+    /// When a copy after a change last started: the next one waits [`COPY_GAP`].
+    copy_started: Option<Instant>,
+    /// Writes the record off the window thread, the latest last.
+    #[cfg(not(target_arch = "wasm32"))]
+    record_writer: Option<RecordWriter>,
+    /// The record last written here (no writer thread) failed.
+    record_failed: bool,
+}
+
+/// The thread that writes the record of open designs ([`Autosaves::record`]), and removes it when
+/// the app closes, so neither waits on the recovery folder on the window thread.
+#[cfg(not(target_arch = "wasm32"))]
+struct RecordWriter {
+    send: std::sync::mpsc::Sender<Option<recovery::OpenDesigns>>,
+    /// Its last write failed: the record is sent again after [`RECORD_RETRY`] (the writer wakes the
+    /// window for it).
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Ends (disconnects) when the thread does.
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RecordWriter {
+    /// `None` sent: the app is closing; the record goes and the thread ends.
+    fn start(dir: PathBuf, ctx: Option<egui::Context>) -> Option<RecordWriter> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (send, receive) = std::sync::mpsc::channel::<Option<recovery::OpenDesigns>>();
+        let (ended, done) = std::sync::mpsc::channel::<()>();
+        let failed = std::sync::Arc::new(AtomicBool::new(false));
+        let failed_w = failed.clone();
+        let started = std::thread::Builder::new().name("recovery record".into()).spawn(move || {
+            let _ended = ended;
+            while let Ok(mut next) = receive.recv() {
+                // Only the latest of those waiting matters.
+                while let Ok(newer) = receive.try_recv() {
+                    next = newer;
+                }
+                let Some(open) = next else {
+                    recovery::forget_open_designs(&dir);
+                    return;
+                };
+                let written = recovery::record_open_designs(&dir, &open);
+                if let Err(e) = &written {
+                    log::warn!("recovery: open designs not recorded: {e}");
+                    if let Some(ctx) = &ctx {
+                        ctx.request_repaint_after_for(RECORD_RETRY, egui::ViewportId::ROOT);
+                    }
+                }
+                failed_w.store(written.is_err(), Ordering::SeqCst);
+            }
+        });
+        started.ok().map(|_| RecordWriter { send, failed, done })
+    }
+
+    /// The app is closing: the record goes, after any write under way; closing waits for that at
+    /// most [`RECORD_CLOSE_WAIT`] (a stuck folder must not stall the close).
+    fn close(self) {
+        let _ = self.send.send(None);
+        drop(self.send);
+        let _ = self.done.recv_timeout(RECORD_CLOSE_WAIT);
+    }
+}
+
+/// After a copy fails, copies after every change wait this long (the cadence still runs).
+const COPY_RETRY: Duration = Duration::from_secs(30);
+/// Copies after changes start at most this often: a drag or a scrub that changes the design on
+/// every frame writes a copy every so often, not one after another.
+const COPY_GAP: Duration = Duration::from_millis(200);
+/// A running app rewrites its record at least this often ([`recovery::prune_open_designs`]).
+const RECORD_REFRESH: Duration = Duration::from_secs(86_400);
+/// A record that failed to write is sent again after this long.
+const RECORD_RETRY: Duration = Duration::from_secs(5);
+/// How long closing waits for a record write under way (a stuck folder must not stall the close).
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+impl Autosaves {
+    /// Record `open`, off the window thread, when it differs from the last record, that is a day
+    /// old, or its write failed (again after [`RECORD_RETRY`]). Returns when to look again for a
+    /// retry, if one waits.
+    fn record(&mut self, open: recovery::OpenDesigns, ctx: &egui::Context) -> Option<Duration> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let failed = self.record_failed || self.record_writer.as_ref().is_some_and(|w| w.failed.load(std::sync::atomic::Ordering::SeqCst));
+        #[cfg(target_arch = "wasm32")]
+        let failed = {
+            let _ = ctx;
+            self.record_failed
+        };
+        if let Some((last, at)) = &self.recorded {
+            let since = at.elapsed();
+            if failed && since < RECORD_RETRY {
+                return Some(RECORD_RETRY - since);
+            }
+            if !failed && *last == open && since < RECORD_REFRESH {
+                return None;
+            }
+        }
+        self.recorded = Some((open.clone(), Instant::now()));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(w) = &self.record_writer {
+                w.failed.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.record_writer.is_none() {
+                self.record_writer = RecordWriter::start(self.dir.clone(), Some(ctx.clone()));
+            }
+            if self.record_writer.as_ref().is_some_and(|w| w.send.send(Some(open.clone())).is_ok()) {
+                self.record_failed = false;
+                return None;
+            }
+        }
+        // No writer thread: written here, and tried again after a failure.
+        self.record_failed =
+            recovery::record_open_designs(&self.dir, &open).map_err(|e| log::warn!("recovery: open designs not recorded: {e}")).is_err();
+        self.record_failed.then_some(RECORD_RETRY)
+    }
 }
 
 impl Autosaves {
     /// Save the active design immediately, including when taking over a recovered entry.
     pub fn save(&mut self, session: &Session) -> EngineResult<bool> {
-        save_slot(&self.dir, &mut self.active, session, true, true)
+        save_slot(&self.dir, &mut self.active, session, true, None)
     }
 
     /// Save a background tab's design now, under that tab's own autosaver. A recovered design
     /// that lands behind keeps an entry of its own before the recovery entry it came from goes.
     pub(crate) fn save_background(&mut self, slot: &mut crate::documents::DocSlot) -> EngineResult<bool> {
-        save_slot(&self.dir, &mut slot.autosave, &slot.session, true, true)
+        save_slot(&self.dir, &mut slot.autosave, &slot.session, true, None)
     }
 }
 
-/// Bring one tab's autosave up to date. `due`: its turn has come. `wait`: write on this thread
-/// and wait for it (Save, close, shutdown); otherwise the write runs on a worker thread, so a
-/// scheduled autosave of several large designs never holds up the window (#3044).
-fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: bool, wait: bool) -> EngineResult<bool> {
+/// Bring one tab's autosave up to date. `due`: its turn has come. With a UI context, a
+/// worker writes the design and wakes the window when done. Save, close and shutdown
+/// pass no context and wait for the write.
+fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: bool, ctx: Option<&egui::Context>) -> EngineResult<bool> {
     // Clean tabs need no serialization or entry, even between scheduled saves.
     if !session.is_dirty() {
         if let Some(mut a) = slot.take() {
@@ -49,38 +175,87 @@ fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: b
         }
         return Ok(false);
     }
-    if !due {
+    if !due && !slot.as_ref().is_some_and(Autosaver::has_pending_write) {
         return Ok(false);
     }
     if slot.is_none() {
         *slot = Some(Autosaver::new(dir, SHARED_CADENCE)?);
     }
-    match slot.as_mut() {
-        Some(a) if wait => a.save(session),
-        // Skips a tab whose previous write is still running.
-        Some(a) => a.tick(session, true),
-        None => Ok(false),
+    let Some(a) = slot.as_mut() else { return Ok(false) };
+    if let Some(ctx) = ctx {
+        let ctx = ctx.clone();
+        a.tick_with_wake(session, due, move || ctx.request_repaint_of(egui::ViewportId::ROOT))
+    } else {
+        a.save(session)
     }
 }
 
 /// Autosave every open design on the shared cadence, or a tab after its big operation.
-pub fn tick(app: &mut SolveApp) {
+/// Returns the next cadence delay. In-flight writes wake the window when they finish.
+pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
     let big = std::mem::take(&mut app.big_operation);
-    let Some(a) = app.autosave.as_mut() else { return };
-    let due = a.last_at.elapsed() >= a.interval;
+    let a = app.autosave.as_mut()?;
+    let now = Instant::now();
+    let elapsed = now.duration_since(a.last_at);
+    let interval = if a.interval.is_zero() { Duration::ZERO } else { a.interval.max(MIN_CADENCE_DELAY) };
+    let due = elapsed >= interval;
     if due {
-        a.last_at = Instant::now();
+        a.last_at = now;
     }
+    let until_due = interval.saturating_sub(if due { Duration::ZERO } else { elapsed }).max(MIN_CADENCE_DELAY);
+    let cadence_delay = (interval != Duration::MAX && !interval.is_zero() && now.checked_add(until_due).is_some()).then_some(until_due);
+    let mut repaint = None;
     let mut error = None;
-    for slot in app.docs.background_mut() {
-        let big = std::mem::take(&mut slot.big_operation);
-        if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, due || big, false) {
+    let mut wake_queued = false;
+    // Every change, when the copy is kept current: a design whose copy is behind it (and isn't
+    // being written) is due now, at most every [`COPY_GAP`] and not soon after a failed copy.
+    // Off with autosave off.
+    let every_change = a.keep_current && a.interval != Duration::MAX && a.copy_failed.is_none_or(|at| at.elapsed() >= COPY_RETRY);
+    let gap_left = a.copy_started.map_or(Duration::ZERO, |at| COPY_GAP.saturating_sub(at.elapsed()));
+    let mut behind_count = 0;
+    let mut started_copy = false;
+    let background = app.docs.background_mut().map(|slot| (&mut slot.autosave, &slot.session, std::mem::take(&mut slot.big_operation)));
+    // The active design goes last to preserve its crash-journal checkpoint.
+    for (saver, session, big) in background.chain(std::iter::once((&mut a.active, &app.session, big))) {
+        let behind = every_change && session.is_dirty() && saver.as_ref().is_none_or(|s| !s.has_pending_write() && !s.caught_up(session));
+        if behind && !gap_left.is_zero() {
+            repaint = Some(repaint.map_or(gap_left, |r: Duration| r.min(gap_left)));
+        }
+        let copy_now = behind && gap_left.is_zero();
+        started_copy |= copy_now;
+        let result = save_slot(&a.dir, saver, session, due || big || copy_now, Some(ctx));
+        let pending = saver.as_ref().is_some_and(Autosaver::has_pending_write);
+        if session.is_dirty() && saver.as_ref().is_none_or(|s| !s.caught_up(session)) {
+            behind_count += 1;
+        }
+        if let Err(e) = result {
+            if a.keep_current {
+                a.copy_failed = Some(Instant::now());
+            }
             error.get_or_insert(e);
+            // If collecting a failed write left a turn queued, that turn has no worker
+            // to wake it. Ask for one more frame to start it.
+            wake_queued |= pending;
+        }
+        if !pending && repaint.is_none() && cadence_delay.is_some() && session.is_dirty() && saver.as_ref().is_none_or(|a| !a.caught_up(session)) {
+            repaint = cadence_delay;
         }
     }
-    // Background writes must not replace the active design's crash-journal checkpoint.
-    if let Err(e) = save_slot(&a.dir, &mut a.active, &app.session, due || big, false) {
-        error.get_or_insert(e);
+    if started_copy {
+        a.copy_started = Some(Instant::now());
+    }
+    if a.keep_current {
+        let files = app.docs.background().chain([&app.session]).filter_map(|s| s.path.clone()).collect();
+        if let Some(retry) = a.record(recovery::OpenDesigns { files, behind: behind_count, ..Default::default() }, ctx) {
+            repaint = Some(repaint.map_or(retry, |r: Duration| r.min(retry)));
+        }
+        // A copy waiting out a failure is tried again when the wait ends, not at the next cadence.
+        if behind_count > 0
+            && let Some(at) = a.copy_failed.filter(|at| at.elapsed() < COPY_RETRY)
+        {
+            let retry = COPY_RETRY.saturating_sub(at.elapsed()).max(MIN_CADENCE_DELAY);
+            repaint = Some(repaint.map_or(retry, |r: Duration| r.min(retry)));
+        }
     }
     if let Some(e) = error {
         let msg = format!("autosave failed: {e}");
@@ -88,6 +263,10 @@ pub fn tick(app: &mut SolveApp) {
             app.set_status(msg, true);
         }
     }
+    if wake_queued {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    repaint
 }
 
 /// Start autosaving into `dir` and queue the designs that crashed apps left there.
@@ -95,7 +274,19 @@ pub fn start(app: &mut SolveApp, dir: &std::path::Path, interval: std::time::Dur
     match Autosaver::new(dir, SHARED_CADENCE) {
         Ok(a) => {
             app.recoverable = recovery::orphans(dir);
-            app.autosave = Some(Autosaves { dir: dir.to_path_buf(), interval, active: Some(a), last_at: Instant::now() });
+            app.autosave = Some(Autosaves {
+                dir: dir.to_path_buf(),
+                interval,
+                active: Some(a),
+                last_at: Instant::now(),
+                keep_current: false,
+                recorded: None,
+                copy_failed: None,
+                copy_started: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                record_writer: None,
+                record_failed: false,
+            });
         }
         Err(e) => app.set_status(format!("autosave is off: {e}"), true),
     }
@@ -120,7 +311,7 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         return unkept;
     };
     for slot in app.docs.background_mut() {
-        if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, true, true) {
+        if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, true, None) {
             lost(&slot.session, e.to_string());
         }
         if let Some(saver) = slot.autosave.take() {
@@ -133,7 +324,42 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
     if let Some(saver) = a.active.take() {
         saver.close(&app.session);
     }
+    if a.keep_current {
+        // The writer removes the record after anything it still had to write, so nothing brings it
+        // back; without one there is nothing it wrote.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = a.record_writer.take() {
+            writer.close();
+        } else {
+            recovery::forget_open_designs(&a.dir);
+        }
+        #[cfg(target_arch = "wasm32")]
+        recovery::forget_open_designs(&a.dir);
+    }
     unkept
+}
+
+/// The start after a crash (`apps/solidcraft/src/watchdog.rs`): the unsaved designs the crashed
+/// runs (`runs`: the one that crashed and, after repeated crashes, those before it) left are
+/// recovered at once, without the Recover unsaved design?
+/// window; entries other runs left are still offered there. Returns how many are recovered.
+pub fn restore_after_crash(app: &mut SolveApp, runs: &[recovery::Run]) -> usize {
+    let Some(dir) = app.autosave.as_ref().map(|a| a.dir.to_string_lossy().to_string()) else { return 0 };
+    let theirs: Vec<Entry> = app.recoverable.iter().filter(|e| runs.iter().any(|r| r.wrote(&e.id))).cloned().collect();
+    let mut count = 0;
+    for entry in theirs {
+        app.recoverable.retain(|x| x.id != entry.id);
+        let kind = crate::file_load::Kind::Recover { id: entry.id.clone(), dir: Some(dir.clone()) };
+        match crate::file_load::begin_request(app, crate::file_load::Request::new(&entry.name, kind)) {
+            Ok(()) => count += 1,
+            // Offered in the window instead, as after any other crash.
+            Err(e) => {
+                log::warn!("recovery: {}: {e}", entry.name);
+                app.recoverable.insert(0, entry);
+            }
+        }
+    }
+    count
 }
 
 pub(crate) fn ago(secs: u64) -> String {
@@ -407,7 +633,7 @@ mod tests {
     /// A tick, then wait for the writes it started on worker threads. Waiting writes nothing
     /// new: every design it would write was just written.
     fn tick_and_wait(app: &mut SolveApp) {
-        tick(app);
+        tick(app, &egui::Context::default());
         let Some(a) = app.autosave.as_mut() else { return };
         for slot in app.docs.background_mut() {
             if let Some(saver) = slot.autosave.as_mut() {
@@ -440,6 +666,224 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_window_has_a_repaint_scheduled_when_an_edit_needs_autosave() {
+        let interval = Duration::from_secs(60);
+        let (mut app, dir) = app("idle-cadence", interval);
+        let ctx = crate::fonts::test_context();
+        let frame = |app: &mut SolveApp| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+
+        // An ordinary edit doesn't trigger an immediate save. The window still has to
+        // wake by the configured interval even if the user stops interacting with it.
+        app.session.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+        assert!(app.session.is_dirty() && !app.big_operation);
+        let delay = frame(&mut app);
+        assert!(delay <= interval, "no repaint is scheduled by the autosave deadline: {delay:?}");
+        drop(app);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_outstanding_autosave_write_schedules_no_poll() {
+        let (mut app, dir) = app("no-write-poll", Duration::MAX);
+        edit(&mut app);
+        app.big_operation = true;
+
+        // The tick starts the worker and leaves its result for a later frame, regardless
+        // of how quickly it writes. There is no periodic cadence in this test.
+        let delay = tick(&mut app, &egui::Context::default());
+        assert!(app.autosave.as_ref().unwrap().active.as_ref().unwrap().has_pending_write());
+        drop(app);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(delay, None, "the pending write scheduled a polling frame");
+    }
+
+    #[test]
+    fn completing_an_autosave_wakes_the_idle_window() {
+        let (mut app, dir) = app("write-wake", Duration::MAX);
+        let ctx = crate::fonts::test_context();
+        let (send, wakeups) = std::sync::mpsc::channel();
+        ctx.set_repaint_observer(move |info| {
+            // Other jobs can also ask the host for frames. Observe only the autosave worker.
+            if std::thread::current().name() == Some("autosave") && info.viewport_id == egui::ViewportId::ROOT {
+                let _ = send.send(info.delay);
+            }
+        });
+        app.session.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+        app.big_operation = true;
+        ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+
+        // Supply no more frames until the worker asks for one. The timeout bounds a failure
+        // to wake; it does not advance the test or decide when the write must be ready.
+        let wake = wakeups.recv_timeout(Duration::from_secs(30));
+        assert_eq!(wake, Ok(Duration::ZERO), "autosave completion must request an immediate repaint");
+        ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        let saver = app.autosave.as_ref().unwrap().active.as_ref().unwrap();
+        assert!(saver.caught_up(&app.session), "the requested frame collects the finished write");
+        drop(app);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_idle_window_autosaves_the_latest_edit_after_a_write() {
+        let (mut app, dir) = app("idle-follow-up", Duration::from_secs(3600));
+        let ctx = crate::fonts::test_context();
+        let frame = |app: &mut SolveApp| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+
+        // Let the host see wakeups even when a worker requests one between frames.
+        let (send, wakeups) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.viewport_id == egui::ViewportId::ROOT {
+                let _ = send.send(info.delay);
+            }
+        });
+
+        app.run("parameters.add", json!({"name": "length", "expression": "10 mm"})).unwrap();
+        app.big_operation = true;
+        frame(&mut app);
+
+        // The first write took its snapshot before this edit. The next frame is the last
+        // one the user supplies. The autosaver must finish both writes as the window idles.
+        app.run("parameters.change", json!({"name": "length", "expression": "20 mm"})).unwrap();
+        app.big_operation = true;
+        let mut delay = frame(&mut app);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let caught_up = |app: &SolveApp| app.autosave.as_ref().unwrap().active.as_ref().unwrap().caught_up(&app.session);
+        while !caught_up(&app) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "the latest edit never reached its autosave");
+            // Run only frames the application asked for. The overall deadline just bounds a
+            // failed test when the app forgets to wake the window.
+            match wakeups.recv_timeout(delay.min(remaining)) {
+                Ok(wake) => delay = delay.min(wake),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if delay < remaining => delay = frame(&mut app),
+                Err(err) => panic!("no repaint serviced the outstanding autosave: {err}, last delay {delay:?}"),
+            }
+        }
+        let id = app.autosave.as_ref().unwrap().active.as_ref().unwrap().id.clone();
+        assert_eq!(recovery::load(&dir, &id).unwrap().0, *app.session.doc);
+        drop(app);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The desktop app's copy follows every change (`keep_current`): each edit is copied by the
+    /// next tick, with no cadence and no big operation, and the open design files are recorded.
+    #[test]
+    fn a_kept_current_copy_follows_every_change_and_records_the_open_files() {
+        let (mut app, dir) = app("every-change", Duration::from_secs(3600));
+        app.autosave.as_mut().unwrap().keep_current = true;
+        let file = dir.join("bracket.sc");
+        app.session.execute("file.save", &json!({"path": file})).unwrap();
+        for boxes in 1..=3 {
+            edit(&mut app);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let caught_up = |app: &SolveApp| app.autosave.as_ref().unwrap().active.as_ref().is_some_and(|a| a.caught_up(&app.session));
+            while !caught_up(&app) {
+                assert!(Instant::now() < deadline, "edit {boxes} was never copied");
+                tick(&mut app, &egui::Context::default());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let id = app.autosave.as_ref().unwrap().active.as_ref().unwrap().id.clone();
+            assert_eq!(recovery::load(&dir, &id).unwrap().0.features.len(), boxes, "the copy has edit {boxes}");
+        }
+        // The record is written off the window thread: wait for it.
+        let all = recovery::Run { pid: std::process::id(), from: 0, to: u64::MAX };
+        let expected = recovery::OpenDesigns { files: vec![file.to_string_lossy().into_owned()], ..Default::default() };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while recovery::open_designs_of(&dir, &all).as_ref() != Some(&expected) {
+            assert!(Instant::now() < deadline, "the open designs were never recorded: {:?}", recovery::open_designs_of(&dir, &all));
+            tick(&mut app, &egui::Context::default());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A normal close removes the record.
+        close(&mut app);
+        assert_eq!(recovery::open_designs_of(&dir, &all), None);
+        // Autosave off: nothing is copied between big operations.
+        let (mut off, off_dir) = self::app("every-change-off", Duration::MAX);
+        off.autosave.as_mut().unwrap().keep_current = true;
+        edit(&mut off);
+        for _ in 0..5 {
+            tick(&mut off, &egui::Context::default());
+            std::thread::sleep(COPY_GAP);
+        }
+        let copies = fs::read_dir(&off_dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "sc")).count();
+        assert_eq!(copies, 0, "autosave off copies nothing between big operations");
+        drop((app, off));
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(off_dir).unwrap();
+    }
+
+    /// The start after a crash recovers the crashed run's unsaved designs without asking, and
+    /// still offers what other runs left.
+    #[test]
+    fn a_start_after_a_crash_recovers_that_runs_designs_without_asking() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-recovery-after-crash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Another run's entry, from long ago (its id names another process).
+        let mut other = Session::default();
+        other.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        let mut theirs = Autosaver::new(&dir, Duration::ZERO).unwrap();
+        theirs.save(&other).unwrap();
+        let foreign = format!("1700000000-{}-0", std::process::id().wrapping_add(1));
+        for ext in ["json", "sc"] {
+            fs::rename(dir.join(format!("{}.{ext}", theirs.id)), dir.join(format!("{foreign}.{ext}"))).unwrap();
+        }
+        let json_path = dir.join(format!("{foreign}.json"));
+        let mut entry: Entry = serde_json::from_slice(&fs::read(&json_path).unwrap()).unwrap();
+        entry.id = foreign.clone();
+        fs::write(&json_path, serde_json::to_vec(&entry).unwrap()).unwrap();
+        theirs.discard();
+        // This process's run "crashes" with two unsaved designs.
+        let mut app = restart(&dir);
+        name(&mut app, "First");
+        edit(&mut app);
+        documents::new_tab(&mut app);
+        name(&mut app, "Second");
+        edit(&mut app);
+        edit(&mut app);
+        tick_and_wait(&mut app);
+        drop(app);
+        let mut restarted = restart(&dir);
+        assert_eq!(restarted.recoverable.len(), 3);
+        let crashed = recovery::Run { pid: std::process::id(), from: 0, to: u64::MAX };
+        assert_eq!(restore_after_crash(&mut restarted, &[crashed]), 2);
+        assert_eq!(
+            restarted.recoverable.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            [foreign.as_str()],
+            "another run's design is still offered"
+        );
+        let ctx = egui::Context::default();
+        let began = Instant::now();
+        while !restarted.file_load.idle() {
+            assert!(began.elapsed() < Duration::from_secs(120), "the recovered designs never opened");
+            crate::file_load::tick(&mut restarted, &ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut names: Vec<String> = restarted.docs.background().chain([&restarted.session]).map(|s| s.doc.name.clone()).collect();
+        names.retain(|n| !n.is_empty() && n != "Untitled");
+        names.sort();
+        assert_eq!(names, ["First", "Second"]);
+        let second = restarted.docs.background().chain([&restarted.session]).find(|s| s.doc.name == "Second").unwrap();
+        assert_eq!(second.doc.features.len(), 2);
+        assert!(second.is_dirty(), "a recovered design is still unsaved");
+        drop(restarted);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn dirty_background_tab_is_saved_and_offered_after_a_crash() {
         let (mut app, dir) = app("background", Duration::ZERO);
         name(&mut app, "Background A");
@@ -464,6 +908,36 @@ mod tests {
         let mut app = SolveApp::new(Session::default(), Services::default());
         start(&mut app, dir, Duration::ZERO);
         app
+    }
+
+    #[test]
+    fn a_recovered_form_is_ready_to_edit_and_its_panel_belongs_to_its_tab() {
+        let (mut app, dir) = app("forms", Duration::ZERO);
+        app.run("form.prototype.create", json!({"size":12,"segments":[1,1,1],"levels":1})).unwrap();
+        app.run("form.prototype.set_vertices", json!({"vertices":[0],"positions":[[-6,-6,-8]]})).unwrap();
+        let before = app.session.execute("form.prototype.inspect", &json!({})).unwrap()["points"].clone();
+        app.forms_prototype.projected = vec![(0, solidcore_record::Vec3::ZERO, egui::pos2(40.0, 40.0))];
+        documents::new_tab(&mut app);
+        assert!(app.forms_prototype.projected.is_empty());
+        assert!(app.session.forms_prototype.is_none());
+        tick_and_wait(&mut app);
+        documents::switch(&mut app, 0);
+        assert_eq!(app.forms_prototype.projected, vec![(0, solidcore_record::Vec3::ZERO, egui::pos2(40.0, 40.0))]);
+        drop(app);
+
+        let mut recovered = restart(&dir);
+        let entry = recovered.recoverable.first().unwrap();
+        recovered.run("doc.recover", json!({"dir":dir,"id":entry.id})).unwrap();
+        assert!(!recovered.home.open);
+        assert!(recovered.cam.distance < 60.0, "the Form is framed even though its document has no bodies");
+        let inspected = recovered.session.execute("form.prototype.inspect", &json!({})).unwrap();
+        assert_eq!(inspected["points"], before);
+        recovered.run("form.prototype.undo", json!({})).unwrap();
+        assert_ne!(recovered.session.execute("form.prototype.inspect", &json!({})).unwrap()["points"], before);
+        recovered.run("form.prototype.close", json!({})).unwrap();
+        assert!(!recovered.session.is_dirty());
+        drop(recovered);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -728,10 +1202,11 @@ mod tests {
         // The writes run on worker threads: a failure is reported by a later tick.
         let failed = |app: &SolveApp| app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains("autosave failed"));
         let deadline = Instant::now() + Duration::from_secs(60);
-        tick(&mut app);
+        let ctx = egui::Context::default();
+        tick(&mut app, &ctx);
         while !failed(&app) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            tick(&mut app);
+            tick(&mut app, &ctx);
         }
         assert!(failed(&app));
         tick_and_wait(&mut app);
@@ -763,10 +1238,11 @@ mod tests {
             app.status.as_ref().is_some_and(|(message, _, error)| *error && message.starts_with(r#"autosave failed: drawing "Broken" ("#))
         };
         let deadline = Instant::now() + Duration::from_secs(60);
-        tick(&mut app);
+        let ctx = egui::Context::default();
+        tick(&mut app, &ctx);
         while !named(&app) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            tick(&mut app);
+            tick(&mut app, &ctx);
         }
         assert!(named(&app), "{:?}", app.status);
         let saved = entries(&dir);
@@ -787,7 +1263,7 @@ mod tests {
         }
         app.big_operation = false;
         documents::new_tab(&mut app);
-        tick(&mut app); // Starts writing the background tab on a worker thread.
+        tick(&mut app, &egui::Context::default()); // Starts writing the background tab on a worker thread.
         documents::close(&mut app, 0, true); // Don't Save, right away.
         let files = || fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect::<Vec<_>>();
         // A write that outlived the close would recreate the entry; give it time to.

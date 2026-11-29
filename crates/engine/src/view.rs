@@ -122,12 +122,57 @@ impl Default for Palette {
     }
 }
 
+/// Pre-warms the display meshes of unmeshed visible bodies in parallel so framing a large assembly
+/// does not tessellate serially on one thread. Rigid placements of one definition share one lazy
+/// source mesh, so each definition is warmed once.
+fn warm_mesh_in_place(bodies: &[&solidcraft_doc::ModelBody]) {
+    let mut seen = std::collections::HashSet::new();
+    let cold: Vec<&solidcraft_doc::ModelBody> = bodies
+        .iter()
+        .copied()
+        .filter(|b| {
+            !b.mesh_bounds_made()
+                && b.cached_mesh().is_none()
+                && seen.insert(b.placed_definition().unwrap_or_else(|| Arc::as_ptr(&b.display_identity()) as *const () as usize))
+        })
+        .collect();
+    if cold.len() > 1 {
+        solidcraft_kernel::map_on_threads(&cold, 16, |&b| {
+            let _ = b.mesh_in_place();
+        });
+    }
+}
+
+/// Pre-warms the placed display meshes of unmeshed visible bodies in parallel before building a
+/// headless scene: unique definitions first (avoiding `OnceLock` contention across shared
+/// placements), then each body's placed mesh.
+fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
+    let cold: Vec<&solidcraft_doc::ModelBody> = bodies.iter().copied().filter(|b| b.cached_mesh().is_none()).collect();
+    if cold.len() <= 1 {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let defs: Vec<&solidcraft_doc::ModelBody> = cold
+        .iter()
+        .copied()
+        .filter(|b| seen.insert(b.placed_definition().unwrap_or_else(|| Arc::as_ptr(&b.display_identity()) as *const () as usize)))
+        .collect();
+    if defs.len() > 1 {
+        solidcraft_kernel::map_on_threads(&defs, 16, |&b| {
+            let _ = b.mesh_in_place();
+        });
+    }
+    solidcraft_kernel::map_on_threads(&cold, 16, |&b| {
+        let _ = b.mesh();
+    });
+}
+
 /// Bounds of everything visible now, in world space: shown bodies where their occurrences,
 /// joints and moves place them, and the sketches the view draws (not ones used by a feature,
 /// hidden ones, or ones in hidden components). What Home, Fit and the orbit pivot frame. A model
 /// that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, |body| body.mesh_bounds())
+    bounds_by(s, true, |body| body.mesh_bounds())
 }
 
 /// The Point Clouds folder's tree key (`Visibility::hidden_folders`).
@@ -143,13 +188,17 @@ pub fn shown_point_clouds(s: &Session) -> impl Iterator<Item = &solidcraft_doc::
 /// ([`solidcraft_kernel::Body::outline_bounds`]), which a face curving out past all of its edges
 /// can exceed. Frames a design whose bodies are still being meshed.
 pub fn unmeshed_bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()))
+    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()))
 }
 
-fn bounds_by(s: &Session, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3) -> Result<Aabb3> {
+fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3) -> Result<Aabb3> {
     let st = s.world_state()?;
+    let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|x| s.body_visible(&x.name)).collect();
+    if warm {
+        warm_mesh_in_place(&visible);
+    }
     let mut b = Aabb3::EMPTY;
-    for body in st.bodies.iter().filter(|x| s.body_visible(&x.name)) {
+    for body in visible {
         b = b.union(&of(body));
     }
     for ss in st.sketches.iter().filter(|x| sketch_shown(s, x.feature)) {
@@ -722,7 +771,7 @@ fn sketch_lines_in(
     }
     // 3D curves are in world coordinates already.
     let hidden_link = |w: &solidcraft_sketch::Wire| w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
-    for w in sk.wires.iter().filter(|w| (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
+    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
         // Curves drawn in a 3D sketch look like the sketch's own; included ones are references.
         let col = if w.fit.is_empty() {
             p.sketch_projected
@@ -1063,7 +1112,12 @@ fn build_scene(
     let mut thread_budget = crate::cosmetic_threads::Budget::default();
     // Where the section cuts each closed solid body, by its mesh in `sc.meshes`: their hatches.
     let mut cuts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
-    for body in st.bodies.iter().filter(|b| s.body_visible(&b.name)) {
+    // A body at 0% display opacity (`browser.opacity`) is not drawn, so it is not meshed for it.
+    let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
+    warm_visible_meshes(&visible);
+    for body in visible {
+        // How much of its opacity the body is shown with.
+        let shown = s.display_opacity(&body.name) as f32;
         let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
         let mesh = body.mesh();
         // The body's appearance (or imported colour) and faces with looks of their own, as in
@@ -1082,14 +1136,15 @@ fn build_scene(
             s.doc.face_colors(body).into_iter().map(|(f, l)| (f as u32, Rgb(l.color[0], l.color[1], l.color[2]))).collect()
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
-        // body is drawn solid, so the selection colour reads.
+        // body is drawn solid but for its display opacity, so the selection colour reads.
         let opacity = if selected { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
-        let cut_solid = !section.is_empty() && body.is_closed() && opacity >= solidcraft_viewport::SEE_THROUGH;
+        let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
         sc.meshes.push(SceneMesh {
             mesh: Arc::clone(&mesh),
             color,
             face_colors,
             opacity,
+            shown,
             closed: body.is_closed(),
             hatch: Default::default(),
             values: None,
@@ -1097,6 +1152,7 @@ fn build_scene(
         let at = sc.meshes.len() - 1;
         if cosmetic_threads
             && thread_budget.available()
+            && shown >= solidcraft_viewport::SEE_THROUGH
             && s.doc.model_body_opacity(body) >= 0.999
             && s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999)
         {
@@ -1108,7 +1164,7 @@ fn build_scene(
             if !mesh.shaded_edge_visible(i) {
                 continue;
             }
-            sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: 1.0, width: 1.2, on_top: false });
+            sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: shown, width: 1.2, on_top: false });
         }
         // The outline of the body where each section plane cuts what the section keeps, and
         // where two planes' cuts meet.
@@ -1117,7 +1173,7 @@ fn build_scene(
             let cut = section_segments(&mesh, c.origin, c.normal);
             let creases = if section.len() > 1 { section_creases(&cut, &section, i, section_nudge(&mesh)) } else { Vec::new() };
             for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &section, i)).chain(creases) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 1.6, on_top: false });
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false });
                 segments.push((a, b));
             }
         }
@@ -1136,7 +1192,7 @@ fn build_scene(
         }
     }
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
-    for line in s.isocurve_lines().iter().flat_map(|lines| lines.iter()) {
+    for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
         sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false });
     }
     for ss in &st.sketches {
@@ -1146,6 +1202,12 @@ fn build_scene(
         }
         for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, &mut sampler, p) {
             sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active });
+        }
+        for wire in &ss.sketch.wires {
+            if let Some(diameter) = wire.ink_diameter {
+                let color = wire.ink_color.map_or(p.sketch, |[r, g, b]| Rgb(r, g, b));
+                sc.lines.push(SceneLine { points: wire.pts.clone(), color, alpha: 1.0, width: (diameter * 8.0).clamp(0.5, 1024.0), on_top: false });
+            }
         }
     }
     Ok(sc)
@@ -1556,12 +1618,13 @@ pub(crate) mod sketch_work {
 /// The camera the design's own Home view goes to, when it keeps one (`view.set_home`, #19972).
 /// Without one, Home frames the model from the iso view ([`home_camera`]).
 pub fn home_view(s: &Session) -> Option<Camera> {
-    s.doc.home_view.as_ref().map(crate::cmd::browser::camera_of)
+    // The Home as it was set, turned into the design's frame: every caller animates or sets to it.
+    s.doc.home_view.as_ref().map(|v| crate::cmd::browser::camera_of(v).in_frame(s.doc.view_frame))
 }
 
 /// Camera framing the model (iso view).
 pub fn home_camera(s: &Session) -> Result<Camera> {
-    let mut c = Camera::default();
+    let mut c = Camera { frame: s.doc.view_frame, ..Camera::default() };
     let b = bounds(s)?;
     if !b.is_empty() {
         c.fit(&solidcraft_render::view_bounds(&b));
@@ -2134,6 +2197,32 @@ mod tests {
         let (minor, fine) = sketch_grid_step(110.0);
         assert_eq!(minor, 5.0, "the finer level's lines are still drawn");
         assert_eq!(sketch_grid_point(Vec2::new(5.7, 10.0), minor, fine), Vec2::new(5.0, 10.0));
+    }
+
+    /// Parallel display-mesh pre-warming in `bounds` and `scene` preserves exact bounds, mesh
+    /// order and line output across multi-body models.
+    #[test]
+    fn bounds_and_scene_prewarm_unmeshed_bodies_deterministically() {
+        let mut s = Session::default();
+        for i in 0..12 {
+            s.execute(
+                "solid.box",
+                &json!({"length": 10, "width": 12, "height": 8, "corner": [20 * i, 0, 0], "body_name": format!("B{i}"), "operation": "new"}),
+            )
+            .unwrap();
+        }
+        let b = bounds(&s).unwrap();
+        assert!((b.min.x - 0.0).abs() < 1e-6 && (b.max.x - 230.0).abs() < 1e-6, "{b:?}");
+        assert!((b.min.y - 0.0).abs() < 1e-6 && (b.max.y - 12.0).abs() < 1e-6, "{b:?}");
+        assert!((b.min.z - 0.0).abs() < 1e-6 && (b.max.z - 8.0).abs() < 1e-6, "{b:?}");
+
+        let cam = home_camera(&s).unwrap();
+        let sc1 = scene(&s, &cam).unwrap();
+        let sc2 = scene(&s, &cam).unwrap();
+        assert_eq!(sc1.meshes.len(), 12);
+        assert_eq!(sc1.meshes.len(), sc2.meshes.len());
+        assert_eq!(sc1.lines.len(), sc2.lines.len());
+        assert!(s.world_state().unwrap().bodies.iter().all(|body| body.cached_mesh().is_some()));
     }
 }
 

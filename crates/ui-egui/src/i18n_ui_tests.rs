@@ -89,6 +89,19 @@ fn language_preference_cancel_restores_previous_locale() {
     assert_eq!(h.app.tr("ui.preferences"), "Preferences");
 }
 
+/// "Close" is also the Hole dialog's close-fit label (`ui.fit_close`), which a bare English
+/// text resolves to: the About window's button must say 关闭, not the fit's 紧.
+#[test]
+fn about_closes_with_the_generic_close_translation() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "zh".into();
+    h.app.home.open = false;
+    h.app.help.about = true;
+    h.frames(3);
+    assert!(h.widget("关闭").is_some(), "the About window's button reads 关闭");
+    assert!(h.widget("紧").is_none(), "the hole fit's label must not label the close button");
+}
+
 /// A first start (no saved language) shows `System` as the interface language choice (#10138).
 #[test]
 fn language_dropdown_defaults_to_system() {
@@ -137,7 +150,11 @@ fn window_chrome_renders_in_the_active_language() {
         });
         h.step(&json!({"click": [select.x, select.y]})).unwrap();
         h.frames(2);
-        assert!(h.widget(filter).is_some(), "{lang}: the selection filter must show {filter:?}");
+        let heading = filter.to_uppercase();
+        assert!(
+            h.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text() == heading)),
+            "{lang}: the shared selection menu heading must render {heading:?}"
+        );
         assert!(h.widget(faces).is_some(), "{lang}: the Faces checkbox must show {faces:?}");
     }
 }
@@ -321,6 +338,25 @@ fn interference_dialog_renders_in_the_active_language() {
     let fr = solidcraft_ui_text::Locale::for_language("fr");
     assert_eq!(fr.format("dialog.bodies_count", &[("count", "3")]), "3 corps");
     assert_eq!(fr.text("dialog.compute_again"), "Recalculer");
+}
+
+/// A design tab's menu says Close as the dialog does, not the Hole dialog's "Close" clearance
+/// fit, which has the same English word.
+#[test]
+fn tab_menu_close_is_not_the_close_clearance_fit() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "ja".into();
+    h.app.home.open = false;
+    h.app.custom_titlebar = true;
+    h.call("ui.resize", json!({"width": 1400, "height": 720}));
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "tab:design:0"}, "button": "right"})).unwrap();
+    h.frames(2);
+    let close = solidcraft_ui_text::Locale::for_language("ja").text("ui.close").to_owned();
+    let fit = solidcraft_ui_text::Locale::for_language("ja").text("ui.fit_close").to_owned();
+    assert_ne!(close, fit);
+    assert!(h.widget(&close).is_some(), "{close:?} must be shown");
+    assert!(h.widget(&fit).is_none(), "{fit:?} is the clearance fit, not the button");
 }
 
 /// The continuity legend's Gap (an opening between faces) and the sheet-metal hem's gap are
