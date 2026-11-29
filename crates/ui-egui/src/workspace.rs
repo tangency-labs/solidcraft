@@ -216,6 +216,77 @@ pub(crate) fn switcher_available(app: &crate::SolveApp) -> bool {
         && !app.file_load_holds()
 }
 
+/// The workspace switcher's right-click menu: the panel layouts of the workspace shown, then the
+/// ribbon's own options, then Preferences › Layout. Every row is a command or opens a page.
+pub(crate) fn options_items(app: &crate::SolveApp) -> Vec<crate::ui_kit::Item> {
+    use crate::context_menu::{act, cmd};
+    use crate::ui_kit::Item;
+    use serde_json::json;
+    let mut items = Vec::new();
+    if let Ok(view) = crate::panel_runtime::layout_preferences_view(app) {
+        let layouts: Vec<Item> = view
+            .entries
+            .iter()
+            .map(|entry| {
+                // A built-in layout reads as its workspace; one the user saved, as its name.
+                let label = (!entry.user)
+                    .then(|| view.workspaces.iter().find(|workspace| workspace.id == entry.layout.workspace))
+                    .flatten()
+                    .map_or(entry.name.as_str(), |workspace| app.tr(&workspace.title_key));
+                let item = cmd(app, "layout.apply", label).with(json!({ "name": entry.name }));
+                if entry.selected { item.key("current") } else { item.key("") }
+            })
+            .collect();
+        let mut group =
+            act("ui.group.workspace_layouts", app.tr("ui.workspace_options.panel_layout"), "display").on(layouts.iter().any(|item| item.enabled));
+        group.children = layouts;
+        items.push(group);
+        items.push(act("ui.workspaceSaveLayout", app.tr("ui.workspace_options.save_layout"), "save"));
+        // Off while the panels already sit as the workspace's default has them.
+        items.push(cmd(app, "layout.reset", app.tr("cmd.layout.reset")).with(json!({})).on(!view.default_matches));
+        items.push(Item::sep());
+    }
+    // The ribbon's own options, as its right-click offers them.
+    items.extend(
+        crate::toolbar_custom::toolbar_items(app)
+            .into_iter()
+            .filter(|item| matches!(item.id.as_str(), "view.ribbon_tabs_only" | "ui.toolbarCustomize")),
+    );
+    if !items.last().is_some_and(Item::is_sep) {
+        items.push(Item::sep());
+    }
+    items.push(act("ui.workspaceLayoutPreferences", app.tr("ui.workspace_options.preferences"), "settings"));
+    items
+}
+
+/// Run a row of [`options_items`]: a layout is applied or reset with its outcome on the status
+/// bar, as Preferences › Layout reports it.
+pub(crate) fn run_option(app: &mut crate::SolveApp, id: &str, params: serde_json::Value) {
+    match id {
+        "ui.workspaceSaveLayout" => crate::prefs::open_save_layout(app),
+        "ui.workspaceLayoutPreferences" => crate::prefs::open_at(app, crate::prefs::PAGE_LAYOUT),
+        "layout.apply" | "layout.reset" => {
+            let workspace = crate::panel_runtime::layout_preferences_view(app)
+                .ok()
+                .and_then(|view| view.workspaces.into_iter().find(|workspace| workspace.id == view.selected_workspace))
+                .map(|workspace| app.tr(&workspace.title_key).to_owned())
+                .unwrap_or_default();
+            let name = params.get("name").and_then(serde_json::Value::as_str).map(str::to_owned);
+            match app.run(id, params) {
+                Ok(_) => {
+                    let message = match name {
+                        Some(name) => solidcraft_ui_text::format("ui.panel_layout.applied", &[("name", &name), ("workspace", &workspace)]),
+                        None => solidcraft_ui_text::format("ui.workspace_options.reset_done", &[("workspace", &workspace)]),
+                    };
+                    app.set_status(message, false);
+                }
+                Err(reason) => app.set_status(reason, true),
+            }
+        }
+        _ => {}
+    }
+}
+
 fn focus_workspace(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     use solidcraft_views::ViewKind;
     if !switcher_available(app) {

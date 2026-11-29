@@ -1582,6 +1582,9 @@ pub struct PrefsWindow {
     panel_restore_details: bool,
     panel_restore_retry: bool,
     panel_popup_reset: bool,
+    /// The workspace switcher's Save Layout As… opened this window: open the save popover on the
+    /// Layout page's Save as tile once it is drawn.
+    pub(crate) save_layout_requested: bool,
     /// The followed theme file's state (#7573): its last good theme and why a read failed.
     pub(crate) follow: crate::theme_files::Follow,
     /// Where the theme Import tile was drawn last frame: a file dropped there is a theme (#8226).
@@ -1706,6 +1709,13 @@ pub fn open_at(app: &mut SolveApp, page: usize) {
         app.prefs_window.plugin_limit_inputs = None;
     }
     app.prefs_window.shell.open_at(page, PAGES.len());
+}
+
+/// Preferences › Layout with its Save as popover open, as the tile's click opens it.
+pub(crate) fn open_save_layout(app: &mut SolveApp) {
+    app.prefs_window.shell.clear_search();
+    open_at(app, PAGE_LAYOUT);
+    app.prefs_window.save_layout_requested = true;
 }
 
 /// The sidebar is drawn before the selected page: defer its Profiles action until that page
@@ -2782,6 +2792,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     app.prefs_window.import_tile = None;
     if !app.prefs_window.shell.open {
         panel_layout::closed(ctx);
+        // A Save Layout As… never drawn is not still asked for when the window opens again.
+        app.prefs_window.save_layout_requested = false;
         // A question left up when the dialog closed is not still asked when it opens again.
         app.space_mouse.restore_pending = false;
         // Calibration opens from here and ends with it, so the cap moves the view again.

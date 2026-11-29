@@ -1963,7 +1963,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 "ws_design"
             },
             tip: app.tr("ui.change_workspace"),
-            open: app.viewport.context_menu.is_some() && app.menu.target == crate::context_menu::Target::Workspace,
+            open: app.viewport.context_menu.is_some()
+                && matches!(app.menu.target, crate::context_menu::Target::Workspace | crate::context_menu::Target::WorkspaceOptions),
             floating,
             labels,
             folded,
@@ -1972,8 +1973,12 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             handle_rect: "workspace_switcher",
             handle_target: "ribbon:workspace",
         };
-        if app_bar::switcher(ui, &switcher, ws) {
+        let click = app_bar::switcher(ui, &switcher, ws);
+        if click.picked {
             crate::context_menu::toggle_for(app, ws, ws.left_bottom(), crate::context_menu::Target::Workspace);
+        }
+        if let Some(at) = click.options {
+            crate::context_menu::open_for(app, at, crate::context_menu::Target::WorkspaceOptions);
         }
         crate::scenario::publish_rect("toolbar", r);
         if crate::plugin_workspaces::active_id(app).is_some() {

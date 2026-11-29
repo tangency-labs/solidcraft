@@ -336,7 +336,18 @@ fn tiles(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView, state: &
                                         response.scroll_to_me(Some(egui::Align::Center));
                                     }
                                 }
-                                let clicked = response.clicked() || (activate && state.focused == index);
+                                // Asked for from the workspace switcher's options: the tile's own click, on a
+                                // pass that is shown (the window's first, sizing pass keeps no popover).
+                                let requested = matches!(item, Tile::Save)
+                                    && ui.is_visible()
+                                    && !ui.is_sizing_pass()
+                                    && std::mem::take(&mut app.prefs_window.save_layout_requested);
+                                if requested {
+                                    state.focused = index;
+                                    list.request_focus();
+                                    response.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                let clicked = response.clicked() || (activate && state.focused == index) || requested;
                                 if response.clicked() {
                                     state.focused = index;
                                     list.request_focus();

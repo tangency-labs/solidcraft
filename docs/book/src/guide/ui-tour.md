@@ -36,7 +36,8 @@ view.
   `Bracket — SolidCraft`. Unsaved changes add an asterisk: `Bracket * — SolidCraft`.
   Taskbars and window switchers use this title; the application bar itself is unchanged.
   With no design open, the title is `SolidCraft`.
-- **Toolbar.** The workspace switcher (DESIGN) sits on the left. The tabs (MODEL, SURFACE,
+- **Toolbar.** The workspace switcher (DESIGN) sits on the left: click it to change workspace,
+  or right-click it to pick, save or reset the workspace's panel layout. The tabs (MODEL, SURFACE,
   ASSEMBLE, INSERT, INSPECT, MANAGE, VIEW and SHEET METAL) hold sections of commands. SKETCH appears while
   editing a sketch; SHEET METAL is always there and is highlighted for the active sheet body. Both select automatically
   when entered, and the other tabs remain available. Click a

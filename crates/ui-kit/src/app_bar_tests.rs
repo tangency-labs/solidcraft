@@ -1480,12 +1480,33 @@ fn the_workspace_switcher_returns_its_click() {
         let input = egui::RawInput { time: Some(i as f64 * 0.1), events, focused: true, ..Default::default() };
         crate::test_support::raw_frame(&ctx, input, |ui| clicked.push(switcher(ui, &data, ws)));
     }
-    assert_eq!(clicked, [false, false, true]);
+    assert_eq!(clicked.iter().map(|c| c.picked).collect::<Vec<_>>(), [false, false, true]);
+    assert!(clicked.iter().all(|c| c.options.is_none()), "a left click never asks for the options");
     assert_eq!(solidcraft_ui_registry::rect_of("t:ws"), Some(ws));
+    // A right click asks for the workspace's options where it was, and picks nothing.
+    let at = ws.center() + vec2(5.0, 9.0);
+    let mut right = Vec::new();
+    for (i, events) in [
+        vec![egui::Event::PointerMoved(at)],
+        vec![press_with(at, true, egui::PointerButton::Secondary)],
+        vec![press_with(at, false, egui::PointerButton::Secondary)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = egui::RawInput { time: Some(1.0 + i as f64 * 0.1), events, focused: true, ..Default::default() };
+        crate::test_support::raw_frame(&ctx, input, |ui| right.push(switcher(ui, &data, ws)));
+    }
+    assert!(right.iter().all(|c| !c.picked), "a right click does not open the workspace menu");
+    assert_eq!(right.last().and_then(|c| c.options), Some(at));
 }
 
 fn press(pos: Pos2, pressed: bool) -> egui::Event {
-    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    press_with(pos, pressed, egui::PointerButton::Primary)
+}
+
+fn press_with(pos: Pos2, pressed: bool, button: egui::PointerButton) -> egui::Event {
+    egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
 }
 
 /// A design with several views is a pill where the app asks for sub-tabs and the bar has room for
