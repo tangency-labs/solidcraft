@@ -4019,6 +4019,7 @@ impl Session {
     fn define_inline(&mut self, id: &str, mut v: Value) -> Result<Value> {
         let mut doc = (*self.doc).clone();
         let defined = doc.define_inline().map_err(|e| EngineError::BadParams { cmd: id.to_string(), msg: e.to_string() })?;
+        frames::name_box_corner(&mut doc);
         let Some(first) = defined.first() else {
             // Only definitions of parameters that already exist, typed again as they were made:
             // nothing new to report, but the text now names the parameter.
