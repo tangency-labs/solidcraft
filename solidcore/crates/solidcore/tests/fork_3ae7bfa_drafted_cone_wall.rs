@@ -49,8 +49,9 @@ use solidcore::math::{Point2, Point3, Vec3};
 use solidcore::nurbs::b_spline_surface::p1::SurfParamType;
 use solidcore::query::api_queries::{get_edges, get_faces};
 use solidcore::surface::surface::{Surface, SurfaceKind};
+use solidcore::sweep::api_brep::TaperCornerRefusal;
 use solidcore::sweep::api_brep::{
-    create_taper_extrude_with_corner, OffsetCornerType, TaperCornerRefusal, TaperExtrude,
+    create_taper_extrude_with_corner, OffsetCornerType, TaperExtrude,
 };
 use solidcore::topology::brep::p1::vertices;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
