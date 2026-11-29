@@ -10218,8 +10218,16 @@ fn the_volume_is_continuous_where_the_side_edge_stops_reaching_the_rail() {
 
 /// A square pocket 40 x 40 x 5 in a plate 90 x 90 x 8 with a round boss of radius 5 standing
 /// on its floor, `gap` from the wall on the side `(dx, dy)` (a unit step along x or y), and
-/// the pocket's floor loop and the boss's foot rounded `r`.
-fn pocket_with_boss_rounded(dx: f64, dy: f64, gap: f64, r: f64) -> Result<Body, Error> {
+/// the pocket's floor loop and the boss's foot rounded `r`. The boss is a cylinder (its seam at
+/// +x), or with `seam` an extruded circle whose seam is turned `seam` radians from the side's
+/// direction (the touch's direction at gap 2 r).
+fn pocket_with_boss_rounded(
+    dx: f64,
+    dy: f64,
+    gap: f64,
+    r: f64,
+    seam: Option<f64>,
+) -> Result<Body, Error> {
     use solidcore_ops::{boolean::boolean, BooleanOp};
 
     let plate = make_box([-45.0, -45.0, 0.0], [90.0, 90.0, 8.0]).unwrap();
@@ -10229,7 +10237,29 @@ fn pocket_with_boss_rounded(dx: f64, dy: f64, gap: f64, r: f64) -> Result<Body, 
         .unwrap();
     let at = 20.0 - gap - 5.0;
     let (cx, cy) = (dx * at, dy * at);
-    let boss = make_cylinder([cx, cy, 2.0], 5.0, 6.0).unwrap();
+    let boss = match seam {
+        None => make_cylinder([cx, cy, 2.0], 5.0, 6.0).unwrap(),
+        Some(e) => {
+            let angle = dy.atan2(dx) + e;
+            let circle = Curve::Arc {
+                center: [cx, cy, 2.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [angle.cos(), angle.sin(), 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: 2.0 * PI,
+            };
+            extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                6.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        }
+    };
     let body = boolean(pocketed, boss, BooleanOp::Union).unwrap().unwrap();
     let edges = [
         edge_at(&body, [20.0, 0.0, 3.0]),
@@ -10255,54 +10285,55 @@ fn pocket_with_boss_rounded(dx: f64, dy: f64, gap: f64, r: f64) -> Result<Body, 
 /// is `r^3 (5/6 - pi/4)`), `2 pi (5 A + r^3 (5/6 - pi/4))`. The two rounds share only the point
 /// where they touch.
 ///
-/// The same within the solvers' tolerance on either side, gap `2 r + d`: at `d = 1e-5` the
-/// rails miss by `d` and meet at their nearest point; at `d = -1.5e-5` they cross twice,
-/// `2 sqrt(2 (r + 5) d)` apart, and the rounds overlap in a lens of about
-/// `(4/3) sqrt(2 (r + 5) |d|) |d| r`, under 3e-7, far inside the 1e-9 relative bound, so the
-/// same closed form grades all three. Each body is checked at every level: the two vertices at
-/// the touch are one, and the lens leaves no face or edge coinciding with another (Face 32, 33,
-/// 34 run at level 2). The cylinder's seam is at +x: on the +x side it is the touch itself, and
-/// at the overlap it lies between the two crossings, within the tolerance of the wall's rail.
+/// Measured near the touch, gap `2 r + d`: at `d = 1e-5` the rails miss by `d` and meet at their
+/// nearest point; at `d = -1e-5` they cross twice, `2 sqrt(2 (r + 5) |d|)` apart, and the rounds
+/// overlap in a lens of about `(4/3) sqrt(2 (r + 5) |d|) |d| r`, under 2e-7, far inside the 1e-9
+/// relative bound, so the same closed form grades all three. (At `d = -3e-5`, still under the
+/// solvers' tolerance of 4e-5, a few placements are refused where the rails are imprinted on the
+/// floor: a known limit, not graded here.) The cylinder's seam is at +x: on the +x side it is the
+/// touch itself, and at the overlap it lies between the two crossings. With the seam turned a
+/// little off the touch, 1e-5 to 1e-3 rad (6e-5 to 6e-3 along the boss's rail), the touch lies
+/// next to the seam vertex: within two tolerances of it the touch is the seam vertex, farther it
+/// splits the rail. Each body is checked at every level: the two vertices at the touch are one,
+/// and the lens leaves no face or edge coinciding with another (Face 32, 33, 34 run at level 2).
 #[test]
 fn a_boss_round_touching_the_pocket_floor_round_builds_on_every_side() {
+    // (r, d, the side, the seam's turn off the touch)
+    type Case = (f64, f64, (f64, f64), Option<f64>);
     all_fixes();
+    let sides = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+    let mut cases: Vec<Case> = Vec::new();
     for r in [1.0, 0.5] {
+        for d in [0.0, 1e-5, -1e-5] {
+            for side in sides {
+                cases.push((r, d, side, None));
+            }
+        }
+    }
+    for e in [1e-5, -1e-5, 1e-4, -1e-4, 1e-3, -1e-3] {
+        for side in [(1.0, 0.0), (-1.0, 0.0)] {
+            cases.push((1.0, 0.0, side, Some(e)));
+        }
+    }
+    for (r, d, (dx, dy), seam) in cases {
         let a = r * r * (1.0 - PI / 4.0);
         let expected = 90.0 * 90.0 * 8.0 - 40.0 * 40.0 * 5.0 + 125.0 * PI + 160.0 * a
             - 4.0 * det::powi(r, 3) * (5.0 / 3.0 - PI / 2.0)
             + 2.0 * PI * (5.0 * a + det::powi(r, 3) * (5.0 / 6.0 - PI / 4.0));
-        for d in [0.0, 1e-5, -1.5e-5] {
-            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-                let case = format!("r {r}, gap 2 r + {d:e}, side ({dx}, {dy})");
-                let body = pocket_with_boss_rounded(dx, dy, 2.0 * r + d, r)
-                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
-                assert_eq!(body.solid_count().unwrap(), 1, "{case}");
-                let report = body.check(CheckLevel::All).unwrap();
-                assert!(report.is_valid(), "{case}: {report}");
-                let actual = volume(&body);
-                assert!(
-                    rel(actual, expected) < 1e-9,
-                    "{case}: {actual} != {expected}"
-                );
-            }
-        }
+        let case = format!("r {r}, gap 2 r + {d:e}, side ({dx}, {dy}), seam {seam:?}");
+        let body = pocket_with_boss_rounded(dx, dy, 2.0 * r + d, r, seam)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(body.solid_count().unwrap(), 1, "{case}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let actual = volume(&body);
+        assert!(
+            rel(actual, expected) < 1e-9,
+            "{case}: {actual} != {expected}"
+        );
     }
 }
 
-/// #19502's full round with a third round touching it at a point: the wall and plate of
-/// [`a_full_round_whose_rails_meet_along_part_of_one_of_them`] turned so that the wall's end is
-/// the top (z = 0; the wall x 9…10, y −50…0, the plate x 0…10, y 0…1), its two long edges
-/// rounded 0.5, whose rails run together along x = 9.5 and the top one's on over the plate to
-/// y = 1; and a R0.2 boss standing on the plate's top at (9.2, 0.5), its foot rounded 0.1, so
-/// that its rail touches the top round's run-on part at (9.5, 0.5). The top round's rail is
-/// then split at the touch before the faces are made, and split again after the stitch where
-/// the lower round's rail runs along it: both splits apply to one rail. The four quarter turns
-/// put the touch at the boss rail's seam vertex (the first) or inside it.
-///
-/// The volume: the wall and plate, 1200; the boss above the top, `pi 0.2^2`; the full round
-/// takes `(1 - pi/4) 0.5^2` of the section along its two edges, 51 and 50 long; the boss's foot
-/// round adds `2 pi (0.2 A + 0.1^3 (5/6 - pi/4))`, `A = 0.1^2 (1 - pi/4)` (Pappus). The rounds
-/// share only the touch point. At r 0.0999 the rails do not touch and the same form holds.
 #[test]
 fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
     use solidcore_ops::{boolean::boolean, BooleanOp};

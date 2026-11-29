@@ -424,8 +424,11 @@
   "sources": [
    "tangency-labs/solidcraft#23835"
   ],
-  "volume_mm3": 60426.827737,
-  "what": "the same pocket and boss as 23835-boss-round-touches-floor-round-at-its-rail-middle, the boss made by solid.cylinder (its foot circle's seam at 0.6131 rad): the rounds touch at (-19, 0, 3), inside both floor rails"
+  "volume_mm3": 60426.82773651297,
+  "what": "the same pocket and boss as 23835-boss-round-touches-floor-round-at-its-rail-middle, the boss made by solid.cylinder (its foot circle's seam at 0.6131 rad): the rounds touch at (-19, 0, 3), inside both floor rails",
+  "tolerance": {
+   "rel": 1e-09
+  }
  },
  "expressible": true,
  "operation_expressible": true,

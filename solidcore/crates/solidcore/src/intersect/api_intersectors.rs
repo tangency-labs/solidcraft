@@ -7,6 +7,8 @@
 //! |-------------------------------------------------------|--------------------------------|
 //! | [`intersect_curves`], [`CurveIntersections`]          | `SmApiIntersectCurves`         |
 //! | [`curve_crossings`]                                   | (not upstream)                 |
+//! | [`curve_contacts`], [`CurveContacts`]                 | (not upstream)                 |
+//! | `crossings_with_kind` (private)                       | (not upstream)                 |
 //! | [`curve_plane_crossings`]                             | (not upstream)                 |
 //! | [`curve_plane_section`], [`PlaneSection`]             | (not upstream)                 |
 //! | [`intersect_surfaces`]                                | `SmApiIntersectSurfaces`       |
@@ -1627,6 +1629,39 @@ mod tests {
             .map(|p| Point3::new(p[0], p[1], p[2]))
             .collect();
         Curve::from(crate::primitive::api_curves::create_curve(&points).unwrap())
+    }
+
+    /// Two segments of one line that overlap from x = 4 to x = 10 meet in one stretch, by both
+    /// its ends, and in no point (the points at the stretch's ends are the stretch's); two
+    /// segments that cross at (5, 0, 0) meet in that one point and no stretch.
+    #[test]
+    fn curve_contacts_tell_points_from_stretches() {
+        let k = Kernel::default();
+        let a = curve(&[[0., 0., 0.], [3., 0., 0.], [7., 0., 0.], [10., 0., 0.]]);
+        let b = curve(&[[4., 0., 0.], [7., 0., 0.], [11., 0., 0.], [14., 0., 0.]]);
+        let (ia, ib) = (a.natural_interval(), b.natural_interval());
+        let met = curve_contacts(&k, &a, &ia, &b, &ib, 1e-6).unwrap();
+        assert!(met.points.is_empty(), "{met:?}");
+        assert_eq!(met.stretches.len(), 1, "{met:?}");
+        let [(s1, _), (e1, _)] = met.stretches[0];
+        let (s, e) = (
+            a.evaluate_point(&k, s1).unwrap(),
+            a.evaluate_point(&k, e1).unwrap(),
+        );
+        let mut xs = [s.x, e.x];
+        xs.sort_by(f64::total_cmp);
+        assert!(
+            (xs[0] - 4.0).abs() < 1e-6 && (xs[1] - 10.0).abs() < 1e-6,
+            "{xs:?}"
+        );
+
+        let c = curve(&[[5., -5., 0.], [5., -2., 0.], [5., 2., 0.], [5., 5., 0.]]);
+        let ic = c.natural_interval();
+        let met = curve_contacts(&k, &a, &ia, &c, &ic, 1e-6).unwrap();
+        assert!(met.stretches.is_empty(), "{met:?}");
+        assert_eq!(met.points.len(), 1, "{met:?}");
+        let p = a.evaluate_point(&k, met.points[0].0).unwrap();
+        assert!(p.distance(Point3::new(5., 0., 0.)) < 1e-6, "{p:?}");
     }
 
     /// Two curves in planes 4 apart meet nowhere in space; seen along the planes' normal they

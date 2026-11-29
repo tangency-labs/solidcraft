@@ -424,8 +424,11 @@
   "sources": [
    "tangency-labs/solidcraft#23835"
   ],
-  "volume_mm3": 60426.827737,
-  "what": "a 40 x 24 x 5 pocket in a 90 x 90 x 8 plate with a R5 boss from a sketched circle 2 from the pocket's -x wall, the floor loop and the boss's foot rounded r 1: the two rounds touch at (-19, 0, 3), which is the middle of the floor rail of the -x wall's round and, the circle starting at angle 0, the middle of the boss round's floor rail too"
+  "volume_mm3": 60426.82773651297,
+  "what": "a 40 x 24 x 5 pocket in a 90 x 90 x 8 plate with a R5 boss from a sketched circle 2 from the pocket's -x wall, the floor loop and the boss's foot rounded r 1: the two rounds touch at (-19, 0, 3), which is the middle of the floor rail of the -x wall's round and, the circle starting at angle 0, the middle of the boss round's floor rail too",
+  "tolerance": {
+   "rel": 1e-09
+  }
  },
  "expressible": true,
  "operation_expressible": true,

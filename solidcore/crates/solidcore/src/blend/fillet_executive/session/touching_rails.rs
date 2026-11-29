@@ -36,6 +36,32 @@ use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::topology::{EdgeId, FaceId};
 
+/// The parameter of `p`'s foot on `curve`, `p` within `tol` of it (an end of another rail that
+/// meets this one).
+///
+/// # Errors
+///
+/// [`crate::SolidError::InvalidInput`] where the point drops on no point of the curve within
+/// `tol`: the meeting the curve intersection found there says it lies on the curve; those of
+/// the drop.
+fn foot(k: &Kernel, curve: &Curve, p: Point3, tol: f64) -> Result<f64> {
+    let dropped = curve.drop_point(
+        k,
+        &curve.natural_interval(),
+        p,
+        None,
+        tol,
+        None,
+        crate::geom::global_solver::SolverOperation::Minimize,
+    )?;
+    if !dropped.success || curve.evaluate_point(k, dropped.parameter)?.distance(p) > 2.0 * tol {
+        return Err(invalid(
+            "a rail's end at a touch does not drop onto the other rail",
+        ));
+    }
+    Ok(dropped.parameter)
+}
+
 /// One rail of a blend on its original face, for the touch test.
 struct TouchRail {
     geom: FilletGeomId,
@@ -52,12 +78,15 @@ impl SessionObjects<'_> {
     /// Splits the rails of `solvers`' blends where the rails of two blends meet at a point on
     /// a face they share (the points of `curve_contacts` within the solvers' tolerance: a
     /// crossing, or a touch placed where the rails are nearest; never a stretch where they
-    /// run together, nor an end of one landing on the other, both the stitch's and the
-    /// mapping's), each rail at the meetings inside it (farther than that tolerance from its
-    /// ends). The pieces after the first join its geometry's other rails on that side right
-    /// after it, in the order they follow it, as a rail split at a cliff does. A meeting at an
-    /// end of both rails (a corner's) splits neither. Rails whose bands overlap by more than
-    /// the tolerance were refused by the band check before.
+    /// run together, which the stitch and the mapping split): each rail at the meetings
+    /// inside it, also where the meeting is an end of the other rail (a circle's seam vertex
+    /// inside a wall's rail). A meeting within two of the solvers' tolerances of a rail's end
+    /// is at that end, as the stitch takes it: that rail is not split, and the other is split
+    /// at the end's foot. The pieces after
+    /// the first join its geometry's other rails on that side right after it, in the order
+    /// they follow it, as a rail split at a cliff does. A meeting at an end of both rails (a
+    /// corner's) splits neither. Rails whose bands overlap by more than the tolerance were
+    /// refused by the band check before.
     ///
     /// # Errors
     ///
@@ -122,6 +151,11 @@ impl SessionObjects<'_> {
         if tol.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
             return Ok(());
         }
+        // once the faces are made, the rails' vertices carry the solvers' tolerance, and the
+        // stitch takes two vertices within the sum of their tolerances for one point
+        // (`heal::stitch`): a meeting that close to a rail's end is at that end, and two
+        // meetings that close are one, so no piece is made shorter than the stitch keeps
+        let one_point = 2.0 * tol;
 
         // each rail's touches, by its curve's parameter
         let mut touches: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
@@ -147,13 +181,35 @@ impl SessionObjects<'_> {
                     &b.curve.natural_interval(),
                     tol,
                 )?;
-                let inside = |r: &TouchRail, p: Point3| r.ends.iter().all(|e| e.distance(p) > tol);
                 for &(ta, tb) in &contacts.points {
-                    if inside(a, a.curve.evaluate_point(k, ta)?) {
-                        touches.entry(i).or_default().push(ta);
-                    }
-                    if inside(b, b.curve.evaluate_point(k, tb)?) {
-                        touches.entry(j).or_default().push(tb);
+                    let (pa, pb) = (
+                        a.curve.evaluate_point(k, ta)?,
+                        b.curve.evaluate_point(k, tb)?,
+                    );
+                    // the meeting is at an end of one rail where it lies that close to it:
+                    // the other rail is split at that end's foot, where the stitch puts the
+                    // shared vertex, and the rail it ends is not split
+                    let near_end = |r: &TouchRail, p: Point3| {
+                        r.ends.iter().copied().find(|e| e.distance(p) <= one_point)
+                    };
+                    match (near_end(a, pa), near_end(b, pb)) {
+                        (Some(_), Some(_)) => {}
+                        (None, None) => {
+                            touches.entry(i).or_default().push(ta);
+                            touches.entry(j).or_default().push(tb);
+                        }
+                        (None, Some(end)) => {
+                            touches
+                                .entry(i)
+                                .or_default()
+                                .push(foot(k, &a.curve, end, tol)?);
+                        }
+                        (Some(end), None) => {
+                            touches
+                                .entry(j)
+                                .or_default()
+                                .push(foot(k, &b.curve, end, tol)?);
+                        }
                     }
                 }
             }
@@ -171,7 +227,7 @@ impl SessionObjects<'_> {
             for t in at {
                 let p = r.curve.evaluate_point(k, t)?;
                 // one touch found twice (from two pairs) splits once
-                if p.distance(last) <= tol
+                if p.distance(last) <= one_point
                     || t.partial_cmp(&from) != Some(core::cmp::Ordering::Greater)
                 {
                     continue;
