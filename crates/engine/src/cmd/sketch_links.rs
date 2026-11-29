@@ -305,6 +305,12 @@ fn covers_turn(spans: &[(f64, f64)], slack: f64) -> bool {
     reach >= tau - slack
 }
 
+/// A persistent name as it is written now (the older nested spelling of a blend's name read as the
+/// current one), to compare names however they were saved.
+fn spelled(name: &str) -> std::borrow::Cow<'_, str> {
+    solidcraft_doc::persistent_name::written_now(name)
+}
+
 /// Before curves and points of a sketch are deleted: each link that keeps some of its members
 /// records the source edges of the members going ([`solidcraft_sketch::Link::omit_edges`], by
 /// their persistent names), so exactly those stay deleted when it is next updated, however
@@ -358,7 +364,7 @@ pub(super) fn omit_removed(
             // The deleted curves on each piece of each source edge, and whether they are all of
             // it: the one deleted curve it lies on; for a circle, the circle or the arcs on it
             // that close the turn ([`circle_parts`]). Empty: no deleted curve touches it.
-            let on: Vec<Vec<(Vec<usize>, bool)>> = edges
+            let mut on: Vec<Vec<(Vec<usize>, bool)>> = edges
                 .iter()
                 .map(|e| {
                     e.geom
@@ -373,12 +379,107 @@ pub(super) fn omit_removed(
                         .collect()
                 })
                 .collect();
-            let covered = |i: usize| on.get(i).is_some_and(|pieces| !pieces.is_empty() && pieces.iter().all(|(_, whole)| *whole));
-            if on.iter().enumerate().any(|(i, pieces)| pieces.iter().any(|(cs, _)| !cs.is_empty()) && !covered(i)) {
+            // The persistent name recorded for a curve of the link ([`solidcraft_sketch::Link::curve_edges`]:
+            // one name per curve in `link_curves` order, only while they stand one for one; empty
+            // for a curve no edge names exactly).
+            // Only a Project link keeps them current: an Include link is given them when it is made
+            // and its refresh never updates them, so they go stale and are not trusted.
+            let recorded = |c: usize| -> Option<&String> {
+                if l.kind != LinkKind::Project || l.curve_edges.len() != link_curves.len() {
+                    return None;
+                }
+                link_curves.iter().position(|x| *x == c).and_then(|k| l.curve_edges.get(k)).filter(|n| !n.is_empty())
+            };
+            // A match by place is only as good as the curve is current: a stale deleted curve may lie
+            // along another live edge's piece. A curve found on an edge of another family than the
+            // one recorded for it is not that edge's when the recorded family is on the face and the
+            // curve is on none of its edges: that edge is not taken by place at all, and its curves
+            // go by name below. A recorded family that is not on the face (an edge renamed upstream)
+            // says nothing against the place.
+            let family = |name: &str| solidcraft_doc::project::omit_name(name);
+            let mut other_edges = Vec::new();
+            for (i, e) in edges.iter().enumerate() {
+                let here = family(&e.name);
+                let other = on.get(i).is_some_and(|pieces| {
+                    pieces.iter().flat_map(|(cs, _)| cs.iter()).any(|c| {
+                        recorded(*c).is_some_and(|n| {
+                            let want = family(n);
+                            want != here
+                                && edges.iter().any(|x| family(&x.name) == want)
+                                && !edges
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(j, x)| family(&x.name) == want && on.get(j).is_some_and(|ps| ps.iter().any(|(cs, _)| cs.contains(c))))
+                        })
+                    })
+                });
+                if other {
+                    other_edges.push(i);
+                }
+            }
+            for i in other_edges {
+                if let Some(pieces) = on.get_mut(i) {
+                    pieces.iter_mut().for_each(|piece| *piece = (Vec::new(), false));
+                }
+            }
+            let covered_by_place = |i: usize| on.get(i).is_some_and(|pieces| !pieces.is_empty() && pieces.iter().all(|(_, whole)| *whole));
+            if on.iter().enumerate().any(|(i, pieces)| pieces.iter().any(|(cs, _)| !cs.is_empty()) && !covered_by_place(i)) {
                 return Err("one source edge gives more curves than the ones deleted".into());
             }
-            if deleted.iter().any(|c| !on.iter().enumerate().any(|(i, pieces)| covered(i) && pieces.iter().any(|(cs, _)| cs.contains(c)))) {
-                return Err("a deleted curve is not one of its face's source edges".into());
+            // A deleted curve no source edge is found under by place: a curve that is out of date
+            // (its source edge moved or was resized since the sketch last read it, #24125). It is
+            // told by the persistent name recorded for it. No geometry is compared here.
+            let unplaced: Vec<usize> = deleted
+                .iter()
+                .copied()
+                .filter(|c| !on.iter().enumerate().any(|(i, pieces)| covered_by_place(i) && pieces.iter().any(|(cs, _)| cs.contains(c))))
+                .collect();
+            let mut covered_by_name = std::collections::BTreeSet::new();
+            let mut vanished = false;
+            for c in &unplaced {
+                let name = recorded(*c).ok_or("a deleted curve is not one of its face's source edges")?;
+                // The edge gives more curves than the ones deleted: it is not all of it that goes.
+                if link_curves.iter().any(|x| !deleted.contains(x) && recorded(*x).is_some_and(|n| spelled(n) == spelled(name))) {
+                    return Err("one source edge gives more curves than the ones deleted".into());
+                }
+                let hits: Vec<usize> = edges.iter().enumerate().filter(|(_, e)| spelled(&e.name) == spelled(name)).map(|(i, _)| i).collect();
+                match hits.as_slice() {
+                    // The face has no edge of that name now: the source edge may be gone. Nothing is
+                    // recorded for it then, on purpose: a name in `omit_edges` that no edge has makes
+                    // the link lost when it is next updated (`omitted_edges` in
+                    // `solidcraft_doc::project` fails on it), where leaving it out lets the update
+                    // simply not make the curve, as the face has no such edge to make it from. But
+                    // an edge of the same family is the edge renumbered, not gone: it is not told
+                    // apart from its family; and it is only gone when every edge the face has
+                    // now is accounted for below.
+                    [] => {
+                        let family = solidcraft_doc::project::omit_name(name);
+                        if edges.iter().any(|e| solidcraft_doc::project::omit_name(&e.name) == family) {
+                            return Err("its source edge is one of several told apart only by number or piece".into());
+                        }
+                        vanished = true;
+                    }
+                    [only] => {
+                        covered_by_name.insert(*only);
+                    }
+                    _ => return Err("its source edge is one of several told apart only by number or piece".into()),
+                }
+            }
+            let covered = |i: usize| covered_by_place(i) || covered_by_name.contains(&i);
+            // The edge a deleted curve came from is gone only when every other edge of the face is
+            // its own: deleted with it, or the edge of a curve that stays (found under it by place,
+            // or by its recorded name). An edge nothing accounts for may be the one renamed.
+            if vanished {
+                let kept_curves: Vec<usize> = link_curves.iter().copied().filter(|x| !deleted.contains(x)).collect();
+                let accounted = |i: usize, e: &solidcraft_doc::project::EdgePieces| {
+                    covered(i)
+                        || kept_curves
+                            .iter()
+                            .any(|k| e.geom.iter().any(|g| piece_on(sk, *k, g, tol)) || recorded(*k).is_some_and(|n| spelled(n) == spelled(&e.name)))
+                };
+                if edges.iter().enumerate().any(|(i, e)| !accounted(i, e)) {
+                    return Err("a deleted curve's source edge cannot be told apart from the face's edges now".into());
+                }
             }
             let mut out = Vec::new();
             for (i, e) in edges.iter().enumerate().filter(|(i, _)| covered(*i)) {

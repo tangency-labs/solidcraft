@@ -1942,7 +1942,16 @@ pub fn resolve_face_indices(
             let mut flat = Vec::new();
             for (k, (e, exact)) in edges.iter().zip(exact_edges(body, plane, &edges)?).enumerate() {
                 let fitted = || mesh.edges.get(*e).map(|pts| fit_world(plane, pts)).unwrap_or_default();
-                for g in exact.unwrap_or_else(fitted) {
+                // With the ends on the edge's vertices as the link's own pieces have them
+                // ([`projected_edges_owned`]), so a piece is the link's geometry to the digit.
+                let edge_geom = match exact {
+                    Some(mut g) => {
+                        at_vertices(body, plane, *e, &mut g);
+                        g
+                    }
+                    None => fitted(),
+                };
+                for g in edge_geom {
                     owner.push(k);
                     flat.push(g);
                 }
