@@ -1016,6 +1016,78 @@ fn tube_faces_keep_their_names_when_the_frame_is_resized() {
     assert_eq!(after, before);
 }
 
+/// The issue's rectangle, `W` × `H`, as the frame sketch `Frame`, with a Frame Member of 40 × 40 × 3 tube along it,
+/// mitred, its ends fitted.
+fn resizable_frame(s: &mut Session) {
+    run(s, "parameters.add", json!({"name": "W", "expression": "977.9 mm"}));
+    run(s, "parameters.add", json!({"name": "H", "expression": "469.9 mm"}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], ["W", 0], ["W", "H"], [0, "H"]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "frame.member", json!({"sketch": "Frame", "profile": tube(), "corner": "mitre", "fit_ends": true}));
+}
+
+/// Each feature's error, by name (none: it builds).
+fn errors(s: &Session) -> Vec<(String, String)> {
+    s.doc.features.iter().filter_map(|f| s.model.result(f.id).and_then(|r| r.error.clone()).map(|e| (f.name.clone(), e))).collect()
+}
+
+/// #23812: an extrude that stops at a tube face still stops there when the frame is resized and the tube moves. A
+/// panel runs from the left tube's outer side to the right tube's inner side; the frame grows from 977.9 × 469.9
+/// to 1000 × 490, so the right tube moves 22.1 out, off the point the face was picked at.
+#[test]
+fn an_extrude_to_a_tube_face_follows_the_tube_when_the_frame_is_resized() {
+    let mut s = Session::default();
+    resizable_frame(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-20, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Panel"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, -10], "p1": [300, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Panel", "to": [957.9, 200, 0], "operation": "join", "name": "Panel"}));
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    let v = total_volume(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "1000 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "490 mm"}));
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    // The panel, 200 × 20 in section, now runs 22.1 further, to the right tube's inner side at x = 980.
+    let grown = total_volume(&mut s) - v;
+    let tubes = tube_area() * 2.0 * (22.1 + 20.1);
+    assert!(rel(grown, tubes + 200.0 * 20.0 * 22.1) < 1e-3, "{grown} vs {}", tubes + 200.0 * 20.0 * 22.1);
+}
+
+/// #23812, the issue's shape: a sketch on a tube's outer side, extruded (Join) to the same tube's inner side. The
+/// top tube moves 20.1 when the frame is resized; the sketch stays on its face and the extrude stops at its face.
+#[test]
+fn a_sketch_and_extrude_on_a_moving_tube_keep_their_faces_when_the_frame_is_resized() {
+    let mut s = Session::default();
+    resizable_frame(&mut s);
+    // The top tube's outer side, y = H + 20.
+    run(&mut s, "sketch.create", json!({"plane": {"face": [400, 489.9, 0]}, "name": "OnTop"}));
+    // A pin of radius 5 at x = 400, z = 0 on that side, in the sketch's own coordinates.
+    let plane = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().plane;
+    let at = solidcore_record::Vec3::new(400.0, 489.9, 0.0) - plane.origin;
+    run(&mut s, "sketch.circle.center", json!({"center": [at.dot(plane.x), at.dot(plane.y)], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let frame = total_volume(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "OnTop", "to": [400, 449.9, 0], "operation": "join", "name": "Pin"}));
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    // The pin fills the tube's bore across it, 34 between its walls.
+    let pin = PI * 25.0 * 34.0;
+    let v = total_volume(&mut s);
+    assert!(rel(v - frame, pin) < 1e-3, "{} vs {pin}", v - frame);
+    let top = |s: &mut Session| bodies(s).into_iter().find(|b| b.3[1] > 480.0 && b.2[0] < 380.0 && b.3[0] > 420.0).map(|b| (b.2[1], b.3[1]));
+    let before = top(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "1000 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "490 mm"}));
+    assert_eq!(errors(&s), Vec::<(String, String)>::new());
+    // The top tube, with the pin across it, moved 20.1 along y; only the tubes grew.
+    let after = top(&mut s);
+    let (Some(b), Some(a)) = (before, after) else { panic!("{before:?} {after:?}") };
+    assert!((a.0 - b.0 - 20.1).abs() < 1e-6 && (a.1 - b.1 - 20.1).abs() < 1e-6, "{before:?} {after:?}");
+    let grown = total_volume(&mut s) - v;
+    let tubes = tube_area() * 2.0 * (22.1 + 20.1);
+    assert!(rel(grown, tubes) < 1e-3, "{grown} vs {tubes}");
+}
+
 /// A frame member given whole to `timeline.add` without `section_face_order` (a replay of a design an older
 /// build made, as in #23812) keeps the kernel's face numbering, which the face names stored with it mean: a sketch
 /// on one of its tubes still finds its face, and the tubes' faces keep their names.
@@ -3451,13 +3523,21 @@ fn a_non_auto_frame_is_unchanged() {
 fn assert_stage_one_mitre_rectangle(s: &mut Session) {
     let (got, faces) = built(s);
     // A frame member made now names each tube side by the section segment it was swept from (#23812): the tube's
-    // 16 sides, then its caps, 16 and 17, which the mitres cut away.
-    let mut now: Vec<String> = ["corner_end", "corner_start"].iter().map(|n| format!("F2:{n}")).collect();
-    now.extend((0..16).map(|k| format!("F2:face:{k}")));
+    // 16 sides, then its caps, 16 and 17, which the mitres cut away. Each tube's names are its own, after its line.
+    let mut now: Vec<String> = ["corner_end", "corner_start"].iter().map(|n| n.to_string()).collect();
+    now.extend((0..16).map(|k| format!("face:{k}")));
     now.sort();
-    for name in faces.keys() {
-        assert_eq!(faces[name], now, "{name}");
+    let mut lines = Vec::new();
+    for (name, names) in &faces {
+        let line = names.first().and_then(|n| n.strip_prefix("F2:")).and_then(|n| n.split_once(':')).map(|(l, _)| l.to_string()).unwrap();
+        let mut own: Vec<String> = names.iter().map(|n| n.strip_prefix(&format!("F2:{line}:")).unwrap_or(n).to_string()).collect();
+        own.sort();
+        assert_eq!(own, now, "{name}: {names:?}");
+        lines.push(line);
     }
+    lines.sort();
+    lines.dedup();
+    assert_eq!(lines.len(), 4, "{lines:?}");
     // Recorded before #23812, the names of a design saved then: the kernel's face order.
     let (got_older, faces) = built(&mut as_older_design(s));
     assert_eq!(got_older, got);

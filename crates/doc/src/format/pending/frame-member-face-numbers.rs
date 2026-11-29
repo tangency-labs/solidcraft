@@ -1,9 +1,11 @@
 //! A Frame Member made by this build saves `section_face_order: true` (#23812), and names each
-//! tube face `face:<k>` by what the face was built from: the side swept from section segment `k`
-//! (outer loop, then holes), then the start cap and the end cap. Builds before numbered the faces
-//! in the kernel's face order, which can change with a tube's length: resizing the frame sketch
-//! moved the names to other faces, and a feature that picked a tube face (an extrude stopping at
-//! it, a sketch on it) lost it or found another one. No step is needed: a frame member saved
+//! tube face by what the face was built from, after the tube's own line: `<line>:face:<k>` for
+//! the side swept from section segment `k` (outer loop, then holes), then the start cap and the
+//! end cap, and `<line>:corner_start` and the like for its cut ends. Builds before numbered the
+//! faces `face:<k>` in the kernel's face order, which can change with a tube's length, and gave
+//! every tube of a feature the same names: resizing the frame sketch moved the names to other
+//! faces or moved a tube off the point a reference was picked at, and a feature that picked a
+//! tube face (an extrude stopping at it, a sketch on it) lost it. No step is needed: a frame member saved
 //! without the field (every older design, and a feature given with face names an older build
 //! stored) keeps the kernel's order, which its stored names mean, so it builds as before. The
 //! last release opens a design that has the field with a warning about the newer format, ignores

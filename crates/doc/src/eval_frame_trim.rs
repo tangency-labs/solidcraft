@@ -152,8 +152,10 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, boo
     let numbers = if kernel_order { None } else { crate::lineage::section_numbers(&body, segments) };
     let number = |k: usize| numbers.as_ref().and_then(|n| n.get(k).copied()).unwrap_or(k);
     let caps = caps.map(|cap| cap.map(number));
+    // A marked member's faces are named after its line too, as Frame Member names them.
+    let role = |r: String| if kernel_order { r } else { format!("{}:{r}", m.id) };
     let mut body = match &numbers {
-        Some(n) => crate::lineage::numbered_rebuilt_as(body, feature, n),
+        Some(n) => crate::lineage::numbered_rebuilt_as(body, feature, &n.iter().map(|k| role(format!("face:{k}"))).collect::<Vec<_>>()),
         None => crate::lineage::numbered_rebuilt(body, feature),
     };
     for ((end, cut), cap) in ends.iter().zip([s_cut, e_cut]).zip(caps) {
@@ -166,7 +168,7 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, boo
             let roles = crate::lineage::ProfileRoles {
                 sketch: None,
                 region: None,
-                caps: [None, Some(format!("face:{cap}"))],
+                caps: [None, Some(role(format!("face:{cap}")))],
                 cap_synonyms: [None, None],
                 thin: None,
             };

@@ -727,9 +727,9 @@ pub(crate) fn numbered_rebuilt(body: Body, feature: u64) -> Traced {
     Traced { lineage: Some(Lineage::of(&body, Operand::Rebuilt { roles, feature })), body, recipe: None }
 }
 
-/// [`numbered_rebuilt`] with face `k` named `face:<numbers[k]>` ([`section_numbers`]).
-pub(crate) fn numbered_rebuilt_as(body: Body, feature: u64, numbers: &[usize]) -> Traced {
-    let roles = numbers.iter().map(|k| vec![format!("face:{k}")]).collect();
+/// [`numbered_rebuilt`] with face `k` named `roles[k]` (a Frame Member's own names for its faces).
+pub(crate) fn numbered_rebuilt_as(body: Body, feature: u64, roles: &[String]) -> Traced {
+    let roles = roles.iter().map(|r| vec![r.clone()]).collect();
     Traced { lineage: Some(Lineage::of(&body, Operand::Rebuilt { roles, feature })), body, recipe: None }
 }
 

@@ -4994,11 +4994,12 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
-    /// A Frame Member's tube faces are named `face:<k>` by the section segment or cap each was
-    /// built from (#23812), instead of in the kernel's face order, which can change with a tube's
-    /// length and so moved the names to other faces when the frame was resized. Set on a Frame
-    /// Member when it is made; one without it (saved before then, or given as a feature with face
-    /// names stored by an older build) keeps the kernel's order, which its stored names mean.
+    /// A Frame Member's tube faces are named by the section segment or cap each was built from
+    /// (`<line>:face:<k>`, #23812), each tube's after its own line, instead of `face:<k>` in the
+    /// kernel's face order. That order can change with a tube's length, and every tube had the
+    /// same names, so a reference found its tube only by its stored point: resizing the frame lost
+    /// it. Set on a Frame Member when it is made; one without it (saved before then, or given as a
+    /// feature with face names stored by an older build) keeps the names older builds gave.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_face_order: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds

@@ -346,6 +346,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
                     st.frame_members.push(trimming::record(f.id, line, &name, [None, None], &t.body));
                 }
                 k += 1;
+                let t = own_names(f, &id, t);
                 recorded.push(MemberEnds { body: name.clone(), member: id, ends });
                 st.bodies.push(ModelBody::traced_new(name, t, f.id));
             }
@@ -370,7 +371,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
                 st.frame_members.push(trimming::record(f.id, line, name, [None, None], &t.body));
             }
             recorded.push(MemberEnds { body: name.clone(), member: member.to_string(), ends: pieces.next().unwrap_or([EndCut::Square; 2]) });
-            st.bodies.push(ModelBody::traced_new(name.clone(), t, f.id));
+            st.bodies.push(ModelBody::traced_new(name.clone(), own_names(f, member, t), f.id));
         }
         // A later piece of a tube split where another overlaps it, `L>X` (X: the other's line or pair id, a piece's
         // line's, or an earlier tube's id, [`earlier::earlier_tools`]): its pinned name, else `<its name> · <the
@@ -392,12 +393,22 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
             let joined = format!("{name} · {}", x_name.map_or("", String::as_str));
             let piece = (1..=MAX_MEMBERS + 1).map(|k| if k == 1 { joined.clone() } else { format!("{joined} ({k})") }).find(free);
             let body = pinned.or(piece).unwrap_or(joined);
+            let t = own_names(f, &id, t);
             recorded.push(MemberEnds { body: body.clone(), member: id, ends: pieces.next().unwrap_or([EndCut::Square; 2]) });
             st.bodies.push(ModelBody::traced_new(body, t, f.id));
         }
     }
     record_ends(st, f.id, recorded);
     Ok(())
+}
+
+/// Member `id`'s body `t` with its faces' names its own (#23812): under a Frame Member marked `section_face_order`,
+/// every role the feature gave a face (`face:<k>`, `corner_start`, `corner_end:<member>:face:<k>`, …) is prefixed with
+/// the member's line or piece id (`F2:l3:face:13`). The members of one feature are built alike, so without it each
+/// tube's faces have the same names as the others', and a reference to one finds its tube only by its stored point,
+/// which a resize moves off it. A member without the mark keeps the names older builds gave.
+fn own_names(f: &Feature, id: &str, t: Traced) -> Traced {
+    if f.section_face_order { t.with_part_prefix(Some(id)) } else { t }
 }
 
 /// Adds `recorded` to Frame Member `feature`'s members' ends ([`ModelState::member_ends`]): a group's build adds its own
