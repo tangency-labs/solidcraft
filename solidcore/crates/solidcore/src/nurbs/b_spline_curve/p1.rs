@@ -65,6 +65,10 @@
 //! | [`KnotType`], [`BSplineCurveForm`], [`NurbCircleParam`], [`ProjectionType`] | `SmKnotType`, `SmBSplineCurveForm`, `SmNurbCircleParam`, `SmProjectionType` |
 //!
 //! Deviations:
+//! - **Knot fix-up.** Every fix-up of a curve's knots (`from_nurb`, `from_data`,
+//!   `from_gw_nurb`, `copy`, `fixup_knot_vector`) also drops the control points of a span
+//!   the fix-up emptied ([`fixup_curve_knots`]): upstream keeps them, and its knot vector
+//!   then repeats a knot more than degree + 1 times (solidcore#3387).
 //! - [`BSplineCurve::create_circle_segment_min_arcs`] (not upstream, WR-711) is
 //!   `CreateCircleSegment` with a floor on the quadratic form's arc count.
 //! - **Curve base.** `SmBSplineCurve` derives from `SmCurve` (units `curve.curve_*`).
@@ -145,7 +149,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, NOW, NOZ};
 use crate::nurbs::nurbs_crv::{
     allocate_nurb_curve, copy_nurb_curve, crv_derivs, crv_derivs_into, crv_eval, crv_remove_knots,
-    extract_frame, fixup_knot_vector, get_knots, to_euclid, MAX_DERIV,
+    drop_empty_basis, extract_frame, fixup_curve_knots, get_knots, to_euclid, MAX_DERIV,
 };
 
 const OP_DATA: &str = "nurbs::b_spline_curve::p1::BSplineCurve::from_data";
@@ -662,7 +666,7 @@ impl BSplineCurve {
     pub fn from_nurb(mut nurb: Curve, dim: u64, borrowed: bool) -> Self {
         // when m_pNurb is locally owned - tune it
         if !borrowed {
-            fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
+            fixup_curve_knots(&mut nurb, EFF_ZERO);
         }
         Self {
             nurb: Some(nurb),
@@ -698,7 +702,7 @@ impl BSplineCurve {
         new_cur.cpts_mut().copy_from_slice(src_pw);
 
         // Edit knot values: close knots become same and near knots are separated.
-        fixup_knot_vector(new_cur.knots_mut(), EFF_ZERO);
+        fixup_curve_knots(&mut new_cur, EFF_ZERO);
         Ok(Self {
             nurb: Some(new_cur),
             ..Self::new(dim)
@@ -710,7 +714,7 @@ impl BSplineCurve {
     #[must_use]
     pub fn from_gw_nurb(dim: u64, gw_nurb: &Curve) -> Self {
         let mut nurb = copy_nurb_curve(gw_nurb);
-        fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
+        fixup_curve_knots(&mut nurb, EFF_ZERO);
         Self {
             nurb: Some(nurb),
             ..Self::new(dim)
@@ -757,8 +761,9 @@ impl BSplineCurve {
             if collect_source {
                 unchanged =
                     crate::nurbs::nurbs_crv::fixup_knot_vector_observed(nurb.knots_mut(), EFF_ZERO);
+                unchanged &= !drop_empty_basis(&mut nurb);
             } else {
-                fixup_knot_vector(nurb.knots_mut(), EFF_ZERO);
+                fixup_curve_knots(&mut nurb, EFF_ZERO);
             }
             nurb
         });
@@ -1598,14 +1603,15 @@ impl BSplineCurve {
     }
 
     /// Fixes up the knots with tolerance `tol` (`FixupKnotVector`; upstream default
-    /// `SM_EFF_ZERO`): close knots become equal, near knots are spread apart.
+    /// `SM_EFF_ZERO`): close knots become equal, near knots are spread apart, and the
+    /// control points of a span that emptied are dropped ([`fixup_curve_knots`]).
     ///
     /// # Errors
     ///
     /// `SM_ERR` without a NURB.
     pub fn fixup_knot_vector(&mut self, tol: f64) -> Result<()> {
         let cur = self.get_or_create_gw_nurb()?;
-        fixup_knot_vector(cur.knots_mut(), tol);
+        fixup_curve_knots(cur, tol);
         Ok(())
     }
 

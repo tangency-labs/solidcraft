@@ -34,6 +34,7 @@
 //! | [`MAX_DEGREE`], [`MAX_DERIV`]      | `GW_MAX_DEGREE`, `GW_MAX_DERIV`             |
 //! | [`crv_hull_points`]                | none (not upstream)                         |
 //! | [`crv_point_by_insertion`]         | none (not upstream)                         |
+//! | [`fixup_curve_knots`], [`drop_empty_basis`] | none (not upstream)               |
 //!
 //! Deviations:
 //! - [`crv_split`] and [`crv_trim`] insert knots with [`CPoint::affine2`]: a coordinate
@@ -47,6 +48,9 @@
 //!   create_iso_parametric_curve`).
 //! - [`crv_hull_points`] and its helpers are not upstream: the control points whose
 //!   convex hull holds the curve over an interval.
+//! - [`fixup_curve_knots`] and [`drop_empty_basis`] are not upstream: [`fixup_knot_vector`]
+//!   on a curve, with the control points of the spans it empties dropped, so no knot repeats more than
+//!   `degree + 1` times (upstream keeps them; a record refuses such a knot vector).
 //! - Out-params become return values. Routines that fill caller-allocated curves
 //!   (`sm_CreateBezSegments`, `sm_CrvSplit`, `sm_CrvTrim` with `pExisting*`) allocate
 //!   their outputs with exactly the sizes upstream checks for, so the size-mismatch
@@ -336,6 +340,51 @@ pub fn copy_nurb_curve(from: &Curve) -> Curve {
 /// `tol2d = SM_EFF_ZERO_PARAM`).
 pub fn fixup_knot_vector(knots: &mut [f64], tol2d: f64) {
     fixup_knot_vector_impl(knots, tol2d, false);
+}
+
+/// [`fixup_knot_vector`] on a curve's knots, then [`drop_empty_basis`] (not upstream), so
+/// that no knot repeats more than `degree + 1` times.
+pub fn fixup_curve_knots(c: &mut Curve, tol2d: f64) {
+    fixup_knot_vector(c.knots_mut(), tol2d);
+    drop_empty_basis(c);
+}
+
+/// Drops the control points whose basis function has no support, and says whether it
+/// dropped any (not upstream). Knots [`fixup_knot_vector`] makes one can empty a span: a
+/// last span shorter than the scaled zero (a trim cut a hair past a knot) leaves
+/// `u_j = u_(j+p+1)` for each control point `P_j` that bore only on it, and `N_(j,p)` is
+/// zero wherever `u_j = u_(j+p+1)` (local support, *The NURBS Book* P2.1). Each such
+/// `P_j` goes with `u_j`, one knot of the run: the windows of `p + 2` knots the other
+/// basis functions are built on are the same sequences as before, so the curve is the
+/// same at every parameter of its domain off the run's knot (and its one-sided value
+/// there), and no knot repeats more than `degree + 1` times. A curve of no domain
+/// (`u_p = u_(n+1)`), or with knots that do not fit its points, keeps them all; one with
+/// a domain keeps the `p + 1` points of a span at least, so [`Curve::new`] (which refuses
+/// only empty arrays) takes what is kept.
+pub fn drop_empty_basis(c: &mut Curve) -> bool {
+    let p = c.degree();
+    let (u, pw) = (c.knots(), c.cpts());
+    let empty = |j: usize| matches!((u.get(j), u.get(j + p + 1)), (Some(a), Some(b)) if a == b);
+    let fits = u.len() == pw.len() + p + 1;
+    let domain = matches!((u.get(p), u.get(pw.len())), (Some(a), Some(b)) if a < b);
+    if !(fits && domain && (0..pw.len()).any(empty)) {
+        return false;
+    }
+    let kept: Vec<CPoint> = (0..pw.len())
+        .filter(|&j| !empty(j))
+        .filter_map(|j| pw.get(j).copied())
+        .collect();
+    let knots: Vec<f64> = (0..u.len())
+        .filter(|&j| j >= pw.len() || !empty(j))
+        .filter_map(|j| u.get(j).copied())
+        .collect();
+    match Curve::new(kept, p, knots) {
+        Ok(made) => {
+            *c = made;
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// The same fix-up, returning whether its actual writes preserved the copy.
@@ -2815,6 +2864,50 @@ mod tests {
         assert!(k[4] - k[3] > 1e-6);
         assert_eq!(k[0], 0.0);
         assert_eq!(k[6], 1.0);
+    }
+
+    /// A trim whose last span is shorter than the scaled zero of its end knots (a hole's
+    /// trim on a plane of NIST `nist_ftc_09_asme1_rd.stp` #5384, solidcore#3387): the
+    /// knot fix-up makes the span's end knots one with the knot 2 before it, which then
+    /// repeats five times at degree 2. The two control points that bore only on the span
+    /// go with two of those knots, so 2 repeats degree + 1 times, and the curve is the
+    /// fixed-up one, bit for bit, on every span the fixed-up one has.
+    #[test]
+    fn a_span_the_fixup_empties_loses_its_control_points() {
+        let e = 1.282_418_615_744_518_3e-12;
+        let d = 2.000_000_000_001_278_5;
+        let pw: Vec<CPoint> = [
+            [71.959_728_485_207_44, 5.653_398_447_428_232, 0.999_999_999_999_248_8],
+            [49.891_024_484_297_68, 3.005_368_878_934_202, 0.707_106_781_186_923_2],
+            [69.153_398_447_429_95, 5.653_398_447_435_025, 1.0],
+            [47.906_649_484_272_99, 4.989_743_878_930_806, 0.707_106_781_186_547_6],
+            [69.153_398_447_429_95, 8.459_728_485_269_135, 1.0],
+            [69.153_398_447_405_32, 8.459_728_485_267_236, 0.999_999_999_999_625_5],
+            [69.153_398_447_380_7, 8.459_728_485_265_337, 0.999_999_999_999_251],
+        ]
+        .iter()
+        .map(|&[x, y, w]| CPoint::new(x, y, NOZ, w))
+        .collect();
+        let source = Curve::new(pw.clone(), 2, vec![e, e, e, 1.0, 1.0, 2.0, 2.0, d, d, d]).unwrap();
+        let mut knots_only = source.knots().to_vec();
+        fixup_knot_vector(&mut knots_only, EFF_ZERO);
+        assert_eq!(knots_only, [e, e, e, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 2.0]);
+        let mut c = source.clone();
+        fixup_curve_knots(&mut c, EFF_ZERO);
+        assert_eq!(c.knots(), [e, e, e, 1.0, 1.0, 2.0, 2.0, 2.0]);
+        assert_eq!(c.cpts(), &pw[..5]);
+        let fixed_up = Curve::new(pw, 2, knots_only).unwrap();
+        for t in [e, 0.25, 0.5, 1.0, 1.5, 1.999] {
+            assert_eq!(
+                crv_eval(&c, t, Side::Left).unwrap(),
+                crv_eval(&fixed_up, t, Side::Left).unwrap(),
+                "t = {t}"
+            );
+        }
+        // nothing to drop: a curve whose knots repeat at most degree + 1 times stays
+        let mut kept = c.clone();
+        assert!(!drop_empty_basis(&mut kept));
+        assert_eq!(kept.knots(), c.knots());
     }
 
     /// Regression (UB-33, smlib#79 2391302, solidcore#2273): `der == MAX_DERIV` is
