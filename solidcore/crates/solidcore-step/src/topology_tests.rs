@@ -3784,6 +3784,43 @@ fn a_smooth_pcurve_whose_crest_runs_past_the_height_a_form_ends_at_keeps_its_joi
 }
 
 #[test]
+fn a_joints_points_that_one_move_cannot_put_on_the_height_range_are_moved_alone() {
+    // A cylinder face over heights 1 to 2 at a tolerance of 0.5 (a reach of 0.5 along the height).
+    // Each pcurve has a joint group past one end whose points span more of the height than the
+    // range does: moved together by the farthest point's move, the point at its other side would
+    // leave the range at the opposite end. The point past the end is moved alone instead, and
+    // every control point, so the whole pcurve, stays on the range (the joint may turn).
+    let (tol, lo, hi) = (0.5, 1.0, 2.0);
+    let label = BSurface::Cylinder { frame: Frame { origin: [1.0, 2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 };
+    let domain = [[0.2, 1.0], [lo, hi]];
+    let (f, _) = crate::kernel::form::surface_within(&label, domain, tol).unwrap();
+    let ranges = solidcore_ops::label::surface_natural(&f);
+    assert!(matches!(ranges.get(1), Some(Natural::Range(a, b)) if *a == lo && *b == hi), "{ranges:?}");
+    let u = crate::kernel::form::param(0.5);
+    let pcurve = |knots: &[f64], v: &[f64]| Curve2::Spline { knots: knots.to_vec(), points: v.iter().map(|v| [u, *v]).collect() };
+    let cubic = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+    let quadratic = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0];
+    for (what, knots, v, at, end) in [
+        // the joint (2, 3, 4), point 4 past the top: together, point 2 would go to 0.75
+        ("a cubic past the top", &cubic[..], vec![1.0, 1.0, 1.125, 1.75, 2.375, 1.8, 1.5], 4, hi),
+        // its mirror past the bottom: together, point 2 would go to 2.25
+        ("a cubic past the bottom", &cubic[..], vec![2.0, 2.0, 1.875, 1.25, 0.625, 1.2, 1.5], 4, lo),
+        // two quadratic joints merged into the group 1 to 5, point 4 past the bottom: together,
+        // point 1 would go to 2.2
+        ("two quadratic pieces past the bottom", &quadratic[..], vec![1.5, 1.9, 1.6, 1.1, 0.7, 1.0, 1.4], 4, lo),
+    ] {
+        let mut pcs = vec![vec![pcurve(knots, &v)]];
+        let moved = onto_form(&f, &label, domain, tol, &mut pcs);
+        let Curve2::Spline { points, .. } = &pcs[0][0] else { panic!() };
+        assert!(points.iter().all(|p| lo <= p[1] && p[1] <= hi), "{what}: {points:?} leaves [{lo}, {hi}]");
+        assert_eq!(moved, 1, "{what}: only the point past the end");
+        let mut want = v.clone();
+        want[at] = end;
+        assert_eq!(points.iter().map(|p| p[1]).collect::<Vec<_>>(), want, "{what}");
+    }
+}
+
+#[test]
 fn a_pcurves_points_beside_a_joint_move_together() {
     let groups = |knots: &[f64], count: usize| crate::assembly::joint_groups(knots, count);
     // Three cubic pieces: each joint with the points either side of it.

@@ -2950,13 +2950,18 @@ fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
 /// the move the farthest of them needs: a B-spline turns only at a knot of its degree's
 /// multiplicity, at the joint point, where the points either side of it are in line, and moving
 /// some of the three and not the others would put a corner in a smooth pcurve (a kink SMLib's
-/// check refuses), while the three moved alike stay in line. A B-spline is a convex combination of
-/// its control points, so each pcurve then lies on the form, and the face's domain, which ends at
-/// the form's, holds it (SMLib's check refuses a pcurve past its face's domain); the pcurve moves
-/// by no more than its points did, a gap the edges' tolerances are measured to cover
-/// (`raise_edges`). A point further out, or one whose joint's move would take a point beside it
-/// past its share of the reach, is left as it is, for the record check to refuse. The number of
-/// control point coordinates moved.
+/// check refuses), while the three moved alike stay in line. A group moves so only where that one
+/// move lands every point of it on the range, within each one's share of the reach. One shift puts
+/// all of a group on the range only when the group spans no more of the height than the range
+/// does, and then the farthest point's own move is such a shift. Otherwise no shift does: the
+/// points past the end are moved on their own, as a point of no joint is, so the pcurve still lies
+/// on the form but may turn at that joint (a group as tall as the face is, within one reach: a face
+/// about as tall as its tolerance). A B-spline is a convex combination of its control points, so
+/// each pcurve whose points are all moved onto the range then lies on the form, and the face's
+/// domain, which ends at the form's, holds it (SMLib's check refuses a pcurve past its face's
+/// domain); the pcurve moves by no more than its points did, a gap the edges' tolerances are
+/// measured to cover (`raise_edges`). A point further out than its share of the reach is left as
+/// it is, for the record check to refuse. The number of control point coordinates moved.
 pub(crate) fn onto_form(form: &BSurface, label: &BSurface, domain: [[f64; 2]; 2], tolerance: f64, pcs: &mut [Vec<Curve2>]) -> usize {
     let reach = form_reach(label, domain[1], tolerance);
     let ranges = solidcore_ops::label::surface_natural(form);
@@ -2996,15 +3001,34 @@ pub(crate) fn onto_form(form: &BSurface, label: &BSurface, domain: [[f64; 2]; 2]
                 let Some(&(far, end, by)) = needs.iter().max_by(|x, y| x.2.abs().total_cmp(&y.2.abs())) else { continue };
                 let share = by.abs() / *reach;
                 let fits = |i: usize| spent.get(i).is_some_and(|s| s + share <= 1.0);
-                if needs.iter().any(|n| n.2.signum() != by.signum()) || !group.iter().all(|&i| fits(i)) {
+                // (where the point lands, the farthest one exactly on its end)
+                let lands = |i: usize| {
+                    points.get(i).copied().flatten().and_then(|p| p.get(d).copied()).is_some_and(|x| {
+                        let y = if i == far { end } else { x + by };
+                        *a <= y && y <= *b
+                    })
+                };
+                let together = needs.iter().all(|n| n.2.signum() == by.signum()) && group.iter().all(|&i| fits(i) && lands(i));
+                if together {
+                    for &i in group {
+                        let (Some(Some(p)), Some(s)) = (points.get_mut(i), spent.get_mut(i)) else { continue };
+                        let Some(x) = p.get_mut(d) else { continue };
+                        *x = if i == far { end } else { *x + by };
+                        *s += share;
+                        moved += 1;
+                    }
                     continue;
                 }
-                for &i in group {
+                // No one move lands the whole group on the range: each point past an end alone.
+                for &(i, end, by) in &needs {
+                    let share = by.abs() / *reach;
                     let (Some(Some(p)), Some(s)) = (points.get_mut(i), spent.get_mut(i)) else { continue };
                     let Some(x) = p.get_mut(d) else { continue };
-                    *x = if i == far { end } else { *x + by };
-                    *s += share;
-                    moved += 1;
+                    if *s + share <= 1.0 {
+                        *x = end;
+                        *s += share;
+                        moved += 1;
+                    }
                 }
             }
         }
@@ -3033,41 +3057,34 @@ pub(crate) fn onto_form(form: &BSurface, label: &BSurface, domain: [[f64; 2]; 2]
 /// at each interior knot of the degree's multiplicity (where the curve is a chain of Bézier pieces
 /// and may turn), the joint point and the points either side of it, merged where two such
 /// groups share a point (a quadratic's or a polyline's); every other point alone. Every point is
-/// in one group; all alone where the knots do not fit the count.
+/// in one group, the groups in the order of their points; all alone where the knots do not fit
+/// the count. Joints come in the knots' order and two groups share a point only when they are
+/// consecutive, so each group is a run of consecutive points, found in one pass.
 pub(crate) fn joint_groups(knots: &[f64], count: usize) -> Vec<Vec<usize>> {
-    let mut group: Vec<usize> = (0..count).collect();
+    // each joint's run `[first, last]` of points, a run that reaches the one before joined to it
+    let mut runs: Vec<[usize; 2]> = Vec::new();
     if let Some(degree) = knots.len().checked_sub(count + 1).filter(|d| *d > 0) {
         let mut i = degree + 1;
         while let Some(&k) = knots.get(i).filter(|_| i < count) {
             let m = knots.iter().skip(i).take_while(|&&x| x == k).count();
-            if m == degree && i >= 2 && i < count {
+            if m == degree && i >= 2 {
                 // The joint is point i - 1, between points i - 2 and i: one group.
-                let ids: Vec<usize> = [i - 2, i - 1, i].iter().filter_map(|&j| group.get(j).copied()).collect();
-                let into = ids.iter().copied().min().unwrap_or(i - 1);
-                for g in &mut group {
-                    if ids.contains(g) {
-                        *g = into;
-                    }
+                match runs.last_mut() {
+                    Some(last) if last[1] >= i - 2 => last[1] = i,
+                    _ => runs.push([i - 2, i]),
                 }
             }
             i += m.max(1);
         }
     }
     let mut out: Vec<Vec<usize>> = Vec::new();
-    let mut seen: Vec<usize> = Vec::new();
-    for (i, g) in group.iter().enumerate() {
-        match seen.iter().position(|s| s == g) {
-            Some(at) => {
-                if let Some(o) = out.get_mut(at) {
-                    o.push(i);
-                }
-            }
-            None => {
-                seen.push(*g);
-                out.push(vec![i]);
-            }
-        }
+    let mut next = 0;
+    for [first, last] in runs {
+        out.extend((next..first).map(|j| vec![j]));
+        out.push((first..=last).collect());
+        next = last + 1;
     }
+    out.extend((next..count).map(|j| vec![j]));
     out
 }
 
