@@ -427,3 +427,129 @@ fn edit_sketch_keeps_the_unit_a_length_was_written_in() {
     let long = s.doc.all_param_exprs().into_iter().find(|(n, ..)| n == "long").map(|(_, e, _)| e);
     assert_eq!(long.as_deref(), Some("5 in"));
 }
+
+fn body_box(s: &Session, name: &str) -> (Vec3, Vec3) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let m = solidcraft_kernel::measure(&s.model.state().body(name).unwrap_or_else(|| panic!("no body {name}")).body).unwrap();
+    (m.bbox.min, m.bbox.max)
+}
+
+fn body_names(s: &Session) -> Vec<String> {
+    s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+}
+
+#[test]
+fn a_formula_places_the_cut_and_a_cut_off_the_body_is_refused() {
+    let mut s = block();
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "40 mm"}));
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+x", "at": "width / 2", "distance": "10 mm + 5 mm"}));
+    assert!((size(&s).1.x - 55.0).abs() < 1e-6);
+    let kept = s.doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::Stretch { stretches, .. } => {
+            stretches.first().map(|o| (o.at.as_str().to_string(), o.distance.as_str().to_string()))
+        }
+        _ => None,
+    });
+    assert_eq!(kept, Some(("width / 2".to_string(), "10 mm + 5 mm".to_string())));
+    // The cut follows the parameter: 30 is clear inside the block too.
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "60 mm"}));
+    assert!((size(&s).1.x - 55.0).abs() < 1e-6);
+    // A cut behind the side that stays, or past the far side, misses: refused, nothing changes.
+    let before = s.doc.to_json();
+    for at in [-5.0, 45.0, 0.0] {
+        let err = s.execute("solid.stretch", &json!({"body": "Block", "direction": "+y", "at": at, "distance": 5})).unwrap_err().to_string();
+        assert!(err.contains("does not cross the body"), "{at}: {err}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn the_most_a_shrink_can_take_as_shown_is_a_shrink_that_builds() {
+    // The block with a 10 mm boss on top over x 0…10. Shrinking toward -x from x = 20 (20 from
+    // the right side, which stays) by 15 would take out the boss's side at x = 10.
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 20], "length": 10, "width": 30, "height": 10, "body_name": "Boss"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Boss"], "operation": "join"}));
+    let err = s.execute("solid.stretch", &json!({"body": "Block", "direction": "-x", "at": 20, "distance": -15})).unwrap_err().to_string();
+    let most: f64 = err
+        .split("The most it can shrink here is ")
+        .nth(1)
+        .and_then(|rest| rest.split(" mm").next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!(most <= 10.0 && most > 9.99, "{most}");
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "-x", "at": 20, "distance": -most}));
+    let (min, max, _) = size(&s);
+    assert!((max.x - 40.0).abs() < 1e-6 && (min.x - most).abs() < 1e-6, "{min:?} {max:?}");
+}
+
+#[test]
+fn a_mirrored_and_a_patterned_copy_stretch_on_their_own() {
+    let mut s = block();
+    run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": "YZ"}));
+    let mirrored = body_names(&s).into_iter().find(|n| n != "Block").unwrap();
+    run(&mut s, "solid.stretch", json!({"body": mirrored, "direction": "-x", "distance": 10}));
+    let (min, max) = body_box(&s, &mirrored);
+    assert!((min.x + 50.0).abs() < 1e-6 && max.x.abs() < 1e-6, "{min:?} {max:?}");
+    assert!((size(&s).1.x - 40.0).abs() < 1e-9, "the original stays as it was");
+    let before = body_names(&s);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50}));
+    let copy = body_names(&s).into_iter().find(|n| !before.contains(n)).unwrap();
+    run(&mut s, "solid.stretch", json!({"body": copy, "direction": "+z", "distance": 5}));
+    assert!((body_box(&s, &copy).1.z - 25.0).abs() < 1e-6);
+    assert!((size(&s).1.z - 20.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_renamed_body_keeps_its_stretch() {
+    let mut s = block();
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+x", "distance": 15}));
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Slab"}));
+    let (_, max) = body_box(&s, "Slab");
+    assert!((max.x - 55.0).abs() < 1e-6, "{max:?}");
+    let named = s.doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::Stretch { body, .. } => Some(body.0.clone()),
+        _ => None,
+    });
+    assert_eq!(named.as_deref(), Some("Slab"));
+    // Reopened from the saved design, it still builds.
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((body_box(&reopened, "Slab").1.x - 55.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_redefined_step_undoes_to_the_step_as_it_was() {
+    let mut s = block();
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+x", "distance": 15}));
+    let id = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Stretch { .. })).map(|f| f.id).unwrap();
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": id, "command": "solid.stretch", "params": {"body": "Block", "direction": "-y", "at": 10, "distance": 7}}),
+    );
+    let (min, _, _) = size(&s);
+    assert!((min.y + 7.0).abs() < 1e-6, "{min:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let (min, max, _) = size(&s);
+    assert!(min.y.abs() < 1e-9 && (max.x - 55.0).abs() < 1e-6, "{min:?} {max:?}");
+    run(&mut s, "edit.redo", json!({}));
+    assert!((size(&s).0.y + 7.0).abs() < 1e-6);
+}
+
+#[test]
+fn deleting_what_made_the_body_takes_the_stretch_with_it_or_refuses_without_a_crash() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block", "name": "Base"}));
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+x", "distance": 15}));
+    let before = s.doc.to_json();
+    match s.execute("timeline.delete", &json!({"features": ["Base"]})) {
+        // Refused: the design is as it was.
+        Err(_) => assert_eq!(s.doc.to_json(), before),
+        // Done: no body is left, and undo brings both steps back.
+        Ok(_) => {
+            assert!(s.model.state().body("Block").is_none());
+            run(&mut s, "edit.undo", json!({}));
+            assert!((size(&s).1.x - 55.0).abs() < 1e-6);
+        }
+    }
+}

@@ -1143,7 +1143,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         };
         for axis in 0..3 {
             let Some(body) = body.as_deref() else { break };
-            let face = faces.iter().find(|(a, ..)| *a == axis).map(|(.., p)| *p);
+            // The face picked last on this axis: it set the axis's direction, so the cut is measured from it.
+            let face = faces.iter().rev().find(|(a, ..)| *a == axis).map(|(.., p)| *p);
             let Some((sign, distance, at)) = d.kind.stretch_row_mut(axis) else { continue };
             if distance.trim().is_empty() {
                 continue;

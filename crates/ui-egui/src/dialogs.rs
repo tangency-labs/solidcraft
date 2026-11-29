@@ -8608,7 +8608,8 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 }
                 let direction = stretch_direction(axis, sign);
                 let mut one = json!({"direction": direction.key(), "distance": distance});
-                let face = faces.iter().find(|(a, ..)| *a == axis).map(|(.., p)| *p);
+                // The face picked last on this axis: it set the axis's direction, so the cut is measured from it.
+                let face = faces.iter().rev().find(|(a, ..)| *a == axis).map(|(.., p)| *p);
                 if let Some(p) = face {
                     one["from"] = pt3(p);
                 }
