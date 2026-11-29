@@ -292,6 +292,9 @@ impl<'a> OperandNames<'a> {
                 let body = o.before.body(name)?;
                 Some(OperandNames { operand, names: crate::naming::names(body), body: Some(body.clone()), edges: OnceLock::new() })
             }
+            Operand::Historical(body) => {
+                Some(OperandNames { operand, names: crate::naming::names(body), body: Some(body.as_ref().clone()), edges: OnceLock::new() })
+            }
             Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new() })
             }
@@ -339,7 +342,7 @@ impl<'a> OperandNames<'a> {
             })
         };
         match self.operand {
-            Operand::Body(_) | Operand::Stage(_) => given(&self.names),
+            Operand::Body(_) | Operand::Historical(_) | Operand::Stage(_) => given(&self.names),
             Operand::Copy { instance, .. } => given(&self.names).map(|n| {
                 let copied = |names: &[String]| names.iter().map(|a| format!("{a}@F{fid}.{instance}")).collect();
                 Named {
@@ -397,7 +400,7 @@ impl<'a> OperandNames<'a> {
     /// The name of edge `edge`, and whether it is exact.
     fn edge(&self, edge: usize) -> Option<(String, bool)> {
         match self.operand {
-            Operand::Body(_) | Operand::Stage(_) => {
+            Operand::Body(_) | Operand::Historical(_) | Operand::Stage(_) => {
                 let body = self.body.as_ref()?;
                 let names = self.edges.get_or_init(|| crate::naming::edge_names(body));
                 let verified = if body.body.is_mesh() {
@@ -830,6 +833,15 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     if descends(current, name) {
         return Some(Match::Piece);
     }
+    // The blend of an edge whose second side was split since (`F4:blend(A|B#[…])`): the older
+    // form wrote that side's qualifier at the end of the name (`F4:blend:A|B#[…]`), where it made
+    // the face a piece of the blend of the whole sides, so a name saved as that blend still finds
+    // it (#14977). A qualifier on the first side never ended the name, and still finds nothing.
+    if crate::naming::blend_sides(current).is_some_and(|(a, _)| crate::naming::strip_piece(a) == a)
+        && crate::naming::blend_stem(current).as_deref() == Some(name)
+    {
+        return Some(Match::Piece);
+    }
     // The named piece, told apart by the faces around it: they still bound this piece, directly or
     // through a blend that replaced the edge it shared with them (`F4:blend:A|B` rounds the edge
     // between A and B, and is named after it, so it still tells them apart). Or the face it was a
@@ -890,6 +902,32 @@ fn rounds_the_edge(bound: &str, here: &str, face: &str) -> bool {
     crate::naming::blend_sides(bound).is_some_and(|(a, b)| (sides(a) == here && sides(b) == face) || (sides(a) == face && sides(b) == here))
 }
 
+/// A numbered piece that kept the number that told the tied pieces of its stem apart while its
+/// qualifier lost bounds: every bound the qualifier still lists was in the stored one, and every
+/// bound it lost still bounds the piece (the faces around it merely stopped telling the pieces
+/// apart, so the bound left the written name). The number ranks the pieces the way it did when
+/// the design was saved, so the piece of that number is the piece the stored name names — the
+/// caller must not consult the saved point: an edit can move another piece to where this one
+/// was picked (a respaced pattern puts another wall at the old place).
+pub(crate) fn rank_kept(names: &Names, face: usize, saved: &str) -> bool {
+    let Some(current) = names.faces.get(face) else { return false };
+    let saved = crate::persistent_name::written_now(saved);
+    let current = crate::persistent_name::written_now(current);
+    let ((saved, at), (current, here)) = (instance_suffix(&saved), instance_suffix(&current));
+    if here != at {
+        return false;
+    }
+    let Some(tie) = tie_number(saved) else { return false };
+    let (Some((stem, old)), Some((own, new))) = (crate::piece_names::piece_parts(saved), crate::piece_names::piece_parts(current)) else {
+        return false;
+    };
+    stem == own
+        && tie_number(current).as_deref() == Some(tie.as_str())
+        && new.len() < old.len()
+        && new.iter().all(|n| old.contains(n))
+        && names.info.get(face).is_some_and(|i| i.verified && old.iter().all(|n| new.contains(n) || i.bounds.contains(*n)))
+}
+
 /// How many of the bounding faces in a stored piece qualifier (`stem#[a, b, …]`, without a tie
 /// number) still bound face `index`, and how many the qualifier lists: `(matched, total)`.
 /// `None` when `name` is not a neighbour-qualified piece name, or `index` is not a face of the
@@ -923,9 +961,70 @@ pub(crate) fn piece_overlap(names: &Names, index: usize, name: &str) -> Option<(
     Some((matched, around.len()))
 }
 
+/// How a stored non-numbered neighbour qualifier (`stem#[a, b, …]`, with optional pattern copy
+/// `@F…`) compares with the current bounds of a face of the same stem and copy instance (whether
+/// that face is currently qualified, bare stem, or numbered).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QualifierStatus {
+    /// How many faces listed in the stored qualifier still bound the face (directly or through a
+    /// blend that replaced the edge).
+    pub matched: usize,
+    /// Whether `other_face`'s stem was explicitly listed in the stored qualifier.
+    pub lists_other: bool,
+    /// Qualifier entries that no longer bound the face.
+    pub missing: Vec<String>,
+}
+
+/// Compare a stored non-numbered neighbour-qualified piece name (`stem#[a, b, …]`, optionally
+/// followed by pattern copies `@F…`) against face `index` of `names`, regardless of whether face
+/// `index` is currently qualified, bare stem, or numbered. `other_face` is the stored name of the
+/// other face sharing an edge with `name`.
+/// Returns `None` when `name` is not a non-numbered neighbour-qualified piece name, or `index`
+/// does not share its stem and copy instance.
+pub(crate) fn qualifier_status(names: &Names, index: usize, name: &str, other_face: &str) -> Option<QualifierStatus> {
+    let face = names.faces.get(index)?;
+    let info = names.info.get(index)?;
+    let canonical = crate::persistent_name::written_now(name);
+    let today = crate::persistent_name::written_now(face);
+    let ((name_core, at), (current, here)) = (instance_suffix(&canonical), instance_suffix(&today));
+    if at != here || !name_core.ends_with(']') {
+        return None;
+    }
+    let (stem, around) = crate::piece_names::piece_parts(name_core)?;
+    if around.is_empty() || crate::naming::strip_piece(current) != crate::naming::strip_piece(stem) {
+        return None;
+    }
+    let other_canonical = crate::persistent_name::written_now(other_face);
+    let (other_core, _) = instance_suffix(&other_canonical);
+    let other_stem = crate::naming::strip_piece(other_core);
+    let mut matched = 0usize;
+    let mut lists_other = false;
+    let mut missing = Vec::new();
+    for f in &around {
+        let (f_core, _) = instance_suffix(f);
+        if crate::naming::strip_piece(f_core) == other_stem {
+            lists_other = true;
+        }
+        let suffixed = (!at.is_empty()).then(|| format!("{f}{at}"));
+        let target = suffixed.as_deref().unwrap_or(f);
+        let kept = info.bounds.contains(target)
+            || (!at.is_empty() && info.bounds.contains(*f))
+            || info.bounds.iter().any(|bound| {
+                let (bound_core, bound_at) = instance_suffix(bound);
+                (bound_at == at || bound_at.is_empty()) && rounds_the_edge(bound_core, current, f)
+            });
+        if kept {
+            matched += 1;
+        } else {
+            missing.push((*f).to_string());
+        }
+    }
+    Some(QualifierStatus { matched, lists_other, missing })
+}
+
 /// A name and the pattern instances after it (`F3:top#[F4:side]@F9.1` is `F3:top#[F4:side]` and
 /// `@F9.1`; a copy of a copy carries one instance after another).
-fn instance_suffix(n: &str) -> (&str, &str) {
+pub(crate) fn instance_suffix(n: &str) -> (&str, &str) {
     let mut core = n;
     while let Some(at) = core.rfind('@') {
         let instance = core.get(at + 1..).and_then(|t| t.strip_prefix('F')).and_then(|t| t.split_once('.'));

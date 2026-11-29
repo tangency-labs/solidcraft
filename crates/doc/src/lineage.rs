@@ -24,6 +24,9 @@ use crate::SolvedSketch;
 pub(crate) enum Operand {
     /// A body of the model before the feature (by name): its faces keep their names.
     Body(String),
+    /// A replayed tool was trimmed against this body at its source step. Its topology and
+    /// names belong together; the same body name may mean different geometry at the copy.
+    Historical(Box<crate::ModelBody>),
     /// A moved copy of a body of the model before the feature, instance `instance` of a pattern
     /// or mirror: its faces are named after their sources (`<name>@F<feature>.<instance>`).
     Copy { body: String, instance: usize },
@@ -107,7 +110,10 @@ impl Lineage {
     /// history or its history cannot be composed with theirs: the result is then named from
     /// geometry, flagged as unverified.
     pub(crate) fn step(result: &Body, inputs: &[&Lineage]) -> Option<Lineage> {
-        let mut history = result.history()?.clone();
+        Self::from_history(result.history()?.clone(), inputs)
+    }
+
+    pub(crate) fn from_history(mut history: History, inputs: &[&Lineage]) -> Option<Lineage> {
         if history.operands != inputs.len() {
             return None;
         }
@@ -237,6 +243,43 @@ impl Traced {
                     let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
                     *operand = Arc::new(Operand::Made(roles));
                 }
+            }
+        }
+        self
+    }
+
+    /// This tool, the named faces a pipe made also answering to their place in its body
+    /// (`face:<k>`), as a linked tool's do ([`linked_tool_from`]): a design saved before the faces
+    /// had roles refers to them so (#12485). The faces `feature` made, and those of a copy of what
+    /// another feature made, get them when `pipe` says that feature (by id) is a pipe. For a tool
+    /// that is a body of its own; one joined to or cut from a body was numbered by its faces'
+    /// places in the result, which its own faces don't tell.
+    pub fn with_numbered_names(mut self, feature: u64, pipe: impl Fn(u64) -> bool) -> Traced {
+        let numbered = |roles: &[Vec<String>]| -> Vec<Vec<String>> {
+            roles
+                .iter()
+                .enumerate()
+                .map(|(k, names)| {
+                    let mut names = names.clone();
+                    // A face without a role stays named from geometry: never a partial guess.
+                    if !names.is_empty() {
+                        names.push(format!("face:{k}"));
+                    }
+                    names
+                })
+                .collect()
+        };
+        if let Some(lineage) = self.lineage.as_mut() {
+            for operand in &mut lineage.operands {
+                let renamed = match operand.as_ref() {
+                    Operand::Made(roles) if pipe(feature) => Operand::Made(numbered(roles)),
+                    // A copy's faces were numbered as its source's, after the copy (`@F<pattern>.<k>`).
+                    Operand::CopiedTool { roles, feature, instance } if pipe(*feature) => {
+                        Operand::CopiedTool { roles: numbered(roles), feature: *feature, instance: *instance }
+                    }
+                    _ => continue,
+                };
+                *operand = Arc::new(renamed);
             }
         }
         self
@@ -916,10 +959,22 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
         }
         kept
     };
-    for g in grown.iter_mut().flatten() {
+    for (i, slot) in grown.iter_mut().enumerate() {
+        let Some(g) = slot else { continue };
         let (on, across) = (found(g.on.as_slice()), found(g.across.as_slice()));
-        // After an edge only where both its sides are found.
+        // After an edge only where both its sides are found. A converted rim with missing
+        // source faces must not become an unqualified, apparently exact generated role.
         let edge = !g.across.is_empty();
+        if edge
+            && (on.is_empty() || across.is_empty())
+            && parts
+                .get(i)
+                .and_then(Option::as_ref)
+                .is_some_and(|p| matches!(&p.part, SheetPart::Rim { edge: crate::sheet_surface_convert::RimEdge::Converted { .. }, .. }))
+        {
+            *slot = None;
+            continue;
+        }
         (g.on, g.across) = if edge && (on.is_empty() || across.is_empty()) { (Vec::new(), Vec::new()) } else { (on, across) };
     }
     history.substitute(0, &first.history).ok()?;
@@ -1005,6 +1060,15 @@ fn sheet_role(
     match part {
         SheetPart::Cap { panel, surface } => made(panel.as_str(), side(*surface).into(), None),
         SheetPart::Rim { panel, edge } => {
+            if let RimEdge::Converted { faces: [x, y], .. } = edge {
+                // Only the first conversion names this generated wall after its source edge.
+                // Later builds find the exact prior SheetFace before asking for a new role.
+                if converting {
+                    let made = recipe(panel)?;
+                    return Some(GrownFace { role: edge.role(), feature: Some(made.feature()), on: vec![*x], across: vec![*y], ordinal: place });
+                }
+                return None;
+            }
             // A rim past a bend's end is made from that bend end.
             let from = match edge {
                 RimEdge::Past { at_origin } => Some(SheetPart::BendEnd { panel: panel.clone(), at_origin: *at_origin }),
@@ -1141,6 +1205,15 @@ impl crate::ModelBody {
             Made::Unknown => None,
         };
         Traced { body: self.body.clone(), lineage, recipe: None }
+    }
+
+    /// The body that actually trimmed a tool re-created from its source step. The saved
+    /// predecessor is an input here, regardless of how the preceding step made it.
+    pub(crate) fn historical_operand(&self) -> Traced {
+        let mut body = self.clone();
+        body.made = Made::Before;
+        let lineage = Lineage::of(&self.body, Operand::Historical(Box::new(body)));
+        Traced { body: self.body.clone(), lineage: Some(lineage), recipe: None }
     }
 
     /// This body, as it was before the feature, as an operand named by `operand` (a moved copy of

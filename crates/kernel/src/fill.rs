@@ -30,6 +30,101 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::{KernelError, Result};
 
+mod rechart;
+
+/// Rebuild one singular subdivision chart on its original exact rim. This is
+/// deliberately separate from exact generic NURBS sheet construction.
+pub(crate) fn rechart_tensor(
+    body: &Body,
+    source: &solidcraft_geom::bspline::NurbsSurface,
+    wires: &[Vec<[f64; 2]>],
+    tolerance: f64,
+) -> Result<(Body, f64)> {
+    rechart_tensor_at_depth(body, source, wires, tolerance, 0)
+}
+
+fn rechart_tensor_at_depth(
+    body: &Body,
+    source: &solidcraft_geom::bspline::NurbsSurface,
+    wires: &[Vec<[f64; 2]>],
+    tolerance: f64,
+    depth: usize,
+) -> Result<(Body, f64)> {
+    let [wire] = wires else {
+        return Err(KernelError::Invalid("recharting a singular subdivision patch requires one simple exterior trim".into()));
+    };
+    let trim = solidcore_ops::form_fill::rechart::trim(wire).map_err(|error| KernelError::Invalid(error.to_string()))?;
+    let (domain, rectangular) = (trim.domain, trim.rectangular);
+    if rectangular && let Some(sheet) = rechart::pole_atlas(source, domain)? {
+        return Ok((sheet, 0.0));
+    }
+    if depth == 0 && rectangular {
+        // Small exact restrictions make the new corner chart both more accurate
+        // and cheaper than exhausting a large, potentially folded single fit.
+        return partition_tensor(source, tolerance, depth, domain);
+    }
+    let record = body.record();
+    let [face] = record.faces.as_slice() else { return Err(KernelError::Invalid("recharting requires one source face".into())) };
+    let [b::Loop::Edges { edges: rim }] = face.loops.as_slice() else { return Err(KernelError::Invalid("recharting requires one edge loop".into())) };
+    let chain = rim.iter().map(|edge_use| (edge_use.edge as usize, edge_use.forward)).collect::<Vec<_>>();
+    let pieces = loop_pieces(record, &chain)?;
+    let edges = pieces.iter().map(|piece| iso_edge(record, piece)).collect::<Result<Vec<_>>>()?;
+    let boundary_uv = |k: usize, t: f64| {
+        let piece = pieces.get(k)?;
+        let edge = record.edges.get(piece.edge)?;
+        let edge_use = rim.iter().find(|edge_use| edge_use.edge as usize == piece.edge)?;
+        let t = on_record(edge.interval[0], edge.interval[1], piece.interval, piece.forward, t);
+        crate::curves::pcurve_eval(&edge_use.pcurve, t)
+    };
+    let attempted = rechart::fit(source, &edges, wire, &boundary_uv, tolerance).and_then(|(fill, deviation)| {
+        let sheet = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+        checked_rechart(&sheet)?;
+        Ok((sheet, deviation))
+    });
+    let error = match attempted {
+        Ok(result) => return Ok(result),
+        Err(error) => error,
+    };
+    // A triangle/pole chart may fold on a twisted rectangular region. Partition
+    // that region along exact source isocurves; regular restricted children stay
+    // exact, and only a child still containing a singular corner is refitted.
+    // This changes the atlas rather than moving a check to hide a singularity.
+    if depth >= 3 || !rectangular {
+        return Err(error);
+    }
+    partition_tensor(source, tolerance, depth, domain)
+}
+
+fn partition_tensor(source: &solidcraft_geom::bspline::NurbsSurface, tolerance: f64, depth: usize, domain: [[f64; 2]; 2]) -> Result<(Body, f64)> {
+    let domains = solidcore_ops::form_fill::rechart::quarters(domain).map_err(|error| KernelError::Invalid(error.to_string()))?;
+    let mut sheets = Vec::with_capacity(4);
+    let mut deviation = 0.0_f64;
+    for domain in domains {
+        let cropped = rechart::restricted(source, domain)?;
+        let boundaries = [solidcore_ops::form_fill::rechart::rectangle(domain).to_vec()];
+        let exact = crate::nurbs_region_sheet(&cropped, &boundaries)?;
+        let (sheet, distance) = if checked_rechart(&exact).is_ok() {
+            (exact, 0.0)
+        } else {
+            rechart_tensor_at_depth(&exact, &cropped, &boundaries, tolerance, depth + 1)?
+        };
+        sheets.push(sheet);
+        deviation = deviation.max(distance);
+    }
+    let sheet = crate::stitch(&sheets.iter().collect::<Vec<_>>(), 1e-7)?;
+    checked_rechart(&sheet)?;
+    Ok((sheet, deviation))
+}
+
+fn checked_rechart(sheet: &Body) -> Result<()> {
+    let native = solidcraft_smlib::Brep::from_record(sheet.record(), true).map_err(|e| KernelError::smlib("recharted subdivision sheet", e))?;
+    let checked = native.check(solidcraft_smlib::CheckLevel::All).map_err(|e| KernelError::smlib("recharted subdivision sheet", e))?;
+    if !checked.is_valid() {
+        return Err(KernelError::Invalid(format!("recharted subdivision sheet failed native validation: {checked}")));
+    }
+    Ok(())
+}
+
 /// How far (degrees) a G1 … G4 patch's normal may turn from its neighbour's along the loop.
 pub const PATCH_ANGLE_TOL_DEG: f64 = 0.05;
 
@@ -99,6 +194,46 @@ pub struct PatchReport {
 /// is over `[body]`: the face is new, its edges the body's own.
 pub fn patch_edges_with(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<Body> {
     patch_edges_report(body, at, spec).map(|(b, _)| b)
+}
+
+/// [`patch_edges_with`] on a loop whose picks may lie on several surfaces (each surface of a ring
+/// made by separate blends, #23659). `bodies[0]` is the body the patch names; the others are the
+/// surfaces a pick may also lie on. When some pick lies on an edge of another surface and not of
+/// the first, those surfaces and the first are sewn together (tolerance 0) and the loop is filled
+/// on that; otherwise, or with per-edge continuity (whose edges are the first body's), on the first.
+pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Body> {
+    let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
+    if spec.edges.is_empty()
+        && let Some(owners) = loop_owners(bodies, at)
+    {
+        let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
+        let joined = crate::surfaces::stitch(&parts, 0.0)?;
+        return patch_edges_with(&joined, at, spec);
+    }
+    patch_edges_with(first, at, spec)
+}
+
+/// The bodies (indices into `bodies`, the first among them) holding the edges picked at `at`,
+/// when some pick is on another body than the first; `None` when every pick is on the first, or
+/// one is on none (the fill then reports it).
+fn loop_owners(bodies: &[&Body], at: &[Vec3]) -> Option<Vec<usize>> {
+    // A pick within ten times the drawing tolerance of an edge's polyline lies on that edge.
+    let on = |b: &Body, p: Vec3| -> Option<f64> {
+        let tol = (b.size() * 1e-4).max(1e-6);
+        b.nearest_edge(p, tol).ok().flatten().map(|(_, d)| d).filter(|d| *d <= tol * 10.0)
+    };
+    let first = bodies.first()?;
+    let mut owners = vec![0];
+    for p in at {
+        if on(first, *p).is_some() {
+            continue;
+        }
+        let (k, _) = bodies.iter().enumerate().skip(1).filter_map(|(k, b)| on(b, *p).map(|d| (k, d))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        if !owners.contains(&k) {
+            owners.push(k);
+        }
+    }
+    (owners.len() > 1).then_some(owners)
 }
 
 /// [`patch_edges_with`] and what the fill achieved.

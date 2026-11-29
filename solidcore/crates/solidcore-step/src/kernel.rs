@@ -88,6 +88,20 @@ pub(crate) fn angle_crossing(curve: &CurveEval, origin: Vec3, x: Vec3, y: Vec3, 
     })
 }
 
+/// The unit axis along `z` and the unit direction of `v`'s component square to it: a record
+/// frame's two axes, unit and square to rounding as the record's check asks (the kernel's STEP
+/// frame, [`solidcore::Vec3::make_unit_ortho_vectors`]). `None` where `z` has no length or `v`
+/// lies along it, where the kernel would take an arbitrary direction instead.
+pub(crate) fn square_frame(z: Vec3, v: Vec3) -> Option<(Vec3, Vec3)> {
+    let (z, v) = (c::vec3(z), c::vec3(v));
+    let unit = z.unitize().ok()?;
+    if unit.cross(v).length_squared() <= solidcore::math::EFF_ZERO_SQ {
+        return None;
+    }
+    let [axis, x, _] = z.make_unit_ortho_vectors(Some(v)).ok()?;
+    Some((c::record_vec3(axis), c::record_vec3(x)))
+}
+
 /// A closed spline or polyline with its seam moved to `start`, exactly.
 pub(crate) fn restart_curve(curve: &Curve, start: f64) -> Result<Curve, Error> {
     let curve = c::curve(curve).map_err(|e| e.to_string())?;
@@ -147,13 +161,6 @@ impl SurfaceEval {
         let moved = self.0.pcurve_onto_knots(&c::curve2(pc), tolerance).map_err(|e| e.to_string())?;
         Ok(moved.map(|m| (c::record_curve2(m.pcurve), m.displacement)))
     }
-}
-
-/// The flux of `field` through a face of `s` bounded by `loops` ([`k::face_flux`]).
-pub(crate) fn face_flux(s: &SurfaceEval, v0: f64, loops: &[Vec<(&Curve2, bool)>], field: &dyn Fn(Vec3) -> Vec3) -> Option<f64> {
-    let converted: Vec<Vec<(k::Curve2, bool)>> = loops.iter().map(|l| l.iter().map(|(pc, fwd)| (c::curve2(pc), *fwd)).collect()).collect();
-    let borrowed: Vec<Vec<(&k::Curve2, bool)>> = converted.iter().map(|l| l.iter().map(|(pc, fwd)| (pc, *fwd)).collect()).collect();
-    k::face_flux(&s.0, v0, &borrowed, &|p| c::vec3(field(c::record_vec3(p))))
 }
 
 /// The sign of one closed shell, certified by the kernel's volume enclosure.

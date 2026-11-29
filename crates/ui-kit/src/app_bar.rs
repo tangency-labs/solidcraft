@@ -121,7 +121,9 @@ fn motion_offset(ctx: &egui::Context, id: &str, rect: Rect) -> egui::Vec2 {
         item.seen = frame;
         Some((item, snap, retarget, reused))
     });
-    let Some((mut item, snap, retarget, reused)) = selection else { return egui::Vec2::ZERO };
+    let Some((mut item, snap, retarget, reused)) = selection else {
+        return egui::Vec2::ZERO;
+    };
     if reused {
         return item.drawn - item.target;
     }
@@ -426,6 +428,11 @@ pub fn height(_editing: bool) -> f32 {
 }
 /// The least width of a document tab before the tabs scroll behind the » list.
 const MIN_TAB: f32 = 90.0;
+/// The room the » button that lists the tabs scrolled out of the strip takes.
+const MORE_BUTTON: f32 = 26.0;
+/// The most room a document tab gives its name while the strip has room for every tab. The cap is
+/// on the name alone: a folded design's count, + and chevron come on top, never out of the name.
+const TAB_NAME_MAX: f32 = 160.0;
 /// The expanded design tab (option A): its height and corner radius.
 const DESIGN_PILL_HEIGHT: f32 = 30.0;
 const DESIGN_GROUP_BACKING_HEIGHT: f32 = 27.0;
@@ -455,11 +462,6 @@ pub mod brand {
 /// The pills' height, and the least width at which the bar gives the first pill its label.
 /// The × inside a pill.
 const PILL_X: f32 = PILL_ICON_SIZE;
-
-/// Space the File menu keeps below its rows for its frame and a gap above the window's bottom.
-const FILE_MENU_BOTTOM_GAP: f32 = 24.0;
-/// The least height the File menu's rows get, about three rows, however short the window.
-const FILE_MENU_MIN_ROOM: f32 = 100.0;
 
 /// Where the bar publishes its parts in the widget registry.
 #[derive(Clone, Copy, Debug)]
@@ -1486,95 +1488,6 @@ impl TabBadge {
     }
 }
 
-/// A row of a tab's menu (Close, Close Other Tabs…), with its label and the key shown when the
-/// menu is the selected tab's.
-#[derive(Clone, Copy, Debug)]
-pub struct TabMenuRow<'a> {
-    pub id: &'a str,
-    pub label: &'a str,
-    pub key_on_selected: &'a str,
-    /// Offered only while there are other tabs.
-    pub needs_others: bool,
-    /// This action belongs to the window that holds the view.
-    pub needs_local_view: bool,
-    /// Disabled for a view already in this window.
-    pub needs_remote_view: bool,
-    /// A view glyph drawn before the label ([`paint_view_glyph`]); empty for none.
-    pub icon: &'a str,
-    /// The glyph's colour; none draws it in the menu's dim ink.
-    pub accent: Option<egui::Color32>,
-    /// A muted, non-clickable header (its `label` is the text) instead of a row.
-    pub heading: bool,
-    /// A separator line is drawn above this row.
-    pub separator_before: bool,
-    /// The rows of this item's flyout.
-    pub children: &'a [TabMenuRow<'a>],
-    pub checked: bool,
-    pub disabled_tip: Option<&'a str>,
-}
-
-impl<'a> TabMenuRow<'a> {
-    /// A plain row with no icon, always on, with no separator above it.
-    pub const fn new(id: &'a str, label: &'a str, key_on_selected: &'a str) -> Self {
-        Self {
-            id,
-            label,
-            key_on_selected,
-            needs_others: false,
-            needs_local_view: false,
-            needs_remote_view: false,
-            icon: "",
-            accent: None,
-            heading: false,
-            separator_before: false,
-            children: &[],
-            checked: false,
-            disabled_tip: None,
-        }
-    }
-
-    /// A muted header over the rows that follow; it is never chosen.
-    pub const fn heading(label: &'a str) -> Self {
-        Self { heading: true, ..Self::new(label, label, "") }
-    }
-
-    /// This row offered only while there are other tabs.
-    pub const fn needing_others(mut self) -> Self {
-        self.needs_others = true;
-        self
-    }
-
-    /// Keep this action in the window that owns the view.
-    pub const fn for_local_view(mut self) -> Self {
-        self.needs_local_view = true;
-        self
-    }
-
-    pub const fn needing_remote_view(mut self) -> Self {
-        self.needs_remote_view = true;
-        self
-    }
-
-    /// This row with a separator line above it.
-    pub const fn separated(mut self) -> Self {
-        self.separator_before = true;
-        self
-    }
-
-    /// Opens these rows beside this row.
-    pub const fn with_children(mut self, children: &'a [Self]) -> Self {
-        self.children = children;
-        self
-    }
-
-    /// This row with the view glyph `icon` in `accent` (the menu's dim ink for none).
-    pub const fn with_icon(mut self, icon: &'a str, accent: Option<egui::Color32>) -> Self {
-        self.icon = icon;
-        self.accent = accent;
-        self
-    }
-}
-
 /// The selected tab's name being edited: its text and whether the field has taken the focus.
 pub struct TabRename<'a> {
     pub text: &'a mut String,
@@ -1595,10 +1508,10 @@ pub struct TabStrip<'a> {
     /// The tabs are part of the window's title bar: a double click maximizes it (unless it
     /// renames). Dragging a tab never moves the window; only empty bar space does.
     pub title_bar: bool,
-    /// A double click on the selected tab renames it.
+    /// A double click on the selected tab renames it, and one on a view's sub-tab renames the view.
     pub double_click_renames: bool,
     pub rename: Option<TabRename<'a>>,
-    pub menu: &'a [TabMenuRow<'a>],
+    pub menu: &'a [crate::Item],
     /// Hover texts and names: the close button's accessible name and tip, the » button's and the
     /// + button's tips.
     pub close_name: &'a str,
@@ -1618,17 +1531,17 @@ pub struct TabStrip<'a> {
     pub clear_view_tabs: bool,
     pub view_text: ViewText<'a>,
     /// The rows of a view's right-click menu, of the menu of the + and of the switcher's footer.
-    pub view_menu: &'a [TabMenuRow<'a>],
+    pub view_menu: &'a [crate::Item],
     /// The id of the row of `view_menu` that closes the views to the right: off for the last view.
     pub view_right_row: &'a str,
     /// The id of the row of `view_menu` that renames the view: F2 and a double click act as it.
     pub view_rename_row: &'a str,
     /// A view's name being edited in its sub-tab: its place in the design and the text.
     pub view_rename: Option<(usize, TabRename<'a>)>,
-    pub plus_menu: &'a [TabMenuRow<'a>],
+    pub plus_menu: &'a [crate::Item],
     /// The layouts the Layout button offers, each drawn as a miniature (its id ends in the layout's
     /// key: `single`, `side_by_side`, `stacked`, `large_and_two`, `grid`); empty: no button.
-    pub layout_menu: &'a [TabMenuRow<'a>],
+    pub layout_menu: &'a [crate::Item],
     /// The full per-window menu, when the clear view tabs are enabled.
     pub view_layout: Option<&'a crate::view_layout_menu::LayoutMenu>,
     /// The id of the layout shown now, outlined in the menu; empty for none.
@@ -1639,7 +1552,7 @@ pub struct TabStrip<'a> {
     pub layout_fill: &'a str,
     /// The heading over those choices.
     pub layout_fill_heading: &'a str,
-    pub switcher_menu: &'a [TabMenuRow<'a>],
+    pub switcher_menu: &'a [crate::Item],
     /// A design tab released this far below the bar is torn off ([`is_tear_off`]); 0 turns it off.
     pub tear_off_below: f32,
 }
@@ -1817,7 +1730,7 @@ pub fn tab_layout(n: usize, selected: usize, room: f32) -> (usize, usize, f32) {
         return (0, n, (avail / n as f32).min(220.0));
     }
     // Leave room for the » button.
-    let fit = (((avail - 26.0) / MIN_TAB).floor() as usize).max(1);
+    let fit = (((avail - MORE_BUTTON) / MIN_TAB).floor() as usize).max(1);
     let first = selected.saturating_sub(fit - 1).min(n - fit);
     (first, fit, MIN_TAB)
 }
@@ -1946,6 +1859,18 @@ struct Geom {
     more_w: f32,
     switch_w: f32,
     stage: Option<CollapseStage>,
+    /// The least width its pieces need side by side: its buttons, its shown view and the first
+    /// letter of its name with "…". Below it they would be drawn over one another.
+    least: f32,
+}
+
+/// `name` on one line at most `width` wide, ending in "…" when it is cut.
+fn elided_name(ui: &egui::Ui, name: &str, font: FontId, ink: egui::Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(name.to_owned(), egui::TextFormat::simple(font.clone(), ink));
+    job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, overflow_character: Some('\u{2026}') };
+    let galley = ui.painter().layout_job(job);
+    // Too narrow for even "…": nothing, rather than an ellipsis cut short.
+    if galley.size().x > width + 0.5 { ui.painter().layout_no_wrap(String::new(), font, ink) } else { galley }
 }
 
 fn text_width(ui: &egui::Ui, text: &str, font: FontId) -> f32 {
@@ -1988,7 +1913,7 @@ fn clear_layout_data<'a>(strip: &'a TabStrip<'_>) -> Option<&'a crate::view_layo
 }
 
 pub(crate) fn layout_name<'a>(strip: &'a TabStrip<'_>) -> &'a str {
-    strip.layout_menu.iter().find(|row| row.id == strip.layout_current).map_or("", |row| solidcraft_ui_text::tr_label(row.label))
+    strip.layout_menu.iter().find(|row| row.id == strip.layout_current).map_or("", |row| solidcraft_ui_text::tr_label(&row.label))
 }
 
 /// What a pill takes before its views: border, padding, the unsaved dot, the name and its separator.
@@ -2095,7 +2020,10 @@ fn measure(ui: &egui::Ui, strip: &TabStrip, tab: &DocTab, name: &str, view_typed
     let t = Tokens::get();
     let n = tab.views.len();
     let dot = if tab.dirty { 14.0 } else { 0.0 };
-    let mut name_w = text_width(ui, name, crate::type_face::semibold(t.font_button)) + if tab.security.is_some() { 18.0 } else { 0.0 };
+    let shield = if tab.security.is_some() { 18.0 } else { 0.0 };
+    let mut name_w = text_width(ui, name, crate::type_face::semibold(t.font_button)) + shield;
+    let (full_name, least_name) = (name_w, least_name_width(ui, name, crate::type_face::semibold(t.font_button)) + shield);
+    let least;
     let label_w = |k: usize, v: &ViewTab| match view_typed {
         Some((i, text)) if i == k => text_width(ui, text, view_font(true)).max(RENAME_MIN),
         _ => text_width(ui, v.name, view_font(v.active)),
@@ -2129,6 +2057,7 @@ fn measure(ui: &egui::Ui, strip: &TabStrip, tab: &DocTab, name: &str, view_typed
         let overflow = width_at(active, CollapseStage::Overflow) + VIEW_GAP + if n > 1 { more_w + VIEW_GAP } else { 0.0 };
         let chip_action = if strip.pop_out { 0.0 } else { 19.0 };
         let fixed = pill_before(dot, 0.0) + chip_action + after + TAB_MARGIN;
+        least = fixed + least_name + overflow;
         name_w = name_w.min((room - fixed - overflow).max(0.0));
         let common = fixed + name_w;
         let stages =
@@ -2138,6 +2067,11 @@ fn measure(ui: &egui::Ui, strip: &TabStrip, tab: &DocTab, name: &str, view_typed
         view_ws = (0..n).map(|k| width_at(k, chosen)).collect();
         (SelectedLayout::Pill, (stages[chosen as usize] + incoming).min(room).max(stages[CollapseStage::Overflow as usize].min(room)))
     } else {
+        least = match kind {
+            SelectedLayout::Pill => pill_min - full_name + least_name,
+            SelectedLayout::Switcher => 2.0 + 13.0 + dot + 8.0 + SLASH + 8.0 + 8.0 + 22.0 + 4.0 + switch_w.min(72.0) + least_name,
+            SelectedLayout::Plain => MIN_TAB,
+        };
         (kind, if kind == SelectedLayout::Pill { (pill + incoming).min(room) } else { switcher.min(room.max(MIN_TAB)) })
     };
     let (name_w, switch_w) = if kind == SelectedLayout::Switcher {
@@ -2149,7 +2083,15 @@ fn measure(ui: &egui::Ui, strip: &TabStrip, tab: &DocTab, name: &str, view_typed
     } else {
         (name_w, switch_w)
     };
-    Geom { kind, index: strip.selected, width, dot, name_w, view_ws, more_w, switch_w, stage }
+    Geom { kind, index: strip.selected, width, dot, name_w, view_ws, more_w, switch_w, stage, least }
+}
+
+/// The least room a design's name is given before other tabs make way: its first letter and
+/// "…", or the whole name when that is narrower.
+fn least_name_width(ui: &egui::Ui, name: &str, font: FontId) -> f32 {
+    let first = name.chars().next().map(|c| format!("{c}\u{2026}")).unwrap_or_default();
+    // A point over: the ellipsis is placed only where it fits whole.
+    text_width(ui, name, font.clone()).min(text_width(ui, &first, font) + 1.0)
 }
 
 /// The selected design group's width before any view labels or the design name collapse.
@@ -2242,148 +2184,84 @@ pub fn paint_view_chips(painter: &Painter, rect: Rect, labels: &[&str]) -> f32 {
         }
         let chip = Rect::from_center_size(pos2(right - width * 0.5, rect.center().y), vec2(width, 18.0));
         painter.rect_filled(chip, t.radius_sm, t.chip);
-        painter.with_clip_rect(chip).galley(chip.center() - galley.size() * 0.5, galley, t.text);
+        painter.with_clip_rect(chip).galley(crate::text::centred_in(painter, &galley, chip.center()), galley, t.text);
         right -= width + t.space_6;
     }
     rect.right() - right
 }
 
-/// The rows of a menu: the id of the one chosen. Keys show with `keys`, rows that need others are
-/// off without `others`, and the row `off` is off; each row's centre is published under `prefix` and its id.
-fn menu_rows<'a>(
-    ui: &mut egui::Ui,
-    rows: &[TabMenuRow<'a>],
-    keys: bool,
-    others: bool,
-    off: &str,
-    prefix: &str,
-    mut flyout: Option<&mut TabFlyout<'a>>,
-) -> Option<String> {
-    let mut chosen = None;
-    let local_view = flyout.as_ref().is_none_or(|state| state.local_view);
-    for (i, row) in rows.iter().filter(|row| !row.needs_local_view || local_view).enumerate() {
-        if row.separator_before && i > 0 {
-            crate::menu::list_row(ui, &crate::Item::sep());
-        }
-        if row.heading {
-            crate::menu::list_row(ui, &crate::Item::heading(row.label));
-            continue;
-        }
-        let mut item = crate::Item::action(row.id, row.label, "");
-        if !row.icon.is_empty() {
-            let (icon, ink) = (
-                row.icon.to_string(),
-                row.accent.unwrap_or_else(|| {
-                    let t = Tokens::get();
-                    if matches!(row.icon, "window_here" | "window_other") { t.text_dim } else { t.form_dim }
-                }),
-            );
-            item.icon = crate::ItemIcon::paint(move |p, r, opacity| paint_view_glyph(p, r, &icon, ink.gamma_multiply(opacity)));
-        }
-        if keys && !row.key_on_selected.is_empty() {
-            item = item.key(row.key_on_selected);
-        }
-        item.enabled = (!row.needs_others || others) && (!row.needs_remote_view || !local_view) && row.id != off && row.disabled_tip.is_none();
-        let mut control = crate::MenuItem::from_item(&item, flyout.as_ref().is_some_and(|f| f.open == Some(i)));
-        control.checked = if row.id == "view.compass" { Some(row.checked) } else { row.checked.then_some(true) };
-        control.submenu = !row.children.is_empty();
-        let response = control.show(ui);
-        if let Some(tip) = row.disabled_tip {
-            response.clone().backing_on_hover_text(tip);
-        }
-        solidcraft_ui_registry::publish_target(&format!("{prefix}{}", row.id), response.rect);
-        if let Some(flyout) = flyout.as_deref_mut() {
-            if control.submenu {
-                let keyboard = response.has_focus()
-                    && ui.input(|input| [egui::Key::ArrowRight, egui::Key::Enter, egui::Key::Space].iter().any(|&key| input.key_pressed(key)));
-                if item.enabled && (response.hovered() || response.clicked() || keyboard) {
-                    flyout.open = Some(i);
-                    flyout.focus_first |= keyboard;
-                }
-                if flyout.open == Some(i) && item.enabled {
-                    flyout.target = Some((response.rect, row.children));
-                }
-                continue;
+/// Tab-strip conditions are materialised as ordinary shared Item data.
+fn tab_menu_items(rows: &[crate::Item], keys: bool, others: bool, off: &str, prefix: &str, local: bool) -> Vec<crate::Item> {
+    rows.iter()
+        .filter_map(|row| {
+            let flags = row.params.as_ref().and_then(|params| params.get("_tab_menu"));
+            let flag = |name| flags.and_then(|flags| flags.get(name)).and_then(serde_json::Value::as_bool).unwrap_or(false);
+            if flag("needs_local_view") && !local {
+                return None;
             }
-            if flyout.focus_first && item.enabled && flyout.open.is_none() && flyout.target.is_none() {
-                response.request_focus();
-                flyout.focus_first = false;
+            let mut item = row.clone();
+            if !keys {
+                item.shortcut.clear();
             }
-            if response.hovered() {
-                flyout.open = None;
-                flyout.target = None;
-            }
-        }
-        if response.clicked() && item.enabled {
-            chosen = Some(row.id.to_string());
-        }
-    }
-    chosen
+            item.enabled &= (!flag("needs_others") || others) && (!flag("needs_remote_view") || !local) && item.id != off;
+            item.aliases.push(format!("{prefix}{}", item.id));
+            item.children = tab_menu_items(&item.children, keys, others, off, prefix, local);
+            Some(item)
+        })
+        .collect()
 }
 
-/// The open flyout row and its anchor in the parent menu.
-struct TabFlyout<'a> {
-    open: Option<usize>,
-    target: Option<(Rect, &'a [TabMenuRow<'a>])>,
-    focus_first: bool,
-    local_view: bool,
+fn view_menu_items(strip: &TabStrip, views: &[ViewTab], index: usize) -> Vec<crate::Item> {
+    let Some(view) = views.get(index) else {
+        return Vec::new();
+    };
+    let local = view.to_window.is_none();
+    let off = if local && views.iter().skip(index + 1).any(|view| view.to_window.is_none()) { "" } else { strip.view_right_row };
+    let mut items =
+        tab_menu_items(strip.view_menu, true, views.iter().filter(|view| view.to_window.is_none()).count() > 1, off, strip.handles.menu_row, local);
+    if let Some(compass) = view.compass {
+        for item in &mut items {
+            if item.id == "view.compass" {
+                item.checked = Some(compass);
+            }
+        }
+    } else {
+        items.retain(|item| item.id != "view.compass");
+    }
+    items
 }
 
-/// Every view as a menu row (a check mark on the shown one, a hollow dot on one whose source
-/// changed, a subdued outline on a deleted one): the place of the one chosen. Rows are published
-/// under `prefix` and their place.
-fn view_list(ui: &mut egui::Ui, views: &[ViewTab], prefix: &str, modern: bool, menu: &mut Option<(usize, Rect)>) -> Option<usize> {
-    let t = Tokens::get();
-    let mut chosen = None;
-    for (k, view) in views.iter().enumerate() {
-        let id = format!("{prefix}{k}");
-        let glyph = |p: &Painter, r: Rect, opacity: f32| paint_view_glyph(p, r, view.icon, view.accent.gamma_multiply(opacity));
-        let mut row = crate::MenuItem::new(&id, view.name, crate::Icon::Paint(&glyph));
-        if modern {
-            row.shortcut = if view_look(view) == ViewLook::Hidden { "" } else { view_status(view) };
-            row.highlighted = view.active;
-        } else {
-            row.checked = Some(view.active);
-        }
-        let resp = if !modern && view.to_window.is_some() {
-            ui.scope(|ui| {
-                ui.set_opacity(DETACHED_VIEW_OPACITY);
-                row.show(ui)
-            })
-            .inner
-            .backing_on_hover_text(solidcraft_ui_text::tr("multi_window.window_mark"))
-        } else {
-            row.show(ui)
-        };
-        solidcraft_ui_registry::publish_target(&id, resp.rect);
-        if !modern && view.to_window.is_some() {
-            let mark = Rect::from_center_size(pos2(resp.rect.right() - t.space_16, resp.rect.center().y), vec2(13.0, 13.0));
-            paint_view_glyph(ui.painter(), mark, crate::icons::window_icon(false), t.app_bar_text.gamma_multiply(DETACHED_VIEW_OPACITY));
-            solidcraft_ui_registry::publish_target(&format!("{id}:window"), mark);
-        }
-        match view.state {
-            ViewState::SourceChanged => {
-                // Left of the check mark that closes the row of the shown view.
-                ui.painter().circle_stroke(pos2(resp.rect.right() - 32.0, resp.rect.center().y), 3.25, Stroke::new(1.5, t.warning));
+fn view_items(strip: &TabStrip, views: &[ViewTab], prefix: &str, modern: bool) -> Vec<crate::Item> {
+    views
+        .iter()
+        .enumerate()
+        .map(|(index, view)| {
+            let mut item = crate::Item::action(&format!("view-select:{index}"), view.name, "");
+            let icon = view.icon.to_string();
+            let accent = view.accent;
+            item.icon = crate::ItemIcon::paint_named(icon.clone(), move |painter, rect, opacity| {
+                paint_view_glyph(painter, rect, &icon, accent.gamma_multiply(opacity))
+            });
+            item.aliases.push(format!("{prefix}{index}"));
+            item.checked = Some(view.active);
+            item.selected = modern && view.active;
+            item.tip = Some(view.tip.to_string());
+            if modern && view_look(view) != ViewLook::Hidden {
+                item.shortcut = view_status(view).to_string();
             }
-            ViewState::Deleted => {
-                ui.painter().rect_stroke(
-                    resp.rect.shrink(1.0),
-                    7,
-                    Stroke::new(1.0, t.app_bar_separator.gamma_multiply(0.7)),
-                    egui::StrokeKind::Inside,
-                );
+            item.context = view_menu_items(strip, views, index);
+            fn tag_view(items: &mut [crate::Item], index: usize) {
+                for action in items {
+                    let mut params = action.params.clone().filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+                    params["_view_index"] = serde_json::json!(index);
+                    action.params = Some(params);
+                    tag_view(&mut action.children, index);
+                }
             }
-            ViewState::Normal => {}
-        }
-        if resp.secondary_clicked() {
-            claim_tab_context_click(ui.ctx());
-            *menu = Some((k, resp.rect));
-        } else if resp.clicked() {
-            chosen = Some(k);
-        }
-    }
-    chosen
+            tag_view(&mut item.context, index);
+            item
+        })
+        .collect()
 }
 
 /// The + that opens another view, in `rect` with a glyph `icon` points wide: a click opens the +
@@ -2468,7 +2346,9 @@ fn start_view_drag(ui: &egui::Ui, response: &egui::Response, tab: Rect, from: us
         if !input.pointer.primary_down() || input.key_pressed(egui::Key::Escape) {
             return (None, None);
         }
-        let Some(origin) = input.pointer.press_origin() else { return (None, None) };
+        let Some(origin) = input.pointer.press_origin() else {
+            return (None, None);
+        };
         if input.any_touches() {
             let elapsed = input.pointer.press_start_time().map_or(0.0, |started| input.time - started);
             return if elapsed >= TOUCH_HOLD { (Some(origin), None) } else { (None, Some(TOUCH_HOLD - elapsed)) };
@@ -2483,7 +2363,8 @@ fn start_view_drag(ui: &egui::Ui, response: &egui::Response, tab: Rect, from: us
 }
 
 /// One view's sub-tab in `vr`: icon, label, the shown view's underline and close button; a click
-/// shows it, a middle click closes it, a right click opens its menu, a drag starts a move.
+/// shows it, a double-click renames it (with [`TabStrip::double_click_renames`]), a middle click
+/// closes it, a right click opens its menu, a drag starts a move.
 fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: Rect, pen: &mut Pen) {
     let t = Tokens::get();
     let h = strip.handles;
@@ -2604,6 +2485,10 @@ fn draw_view(ui: &mut egui::Ui, strip: &TabStrip, k: usize, view: &ViewTab, vr: 
     } else if resp.secondary_clicked() || (resp.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))) {
         claim_tab_context_click(ui.ctx());
         pen.popup = Some((Popup::View(k), pos2(vr.left(), pen.below), vr, ui.ctx().cumulative_frame_nr()));
+    } else if resp.double_clicked() && !dragged && strip.double_click_renames {
+        // The first click of the two showed the view; the second names it, as on a design's tab,
+        // through the view menu's Rename row, as F2 and the clear sub-tabs do.
+        pen.actions.push(TabAction::ViewMenu { view: k, id: strip.view_rename_row.into() });
     } else if resp.clicked() && !dragged {
         resp.request_focus();
         pen.actions.push(TabAction::SelectView(k));
@@ -2840,7 +2725,8 @@ fn draw_clear_view(
         clear_view_navigation(ui, k, visible);
     }
     let key = |key| response.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key));
-    if !remote && (response.double_clicked() || key(egui::Key::F2)) {
+    // A double-click renames with `double_click_renames`; F2 always does.
+    if !remote && ((response.double_clicked() && strip.double_click_renames) || key(egui::Key::F2)) {
         pen.actions.push(TabAction::ViewMenu { view: k, id: strip.view_rename_row.into() });
     } else if !remote && key(egui::Key::Space) {
         pen.actions.push(TabAction::LiftView { view: k, origin: rect });
@@ -3028,6 +2914,7 @@ fn layout_button(ui: &mut egui::Ui, strip: &TabStrip, rect: Rect, pen: &mut Pen)
     let t = Tokens::get();
     let resp = ui.interact(rect, ui.scope_id().with("view_layout"), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, strip.layout_tip));
+    solidcraft_ui_registry::publish_target("view:layout", rect);
     let open = pen.popup.is_some_and(|(which, ..)| which == Popup::Layout);
     let hot = resp.hovered() || resp.has_focus() || open;
     if hot {
@@ -3089,18 +2976,6 @@ fn layout_cells(inner: Rect, gap: f32, key: &str) -> Vec<Rect> {
 }
 
 /// Paints the miniature of the layout key in rect: the focused view is tinted and the others are framed.
-fn paint_layout(p: &Painter, rect: Rect, key: &str) {
-    let t = Tokens::get();
-    for (i, c) in layout_cells(rect.shrink(6.0), 3.0, key).into_iter().enumerate() {
-        if i == 0 {
-            p.rect_filled(c, 3u8, t.accent_soft);
-        } else {
-            p.rect_filled(c, 3u8, t.panel_header);
-            p.rect_stroke(c, 3u8, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-        }
-    }
-}
-
 /// The glyph shared by the compact app bar button and the layout choices.
 pub(crate) fn paint_layout_glyph(p: &Painter, rect: Rect, layout: &str, ink: egui::Color32) {
     let unit = rect.width().min(rect.height()) / 16.0;
@@ -3114,66 +2989,35 @@ pub(crate) fn paint_layout_glyph(p: &Painter, rect: Rect, layout: &str, ink: egu
     }
 }
 
-/// The Layout menu: a miniature and a name for each layout, the current one outlined. The id of
-/// the one chosen.
-fn layout_grid(ui: &mut egui::Ui, strip: &TabStrip) -> Option<String> {
-    const COLUMNS: usize = 3;
-    const THUMB: egui::Vec2 = vec2(88.0, 56.0);
-    let t = Tokens::get();
-    let mut chosen = None;
-    crate::menu::list_row(ui, &crate::Item::heading(strip.layout_tip));
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.set_max_width((THUMB.x + 30.0) * COLUMNS as f32);
-        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
-        for row in strip.layout_menu.iter().filter(|row| !row.heading && !row.id.starts_with("fill.")) {
-            let (rect, resp) = ui.allocate_exact_size(vec2(THUMB.x + 24.0, THUMB.y + 20.0), Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, solidcraft_ui_text::tr_label(row.label)));
-            let thumb = Rect::from_min_size(rect.min + vec2(12.0, 0.0), THUMB);
-            let current = row.id == strip.layout_current;
-            if resp.hovered() {
-                ui.painter().rect_filled(thumb.expand(2.0), 6u8, t.app_bar_hover_button);
-            }
-            ui.painter().rect_filled(thumb, 6u8, t.dialog_body);
-            let ring = if current { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.border) };
-            ui.painter().rect_stroke(thumb, 6u8, ring, egui::StrokeKind::Inside);
-            paint_layout(ui.painter(), thumb, layout_key(row.id));
-            ui.painter().text(
-                pos2(rect.center().x, thumb.bottom() + 11.0),
-                Align2::CENTER_CENTER,
-                solidcraft_ui_text::tr_label(row.label),
-                if current { crate::type_face::semibold(VIEW_FONT) } else { FontId::proportional(VIEW_FONT) },
-                t.text,
-            );
-            if resp.clicked() {
-                chosen = Some(row.id.to_string());
-            }
+fn layout_items(strip: &TabStrip) -> Vec<crate::Item> {
+    let mut items = Vec::new();
+    let mut fill_heading = false;
+    for source in strip.layout_menu {
+        let mut item = source.clone();
+        if item.is_sep() || item.is_heading() {
+            items.push(item);
+            continue;
         }
-    });
-    let fills: Vec<_> = strip.layout_menu.iter().filter(|row| row.id.starts_with("fill.")).collect();
-    if !fills.is_empty() {
-        ui.add_space(6.0);
-        ui.separator();
-        crate::menu::list_row(ui, &crate::Item::heading(strip.layout_fill_heading));
-        for row in fills {
-            let (rect, resp) = ui.allocate_exact_size(vec2((THUMB.x + 30.0) * COLUMNS as f32, 24.0), Sense::click());
-            let label = solidcraft_ui_text::tr_label(row.label);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::RadioButton, true, label));
-            if resp.hovered() {
-                ui.painter().rect_filled(rect, 5u8, t.app_bar_hover_button);
+        let fill = item.id.starts_with("fill.");
+        if fill && !fill_heading {
+            if !items.is_empty() && !items.last().is_some_and(crate::Item::is_sep) {
+                items.push(crate::Item::sep());
             }
-            let dot = pos2(rect.left() + 12.0, rect.center().y);
-            ui.painter().circle_stroke(dot, 6.0, Stroke::new(1.5, if row.id == strip.layout_fill { t.accent } else { t.text_dim }));
-            if row.id == strip.layout_fill {
-                ui.painter().circle_filled(dot, 3.0, t.accent);
-            }
-            ui.painter().text(pos2(rect.left() + 26.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(VIEW_FONT), t.text);
-            if resp.clicked() {
-                chosen = Some(row.id.to_string());
-            }
+            items.push(crate::Item::heading(strip.layout_fill_heading));
+            fill_heading = true;
         }
+        item.checked = Some(item.id == if fill { strip.layout_fill } else { strip.layout_current });
+        item.radio = true;
+        if !fill {
+            let layout = item.id.clone();
+            item.icon = crate::ItemIcon::paint(move |painter, rect, opacity| {
+                paint_layout_glyph(painter, rect, &layout, Tokens::get().form_ink.gamma_multiply(opacity));
+            });
+        }
+        item.aliases.push(format!("{}{}", strip.handles.menu_row, item.id));
+        items.push(item);
     }
-    chosen
+    items
 }
 
 /// The selected design's tab as one tab with a view switcher (option B) in `pr`: the name, a "/",
@@ -3245,7 +3089,7 @@ pub fn open_card_view_menu(ctx: &egui::Context, strip: egui::Id, view: usize, an
 /// list): draws it and returns what was chosen through `pen`. It closes when a row is chosen, on
 /// Escape and on a press elsewhere.
 fn view_popups(ui: &mut egui::Ui, strip: &TabStrip, pen: &mut Pen) {
-    let Some((which, at, opener, opened)) = pen.popup else {
+    let Some((which, _at, opener, opened)) = pen.popup else {
         return;
     };
     if which == Popup::Layout
@@ -3255,158 +3099,94 @@ fn view_popups(ui: &mut egui::Ui, strip: &TabStrip, pen: &mut Pen) {
         return;
     }
     let views = strip.tabs.get(strip.selected).map_or(&[][..], |tab| tab.views);
-    if matches!(which, Popup::View(k) if k >= views.len()) {
+    if matches!(which, Popup::View(index) if index >= views.len()) {
         pen.popup = None;
         return;
     }
     let h = strip.handles;
-    let mut next_menu = None;
-    let flyout_id = strip.id.with("tab_flyout");
-    let open = ui.ctx().data(|d| d.get_temp::<(Popup, u64, usize)>(flyout_id)).filter(|state| state.0 == which && state.1 == opened);
-    let local_view = match which {
-        Popup::View(index) => views.get(index).is_none_or(|view| view.to_window.is_none()),
-        _ => true,
+    let items = match which {
+        Popup::View(index) => view_menu_items(strip, views, index),
+        Popup::Plus => tab_menu_items(strip.plus_menu, true, true, "", h.menu_row, true),
+        Popup::Layout => layout_items(strip),
+        Popup::More => {
+            let mut items = Vec::new();
+            if strip.clear_view_tabs
+                && let Some(tab) = strip.tabs.get(strip.selected)
+            {
+                items.push(crate::Item::heading(&solidcraft_ui_text::tr("view_tab.views_in").replace("{design}", tab.name)));
+            }
+            items.extend(view_items(strip, views, &format!("{}:row:", h.view_more), strip.clear_view_tabs));
+            items
+        }
+        Popup::Switcher => {
+            let mut items = view_items(strip, views, &format!("{}:row:", h.switcher), false);
+            items.push(crate::Item::sep());
+            items.extend(tab_menu_items(strip.switcher_menu, true, true, "", h.menu_row, true));
+            items
+        }
     };
-    let frame = ui.ctx().cumulative_frame_nr();
-    let view_focus = strip.id.with("view_menu_focus");
-    let from_card = ui.ctx().data(|data| data.get_temp::<(u64, egui::Id)>(view_focus)).filter(|(at, _)| *at == opened);
-    let fresh = matches!(which, Popup::View(_)) && (frame == opened || (from_card.is_some() && frame == opened.saturating_add(1)));
+    let focus_key = strip.id.with("view_menu_focus");
+    let fresh = opened == ui.ctx().cumulative_frame_nr();
     if fresh
-        && from_card.is_none()
+        && matches!(which, Popup::View(_))
         && let Some(focus) = ui.memory(|memory| memory.focused())
     {
-        ui.ctx().data_mut(|data| data.insert_temp(view_focus, (opened, focus)));
+        ui.ctx().data_mut(|data| data.insert_temp(focus_key, (opened, which, focus)));
     }
-    let mut flyout = TabFlyout { open: open.map(|state| state.2), target: None, focus_first: fresh, local_view };
-    let resp = crate::Container::new(ui.ctx(), crate::Surface::Popup)
-        .area(strip.id.with("view_popup_area"))
-        .fixed_pos(at)
-        .order(egui::Order::Foreground)
-        .show(ui.ctx(), |ui| {
-            crate::menu::menu_frame(ui, |ui| match which {
-                Popup::View(k) => {
-                    let locals = views.iter().filter(|view| view.to_window.is_none()).count();
-                    let off = if views.iter().skip(k + 1).any(|view| view.to_window.is_none()) { "" } else { strip.view_right_row };
-                    let compass = views.get(k).and_then(|view| view.compass);
-                    let rows: Vec<_> = strip
-                        .view_menu
-                        .iter()
-                        .filter_map(|row| if row.id == "view.compass" { compass.map(|checked| TabMenuRow { checked, ..*row }) } else { Some(*row) })
-                        .collect();
-                    menu_rows(ui, &rows, true, locals > 1, off, h.menu_row, Some(&mut flyout)).map(|id| TabAction::ViewMenu { view: k, id })
-                }
-                Popup::Plus => menu_rows(ui, strip.plus_menu, true, true, "", h.menu_row, Some(&mut flyout)).map(|id| TabAction::PlusMenu { id }),
-                Popup::Layout => layout_grid(ui, strip).map(|id| TabAction::LayoutMenu { id }),
-                Popup::More => {
-                    if strip.clear_view_tabs
-                        && let Some(tab) = strip.tabs.get(strip.selected)
-                    {
-                        let caption = solidcraft_ui_text::tr("view_tab.views_in").replace("{design}", tab.name);
-                        crate::menu::Menu::heading(ui, &caption);
-                    }
-                    view_list(ui, views, &format!("{}:row:", h.view_more), strip.clear_view_tabs, &mut next_menu).map(TabAction::SelectView)
-                }
-                Popup::Switcher => {
-                    let picked = view_list(ui, views, &format!("{}:row:", h.switcher), false, &mut next_menu).map(TabAction::SelectView);
-                    crate::menu::Menu::separator(ui);
-                    let footer =
-                        menu_rows(ui, strip.switcher_menu, true, true, "", h.menu_row, Some(&mut flyout)).map(|id| TabAction::SwitcherMenu { id });
-                    picked.or(footer)
-                }
-            })
-        });
-    let sub = flyout.target.map(|(anchor, rows)| {
-        let mut submenu = TabFlyout { open: None, target: None, focus_first: flyout.focus_first, local_view };
-        crate::menu::Menu::submenu(ui.ctx(), flyout_id.with("area"), anchor, 40.0, false, |ui| {
-            menu_rows(ui, rows, false, true, "", h.menu_row, Some(&mut submenu))
-        })
-    });
-    let in_submenu = sub.as_ref().is_some_and(|menu| menu.response.contains_pointer());
-    let selected = resp.inner.or_else(|| {
-        let id = sub?.inner?;
-        match which {
-            Popup::View(view) => Some(TabAction::ViewMenu { view, id }),
-            Popup::Plus => Some(TabAction::PlusMenu { id }),
-            Popup::Switcher => Some(TabAction::SwitcherMenu { id }),
-            _ => None,
-        }
-    });
-    let on_opener = ui.ctx().pointer_latest_pos().is_some_and(|p| opener.contains(p));
-    let pressed_outside = opened != ui.ctx().cumulative_frame_nr()
-        && ui.ctx().input(|i| i.pointer.any_pressed())
-        && !resp.response.contains_pointer()
-        && !in_submenu
-        && !on_opener;
-    let escape = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-    if selected.is_some() || pressed_outside || escape {
+    let output = crate::Menu::popup(ui.ctx(), strip.id.with("view_popup_area"), crate::MenuAnchor::Rect(opener), &items, fresh);
+    if output.close {
         pen.popup = None;
-        if matches!(which, Popup::View(_)) {
-            if escape && let Some((_, focus)) = ui.ctx().data(|data| data.get_temp::<(u64, egui::Id)>(view_focus)).filter(|(at, _)| *at == opened) {
+        if let Some((generation, owner, focus)) = ui.ctx().data(|data| data.get_temp::<(u64, Popup, egui::Id)>(focus_key)) {
+            ui.ctx().data_mut(|data| data.remove::<(u64, Popup, egui::Id)>(focus_key));
+            if generation == opened && owner == which {
                 ui.memory_mut(|memory| memory.request_focus(focus));
             }
-            ui.ctx().data_mut(|data| data.remove::<(u64, egui::Id)>(view_focus));
         }
     }
-    if let Some((view, row)) = next_menu {
-        pen.popup = Some((Popup::View(view), row.right_top(), row, ui.ctx().cumulative_frame_nr()));
-        ui.ctx().request_repaint();
-    }
-    ui.ctx().data_mut(|d| {
-        if let Some(row) = flyout.open.filter(|_| pen.popup.is_some_and(|(popup, _, _, from)| popup == which && from == opened)) {
-            d.insert_temp(flyout_id, (which, opened, row));
+    if let Some(item) = output.picked {
+        let action = if let Some(index) = item.id.strip_prefix("view-select:").and_then(|index| index.parse::<usize>().ok()) {
+            TabAction::SelectView(index)
+        } else if let Some(index) = item.params.as_ref().and_then(|params| params.get("_view_index")).and_then(serde_json::Value::as_u64) {
+            TabAction::ViewMenu { view: index as usize, id: item.id }
         } else {
-            d.remove::<(Popup, u64, usize)>(flyout_id);
-        }
-    });
-    pen.actions.extend(selected);
+            match which {
+                Popup::View(view) => TabAction::ViewMenu { view, id: item.id },
+                Popup::Plus => TabAction::PlusMenu { id: item.id },
+                Popup::Layout => TabAction::LayoutMenu { id: item.id },
+                Popup::Switcher => TabAction::SwitcherMenu { id: item.id },
+                Popup::More => return,
+            }
+        };
+        pen.actions.push(action);
+    }
 }
 
 /// Discard view-index popup and drag state when the host changes the shown design.
 /// Document-tab menus and the document list keep their independent state.
 pub fn clear_view_popup(ctx: &egui::Context, strip: egui::Id) {
+    crate::Menu::dismiss(ctx, strip.with("view_popup_area"));
+    crate::Menu::dismiss(ctx, strip.with("clear_view_layout_popup"));
     ctx.data_mut(|data| {
         data.remove::<PopupState>(strip.with("view_popup"));
+        data.remove::<(u64, Popup, egui::Id)>(strip.with("view_menu_focus"));
         data.remove::<ViewDrag>(strip.with("view_drag"));
     });
 }
 
 fn clear_layout_popup(ui: &egui::Ui, strip: &TabStrip, data: &crate::view_layout_menu::LayoutMenu, opener: Rect, opened: u64, pen: &mut Pen) {
-    use crate::view_layout_menu;
-    let screen = ui.ctx().content_rect();
-    let width = view_layout_menu::WIDTH.min(screen.width());
-    let id = strip.id.with("clear_view_layout_popup");
-    let height = ui.ctx().memory(|memory| memory.area_rect(id)).map_or(0.0, |rect| rect.height());
-    let left = (opener.right() - width).clamp(screen.left(), (screen.right() - width).max(screen.left()));
-    let above = opener.top() - height;
-    let top = if opener.bottom() + height > screen.bottom() && above >= screen.top() { above } else { opener.bottom() };
-    let available_height = (screen.bottom() - top).max(0.0);
-    let response = crate::Container::new(ui.ctx(), crate::Surface::Popup).area(id).fixed_pos(pos2(left, top)).order(egui::Order::Foreground).show(
+    let items = crate::view_layout_menu::definition(strip, data);
+    let output = crate::Menu::popup(
         ui.ctx(),
-        |ui| {
-            // egui remembers the earlier popup size. The one-window menu must be able to grow
-            // when another window appears.
-            ui.set_max_height(available_height);
-            crate::menu::Menu::show(ui, width, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("layout_controls")
-                    .max_height((available_height - 14.0).max(0.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| view_layout_menu::show(ui, strip, data, opened))
-                    .inner
-            })
-        },
+        strip.id.with("clear_view_layout_popup"),
+        crate::MenuAnchor::Rect(opener),
+        &items,
+        opened == ui.ctx().cumulative_frame_nr(),
     );
-    let inside = ui.ctx().pointer_latest_pos().is_some_and(|pos| {
-        opener.contains(pos) || response.response.rect.contains(pos) || response.inner.submenu.is_some_and(|rect| rect.contains(pos))
-    });
-    let outside = opened != ui.ctx().cumulative_frame_nr() && !inside && ui.input(|input| input.pointer.any_pressed());
-    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
-    let chose_final = response.inner.action.as_deref().is_some_and(|id| !view_layout_menu::keep_open(id));
-    if outside || escape || chose_final {
+    if output.close {
         pen.popup = None;
         ui.memory_mut(|memory| memory.request_focus(ui.scope_id().with("view_layout")));
     }
-    pen.actions.extend(response.inner.action.map(|id| TabAction::LayoutMenu { id }));
+    pen.actions.extend(output.picked.map(|item| TabAction::LayoutMenu { id: item.id }));
 }
 
 /// The selected design strip can receive a view from another window.
@@ -3500,8 +3280,8 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
     let n = strip.tabs.len();
     let mut view_drop_zones = Vec::new();
     let mut actions = Vec::new();
-    // Each tab fits its name (up to MAX_FIT) while all of them fit; otherwise they share the room.
-    const MAX_FIT: f32 = 200.0;
+    // Each tab fits its name (up to TAB_NAME_MAX) and what follows it while all of them fit;
+    // otherwise they share the room.
     // The selected tab grows with a name being typed into it.
     let typed = strip.rename.as_ref().map(|r| r.text.clone());
     let view_typed = strip.view_rename.as_ref().map(|(k, r)| (*k, r.text.clone()));
@@ -3520,18 +3300,30 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
                     || (strip.clear_view_tabs && strip.views_as_tabs && !tab.views.is_empty()))
         })
         .map(|tab| {
+            let name = typed.as_deref().unwrap_or(tab.name);
+            let view_typed = view_typed.as_ref().map(|(k, text)| (*k, text.as_str()));
             let room = (x1 - x0 - new_tab_width - MIN_TAB * n.saturating_sub(1) as f32).max(0.0);
-            measure(ui, strip, &tab, typed.as_deref().unwrap_or(tab.name), view_typed.as_ref().map(|(k, text)| (*k, text.as_str())), room)
+            let g = measure(ui, strip, &tab, name, view_typed, room);
+            // With more designs open than fit beside it, the others go behind the » button before
+            // the selected tab is squeezed below what its pieces need.
+            if g.width + 0.5 < g.least && n > 1 {
+                let alone = (x1 - x0 - new_tab_width - MORE_BUTTON).max(0.0);
+                measure(ui, strip, &tab, name, view_typed, g.least.min(alone).max(room))
+            } else {
+                g
+            }
         });
     let selected = strip.selected;
     let kind_of = |i: usize| geom.as_ref().filter(|_| i == selected).map_or(SelectedLayout::Plain, |g| g.kind);
-    let natural: Vec<f32> = strip
+    // Each tab's natural width, the part of it that is its name's, and the least of that part:
+    // the name's first letter and "…", with its unsaved mark.
+    let sized: Vec<(f32, f32, f32)> = strip
         .tabs
         .iter()
         .enumerate()
         .map(|(i, tab)| {
             if let Some(g) = geom.as_ref().filter(|_| i == strip.selected) {
-                return g.width;
+                return (g.width, 0.0, 0.0);
             }
             let shown_name = match &typed {
                 Some(text) if i == strip.selected => text.clone(),
@@ -3543,12 +3335,20 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
             let plus = if small_plus(strip, i) { SMALL_PLUS } else { 0.0 };
             let count = if tab.views.len() > 1 { 7.0 + badge_width(ui, tab.views.len()) } else { 0.0 };
             let chevron = if folded(strip, i) { CHEVRON } else { 0.0 };
-            (text + 40.0 + badge + plus + chevron + count).clamp(72.0, MAX_FIT)
+            let name = text.min(TAB_NAME_MAX);
+            let font = crate::type_face::semibold(t.font_button);
+            let mark = if tab.dirty { text_width(ui, " •", font.clone()) } else { 0.0 };
+            let least = (least_name_width(ui, &shown_name, font) + mark).min(name);
+            ((name + 40.0 + badge + plus + chevron + count).max(72.0), name, least)
         })
         .collect();
+    let natural: Vec<f32> = sized.iter().map(|(width, _, _)| *width).collect();
     // A folded selected design keeps the room its name, count, + and chevron need, as an expanded
-    // one keeps its pill's.
-    let folded_w = folded(strip, selected).then(|| natural.get(selected).copied()).flatten();
+    // one keeps its pill's, as far as the strip has it: its name gives way first, never its buttons.
+    let folded_w = folded(strip, selected).then(|| sized.get(selected).copied()).flatten().map(|(width, name, least)| {
+        let room = x1 - x0 - new_tab_width - MIN_TAB * n.saturating_sub(1) as f32;
+        width.min(room).max(width - name + least)
+    });
     let reserved = geom.as_ref().map(|g| g.width).or(folded_w).map_or(0.0, |width| (width - MIN_TAB).max(0.0));
     let (first, shown, w) = tab_layout(n, strip.selected, x1 - x0 - reserved);
     let fit_all = shown == n && natural.iter().sum::<f32>() <= x1 - x0 - new_tab_width;
@@ -3683,9 +3483,9 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
             tab_shape(ui.painter(), &t, tr, active, lit || resp.has_focus());
         }
         let ink = if active || lit { t.app_bar_text } else { t.app_bar_text.gamma_multiply(0.7) };
-        let label = format!("{}{}", tab.name, if tab.dirty && plain { " •" } else { "" });
+        let mark = if tab.dirty && plain { " •" } else { "" };
         let font = if active { crate::type_face::semibold(t.font_button) } else { FontId::proportional(t.font_button) };
-        let g = ui.painter().layout_no_wrap(label, font, ink);
+        let g = ui.painter().layout_no_wrap(format!("{}{mark}", tab.name), font.clone(), ink);
         let text_size = g.size();
         let badge = if tab.security.is_some() { 18.0 } else { 0.0 };
         let plus = if small_plus(strip, i) { SMALL_PLUS } else { 0.0 };
@@ -3696,7 +3496,16 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         } else {
             (tr.left() + 13.0 + dot, name_w - badge)
         };
-        let tip = tab_tip(tab.name, tab.place, text_size.x > text_w);
+        let cut = text_size.x > text_w;
+        let tip = tab_tip(tab.name, tab.place, cut);
+        // A name too long for its room ends in "…", and the unsaved mark after it stays.
+        let (g, marked) = if cut {
+            let marked = ui.painter().layout_no_wrap(mark.to_string(), font.clone(), ink);
+            (elided_name(ui, tab.name, font, ink, (text_w - marked.size().x).max(0.0)), Some(marked))
+        } else {
+            (g, None)
+        };
+        let shown_w = g.size().x + marked.as_ref().map_or(0.0, |m| m.size().x);
         let clip = Rect::from_min_size(tr.min, vec2(text_x - tr.left() + text_w, tr.height()));
         match strip.rename.as_mut().filter(|_| active) {
             Some(rename) => {
@@ -3704,7 +3513,13 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
                 actions.extend(rename_field(ui, field, rename, &h));
             }
             None => {
-                ui.painter().with_clip_rect(clip).galley(pos2(text_x, tr.center().y - text_size.y / 2.0), g, ink);
+                let name_w = g.size().x;
+                let rise = egui::galley_cap_ink_rise(ui.painter(), &g);
+                let y = tr.center().y - text_size.y / 2.0 - rise;
+                ui.painter().with_clip_rect(clip).galley(pos2(text_x, y), g, ink);
+                if let Some(marked) = marked.filter(|m| !m.is_empty()) {
+                    ui.painter().with_clip_rect(clip).galley(pos2(text_x + name_w, y), marked, ink);
+                }
             }
         }
         if dot > 0.0 && tab.dirty {
@@ -3723,7 +3538,7 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
         let mut closing = !strip.pop_out && (resp.middle_clicked() || (!plain && pen.close_design));
         if plain {
             if tab.views.len() > 1 {
-                let at = pos2(text_x + text_size.x.min(text_w) + 7.0, tr.center().y);
+                let at = pos2(text_x + shown_w.min(text_w) + 7.0, tr.center().y);
                 count_badge(ui, at, tab.views.len(), false);
             }
             if plus > 0.0 {
@@ -3815,41 +3630,34 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
             ui.ctx().data_mut(|d| d.insert_temp(id, !d.get_temp::<bool>(id).unwrap_or(false)));
         }
         if tab_list_open(ui.ctx(), strip.id) {
-            let mut listed = None;
-            let resp = crate::Container::new(ui.ctx(), crate::Surface::Popup)
-                .area(id.with("area"))
-                .fixed_pos(pos2(mr.left(), r.bottom()))
-                .order(egui::Order::Foreground)
-                .show(ui.ctx(), |ui| {
-                    crate::menu::menu_frame(ui, |ui| {
-                        for (i, tab) in strip.tabs.iter().enumerate() {
-                            let label = format!("{}{}", tab.list_name, if tab.dirty { " •" } else { "" });
-                            if crate::list_picker(ui, &format!("{}{i}", h.more_row), &label, i == strip.selected).clicked() {
-                                listed = Some(i);
-                            }
-                        }
-                    })
-                });
-            let pressed_outside = ui.ctx().input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer() && !mresp.contains_pointer();
-            if listed.is_some() || pressed_outside {
-                ui.ctx().data_mut(|d| d.insert_temp(id, false));
+            let items: Vec<_> = strip
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(index, tab)| {
+                    crate::Item::action(&index.to_string(), &format!("{}{}", tab.list_name, if tab.dirty { " •" } else { "" }), "")
+                        .checked(index == strip.selected)
+                        .alias(&format!("{}{index}", h.more_row))
+                })
+                .collect();
+            let output = crate::Menu::popup(ui.ctx(), id.with("area"), crate::MenuAnchor::Rect(mr), &items, mresp.clicked());
+            if output.close {
+                ui.ctx().data_mut(|data| data.insert_temp(id, false));
             }
-            actions.extend(listed.map(TabAction::Select));
+            actions.extend(output.picked.and_then(|item| item.id.parse::<usize>().ok()).map(TabAction::Select));
         }
         x += 26.0;
     }
-    // The tab's menu.
-    if let Some((i, at)) = menu.filter(|(i, _)| *i < n) {
-        let resp = crate::Container::new(ui.ctx(), crate::Surface::Popup)
-            .area(menu_id.with("area"))
-            .fixed_pos(at)
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| crate::menu::menu_frame(ui, |ui| menu_rows(ui, strip.menu, i == strip.selected, n > 1, "", h.menu_row, None)));
-        if let Some(id) = &resp.inner {
-            actions.push(TabAction::Menu { tab: i, id: id.clone() });
+    // The tab's menu is the same shared menu as its view and overflow menus.
+    if let Some((index, at)) = menu.filter(|(index, _)| *index < n) {
+        let items = tab_menu_items(strip.menu, index == strip.selected, n > 1, "", h.menu_row, true);
+        let output = crate::Menu::popup(ui.ctx(), menu_id.with("area"), crate::MenuAnchor::Point(at), &items, false);
+        if let Some(item) = output.picked {
+            actions.push(TabAction::Menu { tab: index, id: item.id });
         }
-        let pressed_outside = ui.ctx().input(|x| x.pointer.any_pressed()) && !resp.response.contains_pointer();
-        menu = if resp.inner.is_some() || pressed_outside || ui.ctx().input(|x| x.key_pressed(egui::Key::Escape)) { None } else { Some((i, at)) };
+        if output.close {
+            menu = None;
+        }
     }
     ui.ctx().data_mut(|d| match menu {
         Some(m) => {
@@ -3887,103 +3695,9 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
     (actions, view_drop_zones)
 }
 
-/// A row of the File menu: what it runs (its `id`), its label, shortcut and kit icon.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FileItem {
-    pub id: String,
-    pub label: String,
-    pub key: String,
-    pub icon: String,
-    pub enabled: bool,
-}
-
-/// The File menu's rows, in order.
-#[derive(Clone, Debug, PartialEq)]
-pub enum FileRow {
-    /// A menu row with its shortcut.
-    Item(FileItem),
-    /// A plain button row, with an optional hover text.
-    Button {
-        item: FileItem,
-        tip: Option<String>,
-    },
-    /// A submenu of rows (Open Recent).
-    Sub {
-        label: String,
-        rows: Vec<FileRow>,
-    },
-    Separator,
-}
-
-/// The File menu drawn: the row chosen (its id), and whether the menu closes (a row was chosen or
-/// a click landed elsewhere).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct FileMenuOut {
-    pub chosen: Option<String>,
-    pub close: bool,
-}
-
-fn file_rows(ui: &mut egui::Ui, rows: &[FileRow], chosen: &mut Option<String>, in_sub: bool) {
-    for row in rows {
-        match row {
-            FileRow::Item(item) => {
-                let row = crate::Item::action(if item.id.starts_with("appbar:overflow:") { &item.id } else { &item.label }, &item.label, &item.icon)
-                    .key(&item.key)
-                    .on_if(item.enabled);
-                if crate::menu::list_row(ui, &row).is_some() {
-                    *chosen = Some(item.id.clone());
-                    if in_sub {
-                        ui.close();
-                    }
-                }
-            }
-            FileRow::Button { item, tip } => {
-                let response = crate::menu::button(ui, &item.label, &item.icon);
-                let response = match tip {
-                    Some(tip) => response.backing_on_hover_text(tip),
-                    None => response,
-                };
-                if response.clicked() {
-                    *chosen = Some(item.id.clone());
-                    if in_sub {
-                        ui.close();
-                    }
-                }
-            }
-            FileRow::Sub { label, rows } => {
-                crate::Menu::button(ui, label, |ui| file_rows(ui, rows, chosen, true));
-            }
-            FileRow::Separator => {
-                crate::Menu::separator(ui);
-            }
-        }
-    }
-}
-
-/// Draws the File menu's `rows` at `at` (under the File button) in the area `id`. `just_opened`:
-/// the click that opened it this pass is not a click elsewhere. The rows scroll when the menu would
-/// run past the window's bottom, so every row stays reachable in a short window.
-pub fn file_menu(ctx: &egui::Context, rows: &[FileRow], at: Pos2, id: egui::Id, just_opened: bool) -> FileMenuOut {
-    use crate::{Container, Surface};
-    let mut chosen = None;
-    // Room below `at` for the rows, less the menu frame's margins; never under three rows.
-    let room = (ctx.content_rect().bottom() - at.y - FILE_MENU_BOTTOM_GAP).max(FILE_MENU_MIN_ROOM);
-    let resp = Container::new(ctx, Surface::Popup).area(id).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
-        crate::Menu::show_frame(ui, crate::Menu::frame(), |ui| {
-            ui.set_min_width(190.0);
-            ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-            ui.visuals_mut().widgets.hovered.weak_bg_fill = Tokens::get().hover;
-            // `min_scrolled_height` lets the rows grow past the size the area kept from an earlier,
-            // shorter list, as the panel drop-downs do (#874); they still shrink to fit their content.
-            egui::ScrollArea::vertical().id_salt("file_menu_rows").max_height(room).min_scrolled_height(room).show(ui, |ui| {
-                file_rows(ui, rows, &mut chosen, false);
-            });
-        });
-    });
-    let close = chosen.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (!just_opened && resp.response.clicked_elsewhere());
-    FileMenuOut { chosen, close }
-}
+/// Compatibility names for the universal declarative menu definition.
+pub type FileItem = crate::Item;
+pub type FileRow = crate::Item;
 
 /// A hidden control, with its original action and enabled state.
 #[derive(Clone, Debug, PartialEq)]
@@ -4073,23 +3787,17 @@ pub fn overflow_menu(ctx: &egui::Context, rows: &[OverflowItem], button: Option<
         .filter(|row| !row.id.starts_with("space:"))
         .map(|row| {
             if row.id.starts_with("separator:") {
-                return FileRow::Separator;
+                return crate::Item::sep();
             }
-            FileRow::Item(FileItem {
-                id: format!("appbar:overflow:{}", row.id),
-                label: row.label.clone(),
-                key: String::new(),
-                icon: row.icon.clone(),
-                enabled: row.enabled,
-            })
+            crate::Item::action(&format!("appbar:overflow:{}", row.id), &row.label, &row.icon).on_if(row.enabled)
         })
         .collect();
     let just_opened = ctx.data(|d| d.get_temp::<u64>(id.with("opened"))) == Some(ctx.cumulative_pass_nr());
-    let out = file_menu(ctx, &menu_rows, button.left_bottom(), id.with("area"), just_opened);
+    let out = crate::Menu::popup(ctx, id.with("area"), crate::MenuAnchor::Rect(button), &menu_rows, just_opened);
     if out.close {
         ctx.data_mut(|d| d.insert_temp(id, false));
     }
-    out.chosen.and_then(|chosen| rows.iter().find(|r| format!("appbar:overflow:{}", r.id) == chosen && r.enabled).map(|r| r.action.clone()))
+    out.picked.and_then(|chosen| rows.iter().find(|r| format!("appbar:overflow:{}", r.id) == chosen.id && r.enabled).map(|r| r.action.clone()))
 }
 
 /// The workspace switcher at the ribbon's left end: the workspace's icon and name over a caption
