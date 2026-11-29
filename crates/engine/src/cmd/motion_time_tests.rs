@@ -337,6 +337,26 @@ fn an_imported_trajectory_starts_at_zero_and_never_ends_past_its_steps() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An import rounds its steps up (0.4 s at 3 Hz is 1.2 steps: 2); giving the study the rate it
+/// already has keeps them, where rounding the product again would cut the timeline to 1. Another
+/// rate still takes the steps its duration gives.
+#[test]
+fn the_same_rate_keeps_the_steps_an_import_rounded_up() {
+    let mut s = door();
+    let dir = folder("same-rate");
+    let path = file(&dir, "short.csv", "time,a\n0,0\n0.2,5\n0.4,10\n");
+    let r = run(&mut s, json!({"name": "Imported", "file": path, "columns": {"a": "Hinge"}, "sample_rate_hz": 3}));
+    assert_eq!((r["steps"].as_u64(), r["duration_s"].as_f64(), r["sample_rate_hz"].as_f64()), (Some(2), Some(0.4), Some(3.0)), "{r}");
+    let before = points(&mut s, "Imported", 0);
+    let r = run(&mut s, json!({"study": r["study"], "sample_rate_hz": 3}));
+    assert_eq!((r["steps"].as_u64(), r["duration_s"].as_f64(), r["sample_rate_hz"].as_f64()), (Some(2), Some(0.4), Some(3.0)), "{r}");
+    assert_points(&points(&mut s, "Imported", 0), &before);
+    // A genuine change of rate recomputes the steps from the duration, as before.
+    let r = run(&mut s, json!({"study": r["study"], "sample_rate_hz": 10}));
+    assert_eq!((r["steps"].as_u64(), r["duration_s"].as_f64(), r["sample_rate_hz"].as_f64()), (Some(4), Some(0.4), Some(10.0)), "{r}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A study with a rate plots per second by it, as with a `duration`.
 #[test]
 fn a_plot_of_a_timed_study_is_per_second() {

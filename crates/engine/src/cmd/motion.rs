@@ -1200,6 +1200,9 @@ fn study_timing(s: &Session, p: &Value, cmd: &str, existing: Option<usize>, step
         (Some(d), None) => (Some(d), Some(timed(d, rate_hz)?)),
         (None, Some(_)) => (None, None),
         (None, None) => match (rate_in, old_duration) {
+            // The same rate (within the tolerance `motion.study` uses to tell a new rate) keeps the steps:
+            // an import rounded them up from `duration_s` × rate, and `round` would cut one off.
+            (Some(r), Some(d)) if old_rate.is_some_and(|before| (before - r).abs() <= before * 1e-12) => (Some(d), None),
             (Some(_), Some(d)) => (Some(d), Some(timed(d, rate_hz)?)),
             _ => (old_duration, None),
         },

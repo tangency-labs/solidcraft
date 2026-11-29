@@ -12,7 +12,6 @@
 //! because of them.
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_geom::Vec3Geom;
 
 use super::CommandSpec;
@@ -21,7 +20,7 @@ use crate::params::{bad, bool_, num, string_list};
 use crate::schema::fastener_checks::{FastenerCheck, FastenerChecks, FastenerChecksParams, MAX_EDGE_DISTANCE, NearestFace, ToolClearance};
 use crate::schema::parts::InsertedPart;
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{EngineError, Result, Session};
+use crate::{EngineError, Result, Session, Vec3};
 
 const CONTRACT: TypedContract<FastenerChecksParams> = TypedContract::new();
 
