@@ -5097,6 +5097,37 @@ fn appearances_by_face_body_and_component() {
     assert!(s.execute("appearance.assign", &json!({"faces": [[500, 500, 500]], "color": "#ffffff"})).is_err(), "no face there");
 }
 
+/// A face look on a counterbore's floor does not move to the top face, which lies within pick
+/// distance of its point, while the counterbore is suppressed, rolled back or deleted (#23861).
+#[test]
+fn a_face_look_waits_unattached_while_the_feature_that_made_its_face_is_gone() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Bloc", "body_name": "Bloc"}));
+    run(&mut s, "solid.hole", json!({"face": [20, 15, 10], "position": [20, 15, 10], "diameter": 10, "depth": 1, "name": "Lamage"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 9]], "color": "#ff0000"}));
+    let floor = |s: &mut Session| {
+        let faces = run(s, "appearance.list", json!({"body": "Bloc"}))["body"]["faces"].clone();
+        let faces = faces.as_array().cloned().unwrap_or_default();
+        faces.iter().map(|f| f["face"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    let on_floor = floor(&mut s);
+    assert_eq!(on_floor.len(), 1, "the look is on the counterbore floor");
+    for (gone, back) in [
+        (
+            ("timeline.suppress", json!({"feature": "Lamage", "suppressed": true})),
+            ("timeline.suppress", json!({"feature": "Lamage", "suppressed": false})),
+        ),
+        (("timeline.roll_to", json!({"feature": "Bloc"})), ("timeline.roll_to", json!({}))),
+        (("timeline.delete", json!({"feature": "Lamage"})), ("edit.undo", json!({}))),
+    ] {
+        run(&mut s, gone.0, gone.1.clone());
+        assert_eq!(floor(&mut s), Vec::<u64>::new(), "{}: no face keeps the look, the top face least", gone.0);
+        assert_eq!(s.doc.appearances.faces.len(), 1, "{}: the look is kept for when the face comes back", gone.0);
+        run(&mut s, back.0, back.1);
+        assert_eq!(floor(&mut s), on_floor, "{}: back on the floor", back.0);
+    }
+}
+
 /// The evaluation cache gives exactly what evaluating from scratch gives, through edits,
 /// suppression, roll-back, undo and redo.
 #[test]
