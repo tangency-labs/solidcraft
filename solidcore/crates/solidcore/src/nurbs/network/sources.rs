@@ -219,10 +219,12 @@ impl Piece {
         Ok(out)
     }
 
-    /// The first derivative at the parameter `t` (from the left of a knot where `left`).
-    fn derivative(&self, k: &Kernel, t: f64, left: bool) -> Option<Vec3> {
+    /// The first derivative at the parameter `t`; at a knot, of the span above `t` where
+    /// `above`, else of the span below it. (The kernel's `from_left` takes the span that
+    /// starts at `t`, [`Side::Left`].)
+    fn derivative(&self, k: &Kernel, t: f64, above: bool) -> Option<Vec3> {
         match &self.curve {
-            PieceCurve::Kernel(c) => c.evaluate(k, t, 1, left, true).ok()?.get(1).copied(),
+            PieceCurve::Kernel(c) => c.evaluate(k, t, 1, above, true).ok()?.get(1).copied(),
             PieceCurve::Traced(c) => c.parameter_derivs(t).map(|(_, d1)| d1),
         }
     }
@@ -239,10 +241,13 @@ fn span_point(k: &Kernel, p: &Piece, [a, z]: [f64; 2], f: f64) -> Option<Vec3> {
 }
 
 /// The tangent of a piece at the fraction `f` of the way along it, in the chain's direction.
+/// At a knot it is taken on the side the piece covers: above the knot where the chain enters a
+/// piece that runs toward higher parameters or leaves one that runs toward lower ones, below
+/// it otherwise.
 fn tangent(k: &Kernel, p: &Piece, f: f64) -> Option<Vec3> {
     let [a, z] = p.interval;
     let t = a + (z - a) * f.clamp(0.0, 1.0);
-    let d1 = p.derivative(k, t, f >= 1.0)?;
+    let d1 = p.derivative(k, t, (f < 1.0) != (z < a))?;
     Some(if z < a { -d1 } else { d1 })
 }
 
@@ -721,6 +726,56 @@ mod tests {
         );
         assert!(near(chain.point(0.25).unwrap(), v(w, w, 0.0), 1e-12));
         assert!(near(chain.point(0.75).unwrap(), v(-w, w, 0.0), 1e-12));
+    }
+
+    /// A degree-one spline with a full knot at 0.5, from (0, 0, 0) to (1, 0, 0) to (1, 1, 0).
+    /// Over [0.5, 0] the chain enters it at the knot, at (1, 0, 0), and runs toward the origin:
+    /// its tangent there is the lower span's, −x, not the upper span's, −y. Over [0, 0.5] it
+    /// leaves at the knot along +x, and over [0.5, 1] it enters there along +y.
+    #[test]
+    fn a_piece_takes_its_tangent_on_its_own_side_of_a_knot() {
+        let k = Kernel::default();
+        let record = CurveRecord::Spline {
+            knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            points: vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+        };
+        let piece = |interval: [f64; 2]| Piece::of_record(&k, &record, interval).unwrap().unwrap();
+        let unit_of = |d: Option<Vec3>| d.map(|d| d / d.length()).unwrap();
+        let back = piece([0.5, 0.0]);
+        // the knot is inside the kernel's curve: above it the curve runs along +y, below it
+        // along +x
+        let knot = back.interval[0];
+        assert!(near(
+            unit_of(back.derivative(&k, knot, true)),
+            v(0.0, 1.0, 0.0),
+            1e-9
+        ));
+        assert!(near(
+            unit_of(back.derivative(&k, knot, false)),
+            v(1.0, 0.0, 0.0),
+            1e-9
+        ));
+        for f in [0.0, 1.0] {
+            assert!(
+                near(unit_of(tangent(&k, &back, f)), v(-1.0, 0.0, 0.0), 1e-9),
+                "{f}"
+            );
+        }
+        assert!(near(
+            unit_of(tangent(&k, &piece([0.0, 0.5]), 1.0)),
+            v(1.0, 0.0, 0.0),
+            1e-9
+        ));
+        assert!(near(
+            unit_of(tangent(&k, &piece([0.5, 1.0]), 0.0)),
+            v(0.0, 1.0, 0.0),
+            1e-9
+        ));
+        assert!(near(
+            unit_of(tangent(&k, &piece([1.0, 0.5]), 1.0)),
+            v(0.0, -1.0, 0.0),
+            1e-9
+        ));
     }
 
     /// Sketch pieces that miss each other by more than the sketch gap are refused; a chain of
