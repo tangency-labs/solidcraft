@@ -22,7 +22,7 @@ const STRETCH_CONTRACT: TypedContract<StretchParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.stretch", "Stretch", crate::checked!("solid.stretch", stretch))
     .at("SOLID", "MODIFY")
-    .icon("move")
+    .icon("stretch")
     .contract(&STRETCH_CONTRACT)
     .output(output_schema_for::<StretchResult>)
     .params("body?: solid name (default: the selected body); stretches?: [{direction, from?, at?, distance}] (one to three, each along a different axis, applied in order; instead of the one stretch given by the fields below); direction: +x|-x|+y|-y|+z|-z (the way the moving side goes, in the body's component; the opposite side stays put); from?: [x,y,z] (a point on a face the cut is measured from; default: the side that stays put); at?: length expr (the cut plane's distance along the direction from `from`, or from the side that stays put; default: half the body's size along the direction, or 0 past `from`); distance: length expr (positive stretches, negative shrinks by taking a slice out): the body is cut square to the direction and the part beyond moves, the gap filled with the body's own section, so holes, rounds and walls keep their size. Refused, naming the face, where the body is not the same shape all along the direction at the cut; a refused shrink says how far it can go. A Stretch feature in the body's component; edit_sketch?: bool (default false: when the body was made by an Extrude of a sketch, grow the sketch's dimensions that span each cut, or the Extrude's depth, instead of adding a Stretch step, if the part they rebuild is the stretched one; otherwise a Stretch step, the reply's sketch_not_edited saying why); name?")];
