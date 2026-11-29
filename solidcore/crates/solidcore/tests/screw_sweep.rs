@@ -304,10 +304,12 @@ fn square_tooth_volume_is_pappus() {
 /// `2 pi * 3 * 8 * 2.5 = 120 pi`.
 #[test]
 fn a_section_with_an_edge_on_the_axis_builds_its_coil() {
+    // a section, pitch, turns, radial law and expected volume
+    type Case<'a> = (Vec<(f64, f64)>, f64, f64, Option<&'a [(f64, f64)]>, f64);
     let mut k = Kernel::default();
     let rectangle = vec![(0.0, -1.0), (4.0, -1.0), (4.0, 1.0), (0.0, 1.0)];
     let moved: &[(f64, f64)] = &[(0.0, 0.5), (3.0, 0.5)];
-    let mut cases: Vec<(Vec<(f64, f64)>, f64, f64, Option<&[(f64, f64)]>, f64)> = Vec::new();
+    let mut cases: Vec<Case<'_>> = Vec::new();
     for (section, expected) in [
         (rectangle.clone(), 96.0 * PI),
         (vec![(0.0, -1.0), (4.0, -1.0), (0.0, 1.0)], 32.0 * PI),
