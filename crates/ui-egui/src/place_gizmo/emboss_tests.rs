@@ -395,10 +395,13 @@ fn profiles_moved_off_the_face_keep_their_handles_level_with_it() {
 
 #[test]
 fn without_a_target_face_the_marker_stands_in_the_sketch_and_moves_the_profiles_in_it() {
-    // The sketch lies on the plate's top, and no Target Face is picked: the plain emboss.
+    // The sketch lies on the plate's top, and the Target Face the dialog filled in with it is
+    // cleared: the plain emboss.
     let mut h = plate();
     let sketch = badge(&mut h, json!({"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}));
     emboss(&mut h, sketch, None);
+    h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+    h.settle();
     let (base, n) = place(&h);
     assert!(base.dist(Vec3::new(20.0, 14.0, 10.0)) < 1e-9 && n.dist(Vec3::Z) < 1e-9, "at the middle of the profile, in its sketch: {base:?} {n:?}");
     drag_marker(&mut h, [50.0, 34.0, 10.0]);

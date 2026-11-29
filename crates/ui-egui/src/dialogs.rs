@@ -842,8 +842,9 @@ pub struct Dialog {
     /// next frame (#22388).
     pub(crate) opened: u64,
     /// The sketch whose profiles an Emboss last looked for a Target Face under
-    /// ([`prefill_emboss_face`]), so a face cleared by hand stays cleared.
-    pub(crate) emboss_prefilled: Option<u64>,
+    /// ([`prefill_emboss_face`]), so a face cleared by hand stays cleared, and the face it filled
+    /// in while no pick has replaced it.
+    pub(crate) emboss_prefilled: Option<(u64, Option<Sel>)>,
 }
 
 /// A new [`Dialog::opened`].
@@ -9692,10 +9693,23 @@ pub(crate) fn prefill_emboss_face(s: &Session, d: &mut Dialog) {
     }) else {
         return;
     };
-    if d.emboss_prefilled == Some(sketch) || d.inputs.get(1).is_none_or(|i| !i.items.is_empty()) {
+    if let Some((done, filled)) = &mut d.emboss_prefilled
+        && *done == sketch
+    {
+        // The first face picked by hand takes the filled-in one's place rather than joining it.
+        if let (Some(face), Some(input)) = (filled.as_ref(), d.inputs.get_mut(1))
+            && input.items.len() > 1
+            && input.items.first() == Some(face)
+        {
+            input.items.remove(0);
+            *filled = None;
+        }
         return;
     }
-    d.emboss_prefilled = Some(sketch);
+    if d.inputs.get(1).is_none_or(|i| !i.items.is_empty()) {
+        return;
+    }
+    d.emboss_prefilled = Some((sketch, None));
     let st = crate::open_meshing::session_world(s);
     let Some(ss) = st.sketch(sketch) else { return };
     let plane = ss.plane;
@@ -9718,7 +9732,8 @@ pub(crate) fn prefill_emboss_face(s: &Session, d: &mut Dialog) {
         }
     }
     if let (Some(face), Some(input)) = (found, d.inputs.get_mut(1)) {
-        input.items = vec![face];
+        input.items = vec![face.clone()];
+        d.emboss_prefilled = Some((sketch, Some(face)));
     }
 }
 

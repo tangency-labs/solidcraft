@@ -1524,7 +1524,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             if !target_face {
                 // Whichever of the two the scope's response counts as, the tip shows.
                 let why = tr!("ui.emboss_stop_at_edge_needs_face");
-                stop.response.backing_on_hover_text(why.clone()).backing_on_disabled_hover_text(why);
+                stop.response.backing_on_hover_text(why).backing_on_disabled_hover_text(why);
             }
             // Where the profiles go on the face, apart from where the sketch has them (#20386):
             // along the sketch's x and y, and turned about their middle.
