@@ -739,6 +739,16 @@ pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
 }
 
+/// Face `face` of a body alone, as a surface body of one face (its edges and vertices only).
+pub(crate) fn face_sheet(body: &Body, face: usize) -> Result<Body> {
+    body.require_brep("face sheet")?;
+    let r = body.record();
+    if face >= r.faces.len() {
+        return Err(invalid("the body has no such face"));
+    }
+    taken(body, r, &[(face, false)])
+}
+
 /// The three faces of a surface body rounded between two surfaces, each as its own surface body:
 /// the face at `a`, the face at `b` and the round (the face the body's history says the fillet
 /// made from an edge), in that order. Their histories are over `[body]`. A point nearer the round

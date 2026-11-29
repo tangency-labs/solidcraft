@@ -62,6 +62,7 @@ use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::round_room::rounds_cross;
+use solidcore::blend::seam_pieces::chain_off_short_seam_pieces;
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -3985,6 +3986,18 @@ fn chamfer_sides_impl(
             }
         }
         let expect = Expect::under(k, b, Proof::default(), contract)?;
+        // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
+        // the seam moved off the chain first, the pieces joined (#19691)
+        let off = chain_off_short_seam_pieces(k, b, &picked, size.right_wedge_reach());
+        let (picked, faces) = match off? {
+            Some(kept) => (
+                kept.iter()
+                    .filter_map(|&i| picked.get(i).copied())
+                    .collect(),
+                kept.iter().filter_map(|&i| faces.get(i).copied()).collect(),
+            ),
+            None => (picked, faces),
+        };
         let p = Pass {
             edges: &picked,
             section: Section::Chamfer {

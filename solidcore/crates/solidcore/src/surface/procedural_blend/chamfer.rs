@@ -73,6 +73,23 @@ pub enum ChamferKind {
     Setbacks,
 }
 
+impl ChamferSize {
+    /// The larger of the two setbacks these sizes give at a right wedge (module docs:
+    /// `d_2 = d tan theta` for a distance and an angle, `c / sqrt 2` for a chord): how far the
+    /// chamfer reaches from its edge where the supports meet square. An angle the right wedge
+    /// does not take (`theta >= pi / 2`) reaches its distance.
+    pub fn right_wedge_reach(&self) -> f64 {
+        match *self {
+            Self::Distances([a, b]) => a.max(b),
+            Self::DistanceAngle { distance, angle } if angle < PI / 2.0 => {
+                distance.max(distance * det::tan(angle))
+            }
+            Self::DistanceAngle { distance, .. } => distance,
+            Self::Chord(c) => c / std::f64::consts::SQRT_2,
+        }
+    }
+}
+
 /// A chamfer's sizes and the wedge angle they were converted to offsets at.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChamferDefinition {

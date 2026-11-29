@@ -233,6 +233,19 @@ pub enum Error {
         /// The join's index: after piece `join`.
         join: usize,
     },
+    /// A sweep turning with its path of lines and arcs whose section, square to the path where
+    /// it starts, reaches further in than an arc of the path is round: past the arc's centre,
+    /// where that part of the section would turn back through the walls either side (no
+    /// solid). `piece` is the arc's index in the path, `reach` how
+    /// far in from the path the section reaches there, `radius` the arc's radius.
+    SectionPastCorner {
+        /// The arc's index in the path.
+        piece: usize,
+        /// How far in from the path the section reaches, toward the arc's centre.
+        reach: f64,
+        /// The arc's radius.
+        radius: f64,
+    },
     /// The curves bounding a patch (`crate::surface`) that do not meet end to end: the end of
     /// curve `join` is not proved within the model's zone tolerance of an end of the next one
     /// (for the last join, `join + 1` the number of curves, of the first), `gap` apart (the
@@ -361,6 +374,11 @@ pub enum Error {
         /// How many nearest points the wider solve found.
         found: usize,
     },
+    /// A Boolean whose intersection loop is left open across the cut: the curves where the
+    /// operands' boundaries meet do not close, and the faces flooded across the gap cannot take
+    /// one class (`docs/booleans.md` §8). The operation refuses rather than return a body
+    /// that keeps or drops a face set wholesale. Status `SM_ERR`.
+    LoopLeftOpen(OpenLoop),
     /// A record the conversion cannot carry to the kernel, and why.
     Record(String),
     /// The kernel panicked; the session caught it: the call, then the panic's message.
@@ -595,6 +613,7 @@ impl Error {
             Error::DraftCornerRefused { .. } => "DraftCornerRefused",
             Error::PathUndecided { .. } => "PathUndecided",
             Error::PathGap { .. } => "PathGap",
+            Error::SectionPastCorner { .. } => "SectionPastCorner",
             Error::BoundaryGap { .. } => "BoundaryGap",
             Error::NoCrossing { .. } => "NoCrossing",
             Error::NetworkGap { .. } => "NetworkGap",
@@ -610,6 +629,7 @@ impl Error {
             Error::DefinitionNotCertified { .. } => "DefinitionNotCertified",
             Error::Reentered => "Reentered",
             Error::NotOneFoot { .. } => "NotOneFoot",
+            Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
             Error::Unported(..) => "Unported",
@@ -626,6 +646,33 @@ impl Error {
             Error::Dome(..) => "Dome",
         }
     }
+}
+
+/// What shows a Boolean's intersection loop is left open across the cut ([`Error::LoopLeftOpen`]).
+/// Both read the same message; which a cut reaches first can differ by platform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum OpenLoop {
+    /// A face took its class at one common edge, and a point of it stepped off another common
+    /// edge lies on the other side of the other operand's boundary (the kernel's
+    /// `BooleanFailure::LoopLeftOpenAcrossCut`). The indices are of the operand's own faces
+    /// and edges in the kernel's B-rep (not a record's order).
+    SectorsDisagree {
+        /// The face.
+        face: u32,
+        /// The common edge whose sector disagrees.
+        edge: u32,
+        /// Whether they are the second operand's.
+        in_other: bool,
+    },
+    /// Closing the loop along an edge would give the edge a tolerance pointer test 59 refuses on
+    /// the result (the kernel's `BooleanFailure::EdgeMergeOverreaches`).
+    EdgeOverreaches {
+        /// The tolerance covering the gap would need.
+        needed: f64,
+        /// The check's limit it reaches: 1000 times the result's body tolerance.
+        limit: f64,
+    },
 }
 
 /// Why the kernel refuses an offset or a draft ([`Error::OffsetRefused`]), as its
@@ -1184,6 +1231,14 @@ impl std::fmt::Display for Error {
                 "the sweep path's pieces {join} and {} do not meet",
                 join.saturating_add(1)
             ),
+            Error::SectionPastCorner {
+                piece,
+                reach,
+                radius,
+            } => write!(
+                f,
+                "the sweep's section reaches {reach} in from the path, past the centre of its arc {piece} of radius {radius}"
+            ),
             Error::BoundaryGap { join, gap } => write!(
                 f,
                 "the boundary curves {join} and {} do not meet: {gap} apart",
@@ -1232,6 +1287,10 @@ impl std::fmt::Display for Error {
                 "solidcore-ops was called from inside a call or the failure callback"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
+            // one message for both: which a cut reaches first can differ by platform
+            Error::LoopLeftOpen(_) => f.write_str(
+                solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
+            ),
             Error::NotOneFoot { found } => write!(
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
@@ -1318,6 +1377,7 @@ pub(crate) fn status(e: SolidError) -> Error {
 
 /// [`status`]'s typing of the kernel error `e`.
 fn typed(e: SolidError) -> Error {
+    use solidcore::error::boolean::BooleanFailure;
     use solidcore::error::intersect::IntersectFailure;
     use solidcore::error::mass::MassFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
@@ -1354,6 +1414,31 @@ fn typed(e: SolidError) -> Error {
             Error::Refused {
                 operation: e.operation(),
                 reason: MassFailure::MESH_VOLUME_SIGN_UNCERTAIN_REASON,
+            }
+        }
+        // a Boolean whose intersection loop is left open across the cut, by its type
+        e if matches!(
+            e.boolean_failure(),
+            Some(
+                BooleanFailure::EdgeMergeOverreaches { .. }
+                    | BooleanFailure::LoopLeftOpenAcrossCut { .. }
+            )
+        ) =>
+        {
+            match e.boolean_failure() {
+                Some(&BooleanFailure::EdgeMergeOverreaches { needed, limit }) => {
+                    Error::LoopLeftOpen(OpenLoop::EdgeOverreaches { needed, limit })
+                }
+                Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                    face,
+                    edge,
+                    in_other,
+                }) => Error::LoopLeftOpen(OpenLoop::SectorsDisagree {
+                    face: face.index(),
+                    edge: edge.index(),
+                    in_other,
+                }),
+                _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
             }
         }
         // compute_point_parameters' ambiguous point solve, by its type: the status stays `SM_ERR`
