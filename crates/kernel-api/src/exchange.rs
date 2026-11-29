@@ -6,7 +6,7 @@
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::document::Model;
 use cadmpeg_ir::ids::{BodyId, EdgeId, FaceId, RegionId};
-use solidcore_record::brep::Brep;
+use solidcore_record::brep::{Brep, Surface};
 
 use crate::Backend;
 
@@ -73,11 +73,20 @@ pub struct CadirWritten {
 #[error("{0}")]
 pub struct CadirRefused(pub String);
 
+/// Why a record could not be written as native STEP geometry.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct StepRefused(pub String);
+
 /// The exchange helpers of one kernel ([`crate::OpKind::Exchange`]).
 pub trait Exchange: Backend {
     /// `text` as a STEP string literal: quoted, with its quotes and backslashes escaped and the
     /// characters outside STEP's basic set written as its escapes.
     fn step_string(&self, text: &str) -> String;
+    /// A record's solids and sheets as STEP part 21, using parameter surfaces for faces selected
+    /// by `use_form`, for exchange formats that cannot represent those analytic surface kinds.
+    /// Non-finite geometry is refused.
+    fn step_brep_with_forms(&self, record: &Brep, name: &str, use_form: fn(&Surface) -> bool) -> Result<String, StepRefused>;
     /// Every body region of `ir` read into a record, its pcurves without a closed form made as
     /// this kernel's STEP import makes them.
     fn read_cadir(&self, ir: &CadIr) -> CadirBodies;
