@@ -19505,9 +19505,24 @@ fn height_at(st: &ModelState, face: Option<(usize, usize)>, plane: &Plane, centr
     }
     // A curved or slanted face: where the profile's middle meets it. A surface round the sketch
     // plane is met both ways, and the end is on the side the pick is on (#23614): the level nearer
-    // the pick's, the one along the normal when they are as near.
-    let [along, against] =
-        [n, n * -1.0].map(|dir| ray_face(b, centre, dir).filter(|(_, hit_face)| *hit_face == fi).map(|(t, _)| h(centre + dir * t)));
+    // the pick's, the one along the normal when they are as near. A face the line crosses more
+    // than once (a sphere, met going in and coming out) ends at the crossing nearer the pick's
+    // level, not the first one each way (#23669): every exact crossing ahead of the middle, a
+    // meeting at the middle itself (a sketch on the face, within the body's tolerance of it) not
+    // being an end. A mesh body has no exact crossings: its first hit each way.
+    let on_face = b.body.record().tolerance;
+    let nearest = |dir: Vec3| -> Option<f64> {
+        let away = |level: f64| (level - h(p)).abs();
+        match b.body.face_hits_by_ray(centre.into(), dir.into()) {
+            Ok(hits) => hits
+                .into_iter()
+                .filter(|hit| hit.face == fi && hit.distance > on_face)
+                .map(|hit| h(centre + dir * hit.distance))
+                .min_by(|x, y| away(*x).total_cmp(&away(*y))),
+            Err(_) => ray_face(b, centre, dir).filter(|(_, hit_face)| *hit_face == fi).map(|(t, _)| h(centre + dir * t)),
+        }
+    };
+    let [along, against] = [n, n * -1.0].map(nearest);
     let away = |level: f64| (level - h(p)).abs();
     match (along, against) {
         (Some(along), Some(against)) if away(against) < away(along) => against,
@@ -19834,8 +19849,11 @@ fn footprint_points(plane: &Plane, regions: &[Region2]) -> Vec<Vec3> {
 /// Tools run through `target`, cut back to the surface of its face `face` offset by `offset`
 /// along `travel`, the direction the extent runs (a negative offset: that far short of the face):
 /// each tool split by the face's offset sheet (`offset_sheet`), extended, keeping the piece(s)
-/// that touch the start (a plane face of the piece at `dist_to_start` 0). The kernel refuses the offset for some
-/// surfaces (#8137): the feature then fails with that reason rather than ending somewhere else.
+/// that touch the start (a plane face of the piece at `dist_to_start` 0). A sphere's offset is
+/// the sphere about its centre grown or shrunk by the offset on the crossing the pick is on
+/// ([`kernel::split_at_offset_sphere`], #23669), with no offset sheet. The kernel refuses the
+/// offset for some surfaces (#8137): the feature then fails with that reason rather than ending
+/// somewhere else.
 /// `near` is a point on the face (the To pick). With no offset, see [`trim_to_face`].
 fn trim_to_offset_face(
     tools: Vec<Traced>,
@@ -19848,13 +19866,27 @@ fn trim_to_offset_face(
     operand: fn(&ModelBody) -> Traced,
 ) -> Result<Vec<Traced>> {
     let target_traced = operand(target);
-    let sheet = offset_sheet(target, face, near, travel, offset)?;
-    // Split where each tool crosses the sheet the way it does at the pick (#20389).
-    let split = tools.iter().map(|t| kernel::split_at_facing_side(&t.body, &sheet, 0, near, travel)).collect::<std::result::Result<Vec<_>, _>>().map_err(|e| {
-        DocError::Invalid(format!(
-            "not supported yet: To Object with an offset from this face: the extent cannot be cut by its offset surface ({e}); use a Distance, or an offset of 0"
-        ))
-    })?;
+    let split = if matches!(kernel::face_surface(&target.body, face), Some(kernel::FaceSurface::Sphere { .. })) {
+        // A sphere: its own sphere grown or shrunk by the offset, exactly, on the crossing the
+        // pick is on (#23669); no offset sheet to build. Refused in words, never the kernel's.
+        tools.iter().map(|t| kernel::split_at_offset_sphere(&t.body, &target.body, face, near, travel, offset)).collect::<std::result::Result<Vec<_>, _>>().map_err(
+            |e| match e {
+                e @ kernel::KernelError::Internal(_) => DocError::Kernel(e),
+                kernel::KernelError::Invalid(why) => DocError::Invalid(why),
+                _ => DocError::Invalid(
+                    "not supported yet: To Object with an offset from this sphere: the offset sphere meets the side of the profile too nearly along it (it only grazes it) for the kernel to cut the extent there; use an offset a little larger or smaller, or a Distance".into(),
+                ),
+            },
+        )?
+    } else {
+        let sheet = offset_sheet(target, face, near, travel, offset)?;
+        // Split where each tool crosses the sheet the way it does at the pick (#20389).
+        tools.iter().map(|t| kernel::split_at_facing_side(&t.body, &sheet, 0, near, travel)).collect::<std::result::Result<Vec<_>, _>>().map_err(|e| {
+            DocError::Invalid(format!(
+                "not supported yet: To Object with an offset from this face: the extent cannot be cut by its offset surface ({e}); use a Distance, or an offset of 0"
+            ))
+        })?
+    };
     let mut out = Vec::new();
     for (t, parts) in tools.iter().zip(split) {
         for part in parts {

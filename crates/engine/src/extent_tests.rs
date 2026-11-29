@@ -1481,7 +1481,7 @@ fn a_cut_to_a_sphere_with_a_to_offset_ends_on_the_offset_sphere() {
     let cap = |r: f64| (2.0 * PI / 3.0) * (r.powi(3) - (r * r - a * a).powf(1.5));
     let ball = 4.0 / 3.0 * PI * big.powi(3);
     for t in [0.0f64, 1e-9, 1e-3, 0.1, 0.5] {
-        for offset in [-0.5f64, -0.01, 0.01, 0.5, 1.0] {
+        for offset in [-0.5f64, -0.01, 0.01, 0.5, 1.0, 1.5] {
             let mut s = Session::default();
             run(&mut s, "solid.sphere", json!({"radius": big, "center": [0, 0, 0], "body_name": "Ball"}));
             run(&mut s, "sketch.create", json!({"plane": {"origin": [big, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}, "name": "cs"}));
@@ -1496,7 +1496,9 @@ fn a_cut_to_a_sphere_with_a_to_offset_ends_on_the_offset_sphere() {
             if offset > 0.0 {
                 let r = big - offset;
                 if r <= a {
-                    assert!(res.is_err() || removed < ball, "{ctx}");
+                    // The offset sphere is narrower than the profile: the rim of the profile
+                    // never meets it, so the extrude is refused and nothing is cut.
+                    assert!(res.is_err() && removed.abs() < 1e-6, "{ctx}");
                     continue;
                 }
                 let want = cap(big) - cap(r);
@@ -1826,4 +1828,190 @@ fn a_pattern_of_a_cut_that_splits_its_to_face_ends_each_copy_on_it() {
     let all = whole - run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
     assert!((one - 69.638637155).abs() < 1e-6, "one cut removes {one}");
     assert!((all - 4.0 * one).abs() < 1e-6, "four copies remove {all}, one cut {one}");
+}
+
+/// The volume of a ball of radius `r` about the origin inside the coaxial cylinder of radius
+/// `a` (`a <= r`), on one side of the plane through the centre square to the axis: the integral
+/// over the disk of radius `a` of the height `sqrt(r² - ρ²)`, `2π ∫₀ᵃ ρ sqrt(r² - ρ²) dρ`
+/// `= (2π/3)(r³ - (r² - a²)^1.5)`.
+fn sphere_cap(r: f64, a: f64) -> f64 {
+    (2.0 * PI / 3.0) * (r.powi(3) - (r * r - a * a).powf(1.5))
+}
+
+/// The same half-ball height `sqrt(r² - ρ²)` integrated over a disk of radius `a` whose centre is
+/// `c` off the axis (`c + a <= r`), for an off-axis profile: in polar coordinates about the disk's
+/// centre (`ρ² = c² + s² + 2cs sin ψ`), Simpson's rule in `s` and the trapezoid rule in `ψ` (exact
+/// to rounding for a smooth periodic integrand), each fine enough to be good to 1e-9 here.
+fn sphere_cap_off_axis(r: f64, a: f64, c: f64) -> f64 {
+    let (ns, nk) = (400usize, 512usize);
+    let ds = a / ns as f64;
+    let dk = 2.0 * PI / nk as f64;
+    let ring = |s: f64| -> f64 { (0..nk).map(|k| (r * r - (c * c + s * s + 2.0 * c * s * (k as f64 * dk).sin())).sqrt()).sum::<f64>() * dk * s };
+    let mut sum = ring(0.0) + ring(a);
+    for i in 1..ns {
+        sum += ring(i as f64 * ds) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    sum * ds / 3.0
+}
+
+/// A ball of radius 2.5 about the origin cut by a circle of radius `a` about `(0, cy)` on a
+/// sketch square to x at `x = px`, run along -x To the pick `to` on the ball with offset `d`:
+/// the result and the volume removed.
+fn ball_cut_to(px: f64, cy: f64, a: f64, to: [f64; 3], d: f64) -> (Result<Value, String>, f64) {
+    let big = 2.5f64;
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": big, "center": [0, 0, 0], "body_name": "Ball"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [px, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}, "name": "cs"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, cy], "radius": a}));
+    run(&mut s, "sketch.finish", json!({}));
+    let res = s.execute("solid.extrude", &json!({"sketch": "cs", "operation": "cut", "direction": "negative", "to": to, "to_offset": d}));
+    let left = body(&mut s, "Ball")["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    (res.map_err(|e| e.to_string()), 4.0 / 3.0 * PI * big.powi(3) - left)
+}
+
+/// A To pick on the far side of a ball, the side the extrude comes out of it, ends the cut on that
+/// side's offset sphere wherever the profile lies: off the axis, on a sketch clear of the ball, or
+/// on a tilted sketch, not on the near side the line from the profile's middle meets first
+/// (#23669). The offset is past the face along the travel, so out of the ball there: the sphere
+/// of radius `r = R + d`. The tool runs from the near face `sqrt(R² - ρ²)` ahead of the centre to
+/// `sqrt(r² - ρ²)` behind it, so it takes `cap(R) + cap(r)` ([`sphere_cap`]); an offset out past
+/// the ball (`r > R`) takes the whole of the tube through it, `2 cap(R)`.
+#[test]
+fn a_cut_to_the_far_side_of_a_sphere_with_a_to_offset_ends_on_the_far_offset_sphere() {
+    let (big, a) = (2.5f64, 1.25f64);
+    for px in [2.5f64, 3.0] {
+        for d in [-1.0f64, -0.5, -0.3, -0.05, 0.3] {
+            let (res, removed) = ball_cut_to(px, 0.0, a, [-big, 0.0, 0.0], d);
+            let r = big + d;
+            let want = if r > big { 2.0 * sphere_cap(big, a) } else { sphere_cap(big, a) + sphere_cap(r, a) };
+            assert!(res.is_ok() && (removed - want).abs() < want * 1e-4, "px {px} d {d}: {res:?} removed {removed}, want {want}");
+        }
+    }
+    // Off the axis: a circle of radius 0.4 at 0.3 and at 0.7 from it.
+    for cy in [0.3f64, 0.7] {
+        for d in [-1.0f64, -0.5, -0.1] {
+            let (res, removed) = ball_cut_to(big, cy, 0.4, [-big, 0.0, 0.0], d);
+            let want = sphere_cap_off_axis(big, 0.4, cy) + sphere_cap_off_axis(big + d, 0.4, cy);
+            assert!(res.is_ok() && (removed - want).abs() < want * 1e-4, "cy {cy} d {d}: {res:?} removed {removed}, want {want}");
+        }
+    }
+    // The same cut on a sketch tilted off every axis: square to u = (1, 2, 2)/3, touching the ball
+    // at R u, picked at -R u.
+    let u = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+    let s5 = 5.0f64.sqrt();
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": big, "center": [0, 0, 0], "body_name": "Ball"}));
+    let plane =
+        json!({"origin": u.map(|c| c * big), "x_dir": [2.0 / s5, -1.0 / s5, 0.0], "y_dir": [2.0 / (3.0 * s5), 4.0 / (3.0 * s5), -5.0 / (3.0 * s5)]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "cs"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": a}));
+    run(&mut s, "sketch.finish", json!({}));
+    let res = s.execute(
+        "solid.extrude",
+        &json!({"sketch": "cs", "operation": "cut", "direction": "negative", "to": u.map(|c| -c * big), "to_offset": -0.5}),
+    );
+    let removed = 4.0 / 3.0 * PI * big.powi(3) - body(&mut s, "Ball")["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    let want = sphere_cap(big, a) + sphere_cap(2.0, a);
+    assert!(res.is_ok() && (removed - want).abs() < want * 1e-4, "tilted: {res:?} removed {removed}, want {want}");
+    // It stays so when the design is saved and opened again, and through undo and redo.
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    again.refresh();
+    let reopened = 4.0 / 3.0 * PI * big.powi(3) - body(&mut again, "Ball")["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    assert!((reopened - want).abs() < want * 1e-4, "reopened: removed {reopened}, want {want}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    let redone = 4.0 / 3.0 * PI * big.powi(3) - body(&mut s, "Ball")["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    assert!((redone - want).abs() < want * 1e-4, "redone: removed {redone}, want {want}");
+}
+
+/// A pick on the rim of a ball seen along the extrude, between the side it goes in and the side
+/// it comes out, ends the cut as the neighbouring pick on the side it comes out does, and a pick
+/// a hair toward the near side as the near side does (#23669): no third answer on the rim. The
+/// circle of radius 1.25 on a sketch touching the ball of radius 2.5 at x = 2.5. Coming out, with
+/// `d = -0.5` the tool ends on the sphere of radius 2.0 behind the centre (`cap(R) + cap(2.0)`,
+/// see [`sphere_cap`]), with `d = 0.5` past the ball (the whole tube, `2 cap(R)`). Going in, with
+/// `d = 0.5` it ends on the sphere of radius 2.0 ahead of the centre, taking the cap between the
+/// two spheres (`cap(R) - cap(2.0)`); with `d = -0.5` the end lies short of the ball, behind the
+/// start, and nothing is cut.
+#[test]
+fn a_cut_to_the_rim_of_a_sphere_with_a_to_offset_ends_as_its_neighbours_do() {
+    let (big, a) = (2.5f64, 1.25f64);
+    for dt in [-1e-3f64, -1e-7, 0.0, 1e-7, 1e-3] {
+        let t = PI / 2.0 + dt;
+        let leaving = dt >= 0.0;
+        for d in [-0.5f64, 0.5] {
+            let (res, removed) = ball_cut_to(big, 0.0, a, [big * t.cos(), big * t.sin(), 0.0], d);
+            let ctx = format!("dt {dt} d {d}: {res:?} removed {removed}");
+            if !leaving && d < 0.0 {
+                assert!(removed.abs() < 1e-6, "{ctx}: nothing may be removed");
+                assert!(res.as_ref().err().is_none_or(|e| !e.contains("SMLib")), "{ctx}");
+                continue;
+            }
+            let want = match (leaving, d > 0.0) {
+                (true, false) => sphere_cap(big, a) + sphere_cap(2.0, a),
+                (true, true) => 2.0 * sphere_cap(big, a),
+                _ => sphere_cap(big, a) - sphere_cap(2.0, a),
+            };
+            assert!(res.is_ok() && (removed - want).abs() < want * 1e-4, "{ctx}, want {want}");
+        }
+    }
+}
+
+/// A To offset from a spherical cavity: a block of 10 with a ball of radius 2.5 cut out of its
+/// middle, a circle of radius 1.25 on its face at x = 5 cut along -x (#23669). The offset is past
+/// the face along the travel: on the near wall (where the line goes into the ball) inside it, a
+/// sphere of radius `R - d`; on the far wall (where it comes out) outside it, `R + d`. The tool
+/// runs from x = 5 to `sqrt(r² - ρ²)` ahead of the centre (near wall) or behind it (far wall),
+/// and takes only material, outside the cavity (see [`sphere_cap`]). Near wall: an offset into
+/// the cavity takes the plug to the wall, `5πa² - cap(R)`; one short of it, `5πa² - cap(R + |d|)`.
+/// Far wall: an offset past it adds the shell between the spheres to the plug,
+/// `5πa² - cap(R) + cap(R + d) - cap(R)`; one short of it ends in the cavity, the plug alone.
+#[test]
+fn a_cut_to_a_spherical_cavity_with_a_to_offset_ends_on_the_offset_sphere() {
+    let (big, a) = (2.5f64, 1.25f64);
+    let plug = 5.0 * PI * a * a - sphere_cap(big, a);
+    for (pick, d, want) in [
+        ([big, 0.0, 0.0], 0.5, plug),
+        ([big, 0.0, 0.0], -0.5, 5.0 * PI * a * a - sphere_cap(big + 0.5, a)),
+        ([-big, 0.0, 0.0], 0.5, plug + sphere_cap(big + 0.5, a) - sphere_cap(big, a)),
+        ([-big, 0.0, 0.0], -0.5, plug),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-5, -5, -5], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Block"}));
+        run(&mut s, "solid.sphere", json!({"radius": big, "center": [0, 0, 0], "operation": "cut", "targets": ["Block"]}));
+        let before = body(&mut s, "Block")["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [5, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}, "name": "cs"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": a}));
+        run(&mut s, "sketch.finish", json!({}));
+        let res = s.execute("solid.extrude", &json!({"sketch": "cs", "operation": "cut", "direction": "negative", "to": pick, "to_offset": d}));
+        let removed = before - body(&mut s, "Block")["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        assert!(res.is_ok() && (removed - want).abs() < want * 1e-4, "pick {pick:?} d {d}: {res:?} removed {removed}, want {want}");
+    }
+}
+
+/// A To offset from a sphere the cut cannot end on is refused in words, never with the kernel's
+/// own text, and one it can end on cuts (#23669). The ball of radius 2.5 and the circle of radius
+/// 1.25 on a sketch touching it, picked on the near side (the offset shrinks the sphere) or the
+/// far side (a negative offset shrinks it): an offset that reaches the centre leaves no sphere to
+/// end on. An offset out of range is refused rather than read as none. An offset as small as the
+/// kernel's tolerance still ends on the offset sphere, taking `cap(R) - cap(R - d)` (see
+/// [`sphere_cap`]), next to nothing.
+#[test]
+fn a_cut_to_a_sphere_with_a_to_offset_it_cannot_end_on_is_refused_in_words() {
+    let (big, a) = (2.5f64, 1.25f64);
+    for (pick, d) in [(big, 2.5f64), (big, 3.0), (big, 5.0), (big, 1e5), (-big, -2.5), (-big, -3.0)] {
+        let (res, removed) = ball_cut_to(big, 0.0, a, [pick, 0.0, 0.0], d);
+        let e = res.as_ref().err().cloned().unwrap_or_default();
+        assert!(e.contains("reaches the centre") && !e.contains("SMLib") && removed.abs() < 1e-6, "pick {pick} d {d}: {res:?} removed {removed}");
+    }
+    for (pick, d) in [(big, 1e9f64), (-big, 1e9), (big, -1e9)] {
+        let (res, removed) = ball_cut_to(big, 0.0, a, [pick, 0.0, 0.0], d);
+        let e = res.as_ref().err().cloned().unwrap_or_default();
+        assert!(e.contains("to_offset") && removed.abs() < 1e-6, "pick {pick} d {d}: {res:?} removed {removed}");
+    }
+    for d in [1e-9f64, 1e-7, 1e-6, 1e-4, 1e-3] {
+        let (res, removed) = ball_cut_to(big, 0.0, a, [big, 0.0, 0.0], d);
+        let want = sphere_cap(big, a) - sphere_cap(big - d, a);
+        assert!(res.is_ok() && (removed - want).abs() < want * 1e-3 + 1e-5, "d {d}: {res:?} removed {removed}, want {want}");
+    }
 }

@@ -1050,105 +1050,88 @@ pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, near: Vec3
 /// tool there (#20389): the tool is cut by that half, its long edges carried on tangentially
 /// along the travel (back the way it came where the tool leaves the cylinder at the pick, on
 /// ahead where it goes in), a smooth sheet a line along the travel crosses once at most; the
-/// sheet reaches past the tool every way. Every other surface (and a travel along the axis, or a
-/// pick on the cylinder's edge as seen along the travel) splits at the face's surface extended,
-/// as [`split_body`] does.
+/// sheet reaches past the tool every way. A sphere meets such a line twice too, going into the
+/// ball and coming out of it, and ends the tool on the hemisphere the pick lies on
+/// ([`split_at_sphere`]); a pick on its rim seen along the travel is on the crossing further
+/// along it ([`solidcore_ops::facing_cup::sphere_crossing`]). Every other surface (and a travel
+/// along a cylinder's axis, or a pick on a cylinder's edge as seen along the travel) splits at
+/// the face's surface extended, as [`split_body`] does.
 pub fn split_at_facing_side(tool: &Body, sheet: &Body, face: usize, near: Vec3, travel: Vec3) -> Result<Vec<Body>> {
-    // Which of the surface's two crossings the point `near` of it is, read where it is well
-    // conditioned: off the rim seen along the travel. On the rim the whole surface splits.
-    let leaving = match crate::face_surface(sheet, face) {
-        Some(crate::FaceSurface::Sphere { center, .. }) => travel.normalized().map(|t| (near - center).dot(t)),
-        Some(crate::FaceSurface::Cylinder { origin, axis, .. }) => {
-            let a = axis.vec();
-            let across = |v: Vec3| v - a * v.dot(a);
-            across(travel).normalized().zip(across(near - origin).normalized()).map(|(x, side)| side.dot(x))
-        }
-        _ => None,
-    };
-    match leaving {
-        Some(facing) if facing.abs() > 1e-9 => split_at_crossing(tool, sheet, face, travel, facing > 0.0),
-        _ => split_body(tool, &SplitTool::Face { body: sheet, face }),
-    }
-}
-
-/// `tool` split where it crosses the surface of `face` of `sheet` along `travel` on one of the
-/// surface's two crossings: a sphere or cylinder is met twice by a line along the travel, going
-/// into the solid sphere or cylinder and then out of it, and `leaving` says which one ends the
-/// tool. The sphere is split by its hemisphere facing that way ([`facing_cup`]), the cylinder by
-/// its half facing that way ([`solidcore_ops::facing_trough`]), each carried on past its rim so a
-/// line along the travel meets it once. Any other surface, and a cylinder the travel runs along,
-/// splits whole. The caller decides `leaving` on the exact geometry, so there is no point on a
-/// rim to read it from.
-pub fn split_at_crossing(tool: &Body, sheet: &Body, face: usize, travel: Vec3, leaving: bool) -> Result<Vec<Body>> {
     let whole = SplitTool::Face { body: sheet, face };
-    let surface = crate::face_surface(sheet, face);
-    if let Some(crate::FaceSurface::Sphere { center, radius }) = surface
-        && let Some(cup) = facing_cup(tool, center, radius, travel, leaving)?
-    {
-        return split_body(tool, &SplitTool::Face { body: &cup.0, face: cup.1 });
+    match crate::face_surface(sheet, face) {
+        Some(crate::FaceSurface::Sphere { center, radius }) => {
+            match solidcore_ops::facing_cup::sphere_crossing(a3(center), radius, a3(near), a3(travel)) {
+                Some(leaving) => split_at_sphere(tool, center, radius, travel, leaving),
+                None => split_body(tool, &whole),
+            }
+        }
+        Some(crate::FaceSurface::Cylinder { origin, axis, radius }) => {
+            let b = tool.exact_bounds()?;
+            let Some(t) = solidcore_ops::facing_trough::facing_trough(a3(origin), a3(axis.vec()), radius, a3(near), a3(travel), a3(b.min), a3(b.max))
+            else {
+                return split_body(tool, &whole);
+            };
+            let v2 = |[x, y]: [f64; 2]| Vec2::new(x, y);
+            // The frame across the axis: x along the travel, its normal along the axis.
+            let plane = Plane { origin: v3(t.origin), x: v3(t.x), y: v3(t.y) };
+            let chain = vec![
+                Seg2::Line { a: v2(t.wing_top), b: v2(t.top) },
+                Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: t.radius, start: t.start, sweep: t.sweep },
+                Seg2::Line { a: v2(t.bottom), b: v2(t.wing_bottom) },
+            ];
+            let trough = crate::extrude_sheet(&plane, &[chain], -t.reach, t.reach)?;
+            // Named by its round face: were the sheet not taken whole, that face's surface extended
+            // is the whole cylinder again, never a plane of the sheet.
+            let round = (0..trough.face_count())
+                .find(|&f| matches!(crate::face_surface(&trough, f), Some(crate::FaceSurface::Cylinder { .. })))
+                .ok_or_else(|| invalid("the sheet across the round has no round face"))?;
+            split_body(tool, &SplitTool::Face { body: &trough, face: round })
+        }
+        _ => split_body(tool, &whole),
     }
-    let Some(crate::FaceSurface::Cylinder { origin, axis, radius }) = surface else {
-        return split_body(tool, &whole);
-    };
-    let a = axis.vec();
-    let Some(x) = (travel - a * travel.dot(a)).normalized() else { return split_body(tool, &whole) };
-    // A point of the half the tool ends on: square to the axis, on the side the travel leaves by.
-    let near = origin + x * if leaving { radius } else { -radius };
-    let b = tool.exact_bounds()?;
-    let Some(t) = solidcore_ops::facing_trough::facing_trough(a3(origin), a3(a), radius, a3(near), a3(travel), a3(b.min), a3(b.max)) else {
-        return split_body(tool, &whole);
-    };
-    let v3 = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-    let v2 = |[x, y]: [f64; 2]| Vec2::new(x, y);
-    // The frame across the axis: x along the travel, its normal along the axis.
-    let plane = Plane { origin: v3(t.origin), x: v3(t.x), y: v3(t.y) };
-    let chain = vec![
-        Seg2::Line { a: v2(t.wing_top), b: v2(t.top) },
-        Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: t.radius, start: t.start, sweep: t.sweep },
-        Seg2::Line { a: v2(t.bottom), b: v2(t.wing_bottom) },
-    ];
-    let trough = crate::extrude_sheet(&plane, &[chain], -t.reach, t.reach)?;
-    // Named by its round face: were the sheet not taken whole, that face's surface extended
-    // is the whole cylinder again, never a plane of the sheet.
-    let round = (0..trough.face_count())
-        .find(|&f| matches!(crate::face_surface(&trough, f), Some(crate::FaceSurface::Cylinder { .. })))
-        .ok_or_else(|| invalid("the sheet across the round has no round face"))?;
-    split_body(tool, &SplitTool::Face { body: &trough, face: round })
 }
 
-/// The sheet a sphere ends a tool with along `travel`: the hemisphere facing back along the travel
-/// where the tool goes into the solid sphere (`leaving` false), or the one facing on ahead where it
-/// comes out, its rim carried on as a cylinder of the sphere's radius, on ahead (going in) or back
-/// the way the tool comes (coming out). A line along the travel meets that sheet once at most,
-/// where the whole sphere's surface meets it twice, so a tool that starts inside the sphere is not
-/// ended by the side it does not end on. The sheet and its sphere face; `None` for a
-/// travel or radius that is not usable.
-fn facing_cup(tool: &Body, center: Vec3, radius: f64, travel: Vec3, leaving: bool) -> Result<Option<(Body, usize)>> {
-    let Some(t) = travel.normalized() else { return Ok(None) };
-    if !radius.is_finite() || radius <= 0.0 {
-        return Ok(None);
-    }
-    // A frame holding the axis through the centre along the travel, its seam (the profile's own
-    // meridian) on the side of +x where it can be, where a sphere built square to an axis has
-    // its seam, so a face ended on the cup keeps one seam and not two.
-    let helper = if t.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-    let Some(y) = (helper - t * helper.dot(t)).normalized() else { return Ok(None) };
-    let plane = Plane { origin: center, x: t, y };
-    let b = tool.exact_bounds()?;
-    let reach = [b.min, b.max].iter().map(|q| (*q - center).len()).fold(0.0f64, f64::max) * 2.0 + 2.0 * radius + 1.0;
-    let half = std::f64::consts::FRAC_PI_2;
-    // The profile runs from the pole the tool ends at to the rim, then out along the cylinder.
-    let (arc, skirt) = if leaving {
-        (Seg2::Arc { center: Vec2::new(0.0, 0.0), radius, start: 0.0, sweep: half }, -reach)
-    } else {
-        (Seg2::Arc { center: Vec2::new(0.0, 0.0), radius, start: 2.0 * half, sweep: -half }, reach)
+/// `tool`, a prism run along `travel`, cut at the sphere `offset` past face `face` of `target`
+/// (a sphere) along the travel, a negative offset that far short of it, on the crossing the
+/// point `near` of the face lies on (see [`split_at_facing_side`]): the pieces, as
+/// [`split_body`] gives them. The offset sphere is the face's own, its radius grown or shrunk
+/// exactly ([`solidcore_ops::facing_cup::offset_radius`]: past the crossing where the tool comes
+/// out of the ball lies outside it, past the one where it goes in inside), not a sheet the
+/// offset builds. Refused, with its reason, where that sphere has no size: the offset reaches the
+/// centre of the sphere or beyond it. `face` must be a sphere.
+pub fn split_at_offset_sphere(tool: &Body, target: &Body, face: usize, near: Vec3, travel: Vec3, offset: f64) -> Result<Vec<Body>> {
+    let Some(crate::FaceSurface::Sphere { center, radius }) = crate::face_surface(target, face) else {
+        return Err(invalid("the To face is not a sphere"));
     };
-    let line = Seg2::Line { a: Vec2::new(0.0, radius), b: Vec2::new(skirt, radius) };
-    let cup = crate::revolve_sheet(&plane, &[vec![arc, line]], Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), 0.0, TAU)?;
-    let round = (0..cup.face_count())
-        .find(|&f| matches!(crate::face_surface(&cup, f), Some(crate::FaceSurface::Sphere { .. })))
+    let leaving = solidcore_ops::facing_cup::sphere_crossing(a3(center), radius, a3(near), a3(travel))
+        .ok_or_else(|| invalid("the extent has no direction to end on the sphere by"))?;
+    let r = solidcore_ops::facing_cup::offset_radius(radius, offset, leaving).ok_or_else(|| {
+        invalid(format!(
+            "the To offset of {offset} mm reaches the centre of the {radius} mm radius sphere, so the sphere it ends on has no size; use an offset short of the centre"
+        ))
+    })?;
+    split_at_sphere(tool, center, r, travel, leaving)
+}
+
+/// `tool`, a prism run along `travel`, cut at the sphere about `center` of `radius` where it
+/// comes out of the ball (`leaving`) or goes into it: by the hemisphere facing that way, its rim
+/// carried on as a cylinder of the sphere's radius, on ahead (going in) or back the way the tool
+/// comes (coming out), reaching past the tool ([`solidcore_ops::facing_cup::facing_cup`]). A line
+/// along the travel meets that sheet once at most, where the whole sphere meets it twice, so a
+/// tool that starts inside the ball is not ended by the side it does not end on.
+fn split_at_sphere(tool: &Body, center: Vec3, radius: f64, travel: Vec3, leaving: bool) -> Result<Vec<Body>> {
+    let b = tool.exact_bounds()?;
+    let cup = solidcore_ops::facing_cup::facing_cup(a3(center), radius, a3(travel), leaving, a3(b.min), a3(b.max))
+        .ok_or_else(|| invalid("the extent has no direction to end on the sphere by"))?;
+    let plane = Plane { origin: v3(cup.origin), x: v3(cup.x), y: v3(cup.y) };
+    // From the pole the tool ends at to the rim, then out along the skirt.
+    let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: cup.radius, start: cup.start, sweep: cup.sweep };
+    let skirt = Seg2::Line { a: Vec2::new(0.0, cup.radius), b: Vec2::new(cup.skirt, cup.radius) };
+    let sheet = crate::revolve_sheet(&plane, &[vec![arc, skirt]], Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), 0.0, TAU)?;
+    let round = (0..sheet.face_count())
+        .find(|&f| matches!(crate::face_surface(&sheet, f), Some(crate::FaceSurface::Sphere { .. })))
         .ok_or_else(|| invalid("the sheet across the sphere has no spherical face"))?;
-    Ok(Some((cup, round)))
+    split_body(tool, &SplitTool::Face { body: &sheet, face: round })
 }
 
 /// `tool`, a prism run on past the surface of `face` of `target`, cut at that surface carried on

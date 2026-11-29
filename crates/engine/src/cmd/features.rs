@@ -2000,6 +2000,13 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     if (through_all2 || to2.is_some()) && direction == Direction::Symmetric {
         return Err(bad(cmd, "`through_all2` and `to2` are for Two Sides: give direction positive or negative, not symmetric"));
     }
+    // A To offset given that isn't a number in range or an expression is refused, not read as no
+    // offset: the extrude would end on the face itself (#23669).
+    for key in ["to_offset", "to_offset2"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) && expr(p, key).is_none() {
+            return Err(bad(cmd, format!("`{key}` {}", expr_problem(p.get(key)))));
+        }
+    }
     let to_offset2 = expr(p, "to_offset2");
     if let Some(d) = &to_offset2 {
         check_expr(s, d, Kind::Length, cmd, "to_offset2")?;
