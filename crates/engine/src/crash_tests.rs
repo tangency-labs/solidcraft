@@ -165,6 +165,49 @@ fn child() {
             assert_eq!(replay.doc.sketch(id).ok(), s.doc.sketch(id).ok(), "the replay drags the sketch to the same place");
             println!("SKETCH_DRAG_JOURNAL_OK");
         }
+        "form_replay" => {
+            s.execute("form.prototype.create", &json!({"primitive":"face","segments":[2,2,1],"levels":0})).unwrap();
+            let commands = [
+                ("form.prototype.tool.begin".into(), json!({})),
+                ("form.prototype.tool.preview".into(), json!({"topology":{"tool":"subdivide","faces":[0]}})),
+                ("form.prototype.tool.apply".into(), json!({})),
+            ];
+            let prepared = s.scratch().compute_commands(&commands, None).unwrap();
+            s.accept_commands(prepared).unwrap();
+            let control = s.forms_prototype.as_ref().unwrap().control_positions()[0];
+            let prepared = s
+                .prepare_form_transform(
+                    crate::forms_prototype::FormTargetSpace::Control,
+                    json!({"vertices":[0],"positions":[[control.x,control.y,control.z+0.25]]}),
+                )
+                .unwrap()
+                .compute()
+                .unwrap();
+            assert!(s.accept_form_transform(prepared).unwrap().0);
+            s.execute("form.prototype.finish_options", &json!({"tolerance":"0.05 mm"})).unwrap();
+            s.execute("form.prototype.inspect", &json!({})).unwrap();
+            let journal = read_live_journal(STATE.get().unwrap());
+            assert_eq!(journal.base, json!("new"));
+            let ids: Vec<_> = journal.replay.iter().filter_map(|c| c["command"].as_str()).collect();
+            assert_eq!(
+                ids,
+                [
+                    "solid.box",
+                    "form.prototype.create",
+                    "form.prototype.tool.begin",
+                    "form.prototype.tool.preview",
+                    "form.prototype.tool.apply",
+                    "form.prototype.set_vertices",
+                    "form.prototype.finish_options",
+                ]
+            );
+            let mut replay = Session::default();
+            for command in &journal.replay {
+                replay.execute(command["command"].as_str().unwrap(), &command["params"]).unwrap();
+            }
+            assert_eq!(crate::recovery::capture_bytes(&replay).unwrap(), crate::recovery::capture_bytes(&s).unwrap());
+            println!("FORM_JOURNAL_OK");
+        }
         "render" => {
             s.execute("render.settings.set", &json!({"name":"Studio","set":{"exposure_ev":2}})).unwrap();
             s.execute("render.settings.get", &json!({"name":"Studio"})).unwrap();
@@ -327,6 +370,14 @@ fn live_sketch_drag_frames_keep_the_replay() {
     let directory = fresh_dir("sketch-drag");
     let (output, ok) = run_child(&directory, "sketch_drag");
     assert!(ok && output.contains("SKETCH_DRAG_JOURNAL_OK"), "{output}");
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn live_form_commands_and_accepted_workers_replay_the_same_draft() {
+    let directory = fresh_dir("form-replay");
+    let (output, ok) = run_child(&directory, "form_replay");
+    assert!(ok && output.contains("FORM_JOURNAL_OK"), "{output}");
     let _ = fs::remove_dir_all(directory);
 }
 
@@ -584,6 +635,46 @@ fn an_idle_unclean_exit_of_another_version_is_not_reported() {
     }
 }
 
+/// A restart after a crash reads what the run left before it becomes a report: the changes after
+/// its last copy, the command in flight, whether it died in the graphics. Only that run's journal,
+/// by process id and time: process ids repeat.
+#[test]
+fn a_dead_session_says_what_its_copy_lacks() {
+    let d = fresh_dir("dead-session");
+    fs::create_dir_all(d.join("sessions")).unwrap();
+    // As the app writes them: every line ends with a newline.
+    let write = |name: &str, lines: &[&str]| fs::write(d.join("sessions").join(format!("{name}.jsonl")), format!("{}\n", lines.join("\n"))).unwrap();
+    let header = r#"{"start":"2026-11-28T16:01:58Z","version":"9.9.9"}"#;
+    write(
+        "20261128-160158-4242-0",
+        &[
+            header,
+            r#"{"base":{"autosave":"/r/1.sc"}}"#,
+            r#"{"phase":"running","ms":900}"#,
+            r#"{"run":"solid.box","params":{"length":1}}"#,
+            r#"{"ok":true}"#,
+            r#"{"run":"solid.fillet","params":{"radius":1}}"#,
+        ],
+    );
+    write("20261128-160158-4343-0", &[header, r#"{"base":"new"}"#, r#"{"phase":"device creation","ms":400}"#]);
+    write("20261128-160158-4444-0", &[header, r#"{"base":"new"}"#, r#"{"reported":"clean"}"#]);
+    fs::write(d.join("sessions/20261128-160158-4545-0.jsonl"), format!("{header}\n{{\"base\":\"new\"}}\n{{\"run\":\"solid.box\",\"par")).unwrap();
+    // The run's window, taken after every journal is written: it covers them all.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let run = crate::recovery::Run { pid: 4242, from: now - 86_400, to: now };
+    let dead = dead_session(&d, &run).unwrap();
+    assert_eq!(dead, DeadSession { changes_since_copy: 1, complete: true, in_flight: Some("solid.fillet".into()), graphics: false, native: false });
+    // Another run with the same process id, long before: not this one's.
+    assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4242, from: 1, to: 2 }), None);
+    assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4243, ..run }), None);
+    // Died while the graphics came up; one that ended cleanly has nothing to say.
+    assert!(dead_session(&d, &crate::recovery::Run { pid: 4343, ..run }).unwrap().graphics);
+    assert_eq!(dead_session(&d, &crate::recovery::Run { pid: 4444, ..run }), None);
+    // A journal cut off in the middle of a line is not known to be complete.
+    assert!(!dead_session(&d, &crate::recovery::Run { pid: 4545, ..run }).unwrap().complete);
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn an_abort_is_reported_at_the_next_start_with_a_replay() {
     let d = fresh_dir("abort");
@@ -776,6 +867,8 @@ fn a_lost_graphics_device_leaves_a_report_the_next_start_offers() {
 #[test]
 fn graphics_failures_are_told_apart_from_other_crashes() {
     assert!(graphics_failure(&json!({"kind": "device_lost"})));
+    // A device replaced in place still counts as a graphics failure, though nothing closed.
+    assert!(graphics_failure(&json!({"kind": "device_lost_recovered"})));
     assert!(graphics_failure(&json!({"kind": "unclean_exit", "startup_phase": {"step": "device creation"}})));
     assert!(graphics_failure(&json!({"kind": "unclean_exit", "native": {"module": "C:\\Windows\\System32\\DriverStore\\igvk64.dll"}})));
     assert!(graphics_failure(&json!({"kind": "unclean_exit", "native": {"module": "C:\\Windows\\System32\\nvoglv64.dll"}})));
