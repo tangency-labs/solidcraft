@@ -310,6 +310,9 @@ fn number_parsing_works_with_and_without_host_maths() {
             (r#"parse_int("9223372036854775807")"#, json!(i64::MAX)),
             (r#"parse_float(" 1e3 ")"#, json!(1000.0)),
             (r#""1e3".parse_float()"#, json!(1000.0)),
+            (r#"parse_int("+5")"#, json!(5)),
+            (r#"try { parse_int("x") } catch (e) { -1 }"#, json!(-1)),
+            (r#"try { parse_int("1", 37) } catch (e) { -2 }"#, json!(-2)),
         ] {
             assert_eq!(rt.run(src, &quiet()).unwrap().value, expected, "{src}");
         }
@@ -324,6 +327,8 @@ fn number_parsing_works_with_and_without_host_maths() {
             r#"parse_int("1", 9223372036854775807)"#,
             r#"parse_int("9999999999999999999999")"#,
             r#"parse_int("8000000000000000", 16)"#,
+            r#"parse_int("0x10", 16)"#,
+            r#"parse_int("1_000")"#,
             r#"parse_float("")"#,
             r#"parse_float("abc")"#,
             r#"parse_float("nan")"#,
