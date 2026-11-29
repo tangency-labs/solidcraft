@@ -6,7 +6,7 @@
 //! pieces carried back onto the panels' surfaces, edge for edge.
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_develop::{Development, crossings};
+use solidcraft_develop::{Development, Zone, crossings, overlap_across, shared_edge_ways, zone_middle, zones_cross};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 use solidcraft_kernel::BoolOp;
@@ -598,8 +598,7 @@ pub(crate) fn refuse_overlaps(
     // zone, that panel and the flange's.
     let mut tongues = Vec::new();
     for (z, zone) in dev.zones.iter().enumerate() {
-        let ([n0, n1], [f0, f1]) = (zone.near, zone.far);
-        let m = (n0 + n1 + f0 + f1) * 0.25;
+        let m = zone_middle(zone);
         let in_hole_of = |p: usize| pieces.iter().any(|(x, r)| *x == Piece::Panel(p) && holds(&r.outer, m) && r.holes.iter().any(|h| holds(h, m)));
         let [a, b] = zone.panels;
         if in_hole_of(a) {
@@ -677,12 +676,6 @@ pub(crate) fn refuse_overlaps(
             laid.push((z, j, parent, riding(&hang, z)));
         }
     }
-    // A bend's line: its way along, and its zone's middle.
-    let line = |w: usize| {
-        let zone = dev.zones.get(w)?;
-        let ([n0, n1], [f0, f1]) = (zone.near, zone.far);
-        Some(((n1 - n0).normalized()?, (n0 + n1 + f0 + f1) * 0.25))
-    };
     let hem = |w: usize| {
         matches!(dev.zones.get(w).and_then(|zone| sheet.joints.get(zone.joint)).map(|j| &j.kind),
             Some(JointKind::Bend(b)) if b.angle >= std::f64::consts::PI - 1e-6)
@@ -703,7 +696,7 @@ pub(crate) fn refuse_overlaps(
             beside.extend(riding(&beyond(k, ck, zk), zk).into_keys());
         }
         for (&ka, &from) in ride {
-            let (Some((xa, ra)), Some(bend)) = (pieces.get(ka), line(from)) else { continue };
+            let (Some((xa, ra)), Some(bend)) = (pieces.get(ka), dev.zones.get(from)) else { continue };
             // A bend's tabs are compared with nothing (see above).
             if matches!(xa, Piece::Tab(..)) {
                 continue;
@@ -716,7 +709,7 @@ pub(crate) fn refuse_overlaps(
                 let Some(meets) = meeting(ra, rb, bend, joined(*xa, *xb), work)? else { continue };
                 return Err(DocError::Invalid(match laid.iter().find(|(w, _, _, r)| w != z && r.contains_key(&kb) && !r.contains_key(&ka)) {
                     // Another flange laid out in the hole, whose pieces hold `kb` and not `ka`.
-                    Some((w, ..)) if line(*w).is_some_and(|(d, _)| d.cross(bend.0).abs() > 1e-6) => {
+                    Some((w, ..)) if dev.zones.get(*w).is_some_and(|other| zones_cross(other, bend)) => {
                         "two flanges at a corner of a hole run into each other when laid flat: end one short of the corner".to_string()
                     }
                     Some(_) => match meets {
@@ -756,12 +749,13 @@ pub(crate) fn refuse_overlaps(
     Ok(())
 }
 
-/// How region `a`, a flange's piece hanging from a bend whose line runs along `e` through `m`,
-/// meets region `b` in the flat: `None` where they lie apart, or touch only at points. Two pieces
-/// the sheet joins (`joined`) may share edges, and only overlapping is looked for. Read from their
-/// union: its area less than theirs is an overlap, its outline shorter than theirs an edge they
-/// share.
-fn meeting(a: &Region2, b: &Region2, (e, m): (Vec2, Vec2), joined: bool, work: &mut FlatWork) -> Result<Option<Meets>> {
+/// How region `a`, a flange's piece hanging from the bend whose zone is `zone`, meets region `b`
+/// in the flat: `None` where they lie apart, or touch only at points. Two pieces the sheet joins
+/// (`joined`) may share edges, and only overlapping is looked for. Read from their union: its area
+/// less than theirs is an overlap, its outline shorter than theirs an edge they share. How far an
+/// overlap runs across the bend, and which way the shared edges run, are the kernel's
+/// ([`overlap_across`], [`shared_edge_ways`]).
+fn meeting(a: &Region2, b: &Region2, zone: &Zone, joined: bool, work: &mut FlatWork) -> Result<Option<Meets>> {
     let area = |rs: &[Region2]| rs.iter().map(|r| r.area()).sum::<f64>();
     let length = |rs: &[Region2]| rs.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).map(|s| s.length()).sum::<f64>();
     // Each with only the holes that reach the other's box: a hole clear of it can't meet the other
@@ -786,46 +780,14 @@ fn meeting(a: &Region2, b: &Region2, (e, m): (Vec2, Vec2), joined: bool, work: &
             work,
         )?
         .geometry;
-        // Across the bend, away from it on `a`'s side.
-        let n = e.perp() * if (crate::sheet_surface_cuts::loop_box(&a.outer).center() - m).dot(e.perp()) < 0.0 { -1.0 } else { 1.0 };
-        let span = |rs: &[Region2]| {
-            rs.iter()
-                .flat_map(Region2::loops)
-                .flat_map(|l| &l.segs)
-                .flat_map(|s| crate::sheet_surface_cuts::extremes(s, &[n]))
-                .map(|p| (p - m).dot(n))
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
-        };
-        let ((_, far), (lo, hi)) = (span(std::slice::from_ref(a)), span(&common));
-        return Ok(Some(Meets::Into { past: (far - lo).max(0.0), overlap: (hi - lo).max(0.0) }));
+        return Ok(overlap_across(a, &common, zone).map(|(past, overlap)| Meets::Into { past, overlap }));
     }
     let shared = (outline - length(&union)) / 2.0;
     if joined || !(shared > SHARED) {
         return Ok(None);
     }
     // Which way the edges they share run: along the bend (a tip), or across it (the sides).
-    let lines = |r: &Region2| -> Vec<(Vec2, Vec2)> {
-        r.loops().flat_map(|l| &l.segs).filter_map(|s| if let Seg2::Line { a, b } = *s { Some((a, b)) } else { None }).collect()
-    };
-    let (mut tip, mut sides) = (0.0, 0.0);
-    for (p, q) in lines(a) {
-        let Some(d) = (q - p).normalized() else { continue };
-        let len = p.dist(q);
-        for (u, v) in lines(b) {
-            if d.cross(u - p).abs() > ON_LINE || d.cross(v - p).abs() > ON_LINE {
-                continue;
-            }
-            let (s, t) = ((u - p).dot(d), (v - p).dot(d));
-            let common = s.max(t).min(len) - s.min(t).max(0.0);
-            if common > ON_LINE {
-                if d.cross(e).abs() < 0.1 {
-                    tip += common;
-                } else if d.dot(e).abs() < 0.1 {
-                    sides += common;
-                }
-            }
-        }
-    }
+    let Some((tip, sides)) = shared_edge_ways(a, b, zone) else { return Ok(None) };
     Ok(Some(if sides > 0.5 * shared {
         Meets::Sides
     } else if tip > 0.5 * shared {
