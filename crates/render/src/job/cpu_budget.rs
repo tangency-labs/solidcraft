@@ -154,11 +154,12 @@ impl CpuBudget {
         }
     }
 
-    /// The published envelope on a job's camera visits, checked on the fixed-sampling path
-    /// too. It is the envelope that pairs with the profile's cumulative work budget: Compact
-    /// publishes 1,000,000,000 work units over 16,777,216 visits, 60 units each, and a request
-    /// over it is where that budget stops the job part way through the image. Refused before
-    /// a film is allocated, naming the profile that admits it.
+    /// The published envelope on a job's camera visits, checked on the fixed-sampling path too.
+    /// It is the envelope that pairs with the profile's cumulative work budget: Compact publishes
+    /// 1,000,000,000 work units over 16,777,216 visits, 60 units each, and a request over it is
+    /// where that budget stops the job part way through the image. Refused before a film is
+    /// allocated, naming the profile that admits it.
+    ///
     /// The count on its own, which a size list checks before marking a preset it cannot render
     /// at the samples chosen.
     pub fn validate_camera_sample_total(self, width: u32, height: u32, primary_samples: u8) -> Result<()> {
@@ -179,9 +180,9 @@ impl CpuBudget {
         ))
     }
 
-    /// The same envelope over a ray tracing request: fixed sampling is admitted here, while a
-    /// progressive or adaptive request states its own total, which `validate_image` already
-    /// admits, so the same request is never refused twice in other words.
+    /// The same envelope over a whole ray tracing request: fixed sampling is admitted here,
+    /// while a progressive or adaptive request states its own total, which `validate_image`
+    /// already admits, so the same request is never refused twice in other words.
     pub fn validate_camera_samples(self, width: u32, height: u32, options: &super::RaytraceOptions) -> Result<()> {
         if options.camera_sampling()?.is_some() {
             return Ok(());
