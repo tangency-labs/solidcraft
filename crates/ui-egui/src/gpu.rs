@@ -184,12 +184,39 @@ pub fn install_picture_renderer(rs: &egui_wgpu::RenderState) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuSequence {
+    seq: solidcraft_viewport_gpu::capture::CaptureSequence,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl solidcraft_engine::capture::Sequence for GpuSequence {
+    fn render(
+        &mut self,
+        cam: &solidcraft_viewport::Camera,
+        motions: &[solidcraft_engine::capture::SlotMotion],
+    ) -> Result<solidcraft_engine::capture::Picture, String> {
+        let renderer = self.seq.renderer();
+        let rgba = self.seq.render(cam, motions).map_err(|e| e.to_string())?;
+        if !self.seq.is_transparent() && !rgba.is_empty() && rgba.len().is_multiple_of(4) && rgba.iter().skip(3).step_by(4).all(|&alpha| alpha == 0) {
+            log::warn!("GPU sequence frame was fully transparent; falling back to per-frame renderer");
+            return Err("GPU picture was fully transparent".into());
+        }
+        Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+    }
+}
+
 /// Draw this process's headless pictures with `capturer`; once its device is lost (the graphics
 /// driver was reset, #4172) the CPU rasterizer draws them, so saving still writes a thumbnail.
 #[cfg(not(target_arch = "wasm32"))]
 fn install_capturer(capturer: solidcraft_viewport_gpu::capture::Capturer) {
     let capturer = std::sync::Arc::new(capturer);
+    let for_seq = std::sync::Arc::clone(&capturer);
     solidcraft_engine::capture::install(std::sync::Arc::new(move |scene, cam, w, h| picture(&capturer, scene, cam, w, h)));
+    solidcraft_engine::capture::install_sequence(std::sync::Arc::new(move |scene, w, h| {
+        let seq = for_seq.begin_sequence(scene, w, h).map_err(|e| e.to_string())?;
+        Ok(Some(Box::new(GpuSequence { seq })))
+    }));
 }
 
 /// `scene` drawn by `capturer`, or by the CPU rasterizer if the device is lost or the picture is invisible.
@@ -228,6 +255,7 @@ fn picture_result(
 /// picture says so. The app uses it when its device cannot draw pictures; the web app always
 /// does, since a browser cannot wait for the GPU to hand a picture back.
 pub fn install_cpu_picture_renderer() {
+    solidcraft_engine::capture::clear_sequence();
     solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| Ok(cpu_picture(scene, cam, w, h))));
 }
 

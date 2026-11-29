@@ -204,7 +204,14 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
         let opacity = s.doc.model_body_opacity(body) as f32;
         for (i, edge) in mesh.edges.iter().enumerate() {
             if mesh.shaded_edge_visible(i) {
-                scene.lines.push(SceneLine { points: edge.clone(), color: crate::view::colors::EDGE, alpha: 1.0, width: EDGE_WIDTH, on_top: false });
+                scene.lines.push(SceneLine {
+                    points: edge.clone(),
+                    color: crate::view::colors::EDGE,
+                    alpha: 1.0,
+                    width: EDGE_WIDTH,
+                    on_top: false,
+                    motion_slot: 0,
+                });
             }
         }
         scene.meshes.push(SceneMesh {
@@ -217,6 +224,7 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
             closed: body.is_closed(),
             hatch: Default::default(),
             values: None,
+            motion_slot: 0,
         });
     }
     if scene.meshes.is_empty() && exported.is_none() {
