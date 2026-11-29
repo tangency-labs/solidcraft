@@ -1983,8 +1983,11 @@ impl FootBlend {
         'stations: for &t in &ts {
             let s = match self.try_station(k, t, legs, near.as_ref())? {
                 Ok(s) => s,
-                // two bodies: a station with no toe is refused here, not left to the build
-                Err(miss) if prove => return Err(self.refusal(k, miss, within, legs)?),
+                // two bodies: a station with no toe is refused here, not left to the build, its
+                // leg proved over the segments the build proves (the whole joint's for no spans)
+                Err(miss) if prove => {
+                    return Err(self.refusal(k, miss, &self.segments_of(within), legs)?);
+                }
                 Err(_) => continue,
             };
             for (i, side) in self.sides.iter().enumerate() {
