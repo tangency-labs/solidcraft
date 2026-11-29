@@ -4530,31 +4530,72 @@ mod corners {
         }
     }
 
+    /// [`outside`] at 90 degrees with its walls swept leaning `lean` along -x (the sweep's
+    /// direction `(-lean, 0, 1)`): the wall along y leans out over its bead by `atan(lean)`,
+    /// the wall along x stays upright, and the walls' corner edge leans out too, so each bead's
+    /// end toe at the vertex is still on its wall's face. The wall along x runs on past the
+    /// floor's edge (x 25) to x 30: its end face leans with the sweep, and at the floor's edge
+    /// its bead's toe stays on the wall, where at its own end face it would lie past it.
+    fn outside_leaning(k: &mut Kernel, lean: f64) -> Brep {
+        let t: f64 = 90.0_f64.to_radians();
+        let d = (det::cos(t), det::sin(t));
+        let x = (THICK + THICK * det::cos(t)) / det::sin(t);
+        let pts = [
+            (0.0, 0.0),
+            (30.0, 0.0),
+            (30.0, THICK),
+            (x, THICK),
+            (WALL * d.0 + THICK * d.1, WALL * d.1 - THICK * d.0),
+            (WALL * d.0, WALL * d.1),
+        ];
+        let up = Vec3::new(-lean, 0.0, 1.0).unitize().unwrap();
+        walls_along(k, &pts, up)
+    }
+
     /// Round an outside corner a wall leaning off square to the floor is refused naming the
     /// vertex: the turned section's foot on it would leave the second bead's by more than the
     /// weld's fit tolerance (here `L sin(2.9 degrees)`, 0.25 mm).
     #[test]
     fn a_wall_off_square_at_an_outside_corner_is_refused() {
         let mut k = kernel();
-        let t: f64 = 90.0_f64.to_radians();
-        let d = (det::cos(t), det::sin(t));
-        let x = (THICK + THICK * det::cos(t)) / det::sin(t);
-        let pts = [
-            (0.0, 0.0),
-            (WALL, 0.0),
-            (WALL, THICK),
-            (x, THICK),
-            (WALL * d.0 + THICK * d.1, WALL * d.1 - THICK * d.0),
-            (WALL * d.0, WALL * d.1),
-        ];
-        // the sweep leans along -x: the wall along y leans out over its bead, the wall along x
-        // stays upright, and the walls' corner edge leans out too, so each bead's end toe at
-        // the vertex is still on its wall's face
-        let up = Vec3::new(-0.05, 0.0, 1.0).unitize().unwrap();
-        let mut part = walls_along(&mut k, &pts, up);
+        let mut part = outside_leaning(&mut k, 0.05);
         let edges = joints(&k, &part, 90.0, false);
         let sizes = [ChamferSize::Distances([L; 2]); 2];
         refused_at_a_vertex(&mut k, &mut part, &edges, &sizes, SQUARE);
+    }
+
+    /// Round an outside corner the profiles' gap refuses what the walls' offsets pass. One wall
+    /// leans 0.0012 rad out over its bead: its bead's foot is `L sin` of that, 0.006 mm, off the
+    /// floor's normal through the root, within the fit tolerance (0.01 mm), so the offset check
+    /// passes. A flat bead's turned profile leaves the other's by about that too, and the corner
+    /// is built. With a convex sagitta of 2.5 the arc's middle control point turns with its
+    /// chord and moves about 0.016 mm, and the weights' spread adds to it (the bound about
+    /// 0.038 mm), so the bound on the profiles' gap (`turned_gap`) passes the tolerance and the
+    /// corner is refused naming the vertex. Between square walls the same sagitta is built:
+    /// the refusal is the gap's alone.
+    #[test]
+    fn a_profile_gap_past_the_tolerance_is_refused_where_the_walls_offsets_pass() {
+        let sizes = [ChamferSize::Distances([L; 2]); 2];
+        let mut k = kernel();
+        let mut part = outside(&mut k, 90.0);
+        let edges = joints(&k, &part, 90.0, false);
+        if let Err(e) = weld_bead_body(&mut k, &mut part, &edges, &sizes, 2.5, &[], &[], SQUARE) {
+            panic!("the convex beads round the square walls: {e:?}");
+        }
+        let mut k = kernel();
+        let mut part = outside_leaning(&mut k, 0.0012);
+        let edges = joints(&k, &part, 90.0, false);
+        let before = smb(&k, &part);
+        if let Err(e) = weld_bead_body(&mut k, &mut part, &edges, &sizes, 0.0, &[], &[], SQUARE) {
+            panic!("the flat beads round the leaning wall: {e:?}");
+        }
+        assert!(smb(&k, &part) == before, "the part changed");
+        let err = weld_bead_body(&mut k, &mut part, &edges, &sizes, 2.5, &[], &[], SQUARE)
+            .err()
+            .unwrap_or_else(|| panic!("the convex beads round the leaning wall were built"));
+        assert!(smb(&k, &part) == before, "the part changed");
+        assert!(err.site().and_then(|s| s.vertex).is_some(), "{err:?}");
+        assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
     }
 
     /// In an inside corner below 90 degrees a wall leaning off square to the floor is refused
