@@ -932,6 +932,12 @@ fn handle_connection(stream: TcpStream, shared: &HttpShared, work_tx: &mpsc::Sen
 
         let keep_alive = head.wants_keep_alive() && !shared.shutdown.load(Ordering::SeqCst);
 
+        // GET and DELETE do not use their request body, but its framing still determines
+        // where the next request on this connection starts.
+        if matches!(head.method.as_str(), "GET" | "DELETE") && read_request_body(&head, &mut reader, &mut writer, shared.max_body).is_none() {
+            break;
+        }
+
         match head.method.as_str() {
             "GET" => {
                 // Validate session ID if one was sent; otherwise return 405 per MCP Streamable
@@ -993,6 +999,49 @@ fn handle_connection(stream: TcpStream, shared: &HttpShared, work_tx: &mpsc::Sen
     }
 }
 
+/// Read a framed request body, sending an error and requiring the connection to close if invalid.
+fn read_request_body(head: &RequestHead, reader: &mut BufReader<TimedStream>, writer: &mut TcpStream, max_body: usize) -> Option<Vec<u8>> {
+    let body_kind = match classify_body(head, max_body) {
+        Ok(kind) => kind,
+        Err(BodyError::BadRequest(msg)) => {
+            let _ = write_json_response(writer, 400, "Bad Request", None, &json!({"error": msg}), false);
+            return None;
+        }
+        Err(BodyError::PayloadTooLarge) => {
+            let _ = write_json_response(writer, 413, "Payload Too Large", None, &json!({"error": "request body too large"}), false);
+            return None;
+        }
+        Err(BodyError::UnsupportedTransferEncoding) => {
+            let _ = write_json_response(writer, 501, "Not Implemented", None, &json!({"error": "unsupported Transfer-Encoding"}), false);
+            return None;
+        }
+        Err(BodyError::Io) => return None,
+    };
+
+    if head.header_values("expect").any(|v| v.eq_ignore_ascii_case("100-continue"))
+        && (writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || writer.flush().is_err())
+    {
+        return None;
+    }
+
+    match read_body(reader, body_kind, max_body) {
+        Ok(body) => Some(body),
+        Err(BodyError::BadRequest(msg)) => {
+            let _ = write_json_response(writer, 400, "Bad Request", None, &json!({"error": msg}), false);
+            None
+        }
+        Err(BodyError::PayloadTooLarge) => {
+            let _ = write_json_response(writer, 413, "Payload Too Large", None, &json!({"error": "request body too large"}), false);
+            None
+        }
+        Err(BodyError::UnsupportedTransferEncoding) => {
+            let _ = write_json_response(writer, 501, "Not Implemented", None, &json!({"error": "unsupported Transfer-Encoding"}), false);
+            None
+        }
+        Err(BodyError::Io) => None,
+    }
+}
+
 /// Handle one `POST /mcp` request. Returns `true` if the connection stream remains clean and may
 /// be reused for HTTP keep-alive.
 fn handle_post(
@@ -1030,44 +1079,8 @@ fn handle_post(
         return false;
     }
 
-    let body_kind = match classify_body(head, shared.max_body) {
-        Ok(kind) => kind,
-        Err(BodyError::BadRequest(msg)) => {
-            let _ = write_json_response(writer, 400, "Bad Request", None, &json!({"error": msg}), false);
-            return false;
-        }
-        Err(BodyError::PayloadTooLarge) => {
-            let _ = write_json_response(writer, 413, "Payload Too Large", None, &json!({"error": "request body too large"}), false);
-            return false;
-        }
-        Err(BodyError::UnsupportedTransferEncoding) => {
-            let _ = write_json_response(writer, 501, "Not Implemented", None, &json!({"error": "unsupported Transfer-Encoding"}), false);
-            return false;
-        }
-        Err(BodyError::Io) => return false,
-    };
-
-    if head.header_values("expect").any(|v| v.eq_ignore_ascii_case("100-continue"))
-        && (writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || writer.flush().is_err())
-    {
+    let Some(body) = read_request_body(head, reader, writer, shared.max_body) else {
         return false;
-    }
-
-    let body = match read_body(reader, body_kind, shared.max_body) {
-        Ok(body) => body,
-        Err(BodyError::BadRequest(msg)) => {
-            let _ = write_json_response(writer, 400, "Bad Request", None, &json!({"error": msg}), false);
-            return false;
-        }
-        Err(BodyError::PayloadTooLarge) => {
-            let _ = write_json_response(writer, 413, "Payload Too Large", None, &json!({"error": "request body too large"}), false);
-            return false;
-        }
-        Err(BodyError::UnsupportedTransferEncoding) => {
-            let _ = write_json_response(writer, 501, "Not Implemented", None, &json!({"error": "unsupported Transfer-Encoding"}), false);
-            return false;
-        }
-        Err(BodyError::Io) => return false,
     };
 
     let text = match std::str::from_utf8(&body) {
@@ -1285,7 +1298,10 @@ mod tests {
         stream.write_all(request).unwrap();
         stream.flush().unwrap();
 
-        let mut reader = BufReader::new(stream);
+        read_raw_response(&mut BufReader::new(stream))
+    }
+
+    fn read_raw_response(reader: &mut impl BufRead) -> RawResponse {
         let mut status_line = String::new();
         reader.read_line(&mut status_line).unwrap();
         let status = status_line.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
@@ -1472,6 +1488,62 @@ mod tests {
             format!("DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid}\r\nConnection: close\r\n\r\n");
         assert_eq!(send_raw(addr, del.as_bytes()).status, 204);
         assert_eq!(post_json(addr, Some(token), Some(&sid), &ping).status, 404);
+
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn get_and_delete_consume_framed_bodies_before_reusing_connection() {
+        let token = "keep-alive-token-0123456789abcdef";
+        let (addr, stop, handle) = start_test_server(token);
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let payload = init.to_string();
+
+        for (method, status) in [("GET", 405), ("DELETE", 204)] {
+            for (framing, body) in [("Content-Length: 4", "body"), ("Transfer-Encoding: chunked", "4\r\nbody\r\n0\r\n\r\n")] {
+                let session = post_json(addr, Some(token), None, &init);
+                let sid = session.header("mcp-session-id").unwrap();
+                let request = format!(
+                    "{method} /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid}\r\n{framing}\r\nConnection: keep-alive\r\n\r\n{body}POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.write_all(request.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let mut reader = BufReader::new(stream);
+                let first = read_raw_response(&mut reader);
+                assert_eq!(first.status, status, "{method}, {framing}");
+                assert_eq!(first.header("connection"), Some("keep-alive"));
+                let second = read_raw_response(&mut reader);
+                assert_eq!(second.status, 200, "{method}, {framing}");
+                assert!(second.header("mcp-session-id").is_some());
+            }
+        }
+
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn malformed_get_and_delete_bodies_close_the_connection() {
+        let token = "bad-body-token-0123456789abcdef";
+        let (addr, stop, handle) = start_test_server(token);
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let session = post_json(addr, Some(token), None, &init);
+        let sid = session.header("mcp-session-id").unwrap();
+
+        for method in ["GET", "DELETE"] {
+            let request = format!(
+                "{method} /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid}\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+            );
+            let response = send_raw(addr, request.as_bytes());
+            assert_eq!(response.status, 400, "{method}");
+            assert_eq!(response.header("connection"), Some("close"));
+        }
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        assert_eq!(post_json(addr, Some(token), Some(sid), &ping).status, 200);
 
         stop.stop();
         handle.join().unwrap().unwrap();
