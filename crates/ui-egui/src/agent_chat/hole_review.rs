@@ -4,8 +4,9 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{SolveApp, ui_kit};
+use crate::ui_kit;
 use solidcraft_control::DesignGuard;
+use solidcraft_engine::Session;
 use solidcraft_ui_text::tr;
 
 pub(super) const COMMAND: &str = "assistant.review_hole";
@@ -28,8 +29,8 @@ pub(super) struct Review {
 }
 
 impl Review {
-    pub(super) fn new(app: &mut SolveApp, params: &Value) -> Result<Self, String> {
-        if app.session.read_only {
+    pub(super) fn new(session: &mut Session, params: &Value) -> Result<Self, String> {
+        if session.read_only {
             return Err("this design is read-only".into());
         }
         let proposal: Proposal = crate::control_params::parse(params)?;
@@ -37,7 +38,7 @@ impl Review {
             || proposal.target == "*"
             || proposal.target.len() > 512
             || proposal.target.chars().any(char::is_control)
-            || app.session.model.state().body(&proposal.target).is_none()
+            || session.model.state().body(&proposal.target).is_none()
         {
             return Err("target must name one existing body".into());
         }
@@ -47,9 +48,9 @@ impl Review {
             diameter: proposal.diameter.to_string(),
             depth: proposal.depth.map_or_else(String::new, |v| v.to_string()),
             document: DesignGuard {
-                document_id: app.session.document_id.clone(),
-                design_revision: app.session.design_revision(),
-                session_revision: app.session.revision,
+                document_id: session.document_id.clone(),
+                design_revision: session.design_revision(),
+                session_revision: session.revision,
             },
         };
         if review.params().is_none() {

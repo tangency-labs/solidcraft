@@ -49,9 +49,33 @@ mod host_bindings {
 }
 use host_bindings::craft::host::capabilities;
 
+/// The effective sandbox budgets, independent of the plugin API version.
+#[derive(wasmtime::component::ComponentType, wasmtime::component::Lift, wasmtime::component::Lower)]
+#[component(record)]
+struct ExecutionLimits {
+    fuel: u64,
+    #[component(name = "memory-bytes")]
+    memory_bytes: u64,
+    #[component(name = "fuel-left")]
+    fuel_left: u64,
+    #[component(name = "deadline-ms")]
+    deadline_ms: u64,
+}
+
 fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, granted: &[String]) -> wasmtime::Result<()> {
     if granted.iter().any(|capability| capability.starts_with("host@")) {
         host_bindings::HostQuery::add_to_linker::<_, wasmtime::component::HasSelf<_>>(linker, |s| s)?;
+        linker.instance("craft:host/limits@0.1.0")?.func_wrap("get", |mut context: wasmtime::StoreContextMut<'_, State<H>>, (): ()| {
+            context.data_mut().check().map_err(|_| wasmtime::Error::msg("plugin limits query refused"))?;
+            let limits = &context.data().execution_limits;
+            let fuel_left = context.get_fuel()?;
+            Ok((ExecutionLimits {
+                fuel: limits.fuel,
+                memory_bytes: u64::try_from(limits.memory_mib).unwrap_or(u64::MAX).saturating_mul(1024 * 1024),
+                fuel_left,
+                deadline_ms: u64::try_from(context.data().deadline.remaining.as_millis()).unwrap_or(u64::MAX),
+            },))
+        })?;
     }
     Ok(())
 }
@@ -246,6 +270,7 @@ struct State<H> {
     clock: bool,
     forms: bool,
     limits: StoreLimits,
+    execution_limits: Limits,
     failed: Option<HostError>,
     calls: u64,
     max_calls: u64,
@@ -562,7 +587,12 @@ impl<H: PluginHost> files::Host for State<H> {
         let read = (|| -> std::io::Result<Option<Vec<u8>>> {
             let folder = self.folders.get(&grant).ok_or_else(|| std::io::Error::other("grant disappeared"))?;
             let staged = self.staged.get(&(grant.clone(), Path::new(&path).components().collect()));
-            let file = match folder.dir.open(staged.map(|pending| pending.temporary.as_path()).unwrap_or(Path::new(&path))) {
+            // Reject named pipes without waiting for a writer before checking the opened handle.
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            options.custom_flags(O_NONBLOCK);
+            let file = match folder.dir.open_with(staged.map(|pending| pending.temporary.as_path()).unwrap_or(Path::new(&path)), &options) {
                 Err(error) if staged.is_none() && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 opened => opened?,
             };
@@ -657,7 +687,16 @@ impl<H: PluginHost> State<H> {
         if path.is_empty() {
             return Ok(PathBuf::from(&import.name));
         }
-        if !import.input_folder {
+        let input_folder = import.input_folder;
+        let allowed = if input_folder {
+            true
+        } else {
+            match self.host.request_import_folder() {
+                Ok(allowed) => allowed,
+                Err(error) => return Err(self.fail(error)),
+            }
+        };
+        if !allowed {
             let permission = format!("input_folder: reading {path} beside the imported file needs the input_folder permission");
             return Err(self.fail(HostError::PermissionDenied { permission }));
         }
@@ -669,6 +708,9 @@ impl<H: PluginHost> State<H> {
         if !plain {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") }));
         }
+        let Some(import) = self.import.as_ref() else {
+            return Err(self.fail(HostError::Cancelled));
+        };
         if let Err(error) = refuse_links(&import.dir, &relative) {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {error}") }));
         }
@@ -1223,6 +1265,7 @@ fn execute<H: PluginHost + 'static>(
         max_calls,
         log_bytes: 0,
         deadline: GuestDeadline::new(deadline_ms),
+        execution_limits: Limits::default(),
         limits: store_limits(limits, 10_000),
         import: None,
         panels: runtime.ui.clone(),
@@ -1315,6 +1358,7 @@ fn store_limits(limits: &Limits, table_elements: usize) -> StoreLimits {
 
 /// Fuel, memory and the deadline and cancellation checks every epoch tick.
 fn prepare_store<H: PluginHost + 'static>(store: &mut Store<State<H>>, limits: &Limits) -> Result<()> {
+    store.data_mut().execution_limits = limits.clone();
     store.limiter(|s| &mut s.limits);
     store.set_fuel(limits.fuel).map_err(|e| trap(e.to_string()))?;
     store.set_epoch_deadline(1);
@@ -1599,8 +1643,13 @@ thread_local! {
 /// it, so the first call waits about a second rather than the tens of seconds Cranelift takes for a
 /// large importer, and [`optimize_in_background`] later swaps in Cranelift's code and caches it.
 fn compile(bytes: &[u8], stack_bytes: usize) -> Result<(Engine, Component)> {
+    compile_reporting(bytes, stack_bytes, || {})
+}
+
+fn compile_reporting(bytes: &[u8], stack_bytes: usize, preparing: impl FnOnce()) -> Result<(Engine, Component)> {
     #[cfg(test)]
     if let Some(tier) = FORCED_TIER.with(std::cell::Cell::get) {
+        preparing();
         return compile_with(bytes, stack_bytes, tier);
     }
     let cache = cache();
@@ -1611,7 +1660,7 @@ fn compile(bytes: &[u8], stack_bytes: usize) -> Result<(Engine, Component)> {
     {
         return Ok((cached.engine.clone(), cached.component.clone()));
     }
-    let (engine, component, tier) = compile_fresh(bytes, stack_bytes, cache.disk())?;
+    let (engine, component, tier) = compile_fresh_reporting(bytes, stack_bytes, cache.disk(), preparing)?;
     if let Ok(mut compiled) = cache.compiled.lock() {
         *compiled = Some(Compiled { bytes: Arc::from(bytes), stack_bytes, engine: engine.clone(), component: component.clone(), tier });
     }
@@ -1622,6 +1671,15 @@ fn compile(bytes: &[u8], stack_bytes: usize) -> Result<(Engine, Component)> {
 /// Winch's; else, when Winch refuses the component (a WebAssembly feature it lacks on this
 /// processor) or anything else goes wrong, Cranelift's, as before Winch, and cached.
 fn compile_fresh(bytes: &[u8], stack_bytes: usize, disk: Option<wasmtime::Cache>) -> Result<(Engine, Component, Tier)> {
+    compile_fresh_reporting(bytes, stack_bytes, disk, || {})
+}
+
+fn compile_fresh_reporting(
+    bytes: &[u8],
+    stack_bytes: usize,
+    disk: Option<wasmtime::Cache>,
+    preparing: impl FnOnce(),
+) -> Result<(Engine, Component, Tier)> {
     if let Some(disk) = &disk
         && let Ok(engine) = engine_for(stack_bytes, Tier::Optimized, true, Some(disk.clone()))
         && optimized_marker(disk, &engine, bytes).is_some_and(|marker| marker.is_file())
@@ -1631,6 +1689,7 @@ fn compile_fresh(bytes: &[u8], stack_bytes: usize, disk: Option<wasmtime::Cache>
         let component = compile_component(&engine, bytes)?;
         return Ok((engine, component, Tier::Optimized));
     }
+    preparing();
     match compile_on(bytes, stack_bytes, Tier::Baseline, true, None) {
         Ok((engine, component)) => Ok((engine, component, Tier::Baseline)),
         Err(error) => {
@@ -1801,13 +1860,27 @@ fn engine_for(stack_bytes: usize, tier: Tier, parallel: bool, disk: Option<wasmt
 
 fn compile_component(engine: &Engine, bytes: &[u8]) -> Result<Component> {
     check_outer_interfaces(bytes)?;
-    Component::from_binary(engine, bytes).map_err(|e| {
-        // Inspect the parser error itself, not plugin names in the compilation context.
-        if let Some(error) = e.downcast_ref::<wasmtime::wasmparser::BinaryReaderError>() {
-            return component_parse_error(error);
-        }
-        trap(format!("component compilation failed: {e:#}"))
-    })
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Component::from_binary(engine, bytes))) {
+        Ok(compiled) => compiled.map_err(|e| {
+            // Inspect the parser error itself, not plugin names in the compilation context.
+            if let Some(error) = e.downcast_ref::<wasmtime::wasmparser::BinaryReaderError>() {
+                return component_parse_error(error);
+            }
+            trap(format!("component compilation failed: {e:#}"))
+        }),
+        Err(panic) => refuse_multi_memory(panic),
+    }
+}
+
+/// Lowering between two inner instances that each have their own memory takes an adapter over
+/// both, which Wasmtime writes whatever the engine allows and then panics on, multi-memory being
+/// off (#23498). That one panic is the component's doing; any other goes on unwinding.
+fn refuse_multi_memory<T>(panic: Box<dyn std::any::Any + Send>) -> Result<T> {
+    let text = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+    if text.is_some_and(|text| text.starts_with("invalid adapter module generated: multiple memories")) {
+        return Err(component_error("this component needs WebAssembly multi-memory, which SolidCraft does not enable"));
+    }
+    std::panic::resume_unwind(panic)
 }
 
 enum ImportOutput {
@@ -1902,7 +1975,14 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         }
         let folder = request.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
         let stack = stack_bytes(&runtime.limits, runtime_options, true)?;
-        let (engine, component) = compile(bytes, stack)?;
+        let (engine, component) = compile_reporting(bytes, stack, || {
+            if !dialog {
+                host.importer_stage(&manifest.name, true);
+            }
+        })?;
+        if !dialog {
+            host.importer_stage(&manifest.name, false);
+        }
         check_dialog_export(manifest, &engine, &component)?;
         // Compilation is cached and happens outside the execution budget. Every source I/O
         // operation and guest execution share one deadline, including open/stat on a slow mount.
@@ -1991,6 +2071,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         log_bytes: 0,
         deadline: dialog_deadline.map_or_else(|| GuestDeadline::new(limits.deadline_ms), GuestDeadline::until),
         // A large converter has a large indirect-call table.
+        execution_limits: Limits::default(),
         limits: store_limits(limits, 1_000_000),
         import: Some(import),
         panels: None,
@@ -2143,6 +2224,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         max_calls: MAX_IMPORT_CALLS,
         log_bytes: 0,
         deadline: GuestDeadline::new(limits.deadline_ms),
+        execution_limits: Limits::default(),
         limits: store_limits(limits, 1_000_000),
         import: None,
         panels: None,
