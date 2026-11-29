@@ -118,7 +118,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH").icon("finish").enabled(super::has_sketch_edit).noundo()
         .contract(&EXIT_CONTRACT).output(output_schema_for::<crate::schema::drawing_sketch::FinishResult>)
-        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline"),
+        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline. A model sketch reports features that worked before the edit and now fail in `failing`"),
     CommandSpec::new("sketch.cancel", "Cancel Sketch", crate::checked!("sketch.cancel", cancel_sketch))
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH")
@@ -1546,7 +1546,8 @@ pub(super) fn create_sketch_with_plane(s: &mut Session, p: &Value, plane: PlaneR
 /// A new sketch on `plane`, as `sketch.create` replies.
 pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<CreateResult> {
     let sketching_view = s.requested_sketch_view(p, "sketch.create")?;
-    let before = entry_point(s);
+    // The new sketch is inserted at the history marker, after all the evaluated features.
+    let before = entry_point(s, Default::default());
     if face::is_face(p) {
         face::capture_positions(s, &plane)?;
     }
@@ -1660,7 +1661,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
                 s.doc.feature_index(id).filter(|&index| index + 1 < end).map(|_| s.doc.marker)
             }
         };
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s) });
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s, super::working_features(s)) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -1678,10 +1679,11 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The design and undo history as they are now, where a sketch is entered (its id set after).
-fn entry_point(s: &Session) -> SketchEntry {
+fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -> SketchEntry {
     SketchEntry {
         sketch: 0,
         doc: s.doc.clone(),
+        working_features: std::sync::Arc::new(working_features),
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
         restore_marker: None,

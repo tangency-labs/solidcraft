@@ -2490,6 +2490,52 @@ fn sketch_below_a_solid() -> (Session, u64) {
 }
 
 #[test]
+fn finishing_a_sketch_reports_only_features_that_worked_when_it_was_opened() {
+    for in_place in [false, true] {
+        let (mut s, id) = sketch_below_a_solid();
+        let edit = if in_place { json!({"sketch": id, "restore_marker": false}) } else { json!({"sketch": id}) };
+        run(&mut s, "sketch.edit", edit.clone());
+        run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+        let finish = run(&mut s, "sketch.finish", json!({}));
+        let extrusion = s.model.results.iter().find(|result| result.name == "Extrude1").unwrap();
+        let error = extrusion.error.as_deref().expect("the open rectangle cannot be extruded");
+        assert_eq!(finish["failing"], json!([{"feature": "Extrude1", "error": error}]));
+        assert_eq!(finish["profiles"], 0);
+
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+        let restored = run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(restored["failing"], finish["failing"]);
+        assert_eq!(s.doc.marker, None);
+
+        run(&mut s, "sketch.edit", edit);
+        let unchanged = run(&mut s, "sketch.finish", json!({}));
+        assert!(unchanged.get("failing").is_none(), "the extrusion had already failed: {unchanged}");
+    }
+}
+
+#[test]
+fn finishing_a_sketch_opened_on_a_worker_reports_failures_and_keeps_the_undo_boundary() {
+    let (mut s, id) = sketch_below_a_solid();
+    let before = s.doc.clone();
+    let steps = s.undo.len();
+    let mut worker = s.scratch();
+    run(&mut worker, "sketch.edit", json!({"sketch": id}));
+    run(&mut worker, "sketch.delete", json!({"entities": ["l1"]}));
+    s.accept_computed(worker).unwrap();
+
+    let mut worker = s.scratch();
+    run(&mut worker, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+    s.accept_computed(worker).unwrap();
+    let finish = run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(finish["failing"][0]["feature"], "Extrude1");
+    assert_eq!(s.doc.marker, None);
+    assert_eq!(s.undo.len(), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
 fn finishing_a_temporary_sketch_edit_at_the_undo_limit_keeps_the_original_design() {
     let (mut s, id) = sketch_below_a_solid();
     for i in 0..crate::MAX_UNDO {
