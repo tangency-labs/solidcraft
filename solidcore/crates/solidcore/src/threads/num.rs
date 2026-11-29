@@ -46,6 +46,7 @@
 //!   (the result of an operation at most 28 digits, the precision of Python's default context).
 //!   Outside them the helpers give `None` where Python would still give a number.
 
+use crate::math::det;
 use core::cmp::Ordering;
 use core::fmt;
 
@@ -322,7 +323,7 @@ pub fn format_g(x: f64) -> Option<String> {
     if !(1e-15..1e15).contains(&a) {
         return None;
     }
-    let mut e = a.log10().floor() as i32;
+    let mut e = det::log10(a).floor() as i32;
     for _ in 0..4 {
         let q = scaled_half_even(a, 5 - e)?;
         if q >= 1_000_000 {

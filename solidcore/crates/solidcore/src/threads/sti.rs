@@ -30,6 +30,7 @@ use core::fmt;
 
 use crate::error::threads::ThreadFailure;
 use crate::error::{Result, SolidError};
+use crate::math::det;
 use crate::threads::metric;
 use crate::threads::num::{hundredths, r4};
 use crate::threads::types::{checked_in_range, checked_positive, Limits, Provenance, Side};
@@ -843,7 +844,7 @@ fn minor_tolerance(dn: f64, p: f64, tpi: f64, class: Class) -> f64 {
         }
         return 0.25 * p - 0.4 * p * p;
     }
-    let small = 0.05 * p.powf(2.0 / 3.0) + 0.03 * p / dn - 0.002;
+    let small = 0.05 * det::powf(p, 2.0 / 3.0) + 0.03 * p / dn - 0.002;
     let low = if tpi >= 13.0 {
         0.23 * p - 1.5 * p * p
     } else {

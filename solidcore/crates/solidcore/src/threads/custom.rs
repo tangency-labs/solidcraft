@@ -58,6 +58,7 @@
 
 use core::fmt;
 
+use crate::math::det;
 use crate::threads::catalogue::{ACME_INCLUDED_ANGLE, MAX_DESIGNATION_BYTES};
 use crate::threads::types::{checked_basic_in_order, checked_in_range};
 use crate::threads::ThreadFailure;
@@ -373,7 +374,7 @@ pub fn basic(profile: Profile, major_mm: f64, pitch_mm: f64) -> crate::Result<Ba
         match profile {
             Profile::V(angle) => {
                 let half = degrees(checked_angle(u64::from(angle))?).to_radians() / 2.0;
-                let h = p / (2.0 * half.tan());
+                let h = p / (2.0 * det::tan(half));
                 let minor = d - 1.25 * h;
                 (d - 0.75 * h, minor, minor, d, None)
             }

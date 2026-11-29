@@ -7,6 +7,7 @@ use super::common;
 
 use std::collections::{HashMap, HashSet};
 
+use crate::math::det;
 use crate::threads::catalogue::{
     self, oracle, Class, Family, FamilyThread, Group, Item, Pitch, Profile, Standing, TapDrillFrom,
     Thread, Unit,
@@ -1014,20 +1015,20 @@ fn tap_drills_against_the_file() {
 // ---------------------------------------------------------------------------------------------------------------
 
 fn round(x: f64, places: i32) -> f64 {
-    let s = 10f64.powi(places);
+    let s = det::powi(10f64, places);
     (x * s).round() / s
 }
 
 /// The height of a symmetric V of this included angle, per unit pitch: 1 / (2 tan(angle / 2)).
 fn sharp_v(included: f64) -> f64 {
-    0.5 / (included / 2.0).to_radians().tan()
+    0.5 / det::tan((included / 2.0).to_radians())
 }
 
 /// The height left of a symmetric V rounded at crest and root by a radius r (per unit pitch): H less twice the
 /// distance from the sharp apex to the arc, r / sin(half angle) - r.
 fn rounded_v(included: f64, r: f64) -> f64 {
     let half = (included / 2.0).to_radians();
-    sharp_v(included) - 2.0 * (r / half.sin() - r)
+    sharp_v(included) - 2.0 * (r / det::sin(half) - r)
 }
 
 /// Each item's form, and each angle tied to a depth constant of its family that follows from it by geometry, to
@@ -1119,7 +1120,7 @@ fn forms_and_their_angles() {
     assert_eq!(round(pg_depth, 6), 0.476952);
     assert_eq!(round(pg_depth, 3), f64::from(pg::DEPTH_FACTOR) / 1000.0);
     // 7 and 45 degrees: the sharp V height of the inch buttress 1 / (tan 7 + tan 45) = 0.89064.
-    let h_buttress = 1.0 / (7f64.to_radians().tan() + 45f64.to_radians().tan());
+    let h_buttress = 1.0 / (det::tan(7f64.to_radians()) + det::tan(45f64.to_radians()));
     assert_eq!(round(h_buttress, 5), buttress::SHARP_V_HEIGHT);
     let mut p: Vec<(&str, usize)> = profiles.into_iter().map(|(k, v)| (k.name(), v)).collect();
     p.sort_unstable();
@@ -1425,7 +1426,7 @@ fn groove_numbers(t: Thread, side: Side) -> [f64; 6] {
 #[test]
 fn basic_grooves_of_each_profile() {
     let thread = |d: &str| catalogue::find(d).unwrap_or_else(|e| panic!("{d}: {e}"));
-    let tan = |degrees: f64| degrees.to_radians().tan();
+    let tan = |degrees: f64| det::tan(degrees.to_radians());
     let check = |d: &str, side: Side, want: [f64; 6], tolerance: f64| {
         let got = groove_numbers(thread(d), side);
         for (k, (g, w)) in got.iter().zip(want).enumerate() {
@@ -1678,7 +1679,7 @@ fn width(g: &catalogue::Groove, pitch: f64, r: f64) -> f64 {
     } else {
         g.crest_r - r
     };
-    pitch - g.crest_flat - into * (g.flank_lo.tan() + g.flank_hi.tan())
+    pitch - g.crest_flat - into * (det::tan(g.flank_lo) + det::tan(g.flank_hi))
 }
 
 /// M6 6g on a shaft, worked by hand from the limits the library gives (d 5.794 to 5.974, d2 5.212 to 5.324, d1 at
@@ -1716,7 +1717,7 @@ fn a_modelled_6g_shaft_is_at_the_middle_of_its_class() {
     assert!(near(basic_width, 0.5, 1e-12), "{basic:?}");
     let class_width = width(&g, 1.0, class_d2 / 2.0);
     assert!(near(class_width, 0.5, 1e-12), "{g:?}");
-    let crest_flat = 0.5 - 2.0 * 30f64.to_radians().tan() * (2.942 - 2.634);
+    let crest_flat = 0.5 - 2.0 * det::tan(30f64.to_radians()) * (2.942 - 2.634);
     assert!(near(g.crest_flat, crest_flat, 1e-12), "{g:?}");
     assert!(near(g.crest_flat, 0.144352, 1e-6), "{g:?}");
     let root = 6.0 - 1.25 * h + (class_d2 - basic_d2);
@@ -1759,7 +1760,7 @@ fn a_modelled_6h_hole_is_at_the_middle_of_its_class() {
     assert!(near(basic_width, 0.5, 1e-12), "{basic:?}");
     let class_width = width(&g, 1.0, class_d2 / 2.0);
     assert!(near(class_width, 0.5, 1e-12), "{g:?}");
-    let crest_flat = 0.5 - 2.0 * 30f64.to_radians().tan() * (2.7125 - 2.5175);
+    let crest_flat = 0.5 - 2.0 * det::tan(30f64.to_radians()) * (2.7125 - 2.5175);
     assert!(near(g.crest_flat, crest_flat, 1e-12), "{g:?}");
     assert!(near(g.crest_flat, 0.274833, 1e-6), "{g:?}");
     let root = 6.0 + (class_d2 - basic_d2);
@@ -2435,7 +2436,7 @@ fn a_grooves_own_geometry() {
     assert!(near(g.width(5.0 - 3.0 * h / 8.0), p / 2.0, 1e-6), "{g:?}");
     assert!(near(g.width(5.0), width(&g, p, 5.0), 1e-12), "{g:?}");
     let (lo, hi) = g.extents(5.0);
-    let at_crest = p / 8.0 + 5.0 * h / 8.0 * 30f64.to_radians().tan();
+    let at_crest = p / 8.0 + 5.0 * h / 8.0 * det::tan(30f64.to_radians());
     assert!(
         near(lo, at_crest, 1e-6) && near(hi, at_crest, 1e-6),
         "{lo} {hi}"
@@ -2444,7 +2445,7 @@ fn a_grooves_own_geometry() {
         near(g.root_r, root, 1e-6) && g.major_r() == g.crest_r,
         "{g:?}"
     );
-    let tan30 = 30f64.to_radians().tan();
+    let tan30 = det::tan(30f64.to_radians());
     assert!(near(g.reach(), 0.05 * p, 1e-12), "{}", g.reach());
     assert!((p / 8.0) / (4.0 * tan30) > 0.05 * p);
     let nut = m10.groove(Side::Internal).unwrap();

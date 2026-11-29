@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::math::det;
 use crate::threads::{
     acme, buttress, hose, knuckle, metric, pg, pipe, square, sti, tap_drills, trapezoidal, unified,
     unj, whitworth,
@@ -141,7 +142,7 @@ fn width(max: Option<f64>, min: Option<f64>) -> Option<f64> {
 /// A dense grid from `lo` to `hi`, `n` points spaced evenly on a log scale, plus each bound and just inside it.
 fn log_grid(lo: f64, hi: f64, n: usize) -> Vec<f64> {
     let mut out: Vec<f64> = (0..=n)
-        .map(|i| lo * (hi / lo).powf(i as f64 / n as f64))
+        .map(|i| lo * det::powf(hi / lo, i as f64 / n as f64))
         .collect();
     out.push(lo * (1.0 + 1e-9));
     out.push(hi * (1.0 - 1e-12));

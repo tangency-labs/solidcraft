@@ -56,6 +56,7 @@ use core::fmt;
 
 use crate::error::threads::ThreadFailure;
 use crate::error::{Result, SolidError};
+use crate::math::det;
 use crate::threads::num::{py_round_int, q, Ratio, Tie};
 use crate::threads::pipe::american;
 use crate::threads::pipe::{self, Size, Spelling};
@@ -767,7 +768,7 @@ fn tolerances_of(tpi_halves: u32, allowance: Ratio) -> Result<Tolerances> {
     )?)?;
     // `math.degrees(math.atan(x))`, then `int(round(delta * 60))`. The minutes of the seven pitches lie at least
     // 0.06 from a half, so the last bit of `atan` on any platform cannot move them.
-    let minutes = py_round_int(x.atan().to_degrees() * 60.0).ok_or_else(arith)?;
+    let minutes = py_round_int(det::atan(x).to_degrees() * 60.0).ok_or_else(arith)?;
     let minutes = u32::try_from(minutes).map_err(|_| arith())?;
     let positive = |what, x: Ratio| float(x).and_then(|v| checked_positive(what, v));
     Ok(Tolerances {

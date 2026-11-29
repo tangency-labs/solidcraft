@@ -122,6 +122,7 @@
 use core::fmt;
 
 use crate::error::threads::ThreadFailure;
+use crate::math::det;
 use crate::threads::num::{inch_decimal_label, inch_fraction_label, parse_fraction};
 use crate::threads::types::{checked_in_range, Limits, Provenance, Side};
 use crate::threads::{
@@ -2535,7 +2536,7 @@ impl Thread {
             Side::External => (s.flanks.0, s.flanks.1, s.external),
             Side::Internal => (s.flanks.1, s.flanks.0, s.internal),
         };
-        let widen = s.flanks.0.to_radians().tan() + s.flanks.1.to_radians().tan();
+        let widen = det::tan(s.flanks.0.to_radians()) + det::tan(s.flanks.1.to_radians());
         // The tooth is half a pitch wide at the pitch diameter and narrows by `widen` per unit of radius towards
         // its crest.
         let crest_flat = s.pitch / 2.0 - (p.crest - p.pitch_diameter).abs() / 2.0 * widen;
@@ -2637,7 +2638,7 @@ impl Thread {
             Side::External => crest_r - r,
             Side::Internal => r - crest_r,
         };
-        let widen = basic.flank_lo.tan() + basic.flank_hi.tan();
+        let widen = det::tan(basic.flank_lo) + det::tan(basic.flank_hi);
         // The basic tooth's width at the basic pitch diameter (half a pitch), which the modelled tooth has at the
         // class's: the groove is as wide there as the basic groove is at the basic one.
         let tooth = basic.crest_flat + into(basic.crest_r, p.pitch_diameter / 2.0) * widen;
@@ -3145,7 +3146,7 @@ impl Groove {
         } else {
             self.crest_r - r
         };
-        self.pitch - self.crest_flat - into * (self.flank_lo.tan() + self.flank_hi.tan())
+        self.pitch - self.crest_flat - into * (det::tan(self.flank_lo) + det::tan(self.flank_hi))
     }
 
     /// The groove's (-z, +z) extents at radius `r`, its root flat centred on z = 0.
@@ -3153,8 +3154,8 @@ impl Groove {
         let root = self.width(self.root_r) / 2.0;
         let d = (r - self.root_r).abs();
         (
-            root + d * self.flank_lo.tan(),
-            root + d * self.flank_hi.tan(),
+            root + d * det::tan(self.flank_lo),
+            root + d * det::tan(self.flank_hi),
         )
     }
 
@@ -3200,7 +3201,7 @@ impl Groove {
     /// the whole 0.05 P or 0.1 P.
     pub fn reach(&self) -> f64 {
         let usual = if self.internal { 0.1 } else { 0.05 } * self.pitch;
-        let widen = self.flank_lo.tan() + self.flank_hi.tan();
+        let widen = det::tan(self.flank_lo) + det::tan(self.flank_hi);
         if widen > 0.0 {
             usual.min(self.crest_flat / (2.0 * widen))
         } else {
@@ -3222,7 +3223,7 @@ impl Groove {
     /// for a positive taper, so a thread whose diameters grow towards -z of the section is cut with the groove's
     /// taper negated.
     pub fn section(&self, face_r: f64) -> (Vec<[f64; 2]>, f64) {
-        let (tl, th) = (self.flank_lo.tan(), self.flank_hi.tan());
+        let (tl, th) = (det::tan(self.flank_lo), det::tan(self.flank_hi));
         let reach = self.reach();
         if let Some(taper) = self.taper {
             // The depth from the root out towards the crest along the edge, dc + q z, meets the flanks z = -(h + d

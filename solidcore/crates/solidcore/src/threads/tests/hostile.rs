@@ -22,6 +22,7 @@ use std::fmt::Debug;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
+use crate::math::det;
 use crate::threads::types::{self, Limits};
 use crate::threads::Side;
 use common::{HOSTILE_F64, HOSTILE_TEXT, HOSTILE_U64};
@@ -554,7 +555,7 @@ fn numbers() -> Vec<f64> {
         20.0,
         64.0,
         100_000.0,
-        2.0f64.powi(53),
+        det::powi(2.0f64, 53),
     ]);
     v
 }

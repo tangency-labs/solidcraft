@@ -39,6 +39,7 @@
 use core::fmt;
 
 use crate::error::threads::ThreadFailure;
+use crate::math::det;
 use crate::threads::num::{hundredths, r40_printed, r40_step, R40Tie};
 use crate::threads::types::{checked_in_range, Provenance, RestsOn, Side};
 use crate::SolidError;
@@ -265,7 +266,7 @@ fn argument_above_zero(x: f64) -> Option<f64> {
 /// these are the rule's numbers as RULES.md states them.
 pub fn major_tolerance_grade_6(p: f64) -> Option<f64> {
     let p = argument_above_zero(p)?;
-    tolerance_above_zero(180.0 * p.powf(2.0 / 3.0) - 3.15 / p.sqrt())
+    tolerance_above_zero(180.0 * det::powf(p, 2.0 / 3.0) - 3.15 / p.sqrt())
 }
 
 /// TD1(6) = 433 P - 190 P^1.22 below P 1 mm, 230 P^0.7 from 1 mm (RULES.md `iso965_crest_tolerances`;
@@ -278,9 +279,9 @@ pub fn major_tolerance_grade_6(p: f64) -> Option<f64> {
 pub fn minor_tolerance_grade_6(p: f64) -> Option<f64> {
     let p = argument_above_zero(p)?;
     tolerance_above_zero(if p < 1.0 {
-        433.0 * p - 190.0 * p.powf(1.22)
+        433.0 * p - 190.0 * det::powf(p, 1.22)
     } else {
-        230.0 * p.powf(0.7)
+        230.0 * det::powf(p, 0.7)
     })
 }
 
@@ -299,7 +300,7 @@ pub fn pitch_tolerance_grade_6(over: f64, up_to: f64, p: f64) -> Option<f64> {
         return None;
     }
     let d = (over * up_to).sqrt();
-    tolerance_above_zero(90.0 * p.powf(0.4) * d.powf(0.1))
+    tolerance_above_zero(90.0 * det::powf(p, 0.4) * det::powf(d, 0.1))
 }
 
 // ---------------------------------------------------------------------------------------------------------------

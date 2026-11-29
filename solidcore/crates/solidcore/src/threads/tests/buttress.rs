@@ -6,6 +6,7 @@ use super::common::{
     self, compare, failure, read_csv, Comparison, Covered, Table, HOSTILE_F64, HOSTILE_TEXT,
     HOSTILE_U64,
 };
+use crate::math::det;
 use crate::threads::buttress::{
     self, oracle, Class, Series, TableValue, Thread, Tpi, Wall, KEPT_AS_PRINTED, METRIC_HELD_OUT,
     MISPRINTS_NOT_FOLLOWED,
@@ -590,7 +591,7 @@ fn a_pitch_too_fine_for_the_diameter_gives_no_basic_dimensions() {
     );
     for i in -300..=4 {
         for j in -320..=4 {
-            let (d, p) = (10f64.powi(i), 10f64.powi(j));
+            let (d, p) = (det::powi(10f64, i), det::powi(10f64, j));
             if let Ok(b) = buttress::metric_basic(d, p) {
                 assert!(b.minor_external > 0.0 && b.minor_internal > 0.0, "{d} {p}");
                 assert!(

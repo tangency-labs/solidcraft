@@ -1446,6 +1446,7 @@ fn parse_mm(text: &str) -> Option<u32> {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     /// RULES.md `series_buttress_inch`: the R20 numbers from 0.5 to 25 in, each rounded to the nearest multiple of
     /// a step that is 1/16 in below 3/4 in and doubles at 3/4 in and at every doubling after, ties rounded down
@@ -1531,7 +1532,7 @@ mod tests {
             let v = diameter_increment(i).unwrap();
             let lo = f64::from(RANGE_BOUNDS_SIXTEENTHS[i]) / 16.0;
             let hi = f64::from(RANGE_BOUNDS_SIXTEENTHS[i + 1]) / 16.0;
-            let x = 0.002 * ((lo + hi) / 2.0).cbrt() * 1e5;
+            let x = 0.002 * det::cbrt((lo + hi) / 2.0) * 1e5;
             assert!((x - f64::from(v)).abs() <= 0.5, "range {i}: {x}");
         }
         assert_eq!(diameter_increment(9), None);

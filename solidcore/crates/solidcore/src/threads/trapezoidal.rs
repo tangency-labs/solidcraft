@@ -35,6 +35,7 @@
 
 use core::fmt;
 
+use crate::math::det;
 use crate::threads::num::{r40_step, r40_value, R40Tie, R40};
 use crate::threads::types::{checked_in_range, Limits, Provenance, RestsOn, Side};
 use crate::threads::ThreadFailure;
@@ -828,8 +829,8 @@ pub fn raw_values(pitch: Pitch) -> [f64; 4] {
     [
         e_raw(p),
         C_FACTOR * e_raw(p),
-        G4 * TD1_K * p.powf(TD1_X),
-        G4 * (TD_K * p.powf(TD_X) - TD_B / p.sqrt()),
+        G4 * TD1_K * det::powf(p, TD1_X),
+        G4 * (TD_K * det::powf(p, TD_X) - TD_B / p.sqrt()),
     ]
 }
 
@@ -837,7 +838,7 @@ pub fn raw_values(pitch: Pitch) -> [f64; 4] {
 #[doc(hidden)]
 pub fn raw_pitch_tolerance_6(band: Band, pitch: Pitch) -> f64 {
     let (lo, hi) = band.limits();
-    PD_K * pitch.mm().powf(PD_XP) * (lo * hi).sqrt().powf(PD_XD)
+    PD_K * det::powf(pitch.mm(), PD_XP) * det::powf((lo * hi).sqrt(), PD_XD)
 }
 
 fn r40_of(x: f64) -> crate::Result<u32> {
@@ -871,7 +872,7 @@ pub fn deviation(position: Position, pitch: Pitch) -> crate::Result<TableValue> 
 /// TD1, the nut's minor diameter tolerance (always grade 4; ISO 2903:1993 table 3), micrometres:
 /// R40(0,63 × 230 × P^0,7), one printed value kept (`rule_iso2903.td1`).
 pub fn nut_minor_tolerance(pitch: Pitch) -> crate::Result<TableValue> {
-    let rule = r40_of(G4 * TD1_K * pitch.mm().powf(TD1_X))?;
+    let rule = r40_of(G4 * TD1_K * det::powf(pitch.mm(), TD1_X))?;
     Ok(table_value(
         rule,
         kept(Quantity::NutMinorTolerance, pitch, None),
@@ -882,7 +883,7 @@ pub fn nut_minor_tolerance(pitch: Pitch) -> crate::Result<TableValue> {
 /// R40(0,63 × (180 × P^(2/3) - 3,15 / √P)), one printed value kept (`rule_iso2903.td`).
 pub fn bolt_major_tolerance(pitch: Pitch) -> crate::Result<TableValue> {
     let p = pitch.mm();
-    let rule = r40_of(G4 * (TD_K * p.powf(TD_X) - TD_B / p.sqrt()))?;
+    let rule = r40_of(G4 * (TD_K * det::powf(p, TD_X) - TD_B / p.sqrt()))?;
     Ok(table_value(
         rule,
         kept(Quantity::BoltMajorTolerance, pitch, None),

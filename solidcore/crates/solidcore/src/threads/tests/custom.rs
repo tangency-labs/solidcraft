@@ -5,6 +5,7 @@
 
 use super::common::failure;
 
+use crate::math::det;
 use crate::threads::catalogue::{
     self, Class, Family, FamilyThread, Group, Item, Pitch, Standing, TapDrillFrom, Thread, Unit,
 };
@@ -18,7 +19,7 @@ fn near(a: f64, b: f64, tolerance: f64) -> bool {
 
 /// The tangent of an angle in degrees.
 fn tan(degrees: f64) -> f64 {
-    degrees.to_radians().tan()
+    det::tan(degrees.to_radians())
 }
 
 /// The catalogue's thread of a designation, which must be a custom one.
@@ -67,7 +68,7 @@ fn width(g: &catalogue::Groove, pitch: f64, r: f64) -> f64 {
     } else {
         g.crest_r - r
     };
-    pitch - g.crest_flat - into * (g.flank_lo.tan() + g.flank_hi.tan())
+    pitch - g.crest_flat - into * (det::tan(g.flank_lo) + det::tan(g.flank_hi))
 }
 
 // ---------------------------------------------------------------------------------------------------------------

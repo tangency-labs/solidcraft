@@ -19,6 +19,7 @@
 use core::fmt;
 
 use crate::error::threads::ThreadFailure;
+use crate::math::det;
 use crate::threads::num::{inch_decimal_label, inch_fraction_label, Decimal, Rounding};
 use crate::threads::types::{checked_in_range, Limits, Provenance, Side};
 use crate::SolidError;
@@ -1381,9 +1382,17 @@ fn tolerance_2a(d: f64, tpi: f64, series: Series, le: Option<f64>) -> crate::Res
     let (dd, le_t, _) = tolerance_basis(d, tpi, series);
     let le_t = le.unwrap_or(le_t);
     let p = 1.0 / tpi;
-    let a = even_exact(0.0015 * dd.powf(1.0 / 3.0), 6, "pitch diameter tolerance")?;
-    let b = even_exact(0.0015 * le_t.powf(0.5), 6, "pitch diameter tolerance")?;
-    let c = even_exact(0.015 * p.powf(2.0 / 3.0), 6, "pitch diameter tolerance")?;
+    let a = even_exact(
+        0.0015 * det::powf(dd, 1.0 / 3.0),
+        6,
+        "pitch diameter tolerance",
+    )?;
+    let b = even_exact(0.0015 * det::powf(le_t, 0.5), 6, "pitch diameter tolerance")?;
+    let c = even_exact(
+        0.015 * det::powf(p, 2.0 / 3.0),
+        6,
+        "pitch diameter tolerance",
+    )?;
     add(add(a, b)?, c)
 }
 
@@ -1410,7 +1419,7 @@ pub fn engagement(diameter_in: f64, tpi: f64, series: Series) -> crate::Result<E
 /// the same float expression in the same order).
 fn minor_tolerance_internal(d: f64, tpi: f64, class: Class) -> f64 {
     let p = 1.0 / tpi;
-    let small = 0.05 * p.powf(2.0 / 3.0) + 0.03 * p / d - 0.002;
+    let small = 0.05 * det::powf(p, 2.0 / 3.0) + 0.03 * p / d - 0.002;
     // Python's max(a, b) and min(a, b) keep the first argument unless the second is strictly beyond it.
     let max = |a: f64, b: f64| if b > a { b } else { a };
     let min = |a: f64, b: f64| if b < a { b } else { a };
@@ -1539,7 +1548,7 @@ fn construct(
                 None => Decimal::new(0, 4).ok_or_else(|| arith("allowance"))?,
             };
             let f = if class == Class::A1 { 0.090 } else { 0.060 };
-            let td = even_exact(f * p.powf(2.0 / 3.0), 4, "major diameter tolerance")?;
+            let td = even_exact(f * det::powf(p, 2.0 / 3.0), 4, "major diameter tolerance")?;
             let major_max = sub(big, es)?;
             let pitch_max = sub(e4, es)?;
             let root =

@@ -24,6 +24,7 @@
 use core::fmt;
 
 use crate::error::threads::ThreadFailure;
+use crate::math::det;
 use crate::threads::num::{Decimal, Rounding};
 use crate::threads::types::{checked_in_range, Limits, Provenance, Side};
 use crate::threads::unified::{self, Engagement, Size, Spelling, Tpi};
@@ -1020,7 +1021,7 @@ fn construct(
     match class {
         Class::A3 => {
             let td = even_exact(
-                MAJOR_TOLERANCE_FACTOR * p.powf(2.0 / 3.0),
+                MAJOR_TOLERANCE_FACTOR * det::powf(p, 2.0 / 3.0),
                 4,
                 "major diameter tolerance",
             )?;
@@ -1049,7 +1050,7 @@ fn construct(
                 coarse * p
             } else {
                 // Python's max(a, b) and min(a, b) keep the first argument unless the second is strictly beyond it.
-                let small = a * p.powf(2.0 / 3.0) + b * p / d - c;
+                let small = a * det::powf(p, 2.0 / 3.0) + b * p / d - c;
                 let low = lower * p;
                 let at_least = if low > small { low } else { small };
                 let high = upper * p;

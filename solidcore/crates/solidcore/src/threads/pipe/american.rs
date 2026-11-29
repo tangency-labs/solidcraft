@@ -24,6 +24,7 @@
 //! the even digit unless a rule says otherwise.
 
 use super::{exact, float, Class, ClassLimits, Series, Size, Unit, ARITH};
+use crate::math::det;
 use crate::threads::num::{q, Decimal, Ratio, Rounding, Tie, Q};
 use crate::threads::types::{checked_in_range, KeptAsPrinted, Limits, Side};
 use crate::threads::ThreadFailure;
@@ -661,7 +662,7 @@ fn limits_of(
 /// read exactly to twelve places first so that a platform's last bit of `pow` cannot move a rounding.
 fn npsm_major_tolerance(n: Ratio) -> crate::Result<Ratio> {
     let p = float((q(1, 1) / n).get())?;
-    let v = 0.06 * p.powf(2.0 / 3.0);
+    let v = 0.06 * det::powf(p, 2.0 / 3.0);
     let d = Decimal::exact(v, 12)
         .and_then(|d| d.quantize(3, Rounding::HalfEven))
         .ok_or_else(arith)?;

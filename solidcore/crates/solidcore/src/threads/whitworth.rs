@@ -52,6 +52,7 @@
 
 use core::fmt;
 
+use crate::math::det;
 use crate::threads::num::{py_round, two_figures, Decimal, Rounding};
 use crate::threads::types::{checked_in_range, Limits, Provenance, Side};
 use crate::threads::ThreadFailure;
@@ -1205,7 +1206,7 @@ fn tolerance(d: Exact, eighths: u16, fit: Fit) -> crate::Result<Decimal> {
     let dd = d.to_f64()?;
     let tpi = f64::from(eighths) / 8.0;
     let (a, b, c) = TOLERANCE_TERMS;
-    let t = a * dd.powf(1.0 / 3.0) + b * dd.powf(0.5) + c * (1.0 / tpi).powf(0.5);
+    let t = a * det::powf(dd, 1.0 / 3.0) + b * det::powf(dd, 0.5) + c * det::powf(1.0 / tpi, 0.5);
     let x = match fit.factor() {
         (2, 3) => 2.0 * t / 3.0,
         (3, 2) => 1.5 * t,
@@ -1345,7 +1346,7 @@ fn ba_pitch_major(n: u8) -> crate::Result<(Decimal, f64, Option<KeptBaCell>)> {
     let places = u32::try_from(i64::from(n) + 2 - digits).map_err(|_| fail())?;
     let rule_pitch = exact.quantize(places, Rounding::HalfUp).ok_or_else(fail)?;
     let major = two_figures(
-        BA_RULE.diameter_factor * exact.to_f64().ok_or_else(fail)?.powf(BA_RULE.exponent),
+        BA_RULE.diameter_factor * det::powf(exact.to_f64().ok_or_else(fail)?, BA_RULE.exponent),
     )
     .ok_or_else(fail)?;
     let kept = BA_KEPT_AS_STORED.iter().find(|k| k.number == n).copied();

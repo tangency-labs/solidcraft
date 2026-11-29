@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use super::common::{
     compare, failure, read_csv, Comparison, Covered, Table, HOSTILE_F64, HOSTILE_TEXT, HOSTILE_U64,
 };
+use crate::math::det;
 use crate::threads::num::R40;
 use crate::threads::trapezoidal::{
     self, oracle, Band, Class, KeptFrom, Pitch, Position, Quantity, Series, Source,
@@ -325,7 +326,7 @@ fn rule_values_are_far_from_every_rounding_boundary() {
     let series: Vec<f64> = (0..5)
         .flat_map(|e| {
             R40.iter()
-                .map(move |&m| f64::from(m) * 10f64.powi(e) / 100.0)
+                .map(move |&m| f64::from(m) * det::powi(10f64, e) / 100.0)
         })
         .collect();
     let margin = |x: f64| {
