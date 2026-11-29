@@ -1266,3 +1266,45 @@ fn a_backing_strip_not_under_the_root_is_refused() {
     assert!(matches!(on_backing(&parts, &faces, backing, &deep), Err(GrooveRefusal::Invalid(_))));
     assert!(matches!(on_backing(&parts, &faces, Backing { face: 999, ..backing }, &flat()), Err(GrooveRefusal::Invalid(_))));
 }
+
+/// CodeRabbit on #24131: a strip in the gap, from the roots up to y = -6, picked by its face
+/// down at the roots' level (both roots on it, but it faces away from the groove), and a strip
+/// whose face is a cylinder through both roots rising into the gap, are refused.
+#[test]
+fn a_backing_face_facing_away_or_curved_is_refused() {
+    let (parts, faces) = v_on_backing();
+    let inside = plate(&[(-2.0, -8.0), (2.0, -8.0), (2.0, -6.0), (-2.0, -6.0)]);
+    let down = facing(&inside, [0.0, -1.0, 0.0])[0];
+    let r = 8.0_f64.sqrt();
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let outline = Loop2 {
+        segs: vec![
+            arc((0.0, -10.0), r, quarter, 2.0 * quarter),
+            line((-2.0, -8.0), (-2.0, -14.0)),
+            line((-2.0, -14.0), (2.0, -14.0)),
+            line((2.0, -14.0), (2.0, -8.0)),
+        ],
+    };
+    let round = swept_loop(&Plane::XY, outline, 120.0);
+    let crown = (0..round.record().faces.len()).find(|&f| round.face_plane_normal(f).unwrap().is_none()).unwrap();
+    for (bar, face) in [(&inside, down), (&round, crown)] {
+        let got = on_backing(&parts, &faces, Backing { part: bar, face }, &flat()).unwrap_err();
+        assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face });
+    }
+}
+
+/// CodeRabbit on #24131: the drafted right plate of [`drafted_right`] (its root drifting from
+/// x = 0.5 to about 4.5 over the 120, past [`DRIFT`]) on a strip out to x = 3.5 has its middle
+/// roots on the strip but its root at z = 120 off it: refused. A strip out to x = 10 takes it.
+#[test]
+fn a_backing_strip_under_a_drifting_root_at_only_one_end_is_refused() {
+    let a = (4.0_f64 / 120.0).atan();
+    let ([left, _], [lf, _]) = y_groove();
+    let (right, rf) = drafted_right(a);
+    let (parts, faces) = ([left, right], [lf, rf]);
+    let short = strip(-5.0, 3.5, 120.0);
+    let got = on_backing(&parts, &faces, Backing { part: &short.0, face: short.1 }, &flat()).unwrap_err();
+    assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face: short.1 });
+    let wide = strip(-5.0, 10.0, 120.0);
+    assert!(on_backing(&parts, &faces, Backing { part: &wide.0, face: wide.1 }, &flat()).is_ok());
+}

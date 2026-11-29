@@ -178,8 +178,9 @@ pub enum GrooveRefusal {
     #[error("the joint's direction could not be decided for these faces")]
     DirectionUndecided,
     /// A groove on a backing strip ([`groove_weld_on_backing`]) whose root is not on the strip's
-    /// face `face`: a root off the face, or the face not whole under the gap between the roots all
-    /// along the joint (a strip too narrow or too short, a hole in it, or its face facing away).
+    /// face `face`: a root off the face (at either end too, where a groove face drifts), the face
+    /// not whole under the gap between the roots all along the joint (a strip too narrow or too
+    /// short, a hole in it), a face facing away from the groove, or a face that is not flat.
     #[error("the backing strip's face {face} is not under the groove's root all along the joint")]
     BackingNotUnderRoot { face: usize },
     /// A kernel call failed.
@@ -666,15 +667,15 @@ pub struct Backing<'a> {
 }
 
 /// The weld of a groove on a backing strip (T50): as [`groove_weld`], the root filled through to
-/// the strip's face, which must lie under both parts' roots and be whole under the gap between
-/// them all along the joint. The weld stops at the strip's face: it is not fused into it (a
+/// the strip's face, which must be flat, face the groove, lie under both parts' roots (at both ends
+/// too, where a groove face drifts) and be whole under the gap between them all along the joint. The weld stops at the strip's face: it is not fused into it (a
 /// shortcut: the strip's fusion zone is not modelled). Nothing writes to a part or the strip.
 ///
 /// # Errors
 /// [`GrooveRefusal::Invalid`] for a depth or a second face (the groove is filled whole from the
 /// strip), a face the strip does not have, or a T joint (no root on a strip);
-/// [`GrooveRefusal::BackingNotUnderRoot`] where a root is off the strip's face or the face is not
-/// whole under the gap; otherwise as [`groove_weld`].
+/// [`GrooveRefusal::BackingNotUnderRoot`] where a root is off the strip's face, the face is not
+/// whole under the gap, faces away from the groove or is not flat; otherwise as [`groove_weld`].
 pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions, backing: Backing<'_>) -> Result<GrooveWeld> {
     let zone = zone_tolerance()?;
     if options.depth.is_some() || options.second_face.is_some() {
@@ -699,6 +700,15 @@ pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions
     let roots = [ends(left).1, ends(right).1];
     let strip = GroovePick { part: backing.part, faces: &[], outer: backing.face };
     let not_under = GrooveRefusal::BackingNotUnderRoot { face: backing.face };
+    // a flat face facing the groove: its normal toward the left toe from the left root
+    // (CodeRabbit on #24131: a curved face, or one facing away, is not under the root)
+    let Some(n) = backing.part.face_plane_normal(backing.face)? else {
+        return Err(not_under);
+    };
+    let (out, toe) = (piece.in_frame_direction(n.value), walls[0].first().map_or(roots[0], |s| ends(s).0));
+    if affine::distance_along([roots[0].x, roots[0].y, 0.0], [out.x, out.y, 0.0], [toe.x, toe.y, 0.0]) <= 0.0 {
+        return Err(not_under);
+    }
     for root in roots {
         if !on_face_along(&strip, backing.face, root, &piece)? {
             return Err(not_under);
@@ -706,6 +716,25 @@ pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions
     }
     if !near(roots[0], roots[1], zone * ALLOWANCE) && !whole_under(&strip, backing.face, roots[0], roots[1], &piece)? {
         return Err(not_under);
+    }
+    // a groove face drifting past [`DRIFT`] is lofted between the walls at the joint's two ends
+    // ([`build`]): each end's roots on the face there too (CodeRabbit on #24131). shortcut: the
+    // face whole under the gap is checked between the middle's roots only
+    if joint.drift.is_some_and(|(_, _, drift)| drift > DRIFT) {
+        for u in piece.along {
+            let end = Piece { frame: &joint.frame, d: joint.d, along: [u, u], zone };
+            let mut why = None;
+            let Some([l, r]) = piece_walls(picks, joint.parts, false, &joint.reads, &end, &mut why)? else {
+                continue;
+            };
+            for wall in [&l, &r] {
+                if let Some(last) = wall.last()
+                    && !on_face(&strip, backing.face, end.at(ends(last).1, u), zone * ALLOWANCE)?
+                {
+                    return Err(not_under);
+                }
+            }
+        }
     }
     build(picks, &joint, over, walls, options, zone)
 }

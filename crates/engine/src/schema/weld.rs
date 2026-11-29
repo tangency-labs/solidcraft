@@ -290,7 +290,7 @@ pub struct WeldPickParams {
     /// Point on the face in mm; requires body and index.
     #[serde(default)]
     pub face: Option<Point3>,
-    /// Model body name for an edge or face. A body/index pair alone means a face in groove/area groups, otherwise an edge.
+    /// Model body name for an edge or face. A body/index pair alone means a face in groove/area/backing groups, otherwise an edge.
     #[serde(default)]
     pub body: Option<String>,
     /// Zero-based exact edge/face index.
