@@ -175,6 +175,8 @@ pub mod occurrence_drag;
 #[cfg(test)]
 mod pattern_arrow_tests;
 #[cfg(test)]
+mod perf_big_tests;
+#[cfg(test)]
 mod prompt_cards_tests;
 #[cfg(test)]
 mod scale_tests;
