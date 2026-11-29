@@ -115,21 +115,21 @@ pub(super) fn set_regenerate_for_test(state: &mut State) {
     state.pipe.as_mut().unwrap().regenerate = true;
 }
 fn number(app: &SolveApp, text: &str, kind: solidcraft_engine::doc::expr::Kind) -> Result<f64, String> {
-    controls::number(app, text, kind).ok_or_else(|| app.tr("forms.prototype.invalid_number").to_owned())
+    controls::number(app, text, kind).ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())
 }
 fn integer(app: &SolveApp, text: &str, min: usize, max: usize) -> Result<usize, String> {
     let n = number(app, text, solidcraft_engine::doc::expr::Kind::Unitless)?;
     if n.fract() != 0.0 || n < min as f64 || n > max as f64 {
-        return Err(app.tr("forms.prototype.invalid_number").to_owned());
+        return Err(tr!(app, "forms.prototype.invalid_number").to_owned());
     }
     Ok(n as usize)
 }
 pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     use solidcraft_engine::doc::expr::Kind;
-    let p = state.pipe.as_ref().ok_or_else(|| app.tr("forms.prototype.pipe_source_required").to_owned())?;
+    let p = state.pipe.as_ref().ok_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned())?;
     let diameter = number(app, &p.diameter, Kind::Length)?;
     if !(0.1..=10_000.0).contains(&diameter) {
-        return Err(app.tr("forms.prototype.invalid_number").to_owned());
+        return Err(tr!(app, "forms.prototype.invalid_number").to_owned());
     }
     let density = integer(app, &p.density, 1, 12)?;
     let samples = integer(app, &p.samples, 1, 20)?;
@@ -138,7 +138,7 @@ pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value,
         let d = number(app, &fields[0], Kind::Length)?;
         let n = integer(app, &fields[1], 0, 20)?;
         if d != 0.0 && !(0.1..=10_000.0).contains(&d) {
-            return Err(app.tr("forms.prototype.invalid_number").to_owned());
+            return Err(tr!(app, "forms.prototype.invalid_number").to_owned());
         }
         if d != 0.0 || n != 0 {
             overrides.push(json!({"segment":key,"diameter":d,"samples":n}));
@@ -147,17 +147,17 @@ pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value,
     let mut given = json!({"diameter":diameter,"section_density":density,"path_samples":samples,"overrides":overrides,"regenerate":p.regenerate});
     if !(p.was_sculpted && !p.regenerate && !p.source_changed) {
         if p.source_kind == 0 {
-            let (id, _) = p.sketches.get(p.sketch).ok_or_else(|| app.tr("forms.prototype.pipe_source_required").to_owned())?;
+            let (id, _) = p.sketches.get(p.sketch).ok_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned())?;
             given["sketch"] = json!(id);
             if !p.curves.is_empty() {
                 given["curves"] = json!(p.curves);
             }
         } else {
-            let (body, _) = state.supports.get(state.support).ok_or_else(|| app.tr("forms.prototype.pipe_source_required").to_owned())?;
+            let (body, _) = state.supports.get(state.support).ok_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned())?;
             given["body"] = json!(body);
             if !p.all_edges {
                 if p.missing_edges || state.support_edges.is_empty() {
-                    return Err(app.tr("forms.prototype.pipe_source_required").to_owned());
+                    return Err(tr!(app, "forms.prototype.pipe_source_required").to_owned());
                 }
                 given["edges"] = json!(state.support_edges);
             }
@@ -170,14 +170,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         return;
     };
     if p.was_sculpted {
-        let r = crate::ui_kit::checkbox(ui, app.tr("forms.prototype.pipe_regenerate"), &mut p.regenerate);
+        let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.pipe_regenerate"), &mut p.regenerate);
         crate::scenario::publish_handle("forms_pipe_regenerate", r.rect.center());
-        ui.add(egui::Label::new(app.tr("forms.prototype.pipe_sculpted_help")).wrap());
+        ui.add(egui::Label::new(tr!(app, "forms.prototype.pipe_sculpted_help")).wrap());
     }
     ui.add_enabled_ui(!p.was_sculpted || p.regenerate, |ui| {
         let old = p.source_kind;
-        let options = [app.tr("forms.prototype.pipe_source_sketch"), app.tr("forms.prototype.pipe_source_edges")];
-        let r = crate::ui_kit::choice_row(ui, app.tr("forms.prototype.pipe_source"), "forms_pipe_source_kind", &mut p.source_kind, &options);
+        let options = [tr!(app, "forms.prototype.pipe_source_sketch"), tr!(app, "forms.prototype.pipe_source_edges")];
+        let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.pipe_source"), "forms_pipe_source_kind", &mut p.source_kind, &options);
         crate::scenario::publish_handle("forms_pipe_source_kind", r.rect.center());
         if old != p.source_kind {
             p.source_changed = true;
@@ -191,13 +191,13 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         if p.source_kind == 0 {
             let labels: Vec<_> = p.sketches.iter().map(|(_, name)| name.as_str()).collect();
             if labels.is_empty() {
-                ui.label(app.tr("forms.prototype.pipe_source_required"));
+                ui.label(tr!(app, "forms.prototype.pipe_source_required"));
             } else {
                 let old = p.sketch;
-                let r = crate::ui_kit::choice_row(ui, app.tr("forms.prototype.pipe_sketch"), "forms_pipe_sketch", &mut p.sketch, &labels);
+                let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.pipe_sketch"), "forms_pipe_sketch", &mut p.sketch, &labels);
                 crate::scenario::publish_handle("forms_pipe_sketch", r.rect.center());
                 if p.sketch == UNRESOLVED {
-                    ui.label(app.tr("forms.prototype.pipe_source_required"));
+                    ui.label(tr!(app, "forms.prototype.pipe_source_required"));
                 }
                 if old != p.sketch {
                     p.curves.clear();
@@ -209,10 +209,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         } else {
             let labels: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
             if labels.is_empty() {
-                ui.label(app.tr("forms.prototype.pipe_source_required"));
+                ui.label(tr!(app, "forms.prototype.pipe_source_required"));
             } else {
                 let old = state.support;
-                let r = crate::ui_kit::choice_row(ui, app.tr("forms.prototype.pipe_body"), "forms_pipe_body", &mut state.support, &labels);
+                let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.pipe_body"), "forms_pipe_body", &mut state.support, &labels);
                 crate::scenario::publish_handle("forms_pipe_body", r.rect.center());
                 if old != state.support {
                     state.support_edges.clear();
@@ -222,7 +222,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                     p.overrides.clear();
                     p.branch = 0;
                 }
-                let r = crate::ui_kit::checkbox(ui, app.tr("forms.prototype.pipe_all_edges"), &mut p.all_edges);
+                let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.pipe_all_edges"), &mut p.all_edges);
                 crate::scenario::publish_handle("forms_pipe_all_edges", r.rect.center());
                 if r.changed() {
                     p.source_changed = true;
@@ -232,7 +232,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                 }
                 let r = crate::ui_kit::button(
                     ui,
-                    app.tr("forms.prototype.pipe_pick_edges"),
+                    tr!(app, "forms.prototype.pipe_pick_edges"),
                     if state.picking_support { crate::ui_kit::Button::SmallSelected } else { crate::ui_kit::Button::Small },
                 );
                 crate::scenario::publish_handle("forms_pipe_pick_edges", r.rect.center());
@@ -244,10 +244,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                     }
                 }
                 if !p.all_edges {
-                    ui.label(solidcraft_ui_text::format("forms.prototype.pipe_edges_count", &[("count", &state.support_edges.len().to_string())]));
+                    ui.label(tr!("forms.prototype.pipe_edges_count", count = &state.support_edges.len().to_string()));
                 }
                 if state.support == UNRESOLVED || p.missing_edges {
-                    ui.label(app.tr("forms.prototype.pipe_source_required"));
+                    ui.label(tr!(app, "forms.prototype.pipe_source_required"));
                 }
             }
         }
@@ -256,22 +256,18 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             ("forms.prototype.pipe_section_density", &mut p.density),
             ("forms.prototype.pipe_path_samples", &mut p.samples),
         ] {
-            crate::ui_kit::expr_row(ui, app.tr(key), value);
+            crate::ui_kit::expr_row(ui, app.tr_by_id(key), value);
         }
         if let Some(form) = &app.session.forms_prototype
             && !form.pipe_segments.is_empty()
         {
             ui.separator();
-            let options: Vec<_> = form
-                .pipe_segments
-                .iter()
-                .enumerate()
-                .map(|(i, _)| solidcraft_ui_text::format("forms.prototype.pipe_segment", &[("index", &(i + 1).to_string())]))
-                .collect();
+            let options: Vec<_> =
+                form.pipe_segments.iter().enumerate().map(|(i, _)| tr!("forms.prototype.pipe_segment", index = &(i + 1).to_string())).collect();
             p.branch = p.branch.min(options.len() - 1);
             let r = crate::ui_kit::choice_row(
                 ui,
-                app.tr("forms.prototype.pipe_branch"),
+                tr!(app, "forms.prototype.pipe_branch"),
                 "forms_pipe_segment",
                 &mut p.branch,
                 &options.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -279,13 +275,13 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             crate::scenario::publish_handle("forms_pipe_segment", r.rect.center());
             if let Some(segment) = form.pipe_segments.get(p.branch) {
                 let fields = p.overrides.entry(segment.key.clone()).or_insert_with(|| ["0".into(), "0".into()]);
-                crate::ui_kit::expr_row(ui, app.tr("forms.prototype.pipe_segment_diameter"), &mut fields[0]);
-                crate::ui_kit::expr_row(ui, app.tr("forms.prototype.pipe_segment_samples"), &mut fields[1]);
+                crate::ui_kit::expr_row(ui, tr!(app, "forms.prototype.pipe_segment_diameter"), &mut fields[0]);
+                crate::ui_kit::expr_row(ui, tr!(app, "forms.prototype.pipe_segment_samples"), &mut fields[1]);
             }
-            ui.add(egui::Label::new(app.tr("forms.prototype.pipe_inherit")).wrap());
+            ui.add(egui::Label::new(tr!(app, "forms.prototype.pipe_inherit")).wrap());
         }
     });
-    ui.add(egui::Label::new(app.tr("forms.prototype.pipe_help")).wrap());
+    ui.add(egui::Label::new(tr!(app, "forms.prototype.pipe_help")).wrap());
     state.pipe = Some(p);
 }
 pub(super) fn overlay(app: &SolveApp, ui: &egui::Ui, proj: &Proj, state: &State) {

@@ -76,8 +76,6 @@ use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::sweep::section_blend::Motion;
 use crate::topology::edge;
-use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{Brep, EdgeId, FaceId};
 
 const OP: &str = "blend::foot_blend";
@@ -265,29 +263,6 @@ fn dropped(
     Ok(d.success.then_some(d.result_uv))
 }
 
-/// The binormal of edge use `eu` of `target` at `t` ([`evaluate_binormal`], in 3D only),
-/// reading the part only: the evaluation builds the face's trimmed surface cache, and that
-/// build attaches uv trim curves to the face's edge uses that had none, which the part's
-/// file would then hold. So it runs on an exact copy of the part, which is then dropped
-/// ([`Brep::with_rollback_untouched`]); the part keeps the caches it had.
-///
-/// # Errors
-///
-/// Those of the evaluation and of the copy.
-fn binormal_reading(
-    k: &Kernel,
-    target: &mut Brep,
-    eu: crate::topology::EdgeuseId,
-    t: f64,
-) -> Result<crate::topology::edgeuse::p2::BinormalEval> {
-    // shortcut: one copy of the part per reading (twenty per edge), not one per edge; share
-    // one copy per edge when beads on large parts get slow
-    target.with_rollback_untouched(
-        |copy| evaluate_binormal(k, copy, eu, t, true, &BinormalOptions::default()),
-        |_| false,
-    )
-}
-
 impl FootBlend {
     /// The joint edge of the part, where the blend was made from one.
     #[must_use]
@@ -313,23 +288,26 @@ impl FootBlend {
         &self.sides
     }
 
-    /// The foot blend of `edge` of `target`: its curve as its B-spline form, and its two faces
-    /// through the edge uses on the void's side (whose faces' normals point out of the
-    /// material), each with its side read from the edge use's binormal at the middle of the
-    /// edge. With `first` a face of the edge, that face is support 1. `target` is only read:
-    /// it is mutable for the binormals' evaluation ([`binormal_reading`]), which leaves it as
-    /// it was.
+    /// The foot blend of `edge` of `target`: its curve as its B-spline form, and its two
+    /// supports, the faces of `pair` in its order (support 1 first) or, where none is given,
+    /// the edge's two faces, each read on its edge use toward the other face
+    /// ([`crate::blend::weld_bead::bead_pair`]: on a sheet as on a solid, the blend lies in the
+    /// angle under 180 degrees between them), with its side read from that use's direction
+    /// into the face at the middle of the edge. `target` is only read
+    /// ([`crate::blend::weld_bead::read_edge_use`]: no surface cache is built on it and no copy
+    /// of it is made).
     ///
     /// # Errors
     ///
     /// Native invalid input for an edge with no curve or no B-spline form of it in its own
-    /// parameter, not between two faces on the void's side, a face with no surface, or a
-    /// face that does not leave the edge across it; those of the evaluations.
+    /// parameter, a face with no surface, a face that does not leave the edge across it, an
+    /// outside or tangent stretch at the stations read, and those of the pair; those of the
+    /// evaluations.
     pub fn of_edge(
         k: &Kernel,
-        target: &mut Brep,
+        target: &Brep,
         edge_id: EdgeId,
-        first: Option<FaceId>,
+        pair: Option<[FaceId; 2]>,
     ) -> Result<Self> {
         let curve = target
             .edge(edge_id)?
@@ -356,75 +334,57 @@ impl FootBlend {
                 ));
             }
         }
-        let void = target.infinite_region();
         let middle = interval.evaluate(0.5);
         let (_, tangent) = blend.root_at(k, middle)?;
+        let picked = crate::blend::weld_bead::bead_pair(k, target, edge_id, pair, middle)?;
         let mut sides: Vec<FootSide> = Vec::with_capacity(2);
-        let mut uses = Vec::with_capacity(2);
-        let mut into_faces = Vec::new();
-        for eu in edge::edgeuses(target, edge_id, None, None)? {
-            let Some(face) = eu1::face(target, eu)? else {
-                continue;
-            };
-            let region = match eu1::shell(target, eu)? {
-                Some(shell) => target.shell(shell)?.region,
-                None => None,
-            };
-            if void.is_some() && region != void {
-                continue;
-            }
-            if sides.iter().any(|s| s.face == Some(face)) {
-                continue;
-            }
+        for side in &picked {
             let surface = target
-                .face(face)?
+                .face(side.face)?
                 .surface
                 .clone()
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face with no surface"))?;
-            let into = binormal_reading(k, target, eu, middle)?;
-            let across = normal_at(k, &surface, into.uv)?
+            let across = normal_at(k, &surface, side.uv)?
                 .map(|n| n.cross(tangent))
-                .ok_or_else(|| defect("the support's surface had no normal at the joint's middle, where the edge use's binormal was just evaluated on it"))?;
-            let dot = across.dot(into.binormal);
-            // the binormal lies in the face, square to the edge, as `n x e'` does: on a face
-            // that lies on its surface the two are parallel and their cosine is 1 or -1, whose
-            // sign is the face's side. A half (60 degrees) sits midway between a cosine that
-            // tells the side and 0, where it tells nothing: chosen, not derived
-            if dot.abs() <= 0.5 * across.length() * into.binormal.length() {
+                .ok_or_else(|| defect("the support's surface had no normal at the joint's middle, where the edge use was just read on it"))?;
+            let dot = across.dot(side.into);
+            // the direction into the face lies in it, square to the edge, as `n x e'` does: on
+            // a face that lies on its surface the two are parallel and their cosine is 1 or -1,
+            // whose sign is the face's side. A half (60 degrees) sits midway between a cosine
+            // that tells the side and 0, where it tells nothing: chosen, not derived
+            if dot.abs() <= 0.5 * across.length() * side.into.length() {
                 return Err(SolidError::invalid_input(
                     OP,
                     "a face that does not leave the edge across it",
                 ));
             }
             sides.push(FootSide {
-                face: Some(face),
+                face: Some(side.face),
                 surface,
                 side: dot.signum(),
             });
-            uses.push(eu);
-            into_faces.push((into.face_normal, into.binormal));
         }
         // an inside corner all along: the second face rises on the first one's outer side,
-        // `n1 . b2` the sine of its rise (both unit), read against the angle zero; an outside
-        // or tangent stretch would bury the bead in the part or close it through the edge.
-        // Read at 9 stations here, the quick refusal; between them the rise is proved to keep
-        // its sign (FootBlend::prove_rise)
-        if let [eu1, eu2] = uses[..] {
-            for i in 1..=9 {
-                let t = interval.evaluate(f64::from(i) / 10.0);
-                let first = binormal_reading(k, target, eu1, t)?;
-                let second = binormal_reading(k, target, eu2, t)?;
-                let rise = first.face_normal.unitize()?.dot(second.binormal.unitize()?);
-                if rise <= EFF_ZERO_RAD {
-                    return Err(SolidError::invalid_input(
-                        OP,
-                        "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge",
-                    ));
-                }
+        // `n1 . b2` the sine of its rise (both unit), read against the angle zero on the uses
+        // the pair was read on (checked at the middle there); an outside or tangent stretch
+        // would bury the bead in the part or close it through the edge. Read at 9 stations
+        // here, the quick refusal; between them the rise is proved to keep its sign
+        // (FootBlend::prove_rise)
+        let [first, second] = picked;
+        for i in 1..=9 {
+            let t = interval.evaluate(f64::from(i) / 10.0);
+            let (_, n1, _) = crate::blend::weld_bead::read_edge_use(k, target, first.eu, t)?;
+            let (b2, _, _) = crate::blend::weld_bead::read_edge_use(k, target, second.eu, t)?;
+            if n1.unitize()?.dot(b2) <= EFF_ZERO_RAD {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a weld bead lies in an inside corner (a concave edge) only, not on an outside or a tangent edge",
+                ));
             }
         }
+        let into_faces = [(first.normal, first.into), (second.normal, second.into)];
         let [a, b] = <[FootSide; 2]>::try_from(sides)
-            .map_err(|_| SolidError::invalid_input(OP, "an edge between two faces"))?;
+            .map_err(|_| defect("the bead's pair gave other than its two faces"))?;
         // a straight edge between two planes: the wedge as the planar bead's frame takes it
         // (`weld_bead::frame`: each face's direction its normal crossed with the line the
         // bead runs along, on the binormal's side; the same readings, the same expressions,
@@ -437,7 +397,7 @@ impl FootBlend {
         };
         let straight = matches!(curve.kind(), crate::curve::curve::p2::CurveKind::Line(_));
         let planes = straight && flat(&a) && flat(&b);
-        if let (true, &[(n1, b1), (n2, b2)]) = (planes, into_faces.as_slice()) {
+        if let (true, [(n1, b1), (n2, b2)]) = (planes, into_faces) {
             let at = |t: f64| -> Result<Point3> {
                 curve
                     .evaluate(k, interval.evaluate(t), 0, false, false)?
@@ -453,11 +413,7 @@ impl FootBlend {
             let (u1, u2) = (into(n1, b1)?, into(n2, b2)?);
             blend.planar = Some(det::atan2(u1.cross(u2).length(), u1.dot(u2)));
         }
-        blend.sides = if first.is_some() && first == b.face {
-            [b, a]
-        } else {
-            [a, b]
-        };
+        blend.sides = [a, b];
         let (start, end) = edge::start_end_vertices(target, edge_id)?;
         blend.closed = start.is_some() && start == end;
         Ok(blend)
