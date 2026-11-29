@@ -518,6 +518,10 @@ pub struct UiState {
     /// typed there, kept for the next spline. Not saved: each session starts with the cubic.
     #[serde(skip)]
     pub spline_degree: String,
+    /// The last degree from 1 to 9 that row held: a new Control Point Spline starts at it, also
+    /// while the row holds text that is no degree (#12323). Not saved.
+    #[serde(skip)]
+    pub spline_degree_last: u8,
     /// Last contextual body/sketch, only used to select on entry.
     #[serde(skip)]
     pub ribbon_context: Option<String>,
@@ -582,6 +586,7 @@ impl Default for UiState {
             sketch_return_tab: None,
             ribbon_open: false,
             spline_degree: "3".into(),
+            spline_degree_last: 3,
             show_browser: true,
             show_timeline: true,
             show_grid: true,

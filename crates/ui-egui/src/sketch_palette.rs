@@ -362,10 +362,10 @@ fn degree_of(text: &str) -> Option<u8> {
     text.trim().parse::<u8>().ok().filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
 }
 
-/// The degree Control Point Spline draws at (#12323): the palette's Degree row, or the cubic
-/// while the row holds no degree from 1 to 9.
+/// The degree Control Point Spline starts at (#12323): the palette's Degree row, or the last
+/// degree it held while it holds text that is no degree from 1 to 9.
 pub fn spline_degree(app: &SolveApp) -> u8 {
-    degree_of(&app.ui.spline_degree).unwrap_or(3)
+    degree_of(&app.ui.spline_degree).unwrap_or(app.ui.spline_degree_last)
 }
 
 fn section_alias(name: &str, title: &str) {
@@ -774,8 +774,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if degree_text != app.ui.spline_degree {
         // Text that is no degree yet (an emptied row, 12) keeps the last degree the tool had.
-        if let (Some(degree), Some(t)) = (degree_of(&degree_text), app.tool.as_mut()) {
-            t.spline_degree = degree;
+        if let Some(degree) = degree_of(&degree_text) {
+            app.ui.spline_degree_last = degree;
+            if let Some(t) = app.tool.as_mut() {
+                t.spline_degree = degree;
+            }
         }
         app.ui.spline_degree = degree_text;
     }
@@ -1360,6 +1363,13 @@ mod tests {
         h.settle();
         assert_eq!(h.app.ui.spline_degree, "12", "the typing reaches the row");
         assert_eq!(h.app.tool.as_ref().map(|t| t.spline_degree), Some(6));
+        // A restarted tool starts at the last degree too, not at the cubic.
+        h.app.start("sketch.spline.control_point");
+        h.settle();
+        assert_eq!(h.app.tool.as_ref().map(|t| t.spline_degree), Some(6), "12 is no degree: the restarted tool keeps 6");
+        let up = crate::scenario::handle_at("dialog:Degree up").expect("the Degree row's arrows");
+        h.call("ui.click", json!({"x": up.x - 30.0, "y": up.y + 4.0}));
+        h.settle();
         h.step(&json!({"key": "A", "cmd": true})).unwrap();
         h.step(&json!({"text": "7"})).unwrap();
         h.settle();
