@@ -138,6 +138,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 corner: _,
                 to_body_apart: _,
                 from_level: _,
+                from_curved_level: _,
                 picked_placements: _,
                 one_sided_direction: _,
                 to_ref: _,
@@ -386,6 +387,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 to2,
                 to_offset2: _,
                 from_level: _,
+                from_curved_level: _,
                 to_body_apart: _,
                 picked_placements,
                 one_sided_direction: _,
@@ -725,6 +727,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                         doc.find_feature(member.feature.as_ref()).is_some_and(|mf| mf.component == f.component)
                     }
                     crate::frame::TrimTarget::Plane { plane } => local_plane(plane, 0),
+                    // A point, line or face may be any model or sketch object: never reused.
+                    crate::frame::TrimTarget::Point { .. } | crate::frame::TrimTarget::Line { .. } | crate::frame::TrimTarget::Surface { .. } => {
+                        false
+                    }
+                    crate::frame::TrimTarget::Body { body } => body_owned_by(doc, before, &body.0, f.component),
                 })
         }
         FeatureKind::FrameCope { member, tools, end: _ } => {
@@ -741,6 +748,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
 /// Assembly records do not feed any of the feature kinds accepted by `local_geometry`.
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
+        load_warnings: _,
         newer_file: _,
         render,
         format,

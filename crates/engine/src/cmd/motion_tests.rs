@@ -2108,3 +2108,48 @@ fn joint_edit_type_change_across_units_drops_study_exprs() {
     assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
     run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
 }
+
+#[test]
+fn motion_list_round_trips_expressions_through_motion_study() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    let study_id = listed["studies"][0]["id"].clone();
+    let listed_keys = listed["studies"][0]["keys"].clone();
+    assert_eq!(listed_keys[0]["points"], json!([[0.0, 0.0], [10.0, 20.0]]), "{listed}");
+    assert_eq!(listed_keys[0]["expressions"], json!([null, "stroke"]), "{listed}");
+
+    // Resubmitting `motion.list` keys unchanged preserves parameter links.
+    run(&mut s, "motion.study", json!({"study": study_id, "keys": listed_keys.clone()}));
+    run(&mut s, "motion.study", json!({"name": "TravelCopy", "steps": 10, "keys": listed_keys}));
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "42 mm"}));
+    let after = run(&mut s, "motion.list", json!({}));
+    assert_eq!(after["studies"][0]["keys"][0]["expressions"], json!([null, "stroke"]), "{after}");
+    assert_eq!(after["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 42.0]]), "{after}");
+    assert_eq!(after["studies"][1]["keys"][0]["expressions"], json!([null, "stroke"]), "{after}");
+    assert_eq!(after["studies"][1]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 42.0]]), "{after}");
+    run(&mut s, "motion.play", json!({"study": "TravelCopy", "step": 10}));
+    assert!((b_x(&s) - 52.0).abs() < 1e-6);
+
+    // Inline string values in `points` override parallel `expressions`.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"study": "Travel", "keys": [{"joint": "Rail", "points": [[0, 0], [10, "15 mm"]], "expressions": [null, "stroke"]}]}),
+    );
+    let overridden = run(&mut s, "motion.list", json!({}));
+    assert!(overridden["studies"][0]["keys"][0].get("expressions").is_none(), "{overridden}");
+    assert_eq!(overridden["studies"][0]["keys"][0]["points"], json!([[0.0, 0.0], [10.0, 15.0]]), "{overridden}");
+
+    // Invalid parallel `expressions` fail clearly.
+    for bad_exprs in [json!("stroke"), json!([null]), json!([null, 20])] {
+        assert!(
+            s.execute(
+                "motion.study",
+                &json!({"study": "Travel", "keys": [{"joint": "Rail", "points": [[0, 0], [10, 20]], "expressions": bad_exprs}]}),
+            )
+            .is_err(),
+            "{bad_exprs}"
+        );
+    }
+}

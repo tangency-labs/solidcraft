@@ -47,11 +47,17 @@ pub fn command_reads_only(id: &str) -> bool {
 
 /// What the command `id` with `params` does: an export that is given a `path` (`*.export*`, as
 /// `sketch.export_dxf` or `parameters.export`) or a save writes a file; without a path an export
-/// only answers with its contents.
+/// only answers with its contents. `file.locks` lists lock files, and deletes the stale ones only
+/// when `prune_stale` is true: a write of files, never a change to the design. `motion.simulate`
+/// given an `output_path` writes its result there.
 pub fn command_effect(id: &str, params: &Value) -> Effect {
     let id = crate::find_command(id).map_or(id, |c| c.id);
+    if id == "file.locks" {
+        return if params.get("prune_stale").and_then(Value::as_bool) == Some(true) { Effect::WritesFile } else { Effect::ReadsOnly };
+    }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
-    if FILE_COMMANDS.contains(&id) || (exports && params.get("path").is_some_and(|p| !p.is_null())) {
+    let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
+    if FILE_COMMANDS.contains(&id) || (exports && given("path")) || (id == "motion.simulate" && given("output_path")) {
         Effect::WritesFile
     } else if command_reads_only(id) || exports {
         Effect::ReadsOnly
@@ -163,17 +169,42 @@ mod tests {
             ("engine.execute", json!({"command": "file.save_as", "params": {"path": "/tmp/a.solidcraft"}})),
             ("engine.execute", json!({"command": "file.save_mesh", "params": {"path": "/tmp/a.stl"}})),
             ("engine.execute", json!({"command": "sketch.export_dxf", "params": {"path": "/tmp/a.dxf"}})),
+            ("engine.execute", json!({"command": "motion.simulate", "params": {"duration": 1, "output_path": "/tmp/run.json"}})),
             ("ui.render", json!({"path": "/tmp/a.png"})),
             ("ui.screenshot", json!({"path": "/tmp/a.png"})),
         ] {
             assert_eq!(effect(m, &p), Effect::WritesFile, "{m} {p}");
             assert!(!reads_only(m, &p), "{m} {p}");
         }
+        // A simulation given no output path writes no file.
+        for params in [json!({"duration": 1}), json!({"duration": 1, "output_path": null})] {
+            let p = json!({"command": "motion.simulate", "params": params});
+            assert_ne!(effect("engine.execute", &p), Effect::WritesFile, "{p}");
+        }
         assert!(
             Effect::WritesFile.when_done("design").contains("will still write the file") && !Effect::WritesFile.when_done("design").contains("apply")
         );
         assert!(Effect::Changes.when_done("design").contains("will still apply"));
         assert!(Effect::ReadsOnly.when_done("design").contains("nothing changes"));
+    }
+
+    /// `file.locks` only looks until it is told to prune: then it deletes lock files (#24214),
+    /// which is a write of files, never a change to the design, and never a plain read.
+    #[test]
+    fn file_locks_writes_files_only_when_it_prunes() {
+        let call = |params: Value| json!({"command": "file.locks", "params": params});
+        for params in [json!({"folder": "/work"}), json!({"folder": "/work", "prune_stale": false}), json!({"folder": "/work", "prune_stale": null})]
+        {
+            let p = call(params);
+            assert_eq!(effect("engine.execute", &p), Effect::ReadsOnly, "{p}");
+            assert!(reads_only("engine.execute", &p), "{p}");
+        }
+        let p = call(json!({"folder": "/work", "prune_stale": true}));
+        assert_eq!(effect("engine.execute", &p), Effect::WritesFile, "{p}");
+        assert!(!reads_only("engine.execute", &p), "{p}");
+        // A value that is not a switch is refused by the command and never counts as a prune.
+        assert_eq!(command_effect("file.locks", &json!({"prune_stale": "true"})), Effect::ReadsOnly);
+        assert_eq!(command_effect("file.locks", &Value::Null), Effect::ReadsOnly);
     }
 
     /// The Assistant bridge (#23624): listing and reading only look; sending and stopping change

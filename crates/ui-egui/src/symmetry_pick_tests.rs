@@ -1,6 +1,8 @@
-//! Constraint tool picks: the Symmetry tool's third pick may be the origin point or an origin axis
+//! Constraint tool picks: the Symmetry tool's centre may be the origin point or an origin axis
 //! (#1075); with three lines, the construction line between the other two is the symmetry line in
-//! any pick order (#1796); a model edge or another sketch's curve is projected into the sketch first.
+//! any pick order (#1796); two lines or circles and a point take the point as the centre, and two
+//! circles and a line take the line, in any pick order (#24226); a model edge or another sketch's
+//! curve is projected into the sketch first.
 //! A constraint tool's pick may be a body's edge, a mirrored copy's too (#6348), and Collinear's or
 //! Tangent's an origin axis (#15461).
 
@@ -111,6 +113,156 @@ fn three_selected_lines_take_the_construction_line_as_the_symmetry_line() {
     // Without a construction line among them, the last one stays the symmetry line.
     let params = crate::tools::constraint_preselection("sketch.constraint.symmetry", &sel(["left", "right", "mid"]), None).unwrap();
     assert_eq!(params["line"], "mid");
+}
+
+/// The six orders three picks can come in.
+const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+
+/// Starts Symmetry and clicks the sketch at `points`, in that order.
+fn pick_in_order(h: &mut Harness, points: &[[f64; 2]]) {
+    h.app.start("sketch.constraint.symmetry");
+    for xy in points {
+        let at = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+    }
+}
+
+fn circle_radius(h: &Harness, id: &str) -> f64 {
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    match sk.curves.iter().find(|c| c.id == id).map(|c| &c.kind) {
+        Some(solidcraft_engine::sketch::CurveKind::Circle { r, .. }) => *r,
+        other => panic!("{id} is not a circle: {other:?}"),
+    }
+}
+
+/// Lines `left` (x = -10) and `right` (x = 12) and the point `c` at (0, 10) between them.
+fn two_lines_and_a_point() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-10,0],[-10,20]],"ids":["left"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[12,2],[12,22]],"ids":["right"]})).unwrap();
+    h.app.run("sketch.point", json!({"point":[0,10],"id":"c"})).unwrap();
+    h.app.cam.distance = 90.0;
+    h.settle();
+    h
+}
+
+/// True when each end of `left` has an end of `right` mirrored through `c`.
+fn lines_mirrored_through_c(h: &Harness) -> bool {
+    let c = point(h, "c");
+    let right = [point(h, "right.start"), point(h, "right.end")];
+    ["left.start", "left.end"].iter().all(|end| right.iter().any(|r| (point(h, end) + *r - c * 2.0).len() < 1e-6))
+}
+
+/// #24226: two lines and a point picked in any order take the point as the centre. Before, the
+/// point worked only as the last pick; first or second, the command was refused.
+#[test]
+fn two_lines_and_a_point_take_the_point_as_the_centre_whatever_the_pick_order() {
+    let at = [[-10.0, 10.0], [12.0, 12.0], [0.0, 10.0]];
+    for order in ORDERS {
+        let mut h = two_lines_and_a_point();
+        pick_in_order(&mut h, &order.map(|i| at[i]));
+        assert!(lines_mirrored_through_c(&h), "{order:?}: {:?}", h.app.status);
+    }
+}
+
+/// #24226: with a construction line and a line, a picked point is still the centre: a point and
+/// a line can't mirror each other, so the construction line can't be the symmetry line.
+#[test]
+fn a_construction_line_a_line_and_a_point_take_the_point_as_the_centre() {
+    let mut h = two_lines_and_a_point();
+    h.app.run("sketch.construction", json!({"curves":["left"],"value":true})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    assert!(sk.curves.iter().any(|c| c.id == "left" && c.construction));
+    let ids = ["left", "right", "c"];
+    for order in ORDERS {
+        let sel = order.map(|i| match ids[i] {
+            "c" => solidcraft_engine::Sel::SketchPoint { id: "c".into() },
+            id => solidcraft_engine::Sel::SketchCurve { id: id.into(), sketch: None },
+        });
+        let params = crate::tools::constraint_preselection("sketch.constraint.symmetry", &sel, Some(sk)).unwrap();
+        assert_eq!(params["line"], "c", "{order:?}");
+    }
+}
+
+/// Circles `c1` at (-10, 5) radius 3 and `c2` at (12, 6) radius 4, and the origin shown.
+fn two_circles() -> Harness {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(true);
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-10,5],"radius":3,"id":"c1"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[12,6],"radius":4,"id":"c2"})).unwrap();
+    h.app.cam.distance = 90.0;
+    h
+}
+
+/// #24226: two circles and the origin point picked in any order are mirrored through the origin.
+#[test]
+fn two_circles_and_the_origin_point_take_the_origin_as_the_centre_whatever_the_pick_order() {
+    // The top of each circle, and the origin.
+    let at = [[-10.0, 8.0], [12.0, 10.0], [0.0, 0.0]];
+    for order in ORDERS {
+        let mut h = two_circles();
+        h.settle();
+        pick_in_order(&mut h, &order.map(|i| at[i]));
+        let (a, b) = (point(&h, "c1.center"), point(&h, "c2.center"));
+        assert!((a + b).len() < 1e-6, "{order:?}: centres {a:?} {b:?} ({:?})", h.app.status);
+        assert!((circle_radius(&h, "c1") - circle_radius(&h, "c2")).abs() < 1e-6, "{order:?}: equal radii");
+    }
+}
+
+/// #24226: two circles and a line (not a construction line) picked in any order are mirrored in
+/// the line. Before, the line worked only as the last pick.
+#[test]
+fn two_circles_and_a_line_take_the_line_as_the_symmetry_line_whatever_the_pick_order() {
+    let at = [[-10.0, 8.0], [12.0, 10.0], [0.0, 15.0]];
+    for order in ORDERS {
+        let mut h = two_circles();
+        h.app.run("sketch.line", json!({"points":[[0,-10],[0,20]],"ids":["axis"]})).unwrap();
+        h.settle();
+        pick_in_order(&mut h, &order.map(|i| at[i]));
+        let x = point(&h, "axis.start").x;
+        assert!((point(&h, "axis.end").x - x).abs() < 1e-6, "{order:?}: the line stays upright");
+        let (a, b) = (point(&h, "c1.center"), point(&h, "c2.center"));
+        assert!((a.x + b.x - 2.0 * x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6, "{order:?}: centres {a:?} {b:?} about x = {x} ({:?})", h.app.status);
+    }
+}
+
+/// #24226: an origin axis is taken as any pick, not only the third: it can only be the line the
+/// other two mirror about.
+#[test]
+fn an_origin_axis_picked_first_is_the_symmetry_line() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(true);
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[10,5],"id":"p"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[-12,-3],"id":"q"})).unwrap();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    // The Y axis away from the origin point, then p and q.
+    pick_in_order(&mut h, &[[0.0, 6.0], [10.0, 5.0], [-12.0, -3.0]]);
+    let (p, q) = (point(&h, "p"), point(&h, "q"));
+    assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "mirrored in the Y axis: {p:?} {q:?} ({:?})", h.app.status);
+}
+
+/// Picks whose kinds leave more than one way of giving the roles keep the rule from before #24226:
+/// three points take the last as the centre.
+#[test]
+fn three_points_keep_the_last_pick_as_the_centre() {
+    use solidcraft_engine::Sel::SketchPoint;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    for (id, xy) in [("p", [10, 5]), ("q", [-12, -3]), ("m", [0, 1])] {
+        h.app.run("sketch.point", json!({"point":xy,"id":id})).unwrap();
+    }
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    for ids in [["p", "q", "m"], ["m", "p", "q"]] {
+        let sel = ids.map(|id| SketchPoint { id: id.into() });
+        let params = crate::tools::constraint_preselection("sketch.constraint.symmetry", &sel, Some(sk)).unwrap();
+        assert_eq!((params["a"].clone(), params["b"].clone(), params["line"].clone()), (json!(ids[0]), json!(ids[1]), json!(ids[2])));
+    }
 }
 
 /// A plate from x = 20 to 120 (y 0..50, 20 thick) mirrored about YZ, a sketch on its top with the

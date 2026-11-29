@@ -5,7 +5,6 @@
 use std::f64::consts::{PI, TAU};
 
 use solidcore_record::Vec3;
-use solidcraft_geom::prelude::*;
 
 use crate::system::{System, testing};
 use crate::*;
@@ -825,4 +824,18 @@ fn hostile_springs_motors_drives_and_links_are_errors() {
     locked.drives.push(Drive { at: Coord::new(0, 0), motion: Profile::Harmonic { offset: 0.0, amplitude: 1e6, frequency: 1e3, phase: 0.0 } });
     let _ = simulate(&locked, &Settings::rk4(0.1, 1e-3, 1e-2));
     let _ = simulate(&locked, &Settings::adaptive(0.1, 1e-2, 1e-9, 1e-9));
+}
+
+#[test]
+fn local_points_and_reaction_sizes() {
+    let mut b = Body::at_rest(1.0, Vec3::new(1.0, 1.0, 1.0), Vec3::new(10.0, 0.0, 0.0));
+    let p = b.local_point(Vec3::new(13.0, 4.0, 0.0));
+    assert!((p.x - 3.0).abs() < 1e-12 && (p.y - 4.0).abs() < 1e-12 && p.z.abs() < 1e-12);
+    // Turned a quarter about +Z, the body's x axis is the world's y.
+    let quarter = Mat3::from_cols(Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    b.orientation = ok(Quat::from_mat3(&quarter).ok_or(DynamicsError::InvalidModel("rotation".into())));
+    let p = b.local_point(Vec3::new(10.0, 5.0, 2.0));
+    assert!((p.x - 5.0).abs() < 1e-12 && p.y.abs() < 1e-12 && (p.z - 2.0).abs() < 1e-12, "{p:?}");
+    let j = JointResult { values: vec![], rates: vec![], force: Vec3::new(3.0, 4.0, 0.0), torque: Vec3::new(0.0, 0.0, -2.0) };
+    assert!((j.force_size() - 5.0).abs() < 1e-12 && (j.torque_size() - 2.0).abs() < 1e-12);
 }
