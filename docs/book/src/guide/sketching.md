@@ -355,8 +355,10 @@ once: the projection keeps the place it had relative to the sketch's component w
 made, so joint motion carries the two parts together. A sketch of a component placed more than
 once is read from the placement its `path` names, as body geometry is.
 
-Body geometry from a part placed only once keeps following uncaptured moves while its
-projection is refreshed, as before. Projections from repeated placements follow captured
+Body geometry is kept the same way when it belongs to the root or to a part placed only once:
+moving either part, by hand or by a joint, moves the whole sketch with its part and does not
+reshape it. A design saved before this reads such projections live until a part is first moved,
+which keeps the places they had just before. Projections from repeated placements follow captured
 positions: a move kept pending (`occurrence.move` with `capture: false`) is not followed until
 it is captured. With **Projection display and picking** enabled, each projection is listed
 under its sketch in the browser and history, with the placement it reads and its state (lost,

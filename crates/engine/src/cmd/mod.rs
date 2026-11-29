@@ -324,6 +324,7 @@ mod sketch_modify;
 mod sketch_project;
 pub(crate) use sketch_project::MAX_PROJECTED_ENTITIES;
 pub(crate) use sketch_project::RefForm;
+pub(crate) use sketch_project::capture_body_links_after_move;
 pub(crate) use sketch_project::model_ref;
 pub(crate) use sketch_project::ref_form;
 mod sketch_rational;

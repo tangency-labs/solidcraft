@@ -51,8 +51,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "sketch?: id|name (default: every sketch with links); capture?: bool (first capture the uncaptured moves of the placements \
          the links read); files?: bool (first update linked designs, one component at a time: a component whose file cannot be read \
-         keeps its bodies and is reported unavailable). Reads each link where its source is now, solves and stores the sketch, \
-         rebuilds what follows. Reports each link changed, unchanged, frozen or lost, and the features that failed (ok: false)",
+         keeps its bodies and is reported unavailable). Reads each link's source as it is now (a link to another part's sketch, to a root body or to a \
+         body of a part placed once keeps the placement it was drawn in), solves and stores the sketch, rebuilds what follows. Reports each link changed, unchanged, frozen or lost, and the features that failed (ok: false)",
     ),
     CommandSpec::new("sketch.freeze_link", "Freeze Link", crate::checked!("sketch.freeze_link", freeze_link))
         .icon("ground")
@@ -642,6 +642,8 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.placement = new.placement;
         // The new source's captured sketch frames (#17980), none when it is not another sketch.
         l.sketch_placements = new.sketch_placements;
+        // And its captured body frames (#22837), none when it is a live body.
+        l.body_placements = new.body_placements;
         // The new source is a link of its own, not the attachment face's border.
         l.auto_face = new.auto_face;
         l.lost = false;

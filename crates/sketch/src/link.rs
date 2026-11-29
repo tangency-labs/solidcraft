@@ -264,6 +264,17 @@ pub struct SketchPlacement {
     pub placement: [[f64; 4]; 4],
 }
 
+/// The frame of a source body's component relative to the author when a link was made, for a
+/// body that cannot move as a picked copy: a root body, or a body of a part placed once (#22837).
+/// The body's own geometry stays live; assembly motion leaves this relationship fixed, so moving
+/// either part does not reshape the sketch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodyPlacement {
+    pub component: u64,
+    pub placement: [[f64; 4]; 4],
+}
+
 /// One link and its state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Link {
@@ -273,6 +284,11 @@ pub struct Link {
     pub source: LinkSource,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sketch_placements: Vec<SketchPlacement>,
+    /// Source body frames captured when the link was made ([`BodyPlacement`]), one per component.
+    /// Empty: the body is read through its live placement (its own component, a copy of a part
+    /// placed more than once, or a design saved before; see the design-format note).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_placements: Vec<BodyPlacement>,
     /// Persistent model face identity, resolved by the document before geometry refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_name: Option<String>,
@@ -381,6 +397,7 @@ impl Link {
             kind,
             source,
             sketch_placements: Vec::new(),
+            body_placements: Vec::new(),
             face_name: None,
             edge_name: None,
             vertex_name: None,

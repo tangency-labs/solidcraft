@@ -3756,6 +3756,11 @@ impl Session {
             }
             value => value,
         };
+        // A part moved by this command keeps the body links drawn against another part as they
+        // were before it (#22837), in the same undo step. A restored checkpoint is not a move.
+        if r.is_ok() && outermost && spec.undoable && self.replacements == replacements && spec.id != "edit.restore_checkpoint" {
+            cmd::capture_body_links_after_move(self, &before.doc, &before.pending_moves);
+        }
         // A parameter error that did not name the command names it here: the engine knows which
         // command ran, and the reader of the parameters may not (#6651).
         let r = match r {

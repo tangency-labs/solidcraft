@@ -542,6 +542,12 @@ impl crate::Feature {
                     *e = clone_expression(e, &others);
                 }
                 for link in &mut sketch.links {
+                    // A body copied with the sketch is another body in another part: the frames
+                    // captured for the original say nothing of it, so the copy reads it live until a
+                    // part is next moved, which captures it again (#22837).
+                    if link.source.bodies().iter().any(|body| bodies.contains_key(*body)) {
+                        link.body_placements.clear();
+                    }
                     remap_link(&mut link.source, ids, names, bodies, 0);
                     for pin in &mut link.sketch_placements {
                         if let Some(id) = ids.get(&pin.sketch) {

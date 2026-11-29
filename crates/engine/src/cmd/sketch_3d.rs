@@ -982,7 +982,8 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
         solidcraft_doc::FeatureKind::Sketch { plane, .. } => super::sketch::face::anchor(plane),
         _ => None,
     });
-    solidcraft_doc::project::refresh_links_at(&doc, &vals, &st, &plane, &mut solved, attachment, Some(&frame))
+    let raw = s.model.state_before(id);
+    solidcraft_doc::project::refresh_links_at(&doc, &vals, &raw, &st, &plane, &mut solved, attachment, Some(&frame))
         .map_err(|e| bad(cmd, e.to_string()))?;
     if solved.links.iter().any(|link| link.lost) {
         return Err(bad(cmd, "a linked reference is lost; repair it before measuring a new 3D dimension"));

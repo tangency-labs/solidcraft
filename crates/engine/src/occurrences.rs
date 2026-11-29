@@ -632,10 +632,19 @@ impl Session {
     /// entry the exploded view put there and nothing has moved since is left out; one moved since
     /// (dragged, played) is a move like any other.
     pub fn uncaptured_moves(&self) -> std::borrow::Cow<'_, std::collections::BTreeMap<u64, Mat>> {
-        if !self.pending_moves.iter().any(|(id, m)| self.exploded.get(id) == Some(m)) {
-            return std::borrow::Cow::Borrowed(&self.pending_moves);
+        Self::uncaptured_of(&self.pending_moves, &self.exploded)
+    }
+
+    /// [`Session::uncaptured_moves`] of the moves `pending` (the session's, or a snapshot's from
+    /// before a command) without the exploded view's display moves `exploded`.
+    pub(crate) fn uncaptured_of<'a>(
+        pending: &'a std::collections::BTreeMap<u64, Mat>,
+        exploded: &std::collections::BTreeMap<u64, Mat>,
+    ) -> std::borrow::Cow<'a, std::collections::BTreeMap<u64, Mat>> {
+        if !pending.iter().any(|(id, m)| exploded.get(id) == Some(m)) {
+            return std::borrow::Cow::Borrowed(pending);
         }
-        std::borrow::Cow::Owned(self.pending_moves.iter().filter(|(id, m)| self.exploded.get(id) != Some(*m)).map(|(id, m)| (*id, *m)).collect())
+        std::borrow::Cow::Owned(pending.iter().filter(|(id, m)| exploded.get(id) != Some(*m)).map(|(id, m)| (*id, *m)).collect())
     }
 
     /// The document with the design's own uncaptured moves applied ([`Session::uncaptured_moves`]):

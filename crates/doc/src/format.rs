@@ -1197,6 +1197,14 @@ fn validate_versioned_geometry(value: &Value) -> Result<()> {
                     let link: solidcraft_sketch::Link = serde_json::from_value(link.clone()).map_err(|_| invalid())?;
                     crate::project::validate_link_sketch_placements(&link)?;
                 }
+                if let Some(pins) = link.get("body_placements") {
+                    let invalid = || DocError::Invalid("damaged design: invalid captured body projection placement".into());
+                    if pins.as_array().is_none_or(|pins| pins.len() > crate::project::MAX_SKETCH_PLACEMENTS) {
+                        return Err(invalid());
+                    }
+                    let link: solidcraft_sketch::Link = serde_json::from_value(link.clone()).map_err(|_| invalid())?;
+                    crate::project::validate_link_body_placements(&link).map_err(|_| invalid())?;
+                }
             }
         }
         let Some(curves) = sketch.get("curves").and_then(Value::as_array) else { continue };
@@ -1524,6 +1532,29 @@ mod tests {
         assert!(validate_versioned_geometry(&damaged).is_err());
         let plane = serde_json::json!({"type":"construction", "feature":7,"placement":scaled});
         assert!(validate_sketch_plane_placement(Some(&plane)).is_err());
+    }
+
+    #[test]
+    fn captured_body_reference_placements_reject_damaged_metadata() {
+        let valid = serde_json::json!({"features":[{"type":"sketch", "sketch":{"links":[{
+            "id":"j1", "source":{"type":"vertex", "body":"Ref", "at":[20,20,20]},
+            "body_placements":[{"component":0, "placement":crate::IDENTITY}]
+        }]}}]});
+        assert!(validate_versioned_geometry(&valid).is_ok());
+        let mut scaled = crate::IDENTITY;
+        scaled[0][0] = 2.;
+        for pins in [
+            serde_json::json!({}),
+            serde_json::json!([{"component":0,"placement":crate::IDENTITY},{"component":0,"placement":crate::IDENTITY}]),
+            serde_json::json!([{"component":0,"placement":[[1,0,0,0]]}]),
+            serde_json::json!([{"component":0,"placement":scaled}]),
+            serde_json::json!([{"component":0,"placement":crate::IDENTITY,"extra":1}]),
+            serde_json::json!(vec![serde_json::json!({"component":0,"placement":crate::IDENTITY}); crate::project::MAX_SKETCH_PLACEMENTS + 1]),
+        ] {
+            let mut damaged = valid.clone();
+            damaged["features"][0]["sketch"]["links"][0]["body_placements"] = pins;
+            assert!(validate_versioned_geometry(&damaged).is_err());
+        }
     }
 
     #[test]

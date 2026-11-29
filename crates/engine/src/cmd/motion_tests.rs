@@ -1334,16 +1334,17 @@ fn driving_a_joint_moves_parts_without_evaluating_them() {
 
 /// A sketch that projects another part's edge is in-context design: it is evaluated again when
 /// that part moves relative to it (and gives what a full rebuild gives), not when the two move
-/// together.
+/// together. The edge of a part placed once keeps the place it had when the sketch was drawn
+/// (#22837), so the turn leaves the projection as it was.
 #[test]
-fn an_in_context_sketch_follows_only_the_parts_it_reads() {
+fn an_in_context_sketch_reads_again_only_for_parts_it_reads_and_keeps_its_drawn_edge() {
     let mut s = pivot(true);
     let slot = s.doc.find_feature("Slot").map(|f| f.id).unwrap();
     let projected = |s: &Session| s.model.state().sketch(slot).map(|k| k.sketch.clone()).unwrap();
     let first = projected(&s);
     run(&mut s, "joint.drive", json!({"joint": "Pivot", "value": "30 deg"}));
-    assert!(s.model.last_recomputed > 0, "the slot sketch reads the base, which turned relative to it");
-    assert_ne!(projected(&s).links, first.links, "the base's edge is where the arm now sees it");
+    assert!(s.model.last_recomputed > 0, "the slot sketch reads the base, which turned relative to it: it is read again");
+    assert_eq!(projected(&s).links, first.links, "the base's edge stays where the arm saw it when the slot was drawn (#22837)");
     same_bodies(&s.model.state(), &rebuilt(&s));
     // The whole assembly moved as one (both occurrences by the same turn and shift): nothing the
     // sketch reads moved relative to it.
