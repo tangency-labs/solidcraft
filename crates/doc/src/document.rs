@@ -613,6 +613,30 @@ pub struct PickedPlacement {
     pub placement: crate::Mat,
 }
 
+/// One rule of a Combine's placement (#23542): an assembly constraint between a reference on the
+/// tool (`tool`, the side that moves) and one on the target (`target`, which stays). The rule is
+/// kept as the joint `Constraint::fit` maps it to, and solved by the joint solver.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct CombineConstraint {
+    #[serde(rename = "type")]
+    pub rule: crate::joints::Constraint,
+    pub target: Box<crate::joints::JointOrigin>,
+    pub tool: Box<crate::joints::JointOrigin>,
+    /// The gap (a distance's, a mate's or a flush's; a tangent's on top of the radius).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Placement offset")]
+    pub offset: Option<Expr>,
+    /// An angle rule's angle; for the others, a turn about the references' common axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(angle = "Placement angle")]
+    pub angle: Option<Expr>,
+    /// The joint's facing, as `assembly.constraint.create` keeps it: the tool's reference along the
+    /// target's (true) or against it (false, as two faces meet). The command sets it from the rule
+    /// (a mate against, a flush along, the others as the parts face when it is made) and `flip`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flip: bool,
+}
+
 /// Thin Extrude: a wall of constant thickness along sketch curves instead of the profiles.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct ThinWall {
@@ -1348,6 +1372,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Offset radius")]
         offset_radius: Option<Expr>,
+        /// Where the one tool goes against the target (#23542): assembly constraints between a
+        /// reference on the tool and one on the target. The boolean uses a copy of the tool moved
+        /// to where they put it; the tool body itself stays where it is. Empty, as older designs:
+        /// the tool is combined where it is.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        placement: Vec<CombineConstraint>,
     },
     /// Alternating rectangular cuts in the intersection of two crossing rectangular blocks.
     FingerJoint {
@@ -3295,7 +3325,9 @@ pub enum FeatureKind {
     /// meet, each keeping the side its point is on (`extend` extends one that stops short of the
     /// other to meet it), are sewn into `a.body` (`b.body` is then gone), and the seam between
     /// them is rounded with a fillet of `radius`. `trim` says what is left of the two surfaces: both
-    /// cut back and sewn (the default), only `a`, or neither (the round alone, a new body).
+    /// cut back and sewn (the default), only `a`, or neither (the round alone, a new body). One of
+    /// `a` and `b` may name a solid body: the round rolls on its face at the point and the solid
+    /// is left as it was; `both` and `first` then cut back only the surface and sew it to the round.
     SurfaceFillet {
         #[walk(picks_faces)]
         a: FaceAt,
@@ -4954,6 +4986,10 @@ pub struct Feature {
     /// first (`Ribs (4)`), or get `BodyN` when there is none (or see `shell_piece_order`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_names: Vec<String>,
+    /// Explicit user requests, indexed like `body_names`, independent of evaluated pins.
+    /// An empty slot has no recorded request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_body_names: Vec<String>,
     /// Parameter names of the feature's inputs (see `FeatureKind::inputs`), e.g. `d3`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_names: Vec<String>,
@@ -4970,6 +5006,12 @@ pub struct Feature {
     /// Persistent names of the faces at the feature's face points (`FeatureKind::face_points`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub face_names: Vec<String>,
+    /// The stored face names were saved before a mirror's or pattern's copy could split the face
+    /// they name into pieces (before `format/pending/plain-face-names.rs`): a name that now
+    /// matches several pieces of one face still means the one piece its saved point lies on, as
+    /// the build that saved it resolved it. Names saved after name the piece itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_face_names: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5033,6 +5075,19 @@ pub struct Feature {
 }
 
 impl Feature {
+    /// Record an explicit rename; an empty name clears the request.
+    pub fn set_requested_body_name(&mut self, slot: usize, name: &str) {
+        if !name.is_empty() && self.requested_body_names.len() <= slot {
+            self.requested_body_names.resize(slot + 1, String::new());
+        }
+        if let Some(request) = self.requested_body_names.get_mut(slot) {
+            *request = name.to_string();
+        }
+        while self.requested_body_names.last().is_some_and(String::is_empty) {
+            self.requested_body_names.pop();
+        }
+    }
+
     /// Where in `body_names` the names of the first `count` bodies the feature builds are kept,
     /// in the order it builds them. The same index for most features. An Import keeps its names
     /// by the file's body index, and builds no body for the file bodies it skips, so its built
@@ -5915,6 +5970,8 @@ impl Document {
         let bodies = std::collections::BTreeMap::from([(old.clone(), new.clone())]);
         for (f, g) in expected.features.iter_mut().zip(&self.features) {
             f.body_names.clone_from(&g.body_names);
+            // The recorded request is naming provenance, just like the evaluated pin.
+            f.requested_body_names.clone_from(&g.requested_body_names);
             // Updating references to the renamed body changes no feature input other than its
             // name (#6287). Keep the full comparison below: geometry, expressions, sketch links
             // and face anchors must still agree before the model may reuse its geometry.
@@ -6655,11 +6712,13 @@ impl Document {
             name,
             suppressed: false,
             body_names: Vec::new(),
+            requested_body_names: Vec::new(),
             param_names: Vec::new(),
             component,
             edge_refs: Vec::new(),
             edge_names: Vec::new(),
             face_names: Vec::new(),
+            plain_face_names: false,
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,

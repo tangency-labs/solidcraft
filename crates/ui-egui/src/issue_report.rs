@@ -1109,6 +1109,7 @@ mod tests {
             round_edges: false,
             picked_faces: false,
             radius: String::new(),
+            placement: Default::default(),
         };
         dialog.inputs.get_mut(0).unwrap().items = vec![Sel::Body { name: "Stock".into() }];
         dialog.inputs.get_mut(1).unwrap().items = vec![Sel::Body { name: "Cutter".into() }];
