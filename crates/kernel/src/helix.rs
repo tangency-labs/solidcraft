@@ -33,10 +33,7 @@ fn rot(v: Vec3, k: Vec3, ang: f64) -> Vec3 {
 /// is not finite. The speeds are solidcore's `screw_speed_range`.
 pub fn require_unfolded_screw_section(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64) -> Result<()> {
     let arr = |v: Vec3| [v.x, v.y, v.z];
-    let (tilt, offset) =
-        solidcore_ops::axial_section::line_plane_deviation(arr(plane.origin), arr(plane.x), arr(plane.y), arr(axis_origin), arr(axis))
-            .ok_or_else(|| KernelError::Invalid("the coil's profile plane or axis".into()))?;
-    if tilt <= 1e-9 && offset <= 1e-6 {
+    if plane_holds_axis(plane, axis_origin, axis)? {
         return Ok(());
     }
     let points: Vec<[f64; 3]> =
@@ -53,13 +50,28 @@ pub fn require_unfolded_screw_section(plane: &Plane, region: &Region2, axis_orig
     Ok(())
 }
 
+/// Whether `plane` holds the axis: the profile lies in a half-plane through the axis, so each
+/// turn of the screw motion carries it into the next turn's half-plane unchanged. Within
+/// solidcore's `line_plane_deviation` bounds (tilt 1e-9, offset 1e-6).
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a plane or axis that is not finite.
+fn plane_holds_axis(plane: &Plane, axis_origin: Vec3, axis: Vec3) -> Result<bool> {
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let (tilt, offset) =
+        solidcore_ops::axial_section::line_plane_deviation(arr(plane.origin), arr(plane.x), arr(plane.y), arr(axis_origin), arr(axis))
+            .ok_or_else(|| KernelError::Invalid("the coil's profile plane or axis".into()))?;
+    Ok(tilt <= 1e-9 && offset <= 1e-6)
+}
+
 /// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`:
 /// `turns` revolutions (right-handed about `axis`), rising `pitch` per turn. The profile keeps
 /// its attitude relative to the axis, as a screw motion does: SMLib's screw sweep, one wall per
 /// profile segment.
 pub fn sweep_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_helix");
-    let (k, profile) = helix_profile(plane, region, axis_origin, axis, pitch, turns)?;
+    let meeting_turns_build = plane_holds_axis(plane, axis_origin, axis)?;
+    let (k, profile) = helix_profile(plane, region, axis_origin, axis, pitch, turns, meeting_turns_build)?;
     crate::smlib_sweeps::screw(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns)
 }
 
@@ -79,7 +91,8 @@ pub fn sweep_helix_radial(
     continuous_flanks: bool,
 ) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_helix_radial");
-    let (k, profile) = helix_profile(plane, region, axis_origin, axis, pitch, turns)?;
+    let meeting_turns_build = plane_holds_axis(plane, axis_origin, axis)? && law.is_empty();
+    let (k, profile) = helix_profile(plane, region, axis_origin, axis, pitch, turns, meeting_turns_build)?;
     if !law.windows(2).all(|w| matches!(w, [a, b] if b.0 > a.0))
         || law.iter().any(|(t, o)| !(t.is_finite() && o.is_finite() && *t >= 0.0 && *t <= turns))
     {
@@ -89,7 +102,8 @@ pub fn sweep_helix_radial(
 }
 
 /// A helical sweep's axis and profile (the region's outer loop), checked: finite turns and
-/// pitch, an area, and a profile that clears itself after one turn.
+/// pitch, and an area. Unless the kernel builds the union of meeting turns (`meeting_turns_build`),
+/// a profile that reaches past one pitch along the axis is refused: its turns would overlap.
 fn helix_profile(
     plane: &Plane,
     region: &Region2,
@@ -97,6 +111,7 @@ fn helix_profile(
     axis: Vec3,
     pitch: f64,
     turns: f64,
+    meeting_turns_build: bool,
 ) -> Result<(Vec3, crate::numbered::NumberedLoop)> {
     let k = axis.normalized().ok_or_else(|| KernelError::Invalid("helix axis".into()))?;
     if !(pitch.is_finite() && turns.is_finite() && turns > 0.0 && turns <= MAX_HELIX_TURNS && pitch.abs() < 1e7 && axis_origin.is_finite()) {
@@ -105,10 +120,16 @@ fn helix_profile(
     if region.area().abs() < 1e-9 {
         return Err(KernelError::Invalid("profile has no area".into()));
     }
-    // The profile must clear itself after one turn. (Only the outer loop is swept.)
     let numbered = crate::numbered::number_regions(std::slice::from_ref(region)).pop().ok_or_else(|| KernelError::Invalid("profile".into()))?;
     let profile = numbered.outer.oriented(false);
-    let lp = &profile.lp;
+    if !meeting_turns_build {
+        check_turns_clear(plane, &profile.lp, axis_origin, k, pitch, turns)?;
+    }
+    Ok((k, profile))
+}
+
+/// The profile must clear itself after one turn. (Only the outer loop is swept.)
+fn check_turns_clear(plane: &Plane, lp: &Loop2, axis_origin: Vec3, k: Vec3, pitch: f64, turns: f64) -> Result<()> {
     let radial = |q: Vec2| {
         let w = plane.to_world(q) - axis_origin;
         (w - k * w.dot(k), w.dot(k))
@@ -140,7 +161,7 @@ fn helix_profile(
             "the coil runs into itself: the pitch must exceed the section's extent along the axis ({extent:.3} mm)"
         )));
     }
-    Ok((k, profile))
+    Ok(())
 }
 
 /// A screw sweep of a convex polygon (in `plane`'s coordinates) as a closed triangle mesh,
@@ -267,8 +288,38 @@ mod tests {
         assert_eq!(b.face_count(), 3, "one smooth wall and two caps");
         let want = std::f64::consts::PI * 4.0 * std::f64::consts::TAU * 20.0 * 3.0;
         assert!((v - want).abs() / want < 1e-3, "{v} vs {want}");
-        assert!(sweep_helix(&pl, &region, Vec3::ZERO, Vec3::Z, 3.0, 3.0).is_err(), "pitch below the section");
+        // The pitch (3) is below the section (4 wide): the turns overlap and the solid is the union of the
+        // three discs 3 apart in every half-plane: one disc, and two crescents (each disc less the lens of
+        // the pair, L = 2R² acos(d/2R) − (d/2)√(4R² − d²) = 8 acos(3/4) − 1.5 √7). Pappus over the turns:
+        // volume = 2π · 20 · union area.
+        let overlapping = sweep_helix(&pl, &region, Vec3::ZERO, Vec3::Z, 3.0, 3.0).unwrap();
+        let disc = 4.0 * std::f64::consts::PI;
+        let union_area = disc + 2.0 * (disc - (8.0 * 0.75f64.acos() - 1.5 * 7f64.sqrt()));
+        let want = std::f64::consts::TAU * 20.0 * union_area;
+        let v = crate::measure(&overlapping).unwrap().volume;
+        assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
         assert!(sweep_helix(&pl, &region, Vec3::ZERO, Vec3::ZERO, 8.0, 3.0).is_err());
+    }
+
+    /// A tube (radius 7 to 12, 10 long along X) cut by a coil whose V-section is 1.7 wide at
+    /// radius 6 and 0.6 wide at radius 8, at pitch 1.6, 8 turns: the section is wider than the
+    /// pitch, so its turns overlap and the cut removes their union. In the wall (r in [7, 8]) the
+    /// groove's width is 5 − 0.55 r, so the groove's volume is (2π/1.6) · 10 · ∫₇⁸ (5 − 0.55 r) r dr.
+    #[test]
+    fn a_coil_cut_wider_than_its_pitch_removes_the_union_of_its_turns() {
+        use std::f64::consts::{PI, TAU};
+        let pl = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let tube_section = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 7.0), Vec2::new(10.0, 7.0), Vec2::new(10.0, 12.0), Vec2::new(0.0, 12.0)]), holes: vec![] };
+        let tube = crate::revolve_whole(&pl, &[tube_section], Vec2::ZERO, Vec2::X, TAU).unwrap().pop().unwrap();
+        let coil_section = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(-1.3, 8.0), Vec2::new(-0.7, 8.0), Vec2::new(-0.15, 6.0), Vec2::new(-1.85, 6.0)]),
+            holes: vec![],
+        };
+        let coil = sweep_helix(&pl, &coil_section, Vec3::new(-1.0, 0.0, 0.0), Vec3::X, 1.6, 8.0).unwrap();
+        let cut = crate::ops::boolean(&tube, &coil, crate::BoolOp::Cut).unwrap().unwrap();
+        let want = PI * (144.0 - 49.0) * 10.0 - (TAU / 1.6) * 10.0 * (2.5 * (64.0 - 49.0) - (0.55 / 3.0) * (512.0 - 343.0));
+        let got = crate::measure(&cut).unwrap().volume;
+        assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
     }
 
     /// #22577: the issue's thread along a whole rod, a V 1 wide at radius 8.5 with its point at
