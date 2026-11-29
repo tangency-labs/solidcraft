@@ -5908,3 +5908,42 @@ fn emboss_and_deboss_wrap_onto_a_cylinder_with_a_flat_a_step_or_a_stepped_bore()
     badge_sketch(&mut bore, "Badge", &[([-2.0, 5.0], [2.0, 10.0])]);
     check_wrapped_badge(bore, 20.0);
 }
+
+/// erlis's cases on #21423: a word wrapped round an r20 drum with its 14 regions listed by index,
+/// and a `D`'s outline and counter on a round end, picked and not.
+#[test]
+fn emboss_regions_by_index_that_touch_wrap_round_a_drum() {
+    let drum = |s: &mut Session| {
+        run(s, "solid.cylinder", json!({"radius":20,"height":20,"base":[0,0,0],"name":"drum","body_name":"b"}));
+        run(s, "sketch.create", json!({"plane":{"origin":[0,-20,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"label"}));
+        run(s, "sketch.text", json!({"text":"SolidCraft","at":[-15,7.5],"height":5}));
+        run(s, "sketch.finish", json!({}));
+        json!({"sketch":"label","depth":"0.6 mm","targets":["b"],"face":[0,-20,10],"profiles":(0..14).collect::<Vec<_>>()})
+    };
+    let ends = |s: &mut Session| {
+        run(s, "solid.box", json!({"length":20,"width":30,"height":12,"center":[0,0,6],"name":"core","body_name":"b"}));
+        run(s, "solid.cylinder", json!({"radius":10,"height":12,"base":[0,-15,0],"operation":"join","targets":["b"]}));
+        run(s, "solid.cylinder", json!({"radius":10,"height":12,"base":[0,15,0],"operation":"join","targets":["b"]}));
+        run(s, "sketch.create", json!({"plane":{"origin":[0,25,0],"x_dir":[-1,0,0],"y_dir":[0,0,1]},"name":"back label"}));
+        run(s, "sketch.text", json!({"text":"D","at":[-4,4],"height":5}));
+        run(s, "sketch.finish", json!({}));
+        json!({"sketch":"back label","depth":"0.2 mm","targets":["b"],"face":[0,25,6],"profiles":[0,1]})
+    };
+    let mut failed = Vec::new();
+    for (name, setup, drop_face) in
+        [("drum", &drum as &dyn Fn(&mut Session) -> Value, false), ("D on the round", &ends, false), ("D, no face", &ends, true)]
+    {
+        let mut s = Session::default();
+        let mut p = setup(&mut s);
+        if drop_face {
+            p.as_object_mut().unwrap().remove("face");
+        }
+        let before = volume(&mut s);
+        match s.execute("solid.emboss", &p) {
+            Ok(_) if volume(&mut s) > before => {}
+            Ok(_) => failed.push(format!("{name}: no volume added")),
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
