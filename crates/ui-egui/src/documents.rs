@@ -422,6 +422,16 @@ impl Documents {
         self.slots.iter_mut().filter_map(Option::as_mut)
     }
 
+    /// The tab at `index` when it is not the shown one.
+    pub(crate) fn slot(&self, index: usize) -> Option<&DocSlot> {
+        self.slots.get(index).and_then(Option::as_ref)
+    }
+
+    /// [`Self::slot`], to change.
+    pub(crate) fn slot_mut(&mut self, index: usize) -> Option<&mut DocSlot> {
+        self.slots.get_mut(index).and_then(Option::as_mut)
+    }
+
     /// The background slot (a tab not shown) holding the design with `uid`.
     pub(crate) fn background_slot_mut(&mut self, uid: u64) -> Option<&mut DocSlot> {
         self.slots.iter_mut().flatten().find(|slot| slot.session.uid == uid)
