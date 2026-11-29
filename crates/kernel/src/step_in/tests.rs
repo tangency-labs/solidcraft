@@ -8176,3 +8176,607 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
         assert!(rel(m.volume, 12.0 * std::f64::consts::PI) < 1e-6, "shift {shift}: volume {}", m.volume);
     }
 }
+
+fn seam_num(x: f64) -> String {
+    format!("{x:?}")
+}
+
+/// The synthetic closed solid of issue 332's generator: an exact cylinder of radius 10 mm and
+/// height 20 mm, capped by two planes. The bottom rim is a non-rational clamped cubic
+/// `B_SPLINE_CURVE_WITH_KNOTS` (the generator's note says rational; the entity has no weights)
+/// on `n` points of the circle plus a closing point, the first point plus `eps` mm in x.
+/// The rim's vertex is `(0, 10, 0)`, a quarter turn along the circle, not the curve's start
+/// at `(10, 0, 0)`. The file states 1e-5 mm, and, as that generator does, hangs the
+/// uncertainty on the plane-angle unit. Both that unit and the milli-metre have factor 1, so
+/// the length uncertainty is still 1e-5 mm.
+fn seam_spline_cylinder_step(n: usize, eps: f64) -> String {
+    let (radius, height) = (10.0_f64, 20.0_f64);
+    let mut e = Entities::default();
+    let o0 = e.add("CARTESIAN_POINT('',(0,0,0))".to_string());
+    let oh = e.add(format!("CARTESIAN_POINT('',(0,0,{}))", seam_num(height)));
+    let dz = e.add("DIRECTION('',(0,0,1))".to_string());
+    let dx = e.add("DIRECTION('',(1,0,0))".to_string());
+    let a0 = e.add(format!("AXIS2_PLACEMENT_3D('',#{o0},#{dz},#{dx})"));
+    let ah = e.add(format!("AXIS2_PLACEMENT_3D('',#{oh},#{dz},#{dx})"));
+    let side = e.add(format!("CYLINDRICAL_SURFACE('',#{a0},{})", seam_num(radius)));
+    let bottom = e.add(format!("PLANE('',#{a0})"));
+    let top = e.add(format!("PLANE('',#{ah})"));
+    let mut cps = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let a = std::f64::consts::TAU * i as f64 / n as f64;
+        cps.push(e.add(format!("CARTESIAN_POINT('',({},{},0))", seam_num(radius * a.cos()), seam_num(radius * a.sin()))));
+    }
+    // cos(0) is 1, so `eps == 0` writes the same point the first control is.
+    cps.push(e.add(format!("CARTESIAN_POINT('',({},0.0,0.0))", seam_num(radius + eps))));
+    let nk = n + 1;
+    let mut mult = vec![4u32];
+    mult.extend(std::iter::repeat_n(1, nk - 4));
+    mult.push(4);
+    let distinct = mult.len();
+    let knots = (0..distinct).map(|i| seam_num(i as f64 / (distinct - 1) as f64)).collect::<Vec<_>>().join(",");
+    let mults = mult.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",");
+    let controls = cps.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",");
+    let rim = e.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({controls}),.UNSPECIFIED.,.T.,.F.,({mults}),({knots}),.UNSPECIFIED.)"));
+    let circle = e.add(format!("CIRCLE('',#{ah},{})", seam_num(radius)));
+    let pb = e.add(format!("CARTESIAN_POINT('',(0,{},0))", seam_num(radius)));
+    let vb = e.add(format!("VERTEX_POINT('',#{pb})"));
+    let pt = e.add(format!("CARTESIAN_POINT('',(0,{},{}))", seam_num(radius), seam_num(height)));
+    let vt = e.add(format!("VERTEX_POINT('',#{pt})"));
+    let up = e.add("DIRECTION('',(0,0,1))".to_string());
+    let along = e.add(format!("VECTOR('',#{up},{})", seam_num(height)));
+    let on_rim = e.add(format!("CARTESIAN_POINT('',(0,{},0))", seam_num(radius)));
+    let line = e.add(format!("LINE('',#{on_rim},#{along})"));
+    let edge_b = e.add(format!("EDGE_CURVE('',#{vb},#{vb},#{rim},.T.)"));
+    let edge_t = e.add(format!("EDGE_CURVE('',#{vt},#{vt},#{circle},.T.)"));
+    let edge_s = e.add(format!("EDGE_CURVE('',#{vb},#{vt},#{line},.T.)"));
+    let oe = |e: &mut Entities, edge: usize, sense: &str| e.add(format!("ORIENTED_EDGE('',*,*,#{edge},{sense})"));
+    let face = |e: &mut Entities, uses: &[usize], surface: usize, same: &str| {
+        let list = uses.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",");
+        let lp = e.add(format!("EDGE_LOOP('',({list}))"));
+        let bound = e.add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        e.add(format!("ADVANCED_FACE('',(#{bound}),#{surface},{same})"))
+    };
+    let side_b = oe(&mut e, edge_b, ".T.");
+    let side_up = oe(&mut e, edge_s, ".T.");
+    let side_t = oe(&mut e, edge_t, ".F.");
+    let side_down = oe(&mut e, edge_s, ".F.");
+    let side_face = face(&mut e, &[side_b, side_up, side_t, side_down], side, ".T.");
+    let bottom_use = oe(&mut e, edge_b, ".F.");
+    let bottom_face = face(&mut e, &[bottom_use], bottom, ".T.");
+    let top_use = oe(&mut e, edge_t, ".T.");
+    let top_face = face(&mut e, &[top_use], top, ".T.");
+    let shell = e.add(format!("CLOSED_SHELL('',(#{side_face},#{bottom_face},#{top_face}))"));
+    let solid = e.add(format!("MANIFOLD_SOLID_BREP('Synthetic',#{shell})"));
+    // Uncertainty id is len+2 at the moment the context is added; the measure then points at
+    // len+3 after that add, which is the plane-angle unit (the generator's off-by-one).
+    let n = e.0.len();
+    let ctx = e.add(format!(
+        "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('','') )",
+        n + 2,
+        n + 3,
+        n + 4,
+        n + 5
+    ));
+    let n = e.0.len();
+    e.add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#{},'distance_accuracy_value','')", n + 3));
+    e.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )".to_string());
+    e.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )".to_string());
+    e.add("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )".to_string());
+    let rep = e.add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid},#{a0}),#{ctx})"));
+    let ac = e.add("APPLICATION_CONTEXT('')".to_string());
+    e.add(format!("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{ac})"));
+    let pc = e.add(format!("PRODUCT_CONTEXT('',#{ac},'mechanical')"));
+    let product = e.add(format!("PRODUCT('Synthetic','Synthetic','',(#{pc}))"));
+    let pf = e.add(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
+    let dc = e.add(format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{ac},'design')"));
+    let pd = e.add(format!("PRODUCT_DEFINITION('design','',#{pf},#{dc})"));
+    let ps = e.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
+    e.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{ps},#{rep})"));
+    let body: String = e.0.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('synthetic'),'2;1');\nFILE_NAME('s.step','2026-11-23',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\nENDSEC;\nDATA;\n{body}ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+}
+
+/// Cylinder volume `π R² H` with R = 10 mm and H = 20 mm. The side face is that cylinder;
+/// the two caps are its sections. A bottom rim that meets the circle within the file's
+/// tolerance does not change this volume.
+fn seam_cylinder_volume() -> f64 {
+    2000.0 * std::f64::consts::PI
+}
+
+fn assert_seam_cylinder(eps: f64) {
+    let text = seam_spline_cylinder_step(32, eps);
+    let imported = step_import(&text);
+    assert!(imported.is_ok(), "eps {eps}: import refused a closed cylinder: {imported:?}");
+    let imp = imported.unwrap();
+    assert_eq!(imp.bodies.len(), 1, "eps {eps}: {:?}", imp.warnings);
+    let b = &imp.bodies[0];
+    assert!(b.closed, "eps {eps}: kept {} of {} faces, refused {:?}: {:?}", b.body.face_count(), b.file_faces, b.refused, imp.warnings);
+    let m = measure(&b.body).unwrap();
+    let want = seam_cylinder_volume();
+    assert!(rel(m.volume, want) < 1e-4, "eps {eps}: volume {} vs {want} (side is the exact cylinder): {:?}", m.volume, imp.warnings);
+}
+
+/// `eps = 0`: the spline's first and last controls are the same point, so the rim is closed
+/// on the nose. One closed solid, volume `2000π` mm³.
+#[test]
+fn spline_seam_cylinder_with_exact_ends_imports_closed() {
+    assert_seam_cylinder(0.0);
+}
+
+/// `eps = 1e-12` mm, well inside the file's 1e-5 mm. The same closed cylinder as the exact
+/// rim: one solid, volume `2000π` mm³. A picometre gap at the spline's seam is still the
+/// circle the cylinder is trimmed to.
+#[test]
+fn spline_seam_cylinder_with_ends_a_picometre_apart_imports_closed() {
+    assert_seam_cylinder(1e-12);
+}
+
+/// The open picometre cylinder, repaired. A closed report is a solid with volume, never a
+/// closed flag on a body whose volume is under 1e-6 mm³.
+#[test]
+fn spline_seam_cylinder_repair_does_not_call_an_empty_body_closed() {
+    let imp = step_import(&seam_spline_cylinder_step(32, 1e-12)).unwrap_or_else(|e| panic!("import: {e}"));
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let imported = &imp.bodies[0];
+    let opts = crate::RepairOptions { gap: 1.0, patch_holes: true, heal_first: true };
+    let (closed, modelling, volume, note) = if imported.closed {
+        let m = measure(&imported.body).unwrap();
+        (true, true, m.volume, format!("import already closed: {:?}", imp.warnings))
+    } else {
+        match crate::repair(&imported.body, &opts) {
+            Ok((out, report)) => {
+                let m = measure(&out).unwrap();
+                (
+                    report.closed,
+                    report.modelling,
+                    m.volume,
+                    format!("faces {:?} sewn {} holes {} warnings {:?}", report.faces, report.sewn.len(), report.holes.len(), imp.warnings),
+                )
+            }
+            Err(e) => panic!("repair refused: {e}; import warnings: {:?}", imp.warnings),
+        }
+    };
+    println!("REPAIR closed={closed} modelling={modelling} volume={volume} {note}");
+    assert!(!(closed && volume.abs() < 1e-6), "closed with empty volume: closed={closed} modelling={modelling} volume={volume} {note}");
+    if closed {
+        assert!(volume > 0.0, "closed report implies volume > 0, got {volume}: {note}");
+    }
+}
+
+/// A 10 mm cube, volume 1000 mm³, plus a face of no area on the edge x = 10, y = 0.
+/// That face's two sides are different `LINE` entities (vector lengths 1 and 2) of the same
+/// segment, so they are not one curve record. The face is nothing; the cube without it is
+/// the solid, still closed.
+#[test]
+fn spline_seam_zero_area_loop_keeps_the_solid_closed() {
+    let mut e = Entities::default();
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    let v: Vec<usize> = pts.iter().copied().map(|p| e.vertex(p)).collect();
+    let line = |e: &mut Entities, a: usize, b: usize, from: [f64; 3], to: [f64; 3], magnitude: f64| {
+        let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let dir = e.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0] / len, d[1] / len, d[2] / len));
+        let vec = e.add(format!("VECTOR('',#{dir},{magnitude:?})"));
+        let origin = e.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", from[0], from[1], from[2]));
+        let curve = e.add(format!("LINE('',#{origin},#{vec})"));
+        e.add(format!("EDGE_CURVE('',#{a},#{b},#{curve},.T.)"))
+    };
+    let p = |i: usize| pts[i];
+    let edges: Vec<usize> = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+        .into_iter()
+        .map(|(a, b)| line(&mut e, v[a], v[b], p(a), p(b), 1.0))
+        .collect();
+    // Same segment as edges[9] (vertex 1 → 5), a different line record: magnitude 2.
+    let twin = line(&mut e, v[1], v[5], p(1), p(5), 2.0);
+    let plane = |e: &mut Entities, o: [f64; 3], n: [f64; 3]| {
+        let o = e.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", o[0], o[1], o[2]));
+        let n = e.add(format!("DIRECTION('',({:?},{:?},{:?}))", n[0], n[1], n[2]));
+        let ax = e.add(format!("AXIS2_PLACEMENT_3D('',#{o},#{n},$)"));
+        e.add(format!("PLANE('',#{ax})"))
+    };
+    let face = |e: &mut Entities, uses: &[(usize, bool)], surface: usize| e.face(uses, surface);
+    let bottom = plane(&mut e, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let top = plane(&mut e, [0.0, 0.0, 10.0], [0.0, 0.0, 1.0]);
+    let y0 = plane(&mut e, [0.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    let x10 = plane(&mut e, [10.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let y10 = plane(&mut e, [0.0, 10.0, 0.0], [0.0, 1.0, 0.0]);
+    let x0 = plane(&mut e, [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
+    let slit_plane = plane(&mut e, [10.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    let faces = [
+        face(&mut e, &[(edges[3], false), (edges[2], false), (edges[1], false), (edges[0], false)], bottom),
+        face(&mut e, &[(edges[4], true), (edges[5], true), (edges[6], true), (edges[7], true)], top),
+        // y = 0 uses the twin, not edges[9].
+        face(&mut e, &[(edges[0], true), (twin, true), (edges[4], false), (edges[8], false)], y0),
+        // x = 10 uses edges[9], reversed.
+        face(&mut e, &[(edges[1], true), (edges[10], true), (edges[5], false), (edges[9], false)], x10),
+        face(&mut e, &[(edges[2], true), (edges[11], true), (edges[6], false), (edges[10], false)], y10),
+        face(&mut e, &[(edges[3], true), (edges[8], true), (edges[7], false), (edges[11], false)], x0),
+        // Out along one line and back along the other: no area.
+        face(&mut e, &[(edges[9], true), (twin, false)], slit_plane),
+    ];
+    let text = e.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-05)");
+    let imported = step_import(&text);
+    assert!(imported.is_ok(), "zero-area cube refused: {imported:?}");
+    let imp = imported.unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let b = &imp.bodies[0];
+    assert!(b.closed, "kept {} of {} faces, refused {:?}: {:?}", b.body.face_count(), b.file_faces, b.refused, imp.warnings);
+    let m = measure(&b.body).unwrap();
+    // The slit has no area. The solid is the 10 mm cube.
+    assert!(rel(m.volume, 1000.0) < 1e-6, "volume {} vs 1000: {:?}", m.volume, imp.warnings);
+}
+
+/// A square tube of height 10 mm. The section is the diamond `(10,0), (0,10), (−10,0), (0,−10)`:
+/// shoelace `½|Σ xᵢyᵢ₊₁ − yᵢxᵢ₊₁| = ½|200 − (−200)| = 200`, so the volume is `200 × 10 = 2000` mm³.
+/// The side is a degree-1 rational ruled spline. Its v-end controls are the same cartesian point
+/// and its end weights are 1 and 1.001, so the two boundary rows meet exactly (gap 0, inside
+/// 1e-7 mm) while a weight gap keeps the row from being one control. `end_shift` moves only the
+/// surface's last control in x: 0 closes it, 1 mm leaves the ends apart and off the closed rim.
+fn square_prism_step(end_shift: f64) -> String {
+    let xy = [(10.0, 0.0), (0.0, 10.0), (-10.0, 0.0), (0.0, -10.0)];
+    let mut e = Entities::default();
+    let mut row = |z: f64, shift: f64| {
+        let mut ids = Vec::new();
+        for (x, y) in xy {
+            ids.push(e.add(format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))")));
+        }
+        let (x, y) = xy[0];
+        ids.push(e.add(format!("CARTESIAN_POINT('',({},{},{z:?}))", seam_num(x + shift), seam_num(y))));
+        ids
+    };
+    let bottom_row = row(0.0, 0.0);
+    let top_row = row(10.0, end_shift);
+    let weights = "1.,1.,1.,1.,1.001";
+    let v_mult = "2,1,1,1,2";
+    let v_knots = "0.,0.25,0.5,0.75,1.";
+    let curve = |e: &mut Entities, ids: &[usize]| {
+        let list = ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",");
+        e.add(format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(1,({list}),.UNSPECIFIED.,.T.,.F.)B_SPLINE_CURVE_WITH_KNOTS(({v_mult}),({v_knots}),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({weights}))REPRESENTATION_ITEM(''))"
+        ))
+    };
+    // The rim curves close on the unshifted diamond. The surface's top row carries `end_shift`.
+    let bottom_curve_ids = bottom_row.clone();
+    let top_curve_ids = {
+        let mut ids: Vec<usize> = top_row[..4].to_vec();
+        let (x, y, z) = (10.0, 0.0, 10.0);
+        ids.push(e.add(format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))")));
+        ids
+    };
+    let cb = curve(&mut e, &bottom_curve_ids);
+    let ct = curve(&mut e, &top_curve_ids);
+    let vb = e.vertex([10.0, 0.0, 0.0]);
+    let vt = e.vertex([10.0, 0.0, 10.0]);
+    let edge_b = e.add(format!("EDGE_CURVE('',#{vb},#{vb},#{cb},.T.)"));
+    let edge_t = e.add(format!("EDGE_CURVE('',#{vt},#{vt},#{ct},.T.)"));
+    let rows = [bottom_row, top_row].map(|ids| format!("({})", ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(","))).join(",");
+    let surface = e.add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(1,1,({rows}),.UNSPECIFIED.,.F.,.T.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((2,2),({v_mult}),(0.,10.),({v_knots}),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE((({weights}),({weights})))REPRESENTATION_ITEM('')SURFACE())"
+    ));
+    let oe = |e: &mut Entities, edge: usize, sense: &str| e.add(format!("ORIENTED_EDGE('',*,*,#{edge},{sense})"));
+    let bound = |e: &mut Entities, edge: usize, sense: &str, outer: bool| {
+        let u = oe(e, edge, sense);
+        let lp = e.add(format!("EDGE_LOOP('',(#{u}))"));
+        let kind = if outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
+        e.add(format!("{kind}('',#{lp},.T.)"))
+    };
+    // Side normal points in (same_sense .F.). Outward, the bottom rim is counter-clockwise
+    // about +z and the top rim clockwise, so the side uses the bottom forward and the top reversed.
+    let side_b = bound(&mut e, edge_b, ".T.", true);
+    let side_t = bound(&mut e, edge_t, ".F.", false);
+    let side = e.add(format!("ADVANCED_FACE('',(#{side_b},#{side_t}),#{surface},.F.)"));
+    let plane = |e: &mut Entities, z: f64| {
+        let o = e.add(format!("CARTESIAN_POINT('',(0.,0.,{z:?}))"));
+        let n = e.add("DIRECTION('',(0.,0.,1.))".to_string());
+        let x = e.add("DIRECTION('',(1.,0.,0.))".to_string());
+        let ax = e.add(format!("AXIS2_PLACEMENT_3D('',#{o},#{n},#{x})"));
+        e.add(format!("PLANE('',#{ax})"))
+    };
+    let pb = plane(&mut e, 0.0);
+    let bb = bound(&mut e, edge_b, ".F.", true);
+    // Bottom plane normal +z, same_sense .F. so the face normal is −z.
+    let cap_b = e.add(format!("ADVANCED_FACE('',(#{bb}),#{pb},.F.)"));
+    let pt = plane(&mut e, 10.0);
+    let bt = bound(&mut e, edge_t, ".T.", true);
+    let cap_t = e.add(format!("ADVANCED_FACE('',(#{bt}),#{pt},.T.)"));
+    let shell = e.add(format!("CLOSED_SHELL('',(#{side},#{cap_b},#{cap_t}))"));
+    let solid = e.add(format!("MANIFOLD_SOLID_BREP('prism',#{shell})"));
+    let n = e.0.len();
+    let ctx = e.add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{}))REPRESENTATION_CONTEXT('',''))",
+        n + 2,
+        n + 3,
+        n + 4
+    ));
+    e.add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#{},'','')", n + 3));
+    e.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".to_string());
+    e.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".to_string());
+    e.add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),#{ctx})"));
+    let body: String = e.0.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+    format!("{HEAD}{body}{TAIL}")
+}
+
+/// The diamond tube above, weights 1 and 1.001 on a seam that meets exactly in space.
+/// The trim is the two rims and no seam edge. Closed solid, volume 2000 mm³.
+#[test]
+fn spline_seam_square_tube_with_end_weights_apart_imports_closed() {
+    let imported = step_import(&square_prism_step(0.0));
+    assert!(imported.is_ok(), "square tube refused: {imported:?}");
+    let imp = imported.unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let b = &imp.bodies[0];
+    assert!(b.closed, "kept {} of {} faces, refused {:?}: {:?}", b.body.face_count(), b.file_faces, b.refused, imp.warnings);
+    let m = measure(&b.body).unwrap();
+    assert!(rel(m.volume, 2000.0) < 1e-4, "volume {} vs 2000: {:?}", m.volume, imp.warnings);
+}
+
+/// An exact rational periodic cylinder (OpenCascade's quadratic circle, extruded) standing in
+/// for the analytic cylinders of the two-turn wire. The helices still wind two turns on a
+/// surface whose parameter is one turn. Volume is the annular sector
+/// `h (R² − r²) / 2 · θ` with `θ = 4π`, `h = 0.5`, `R = 3`, `r = 2`.
+fn two_turn_wire_on_periodic_splines() -> String {
+    use std::f64::consts::TAU;
+    let (outer, inner, pitch, height, turns) = (3.0_f64, 2.0_f64, 1.0_f64, 0.5_f64, 2_usize);
+    let rise = pitch / TAU;
+    let arcs = turns * 24;
+    let step = TAU * turns as f64 / arcs as f64;
+    let top = pitch * turns as f64;
+    let span = top + height;
+    let mut t = String::from(HEAD);
+    t += "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',(0.,0.,1.));\n#3=DIRECTION('',(1.,0.,0.));\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n";
+    let cylinder = |t: &mut String, first: u64, radius: f64| -> u64 {
+        let (net0, row0) = circle_net(first, 0.0, radius, 0.0);
+        let (net1, row1) = circle_net(first + 9, 0.0, radius, span);
+        let surface = first + 18;
+        *t += &net0;
+        *t += &net1;
+        *t += &format!(
+            "#{surface}=(BOUNDED_SURFACE()B_SPLINE_SURFACE(1,2,(({}),({})),.UNSPECIFIED.,.F.,.T.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((2,2),({PERIODIC_MULTS}),(0.,{:?}),({PERIODIC_KNOTS}),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE((({CIRCLE_WEIGHTS}),({CIRCLE_WEIGHTS})))REPRESENTATION_ITEM('')SURFACE());\n",
+            row0.join(","),
+            row1.join(","),
+            span / radius
+        );
+        surface
+    };
+    let outer_face = cylinder(&mut t, 8000, outer);
+    let inner_face = cylinder(&mut t, 8100, inner);
+    let controls = |radius: f64, lift: f64| -> Vec<[f64; 3]> {
+        let point = |angle: f64| [radius * angle.cos(), radius * angle.sin(), rise * angle + lift];
+        let slope = |angle: f64| [-radius * angle.sin(), radius * angle.cos(), rise];
+        let mut points = vec![point(0.0)];
+        for k in 0..arcs {
+            let (a, b) = (k as f64 * step, (k + 1) as f64 * step);
+            let (pa, pb, ta, tb) = (point(a), point(b), slope(a), slope(b));
+            points.push(std::array::from_fn(|i| pa[i] + step / 3.0 * ta[i]));
+            points.push(std::array::from_fn(|i| pb[i] - step / 3.0 * tb[i]));
+            points.push(pb);
+        }
+        points
+    };
+    let mults: Vec<String> = (0..=arcs).map(|k| if k == 0 || k == arcs { "4".to_string() } else { "3".to_string() }).collect();
+    let knots: Vec<String> = (0..=arcs).map(|k| format!("{:.16}", k as f64 / arcs as f64)).collect();
+    let mut next = 1000_u64;
+    let mut helix = |t: &mut String, radius: f64, lift: f64| {
+        let first = next;
+        for c in controls(radius, lift) {
+            *t += &format!("#{next}=CARTESIAN_POINT('',({:.16},{:.16},{:.16}));\n", c[0], c[1], c[2]);
+            next += 1;
+        }
+        let list: Vec<String> = (first..next).map(|i| format!("#{i}")).collect();
+        *t += &format!(
+            "#{next}=B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.);\n",
+            list.join(","),
+            mults.join(","),
+            knots.join(",")
+        );
+        next += 1;
+        next - 1
+    };
+    let (outer_low, outer_high) = (helix(&mut t, outer, 0.0), helix(&mut t, outer, height));
+    let (inner_low, inner_high) = (helix(&mut t, inner, 0.0), helix(&mut t, inner, height));
+    let mut ruled = |t: &mut String, lift: f64| {
+        let mut rows = Vec::new();
+        for (p, q) in controls(inner, lift).iter().zip(controls(outer, lift)) {
+            let mut pair = Vec::new();
+            for c in [*p, q] {
+                *t += &format!("#{next}=CARTESIAN_POINT('',({:.16},{:.16},{:.16}));\n", c[0], c[1], c[2]);
+                pair.push(format!("#{next}"));
+                next += 1;
+            }
+            rows.push(format!("({})", pair.join(",")));
+        }
+        *t += &format!(
+            "#{next}=B_SPLINE_SURFACE_WITH_KNOTS('',3,1,({}),.UNSPECIFIED.,.F.,.F.,.F.,({}),(2,2),({}),(0.,1.),.UNSPECIFIED.);\n",
+            rows.join(","),
+            mults.join(","),
+            knots.join(",")
+        );
+        next += 1;
+        next - 1
+    };
+    let (bottom_surface, top_surface) = (ruled(&mut t, 0.0), ruled(&mut t, height));
+    for (base, radius) in [(10, outer), (20, inner)] {
+        for (i, z) in [0.0, height, top, top + height].into_iter().enumerate() {
+            t += &format!(
+                "#{}=CARTESIAN_POINT('',({radius:.16},0.,{z:.16}));\n#{}=VERTEX_POINT('',#{});\n",
+                base + 2 * i,
+                base + 2 * i + 1,
+                base + 2 * i
+            );
+        }
+    }
+    t += "#30=VECTOR('',#2,1.);\n#31=DIRECTION('',(1.,0.,0.));\n#32=VECTOR('',#31,1.);\n";
+    t += "#33=LINE('',#10,#30);\n#34=LINE('',#14,#30);\n#35=LINE('',#20,#30);\n#36=LINE('',#24,#30);\n";
+    t += "#37=LINE('',#20,#32);\n#38=LINE('',#22,#32);\n#39=LINE('',#24,#32);\n#40=LINE('',#26,#32);\n";
+    t += &format!(
+        "#41=EDGE_CURVE('',#11,#15,#{outer_low},.T.);\n#42=EDGE_CURVE('',#13,#17,#{outer_high},.T.);\n#43=EDGE_CURVE('',#21,#25,#{inner_low},.T.);\n#44=EDGE_CURVE('',#23,#27,#{inner_high},.T.);\n"
+    );
+    t += "#45=EDGE_CURVE('',#11,#13,#33,.T.);\n#46=EDGE_CURVE('',#15,#17,#34,.T.);\n#47=EDGE_CURVE('',#21,#23,#35,.T.);\n#48=EDGE_CURVE('',#25,#27,#36,.T.);\n";
+    t += "#49=EDGE_CURVE('',#21,#11,#37,.T.);\n#50=EDGE_CURVE('',#23,#13,#38,.T.);\n#51=EDGE_CURVE('',#25,#15,#39,.T.);\n#52=EDGE_CURVE('',#27,#17,#40,.T.);\n";
+    for edge in 41..=52 {
+        let o = 101 + 2 * (edge - 41);
+        t += &format!("#{o}=ORIENTED_EDGE('',*,*,#{edge},.T.);\n#{}=ORIENTED_EDGE('',*,*,#{edge},.F.);\n", o + 1);
+    }
+    let (along, against) = (|edge: usize| 101 + 2 * (edge - 41), |edge: usize| 102 + 2 * (edge - 41));
+    t += "#60=DIRECTION('',(0.,-1.,0.));\n#61=AXIS2_PLACEMENT_3D('',#1,#60,#31);\n#62=PLANE('',#61);\n";
+    t += &format!(
+        "#63=CARTESIAN_POINT('',(0.,0.,{top:.16}));\n#64=DIRECTION('',(0.,1.,0.));\n#65=AXIS2_PLACEMENT_3D('',#63,#64,#31);\n#66=PLANE('',#65);\n"
+    );
+    let faces = [
+        // The rational cylinder's normal points at the axis. The outer wall's same_sense is
+        // false so the face points out; the inner wall's is true so the face points in.
+        (outer_face, false, [along(41), along(46), against(42), against(45)]),
+        (inner_face, true, [along(47), along(44), against(48), against(43)]),
+        (bottom_surface, true, [along(43), along(51), against(41), against(49)]),
+        (top_surface, false, [along(50), along(42), against(52), against(44)]),
+        (62_u64, true, [along(49), along(45), against(50), against(47)]),
+        (66_u64, true, [along(48), along(52), against(46), against(51)]),
+    ];
+    let mut shell = Vec::new();
+    for (i, (surface, same_sense, uses)) in faces.into_iter().enumerate() {
+        let n = 200 + 10 * i;
+        let list: Vec<String> = uses.iter().map(|u| format!("#{u}")).collect();
+        let sense = if same_sense { ".T." } else { ".F." };
+        t += &format!(
+            "#{n}=EDGE_LOOP('',({}));\n#{}=FACE_OUTER_BOUND('',#{n},.T.);\n#{}=ADVANCED_FACE('',(#{}),#{surface},{sense});\n",
+            list.join(","),
+            n + 1,
+            n + 2,
+            n + 1
+        );
+        shell.push(format!("#{}", n + 2));
+    }
+    t += &format!(
+        "#300=CLOSED_SHELL('',({}));\n#301=MANIFOLD_SOLID_BREP('Wire',#300);\n#302=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#301),#310);\n",
+        shell.join(",")
+    );
+    t += &context(310, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += TAIL;
+    t
+}
+
+/// Two turns of a rectangular wire on exact periodic rational cylinders. The loop is a valid
+/// trim of a surface that is periodic in practice (one turn of parameter, two turns of edge).
+/// Volume `0.5 * (9 − 4) / 2 * 4π = 5π` mm³.
+#[test]
+fn spline_seam_two_turn_strip_on_a_periodic_spline_imports_closed() {
+    use std::f64::consts::{PI, TAU};
+    let (outer, inner, height, turns) = (3.0_f64, 2.0_f64, 0.5_f64, 2.0_f64);
+    let volume = height * (outer * outer - inner * inner) / 2.0 * (TAU * turns);
+    // 0.5 * 5 / 2 * 4π = 5π. The identity pins the expression above.
+    assert!(rel(volume, 5.0 * PI) < 1e-12, "{volume}");
+    let imported = step_import(&two_turn_wire_on_periodic_splines());
+    assert!(imported.is_ok(), "two-turn spline wire refused: {imported:?}");
+    let imp = imported.unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let b = &imp.bodies[0];
+    assert!(b.closed, "kept {} of {} faces, refused {:?}: {:?}", b.body.face_count(), b.file_faces, b.refused, imp.warnings);
+    let m = measure(&b.body).unwrap();
+    // The rims are cubic Hermite arcs of 15°, the same construction whose radial error is
+    // covered by a relative 1e-3 against this closed form (the walls are exact cylinders).
+    assert!(rel(m.volume, volume) < 1e-3, "volume {} vs {volume}: {:?}", m.volume, imp.warnings);
+}
+/// A point of the tube circle in the plane y = 0, at angle `v` from the outer equator.
+fn torus_tube_point(major: f64, minor: f64, v: f64) -> [f64; 3] {
+    [major + minor * v.cos(), 0.0, minor * v.sin()]
+}
+
+/// A 0.008 mm strip starting on the outer equator so the cut
+/// does not cross the seam. The short meridian is a second circle about the same tube centre
+/// (10, 0, 0) and in the same plane, with radius 2.05 mm. The torus minor radius is 2 mm, so that
+/// circle lies 2.05 − 2 = 0.05 mm off the surface along the tube normal. Vertices and the other
+/// edges stay on the torus. The file uncertainty is 1e-5 mm; 0.05 / 1e-5 = 5000, so the gap is
+/// not rounding.
+fn toroidal_strip_short_meridian_off_surface() -> String {
+    let (major, minor, alpha, gap) = (10.0_f64, 2.0_f64, 0.004_f64, 0.05_f64);
+    let tol = 1e-5_f64;
+    let v0 = torus_tube_point(major, minor, 0.0);
+    let v1 = torus_tube_point(major, minor, alpha);
+    let mut e = Entities::default();
+    let point = |e: &mut Entities, p: [f64; 3]| e.add(format!("CARTESIAN_POINT('',({:.16},{:.16},{:.16}))", p[0], p[1], p[2]));
+    let dir = |e: &mut Entities, p: [f64; 3]| e.add(format!("DIRECTION('',({:.16},{:.16},{:.16}))", p[0], p[1], p[2]));
+    let origin = point(&mut e, [0.0, 0.0, 0.0]);
+    let axis_z = dir(&mut e, [0.0, 0.0, 1.0]);
+    let axis_x = dir(&mut e, [1.0, 0.0, 0.0]);
+    let place = e.add(format!("AXIS2_PLACEMENT_3D('',#{origin},#{axis_z},#{axis_x})"));
+    let torus = e.add(format!("TOROIDAL_SURFACE('',#{place},{major:.16},{minor:.16})"));
+    let p0 = point(&mut e, v0);
+    let n0 = e.add(format!("VERTEX_POINT('',#{p0})"));
+    let p1 = point(&mut e, v1);
+    let n1 = e.add(format!("VERTEX_POINT('',#{p1})"));
+    let c1 = point(&mut e, [0.0, 0.0, v1[2]]);
+    let place1 = e.add(format!("AXIS2_PLACEMENT_3D('',#{c1},#{axis_z},#{axis_x})"));
+    let ring0 = e.add(format!("CIRCLE('',#{place},{:.16})", v0[0]));
+    let ring1 = e.add(format!("CIRCLE('',#{place1},{:.16})", v1[0]));
+    let e0 = e.add(format!("EDGE_CURVE('',#{n0},#{n0},#{ring0},.T.)"));
+    let e1 = e.add(format!("EDGE_CURVE('',#{n1},#{n1},#{ring1},.T.)"));
+    let centre = point(&mut e, [major, 0.0, 0.0]);
+    let axis_my = dir(&mut e, [0.0, -1.0, 0.0]);
+    let place_m = e.add(format!("AXIS2_PLACEMENT_3D('',#{centre},#{axis_my},#{axis_x})"));
+    let meridian = e.add(format!("CIRCLE('',#{place_m},{minor:.16})"));
+    // Radius minor + gap: every point is `gap` mm outside the torus. The vertices stay at radius `minor`.
+    let off = e.add(format!("CIRCLE('',#{place_m},{:.16})", minor + gap));
+    let long = e.add(format!("EDGE_CURVE('',#{n1},#{n0},#{meridian},.T.)"));
+    let short = e.add(format!("EDGE_CURVE('',#{n0},#{n1},#{off},.T.)"));
+    let oe = |e: &mut Entities, edge: usize, sense: &str| e.add(format!("ORIENTED_EDGE('',*,*,#{edge},{sense})"));
+    let face = |e: &mut Entities, uses: &[(usize, &str)]| {
+        let ids: Vec<usize> = uses.iter().map(|&(edge, sense)| oe(e, edge, sense)).collect();
+        let list = ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",");
+        let lp = e.add(format!("EDGE_LOOP('',({list}))"));
+        let bound = e.add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        e.add(format!("ADVANCED_FACE('',(#{bound}),#{torus},.T.)"))
+    };
+    // Short meridian out and back: the strip. Long meridian out and back: the rest of the tube.
+    let sliver = face(&mut e, &[(e0, ".T."), (short, ".T."), (e1, ".F."), (short, ".F.")]);
+    let rest = face(&mut e, &[(e1, ".T."), (long, ".T."), (e0, ".F."), (long, ".F.")]);
+    let shell = e.add(format!("CLOSED_SHELL('',(#{sliver},#{rest}))"));
+    let solid = e.add(format!("MANIFOLD_SOLID_BREP('Torus',#{shell})"));
+    let n = e.0.len();
+    let exp = tol.log10().round() as i32;
+    let ctx = e.add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{}))REPRESENTATION_CONTEXT('',''))",
+        n + 2,
+        n + 3,
+        n + 4
+    ));
+    e.add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E{exp:+03}),#{},'','')", n + 3));
+    e.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".to_string());
+    e.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".to_string());
+    e.add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),#{ctx})"));
+    let body: String = e.0.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+    format!("{HEAD}{body}{TAIL}")
+}
+
+/// The strip's short meridian is 0.05 mm off the torus. That is 5000 times the file's 1e-5 mm,
+/// so it is not rounding and must never be sealed silently: the strip face is refused or left
+/// out, or the body is reported with the gap and "needs repair" warnings (the contract for a
+/// closed shell that fails the check), or it is a valid ring of volume 80 π² mm³.
+#[test]
+fn spline_seam_toroid_strip_past_file_tolerance_is_not_sealed_silently() {
+    let imp = match step_import(&toroidal_strip_short_meridian_off_surface()) {
+        Err(e) => {
+            assert!(!e.to_string().is_empty(), "{e}");
+            return;
+        }
+        Ok(imp) => imp,
+    };
+    let whole = 80.0 * std::f64::consts::PI.powi(2);
+    for body in &imp.bodies {
+        let dropped = imp.warnings.iter().any(|w| w.contains("left out")) || body.refused.is_some() || body.body.face_count() < body.file_faces;
+        let flagged = imp.warnings.iter().any(|w| w.contains("needs repair")) && imp.warnings.iter().any(|w| w.contains("off their faces' surfaces"));
+        let vol = measure(&body.body).map(|m| m.volume).unwrap_or(0.0);
+        let valid = rel(vol, whole) < 1e-6 && crate::validation::failing_check(&body.body).ok().flatten().is_none();
+        assert!(dropped || flagged || valid, "sealed silently: volume {vol}, warnings {:?}", imp.warnings);
+    }
+}

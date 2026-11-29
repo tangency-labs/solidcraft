@@ -450,11 +450,17 @@ impl<'t> Assembly<'t> {
             }
             _ => bounds,
         };
-        let mut surface = match crate::topology::closed_within(&surface, self.tol) {
+        let surface = match crate::topology::closed_within(&surface, self.tol) {
             Some(closed) => {
                 self.splines_closed += 1;
                 closed
             }
+            None => surface,
+        };
+        // A degree-1 patch whose ends are the same points with weights a constant factor apart is
+        // closed as it is: its end lines are made one.
+        let mut surface = match crate::topology::degree_one_ends_rescaled(&surface, self.tol) {
+            Some(closed) => closed,
             None => surface,
         };
         // A side only close to a point is an exact pole before anything is measured on it.
