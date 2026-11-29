@@ -780,9 +780,13 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
 }
 
 /// Pairs that share a face are fine when they cover different parts of it (a flange split by its
-/// web); they compete when what they share overlaps (a stepped wall): that is a decision.
+/// web); they compete when what they share overlaps (a stepped wall): that is a decision. Regions
+/// with curved edges are compared on chords; an overlap no wider than the two regions' readings
+/// can stand apart (a drafted pair beside a flat one) is where they meet, not a competition.
 fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
     let slack = tol.clamp(1e-9, 1e-4);
+    // Curved edges are compared on chords as fine as the outlines are read.
+    let sag = tol * 100.0;
     let mut rivalry: Vec<Vec<String>> = vec![Vec::new(); pairs.len()];
     // Only pairs that share a face can compete: the flat pairs of each face, compared within.
     let mut by_face: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
@@ -822,9 +826,13 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
     checks.sort_unstable();
     for (i, j) in checks {
         let (Some(p), Some(r)) = (pairs.get(i), pairs.get(j)) else { continue };
-        let note = match shared_overlap(p, r, slack)? {
-            Some(area) if area <= tol * tol => continue,
-            Some(area) => {
+        let note = match shared_overlap(p, r, slack, sag)? {
+            Some((area, _)) if area <= tol * tol => continue,
+            // A sliver no wider than how far the two regions' readings can stand apart is where
+            // the walls meet, not a wall both cover: its width is about twice its area over the
+            // length round it.
+            Some((area, round)) if round > 0.0 && 2.0 * area / round <= touching_slack(p, r, sag) => continue,
+            Some((area, _)) => {
                 format!("competes with the pair of faces {:?}: they share {area:.1} mm² of the same wall; choose which to build", r.faces)
             }
             None => format!("could not be compared with the pair of faces {:?} (curved edges)", r.faces),
@@ -891,22 +899,28 @@ fn rim_of(q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Result<(Vec<usize
 }
 
 /// What `q` shares, read in `to`'s coordinates; `None` when it has a curved edge.
-fn in_frame(q: &Pair, to: &Plane) -> Option<Vec<Region2>> {
+fn in_frame(q: &Pair, to: &Plane, sag: f64) -> Option<Vec<Region2>> {
     let (from, to) = (frame_of(&q.frame), frame_of(to));
+    // A straight segment by its start; a curved one by its points within `sag` (each segment's
+    // last point is the next one's first).
     let map = |lp: &Loop2| -> Option<Loop2> {
-        let pts: Option<Vec<Vec2>> = lp
-            .segs
-            .iter()
-            .map(|s| match s {
-                Seg2::Line { a, .. } => {
-                    let p = ms::from_frame(&from, [a.x, a.y]).ok()?;
-                    let [u, v] = ms::in_frame(&to, p).ok()?;
-                    Some(Vec2::new(u, v))
+        let mut pts: Vec<Vec2> = Vec::new();
+        for seg in &lp.segs {
+            let along: Vec<Vec2> = match seg {
+                Seg2::Line { a, .. } => vec![*a],
+                _ => {
+                    let mut p = seg.polyline(sag);
+                    p.pop();
+                    p
                 }
-                _ => None,
-            })
-            .collect();
-        pts.map(|v| Loop2::polygon(&v))
+            };
+            for a in along {
+                let p = ms::from_frame(&from, [a.x, a.y]).ok()?;
+                let [u, v] = ms::in_frame(&to, p).ok()?;
+                pts.push(Vec2::new(u, v));
+            }
+        }
+        (pts.len() >= 3).then(|| Loop2::polygon(&pts))
     };
     q.shared
         .iter()
@@ -918,13 +932,31 @@ fn in_frame(q: &Pair, to: &Plane) -> Option<Vec<Region2>> {
         .collect()
 }
 
-/// The area two pairs' shared regions have in common (`None` when they cannot be compared).
-fn shared_overlap(p: &Pair, q: &Pair, slack: f64) -> Result<Option<f64>> {
-    let Some(theirs) = in_frame(q, &p.frame) else { return Ok(None) };
-    let Some(ours) = in_frame(p, &p.frame) else { return Ok(None) };
+/// What two pairs' shared regions have in common: its area and the length round it (`None` when
+/// they cannot be compared). Curved edges are read within `sag`.
+fn shared_overlap(p: &Pair, q: &Pair, slack: f64, sag: f64) -> Result<Option<(f64, f64)>> {
+    let Some(theirs) = in_frame(q, &p.frame, sag) else { return Ok(None) };
+    let Some(ours) = in_frame(p, &p.frame, sag) else { return Ok(None) };
     let cut = planar_regions_boolean(&ours, &theirs, BoolOp::Intersect, slack)
         .map_err(|e| DocError::Invalid(format!("midsurface: overlap of pairs {:?} and {:?}: {e}", p.faces, q.faces)))?;
-    Ok(Some(cut.iter().map(|r| r.area()).sum()))
+    let round: f64 = cut.iter().flat_map(|r| r.loops()).flat_map(|l| l.segs.iter()).map(|s| s.length()).sum();
+    Ok(Some((cut.iter().map(|r| r.area()).sum(), round)))
+}
+
+/// Whether a pair's shared region has a curved edge (read as chords when compared).
+fn has_curves(p: &Pair) -> bool {
+    p.shared.iter().flat_map(|r| r.loops()).flat_map(|l| l.segs.iter()).any(|s| !matches!(s, Seg2::Line { .. }))
+}
+
+/// How far apart two pairs' regions can stand where they only touch, as their reading leaves
+/// them: a drafted pair's region is its faces seen along its bisector's normal, which stands off a
+/// neighbour's (seen along its own) by up to half its thickness times tan(draft / 2); counted
+/// generously as its thickest times the draft (radians) over 2. Curved edges read as chords within
+/// `sag` add twice that. Zero for two flat pairs with straight edges: they touch exactly.
+fn touching_slack(p: &Pair, q: &Pair, sag: f64) -> f64 {
+    let drafted = |x: &Pair| x.thickest * x.draft * (std::f64::consts::PI / 180.0) * 0.5;
+    let chords = if has_curves(p) || has_curves(q) { 2.0 * sag } else { 0.0 };
+    drafted(p).max(drafted(q)) + chords
 }
 
 /// A region's outline alone, its holes filled.
@@ -995,7 +1027,8 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     // frame) meets before the partner: its depth and index, or the face it could not test.
     let between = |p: Vec2| -> std::result::Result<Option<(f64, usize)>, usize> {
         let Ok(on_a) = ms::from_frame(&frame_of(&a.plane), [p.x, p.y]) else { return Ok(None) };
-        let hits = q.ray(vec3(on_a), -a.out, tol.max(1e-6))?;
+        // Only as far as the partner: a face past it (or a freeform one only past it) is not asked.
+        let hits = q.ray(vec3(on_a), -a.out, tol.max(1e-6), gap)?;
         Ok(hits.iter().find(|(s, f, _)| *s > tol && *s < gap - tol && *f != faces[0] && *f != faces[1]).map(|(s, f, _)| (*s, *f)))
     };
     let mut notes = Vec::new();
@@ -1167,7 +1200,8 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         let on = ms::from_frame(&frame, [p.x, p.y]).map_err(ops_err(&what))?;
         let half = thick(&[on])?.first().copied().unwrap_or(0.0) * 0.5;
         for way in [vec3(d.bisector.outward), -vec3(d.bisector.outward)] {
-            let hits = match q.ray(vec3(on), way, tol.max(1e-6)) {
+            // Only as far as the faces, half the wall either way.
+            let hits = match q.ray(vec3(on), way, tol.max(1e-6), half) {
                 Ok(h) => h,
                 Err(f) => return Ok(Err(f)),
             };

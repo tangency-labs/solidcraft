@@ -197,13 +197,19 @@ impl<'a> Query<'a> {
         self.inner.faces_against(vec3(normal), &samples, accept)
     }
 
-    /// Where the ray from `o` along `d` meets the faces ahead of `o`: each meeting's distance,
-    /// face and point, nearest first.
+    /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
+    /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first.
     ///
     /// # Errors
     /// The first face the ray cannot meet exactly (a torus, a spline, a revolution or a blend).
-    pub fn ray(&self, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
-        self.inner.ray(vec3(o), vec3(d), accept).map(|v| {
+    pub fn ray(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        self.inner.ray(vec3(o), vec3(d), accept, reach).map(|v| {
             v.into_iter()
                 .map(|(s, f, q)| (s, f, record_vec3(q)))
                 .collect()

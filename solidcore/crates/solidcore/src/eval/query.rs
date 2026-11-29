@@ -367,24 +367,41 @@ impl Query {
             .collect()
     }
 
-    /// Where the ray from `o` along `d` meets the faces ahead of `o` (further than `accept`):
+    /// Where the ray from `o` along `d` meets the faces ahead of `o` (further than `accept`, and no
+    /// further than `reach`; `f64::INFINITY` for the whole ray):
     /// each meeting's distance along `d` (a unit vector), face and point, nearest first. Faces on
     /// planes, cylinders, cones and spheres (a ball patch's sphere too) are met exactly. A face on
     /// a torus, a spline, a revolution or a blend is not met exactly here yet, and an answer
-    /// without it could miss a meeting.
+    /// without it could miss a meeting, unless the ray passes clear of a box the whole surface
+    /// lies in ([`enclosing_box`]: a spline's control points, a torus's sphere), which proves it
+    /// meets no point of the face: such a face is left out, and the answer is still exact.
     ///
     /// # Errors
-    /// The first face the ray cannot meet exactly.
-    pub fn ray(&self, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+    /// The first face the ray cannot meet exactly and may reach.
+    pub fn ray(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> Result<Vec<(f64, usize, Vec3)>, usize> {
         let Some(d) = d.normalized() else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
         for (f, face) in self.record.faces.iter().enumerate() {
             let surface = face.surface.as_ref().ok_or(f)?;
-            for s in ray_surface(surface, o, d).ok_or(f)? {
+            let Some(met) = ray_surface(surface, o, d) else {
+                // Not met exactly: a face whose whole surface lies in a box the ray passes clear
+                // of is not met at all; any other is refused.
+                match enclosing_box(surface) {
+                    Some((lo, hi)) if !ray_reaches_box(o, d, lo, hi, accept, reach) => continue,
+                    _ => return Err(f),
+                }
+            };
+            for s in met {
                 let q = o + d * s;
-                if s > accept && self.face_contains(f, q, accept) {
+                if s > accept && s <= reach && self.face_contains(f, q, accept) {
                     out.push((s, f, q));
                 }
             }
@@ -833,6 +850,101 @@ fn near(ctrl: &[Hom], p: Vec3, reach: f64) -> bool {
 /// Where the line `o + s d` (unit `d`) meets `surface`: the values of `s`. Planes, cylinders,
 /// cones and spheres, and a ball patch on its sphere; `None` for the other surfaces, which this
 /// does not meet exactly yet.
+/// A box `(min, max)` the whole of `surface` lies in, for the surfaces a ray is not met on exactly:
+/// a B-spline lies in the convex hull of its control points, so in their box; a NURBS surface too
+/// when every weight is positive (its points are then convex combinations of the control points
+/// dropped from their weights); a torus lies in the sphere of radius R + r about its centre.
+/// `None` for a revolution, for a NURBS surface with a weight that is not positive, and for any
+/// coordinate that is not finite: the ray is then refused, as before.
+fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
+    fn of(points: impl Iterator<Item = [f64; 3]>) -> Option<(Vec3, Vec3)> {
+        let mut bounds: Option<(Vec3, Vec3)> = None;
+        for p in points {
+            if !p.iter().all(|c| c.is_finite()) {
+                return None;
+            }
+            let v = v3(p);
+            bounds = Some(match bounds {
+                None => (v, v),
+                Some((lo, hi)) => (
+                    Vec3::new(lo.x.min(v.x), lo.y.min(v.y), lo.z.min(v.z)),
+                    Vec3::new(hi.x.max(v.x), hi.y.max(v.y), hi.z.max(v.z)),
+                ),
+            });
+        }
+        bounds
+    }
+    match surface {
+        Surface::Spline { points, .. } => of(points.iter().flatten().copied()),
+        Surface::RationalSpline { homogeneous, .. } => {
+            if !homogeneous.iter().flatten().all(|h| h[3] > 0.0) {
+                return None;
+            }
+            of(homogeneous
+                .iter()
+                .flatten()
+                .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]))
+        }
+        Surface::Torus {
+            frame,
+            major_radius,
+            minor_radius,
+            ..
+        } => {
+            let reach = major_radius.abs() + minor_radius.abs();
+            let c = frame.origin;
+            of([
+                [c[0] - reach, c[1] - reach, c[2] - reach],
+                [c[0] + reach, c[1] + reach, c[2] + reach],
+            ]
+            .into_iter())
+        }
+        _ => None,
+    }
+}
+
+/// Whether the ray from `o` along unit `d` may reach the box `[lo, hi]` ahead of `o`, no further
+/// than `reach` along it (the slab test: the ray's spans inside each pair of parallel faces,
+/// intersected). The box is grown by
+/// `accept` and by a hundred-millionth of its size and of `o`'s distance, so that rounding in the
+/// test never leaves out a face the ray could meet: a "no" is a proof, a "yes" only a maybe.
+fn ray_reaches_box(o: Vec3, d: Vec3, lo: Vec3, hi: Vec3, accept: f64, reach: f64) -> bool {
+    // Each axis as (origin, direction, low, high).
+    let axes = [
+        (o.x, d.x, lo.x, hi.x),
+        (o.y, d.y, lo.y, hi.y),
+        (o.z, d.z, lo.z, hi.z),
+    ];
+    let size = axes.iter().fold(0.0_f64, |m, &(oc, _, l, h)| {
+        m.max(h - l).max(l.abs()).max(h.abs()).max(oc.abs())
+    });
+    let pad = accept.abs() + size * 1e-8;
+    let (mut near, mut far) = (
+        0.0_f64,
+        if reach.is_nan() {
+            f64::INFINITY
+        } else {
+            reach + pad
+        },
+    );
+    for (oc, dc, l, h) in axes {
+        let (a, b) = (l - pad, h + pad);
+        if dc.abs() <= f64::MIN_POSITIVE {
+            if oc < a || oc > b {
+                return false;
+            }
+            continue;
+        }
+        let (t0, t1) = ((a - oc) / dc, (b - oc) / dc);
+        near = near.max(t0.min(t1));
+        far = far.min(t0.max(t1));
+        if near > far {
+            return false;
+        }
+    }
+    true
+}
+
 fn ray_surface(surface: &Surface, o: Vec3, d: Vec3) -> Option<Vec<f64>> {
     let roots = |a: f64, b: f64, c: f64| -> Vec<f64> {
         if a.abs() <= 1e-300 {
@@ -916,7 +1028,7 @@ fn ray_surface(surface: &Surface, o: Vec3, d: Vec3) -> Option<Vec<f64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ray_crossings, ray_surface, Hom};
+    use super::{enclosing_box, ray_crossings, ray_reaches_box, ray_surface, Hom};
     use crate::eval::{Frame, Surface};
     use crate::math::{Vec2, Vec3};
 
@@ -970,5 +1082,133 @@ mod tests {
             assert_eq!(ray_crossings(&ctrl, Vec2::new(0.5, 3.0)), Some(0));
             assert_eq!(ray_crossings(&ctrl, Vec2::new(1.0, 1.0)), None);
         }
+    }
+
+    /// A spline's box is its control points', a NURBS surface's its points dropped from their
+    /// weights (none when a weight is not positive), a torus's the cube round its sphere of
+    /// radius R + r; a ray passing clear of the box reaches no point of it, and one into it may.
+    #[test]
+    fn a_ray_passing_clear_of_a_freeform_surfaces_box_cannot_meet_it() {
+        let spline = Surface::Spline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![
+                vec![[0., 0., 0.], [0., 2., 1.]],
+                vec![[3., 0., -1.], [3., 2., 4.]],
+            ],
+        };
+        let (lo, hi) = enclosing_box(&spline).unwrap();
+        assert_eq!((lo, hi), (Vec3::new(0., 0., -1.), Vec3::new(3., 2., 4.)));
+        // Above it along x, beside it along z, and behind the ray's start: clear.
+        assert!(!ray_reaches_box(
+            Vec3::new(-5., 1., 9.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        assert!(!ray_reaches_box(
+            Vec3::new(1., 7., -5.),
+            Vec3::Z,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        assert!(!ray_reaches_box(
+            Vec3::new(9., 1., 1.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        // Through it, from inside it, and along one of its faces: may meet.
+        assert!(ray_reaches_box(
+            Vec3::new(-5., 1., 1.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        assert!(ray_reaches_box(
+            Vec3::new(1., 1., 1.),
+            Vec3::Z,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        assert!(ray_reaches_box(
+            Vec3::new(-5., 2., 4.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        let d = Vec3::new(1., 1., 0.) * (0.5_f64).sqrt();
+        assert!(ray_reaches_box(
+            Vec3::new(-1., -1., 0.),
+            d,
+            lo,
+            hi,
+            1e-9,
+            f64::INFINITY
+        ));
+        // Through it, but stopping short of it: clear.
+        assert!(!ray_reaches_box(
+            Vec3::new(-5., 1., 1.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            4.0
+        ));
+        assert!(ray_reaches_box(
+            Vec3::new(-5., 1., 1.),
+            Vec3::X,
+            lo,
+            hi,
+            1e-9,
+            5.5
+        ));
+        let weighted = Surface::RationalSpline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            homogeneous: vec![
+                vec![[0., 0., 0., 1.], [0., 4., 2., 2.]],
+                vec![[6., 0., 0., 2.], [3., 2., 1., 1.]],
+            ],
+        };
+        assert_eq!(
+            enclosing_box(&weighted),
+            Some((Vec3::new(0., 0., 0.), Vec3::new(3., 2., 1.)))
+        );
+        let unweighted = Surface::RationalSpline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            homogeneous: vec![
+                vec![[0., 0., 0., 1.], [0., 4., 2., 0.]],
+                vec![[6., 0., 0., 2.], [3., 2., 1., 1.]],
+            ],
+        };
+        assert_eq!(enclosing_box(&unweighted), None);
+        let torus = Surface::Torus {
+            frame: Frame {
+                origin: [1., 2., 3.],
+                x_axis: [1., 0., 0.],
+                y_axis: [0., 0., 1.],
+            },
+            major_radius: 5.,
+            minor_radius: 1.,
+            tube_start: 0.,
+        };
+        assert_eq!(
+            enclosing_box(&torus),
+            Some((Vec3::new(-5., -4., -3.), Vec3::new(7., 8., 9.)))
+        );
     }
 }

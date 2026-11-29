@@ -100,10 +100,11 @@ pub trait Queries: Backend {
     /// curve and its direction there, a face through it meant to face along that direction crossed
     /// with `normal`.
     fn query_faces_against(&self, query: &Self::Query<'_>, normal: Vec3, samples: &[(Vec3, Vec3)], accept: f64) -> Vec<usize>;
-    /// Where the ray from `o` along `d` meets the faces ahead of `o`: each meeting's distance, face
-    /// and point, nearest first; the first face it cannot meet exactly (a torus, a spline, a
-    /// revolution or a blend) as the error.
-    fn query_ray(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize>;
+    /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
+    /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first;
+    /// the first face it cannot meet exactly (a torus, a spline, a revolution or a blend) and may
+    /// reach as the error.
+    fn query_ray(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize>;
 
     /// A body face's exact surface, in the kernel's own form.
     type FaceSurface: std::fmt::Debug;

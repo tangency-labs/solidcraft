@@ -79,7 +79,7 @@ impl Queries for Solidcore {
         query.faces_against(normal, samples, accept)
     }
 
-    fn query_ray(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
-        query.ray(o, d, accept)
+    fn query_ray(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        query.ray(o, d, accept, reach)
     }
 }

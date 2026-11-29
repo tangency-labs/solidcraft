@@ -249,3 +249,69 @@ fn a_drafted_wall_is_analysed_and_built_through_the_commands() {
     let built = s.execute("surface.midsurface", &json!({"body": "Wall", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
     assert!(built.get("created_bodies").and_then(Value::as_array).is_some_and(|b| b.len() == 1), "{built}");
 }
+
+/// The acceptance bulkhead (`examples/acceptance/midsurface_bulkhead.json`): a pocketed web with a
+/// thickness joggle, drafted cap walls under a cap flange, drafted stiffeners and an angled one,
+/// lightening holes, a reinforced hole, and two lofted features. The analysis pairs every wall,
+/// drafted ones with their draft and thickness range, reports the lofted faces, and leaves only
+/// the decisions that are real for review; the confident pairs build.
+#[test]
+fn the_acceptance_bulkhead_pairs_its_drafted_walls_and_reports_its_lofts() {
+    let mut s = Session::default();
+    let script: Value =
+        serde_json::from_str(include_str!("../../../../examples/acceptance/midsurface_bulkhead.json")).unwrap_or_else(|e| panic!("{e}"));
+    s.run_script(&script).unwrap_or_else(|e| panic!("{e}"));
+    let a = s.execute("surface.midsurface_analyze", &json!({"body": "Bulkhead", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
+    assert!(conforms(&schema, &schema, &a), "{a}");
+    let pairs = a.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
+    let num = |p: &Value, k: &str| p.get(k).and_then(Value::as_f64).unwrap_or_else(|| panic!("{k}: {p}"));
+    let high = |p: &&Value| p.get("confidence").and_then(Value::as_str) == Some("high");
+    let with_draft = |deg: f64| -> Vec<&Value> { pairs.iter().filter(|p| (num(p, "draft") - deg).abs() < 1e-6).collect() };
+    // The cap walls: five, one per side of the outline, their inner faces drafted 2 degrees, 3 thick
+    // at the floor and 3 - 28 tan 2 = 2.02 at the top (along the bisector's normal, within its
+    // half-draft factor).
+    let caps = with_draft(2.0);
+    assert_eq!(caps.len(), 5, "{a}");
+    assert!(caps.iter().all(|p| high(p) && (num(p, "thinnest") - 2.022).abs() < 0.01 && num(p, "thickest") < 3.0), "{caps:?}");
+    // The stiffeners: both sides drafted 1.5 degrees, 3 degrees between them; the crossings split
+    // them into eight walls, the angled one among them.
+    let ribs = with_draft(3.0);
+    assert_eq!(ribs.len(), 8, "{a}");
+    assert!(ribs.iter().all(|p| high(p) && num(p, "thinnest") > 1.8 && num(p, "thickest") < 3.0), "{ribs:?}");
+    // The joggle's ramp, 2 to 3 thick over 10: drafted atan(1 / 10), one pair for each bay it crosses.
+    let ramp = with_draft(0.1_f64.atan().to_degrees());
+    assert_eq!(ramp.len(), 3, "{a}");
+    assert!(ramp.iter().all(|p| high(p) && (num(p, "thinnest") - 2.0).abs() < 0.01 && (num(p, "thickest") - 3.0).abs() < 0.01), "{ramp:?}");
+    // Flat walls: the web at 2 and 3 thick, the flange at 2.5, the reinforced hole's pad at 4.
+    let flat: Vec<f64> = pairs.iter().filter(|p| num(p, "draft") == 0.0).map(|p| num(p, "thickness")).collect();
+    for t in [2.0, 2.5, 3.0, 4.0] {
+        assert!(flat.iter().any(|x| (x - t).abs() < 1e-6), "no flat wall {t} thick: {flat:?}");
+    }
+    // Only real decisions wait: the pad against the web bay it stands in (two thicknesses over the
+    // pad's footprint), and the web bay under the lofted fairing (a freeform face over it cannot
+    // be ruled out exactly).
+    let review: Vec<&Value> = pairs.iter().filter(|p| !high(p)).collect();
+    assert_eq!(review.len(), 3, "{review:?}");
+    let notes = |p: &Value| {
+        p.get("notes")
+            .and_then(Value::as_array)
+            .map(|n| n.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    assert_eq!(review.iter().filter(|p| notes(p).iter().any(|n| n.starts_with("competes"))).count(), 2, "{review:?}");
+    assert_eq!(review.iter().filter(|p| notes(p).iter().any(|n| n.starts_with("unchecked"))).count(), 1, "{review:?}");
+    // The lofted faces are reported, nothing is left out unaccounted, and no candidate failed.
+    let leftovers = a.get("leftovers").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
+    let reason = |r: &str| leftovers.iter().filter(|l| l.get("reason").and_then(Value::as_str) == Some(r)).count();
+    assert_eq!(reason("not_plane_or_cylinder"), 7, "{a}");
+    assert_eq!(reason("unchecked"), 0, "{a}");
+    let c = a.get("completeness").unwrap_or_else(|| panic!("{a}"));
+    let count = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or_else(|| panic!("{k}: {c}"));
+    let uncovered = c.get("uncovered").and_then(Value::as_array).map_or(0, Vec::len) as u64;
+    assert_eq!((count("faces"), count("paired") + count("rims") + uncovered), (69, 69), "{c}");
+    assert_eq!((count("paired"), count("rims")), (40, 14), "{c}");
+    // The confident pairs build: the sheets of the bulkhead.
+    let built = s.execute("surface.midsurface", &json!({"body": "Bulkhead", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(built.get("created_bodies").and_then(Value::as_array).is_some_and(|b| !b.is_empty()), "{built}");
+}
