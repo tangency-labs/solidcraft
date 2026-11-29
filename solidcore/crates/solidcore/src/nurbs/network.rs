@@ -4923,18 +4923,24 @@ mod tests {
         );
         // One cross curve at the start of one section and the end of the other (#24164): the
         // sections can't be lined up through it (their mean crossing, 0.5, would place the cross
-        // curve at their middles), so it is refused, naming the cross curve.
-        let opposite = refused(
-            vec![
-                l([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
-                l([-10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
-            ],
-            vec![l([0.0, 0.0, 0.0], [0.0, 10.0, 0.0])],
-        );
-        assert_eq!(
-            opposite,
-            NetworkSurfaceRefusal::CrossOppositeEnds { curve: v_id(0) }
-        );
+        // curve at their middles), so it is refused, naming the cross curve. Built, it ran
+        // across the patch from corner to corner, not along it: with the first section bowed
+        // (y = -2 sin(pi t)) the surface missed the arched cross curve by 0.63 mm.
+        for first in [
+            l([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            curve(|t: f64| v(10.0 * t, -2.0 * det::sin(std::f64::consts::PI * t), 0.0)),
+        ] {
+            let opposite = refused(
+                vec![first, l([-10.0, 10.0, 0.0], [0.0, 10.0, 0.0])],
+                vec![curve(|t: f64| {
+                    v(0.0, 10.0 * t, 3.0 * det::sin(std::f64::consts::PI * t))
+                })],
+            );
+            assert_eq!(
+                opposite,
+                NetworkSurfaceRefusal::CrossOppositeEnds { curve: v_id(0) }
+            );
+        }
         // Crossings at the same end of both sections, or partway along both, still build, and
         // the surface runs through the (arched) cross curve's top.
         let arch =
