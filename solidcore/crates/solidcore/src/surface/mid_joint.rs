@@ -11,7 +11,9 @@
 //! ([`plane_meets_cylinder`]). A bore through a flat wall crosses its halfway plane in the same
 //! curve, the exact edge of the hole the sheet carries. An ellipse is read in a sheet's frame as
 //! four exact rational quadratic quarters ([`ellipse_in_frame`]); a round sheet's end is carried
-//! along the axis to the joint ([`along_axis_to_plane`], [`onto_cylinder`]).
+//! along the axis to the joint ([`along_axis_to_plane`], [`onto_cylinder`]). A flat sheet ends
+//! on such a circle through exact regions about it ([`circle_joint_bands`]), and reaches all the
+//! way round the wall only when it covers the whole band beside it ([`band_coverage`]).
 //!
 //! A sheet is a polygon of straight edges in one plane, as a list of 3D corners in order.
 //! Planes and lines meet within the kernel's angular tolerance ([`Tolerances::ang_tol_rad`]) and
@@ -27,8 +29,11 @@ use crate::error::{Result, SolidError};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
+use crate::math::Point2;
+use crate::prism::profile::{Loop2, Region2, Seg2};
 use crate::surface::face_pair::OutwardPlane;
 use crate::surface::mid_sheet::{in_frame, Frame};
+use std::f64::consts::TAU;
 
 const MEET: &str = "surface::mid_joint::planes_meeting";
 const MOVE: &str = "surface::mid_joint::move_edge_onto_line";
@@ -215,6 +220,8 @@ const CYLINDER: &str = "surface::mid_joint::plane_meets_cylinder";
 const CONICS: &str = "surface::mid_joint::ellipse_in_frame";
 const ALONG: &str = "surface::mid_joint::along_axis_to_plane";
 const ONTO: &str = "surface::mid_joint::onto_cylinder";
+const BANDS: &str = "surface::mid_joint::circle_joint_bands";
+const COVER: &str = "surface::mid_joint::band_coverage";
 
 /// An ellipse in space: its centre and two semi-axes at right angles (a circle when they are
 /// equally long).
@@ -529,6 +536,180 @@ pub fn onto_cylinder(axis_point: Point3, axis: Vec3, radius: f64, point: Point3)
     Ok(moved)
 }
 
+/// A circle a flat sheet is joined to a round wall on, read in the flat sheet's frame: its
+/// centre (on the wall's axis), the joint's radius (the wall's halfway radius), and the round
+/// wall's inner and outer radii.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JointCircle {
+    /// The centre, on the round wall's axis.
+    pub centre: Point2,
+    /// The joint's radius: the round wall's halfway radius.
+    pub radius: f64,
+    /// The round wall's inner radius.
+    pub inner: f64,
+    /// The round wall's outer radius.
+    pub outer: f64,
+}
+
+/// The regions a circle joint is made with ([`circle_joint_bands`]), each about the circle's
+/// centre, in the flat sheet's frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JointBands {
+    /// The disc of the round wall's outer radius: a plate the wall stands on closes its sheet
+    /// over it (the wall's foot is the joint's).
+    pub outer_disc: Region2,
+    /// The disc of the joint's radius: what that plate's sheet leaves open.
+    pub joint_disc: Region2,
+    /// The disc of the wall's inner radius: what the floor of a bore keeps of its sheet.
+    pub inner_disc: Region2,
+    /// The ring from the inner radius out to the joint's: what the floor's sheet gains (its own
+    /// holes stay open).
+    pub rim: Region2,
+    /// The ring just outside the wall, as wide as the wall is thick: a plate reaches all the way
+    /// round the wall when its sheet covers all of it.
+    pub outside: Region2,
+    /// The band just inside the bore, as wide as the wall is thick (the whole disc of the inner
+    /// radius when the bore is narrower): a floor reaches all the way round when its sheet covers
+    /// all of it.
+    pub inside: Region2,
+}
+
+/// How much of a band a sheet covers ([`band_coverage`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    /// None of it.
+    Clear,
+    /// Some of it, not all.
+    Part,
+    /// All of it.
+    Whole,
+}
+
+/// The full circle of `r` about `c`, one counter-clockwise arc from angle 0.
+fn circle_loop(c: Point2, r: f64) -> Loop2 {
+    Loop2 {
+        segs: vec![Seg2::Arc {
+            center: c,
+            radius: r,
+            start: 0.0,
+            sweep: TAU,
+        }],
+    }
+}
+
+/// The regions circle joint `c` is made with: the discs of the wall's outer radius, of the
+/// joint's and of the wall's inner radius, the ring from the inner radius to the joint's, the
+/// ring a wall thickness wide just outside the wall and the band a wall thickness wide just inside
+/// the bore. Circles are exact full arcs; holes run clockwise.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a circle that is not finite, radii not ordered `0 < inner ≤
+/// radius ≤ outer` with `inner < outer`, or a band too wide to represent.
+pub fn circle_joint_bands(c: &JointCircle) -> Result<JointBands> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: BANDS,
+        reason,
+    };
+    if !(c.centre.x.is_finite()
+        && c.centre.y.is_finite()
+        && c.radius.is_finite()
+        && c.inner.is_finite()
+        && c.outer.is_finite())
+    {
+        return Err(bad("the circle must be finite"));
+    }
+    if c.inner <= 0.0 || c.radius < c.inner || c.outer < c.radius || c.outer <= c.inner {
+        return Err(bad(
+            "the radii must run 0 < inner <= radius <= outer, inner < outer",
+        ));
+    }
+    let width = c.outer - c.inner;
+    let beyond = c.outer + width;
+    if !beyond.is_finite() {
+        return Err(bad("the band outside the wall is too wide to represent"));
+    }
+    let disc = |r: f64| Region2 {
+        outer: circle_loop(c.centre, r),
+        holes: Vec::new(),
+    };
+    let ring = |from: f64, to: f64| Region2 {
+        outer: circle_loop(c.centre, to),
+        holes: vec![circle_loop(c.centre, from).reversed()],
+    };
+    Ok(JointBands {
+        outer_disc: disc(c.outer),
+        joint_disc: disc(c.radius),
+        inner_disc: disc(c.inner),
+        rim: ring(c.inner, c.radius),
+        outside: ring(c.outer, beyond),
+        inside: if c.inner > width {
+            ring(c.inner - width, c.inner)
+        } else {
+            disc(c.inner)
+        },
+    })
+}
+
+/// The area `regions` cover: each region's outer loop's area less its holes', summed (loops
+/// read whichever way they run).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a malformed segment.
+pub fn regions_area(regions: &[Region2]) -> Result<f64> {
+    let mut sum = 0.0;
+    for r in regions {
+        sum += r.outer.signed_area()?.value.abs();
+        for h in &r.holes {
+            sum -= h.signed_area()?.value.abs();
+        }
+    }
+    Ok(sum)
+}
+
+/// How much of `band` a sheet covers, from `touched`, what of the sheet lies in the band (the
+/// two intersected): [`Coverage::Clear`] for an area of at most `tol²` (`tol` a length),
+/// [`Coverage::Whole`] when it falls short of the band's area by at most a millionth of it, else
+/// [`Coverage::Part`].
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a `tol` that is not finite or is negative, or a malformed
+/// segment.
+pub fn band_coverage(touched: &[Region2], band: &Region2, tol: f64) -> Result<Coverage> {
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(SolidError::InvalidInput {
+            operation: COVER,
+            reason: "the tolerance must be finite and not negative",
+        });
+    }
+    let touched = regions_area(touched)?;
+    if touched <= tol * tol {
+        return Ok(Coverage::Clear);
+    }
+    let whole = regions_area(std::slice::from_ref(band))?;
+    Ok(if whole - touched <= whole * 1e-6 {
+        Coverage::Whole
+    } else {
+        Coverage::Part
+    })
+}
+
+/// The area `regions` cover when more than `tol²` (`tol` a length), else 0: what of a sheet is
+/// still filled over openings once its joints are made.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a `tol` that is not finite or is negative, or a malformed
+/// segment.
+pub fn area_left(regions: &[Region2], tol: f64) -> Result<f64> {
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(SolidError::InvalidInput {
+            operation: COVER,
+            reason: "the tolerance must be finite and not negative",
+        });
+    }
+    let left = regions_area(regions)?;
+    Ok(if left > tol * tol { left } else { 0.0 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,7 +970,7 @@ mod tests {
         assert!((ellipse.major.length() - 3.0 / c).abs() < 1e-12);
         // Every point of it lies on the cylinder and in the plane.
         for i in 0..16 {
-            let t = f64::from(i) * std::f64::consts::TAU / 16.0;
+            let t = f64::from(i) * TAU / 16.0;
             let (sin_t, cos_t) = det::sin_cos(t);
             let p = ellipse.centre + (ellipse.major * cos_t) + (ellipse.minor * sin_t);
             assert!((off_z(p) - 3.0).abs() < 1e-12, "{p:?}");
@@ -1160,5 +1341,137 @@ mod tests {
             assert!((p - v(5.4, 7.2, 1.0)).length() < 1e-12, "{z}: {p:?}");
             assert_eq!(p.z, 1.0, "{z}: {p:?}");
         }
+    }
+
+    /// A tube of radii 8 and 10 on a plate, joined on its halfway radius 9 about (3, -4).
+    fn tube_circle() -> JointCircle {
+        JointCircle {
+            centre: Point2::new(3.0, -4.0),
+            radius: 9.0,
+            inner: 8.0,
+            outer: 10.0,
+        }
+    }
+
+    #[test]
+    fn a_tubes_joint_bands_are_exact_circles_of_the_walls_radii() {
+        use std::f64::consts::PI;
+        let b = circle_joint_bands(&tube_circle()).unwrap();
+        let area = |r: &Region2| regions_area(std::slice::from_ref(r)).unwrap();
+        let close = |x: f64, y: f64| (x - y).abs() <= y * 1e-12;
+        // Discs of 10, 9 and 8: 100 pi, 81 pi, 64 pi. The rim 8..9: 17 pi. Outside the wall,
+        // 10..12: 44 pi. Inside the bore, 6..8: 28 pi.
+        assert!(close(area(&b.outer_disc), 100.0 * PI), "{b:?}");
+        assert!(close(area(&b.joint_disc), 81.0 * PI), "{b:?}");
+        assert!(close(area(&b.inner_disc), 64.0 * PI), "{b:?}");
+        assert!(close(area(&b.rim), 17.0 * PI), "{b:?}");
+        assert!(close(area(&b.outside), 44.0 * PI), "{b:?}");
+        assert!(close(area(&b.inside), 28.0 * PI), "{b:?}");
+        // Each a single full arc about the centre; holes clockwise.
+        let Seg2::Arc { center, sweep, .. } = b.outside.holes[0].segs[0] else {
+            panic!("{b:?}")
+        };
+        assert_eq!((center.x, center.y, sweep), (3.0, -4.0, -TAU));
+        // A bore narrower than the wall is thick: its whole disc is the band inside it.
+        let narrow = JointCircle {
+            centre: Point2::new(0.0, 0.0),
+            radius: 2.0,
+            inner: 1.0,
+            outer: 3.0,
+        };
+        let b = circle_joint_bands(&narrow).unwrap();
+        assert!(
+            b.inside.holes.is_empty() && close(area(&b.inside), PI),
+            "{b:?}"
+        );
+    }
+
+    #[test]
+    fn nonsense_joint_circles_are_refused() {
+        let c = tube_circle();
+        for bad in [
+            JointCircle {
+                radius: f64::NAN,
+                ..c
+            },
+            JointCircle {
+                centre: Point2::new(f64::INFINITY, 0.0),
+                ..c
+            },
+            JointCircle { inner: 0.0, ..c },
+            JointCircle { radius: 11.0, ..c },
+            JointCircle {
+                inner: 10.0,
+                radius: 10.0,
+                ..c
+            },
+            JointCircle {
+                outer: 1e308,
+                radius: 1e308,
+                ..c
+            },
+        ] {
+            assert!(circle_joint_bands(&bad).is_err(), "{bad:?}");
+        }
+        let b = circle_joint_bands(&c).unwrap();
+        assert!(band_coverage(&[], &b.outside, f64::NAN).is_err());
+        assert!(area_left(&[], -1.0).is_err());
+    }
+
+    #[test]
+    fn a_band_is_covered_whole_in_part_or_not_at_all() {
+        let c = tube_circle();
+        let b = circle_joint_bands(&c).unwrap();
+        // All of the ring outside the wall; half its width (10..11); nothing; a sliver of area
+        // 1e-14 against a tolerance of 1e-6 (1e-12 of area) is nothing.
+        assert_eq!(
+            band_coverage(std::slice::from_ref(&b.outside), &b.outside, 1e-6).unwrap(),
+            Coverage::Whole
+        );
+        let half = circle_joint_bands(&JointCircle {
+            inner: 9.0,
+            radius: 9.5,
+            ..c
+        })
+        .unwrap();
+        // The ring 10..11 (the band outside a wall of radii 9 and 10).
+        assert_eq!(
+            band_coverage(std::slice::from_ref(&half.outside), &b.outside, 1e-6).unwrap(),
+            Coverage::Part
+        );
+        assert_eq!(
+            band_coverage(&[], &b.outside, 1e-6).unwrap(),
+            Coverage::Clear
+        );
+        let sliver = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: Point2::new(0.0, 0.0),
+                        b: Point2::new(1e-7, 0.0),
+                    },
+                    Seg2::Line {
+                        a: Point2::new(1e-7, 0.0),
+                        b: Point2::new(1e-7, 1e-7),
+                    },
+                    Seg2::Line {
+                        a: Point2::new(1e-7, 1e-7),
+                        b: Point2::new(0.0, 0.0),
+                    },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        assert_eq!(
+            band_coverage(std::slice::from_ref(&sliver), &b.outside, 1e-6).unwrap(),
+            Coverage::Clear
+        );
+        // What is left filled over: the disc of 10 counts, the sliver does not.
+        let left = area_left(std::slice::from_ref(&b.outer_disc), 1e-6).unwrap();
+        assert!(
+            (left - 100.0 * std::f64::consts::PI).abs() < 1e-10,
+            "{left}"
+        );
+        assert_eq!(area_left(std::slice::from_ref(&sliver), 1e-6).unwrap(), 0.0);
     }
 }

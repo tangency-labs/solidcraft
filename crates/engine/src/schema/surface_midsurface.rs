@@ -197,7 +197,8 @@ pub struct MidsurfaceJoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<f64>,
     /// For `not_joined`: why, in words (a flat wall along the round wall's axis or across it at a
-    /// slant, and two round walls meeting, are not joined yet; a round wall that is not built).
+    /// slant, a round wall that does not go all the way round its axis, and two round walls
+    /// meeting, are not joined yet; a round wall that is not built).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }

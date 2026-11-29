@@ -13,7 +13,8 @@
 //! circle ([`JointKind::Circle`]). A straight bore through a flat wall at a slant is carried as
 //! the exact ellipse it cuts the halfway plane in. Not joined yet, and said so
 //! ([`JointKind::Open`]): a flat wall along a round wall's axis (a rib on a tube) or across it at
-//! a slant, and round walls meeting round walls. Every decision is made on
+//! a slant, a flat wall square to a round wall that does not go all the way round its axis (half
+//! a tube: the joint is an arc), and round walls meeting round walls. Every decision is made on
 //! the exact faces: the overlap is an exact region boolean, "is anything in between?" an exact
 //! ray, a rim's width the exact points of its edges against the wall (solidcore's
 //! `mid_sheet::wall_holds`). The geometry itself (facing faces, joints and the curves they lie on,
@@ -28,7 +29,8 @@ use solidcraft_kernel::services::face_pair::{
     CylinderFace, OutwardPlane, axial_range_in, facing_cylinders, facing_planes, material_toward_axis, round_directions,
 };
 use solidcraft_kernel::services::mid_joint::{
-    PlaneCylinder, along_axis_to_plane, ellipse_in_frame, move_edge_onto_line, onto_cylinder, plane_meets_cylinder, planes_meeting,
+    JointCircle, PlaneCylinder, along_axis_to_plane, ellipse_in_frame, join_on_circles, move_edge_onto_line, onto_cylinder, plane_meets_cylinder,
+    planes_meeting,
 };
 use solidcraft_kernel::services::mid_sheet::{self as ms, Frame, Wall};
 use solidcraft_kernel::{
@@ -155,6 +157,10 @@ struct Round {
     /// Whether the sheet face's offset is the wall's sheet: the two faces cover the same part of
     /// the wall, or one covers all of the other's and runs on only past its ends along the axis.
     whole: bool,
+    /// Whether the sheet face goes all the way round the axis (its chart sweeps a whole turn): a
+    /// tube, not a bend or another arc of a cylinder. Only such a wall meets a flat one on a
+    /// whole circle.
+    full: bool,
     /// How many holes the sheet face has (openings in its chart): the offset carries them all.
     holes: usize,
 }
@@ -280,9 +286,14 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
                     let met = plane_meets_cylinder(&pf.mid, axis_point, axis, radius);
                     let kind = match (&met, tangent) {
                         (_, true) => JointKind::Tangent,
-                        (Ok(Some(PlaneCylinder::Ellipse { ellipse, square: true, .. })), false) if round.whole => {
+                        // A circle joint needs a wall that goes all the way round: `whole` says
+                        // only that its two faces cover the same part of it.
+                        (Ok(Some(PlaneCylinder::Ellipse { ellipse, square: true, .. })), false) if round.whole && round.full => {
                             JointKind::Circle { centre: ellipse.centre, radius }
                         }
+                        (Ok(Some(PlaneCylinder::Ellipse { square: true, .. })), false) if round.whole => JointKind::Open(
+                            "the round wall does not go all the way round its axis (the joint is an arc of a circle): not joined yet".to_string(),
+                        ),
                         (Ok(Some(PlaneCylinder::Ellipse { square: true, .. })), false) => {
                             JointKind::Open("the round wall is not built (see its pair's notes)".to_string())
                         }
@@ -606,6 +617,7 @@ fn round_pair(
     let mut area = 0.0;
     let mut coverage = 0.0;
     let mut whole = false;
+    let mut full = false;
     let mut sheet_face = outer_face;
     let mut holes = 0;
     let outline_a = ca.as_ref().and_then(|r| extent(r, tol).map(|e| (r, e)));
@@ -662,6 +674,9 @@ fn round_pair(
             }
             let sheet_chart = if sheet_face == faces[0] { ca.as_ref() } else { cb.as_ref() };
             holes = sheet_chart.map_or(0, |r| r.holes.len());
+            // The chart's angles: a whole turn, to the same 1e-4 rad the sweeps are compared to.
+            let sheet_sweep = if sheet_face == faces[0] { sweep_a } else { sweep_b };
+            full = whole && (sheet_sweep - std::f64::consts::TAU).abs() <= 1e-4;
             // A whole wall's sheet is the sheet face's offset, holes and all; of any other pair,
             // what the two outlines share (it is not built, and no more of the wall is in it).
             area = if whole { sheet_chart.map_or(0.0, |r| r.area()) } else { common };
@@ -721,7 +736,7 @@ fn round_pair(
         out: Vec3::new(0.0, 0.0, 0.0),
         shared: Vec::new(),
         wall: Wall::Round { axis_point: a.cylinder.axis_point, axis: a.cylinder.axis, inner, outer },
-        round: Some(Round { sheet_face, whole, holes }),
+        round: Some(Round { sheet_face, whole, full, holes }),
     }))
 }
 
@@ -1496,20 +1511,10 @@ fn edge_along(corners: &[[f64; 3]], e0: [f64; 3], e1: [f64; 3], tol: f64) -> Opt
     })
 }
 
-/// A circle a flat sheet is joined to a round wall on, in the flat pair's frame: its centre, the
-/// halfway radius, the round wall's inner and outer radii, and the round pair (an index into the
-/// pairs read).
-#[derive(Clone, Copy, Debug)]
-struct JointCircle {
-    centre: Vec2,
-    radius: f64,
-    inner: f64,
-    outer: f64,
-    round: usize,
-}
-
-/// The circle joints of flat pair `i` among `pairs`, read in its frame.
-fn joint_circles(pairs: &[Pair], joints: &[Joint], i: usize) -> Result<Vec<JointCircle>> {
+/// The circle joints of flat pair `i` among `pairs`, read in its frame: each the round pair (an
+/// index into the pairs read) and the circle (its centre, the halfway radius, the round wall's
+/// inner and outer radii).
+fn joint_circles(pairs: &[Pair], joints: &[Joint], i: usize) -> Result<Vec<(usize, JointCircle)>> {
     let Some(p) = pairs.get(i) else { return Ok(Vec::new()) };
     let frame = frame_of(&p.frame);
     let mut out = Vec::new();
@@ -1519,7 +1524,7 @@ fn joint_circles(pairs: &[Pair], joints: &[Joint], i: usize) -> Result<Vec<Joint
         };
         // The halfway plane has the frame's axes: a point on it reads the same in both.
         let [u, v] = ms::in_frame(&frame, *centre).map_err(ops_err("a joint's centre"))?;
-        out.push(JointCircle { centre: Vec2::new(u, v), radius: *radius, inner, outer, round: j.pairs[1] });
+        out.push((j.pairs[1], JointCircle { centre: Vec2::new(u, v), radius: *radius, inner, outer }));
     }
     Ok(out)
 }
@@ -1534,87 +1539,17 @@ struct Joined {
     partial: Vec<usize>,
 }
 
-/// Flat pair `p`'s shared regions ended on each of `circles`, on the side the flat wall lies:
-/// a plate a tube stands on (or a ring round a tube) reaches in to the circle from outside
-/// (`(shared ∪ disc(outer)) − disc(radius)`), the floor of a bore (a cup's bottom) out to it
-/// from inside (`(shared ∩ disc(inner)) ∪ (disc(radius) − disc(inner))`: only the ring from the
-/// floor's rim at the bore out to the circle is added, so holes in the floor stay open). What
-/// the faces left open of the round
-/// wall's foot (its opening, the ring the tube stands on, the tube's own wall through a ring's
-/// opening) is the joint's, not an opening filled over. Exact region booleans (the kernel's).
-///
-/// Only a flat wall that reaches all the way round the round wall is joined to it: the sheet
-/// covers the whole band a wall thickness wide beside the wall (outside it for a plate, inside
-/// the bore for a floor). A plate the tube stands at the edge of would otherwise gain the tube's
-/// foot past its own outline; such a joint is left unmade (`partial`), and the sheet keeps its
-/// own edge there.
-fn joined(p: &Pair, circles: &[JointCircle], tol: f64) -> Result<Joined> {
-    let regions = |x: &[Region2], y: &[Region2], op: BoolOp| {
-        planar_regions_boolean(x, y, op, 1e-7)
-            .map_err(|e| DocError::Invalid(format!("midsurface: the joints of the sheet of faces {:?}: {e}", p.faces)))
-    };
-    let area = |x: &[Region2]| x.iter().map(|r| r.area()).sum::<f64>();
-    // How much of `band` the sheet `shared` covers: `None` for none of it, else whether all of
-    // it (to a millionth of its area).
-    let covers = |shared: &[Region2], band: &Region2| -> Result<Option<bool>> {
-        let touched = area(&regions(shared, std::slice::from_ref(band), BoolOp::Intersect)?);
-        if touched <= tol * tol {
-            return Ok(None);
-        }
-        let whole = band.area();
-        Ok(Some(whole - touched <= whole * 1e-6))
-    };
-    let mut shared = p.shared.clone();
-    let mut filled = p.filled.clone();
-    let mut rounds = Vec::new();
-    let mut partial = Vec::new();
-    for c in circles {
-        if shared.is_empty() {
-            break;
-        }
-        let disc = |r: f64| Region2 { outer: Loop2::circle(c.centre, r), holes: Vec::new() };
-        let width = c.outer - c.inner;
-        // Just outside the wall, as wide as it is thick.
-        let ring = Region2 { outer: Loop2::circle(c.centre, c.outer + width), holes: vec![Loop2::circle(c.centre, c.outer).reversed()] };
-        // Just inside the bore, as wide as the wall is thick (the whole disc of a narrower bore).
-        let band = if c.inner > width {
-            Region2 { outer: Loop2::circle(c.centre, c.inner), holes: vec![Loop2::circle(c.centre, c.inner - width).reversed()] }
-        } else {
-            disc(c.inner)
-        };
-        let outside = covers(&shared, &ring)?;
-        let inside = if outside.is_none() { covers(&shared, &band)? } else { None };
-        if outside == Some(false) || inside == Some(false) {
-            partial.push(c.round);
-            continue;
-        }
-        if outside == Some(true) {
-            let closed = regions(&shared, &[disc(c.outer)], BoolOp::Union)?;
-            shared = regions(&closed, &[disc(c.radius)], BoolOp::Cut)?;
-            if !filled.is_empty() {
-                filled = regions(&filled, &[disc(c.outer)], BoolOp::Cut)?;
-            }
-        } else if inside == Some(true) {
-            let within = regions(&shared, &[disc(c.inner)], BoolOp::Intersect)?;
-            // The ring between the floor's rim (the bore, `inner`) and the circle: the floor's
-            // own holes are left as they are.
-            let rim = Region2 { outer: Loop2::circle(c.centre, c.radius), holes: vec![Loop2::circle(c.centre, c.inner).reversed()] };
-            shared = regions(&within, std::slice::from_ref(&rim), BoolOp::Union)?;
-            if !filled.is_empty() {
-                filled = regions(&filled, &[disc(c.inner)], BoolOp::Intersect)?;
-            }
-        } else {
-            continue;
-        }
-        rounds.push(c.round);
-    }
-    let filled_over = if rounds.is_empty() || p.filled.is_empty() {
-        p.filled_over
-    } else {
-        let left = area(&filled);
-        if left > tol * tol { left } else { 0.0 }
-    };
-    Ok(Joined { shared, filled_over, rounds, partial })
+/// Flat pair `p`'s sheet ended on each of `circles` (each with its round pair), on the side the
+/// flat wall lies: solidcore's construction (`mid_joint::join_on_circles`: a plate reaches in to
+/// the circle from outside, a bore's floor out to it from inside, and only a flat wall that
+/// reaches all the way round the round wall is joined to it). This names the round pairs back
+/// from the circles' places.
+fn joined(p: &Pair, circles: &[(usize, JointCircle)], tol: f64) -> Result<Joined> {
+    let only: Vec<JointCircle> = circles.iter().map(|(_, c)| *c).collect();
+    let made = join_on_circles(&p.shared, &p.filled, p.filled_over, &only, tol)
+        .map_err(|e| DocError::Invalid(format!("midsurface: the joints of the sheet of faces {:?}: {e}", p.faces)))?;
+    let rounds_of = |at: &[usize]| at.iter().filter_map(|k| circles.get(*k).map(|(r, _)| *r)).collect();
+    Ok(Joined { rounds: rounds_of(&made.joined), partial: rounds_of(&made.partial), shared: made.shared, filled_over: made.filled_over })
 }
 
 /// Whether loop `lp` runs whole round `c`: arcs about it alone (their stored centres agreeing
@@ -1693,7 +1628,7 @@ pub fn sheets_with(body: &Body, pairs: &[Pair], build: &Build) -> Result<Vec<She
     // The flat sheets' circle joints, made before any round sheet is built: a round sheet's end
     // is not carried to a flat wall that does not reach all the way round it (those are
     // `partial`: (flat pair, round pair)).
-    let mut joins: Vec<Option<(Vec<JointCircle>, Joined)>> = Vec::with_capacity(pairs.len());
+    let mut joins: Vec<Option<(Vec<(usize, JointCircle)>, Joined)>> = Vec::with_capacity(pairs.len());
     let mut partial: Vec<(usize, usize)> = Vec::new();
     for (i, p) in pairs.iter().enumerate() {
         if p.round.is_some() {
@@ -1778,7 +1713,7 @@ pub fn sheets_with(body: &Body, pairs: &[Pair], build: &Build) -> Result<Vec<She
             }
             let mut notes = Vec::new();
             // A round outline about a joined wall (a bore's floor, a cup's bottom) is the joint.
-            let joined_outline = circles.iter().any(|c| round_about(&region.outer, c.centre, c.radius, c.radius, matching));
+            let joined_outline = circles.iter().any(|(_, c)| round_about(&region.outer, c.centre, c.radius, c.radius, matching));
             if curved && !joined_outline {
                 notes.push("its outline has curved edges: its joints with other sheets are not extended or trimmed".to_string());
             }
@@ -1786,7 +1721,7 @@ pub fn sheets_with(body: &Body, pairs: &[Pair], build: &Build) -> Result<Vec<She
             let mut dropped = 0;
             for h in &region.holes {
                 // A hole round a joined wall is the joint, never filled.
-                if circles.iter().any(|c| round_about(h, c.centre, c.radius, c.radius, matching)) {
+                if circles.iter().any(|(_, c)| round_about(h, c.centre, c.radius, c.radius, matching)) {
                     holes.push(h.clone());
                     continue;
                 }
@@ -3384,6 +3319,50 @@ mod tests {
         // Sewn into one body, the same area.
         let m = solidcraft_kernel::measure(&surface_body(&s).unwrap()).unwrap();
         assert!((m.area - expected).abs() < expected * 1e-4, "{m:?}");
+    }
+
+    #[test]
+    fn half_a_tube_on_a_plate_is_not_joined_on_a_circle_but_the_whole_tube_is() {
+        // Half a tube (radii 8 and 10, angles 0 to 180 degrees, z 2..40) standing on the plate
+        // 60 x 60 x 4: its two faces cover the same half of the wall, so it is a whole wall, but
+        // it does not go round its axis. The plate's halfway plane z = 2 meets its halfway
+        // cylinder in an arc only: no circle joint, reported not joined (in the analysis and the
+        // build), and the plate's sheet keeps its own edge there.
+        let half = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(10.0, 0.0) },
+                    Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: PI },
+                    Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(-8.0, 0.0) },
+                    Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 8.0, start: PI, sweep: -PI },
+                ],
+            },
+            holes: vec![],
+        };
+        let wall = extrude(&Plane::XY, &[half], 2.0, 40.0).unwrap().pop().unwrap();
+        let part = union(&cuboid([-30.0, -30.0, 0.0], [30.0, 30.0, 4.0]), &wall);
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let round: Vec<usize> = a.pairs.iter().enumerate().filter(|(_, p)| p.is_round()).map(|(i, _)| i).collect();
+        assert_eq!(round.len(), 1, "{:?}", a.pairs);
+        assert!(a.pairs[round[0]].round.as_ref().is_some_and(|r| r.whole && !r.full), "{:?}", a.pairs[round[0]]);
+        assert!(!a.joints.iter().any(|j| matches!(j.kind, JointKind::Circle { .. })), "{:?}", a.joints);
+        let arc = a
+            .joints
+            .iter()
+            .filter(|j| j.pairs[1] == round[0] && matches!(&j.kind, JointKind::Open(why) if why.contains("does not go all the way round")))
+            .count();
+        assert_eq!(arc, 1, "{:?}", a.joints);
+        let s = sheets(&part, &a.pairs).unwrap();
+        let notes = report_chosen(&a, &a.pairs, &s);
+        assert!(notes.iter().any(|n| n.contains("a joint with the round wall") && n.contains("does not go all the way round")), "{notes:?}");
+        // The round sheet stands on the plate's top, z 4..40, uncarried: pi 9 36 = 324 pi.
+        let tube_sheet = s.iter().find(|x| x.body.is_some()).unwrap_or_else(|| panic!("{s:?}"));
+        let m = solidcraft_kernel::measure(tube_sheet.body.as_ref().unwrap()).unwrap();
+        assert!((m.area - 324.0 * PI).abs() < 324.0 * PI * 1e-4, "{m:?}");
+        // The whole tube still is joined on the circle.
+        let a = analyze(&tube_on_plate(), &opts(5.0)).unwrap();
+        assert!(a.pairs.iter().any(|p| p.round.as_ref().is_some_and(|r| r.full)), "{:?}", a.pairs);
+        assert!(a.joints.iter().any(|j| matches!(j.kind, JointKind::Circle { .. })), "{:?}", a.joints);
     }
 
     #[test]
