@@ -29,6 +29,7 @@ pub use component_removal::RemovedTree;
 pub mod config;
 pub mod construct;
 pub mod csv;
+pub mod display_opacity;
 pub mod display_quality;
 pub mod display_units;
 mod document;
@@ -36,6 +37,7 @@ pub mod dogbone;
 pub mod drafting_profile;
 pub mod drawing;
 pub mod drawing_view;
+mod driven_own;
 pub mod end_cap;
 mod envelope;
 mod eval;
@@ -48,6 +50,7 @@ pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
 pub mod format;
 mod format_offsets;
+pub mod forms;
 pub mod frame;
 pub mod frame_cope;
 pub mod frame_corners;
@@ -62,6 +65,7 @@ pub mod hole_reference;
 pub mod ids;
 pub mod import_defects;
 mod inline_params;
+pub use format_offsets::linked_faces_selection_from_value;
 pub use format_offsets::sided_curves_selection_from_value;
 pub use format_offsets::text_regions_selection_from_value;
 pub use format_offsets::whole_profile_selection_from_value;
@@ -160,12 +164,24 @@ pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
+pub mod weld_edge;
+pub mod weld_float;
 pub mod weld_fusion;
 pub mod weld_groove;
+pub mod weld_groove_bent;
+pub mod weld_groove_revolved;
+pub mod weld_joints;
+pub mod weld_passes;
+pub mod weld_plug;
+pub mod weld_process;
 pub mod weld_projection;
 pub mod weld_seam;
 pub mod weld_spot;
 pub mod weld_stake;
+pub mod weld_stud;
+pub mod weld_surfacing;
+pub mod weld_tack;
+pub mod weld_tolerance;
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;
@@ -199,6 +215,7 @@ pub use document::*;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;
 pub use eval::ExtrudeEnds;
+pub use eval::FeatureChecksProgress;
 pub use eval::FeatureResult;
 pub use eval::KeptResults;
 pub use eval::KeptSeparate;
@@ -222,9 +239,12 @@ pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
 pub use eval::curve_pick_error;
+pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
 pub use eval::edge_refs;
+pub use eval::emboss_box;
+pub use eval::emboss_middle;
 pub use eval::emboss_placement;
 pub use eval::face_point_names;
 pub use eval::face_point_state;
@@ -243,6 +263,7 @@ pub use eval::parse_metric_thread;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
 pub use eval::reconcile_component_patterns;
+pub use eval::refined_symmetric_uses_half_walls;
 pub use eval::revolve_extent;
 pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
@@ -257,8 +278,13 @@ pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;
 pub use eval::suggested_thread;
 pub use eval::suggested_thread_in;
+pub use eval::tab_slot::TabSlotJoint;
+pub use eval::tab_slot::TabSlotLeftOut;
+pub use eval::tab_slot::TabSlotReport;
+pub use eval::tab_slot::offset_plate_text as tab_slot_offset_plate_text;
 pub use eval::tangent_face_chain;
 pub use eval::through_all_distance;
+pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
 pub use eval::with_placed_copies;
@@ -273,6 +299,7 @@ pub use names::FeatureId;
 pub use names::FeatureName;
 pub use names::SketchId;
 pub use names::copy_name;
+pub use params::DrivenParam;
 pub use params::ParamRow;
 pub use params::ParamUser;
 pub use params::cycles;
@@ -299,6 +326,8 @@ pub enum DocError {
     Expr(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("the {axis} axis does not lie in the sketch plane")]
+    WorldRevolveAxisOutsideSketchPlane { axis: &'static str },
     #[error("unknown {0}")]
     Unknown(String),
     #[error(transparent)]
@@ -464,9 +493,14 @@ mod old_cap_anchor_tests;
 #[cfg(test)]
 mod saved_text_font_tests;
 #[cfg(test)]
+mod tab_slot_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tolerance_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod weld_motion_tests;
 
 mod anchor_frame;
 pub use anchor_frame::state_in_face_anchor_frame;

@@ -197,6 +197,9 @@ fn unchanged_actual_editor_preserves_all_extents_and_parameter_identities() {
         json!({"to":[0,0,10],"to_offset":"3 mm"}),
         json!({"to":[0,0,-10],"to_offset":"-2 mm"}),
         json!({"taper":"0 deg"}),
+        // Tapers on both sides (#22419): the window shows them, so OK keeps them.
+        json!({"distance":"10 mm","distance2":"3 mm","taper":"6 deg","taper2":"-3 deg"}),
+        json!({"direction":"symmetric","distance":"10 mm","taper":"6 deg"}),
     ] {
         let mut h = make(p.clone());
         let original = extent(&h);
@@ -762,6 +765,13 @@ fn value_box_hint(h: &Harness) -> String {
 /// A 20 x 20 x 40 box that runs 10 mm above the sketch plane and 30 mm below it, cut by a
 /// circle with `params`, its dialog open on the cut.
 fn open_cut(params: Value) -> Harness {
+    let mut h = build_cut(params);
+    open(&mut h);
+    h
+}
+
+/// [`open_cut`] with the dialog closed.
+fn build_cut(params: Value) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":20,"width":20,"height":40,"corner":[0,0,-30],"body_name":"Main"})).unwrap();
@@ -772,7 +782,6 @@ fn open_cut(params: Value) -> Harness {
     cut.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
     h.app.run("solid.extrude", cut).unwrap();
     h.frames(4);
-    open(&mut h);
     h
 }
 
@@ -887,6 +896,32 @@ fn with_extent_all_the_second_arrow_points_where_the_second_side_goes() {
     assert!((depth - 33.0).abs() < 0.05, "{depth}");
 }
 
+/// How deep the cut of [`build_cut`] goes: 30 mm below the sketch, 10 mm above it.
+fn cut_depth(h: &Harness) -> f64 {
+    (16000.0 - volume(h, "Main")) / (std::f64::consts::PI * 4.0)
+}
+
+/// A Through All of a design saved before #13207 (`through_all_by_direction`) takes its side from
+/// Direction, whatever the sign of the saved Distance (#13198), and the arrow in the window
+/// points to the side of the cut that was built, through an unchanged OK as well.
+#[test]
+fn an_older_through_all_arrow_points_where_the_cut_goes() {
+    for (direction, distance, side, depth) in
+        [("negative", "-44 mm", -1.0, 30.0), ("positive", "-44 mm", 1.0, 10.0), ("negative", "44 mm", -1.0, 30.0), ("positive", "44 mm", 1.0, 10.0)]
+    {
+        let case = format!("{direction}, {distance}");
+        let mut h = build_cut(json!({"through_all":true,"direction":direction,"distance":distance}));
+        h.app.run("timeline.edit", json!({"feature":"Depth","set":{"extent":{"through_all_by_direction":true}}})).unwrap();
+        assert!((cut_depth(&h) - depth).abs() < 0.05, "{case}: the cut is {} deep", cut_depth(&h));
+        open(&mut h);
+        assert_eq!(arrow_side(&mut h, "arrow"), side, "{case}: the arrow");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.session.log);
+        assert!(extent(&h).through_all_by_direction, "{case}: the edit keeps the old side");
+        assert!((cut_depth(&h) - depth).abs() < 0.05, "{case}: after OK the cut is {} deep", cut_depth(&h));
+    }
+}
+
 /// With value stepping on, the box that names the extent is an empty box: Up and Down have no
 /// number to step, so the kept Distance and All stay as they are.
 #[test]
@@ -929,6 +964,28 @@ fn two_sides_second_side_has_its_own_extent_type() {
         assert!(h.app.dialog.is_none(), "OK waited on the hidden Distance 2: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
         let saved = extent(&h);
         assert_eq!((saved.through_all2, saved.to2.is_some()), (all2, to2), "OK keeps the second side's extent");
+    }
+}
+
+/// Taper Angle 2 is a Distance second side's: with the second side All or To Object it is hidden,
+/// and text left in it is not sent (the build refuses a taper there, #22420).
+#[test]
+fn taper_angle_2_is_hidden_and_not_sent_for_an_all_or_to_object_second_side() {
+    for second in [json!({"through_all2":true}), json!({"to2":[5,5,-20]})] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,-30],"body_name":"Floor"})).unwrap();
+        let mut params = json!({"distance":"5 mm","distance2":"3 mm","operation":"join","targets":["Floor"]});
+        params.as_object_mut().unwrap().extend(second.as_object().unwrap().clone());
+        let mut h = make_in(h, params);
+        open(&mut h);
+        h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+        h.frames(2);
+        assert!(h.widget("Taper Angle").is_some(), "{second}: the first side's taper row stays");
+        assert!(h.widget("ui.taper_angle_2").is_none() && h.widget("Taper Angle 2").is_none(), "{second}: Taper Angle 2 is hidden");
+        let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Extrude { taper2, .. }, .. }) = &mut h.app.dialog else { panic!("extrude") };
+        *taper2 = "3 deg".into();
+        let (_, p) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+        assert!(p.get("taper2").is_none(), "{second}: {p}");
     }
 }
 
@@ -1116,6 +1173,9 @@ fn the_extrude_arrow_passes_faces_beside_the_profile_and_in_a_free_drag() {
     let mut h = cut_into_block();
     // The other block's underside at -7.777 is not under the square.
     assert_eq!(hold_arrow_at(&mut h, json!({"world":[5,5,-7.75]})), None);
+    // Its box, seen along the arrow, misses the square: its faces are never looked at.
+    let faced = crate::extrude_face_snap::bodies_faced();
+    assert!(faced.iter().any(|b| b == "Block") && !faced.iter().any(|b| b == "Beside"), "{faced:?}");
     assert!((dialog_distance(&h) - 7.777).abs() > 1e-6, "{}", dialog_distance(&h));
     let_go(&mut h);
     hold_free_drag_key(&mut h);
@@ -1275,6 +1335,25 @@ fn taper_angle_steps_by_one_degree() {
     assert_eq!(taper(&h), "1 deg");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle down"}})).unwrap();
     assert_eq!(taper(&h), "0 deg");
+}
+
+/// Taper Angle 2 (#22419) shows with Two Sides only. Empty, it shows the first side's taper
+/// and the second side takes that one; its step arrows start from it.
+#[test]
+fn taper_angle_2_starts_from_the_first_sides_taper() {
+    let mut h = make(json!({"distance":"10 mm","distance2":"3 mm","taper":"4 deg"}));
+    // A saved taper opens Advanced.
+    open(&mut h);
+    let taper2 = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        crate::dialogs::Kind::Extrude { taper2, .. } => taper2.clone(),
+        other => panic!("extrude: {other:?}"),
+    };
+    assert_eq!(taper2(&h), "");
+    h.step(&json!({"click":{"handle":"dialog:ui.taper_angle_2 up"}})).unwrap();
+    assert_eq!(taper2(&h), "5 deg");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(extent(&h).taper2.as_deref(), Some("5 deg"));
 }
 
 /// Surface Extrude's Extent Type takes To Object (#16537): the window adds Extrude's To Object
@@ -1913,7 +1992,7 @@ fn floating_extrude_second_field_types_into_its_own_distance() {
 fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     use crate::dialogs::{Kind, apply_commands};
     let shows = |h: &Harness| {
-        let label = solidcraft_ui_text::tr("ui.body_name");
+        let label = tr!("ui.body_name");
         h.output
             .accesskit_update
             .as_ref()

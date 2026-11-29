@@ -19,6 +19,7 @@ use crate::intersect::point_class::{
     PointClassification,
 };
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::math::gamma;
 use crate::query::face::p2 as face_p2;
@@ -1026,7 +1027,7 @@ pub struct VertexDefinition<O> {
 /// runs along the edge (within the angular tolerance) or the angle is unknown.
 fn crossing_error(gap: f64, crossing_sine: f64) -> f64 {
     // (upstream's `!(sine >= min)`: a NaN sine is unknown too)
-    if crossing_sine.partial_cmp(&crate::geom::tol::ang_tol_rad().sin())
+    if crossing_sine.partial_cmp(&det::sin(crate::geom::tol::ang_tol_rad()))
         == Some(core::cmp::Ordering::Less)
         || crossing_sine.is_nan()
     {
@@ -3747,11 +3748,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // of the second hole's wall inside the first stayed in the result. A curve's midpoint
         // that lies farther than `TWO_BRANCHES_BEYOND_REACH` times the two curves' tolerances
         // (the stored definition's and the manager's, which the intersection curves are
-        // approximated to) together from the incoming curve, and outside both end proto
-        // vertices' balls, is another branch. Nearer, two curves of one loop are one edge as
-        // before: the end chamfer of a shaft, built twice, has its two circles 1.5e-5 apart
-        // along their whole lengths (a gap of 1.5 reaches), and splitting them into two edges
-        // changed the volume of the solid.
+        // approximated to) together from the incoming curve, farther than the smaller of the
+        // two end proto vertices' tolerances, and outside both their balls, is another branch.
+        // Nearer, two curves of one loop are one edge as before: the end chamfer of a shaft,
+        // built twice, has its two circles 1.5e-5 apart along their whole lengths (a gap of
+        // 1.5 reaches), and splitting them into two edges changed the volume of the solid. A
+        // screw seated 3.9e-4 off its hole of the same radius has the two circles 39 reaches
+        // apart under vertices of tolerance 5e-3: kept as two edges, the operands' edges were
+        // related twice and the boolean failed (#24058).
         if identical && d.xsect_curve_3d != tgt_curve {
             let reach = d.tolerance(k) + self.tolerance(k);
             let gap = midpoint_drop_distance(
@@ -3763,10 +3767,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 tgt_domain,
                 tol,
             )?;
-            if gap.is_some_and(|g| g > TWO_BRANCHES_BEYOND_REACH * reach)
-                && !self.midpoint_in_end_ball(k, geometry, d, start, end)?
-            {
-                return Ok((false, false));
+            // The end proto vertices are read only for a gap beyond the reach: curves that
+            // coincide are one edge whatever the ends hold.
+            if let Some(g) = gap.filter(|g| *g > TWO_BRANCHES_BEYOND_REACH * reach) {
+                let ball = self.pv(start)?.tolerance(k).min(self.pv(end)?.tolerance(k));
+                if g > ball && !self.midpoint_in_end_ball(k, geometry, d, start, end)? {
+                    return Ok((false, false));
+                }
             }
         }
         Ok((true, identical))
