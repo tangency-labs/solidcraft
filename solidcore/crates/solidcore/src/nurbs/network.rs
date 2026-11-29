@@ -66,8 +66,9 @@
 //!   Carlson's square through two nodes; the change of parameter for any `σ` below 5 through
 //!   more), so the field and the crossing curves always agree and no strength in range is
 //!   clamped or refused at a crossing; the one exception is a crossing curve between exactly
-//!   two conditioned curves both at 3, which stands still at its middle and is refused
-//!   ([`NetworkSurfaceRefusal::StrengthFolds`]). G2 uses the same `a` and `c`: the normal part
+//!   two conditioned curves both at 3, which stands still at its middle: there it moves only
+//!   by the shift that closes its crossings' gaps, and where that does not keep it moving the
+//!   fold check below finds the surface without a normal. G2 uses the same `a` and `c`: the normal part
 //!   of the second derivative is `II(σ d, σ d) = σ² II(d, d)`, so the normal curvature
 //!   `II(d, d) / |d|²` across the curve is the face's at any `σ`. A crossing curve's normal
 //!   curvature `d₂·n / |d₁|²` is unchanged by its new speed where it lies in the face; where it
@@ -102,18 +103,68 @@
 //!   `σ = 2` and inside past it: a fold. Two conditions give the cubic Hermite of end slopes `α`
 //!   and `β` along the step (in steps); in the plane of the step it stops inside only past
 //!   Fritsch and Carlson's square, which `α, β ≤ 3` reach only at its corner `α = β = 3`. More
-//!   curves give the operator's end segment, a cubic through the inner curves as well. With
-//!   crossing curves the surface is not the operator: at each crossing it is the crossing
-//!   curve, whose placement increases, and between crossings the operator carries only the
-//!   field's part that the crossings do not (a Coons patch whose crossing lines run along the
-//!   step does not fold at 3). So the check ([`check_folds`]) reads the built surface: along
-//!   each conditioned curve whose strength is above 1, sections across the end segment, each
-//!   exact per polynomial piece. A strength is refused where the normal comes within the
-//!   field's fitting tolerance of 0 and strength 1 would not. The largest strength that fits is
-//!   estimated by scaling the strength's part of the surface (the field's residual over its
-//!   crossings, through the operator: exact for a loft) by `λ` and its second derivative by
-//!   `λ²`. Strengths up to 1 are not checked: the strength's part of the section is then at
-//!   most strength 1's, which is the construction as it was.
+//!   curves give the operator's cubic through the inner curves as well, which can stop past
+//!   the first of them: lines at y = 0, 2.5 and 10 with the edge at 0 stop at `v = 5/12` from
+//!   `σ = 25/13`. With crossing curves the surface is not the operator: at each crossing it is
+//!   the crossing curve, whose placement increases but between two conditioned curves at 3,
+//!   and between crossings the operator carries only the field's part that the crossings do
+//!   not (a Coons patch whose crossing lines run along the step does not fold at 3).
+//!
+//!   So the check ([`check_folds`]) reads the built surface wherever the strength changes it,
+//!   which is in general every patch: the operator's basis for an end derivative is a cubic
+//!   through the curves, 0 on no span, and the crossing curves' placements change on their end
+//!   intervals. On each Bézier patch, in its own unit parameters, `S_s` and `S_t` are
+//!   polynomials, and so is `q = |N|² − tol² |S_s|²` (of degrees (10, 10) on a bicubic). It is
+//!   at most 0 where the part of `S_t` square to the curve, `|N| / |S_s|`, is within the
+//!   field's fitting tolerance `tol` of 0 (1e-4 of the field's size, so the test does not
+//!   depend on the network's size): there the construction does not tell the surface from a
+//!   singular one. Its Bernstein coefficients bound it on the patch in both parameters
+//!   (Farouki and Rajan), each computed with a bound of its rounding ([`Bounded`]: the
+//!   extraction's knot insertions, the derivatives, every product): all above their bound, `q
+//!   > 0` on the patch; a corner coefficient at or below minus its bound (the value there),
+//!   `q ≤ 0` at that corner. A cheaper sufficient test runs first ([`regular_along`]): with
+//!   `e` the unit normal at the cell's centre, `N·e` above `tol` times a bound of `|S_s|` on the
+//!   whole cell. A patch that is neither is quartered, at most [`FOLD_LEVELS`]
+//!   times. An overhang's normal turns but does not vanish, so its cells are shown regular
+//!   once they are small enough. A surface shown regular on every cell builds.
+//!
+//!   A defect strength 1 has too is not the strength's. A three-sided patch is singular at its
+//!   apex at any strength (`S_s = 0` and `N = 0` there, so `q = 0` and no cell beside it is
+//!   shown regular); a field singular on its curve is singular at strength 1 too (the strength
+//!   lengthens it, it does not turn it). So where the requested surface is not shown regular
+//!   everywhere, the surface with every strength at 1 is built too (the same curves,
+//!   crossings and network parameters; its fold check is not run), and both are read in one
+//!   space (their knot vectors merged and both nets embedded, so their patches are the same).
+//!   A cell counts against the strengths only where strength 1 is shown regular on it. There a
+//!   corner where the requested surface folds refuses the strength
+//!   ([`NetworkSurfaceRefusal::StrengthFolds`]), and a last cell neither shown regular nor
+//!   folded leaves it not proved ([`NetworkSurfaceRefusal::StrengthNotProved`]): building
+//!   could build a fold, and refusing it as a fold would claim one that was not shown. A last
+//!   cell where strength 1 is not shown regular either is strength 1's and is passed over.
+//!   This needs no rule for exact crossings: a crossing curve that stands still has `S_t = 0`
+//!   and `q = −tol² |S_s|² < 0` on its column, where strength 1's runs; one kept moving by its
+//!   shift is regular where the shift is above the tolerance.
+//!
+//!   The largest strength that fits is estimated on the cells found: the surface at
+//!   `1 + τ (σ − 1)` for each strength `σ` is taken as strength 1's plus `τ` times the change
+//!   to the requested one, exact at both ends (and between them for a loft of G1 curves,
+//!   linear in the strengths), and bisection gives the largest `τ` shown regular on those
+//!   cells. It comes from the two surfaces, not from building again. The refusal names the
+//!   checked curve nearest the cells that fold (the first of those as near).
+//!
+//!   The check's work is fixed: one cell per patch of each surface it reads and
+//!   [`FOLD_EXTRA_CELLS`] more, counted over every cell it encloses, with the kernel's cancel
+//!   token polled at each; it has no recursion. A cancel stops the construction. Work that
+//!   runs out leaves the strength not proved, as the kernel's certificates refuse what they
+//!   cannot certify (`docs/definitions-and-certificates.md`, invariant 12): only a strength
+//!   above 1 reaches the check, so no network that built without a strength is refused by it.
+//!
+//!   The check runs only for strengths above 1 (a [`FoldCheck`] is made only there), so a
+//!   network whose strengths are all at most 1 is never refused by it, and strength 1 builds
+//!   without it, bit for bit the construction without a strength. Below 1 the sections derived
+//!   above do not stop: across two curves the part of the section's derivative along `D` at
+//!   `φ = 0` is `|D| (σ + 2 (1 − σ) v) ≥ σ |D|`, and two conditions stay inside Fritsch and
+//!   Carlson's square.
 //! - The three surfaces are brought into one space ([`embed`]: Bézier degree elevation and knot
 //!   insertion) and summed.
 //! - A side may collapse to a point ([`PointCurve`]: the apex of a three-sided patch, where the
@@ -149,14 +200,21 @@
 //! evaluation is checked, and nothing here panics. No recursion.
 
 use crate::error::{Result, SolidError};
+use crate::geom::certified::above;
 use crate::geom::spline_space::{
     contract, embed, tensor_fit, Cond, Interpolant, Linear, Monotone, Space, MAX_END_FACTOR,
 };
 use crate::hlr::vec::clamp_to;
+use crate::kernel::Kernel;
 use crate::math::{det, Vec3};
 use crate::nurbs::b_spline_surface::BSplineSurface;
-use crate::nurbs::math::CPoint;
+use crate::nurbs::math::{gamma, CPoint};
 use crate::nurbs::srf_basic::Surface;
+use crate::nurbs::srf_tool::p1::decompose_to_bez;
+use crate::offset::construction::bernstein::{
+    cross_bounded, deriv_u3_bounded, deriv_v3_bounded, dot_bounded, Bernstein2, Binomials, Bounded,
+    Bounded3,
+};
 use crate::query::api_queries::point_distance;
 
 pub mod sources;
@@ -222,7 +280,9 @@ const CURVATURE_TOL: f64 = 0.02;
 /// The largest tangent strength ([`Condition::strength`]): the largest factor on a crossing
 /// curve's end speed that keeps its placement increasing for any network
 /// ([`MAX_END_FACTOR`], Fritsch and Carlson's square), except a crossing curve between exactly
-/// two conditioned curves both at this strength, which stops at its middle and is refused. Past
+/// two conditioned curves both at this strength, which stops at its middle (the fold check
+/// refuses the surface there unless the shift that closes its crossings' gaps keeps it
+/// moving). Past
 /// it the largest strength that fits would depend on the slope beside the end, so a strength
 /// would build on one network and be refused on the next. It bounds the placements only: the
 /// section across a conditioned curve can fold at a lower strength (2 across two curves whose
@@ -604,19 +664,34 @@ pub enum NetworkSurfaceRefusal {
         /// The conditioned curve.
         curve: CurveId,
     },
-    /// A tangent strength above 1 that would fold the surface: across the conditioned curve the
-    /// surface's normal would vanish, where it turns back over itself ([`check_folds`]), or a
-    /// crossing curve would stop between two conditioned curves at [`MAX_STRENGTH`]
-    /// ([`Monotone::with_end_factors`]).
+    /// A tangent strength above 1 that would fold the surface: its normal would vanish (to the
+    /// field's tolerance) where strength 1's does not, so it turns back over itself there
+    /// ([`check_folds`]). A crossing curve that stops between two conditioned curves at
+    /// [`MAX_STRENGTH`] ([`Monotone::with_end_factors`]) is one such place.
     StrengthFolds {
+        /// The conditioned curve whose strength makes the fold: the checked one nearest it.
+        curve: CurveId,
+        /// The strength it was given.
+        strength: f64,
+        /// An estimate of the largest strength that fits there, the other strengths above 1
+        /// brought toward 1 in the same proportion: the largest shown regular where the
+        /// fold was found, on the surface taken as strength 1's plus the same part of the
+        /// change to the requested one. For a loft of G1 curves that is the surface at that
+        /// strength. Elsewhere (crossing curves, G2) a strength below it can still fold; it is
+        /// checked again when it is given.
+        largest: f64,
+    },
+    /// A tangent strength above 1 that the fold check could not decide ([`check_folds`]): the
+    /// surface is not shown regular there and not shown to fold, while strength 1 is shown
+    /// regular; or the check's work ran out, or strength 1's surface could not be made to
+    /// compare with.
+    StrengthNotProved {
         /// The conditioned curve.
         curve: CurveId,
         /// The strength it was given.
         strength: f64,
-        /// An estimate of the largest strength that fits there, the others as given. For a
-        /// loft it is the least upper bound: every strength below it builds, it does not. With
-        /// crossing curves the estimate does not move their placements with the strength, so a
-        /// strength below it can still fold; it is checked again when it is given.
+        /// The largest strength shown to fit where the check could decide (an estimate, as
+        /// [`NetworkSurfaceRefusal::StrengthFolds`]'s); 1 where it could not.
         largest: f64,
     },
     /// The face along the conditioned curve cannot be evaluated at `at`.
@@ -1648,19 +1723,36 @@ fn lo_hi(lo: Vec3, hi: Vec3, p: Vec3) -> (Vec3, Vec3) {
 /// `InvalidInput` for tolerances that are not finite and positive; those of the spline space and
 /// of the surface's construction.
 pub fn network_surface(
+    k: &Kernel,
     u: Vec<NetworkCurve>,
     v: Vec<NetworkCurve>,
     tol: Tolerances,
 ) -> Result<std::result::Result<BSplineSurface, NetworkSurfaceRefusal>> {
-    match build(u, v, tol) {
+    surface_within(k, u, v, tol, FOLD_EXTRA_CELLS)
+}
+
+/// [`network_surface`] with `extra` cells of the fold check's work ([`check_folds`]).
+fn surface_within(
+    k: &Kernel,
+    u: Vec<NetworkCurve>,
+    v: Vec<NetworkCurve>,
+    tol: Tolerances,
+    extra: usize,
+) -> Result<std::result::Result<BSplineSurface, NetworkSurfaceRefusal>> {
+    match build(k, u, v, tol, extra) {
         Ok(s) => Ok(Ok(s)),
         Err(Stop::Refused(r)) => Ok(Err(r)),
         Err(Stop::Failed(e)) => Err(e),
     }
 }
 
-#[allow(clippy::too_many_lines)] // one construction, kept in the shape it was moved in
-fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BSplineSurface> {
+fn build(
+    k: &Kernel,
+    u: Vec<NetworkCurve>,
+    v: Vec<NetworkCurve>,
+    tol: Tolerances,
+    extra: usize,
+) -> Step<BSplineSurface> {
     if !(tol.cross > 0.0 && tol.cross.is_finite() && tol.fit > 0.0 && tol.fit.is_finite()) {
         return Err(Stop::Failed(bad("the tolerances must be positive")));
     }
@@ -1951,6 +2043,97 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         }
     }
 
+    let network = Network {
+        x,
+        ubar,
+        vbar,
+        nu,
+        nv,
+        size,
+        end_order,
+        end_order_v,
+        both,
+    };
+    let made = construct(&mut us, &mut vs, &network, tol)?;
+    if made.checks.is_empty() {
+        return surface(&made.su, &made.sv, &made.net);
+    }
+    let mut at_one = || at_strength_one(&mut us, &mut vs, &network, tol);
+    check_folds(k, &made, &mut at_one, extra)?;
+    surface(&made.su, &made.sv, &made.net)
+}
+
+/// What [`build`] finds before the strengths enter: the crossings, the network parameters, the
+/// counts, the network's size, the derivative orders at the ends of each family, and whether
+/// conditions sit on both.
+struct Network {
+    x: Vec<Vec<Crossing>>,
+    ubar: Vec<f64>,
+    vbar: Vec<f64>,
+    nu: usize,
+    nv: usize,
+    size: f64,
+    end_order: [usize; 2],
+    end_order_v: [usize; 2],
+    both: bool,
+}
+
+/// The surface [`construct`] makes, before the fold check: its spaces and net, and the
+/// conditioned ends whose strength is above 1.
+struct Made {
+    su: Space,
+    sv: Space,
+    net: Vec<Vec<Vec3>>,
+    checks: Vec<FoldCheck>,
+}
+
+/// [`construct`] with every tangent strength set to 1, then put back: the surface the fold
+/// check compares with ([`check_folds`]).
+fn at_strength_one<'a>(
+    us: &mut [Track<'a>],
+    vs: &mut [Track<'a>],
+    network: &Network,
+    tol: Tolerances,
+) -> Step<Made> {
+    let mut given = Vec::new();
+    for t in us.iter_mut().chain(vs.iter_mut()) {
+        if let Some(c) = t.condition.as_mut() {
+            given.push(c.strength);
+            c.strength = 1.0;
+        }
+    }
+    let made = construct(us, vs, network, tol);
+    let mut given = given.into_iter();
+    for t in us.iter_mut().chain(vs.iter_mut()) {
+        if let Some(c) = t.condition.as_mut() {
+            c.strength = given.next().unwrap_or(1.0);
+        }
+    }
+    made
+}
+
+/// The strength-dependent part of [`build`]: the placements, the operators, the conditions'
+/// fields, the fits and the sum, as a net with its spaces.
+#[allow(clippy::too_many_lines)] // one construction, kept in the shape it was moved in
+fn construct<'a>(
+    mut us: &mut [Track<'a>],
+    mut vs: &mut [Track<'a>],
+    network: &Network,
+    tol: Tolerances,
+) -> Step<Made> {
+    let Network {
+        x,
+        ubar,
+        vbar,
+        nu,
+        nv,
+        size,
+        end_order,
+        end_order_v,
+        both,
+    } = network;
+    let (nu, nv, size, end_order, end_order_v, both) =
+        (*nu, *nv, *size, *end_order, *end_order_v, *both);
     // Placements: each curve through its crossings at the network parameters, its speed where
     // it ends on a conditioned curve of the other direction scaled by that curve's tangent
     // strength. Conditions sit only on first and last curves: a curve's first node is its
@@ -1968,20 +2151,6 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         ]
     };
     let (ends_u, ends_v) = (ends_on(&vs), ends_on(&us));
-    // The one placement a strength in range stops ([`Monotone::with_end_factors`]): a curve
-    // between exactly two conditioned curves, both at the largest strength, stands still at
-    // its middle, and the surface along it is singular there.
-    for (ends, ts, n, crossed) in [(ends_v, &us, nu, nv), (ends_u, &vs, nv, nu)] {
-        if n == 2 && crossed >= 1 && ends.iter().all(|f| *f >= MAX_STRENGTH) {
-            if let Some(t) = ts.first() {
-                return refuse(NetworkSurfaceRefusal::StrengthFolds {
-                    curve: t.id,
-                    strength: t.strength(),
-                    largest: MAX_STRENGTH,
-                });
-            }
-        }
-    }
     let mut up = Vec::new();
     for (i, t) in us.iter_mut().enumerate() {
         let cross: Vec<(f64, f64, Vec3)> = (0..nv)
@@ -2213,39 +2382,26 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
     }
     // The u-conditions whose strength is above 1, for the fold check on the built surface.
     let mut folds: Vec<FoldCheck> = Vec::new();
-    for cond in ends.iter().flatten() {
-        let fields: Vec<usize> = (1..=cond.order.min(2))
-            .filter_map(|o| der_index.get(cond.end)?.get(o - 1).copied().flatten())
-            .collect();
-        let check = fold_check(
-            cond,
-            &mut us,
-            &vbar,
-            &across_v,
-            &u_space,
-            &fields,
-            &u_ctrl,
-            plain_u.as_ref(),
-            |j, order| {
-                cross_ders
-                    .get(j)
-                    .and_then(|cd| cd.get(cond.end))
-                    .and_then(|e| e.get(order - 1))
-                    .copied()
-                    .unwrap_or(Vec3::ZERO)
-            },
-            tol_u.get(cond.end).copied().unwrap_or(0.0),
-            true,
-        )?;
-        folds.extend(check);
+    for cond in ends.iter().flatten().filter(|c| c.strength > 1.0) {
+        folds.push(FoldCheck {
+            curve: track(us, cond.curve)?.id,
+            strength: cond.strength,
+            along_u: true,
+            end: cond.end,
+            tol: tol_u.get(cond.end).copied().unwrap_or(0.0),
+        });
     }
     let nu_ctrl = u_space.count();
     let v_op_space = across_v.space().clone();
     let Some(across_u) = across_u else {
         // Curves in one direction only: the skinned surface.
         let pu = skinned(&across_v, &u_ctrl, &der_index, &[None, None], nu_ctrl)?;
-        check_folds(&u_space, &v_op_space, &pu, &folds)?;
-        return surface(&u_space, &v_op_space, &pu);
+        return Ok(Made {
+            su: u_space,
+            sv: v_op_space,
+            net: pu,
+            checks: folds,
+        });
     };
 
     // Fit the v-direction: the v-curves, with the conditioned ends' derivatives.
@@ -2322,33 +2478,14 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             *slot = Some(nv + k);
         }
     }
-    for cond in ends_v.iter().flatten() {
-        let fields: Vec<usize> = der_index_v
-            .get(cond.end)
-            .copied()
-            .flatten()
-            .into_iter()
-            .collect();
-        let check = fold_check(
-            cond,
-            &mut vs,
-            &ubar,
-            &across_u,
-            &v_space,
-            &fields,
-            &v_ctrl,
-            plain_v.as_ref(),
-            |i, _| {
-                cross_ders_v
-                    .get(i)
-                    .and_then(|cd| cd.get(cond.end))
-                    .copied()
-                    .unwrap_or(Vec3::ZERO)
-            },
-            tol_v.get(cond.end).copied().unwrap_or(0.0),
-            false,
-        )?;
-        folds.extend(check);
+    for cond in ends_v.iter().flatten().filter(|c| c.strength > 1.0) {
+        folds.push(FoldCheck {
+            curve: track(vs, cond.curve)?.id,
+            strength: cond.strength,
+            along_u: false,
+            end: cond.end,
+            tol: tol_v.get(cond.end).copied().unwrap_or(0.0),
+        });
     }
     // The twist at each corner where conditioned curves of both directions meet
     // (`twist[eu][ev]`, #23840): the mean of the two fitted fields' derivatives there, exact from
@@ -2532,8 +2669,12 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
         net.push(col);
     }
     if !both {
-        check_folds(&u_space, &v_space, &net, &folds)?;
-        return surface(&u_space, &v_space, &net);
+        return Ok(Made {
+            su: u_space,
+            sv: v_space,
+            net,
+            checks: folds,
+        });
     }
 
     // Conditions both ways (#23840): `net` is the coarse Boolean sum C. Each field's residual
@@ -2637,76 +2778,12 @@ fn build(u: Vec<NetworkCurve>, v: Vec<NetworkCurve>, tol: Tolerances) -> Step<BS
             *p += *w;
         }
     }
-    check_folds(&fu, &fv, &net, &folds)?;
-    surface(&fu, &fv, &net)
-}
-
-/// The fold check of a conditioned end of the curves `ts` (at `own` across them), when its
-/// strength is above 1 and it has a neighbour ([`check_folds`]): `across` is the operator
-/// across `ts`, `fields` the indices in `ctrl` (over `space`) of its fitted first and second
-/// derivative fields, `plain` the operator along the curve through the crossings, and
-/// `crossing(j, order)` the field's value at crossing `j`.
-#[allow(clippy::too_many_arguments)]
-fn fold_check(
-    cond: &EndCondition,
-    ts: &mut [Track],
-    own: &[f64],
-    across: &Across,
-    space: &Space,
-    fields: &[usize],
-    ctrl: &[Vec<Vec3>],
-    plain: Option<&Across>,
-    crossing: impl Fn(usize, usize) -> Vec3,
-    tol: f64,
-    along_u: bool,
-) -> Step<Option<FoldCheck>> {
-    let Some((k, _)) = cond.neighbour else {
-        return Ok(None);
-    };
-    if cond.strength <= 1.0 {
-        return Ok(None);
-    }
-    let (a, b) = (param(own, cond.curve)?, param(own, k)?);
-    let mut beta = [None, None];
-    let mut residual = [None, None];
-    for (o, &f) in fields.iter().enumerate() {
-        let order = o + 1;
-        let datum = Datum::Der {
-            end: cond.end,
-            order,
-        };
-        if let Some(slot) = beta.get_mut(o) {
-            *slot = Some(across.fit(|d| Ok(if d == datum { 1.0 } else { 0.0 }))?);
-        }
-        let field = ctrl.get(f).ok_or_else(|| internal("a fitted field"))?;
-        let res: Vec<Vec3> = match plain {
-            Some(p) => {
-                let c = p.fit(|d| {
-                    Ok(match d {
-                        Datum::Curve(j) => crossing(j, order),
-                        _ => Vec3::ZERO,
-                    })
-                })?;
-                let carried = embed(p.space(), &c, space)?;
-                field.iter().zip(&carried).map(|(f, c)| *f - *c).collect()
-            }
-            None => field.clone(),
-        };
-        if let Some(slot) = residual.get_mut(o) {
-            *slot = Some((space.clone(), res));
-        }
-    }
-    Ok(Some(FoldCheck {
-        curve: track(ts, cond.curve)?.id,
-        strength: cond.strength,
-        along_u,
-        end: cond.end,
-        segment: [a.min(b), a.max(b)],
-        op: across.space().clone(),
-        beta,
-        residual,
-        tol,
-    }))
+    Ok(Made {
+        su: fu,
+        sv: fv,
+        net,
+        checks: folds,
+    })
 }
 
 /// `P_u`: across v, column by column of the `count` u-direction control points. A field's data
@@ -3457,360 +3534,545 @@ fn end_frame(us: &mut [Track], up: &[Placement], i: usize, x: f64) -> Step<Frame
     })
 }
 
-/// A conditioned end whose tangent strength is above 1, checked on the built surface for a
-/// fold ([`check_folds`]).
+/// A conditioned end whose tangent strength is above 1, for the fold check on the built
+/// surface ([`check_folds`]).
 struct FoldCheck {
     curve: CurveId,
     strength: f64,
-    /// The conditioned curve runs along u and the sections across it along v; else the other
-    /// way round.
+    /// The conditioned curve runs along u (the surface's first parameter); else along v.
     along_u: bool,
+    /// The end of its family it is: on the parameter line 0 across (end 0) or 1 (end 1).
     end: usize,
-    /// The end segment across, increasing: the conditioned curve is at its first parameter at
-    /// end 0, at its last at end 1, and its neighbour at the other.
-    segment: [f64; 2],
-    /// The across operator's space and its basis for the field's first and second derivative.
-    op: Space,
-    beta: [Option<Vec<f64>>; 2],
-    /// The parts of the first and second derivative fields the strength scales, along the
-    /// conditioned curve: each field less its values at the crossings carried along by the
-    /// plain operator (all of it with no crossing curves).
-    residual: [Option<(Space, Vec<Vec3>)>; 2],
     /// The field's fitting tolerance: a derivative across whose part square to the curve is
     /// within it of 0 is singular to the construction.
     tol: f64,
 }
 
-/// `Σ n_k ctrl[first + k]` for `n = (first, n_k)` as [`Space::basis`] returns it.
-fn weigh(ctrl: &[f64], n: &(usize, Vec<f64>)) -> f64 {
-    n.1.iter()
-        .enumerate()
-        .map(|(k, w)| w * ctrl.get(n.0 + k).copied().unwrap_or(0.0))
-        .sum()
+/// How many times [`check_folds`] quarters a patch's cell that it has not decided: the last
+/// cells are 1/64 of a patch each way. A fixed loop count, the levels 0 to 6 the kernel's
+/// certificates take (`docs/definitions-and-certificates.md`, invariant 12).
+const FOLD_LEVELS: usize = 6;
+
+/// The cells [`check_folds`] may enclose beyond one per patch of each surface it reads: room
+/// for the quarters near a fold (a curve across the patches, `2^6` last cells along it per
+/// patch it crosses) and for the bisection's cells.
+const FOLD_EXTRA_CELLS: usize = 1 << 16;
+
+/// The bisection steps of the largest strength that fits: `2^-24` of the strength's range.
+const FOLD_BISECTIONS: usize = 24;
+
+/// The operation path of the fold check's cancel polls.
+const OP_FOLDS: &str = "nurbs::network::check_folds";
+
+/// The fold check's work: the kernel's cancel token, polled once per cell, and the cells left.
+struct FoldWork<'k> {
+    k: &'k Kernel,
+    left: usize,
 }
 
-/// A tangent strength above 1 that folds the built surface (`net` over `su × sv`) is refused
-/// ([`NetworkSurfaceRefusal::StrengthFolds`]), naming the curve and an estimate of the largest
-/// strength that fits there. See the module documentation for the derivation.
-///
-/// The surface folds where its normal `N = S_s × S_t` vanishes (`s` along the checked curve,
-/// `t` across it). Its sign against the face's normal is no test: a section that overhangs the
-/// neighbouring curve turns it past 90° and the surface is regular. The check takes sections
-/// across the end segment at the knots and the quarter points of every span of the surface's
-/// along space, where the fits are checked ([`DIRECTION_SAMPLES`]); a fold that starts and
-/// ends between two of them is not seen. Across, it is exact: on each polynomial piece of the
-/// end segment (between the knots of the surface's and the operator's spaces, both at most
-/// cubic) `S_s` is at most cubic and `S_t` at most quadratic in `t`, so `q = |N|² − tol² |S_s|²`
-/// is a polynomial of degree at most [`Q_DEGREE`], and [`positive`] decides its sign. A section
-/// folds where `q ≤ 0`: there the part of `S_t` square to the curve, `|N| / |S_s|`, is within
-/// the field's fitting tolerance `tol` of 0, so the construction does not tell the surface from
-/// a singular one. `tol` is 1e-4 of the field's size, so the test does not depend on the
-/// network's size.
-///
-/// At the conditioned curve `S_t` is the field, which the strength lengthens but does not turn:
-/// a section singular there is singular at strength 1 too. That value is read from the built
-/// surface, and such a sample is not refused. Strength `λσ` is modelled by adding
-/// `(λ − 1) β₁ r₁ + (λ² − 1) β₂ r₂` to the surface, with `β` the operator's bases (functions of
-/// `t`) for the field's derivatives and `r` the field's residuals over its crossings (functions
-/// of `s`): exact for a loft of G1 curves, where the residual is the whole field. A sample
-/// refuses when the requested strength folds and the model at strength 1 (`λ = 1/σ`) does not:
-/// a fold strength 1 has too is not the strength's. With crossing curves the model does not
-/// move their placements with `λ`, so the largest strength is an estimate there.
-fn check_folds(su: &Space, sv: &Space, net: &[Vec<Vec3>], checks: &[FoldCheck]) -> Step<()> {
-    for ch in checks {
-        let mut largest = f64::INFINITY;
-        for x in fold_samples(if ch.along_u { su } else { sv }) {
-            if let Some(l) = fold_at(su, sv, net, ch, x)? {
-                largest = largest.min(l);
-            }
+impl FoldWork<'_> {
+    /// One cell's work: `Ok(false)` when the budget has run out; a cancel stops the
+    /// construction.
+    fn spend(&mut self) -> Step<bool> {
+        self.k.check_cancelled(OP_FOLDS)?;
+        if self.left == 0 {
+            return Ok(false);
         }
-        if largest.is_finite() {
-            return refuse(NetworkSurfaceRefusal::StrengthFolds {
-                curve: ch.curve,
-                strength: ch.strength,
-                largest,
+        self.left -= 1;
+        Ok(true)
+    }
+}
+
+/// One Bézier patch of a surface: the first derivatives of its polynomial by the patch's own
+/// unit parameters, with their arithmetic bounds, and its rectangle of surface parameters
+/// `[u0, u1, v0, v1]`.
+struct FoldPatch {
+    d: [Bounded3; 2],
+    rect: [f64; 4],
+}
+
+/// The Bézier patches of the surface of `net` over `su × sv` ([`decompose_to_bez`]), in its
+/// order: column by column along u, each from v's start. Each coefficient is within `e0` of
+/// the exact patch's: the extraction's knot insertions, at most `γ_{16 (p + q)}` of the net's
+/// largest coordinate (the count [`crate::query::distance_bound`] derives for The NURBS Book's
+/// A5.6), plus `extra` (an earlier embedding's). The derivatives' bounds are
+/// [`Bounded::deriv_u`]'s and [`Bounded::deriv_v`]'s.
+fn fold_patches(su: &Space, sv: &Space, net: &[Vec<Vec3>], extra: f64) -> Step<Vec<FoldPatch>> {
+    let (p, q) = (su.degree(), sv.degree());
+    let size = net.iter().flatten().fold(0.0f64, |m, c| {
+        m.max(c.x.abs()).max(c.y.abs()).max(c.z.abs())
+    });
+    let e0 = (gamma(16 * (p + q)) * size + extra) * (1.0 + gamma(2));
+    if !e0.is_finite() {
+        return Err(internal("a net that is not finite"));
+    }
+    let rows: Vec<Vec<CPoint>> = net
+        .iter()
+        .map(|col| col.iter().copied().map(CPoint::from_point).collect())
+        .collect();
+    let s = Surface::new(rows, p, q, su.knots().to_vec(), sv.knots().to_vec())?;
+    let mut out = Vec::new();
+    for column in decompose_to_bez(&s)? {
+        for patch in column {
+            let (pu, pv) = patch.degrees();
+            let (uk, vk) = (patch.u_knots(), patch.v_knots());
+            let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
+                (uk.first(), uk.last(), vk.first(), vk.last())
+            else {
+                return Err(internal("a patch without knots"));
+            };
+            let mut c: [Vec<f64>; 3] = Default::default();
+            for row in patch.rows() {
+                for cp in row {
+                    for (dst, x) in c.iter_mut().zip([cp.x, cp.y, cp.z]) {
+                        dst.push(x);
+                    }
+                }
+            }
+            let [x, y, z] = c;
+            let coordinate = |c: Vec<f64>| -> Result<Bounded> {
+                Ok(Bounded {
+                    f: Bernstein2::new(pu, pv, c)?,
+                    err: e0,
+                })
+            };
+            let at = [coordinate(x)?, coordinate(y)?, coordinate(z)?];
+            out.push(FoldPatch {
+                d: [deriv_u3_bounded(&at), deriv_v3_bounded(&at)],
+                rect: [u0, u1, v0, v1],
             });
         }
     }
-    Ok(())
+    Ok(out)
 }
 
-/// Where [`check_folds`] takes its sections along a curve: the knots of the surface's along
-/// space and the quarter points of each span ([`DIRECTION_SAMPLES`]).
-fn fold_samples(along: &Space) -> Vec<f64> {
-    let knots = along.knots();
-    let mut xs: Vec<f64> = knots
-        .windows(2)
-        .filter_map(|w| match w {
-            [a, b] if b > a => Some((*a, *b)),
-            _ => None,
-        })
-        .flat_map(|(a, b)| std::iter::once(a).chain(DIRECTION_SAMPLES.map(|q| a + (b - a) * q)))
-        .collect();
-    xs.extend(knots.last().copied());
-    xs
+/// How the computed `q` of a cell decides its sign ([`fold_q`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FoldSign {
+    /// Every coefficient is above its bound: `q > 0` on the cell.
+    Regular,
+    /// A corner coefficient (the value at that corner) is at or below minus its bound:
+    /// `q ≤ 0` there.
+    Folds,
+    /// Neither, or a coefficient or bound is not finite.
+    Open,
 }
 
-/// The degree of [`SectionPiece::q`]: `|S_s × S_t|²` with `S_s` cubic and `S_t` quadratic.
-const Q_DEGREE: usize = 10;
-
-/// One polynomial piece of a section across the end segment ([`fold_at`]), in `w ∈ [0, 1]`
-/// over the piece: the power coefficients of `S_s` (`along`, degree at most 3) and `S_t`
-/// (`across`, per unit of `t`, degree at most 2) for each term of the strength's model: the
-/// built surface, then the parts the strength's first and second derivative fields add per
-/// unit of `λ − 1` and of `λ² − 1`.
-struct SectionPiece {
-    along: [[Vec3; 4]; 3],
-    across: [[Vec3; 3]; 3],
+/// `q = |N|² − (tol h_t)² |S_s|²` on a cell, `N = d_u × d_v` (given as `n`) from the
+/// derivatives `d` by the patch's unit parameters, `S_s` the one along the conditioned curve
+/// (`d_u` when `along_u`), `h_t` the patch's width across; with its bound ([`Bounded`]). It is
+/// `h_s² h_t²` times [`check_folds`]'s `q` in the surface's parameters, so it has that sign.
+/// `(tol h_t)²` is the predicate's constant: its two roundings move the tolerance by an ulp, not
+/// the sign of the `q` it defines.
+fn fold_q(
+    n: &Bounded3,
+    d: &[Bounded3; 2],
+    along_u: bool,
+    tol: f64,
+    h: [f64; 2],
+    b: &Binomials,
+) -> Result<Bounded> {
+    let [du, dv] = d;
+    let along = if along_u { du } else { dv };
+    let x = tol * if along_u { h[1] } else { h[0] };
+    dot_bounded(n, n, b)?.add_scaled(&dot_bounded(along, along, b)?, -(x * x), b)
 }
 
-/// `Σ a_k rows_k` coefficient by coefficient.
-fn combine<const N: usize>(rows: &[[Vec3; N]; 3], a: [f64; 3]) -> [Vec3; N] {
-    let mut out = [Vec3::ZERO; N];
-    for (row, w) in rows.iter().zip(a) {
-        for (o, c) in out.iter_mut().zip(row) {
-            *o += *c * w;
+/// A cheaper test that `q > 0` on a cell, tried first ([`cell_sign`]): with `e` the unit normal
+/// at the cell's centre, every coefficient of `N·e` above its bound plus `tol h_t` times a bound
+/// of `|S_s|` on the cell. Then `|N| ≥ N·e > tol h_t |S_s|` everywhere on it (`|e|` is 1 to two
+/// roundings, which the last factor takes). `|S_s|` is at most its coefficients' largest length
+/// (they bound it: their convex hull holds it) plus their bounds, the length's own rounding in
+/// the same factor. A cell it does not show regular is decided on `q` itself.
+fn regular_along(
+    n: &Bounded3,
+    d: &[Bounded3; 2],
+    along_u: bool,
+    tol: f64,
+    h: [f64; 2],
+    b: &Binomials,
+) -> Result<bool> {
+    let [nx, ny, nz] = n;
+    let Some(e) = unit(Vec3::new(
+        nx.f.eval(0.5, 0.5),
+        ny.f.eval(0.5, 0.5),
+        nz.f.eval(0.5, 0.5),
+    )) else {
+        return Ok(false);
+    };
+    let ne = nx
+        .scale(e.x)
+        .add(&ny.scale(e.y), b)?
+        .add(&nz.scale(e.z), b)?;
+    let [du, dv] = d;
+    let [sx, sy, sz] = if along_u { du } else { dv };
+    let largest =
+        sx.f.coefficients()
+            .iter()
+            .zip(sy.f.coefficients())
+            .zip(sz.f.coefficients())
+            .map(|((x, y), z)| Vec3::new(*x, *y, *z).length())
+            .fold(0.0f64, f64::max);
+    let across = if along_u { h[1] } else { h[0] };
+    let floor = (ne.err + tol * across * (largest + sx.err + sy.err + sz.err)) * (1.0 + gamma(8));
+    Ok(ne.is_finite() && floor.is_finite() && ne.f.coefficients().iter().all(|c| above(*c, floor)))
+}
+
+/// [`FoldSign`] of a computed `q`: the coefficients decide the sign on the cell (they bound it,
+/// Farouki and Rajan), each moved by at most the bound from the exact polynomial's.
+fn fold_sign(q: &Bounded) -> FoldSign {
+    if !q.is_finite() {
+        return FoldSign::Open;
+    }
+    let (c, e) = (q.f.coefficients(), q.err);
+    if c.iter().all(|x| above(*x, e)) {
+        return FoldSign::Regular;
+    }
+    let (du, dv) = q.f.degrees();
+    let corners = [0, dv, du * (dv + 1), du * (dv + 1) + dv];
+    // `x + e`, rounded, is at or below 0 only if the exact sum is: rounding is monotone and
+    // keeps 0
+    if corners
+        .iter()
+        .any(|&i| c.get(i).is_some_and(|x| x + e <= 0.0))
+    {
+        return FoldSign::Folds;
+    }
+    FoldSign::Open
+}
+
+/// The sign of a cell for every orientation the checks need: regular when it is regular for
+/// all, folded when it folds for one.
+fn cell_sign(
+    d: &[Bounded3; 2],
+    orients: &[(bool, f64)],
+    h: [f64; 2],
+    b: &Binomials,
+) -> Result<FoldSign> {
+    let [du, dv] = d;
+    let n = cross_bounded(du, dv, b)?;
+    let mut out = FoldSign::Regular;
+    for &(along_u, tol) in orients {
+        if regular_along(&n, d, along_u, tol, h, b)? {
+            continue;
+        }
+        match fold_sign(&fold_q(&n, d, along_u, tol, h, b)?) {
+            FoldSign::Regular => {}
+            FoldSign::Folds => return Ok(FoldSign::Folds),
+            FoldSign::Open => out = FoldSign::Open,
+        }
+    }
+    Ok(out)
+}
+
+/// A cell of a patch: its rectangle of surface parameters, the patch's widths, its level of
+/// quartering, and the derivatives on it of the surface at the requested strengths and, where
+/// read, at strength 1 (both by the patch's unit parameters).
+struct FoldCell {
+    rect: [f64; 4],
+    h: [f64; 2],
+    level: usize,
+    d: [Bounded3; 2],
+    one: Option<[Bounded3; 2]>,
+}
+
+/// The quarter of the derivatives `d` ([`Bounded::quarter`]).
+fn quarter(d: &[Bounded3; 2], upper_u: bool, upper_v: bool) -> [Bounded3; 2] {
+    d.clone().map(|c| c.map(|x| x.quarter(upper_u, upper_v)))
+}
+
+impl FoldCell {
+    fn quarters(&self) -> Vec<FoldCell> {
+        let [u0, u1, v0, v1] = self.rect;
+        let (um, vm) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0);
+        [(false, false), (true, false), (false, true), (true, true)]
+            .into_iter()
+            .map(|(hu, hv)| FoldCell {
+                rect: [
+                    if hu { um } else { u0 },
+                    if hu { u1 } else { um },
+                    if hv { vm } else { v0 },
+                    if hv { v1 } else { vm },
+                ],
+                h: self.h,
+                level: self.level + 1,
+                d: quarter(&self.d, hu, hv),
+                one: self.one.as_ref().map(|o| quarter(o, hu, hv)),
+            })
+            .collect()
+    }
+}
+
+/// The first cells of `patches`, with the matching patches at strength 1 where given (the
+/// same grid).
+fn first_cells(patches: Vec<FoldPatch>, one: Option<Vec<FoldPatch>>) -> Step<Vec<FoldCell>> {
+    let mut ones = one.map(Vec::into_iter);
+    let mut out = Vec::new();
+    for p in patches {
+        let one = match ones.as_mut() {
+            Some(it) => Some(
+                it.next()
+                    .ok_or_else(|| internal("the patches at strength 1"))?
+                    .d,
+            ),
+            None => None,
+        };
+        let [u0, u1, v0, v1] = p.rect;
+        out.push(FoldCell {
+            rect: p.rect,
+            h: [u1 - u0, v1 - v0],
+            level: 0,
+            d: p.d,
+            one,
+        });
+    }
+    Ok(out)
+}
+
+/// The two sorted knot vectors merged, each value as many times as the more of the two has it:
+/// the least space that contains both.
+fn merged_knots(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    loop {
+        let next = match (a.get(i), b.get(j)) {
+            (Some(&x), Some(&y)) => x.min(y),
+            (Some(&x), None) => x,
+            (None, Some(&y)) => y,
+            (None, None) => break,
+        };
+        let count = |v: &[f64], k: usize| {
+            v.get(k..)
+                .map_or(0, |r| r.iter().take_while(|x| **x == next).count())
+        };
+        let (ca, cb) = (count(a, i), count(b, j));
+        if ca + cb == 0 {
+            break;
+        }
+        out.extend(std::iter::repeat_n(next, ca.max(cb)));
+        i += ca;
+        j += cb;
+    }
+    out
+}
+
+/// What the cells of [`check_folds`] showed.
+enum FoldOutcome {
+    /// Every cell is regular, or strength 1 is not shown regular there either.
+    Regular,
+    /// Cells where strength 1 is regular and the requested strengths are not shown to be,
+    /// each with whether it folds there.
+    Strength { cells: Vec<(FoldCell, bool)> },
+    /// The work ran out first.
+    Spent,
+}
+
+/// The checks' orientations, each with the least tolerance of its checks (the predicate that
+/// refuses least).
+fn orientations(checks: &[FoldCheck]) -> Vec<(bool, f64)> {
+    let mut out: Vec<(bool, f64)> = Vec::new();
+    for c in checks {
+        match out.iter_mut().find(|o| o.0 == c.along_u) {
+            Some(o) => o.1 = o.1.min(c.tol),
+            None => out.push((c.along_u, c.tol)),
         }
     }
     out
 }
 
-impl SectionPiece {
-    /// `q = |S_s × S_t|² − tol² |S_s|²` at strength `λσ`, as power coefficients in `w`.
-    fn q(&self, lambda: f64, tol: f64) -> [f64; Q_DEGREE + 1] {
-        let a = [1.0, lambda - 1.0, lambda * lambda - 1.0];
-        let (s, t) = (combine(&self.along, a), combine(&self.across, a));
-        let mut n = [Vec3::ZERO; 6];
-        for (i, si) in s.iter().enumerate() {
-            for (j, tj) in t.iter().enumerate() {
-                if let Some(slot) = n.get_mut(i + j) {
-                    *slot += si.cross(*tj);
-                }
+/// A tangent strength above 1 that folds the built surface is refused (see the module
+/// documentation for the derivation): [`NetworkSurfaceRefusal::StrengthFolds`] where the
+/// surface is shown to fold at the requested strengths and to be regular at strength 1, with
+/// the largest strength shown to fit; [`NetworkSurfaceRefusal::StrengthNotProved`] where
+/// neither is shown, or the work ran out. `at_one` builds the surface with every strength at
+/// 1, only when the requested surface is not shown regular everywhere. `extra` is the cells
+/// the check may enclose beyond one per patch of each surface ([`FOLD_EXTRA_CELLS`]).
+fn check_folds(
+    k: &Kernel,
+    made: &Made,
+    at_one: &mut dyn FnMut() -> Step<Made>,
+    extra: usize,
+) -> Step<()> {
+    let Some(first) = made.checks.first() else {
+        return Ok(());
+    };
+    let orients = orientations(&made.checks);
+    let b = Binomials::new();
+    let mut work = FoldWork { k, left: extra };
+    let not_proved = |c: &FoldCheck, largest: f64| {
+        refuse(NetworkSurfaceRefusal::StrengthNotProved {
+            curve: c.curve,
+            strength: c.strength,
+            largest,
+        })
+    };
+    // At the requested strengths alone: a surface shown regular on every cell builds.
+    let patches = fold_patches(&made.su, &made.sv, &made.net, 0.0)?;
+    work.left = work.left.saturating_add(patches.len());
+    let mut stack = first_cells(patches, None)?;
+    let mut shown = true;
+    while let Some(cell) = stack.pop() {
+        if !work.spend()? {
+            return not_proved(first, 1.0);
+        }
+        match cell_sign(&cell.d, &orients, cell.h, &b)? {
+            FoldSign::Regular => {}
+            _ if cell.level < FOLD_LEVELS => stack.extend(cell.quarters()),
+            _ => {
+                shown = false;
+                break;
             }
-        }
-        let mut q = [0.0; Q_DEGREE + 1];
-        for (i, ni) in n.iter().enumerate() {
-            for (j, nj) in n.iter().enumerate() {
-                if let Some(slot) = q.get_mut(i + j) {
-                    *slot += ni.dot(*nj);
-                }
-            }
-        }
-        let tol2 = tol * tol;
-        for (i, si) in s.iter().enumerate() {
-            for (j, sj) in s.iter().enumerate() {
-                if let Some(slot) = q.get_mut(i + j) {
-                    *slot -= tol2 * si.dot(*sj);
-                }
-            }
-        }
-        q
-    }
-}
-
-/// The binomial coefficient `C(m, k)`, exact in `f64` for the small values used here.
-fn binomial(m: usize, k: usize) -> f64 {
-    (0..k).fold(1.0, |c, j| c * (m as f64 - j as f64) / (j as f64 + 1.0))
-}
-
-/// The two halves of the Bernstein polynomial `b` on `[0, 1]`, each on `[0, 1]` again (de
-/// Casteljau at ½).
-fn halves(b: &[f64; Q_DEGREE + 1]) -> ([f64; Q_DEGREE + 1], [f64; Q_DEGREE + 1]) {
-    let mut work = *b;
-    let (mut left, mut right) = (*b, *b);
-    for r in 1..=Q_DEGREE {
-        for i in 0..=Q_DEGREE - r {
-            let next = work.get(i + 1).copied().unwrap_or(0.0);
-            if let Some(w) = work.get_mut(i) {
-                *w = (*w + next) / 2.0;
-            }
-        }
-        if let Some(l) = left.get_mut(r) {
-            *l = work.first().copied().unwrap_or(0.0);
-        }
-        if let Some(rt) = right.get_mut(Q_DEGREE - r) {
-            *rt = work.get(Q_DEGREE - r).copied().unwrap_or(0.0);
         }
     }
-    (left, right)
-}
-
-/// Whether the polynomial with power coefficients `a` in `w` is above 0 on all of `[0, 1]`,
-/// decided from its Bernstein coefficients `b`, no sampling. All of them above 0: it is above 0
-/// (it lies in their convex hull). Its distance from its control polygon is at most
-/// `E = ⌊n/2⌋ ⌈n/2⌉ / (2n) · max |Δ²b|` (D. Nairn, J. Peters and D. Lutterkort, "Sharp,
-/// quantitative bounds on the distance between a polynomial piece and its Bézier control
-/// polygon", 1999), so a coefficient at or below `−E` puts the polynomial at or below 0 at that
-/// node, and so does an end coefficient at or below 0 (the value there). Otherwise the interval
-/// is halved, which divides `E` by 4, until `E` is below the coefficients' rounding (`n` ulps of
-/// the largest): the least value is then within rounding of 0 and counts as 0, as a value at the
-/// tolerance does.
-fn positive(a: &[f64; Q_DEGREE + 1]) -> Step<bool> {
-    let n = Q_DEGREE as f64;
-    let mut b = [0.0; Q_DEGREE + 1];
-    for (i, bi) in b.iter_mut().enumerate() {
-        *bi = a
-            .iter()
-            .take(i + 1)
-            .enumerate()
-            .map(|(k, ak)| binomial(i, k) / binomial(Q_DEGREE, k) * ak)
-            .sum();
+    if shown {
+        return Ok(());
     }
-    let spread = (n / 2.0).floor() * (n / 2.0).ceil() / (2.0 * n);
-    let mut stack = vec![b];
-    while let Some(b) = stack.pop() {
-        if b.iter().any(|x| !x.is_finite()) {
-            return Err(internal("a section's normal is not finite"));
+    // Against strength 1, both surfaces in one space so that their patches are the same.
+    let one = match at_one() {
+        Ok(m) => m,
+        Err(Stop::Refused(_)) => return not_proved(first, 1.0),
+        Err(e) => return Err(e),
+    };
+    let (Ok(cu), Ok(cv)) = (
+        Space::new(
+            made.su.degree(),
+            merged_knots(made.su.knots(), one.su.knots()),
+        ),
+        Space::new(
+            made.sv.degree(),
+            merged_knots(made.sv.knots(), one.sv.knots()),
+        ),
+    ) else {
+        return not_proved(first, 1.0);
+    };
+    // Boehm insertion: each insertion moves a coefficient by at most `8 u M` (`M` the net's
+    // largest coordinate, which convex combinations keep) and carries its error in a convex
+    // combination: at most `γ_{9 n}` of `M` after `n` insertions each way.
+    let common = |m: &Made| -> Step<Vec<FoldPatch>> {
+        let size = m.net.iter().flatten().fold(0.0f64, |a, c| {
+            a.max(c.x.abs()).max(c.y.abs()).max(c.z.abs())
+        });
+        let inserted = cu.knots().len().saturating_sub(m.su.knots().len())
+            + cv.knots().len().saturating_sub(m.sv.knots().len());
+        let net = embed_net(&m.net, &m.su, &m.sv, &cu, &cv)?;
+        fold_patches(&cu, &cv, &net, gamma(9 * inserted) * size)
+    };
+    let (Ok(at_sigma), Ok(at_one)) = (common(made), common(&one)) else {
+        return not_proved(first, 1.0);
+    };
+    work.left = work.left.saturating_add(at_sigma.len());
+    let mut stack = first_cells(at_sigma, Some(at_one))?;
+    let mut cells: Vec<(FoldCell, bool)> = Vec::new();
+    let outcome = loop {
+        let Some(cell) = stack.pop() else {
+            break if cells.is_empty() {
+                FoldOutcome::Regular
+            } else {
+                FoldOutcome::Strength {
+                    cells: std::mem::take(&mut cells),
+                }
+            };
+        };
+        if !work.spend()? {
+            break FoldOutcome::Spent;
         }
-        let (first, last) = (
-            b.first().copied().unwrap_or(0.0),
-            b.last().copied().unwrap_or(0.0),
-        );
-        if first <= 0.0 || last <= 0.0 {
-            return Ok(false);
-        }
-        if b.iter().all(|x| *x > 0.0) {
+        let sigma = cell_sign(&cell.d, &orients, cell.h, &b)?;
+        if sigma == FoldSign::Regular {
             continue;
         }
-        let second = (0..Q_DEGREE - 1)
-            .map(|i| {
-                let at = |k: usize| b.get(k).copied().unwrap_or(0.0);
-                (at(i) - 2.0 * at(i + 1) + at(i + 2)).abs()
-            })
-            .fold(0.0, f64::max);
-        let e = spread * second;
-        if b.iter().any(|x| x + e <= 0.0) {
-            return Ok(false);
-        }
-        let big = b.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        if e <= n * f64::EPSILON * big {
-            return Ok(false);
-        }
-        let (l, r) = halves(&b);
-        stack.push(l);
-        stack.push(r);
-    }
-    Ok(true)
-}
-
-/// [`check_folds`] at `x` along the curve: an estimate of the largest strength that fits there,
-/// when the requested one folds the section and strength 1 does not.
-fn fold_at(su: &Space, sv: &Space, net: &[Vec<Vec3>], ch: &FoldCheck, x: f64) -> Step<Option<f64>> {
-    let across = if ch.along_u { sv } else { su };
-    if across.degree() > 3 || ch.op.degree() > 3 {
-        return Err(internal("a section above cubic"));
-    }
-    let along_space = if ch.along_u { su } else { sv };
-    let (along0, along1) = (along_space.basis(x, 0)?, along_space.basis(x, 1)?);
-    let at = |a: &(usize, Vec<f64>), c: &(usize, Vec<f64>)| {
-        if ch.along_u {
-            contract(net, a, c)
-        } else {
-            contract(net, c, a)
-        }
-    };
-    // Per field: its residual and the residual's derivative along the curve.
-    let mut r = [[Vec3::ZERO; 2]; 2];
-    for (slot, res) in r.iter_mut().zip(&ch.residual) {
-        if let Some((space, ctrl)) = res {
-            *slot = [space.eval(ctrl, x, 0)?, space.eval(ctrl, x, 1)?];
-        }
-    }
-    let [lo, hi] = ch.segment;
-    let mut breaks = vec![lo, hi];
-    breaks.extend(
-        across
-            .knots()
-            .iter()
-            .chain(ch.op.knots())
-            .copied()
-            .filter(|k| *k > lo && *k < hi),
-    );
-    let breaks = sorted_breaks(breaks);
-    let mut pieces: Vec<SectionPiece> = Vec::new();
-    for w in breaks.windows(2) {
-        let [l, rr] = [
-            w.first().copied().unwrap_or(lo),
-            w.last().copied().unwrap_or(hi),
-        ];
-        let h = rr - l;
-        let mut piece = SectionPiece {
-            along: [[Vec3::ZERO; 4]; 3],
-            across: [[Vec3::ZERO; 3]; 3],
+        let one = match &cell.one {
+            Some(o) => cell_sign(o, &orients, cell.h, &b)?,
+            None => FoldSign::Open,
         };
-        // The k-th derivatives across at the piece's start, from inside it, times `h^k / k!`
-        // (`pw`): the power coefficients in `w` of `S_s` (k) and of `S_t` (k − 1, `prev`).
-        let (mut pw, mut prev) = (1.0, 0.0);
-        for k in 0..=3usize {
-            if k > 0 {
-                prev = pw;
-                pw *= h / k as f64;
+        if one == FoldSign::Regular && (sigma == FoldSign::Folds || cell.level == FOLD_LEVELS) {
+            cells.push((cell, sigma == FoldSign::Folds));
+        } else if cell.level < FOLD_LEVELS {
+            stack.extend(cell.quarters());
+        }
+        // else strength 1 is not shown regular on this last cell either: not the strength's
+    };
+    let cells = match outcome {
+        FoldOutcome::Regular => return Ok(()),
+        FoldOutcome::Spent => return not_proved(first, 1.0),
+        FoldOutcome::Strength { cells } => cells,
+    };
+    let folds = cells.iter().any(|c| c.1);
+    // The largest strength that fits: the surface at `1 + τ (σ − 1)` for every strength `σ` is
+    // estimated as strength 1's plus `τ` times the change to the requested one, exact at both
+    // ends (and for a loft of G1 curves, which is linear in the strengths). On the cells found
+    // it is regular at τ = 0; bisection gives the largest τ shown regular on all of them.
+    let (mut good, mut bad) = (0.0, 1.0);
+    'bisect: for _ in 0..FOLD_BISECTIONS {
+        let mid = (good + bad) / 2.0;
+        let mut fits = true;
+        'cells: for (cell, _) in &cells {
+            let Some(one) = &cell.one else {
+                fits = false;
+                break;
+            };
+            let blend = |o: &Bounded, s: &Bounded| -> Result<Bounded> {
+                o.add_scaled(&s.sub(o, &b)?, mid, &b)
+            };
+            let mut d = [one[0].clone(), one[1].clone()];
+            for (slot, (o, s)) in d.iter_mut().zip(one.iter().zip(&cell.d)) {
+                let [ox, oy, oz] = o;
+                let [sx, sy, sz] = s;
+                *slot = [blend(ox, sx)?, blend(oy, sy)?, blend(oz, sz)?];
             }
-            let (b, ob) = (across.basis(l, k)?, ch.op.basis(l, k)?);
-            let mut beta = [0.0; 2];
-            for (slot, bt) in beta.iter_mut().zip(&ch.beta) {
-                if let Some(bt) = bt {
-                    *slot = weigh(bt, &ob);
+            let mut stack = vec![FoldCell {
+                rect: cell.rect,
+                h: cell.h,
+                level: cell.level,
+                d,
+                one: None,
+            }];
+            while let Some(c) = stack.pop() {
+                if !work.spend()? {
+                    break 'bisect;
                 }
-            }
-            let [b1, b2] = beta;
-            let [[r1, dr1], [r2, dr2]] = r;
-            for (row, v) in piece
-                .along
-                .iter_mut()
-                .zip([at(&along1, &b), dr1 * b1, dr2 * b2])
-            {
-                if let Some(c) = row.get_mut(k) {
-                    *c = v * pw;
-                }
-            }
-            if k > 0 {
-                for (row, v) in piece
-                    .across
-                    .iter_mut()
-                    .zip([at(&along0, &b), r1 * b1, r2 * b2])
-                {
-                    if let Some(c) = row.get_mut(k - 1) {
-                        *c = v * prev;
+                match cell_sign(&c.d, &orients, c.h, &b)? {
+                    FoldSign::Regular => {}
+                    _ if c.level < FOLD_LEVELS => stack.extend(c.quarters()),
+                    _ => {
+                        fits = false;
+                        break 'cells;
                     }
                 }
             }
         }
-        pieces.push(piece);
-    }
-    // At the conditioned curve, from the built surface: singular there is singular at strength
-    // 1 too, not the strength's.
-    let at_curve = if ch.end == 0 {
-        pieces
-            .first()
-            .and_then(|p| p.q(1.0, ch.tol).first().copied())
-    } else {
-        pieces.last().map(|p| p.q(1.0, ch.tol).iter().sum())
-    };
-    if !at_curve.is_some_and(|q| gt(q, 0.0)) {
-        return Ok(None);
-    }
-    let fits = |lambda: f64| -> Step<bool> {
-        for p in &pieces {
-            if !positive(&p.q(lambda, ch.tol))? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    if fits(1.0)? || !fits(1.0 / ch.strength)? {
-        return Ok(None);
-    }
-    let (mut good, mut bad) = (1.0 / ch.strength, 1.0);
-    for _ in 0..60 {
-        let mid = (good + bad) / 2.0;
-        if fits(mid)? {
+        if fits {
             good = mid;
         } else {
             bad = mid;
         }
     }
-    Ok(Some(ch.strength * bad))
+    // Named: the check nearest the cells that fold (all found, if none folds), across its
+    // curve; the first of those as near.
+    let gap = |c: &FoldCheck| {
+        cells
+            .iter()
+            .filter(|(_, f)| *f == folds)
+            .map(|(cell, _)| {
+                let [u0, u1, v0, v1] = cell.rect;
+                let (lo, hi) = if c.along_u { (v0, v1) } else { (u0, u1) };
+                let line = c.end as f64;
+                (lo - line).abs().min((hi - line).abs())
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let named = made
+        .checks
+        .iter()
+        .fold(first, |n, c| if gap(c) < gap(n) { c } else { n });
+    let largest = 1.0 + good * (named.strength - 1.0);
+    if folds {
+        refuse(NetworkSurfaceRefusal::StrengthFolds {
+            curve: named.curve,
+            strength: named.strength,
+            largest,
+        })
+    } else {
+        not_proved(named, largest)
+    }
 }
 
 /// `true` when `xs` increase strictly, `false` when they decrease strictly, `None` otherwise.
@@ -3974,6 +4236,7 @@ fn surface(su: &Space, sv: &Space, net: &[Vec<Vec3>]) -> Step<BSplineSurface> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::CancelToken;
     use crate::nurbs::knots::Side;
 
     /// A curve given by a function of its parameter.
@@ -4023,12 +4286,16 @@ mod tests {
     };
 
     fn built(u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>) -> Surface {
-        let s = network_surface(u, vs, TOL).unwrap().unwrap();
+        let s = network_surface(&Kernel::default(), u, vs, TOL)
+            .unwrap()
+            .unwrap();
         s.nurb.as_ref().unwrap().clone()
     }
 
     fn refused(u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>) -> NetworkSurfaceRefusal {
-        network_surface(u, vs, TOL).unwrap().unwrap_err()
+        network_surface(&Kernel::default(), u, vs, TOL)
+            .unwrap()
+            .unwrap_err()
     }
 
     fn eval(s: &Surface, u: f64, w: f64) -> Vec3 {
@@ -4223,7 +4490,12 @@ mod tests {
             NetworkSurfaceRefusal::PointMisplaced
         );
         assert!(!matches!(
-            network_surface(vec![apex(c)], vec![line(a, c), line(c, b)], TOL),
+            network_surface(
+                &Kernel::default(),
+                vec![apex(c)],
+                vec![line(a, c), line(c, b)],
+                TOL
+            ),
             Ok(Ok(_))
         ));
         assert_eq!(
@@ -5256,7 +5528,7 @@ mod tests {
         // at the scale of the distance to the corner, which the graded mesh resolves.
         for r in [0.5, 1.0, 2.0] {
             let (us, vs) = sharp_curves(30.0, r, [false, false]);
-            let got = network_surface(us, vs, TOL).unwrap();
+            let got = network_surface(&Kernel::default(), us, vs, TOL).unwrap();
             assert!(
                 matches!(
                     got,
@@ -6012,10 +6284,18 @@ mod tests {
             "{miss:?}"
         );
         assert!(!matches!(
-            network_surface(vec![l([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])], vec![], TOL),
+            network_surface(
+                &Kernel::default(),
+                vec![l([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
+                vec![],
+                TOL
+            ),
             Ok(Ok(_))
         ));
-        assert!(!matches!(network_surface(vec![], vec![], TOL), Ok(Ok(_))));
+        assert!(!matches!(
+            network_surface(&Kernel::default(), vec![], vec![], TOL),
+            Ok(Ok(_))
+        ));
         let circle = curve(|t: f64| {
             let p = v(det::cos(6.3 * t), det::sin(6.3 * t), 0.0);
             if t >= 1.0 {
@@ -6036,6 +6316,7 @@ mod tests {
             NetworkSurfaceRefusal::NoLength { curve: u_id(0) }
         );
         let nan = network_surface(
+            &Kernel::default(),
             vec![
                 l([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
                 l([0.0, 0.0, 1.0], [1.0, 0.0, 1.0]),
@@ -6080,6 +6361,7 @@ mod tests {
         );
         assert_eq!(both, NetworkSurfaceRefusal::CurvatureBothWays);
         let bad_tol = network_surface(
+            &Kernel::default(),
             vec![
                 l([0.0; 3], [1.0, 0.0, 0.0]),
                 l([0.0, 1.0, 0.0], [1.0, 1.0, 0.0]),
@@ -6118,6 +6400,7 @@ mod tests {
                     sigma,
                 );
                 let r = network_surface(
+                    &Kernel::default(),
                     vec![edge, line(v(0.0, 10.0, h), v(10.0, 10.0, h))],
                     vec![
                         line(v(0.0, 0.0, 0.0), v(0.0, 10.0, h)),
@@ -6336,8 +6619,11 @@ mod tests {
     /// every section is the crossing lines' placement, the Hermite map of end slopes 3 and 1:
     /// slope `10 (3 − 8v + 6v²)`, least `10/3` at `v = 2/3`. It builds. Two conditioned edges
     /// at 3 put both ends of each crossing line's map at 3: it stands still at the middle
-    /// ([`Monotone::with_end_factors`]), refused naming the first edge, every strength below 3
-    /// fitting.
+    /// ([`Monotone::with_end_factors`]), so `S_v = 0` there: refused naming the first edge.
+    /// Strength 1's lines run at 10 per unit, so between the two surfaces ([`check_folds`])
+    /// `S_v` at the middle is `10 (1 − τ)` and comes within the field's tolerance (1e-4 of
+    /// `σ |D| = 30`, 3e-3) at `τ = 1 − 3e-4`: the largest strength that fits, `1 + 2τ`, is
+    /// 6e-4 below 3, within 3e-3.
     #[test]
     fn crossing_curves_carry_the_section_past_the_operator() {
         let sides = || {
@@ -6360,7 +6646,109 @@ mod tests {
             vec![plane_edge(0.0, 10.0, 3.0), plane_edge(10.0, 0.0, 3.0)],
             sides(),
         );
-        assert_eq!(folds(r, u_id(0)), (3.0, MAX_STRENGTH));
+        let (strength, largest) = folds(r, u_id(0));
+        eprintln!("coons at 3 and 3: refused, the largest that fits {largest}");
+        assert!(
+            strength == 3.0 && largest < MAX_STRENGTH && largest > MAX_STRENGTH - 3e-3,
+            "{largest}"
+        );
+    }
+
+    /// Crossing curves whose ends were moved onto their crossings (#24168 review): the two G1
+    /// edges of [`crossing_curves_carry_the_section_past_the_operator`] at 3 and 3, but the
+    /// crossing lines run from y = 0.008 to 9.992, inside a crossing tolerance of 0.01. Each
+    /// crossing is the gap's mid-point, so each line is moved by −0.004 along y at its first
+    /// crossing and +0.004 at its last, the move spread linearly: 0.008 per unit of the network
+    /// parameter. The placement stands still at the middle as before, so there the lines'
+    /// derivative is that move alone, `S_v = 0.008 ŷ` (lines, a cubic placement and a linear
+    /// move are exact in the fit), square to `S_u = 10 x̂`. That is above the field's tolerance
+    /// (1e-4 of `σ |D| = 30`, 3e-3): the surface is regular and builds, `|S_u × S_v| / |S_u|`
+    /// least at that midline, 0.008. With exact crossings it stands still and is refused.
+    #[test]
+    fn crossing_curves_moved_onto_their_crossings_keep_moving_at_three() {
+        let tol = Tolerances {
+            cross: 0.01,
+            fit: 1e-5,
+        };
+        let us = vec![plane_edge(0.0, 10.0, 3.0), plane_edge(10.0, 0.0, 3.0)];
+        let vs = vec![
+            line(v(0.0, 0.008, 0.0), v(0.0, 9.992, 0.0)),
+            line(v(10.0, 0.008, 0.0), v(10.0, 9.992, 0.0)),
+        ];
+        let s = network_surface(&Kernel::default(), us, vs, tol)
+            .unwrap()
+            .unwrap();
+        let s = s.nurb.as_ref().unwrap().clone();
+        let (least, steady) = least_normal(&s);
+        eprintln!("moved crossings at 3 and 3: |S_u × S_v| / |S_u| at least {least}");
+        assert!((least - 0.008).abs() < 1e-6 && steady, "{least}");
+    }
+
+    /// A fold past the first neighbour (#24168 review): three lines in the plane z = 0 at y = 0,
+    /// 2.5 and 10, the G1 edge at y = 0. Their parameters are 0, ¼ and 1 (chord lengths), and
+    /// the operator is the cubic through the three with slope `10 σ` at the edge (the step to
+    /// the neighbour, 2.5 over ¼, times σ): `y(v) = 10 v + 40 (σ − 1) v (v − ¼)(v − 1)`, with
+    /// slope `10 + 40 (σ − 1)(3v² − 5v/2 + ¼)`, least at `v = 5/12`: `10 − 65 (σ − 1) / 6`.
+    /// That is 0 at `σ = 25/13` (1.9231), past the end segment `[0, ¼]`, where at 2 the slope
+    /// is at least 2.5 (at `v = ¼`). At 2 it is −5/6 at `v = 5/12`: the surface folds back,
+    /// refused, the largest strength that fits 25/13 less the field's tolerance (1e-4 of
+    /// `σ |D| = 20`, 2e-3, in the slope: 1.8e-4 in σ), so within 1e-3 below 25/13. At 1.9 the
+    /// least slope is 0.25, at `v = 5/12`; the grid's nearest across is 1/1600 off it, where
+    /// the slope (third derivative 216) is at most 5e-5 higher.
+    #[test]
+    fn a_fold_past_the_first_neighbour_is_refused() {
+        let loft = |sigma: f64| {
+            vec![
+                plane_edge(0.0, 10.0, sigma),
+                line(v(0.0, 2.5, 0.0), v(10.0, 2.5, 0.0)),
+                line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0)),
+            ]
+        };
+        let (strength, largest) = folds(refused(loft(2.0), vec![]), u_id(0));
+        let fold = 25.0 / 13.0;
+        eprintln!("three uneven lines at 2: refused, the largest that fits {largest}");
+        assert!(
+            strength == 2.0 && largest < fold && largest > fold - 1e-3,
+            "{largest}"
+        );
+        let least = least_along_step(&built(loft(1.9), vec![]));
+        eprintln!("three uneven lines at 1.9: S_v·D̂ at least {least}");
+        assert!(least > 0.25 && least < 0.25 + 1e-4, "{least}");
+    }
+
+    /// The fold check's work is bounded and cancellable (#24168 review). A cancelled kernel stops
+    /// the check of a strength above 1 at its first cell, as a cancel, not a refusal; strength 1
+    /// takes no check and builds. With no cells beyond one per patch, the fold of
+    /// [`a_strength_that_would_fold_a_loft_is_refused`] at 3 cannot be quartered down to: it is
+    /// refused as not proved, naming nothing it did not show (largest 1), not built and not
+    /// called a fold.
+    #[test]
+    fn the_fold_check_is_bounded_and_cancellable() {
+        let loft = |sigma: f64| {
+            vec![
+                plane_edge(0.0, 10.0, sigma),
+                line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0)),
+            ]
+        };
+        let mut k = Kernel::default();
+        let token = CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let r = network_surface(&k, loft(3.0), vec![], TOL);
+        assert!(r.as_ref().is_err_and(SolidError::is_cancelled), "{r:?}");
+        assert!(matches!(
+            network_surface(&k, loft(1.0), vec![], TOL),
+            Ok(Ok(_))
+        ));
+        let r = surface_within(&Kernel::default(), loft(3.0), vec![], TOL, 0).unwrap();
+        assert!(
+            matches!(
+                r,
+                Err(NetworkSurfaceRefusal::StrengthNotProved { curve, strength, largest })
+                    if curve == u_id(0) && strength == 3.0 && largest == 1.0
+            ),
+            "{r:?}"
+        );
     }
 
     /// A strength on the far curve (#24168 review): the near line at `(y, z) = (0, 5)` and the

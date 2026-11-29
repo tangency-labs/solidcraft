@@ -265,7 +265,7 @@ pub fn boundary_surface(
             }
         }
         let [nu, nv] = nets;
-        match net::network_surface(nu, nv, net::Tolerances { cross, fit })? {
+        match net::network_surface(k, nu, nv, net::Tolerances { cross, fit })? {
             Ok(s) => {
                 Ok(record_surface(spline_record(&s)?).map_err(|e| Error::Record(e.0.to_owned())))
             }
