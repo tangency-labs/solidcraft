@@ -34,6 +34,7 @@
 //! | [`MAX_DEGREE`], [`MAX_DERIV`]      | `GW_MAX_DEGREE`, `GW_MAX_DERIV`             |
 //! | [`crv_hull_points`]                | none (not upstream)                         |
 //! | [`crv_point_by_insertion`]         | none (not upstream)                         |
+//! | [`drop_empty_basis`]               | none (not upstream)                         |
 //!
 //! Deviations:
 //! - [`crv_split`] and [`crv_trim`] insert knots with [`CPoint::affine2`]: a coordinate
@@ -47,6 +48,9 @@
 //!   create_iso_parametric_curve`).
 //! - [`crv_hull_points`] and its helpers are not upstream: the control points whose
 //!   convex hull holds the curve over an interval.
+//! - [`drop_empty_basis`] is not upstream: a curve without the control points whose basis
+//!   function has no support, as the B-rep record writes a curve (WR-23969: knots
+//!   [`fixup_knot_vector`] makes one can leave a knot more than `degree + 1` times).
 //! - Out-params become return values. Routines that fill caller-allocated curves
 //!   (`sm_CreateBezSegments`, `sm_CrvSplit`, `sm_CrvTrim` with `pExisting*`) allocate
 //!   their outputs with exactly the sizes upstream checks for, so the size-mismatch
@@ -106,6 +110,7 @@
 use crate::error::nurbs::BSplineFailure;
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::certified::{next_down, next_up};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{in_tol, scaled_zero, scaled_zero2};
@@ -334,10 +339,66 @@ pub fn copy_nurb_curve(from: &Curve) -> Curve {
 /// (the end knots stay put) (`sm_FixupKnotVector`; upstream default
 /// `tol2d = SM_EFF_ZERO_PARAM`).
 pub fn fixup_knot_vector(knots: &mut [f64], tol2d: f64) {
+    fixup_knot_vector_impl(knots, tol2d, false);
+}
+
+/// Drops the control points whose basis function has no support, and says whether it
+/// dropped any (not upstream). Knots [`fixup_knot_vector`] makes one can empty a span: a
+/// last span shorter than the scaled zero (a trim cut a hair past a knot) leaves
+/// `u_j = ... = u_(j+p+1)` for each control point `P_j` that bore only on it, and
+/// `N_(j,p)` is zero wherever `u_j = u_(j+p+1)` (local support, *The NURBS Book* P2.1).
+/// Each such `P_j` goes with `u_j`, one knot of the run: the windows of `p + 2` knots the
+/// other basis functions are built on are the same sequences as before, so the curve is
+/// the same at every parameter of its domain off the run's knot (and its one-sided value
+/// there), and no knot repeats more than `degree + 1` times. Its control polygon loses
+/// the dropped points (a hull of it can shrink). A curve of no domain
+/// (`u_p = u_(n+1)`), or with knots that do not fit its points, keeps them all; one with
+/// a domain keeps the `p + 1` points of a span at least, so [`Curve::new`] (which refuses
+/// only empty arrays) takes what is kept.
+pub fn drop_empty_basis(c: &mut Curve) -> bool {
+    let p = c.degree();
+    let (u, pw) = (c.knots(), c.cpts());
+    // `m = n + p + 1`, checked: a degree near `usize::MAX` fits no knots
+    if pw.len().checked_add(p).and_then(|k| k.checked_add(1)) != Some(u.len()) {
+        return false;
+    }
+    // below `pw.len()`, `j + p + 1` is below `u.len()`; every knot of the window equal
+    let empty = |j: usize| {
+        u.get(j..=j + p + 1)
+            .is_some_and(|w| w.iter().all(|t| Some(t) == w.first()))
+    };
+    let domain = matches!((u.get(p), u.get(pw.len())), (Some(a), Some(b)) if a < b);
+    if !(domain && (0..pw.len()).any(empty)) {
+        return false;
+    }
+    let kept: Vec<CPoint> = (0..pw.len())
+        .filter(|&j| !empty(j))
+        .filter_map(|j| pw.get(j).copied())
+        .collect();
+    let knots: Vec<f64> = (0..u.len())
+        .filter(|&j| j >= pw.len() || !empty(j))
+        .filter_map(|j| u.get(j).copied())
+        .collect();
+    match Curve::new(kept, p, knots) {
+        Ok(made) => {
+            *c = made;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The same fix-up, returning whether its actual writes preserved the copy.
+pub(crate) fn fixup_knot_vector_observed(knots: &mut [f64], tol2d: f64) -> bool {
+    fixup_knot_vector_impl(knots, tol2d, true)
+}
+
+fn fixup_knot_vector_impl(knots: &mut [f64], tol2d: f64, collect_source: bool) -> bool {
+    let mut unchanged = true;
     let tol2d = tol2d.abs();
     let n_kts = knots.len();
     let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
-        return;
+        return unchanged;
     };
     let scaled_zero = scaled_zero2(&u0, &u1);
 
@@ -357,6 +418,9 @@ pub fn fixup_knot_vector(knots: &mut [f64], tol2d: f64) {
             // Same (multiple) knot.
             mult += 1;
             if let Some(slot) = knots.get_mut(i + 1) {
+                if collect_source {
+                    unchanged &= slot.to_bits() == a.to_bits();
+                }
                 *slot = a;
             }
         } else {
@@ -403,10 +467,14 @@ pub fn fixup_knot_vector(knots: &mut [f64], tol2d: f64) {
     for (&k, &mult) in kts.iter().zip(&mults) {
         for _ in 0..mult {
             if let Some(slot) = slots.next() {
+                if collect_source {
+                    unchanged &= slot.to_bits() == k.to_bits();
+                }
                 *slot = k;
             }
         }
     }
+    unchanged
 }
 
 // ---- Bezier segments, split and trim ------------------------------------------------
@@ -1692,7 +1760,8 @@ fn span_maxima_result(r: Result<SpanMaxima>) -> Result<Option<SpanMaxima>> {
             e @ (SolidError::InvalidInput { .. }
             | SolidError::PortInvariant { .. }
             | SolidError::Unported { .. }
-            | SolidError::Cancelled { .. }),
+            | SolidError::Cancelled { .. }
+            | SolidError::OutOfFuel { .. }),
         ) => Err(e),
         Err(_) => Ok(None),
     }
@@ -2267,7 +2336,8 @@ pub(crate) fn crv_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(Vec3, 
 /// also covers the division by the weight.
 ///
 /// `None`, meaning no certified piece, when `cur` is not clamped, under the conditions of
-/// [`crv_hull_points`], or when a split fails.
+/// [`crv_hull_points`], when a knot-span subtraction is not finite, or when a split
+/// fails.
 ///
 /// Not upstream.
 #[must_use]
@@ -2277,7 +2347,12 @@ pub(crate) fn crv_piece_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(
     nonempty_spans(knots, p, n)?;
     let (lo, hi) = (ivl.min(), ivl.max());
     let (first, last) = (*knots.get(p)?, *knots.get(n.checked_add(1)?)?);
-    let inside = lo.is_finite() && hi.is_finite() && first <= lo && lo <= hi && hi <= last;
+    let inside = lo.is_finite()
+        && hi.is_finite()
+        && (last - first).is_finite()
+        && first <= lo
+        && lo <= hi
+        && hi <= last;
     if !inside || !is_clamped(knots, p) {
         return None;
     }
@@ -2299,30 +2374,54 @@ pub(crate) fn crv_piece_hull_points(cur: &Curve, ivl: &Extent1d) -> Option<Vec<(
         .collect()
 }
 
-/// Rounding allowance for boxes of pieces made by `levels` convex-combination steps
-/// from control points `cpts` (homogeneous, all weights positive): `16 * levels * eps *
-/// M * (wmax / wmin)`, with `M` the largest Euclidean coordinate magnitude.
+/// Rounding allowance for pieces made by `levels` convex-combination steps from
+/// homogeneous control points. Includes gradual underflow, with every bound rounded
+/// outward. A caller must exclude overflow in the split coefficient's knot arithmetic.
 ///
-/// Derivation: a step computes `(1-a) P + a Q` with `a` in `[0, 1]` itself rounded; its
-/// rounding error is at most about `5 eps` times the largest homogeneous component
-/// (`eps` for `a`, times `|Q - P|`, plus three roundings), and a later step cannot
-/// amplify an earlier error since the combination weights sum to one. So after
-/// `levels` steps each homogeneous component is off by at most `8 levels eps` times its
-/// bound, `wmax * M` for `w x` and `wmax` for `w`. Dividing by the piece's weight, at
-/// least `wmin` (a convex combination of weights), turns the `w x` error and `|x|` times
-/// the `w` error into at most `16 levels eps M wmax / wmin`; the division's own
-/// rounding is within that. `None` when a weight is not positive and finite.
+/// For each homogeneous component, a step's coefficient (two subtractions and a
+/// quotient), its complement and the two products and sum contribute at most
+/// `16u` times its largest input magnitude. With `N = 16 levels + 2`, their inherited
+/// error is bounded by `gamma(N) H + N eta (1 + gamma(N))`, where `H` is the largest
+/// component magnitude and `eta = 2^-1074` bounds each absolute underflow rounding.
+/// The extra two operations cover the initial Euclidean coordinate bound.
+///
+/// Let `dx` and `dw` bound the spatial and weight errors, `M` the largest exact
+/// Euclidean control coordinate, and `wmin` the smallest positive weight. The
+/// computed weight is at least `wmin - dw`, so the Euclidean error before the last
+/// division's rounding is at most `(dx + M dw) / (wmin - dw)`. Add that division's
+/// `gamma(1) (M + error) + eta`. `None` when the denominator cannot be proved
+/// positive, the operation count is too large, or any bound is not finite.
 #[must_use]
 pub(crate) fn piece_slack(cpts: impl IntoIterator<Item = CPoint>, levels: usize) -> Option<f64> {
-    let (mut scale, mut wmin, mut wmax) = (0.0_f64, f64::INFINITY, 0.0_f64);
+    let (mut scale, mut homogeneous, mut wmin, mut wmax) =
+        (0.0_f64, 0.0_f64, f64::INFINITY, 0.0_f64);
     for c in cpts {
         let p = hull_point(c)?;
         scale = scale.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+        homogeneous = homogeneous.max(c.x.abs()).max(c.y.abs()).max(c.z.abs());
         let w = if c.w == NOW { 1.0 } else { c.w };
         wmin = wmin.min(w);
         wmax = wmax.max(w);
     }
-    let slack = 16.0 * levels as f64 * f64::EPSILON * scale * (wmax / wmin);
+    let scale = next_up(scale);
+    let steps = levels.checked_mul(16)?.checked_add(2)?;
+    let relative = next_up(gamma(steps));
+    // This also bounds steps below 2^52: its conversion to f64, multiplication by
+    // u, and subtraction from one are exact; next_up encloses gamma's division.
+    if !(relative > 0.0 && relative < 1.0 && wmin.is_finite()) {
+        return None;
+    }
+    let eta = f64::from_bits(1);
+    let absolute = next_up(next_up(steps as f64 * eta) * next_up(1.0 + relative));
+    let dx = next_up(next_up(relative * homogeneous) + absolute);
+    let dw = next_up(next_up(relative * wmax) + absolute);
+    let denominator = next_down(wmin - dw);
+    if !denominator.is_finite() || denominator <= 0.0 {
+        return None;
+    }
+    let error = next_up(next_up(dx + next_up(scale * dw)) / denominator);
+    let division = next_up(next_up(next_up(gamma(1)) * next_up(scale + error)) + eta);
+    let slack = next_up(error + division);
     slack.is_finite().then_some(slack)
 }
 
@@ -2651,7 +2750,7 @@ pub(crate) fn crv_accel_bound(cur: &Curve, ivl: &Extent1d) -> Option<f64> {
 
 /// Not upstream: a bound on the error of each coordinate of the point the evaluation
 /// returns at any parameter ([`crv_eval`] inside the domain, an end control point at an
-/// end): [`piece_slack`]'s `16 levels eps M (w_max / w_min)` with `2p + 2` levels, `M`
+/// end): `16 levels eps M (w_max / w_min)` with `2p + 2` levels, `M`
 /// the largest coordinate of all control points (a missing `z` is `0`).
 ///
 /// Derivation: the basis recursion runs `p` levels; each value is `saved + N (r / d)`
@@ -2766,6 +2865,103 @@ mod tests {
         assert!(k[4] - k[3] > 1e-6);
         assert_eq!(k[0], 0.0);
         assert_eq!(k[6], 1.0);
+    }
+
+    /// A trim whose last span is shorter than the scaled zero of its end knots (a hole's
+    /// trim on a plane of NIST `nist_ftc_09_asme1_rd.stp` #5384, solidcore#3387): the
+    /// knot fix-up makes the span's end knots one with the knot 2 before it, which then
+    /// repeats five times at degree 2. The two control points that bore only on the span
+    /// go with two of those knots, so 2 repeats degree + 1 times, and the curve is the
+    /// fixed-up one, bit for bit, on every span the fixed-up one has.
+    #[test]
+    fn a_span_the_fixup_empties_loses_its_control_points() {
+        let e = 1.282_418_615_744_518_3e-12;
+        let d = 2.000_000_000_001_278_5;
+        let pw: Vec<CPoint> = [
+            [
+                71.959_728_485_207_44,
+                5.653_398_447_428_232,
+                0.999_999_999_999_248_8,
+            ],
+            [
+                49.891_024_484_297_68,
+                3.005_368_878_934_202,
+                0.707_106_781_186_923_2,
+            ],
+            [69.153_398_447_429_95, 5.653_398_447_435_025, 1.0],
+            [
+                47.906_649_484_272_99,
+                4.989_743_878_930_806,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ],
+            [69.153_398_447_429_95, 8.459_728_485_269_135, 1.0],
+            [
+                69.153_398_447_405_32,
+                8.459_728_485_267_236,
+                0.999_999_999_999_625_5,
+            ],
+            [
+                69.153_398_447_380_7,
+                8.459_728_485_265_337,
+                0.999_999_999_999_251,
+            ],
+        ]
+        .iter()
+        .map(|&[x, y, w]| CPoint::new(x, y, NOZ, w))
+        .collect();
+        let source = Curve::new(pw.clone(), 2, vec![e, e, e, 1.0, 1.0, 2.0, 2.0, d, d, d]).unwrap();
+        let mut knots_only = source.knots().to_vec();
+        fixup_knot_vector(&mut knots_only, EFF_ZERO);
+        assert_eq!(knots_only, [e, e, e, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 2.0]);
+        let fixed_up = Curve::new(pw.clone(), 2, knots_only).unwrap();
+        let mut c = fixed_up.clone();
+        assert!(drop_empty_basis(&mut c));
+        assert_eq!(c.knots(), [e, e, e, 1.0, 1.0, 2.0, 2.0, 2.0]);
+        assert_eq!(c.cpts(), &pw[..5]);
+        for t in [0.25, 0.5, 1.0, 1.5, 1.999] {
+            assert_eq!(
+                crv_eval(&c, t, Side::Left).unwrap(),
+                crv_eval(&fixed_up, t, Side::Left).unwrap(),
+                "t = {t}"
+            );
+        }
+        // nothing to drop: a curve whose knots repeat at most degree + 1 times stays
+        let mut kept = c.clone();
+        assert!(!drop_empty_basis(&mut kept));
+        assert_eq!(kept.knots(), c.knots());
+    }
+
+    /// Runs longer than degree + 1 at the start and inside: at degree 2, knot 0 four times
+    /// leaves `N_0` no support (`u_0 = u_3`) and knot 2 four times `N_5` (`u_5 = u_8`).
+    /// `P_0` and `P_5` go with one knot of each run; the curve is the same on both sides of
+    /// each run's knot.
+    #[test]
+    fn runs_at_the_start_and_inside_lose_their_dead_points() {
+        let pw: Vec<CPoint> = (0..9)
+            .map(|i| {
+                let x = f64::from(i);
+                CPoint::new(x, x * x - 3.0 * x, 1.0 - 0.1 * x, NOW)
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0];
+        let source = Curve::new(pw.clone(), 2, knots).unwrap();
+        let mut c = source.clone();
+        assert!(drop_empty_basis(&mut c));
+        assert_eq!(
+            c.knots(),
+            [0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0]
+        );
+        let want: Vec<CPoint> = [1, 2, 3, 4, 6, 7, 8].iter().map(|&i| pw[i]).collect();
+        assert_eq!(c.cpts(), &want[..]);
+        for t in [0.25, 0.5, 1.0, 1.5, 1.999, 2.0, 2.5, 2.999] {
+            for side in [Side::Left, Side::Right] {
+                assert_eq!(
+                    crv_eval(&c, t, side).unwrap(),
+                    crv_eval(&source, t, side).unwrap(),
+                    "t = {t}"
+                );
+            }
+        }
     }
 
     /// Regression (UB-33, smlib#79 2391302, solidcore#2273): `der == MAX_DERIV` is

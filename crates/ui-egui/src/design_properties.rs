@@ -1,5 +1,6 @@
 //! The Design Properties window (#1015): the design's project, part number, revision, author,
-//! organization, description and licence, and a read-only list of the data other tools keep in
+//! organization, description, material, finish (with a list of common finishes to pick from; a
+//! design that is one part carries them itself, #20114) and licence, and a read-only list of the data other tools keep in
 //! the design. OK applies the edited fields through one `document.metadata.set` (one undo step);
 //! Cancel and the close button change nothing. File → Design Properties…, the Browser's
 //! Document Settings, the root component's menu and `ui.start` of `document.metadata` or
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use egui::{Align2, FontId, Stroke};
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
-use solidcraft_engine::doc::metadata::{DESCRIPTION, Owner, keys};
+use solidcraft_engine::doc::metadata::{DESCRIPTION, FINISH, Owner, keys};
 use solidcraft_engine::doc::progress::Progress;
 
 use crate::SolveApp;
@@ -105,24 +106,26 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let window = window.placed(pivot, at);
     let (closed, action) = window.show(ctx, true, |ui| {
         for (i, k) in keys(Owner::Design).enumerate() {
-            let (key, label) = (k.name, solidcraft_ui_text::tr(k.label));
+            let (key, label) = (k.name, solidcraft_ui_text::tr_by_id(k.label));
             let Some(field) = d.fields.get_mut(i) else { continue };
             if key == DESCRIPTION {
                 ui_kit::multiline_text_field(ui, label, egui::Id::unique(("sc_design_properties", key)), field);
+            } else if key == FINISH {
+                ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field));
             } else {
                 ui_kit::row(ui, label, |ui| ui_kit::text_field(ui, field, ""));
             }
             // Saved by another tool as something other than text: kept unless typed over.
             if metadata.get(key).is_some() && metadata.text(key).is_none() && d.opened.get(i).is_some_and(String::is_empty) {
-                ui_kit::caption(ui, label, solidcraft_ui_text::tr("ui.design_properties.not_text"));
+                ui_kit::caption(ui, label, tr!("ui.design_properties.not_text"));
             }
         }
-        ui_kit::text(ui, solidcraft_ui_text::tr("ui.design_properties.exports"), ui_kit::Text::Note("exports"));
+        ui_kit::text(ui, tr!("ui.design_properties.exports"), ui_kit::Text::Note("exports"));
         let others: Vec<(&String, &Value)> = metadata.others().collect();
         if !others.is_empty() {
-            let heading = format!("{} ({})", solidcraft_ui_text::tr("ui.design_properties.others"), others.len());
+            let heading = format!("{} ({})", tr!("ui.design_properties.others"), others.len());
             ui_kit::section(ui, "sc_design_properties_others", &heading, false, |ui| {
-                ui_kit::text(ui, solidcraft_ui_text::tr("ui.design_properties.others_note"), ui_kit::Text::Note("others"));
+                ui_kit::text(ui, tr!("ui.design_properties.others_note"), ui_kit::Text::Note("others"));
                 egui::ScrollArea::vertical().max_height(ui_kit::row_height() * OTHERS_ROWS).show(ui, |ui| {
                     for (key, value) in others {
                         ui_kit::row(ui, key, |ui| ui_kit::text(ui, &preview(value), ui_kit::Text::Cell));
@@ -167,7 +170,7 @@ pub fn open_object(app: &mut SolveApp, command: &str, params: &Value, fallback: 
         match rx.recv_timeout(wait) {
             Ok(reply) => opened(app, reply, fallback),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => app.menu.props_measuring = Some(Measuring { fallback, rx, progress }),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => app.set_status(app.tr("ui.properties.measuring_failed").to_string(), true),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => app.set_status(tr!(app, "ui.properties.measuring_failed").to_string(), true),
         }
         return;
     }
@@ -258,18 +261,16 @@ fn show_measuring(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut m) = app.menu.props_measuring.take() else { return };
     match m.rx.try_recv() {
         Ok(reply) => return opened(app, reply, std::mem::take(&mut m.fallback)),
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => return app.set_status(app.tr("ui.properties.measuring_failed").to_string(), true),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => return app.set_status(tr!(app, "ui.properties.measuring_failed").to_string(), true),
         Err(std::sync::mpsc::TryRecvError::Empty) => {}
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     // How far it is, once the worker has counted the bodies (#8706).
     let bodies = m.bodies();
-    let heading = app.tr("ui.properties").to_string();
+    let heading = tr!(app, "ui.properties").to_string();
     let text = match bodies {
-        Some((done, total)) => {
-            solidcraft_ui_text::format("ui.properties.measuring_bodies", &[("done", &done.to_string()), ("total", &total.to_string())])
-        }
-        None => app.tr("ui.properties.measuring").to_string(),
+        Some((done, total)) => tr!("ui.properties.measuring_bodies", done = &done.to_string(), total = &total.to_string()),
+        None => tr!(app, "ui.properties.measuring").to_string(),
     };
     let (closed, action) =
         ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
@@ -353,15 +354,15 @@ fn inertia_rows(app: &SolveApp, total: &Value) -> Vec<(String, Vec<String>)> {
     let mut rows: Vec<(String, Vec<String>)> = ["x", "y", "z"]
         .iter()
         .zip(i)
-        .map(|(axis, r)| (app.tr(&format!("ui.properties.inertia_{axis}")).to_string(), r.map(|x| number_text(app, x)).to_vec()))
+        .map(|(axis, r)| (app.tr_by_id(&format!("ui.properties.inertia_{axis}")).to_string(), r.map(|x| number_text(app, x)).to_vec()))
         .collect();
     if let Some(moments) = total["principal_moments_g_mm2"].as_array() {
         let moments = moments.iter().map(|m| number_text(app, m.as_f64().unwrap_or(f64::NAN) * k * k)).collect();
-        rows.push((app.tr("ui.properties.principal_moments").to_string(), moments));
+        rows.push((tr!(app, "ui.properties.principal_moments").to_string(), moments));
     }
     for (n, axis) in total["principal_axes"].as_array().into_iter().flatten().enumerate() {
         let Some(e) = point(axis) else { continue };
-        let label = solidcraft_ui_text::format("ui.properties.principal_axis", &[("number", &(n + 1).to_string())]);
+        let label = tr!("ui.properties.principal_axis", number = &(n + 1).to_string());
         rows.push((label, [e.x, e.y, e.z].map(|x| format!("{:.4}", if x.abs() < 5e-5 { 0.0 } else { x })).to_vec()));
     }
     rows
@@ -370,11 +371,7 @@ fn inertia_rows(app: &SolveApp, total: &Value) -> Vec<(String, Vec<String>)> {
 /// The window's title: just Properties for the whole design (its name would only be the
 /// file's), else with the name of the component, placement or bodies it measured.
 fn window_title(title: &str, v: &Value) -> String {
-    if v["component"].as_u64() == Some(0) {
-        solidcraft_ui_text::tr("ui.properties").to_string()
-    } else {
-        solidcraft_ui_text::format("properties.title", &[("name", title)])
-    }
+    if v["component"].as_u64() == Some(0) { tr!("ui.properties").to_string() } else { tr!("properties.title", name = title) }
 }
 
 /// The centre of mass the window shows, its principal axes when it has them, and how long to
@@ -407,7 +404,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
 
 /// Draw the Properties window of the body or component the menu asked about (mass, volume,
 /// area, centre of mass, bounding box and counts; a component's first moments and moment of
-/// inertia), when it is open. Close dismisses it.
+/// inertia; an occurrence's position and rotation), when it is open. Close dismisses it.
 pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     show_measuring(app, ctx);
     let Some((title, v)) = app.menu.props.clone() else { return };
@@ -426,6 +423,9 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         rows.push(("", solidcraft_ui_text::tr_label("Open surface — no volume").to_string()));
     } else {
         rows.push(("Mass", format!("{:.3} g", number(total, "mass_g"))));
+        if let Some(mass) = v["physical_override"]["mass"].as_f64() {
+            rows.push(("Mass override", format!("{mass:.3} kg")));
+        }
         rows.push(("Volume", crate::prefs::show_mm(app, number(total, "volume_mm3"), 3)));
     }
     if skipped > 0 && skipped < bodies.len() as u64 {
@@ -447,24 +447,25 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     rows.push(("Faces / edges / vertices", format!("{} / {} / {}", total["faces"], total["edges"], total["vertices"])));
+    let placement = v.get("placement").cloned();
     let (k, unit) = crate::prefs::unit_scale(&app.session.doc.units);
     let first = point(&total["first_moment_g_mm"]).filter(|_| number(total, "mass_g") > 0.0).map(|m| {
         let m: Vec<String> = [m.x, m.y, m.z].iter().map(|x| number_text(app, x * k)).collect();
         format!("({}) g·{unit}", m.join(", "))
     });
     let inertia = inertia_rows(app, total);
-    let note = solidcraft_ui_text::format("ui.properties.inertia_note", &[("unit", unit)]);
+    let note = tr!("ui.properties.inertia_note", unit = unit);
     // A component's closed bodies have mass, but a mesh that would not close gave no tensor.
     let unavailable =
         inertia.is_empty() && total["inertia_g_mm2"].is_null() && number(total, "mass_g") > 0.0 && total.get("first_moment_g_mm").is_some();
     let (first_label, section, unavailable_text) = (
-        app.tr("ui.properties.first_moments").to_string(),
-        app.tr("ui.properties.inertia").to_string(),
-        app.tr("ui.properties.inertia_unavailable").to_string(),
+        tr!(app, "ui.properties.first_moments").to_string(),
+        tr!(app, "ui.properties.inertia").to_string(),
+        tr!(app, "ui.properties.inertia_unavailable").to_string(),
     );
     let copy = shown_tensor(app, total).map(|t| tensor_text(&t));
-    let copy_label = app.tr("ui.properties.copy_matrix").to_string();
-    let copy_hint = app.tr("ui.properties.copy_value").to_string();
+    let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
+    let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
     let mut copied = false;
     let heading = window_title(&title, &v);
     let (closed, action) =
@@ -474,6 +475,9 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                 let label = solidcraft_ui_text::tr_label(label);
                 let name = format!("{label}: {value}");
                 ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, value, &name, false, &copy_hint));
+            }
+            if let Some(placement) = &placement {
+                copied |= show_placement(app, ui, placement, &copy_hint);
             }
             if let Some(first) = &first {
                 let name = format!("{first_label}: {first}");
@@ -512,11 +516,62 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
             }
         });
     if copied {
-        app.set_status(solidcraft_ui_text::tr("ui.properties.value_copied"), false);
+        app.set_status(tr!("ui.properties.value_copied"), false);
     }
     if closed || action == ui_kit::Action::Cancel {
         close_object(app);
     }
+}
+
+/// Position and rotation of an occurrence, in its parent or in the world, and a copy of the
+/// 3×4 matrix `occurrence.move` takes. Each value copies itself when clicked, as the rows above
+/// do; whether one was copied.
+fn show_placement(app: &SolveApp, ui: &mut egui::Ui, placement: &Value, copy_hint: &str) -> bool {
+    let id = ui.make_persistent_id("sc_props_placement_frame");
+    let mut frame = ui.data(|d| d.get_temp(id).unwrap_or(0usize)).min(1);
+    let frames = [tr!(app, "ui.properties.frame_in_parent").to_string(), tr!(app, "ui.properties.frame_world").to_string()];
+    ui_kit::row(ui, tr!(app, "ui.properties.frame"), |ui| {
+        ui_kit::dropdown(ui, "sc_props_frame", &mut frame, &[frames[0].as_str(), frames[1].as_str()]);
+    });
+    ui.data_mut(|d| d.insert_temp(id, frame));
+    let Some(pose) = placement.get(if frame == 0 { "in_parent" } else { "world" }) else { return false };
+    let mut copied = false;
+    let unit = crate::prefs::unit_scale(&app.session.doc.units).1;
+    if let Some(p) = point(&pose["position"]) {
+        let label = tr!(app, "ui.properties.position");
+        let text = format!("({}) {unit}", [p.x, p.y, p.z].map(|x| crate::prefs::show_mm_bare(app, x)).join(", "));
+        let name = format!("{label}: {text}");
+        ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, &text, &name, false, copy_hint));
+    }
+    if let (Some(axis), Some(angle)) = (point(&pose["axis"]), pose.get("angle_deg").and_then(Value::as_f64)) {
+        let label = tr!(app, "ui.properties.rotation");
+        let a = [axis.x, axis.y, axis.z].map(|x| number_text(app, x)).join(", ");
+        let text = format!("{}° · ({a})", number_text(app, angle));
+        let name = format!("{label}: {text}");
+        ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, &text, &name, false, copy_hint));
+    }
+    let Some(text) = matrix_copy(&pose["matrix"]) else { return copied };
+    let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
+    ui_kit::row(ui, "", |ui| {
+        let button = ui_kit::button(ui, &copy_label, ui_kit::Button::Small);
+        crate::scenario::publish_handle("properties:copy_placement", button.rect.center());
+        if button.clicked() {
+            ui.ctx().copy_text(text.clone());
+        }
+    });
+    copied
+}
+
+/// The 3×4 matrix as `occurrence.move` takes it: three rows, translation in the last column.
+fn matrix_copy(m: &Value) -> Option<String> {
+    let rows = m.as_array().filter(|rows| rows.len() == 3)?;
+    let mut out = Vec::with_capacity(3);
+    for row in rows {
+        let cells = row.as_array().filter(|cells| cells.len() == 4)?;
+        let cells: Vec<String> = cells.iter().map(|n| n.as_f64().map(|x| x.to_string()).unwrap_or_else(|| "NaN".to_string())).collect();
+        out.push(format!("[{}]", cells.join(", ")));
+    }
+    Some(format!("[{}]", out.join(", ")))
 }
 
 #[cfg(test)]
@@ -525,6 +580,19 @@ mod tests {
     use solidcraft_engine::geom::prelude::*;
 
     use crate::scenario::Harness;
+
+    #[test]
+    fn properties_note_a_mass_override_next_to_the_computed_mass() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Motor"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("component.physical_override", json!({"component": "Motor", "mass": 2.5})).unwrap();
+        let measured = h.app.run("component.properties", json!({"component": "Motor"})).unwrap();
+        h.app.menu.props = Some(("Motor".into(), measured));
+        h.frames(2);
+        assert!(h.widget("Mass").is_some());
+        assert!(h.widget("Mass override").is_some());
+    }
 
     #[test]
     fn open_surface_properties_show_area_without_volume_rows() {
@@ -553,6 +621,24 @@ mod tests {
         for label in ["Volume", "Mass", "Open bodies (no volume)"] {
             assert!(h.widget(label).is_some(), "{label} is shown for a solid with an open surface");
         }
+    }
+
+    #[test]
+    fn active_form_refuses_the_properties_window_without_queuing_it() {
+        let mut h = Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"box"})).unwrap();
+        for command in ["document.metadata", "document.metadata.set"] {
+            h.app.start(command);
+            let (message, _, error) = h.app.status.as_ref().unwrap();
+            assert!(*error);
+            assert_eq!(message, tr!(h.app, "forms.context.finish_before_properties"));
+            assert!(h.app.design_properties.is_none());
+        }
+        assert!(h.app.run("document.metadata", json!({})).unwrap()["metadata"].is_object());
+        h.app.run("form.prototype.close", json!({})).unwrap();
+        assert!(h.app.design_properties.is_none());
+        h.app.start("document.metadata");
+        assert!(h.app.design_properties.is_some());
     }
 
     #[test]
@@ -631,7 +717,7 @@ mod tests {
         h.step(&json!({"start": "document.metadata"})).unwrap();
         h.frames(2);
         let labels: Vec<&str> = keys(Owner::Design).map(|k| english.text(k.label)).collect();
-        assert_eq!(labels, ["Project", "Part number", "Revision", "Author", "Organization", "Description", "License"]);
+        assert_eq!(labels, ["Project", "Part number", "Revision", "Author", "Organization", "Description", "Material", "Finish", "License"]);
         for label in &labels {
             assert!(h.widget(label).is_some(), "{label}");
         }
@@ -762,6 +848,57 @@ mod tests {
         assert!(progress.is_cancelled(), "Close stops the worker");
     }
 
+    /// #12721: Properties of an occurrence shows its position and rotation, in the parent or in
+    /// the world, and copies the 3×4 matrix.
+    #[test]
+    fn occurrence_properties_show_position_and_rotation_in_the_parent_or_the_world() {
+        let mut h = Harness::new();
+        let arm = h.app.run("component.create", json!({"name": "arm", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        let bracket = h.app.run("component.create", json!({"name": "bracket", "parent": "arm"})).unwrap()["occurrence"].as_u64().unwrap();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 8})),
+            ("component.activate", json!({"component": 0})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        h.app.run("occurrence.move", json!({"occurrence": arm, "matrix": [[1, 0, 0, 116], [0, 1, 0, 235], [0, 0, 1, 1492]]})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": bracket, "matrix": [[0, 0, 1, 0], [0, 1, 0, -120], [-1, 0, 0, 0]]})).unwrap();
+        let measured = h.app.run("occurrence.properties", json!({"occurrence": bracket, "path": [arm, bracket]})).unwrap();
+        h.app.menu.props = Some(("bracket:1".into(), measured));
+        h.frames(2);
+        for label in ["Frame", "In parent", "Position", "Rotation"] {
+            assert!(h.widget(label).is_some(), "{label}");
+        }
+        let parent = format!("({}) mm", [0.0, -120.0, 0.0].map(|x| crate::prefs::show_mm_bare(&h.app, x)).join(", "));
+        assert!(h.widget(&parent).is_some(), "{parent}");
+        // A quarter turn about +Y, the angle first.
+        let n = |x: f64| super::number_text(&h.app, x);
+        let turn = format!("{}° · ({}, {}, {})", n(90.0), n(0.0), n(1.0), n(0.0));
+        assert!(h.widget(&turn).is_some(), "{turn}");
+        let copy = crate::scenario::handle_at("properties:copy_placement").expect("copy");
+        let (request, _reply) = crate::control::ControlRequest::new("ui.click", json!({"x": copy.x, "y": copy.y}));
+        crate::control::handle(&mut h.app, &h.ctx, &request);
+        let mut copied = Vec::new();
+        for _ in 0..4 {
+            h.frame();
+            copied.extend(h.output.commands.iter().filter_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            }));
+        }
+        let text = copied.last().expect("Copy matrix puts the placement on the clipboard");
+        assert!(text.contains("-120"), "{text}");
+        h.step(&json!({"widget": "In parent"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "World"})).unwrap();
+        h.frames(2);
+        let world_at = format!("({}) mm", [116.0, 115.0, 1492.0].map(|x| crate::prefs::show_mm_bare(&h.app, x)).join(", "));
+        assert!(h.widget(&world_at).is_some(), "{world_at}");
+    }
+
     /// #8706: Properties of an assembly from the Browser's menu returns at once with the card
     /// measuring on a copy, and the result (the same a script gets) fills it in.
     #[test]
@@ -826,6 +963,27 @@ mod tests {
         h.step(&json!({"click": {"chevron": "Document Settings"}})).unwrap();
         h.step(&json!({"click": {"browser": "Design Properties"}})).unwrap();
         assert!(h.app.design_properties.is_some());
+    }
+
+    /// The window lists a material and a finish, so a single-part design can carry them; OK sets them
+    /// with the other properties in one `document.metadata.set`.
+    #[test]
+    fn the_window_edits_the_designs_material_and_finish() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        crate::design_properties::open(&mut h.app);
+        h.frames(2);
+        assert!(h.widget("Material").is_some() && h.widget("Finish").is_some());
+        let d = h.app.design_properties.as_mut().unwrap();
+        use solidcraft_engine::doc::metadata::{Owner, keys};
+        let at = |key: &str| keys(Owner::Design).position(|k| k.name == key).unwrap();
+        d.fields[at("material")] = "5052-H32, 0.090 in".into();
+        d.fields[at("finish")] = "Powder coat, RAL 9005, matt".into();
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        let m = &h.app.session.doc.metadata;
+        assert_eq!((m.text("material"), m.text("finish")), (Some("5052-H32, 0.090 in"), Some("Powder coat, RAL 9005, matt")));
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
     }
 
     /// #12218: an inertia cell reads as its entry and value; a row whose label does not name each

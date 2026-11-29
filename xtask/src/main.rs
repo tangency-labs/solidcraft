@@ -3,9 +3,11 @@
 //! Rust workspace tooling. External tools (`cargo`, and Python 3.11+ for the
 //! original icon collection) are invoked through `std::process::Command`.
 
+mod app_geometry;
 mod app_icons;
 mod assets;
 mod book;
+mod ci;
 mod external_corpus;
 mod fast;
 mod features;
@@ -23,13 +25,16 @@ mod parallel;
 mod params;
 mod pending;
 mod plugin_examples;
+mod python;
 mod render_assets;
 mod rustfmt;
 mod shared;
 mod skills;
 mod solidcore_paths;
+mod symbols;
 mod test;
 mod test_nextest;
+mod typescript;
 mod ui_containers;
 mod web_offline;
 mod web_offline_test;
@@ -57,7 +62,11 @@ commands:
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide
                   and build them for wasm32-unknown-unknown; --run also wraps each as a component
                   and runs solidcraft-cli plugin test --require-cases on its package
+  plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema, author types, panel! macro
+                  and reference page) from the UI kit's plugin controls
   features        list SolidCraft's commands by area in docs/features.md (from the registry)
+  python          the Python client's generated bindings in python/src/solidcraft/_generated/ [--cli PATH] [--out DIR]
+  typescript      the TypeScript client's generated bindings in typescript/src/generated/ [--cli PATH] [--out DIR]
   i18n [--check | --add-missing] [--no-registry | --cli <solidcraft-cli>]
                   report how complete the message catalogs in assets/locales are:
                   which messages a locale has not translated and which command labels the English
@@ -119,6 +128,10 @@ commands:
                   write THIRD-PARTY-LICENSES.txt (the licences of every shipped crate, embedded
                   in the programs); --check only reports when it is out of date: pull requests
                   leave it to the Generated files workflow on main
+  symbols BIN --out FILE
+                  write the gzip symbol index the macOS app bundle carries for crash reports
+                  (docs/crash-reports.md): the stripped app's text symbols, by offset from its
+                  image base; BIN is one architecture's binary, not the universal one
   fold-pending    fold assets/locales/pending/*.json into the catalogs and attribution/pending/*.md
                   into ATTRIBUTION.md, and delete them (the Generated files workflow runs this on
                   main; pull requests add the pending files instead of editing the shared ones)
@@ -135,6 +148,14 @@ commands:
                   geometry: fails on a function outside display, export, previews and mesh bodies
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
                   that no longer does (the list only shrinks)
+  app-geometry [--print] [--base REF]
+                  check that apps compute no geometry: fails on a function in crates/doc, engine,
+                  ui-egui, io, kernel or geom that does vector maths, solves or mesh queries, is
+                  new since the base (git merge-base HEAD REF with --base, which ci --base passes
+                  on, else git merge-base HEAD origin/main, else HEAD~1) and
+                  xtask/app-geometry.txt does not list; reports unlisted sites from main and warns
+                  on stale lines; prints the listed count per crate. --print writes the sites
+                  found, in the list's format
   test [CARGO ARGS] [-- TEST ARGS]
                   build the tests with the ci profile, then run every test binary at once
                   (and the doc tests alongside); SOLIDCRAFT_TEST_JOBS=N bounds concurrent test
@@ -145,7 +166,13 @@ commands:
   web-offline [DIR]
                   write the web build's service worker (sw.js: offline use, updates); run by
                   Trunk after release builds of apps/solidcraft-web, or on a built site in DIR
-  web-api-test [--site DIR]  Test the command API in a real browser build (default: dist/web)
+  perf-big [-- TEST ARGS]
+                  the big-design benchmark: a generated robot of about 2,500 bodies opened in
+                  the headless app, each common interaction timed frame by frame (stalls over
+                  50 ms counted), with nothing active, a component active and one isolated;
+                  a table on stdout (crates/ui-egui/src/perf_big_tests.rs; SOLIDCRAFT_PERF_BIG_SCALE,
+                  _ONLY and _JSON). Not part of ci
+  web-api-test [--site DIR] [--smoke]  Test the real browser build (default: dist/web); --smoke checks startup, frames and opening a design
   web-offline-test [--site DIR]
                   check in headless Chrome that the web app works offline and updates to a new
                   build (a stand-in app, or the web build in DIR such as dist/web)
@@ -160,10 +187,15 @@ commands:
                   units (a kernel change without it prints a hint). -p names the packages to
                   test instead; --list only prints what would run. Every step runs; the failures
                   are listed at the end. CI runs the full gate
-  ci              fmt --check, assets, icons, licences --check, lists, skills, layers, shared,
-                  ui-containers, mesh-decisions, clippy -D warnings, then the tests
-                  with the wasm check alongside, then web-offline-test when Chrome is installed
-                  (stops at the first failing step)
+  ci [--all] [--base REF]
+                  the check before a push: runs what the change needs. Always fmt --check,
+                  assets, icons, licences --check, lists, skills, layers, shared, ui-containers,
+                  mesh-decisions, app-geometry, clippy -D warnings, then the tests with the wasm
+                  check alongside, then web-offline-test when Chrome is installed; and, when the
+                  branch (against the merge-base with REF, default origin/main) changes their
+                  paths, i18n --check, kernel-cases --coverage, plugin-examples and the
+                  design-format pending check (xtask/src/ci.rs, PATH_GATES). Prints what it runs
+                  and skips and why; --all runs everything (stops at the first failing step)
 ";
 
 fn main() -> ExitCode {
@@ -180,6 +212,8 @@ fn main() -> ExitCode {
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
         Some("features") => features::run(&root()),
+        Some("python") => python::run(&root(), &rest),
+        Some("typescript") => typescript::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
         Some("kernel-cases") => kernel_cases::run(&rest),
         Some("known-failing") => known_failing::run(&root(), &rest),
@@ -191,9 +225,11 @@ fn main() -> ExitCode {
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
         Some("external-corpus") => external_corpus::run(&root(), &rest),
         Some("licences") => licences::run(&root(), rest.contains(&"--check")),
+        Some("symbols") => symbols::run(&root(), &rest),
         Some("fold-pending") => pending::run(&root()),
         Some("skills") => skills::run(&root()),
         Some("mesh-decisions") => mesh_decisions::run(&root()),
+        Some("app-geometry") => app_geometry::run(&root(), &rest),
         Some("fmt") => match rest[..] {
             [] => rustfmt::run(&root(), false),
             ["--check"] => rustfmt::run(&root(), true),
@@ -205,18 +241,20 @@ fn main() -> ExitCode {
             let (cargo_args, test_args) = rest.iter().position(|a| *a == "--").map_or((&rest[..], &[][..]), |i| (&rest[..i], &rest[i + 1..]));
             test::run(cargo_args, test_args, vec![test::doc_tests(cargo_args, test_args)])
         }
-        Some("ci") => cmd_ci(),
+        Some("ci") => ci::run(&root(), &rest),
         Some("fast") => fast::run(&root(), &rest),
         Some("plugin-examples") => plugin_examples::run(&root(), rest.contains(&"--run")),
+        Some("plugin-ui") => cmd_plugin_ui(),
         Some("wasm") => cmd_wasm(),
         Some("web-offline") => web_offline::run(&root(), rest.first().copied()),
         Some("web-offline-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied();
             web_offline_test::run(&root(), site, true)
         }
+        Some("perf-big") => cmd_perf_big(&rest),
         Some("web-api-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied().unwrap_or("dist/web");
-            web_offline_test::run_api(site)
+            web_offline_test::run_api(site, rest.contains(&"--smoke"))
         }
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");
@@ -231,6 +269,31 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `cargo xtask perf-big`: the big-design benchmark (`perf_big` in ui-egui), built with the
+/// `profiling` profile (release optimisation, incremental) and run alone so frames are timed
+/// without other tests beside them.
+fn cmd_perf_big(rest: &[&str]) -> Result<(), String> {
+    let status = cargo()
+        .args([
+            "test",
+            "--profile",
+            "profiling",
+            "-p",
+            "solidcraft-ui-egui",
+            "--lib",
+            "perf_big_tests::perf_big",
+            "--",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .args(rest.iter().filter(|a| **a != "--"))
+        .status()
+        .map_err(|e| format!("cargo: {e}"))?;
+    if status.success() { Ok(()) } else { Err("perf-big failed".into()) }
 }
 
 /// Workspace root (parent of the xtask crate).
@@ -251,6 +314,15 @@ fn root_from(runtime: Option<OsString>, compiled: &Path) -> PathBuf {
         None => compiled.to_path_buf(),
     };
     here.parent().map(Path::to_path_buf).unwrap_or(here)
+}
+
+/// The plugin UI files come from the kit's `plugin_ui::CONTROLS`; its staleness test writes them
+/// when `SOLIDCRAFT_WRITE_PLUGIN_UI` is set, so the generator and the check are one piece of code.
+fn cmd_plugin_ui() -> Result<(), String> {
+    let mut c = cargo();
+    c.args(["test", "-p", "solidcraft-ui-kit", "--lib", "plugin_ui::tests::generated_plugin_ui_files_are_current", "--", "--exact"])
+        .env("SOLIDCRAFT_WRITE_PLUGIN_UI", "1");
+    run(c, "cargo test -p solidcraft-ui-kit (writes crates/ui-kit/plugin-ui)")
 }
 
 pub fn cargo() -> Command {
@@ -327,6 +399,8 @@ fn cmd_layers() -> Result<(), String> {
     let mut violations: Vec<String> = layers::check(&crates).iter().map(ToString::to_string).collect();
     let allow = std::fs::read_to_string(root().join(layers::SEAM_LIST)).map_err(|e| format!("{}: {e}", layers::SEAM_LIST))?;
     violations.extend(layers::seam_check(&crates, &allow, &layers::read_public(&root())?));
+    let adapter = std::fs::read_to_string(root().join(layers::ADAPTER_LIST)).map_err(|e| format!("{}: {e}", layers::ADAPTER_LIST))?;
+    violations.extend(layers::adapter_check(&crates, &adapter));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
     let paths = solidcore_paths::counts(&solidcore_paths::scan(
         &root(),
@@ -529,29 +603,6 @@ fn wasm_check() -> Result<(Command, usize), String> {
         c.args(["-p", p]);
     }
     Ok((c, set.len()))
-}
-
-/// The quick gates first, so they fail fast; the wasm check (and doc tests) run while the test
-/// binaries do, which leaves cargo's build lock free.
-fn cmd_ci() -> Result<(), String> {
-    rustfmt::run(&root(), true)?;
-    assets::run(&root())?;
-    icons::run(&root())?;
-    licences::run(&root(), true)?;
-    lists::run(&root(), false)?;
-    skills::run(&root())?;
-    cmd_layers()?;
-    shared::run(&root())?;
-    ui_containers::run(&root())?;
-    mesh_decisions::run(&root())?;
-    let mut c = cargo();
-    c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
-    run(c, "cargo clippy -D warnings")?;
-    let (wasm, n) = wasm_check()?;
-    test_nextest::run_selected(vec![(format!("wasm32-unknown-unknown check ({n} crates)"), wasm), test::doc_tests(&[], &[])])?;
-    web_offline_test::run(&root(), None, false)?;
-    eprintln!("ci: all gates passed");
-    Ok(())
 }
 
 #[cfg(test)]

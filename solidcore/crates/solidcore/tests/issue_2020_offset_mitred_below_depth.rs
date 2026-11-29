@@ -38,6 +38,7 @@
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
 use solidcore::primitive::api_primitives::create_box;
@@ -105,7 +106,7 @@ fn analytic(d: f64) -> f64 {
     let mut v = 40.0 * 30.0 * below;
     // over the axis: 816 L + 116 integral(w) + 4 integral(w^2), u = z - axis
     let (u0, u1) = (below - axis, top - axis);
-    let w_int = |u: f64| 0.5 * (u * (9.0 - u * u).max(0.0).sqrt() + 9.0 * (u / 3.0).asin());
+    let w_int = |u: f64| 0.5 * (u * (9.0 - u * u).max(0.0).sqrt() + 9.0 * det::asin(u / 3.0));
     let w2_int = |u: f64| 9.0 * u - u * u * u / 3.0;
     v += 816.0 * (u1 - u0) + 116.0 * (w_int(u1) - w_int(u0)) + 4.0 * (w2_int(u1) - w2_int(u0));
     v
@@ -242,27 +243,11 @@ fn default_kernel_builds_the_depths_below_the_floor() {
     }
 }
 
-/// SolidCraft's `UpstreamFixes` preset (183 flags).
+/// SolidCraft's `UpstreamFixes` preset.
 fn solidcraft_flags(k: &mut Kernel) {
-    k.fixes.analytic_copy_keeps_parameterization = true;
-    k.fixes.bspline_trim_preserves_uv_spans = true;
-    k.fixes.curve_loop_normal_from_area = true;
     k.fixes.fillet_chamfer_cone_on_arc = true;
-    k.fixes.fillet_cleanup_keeps_target_faces = true;
     k.fixes.fillet_knife_edge_rounds = true;
     k.fixes.fillet_patch_keeps_fillet_edges = true;
-    k.fixes.fillet_point_step_per_point = true;
-    k.fixes.fillet_refuse_overlapping_bands = true;
     k.fixes.fillet_trace_reaches_rails = true;
-    k.fixes.fillet_variable_span_follows_fillet = true;
     k.fixes.linear_sweep_arc_is_cylinder = true;
-    k.fixes.new_edge_vertex_tolerance_covers_gap = true;
-    k.fixes.offset_analytic_mate_edges = true;
-    k.fixes.offset_extension_as_itself = true;
-    k.fixes.offset_extension_from_base = true;
-    k.fixes.proto_vertex_miss_is_false = true;
-    k.fixes.revolve_analytic_profile_faces = true;
-    k.fixes.shell_edges_on_analytics_exact = true;
-    k.fixes.simple_coincidence_crossing_is_point = true;
-    k.fixes.uv_trim_corner_end_points_only = true;
 }

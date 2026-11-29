@@ -42,14 +42,20 @@ impl Class {
 /// prefix.
 pub const TABLE: &[(&str, Class)] = &[
     ("geom", Class::Layer(0)),
-    // 3D mouse descriptors and reports (no workspace dependencies; the apps read the device)
-    ("space-mouse", Class::Layer(0)),
+    ("kernel-services", Class::Layer(0)),
+    // the kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md); solidcore-record only
+    ("kernel-api", Class::Layer(0)),
     // the derive macros (proc-macro, no workspace dependencies)
     ("derive", Class::Standalone),
+    // `msg!`: message ids checked against the English catalog at compile time (proc-macro, no
+    // workspace dependencies)
+    ("ui-text-macros", Class::Standalone),
     // the 3Dconnexion driver's client API on macOS (no workspace dependencies)
     ("3dx-client", Class::Standalone),
     // the profiler: timed spans for every layer, the kernel's calls to commands (no workspace dependencies)
     ("profile", Class::Standalone),
+    // a saved design's picture and summary for file browsers, read without the kernel (no workspace dependencies)
+    ("design-preview", Class::Standalone),
     ("sketch", Class::Layer(1)),
     // sheet development: solidcore's (solidcore-ops' develop and query) with SolidCraft's wording of its refusals
     ("develop", Class::Layer(1)),
@@ -63,6 +69,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("dynamics", Class::Layer(1)),
     ("doc", Class::Layer(2)),
     ("io", Class::Layer(3)),
+    // the stable snapshot analysis tools read designs through (reads designs with io)
+    ("exchange", Class::Layer(3)),
     ("engine", Class::Layer(4)),
     ("ui-egui", Class::Layer(5)),
     ("gpu", Class::Layer(5)),
@@ -71,8 +79,12 @@ pub const TABLE: &[(&str, Class)] = &[
     // App-agnostic plugin contracts and the component runtime (RFC 0002 §6b).
     ("craft-plugin", Class::Shared),
     ("craft-plugin-wasm", Class::Shared),
+    // the one embedded script runtime: Rhai in a sandbox, app-agnostic like craft-plugin (docs/design/scripting.md)
+    ("craft-script", Class::Shared),
     // the sRGB transfer rule and the surface-analysis palette, read by the renderer and the theme (#13291)
     ("color", Class::Shared),
+    // palette-role icon SVG parsing shared by the renderer and plugin validation (no UI toolkit)
+    ("icon-svg", Class::Shared),
     // length display: a millimetre value in a design unit with its decimal places (no dependencies)
     ("display-units", Class::Shared),
     // the widget handle and rect registry UI components publish into and scenarios/the control channel read (#12936)
@@ -85,6 +97,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("format", Class::Shared),
     // the token contract UI components draw with: light and dark tokens, colour vision, tab accents, theme state (#13304)
     ("theme", Class::Shared),
+    // 3D mouse descriptors, reports and calibration (no workspace dependencies; the apps read the device); shared so FieldCraft reads devices the same way, through the kit (#23205)
+    ("space-mouse", Class::Shared),
     // the UI kit and its components (ribbon, app bar, history and navigation bars, view compass, window chrome, theme files), drawn from host data (#14251)
     ("ui-kit", Class::Shared),
     // the app-neutral panel placement core: panels by id, dock, floating and window placement, saved layout values (#17363)
@@ -101,11 +115,14 @@ pub const TABLE: &[(&str, Class)] = &[
     ("viewport-gpu", Class::Shared),
     // the viewport in an egui window: egui-wgpu paint callbacks and install (#12943)
     ("viewport-egui", Class::Shared),
+    // SolidCraft's own window painter and runner on a stock egui-wgpu and egui-winit (no eframe)
+    ("window-gpu", Class::Shared),
     // the views of a design as plain data: kinds, the set a design keeps open, the saved form (no UI toolkit)
     ("views", Class::Shared),
     // apps and tooling
     ("solidcraft", Class::Exempt),
     ("cli", Class::Exempt),
+    ("quicklook", Class::Exempt),
     ("web", Class::Exempt),
     // the UI kit's component gallery (docs.solidcraft.io/kit/), desktop and browser
     ("ui-kit-gallery", Class::Exempt),
@@ -115,7 +132,18 @@ pub const TABLE: &[(&str, Class)] = &[
 /// Explicit orderings *within* a layer (earlier may be used by later).
 /// The viewport draws display plans the GPU crate evaluates and draws with its pipelines; the MCP
 /// server's tests draw screenshots with them. The kernel reads and writes STEP through `step`.
-pub const INTRA_LAYER_ORDER: &[&[&str]] = &[&["gpu", "ui-egui"], &["gpu", "mcp"], &["smlib", "kernel"], &["step", "kernel"]];
+/// Sketch and sheet development reach solidcore's services through the kernel, its adapter. The
+/// exchange snapshot reads designs and meshes bodies through io.
+pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
+    &["kernel-services", "geom"],
+    &["gpu", "ui-egui"],
+    &["gpu", "mcp"],
+    &["smlib", "kernel"],
+    &["step", "kernel"],
+    &["kernel", "sketch"],
+    &["kernel", "develop"],
+    &["io", "exchange"],
+];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
     let (from, to) = (short_name(from), short_name(to));
@@ -215,7 +243,17 @@ pub enum Violation {
         via: String,
         dep: String,
     },
+    /// A crate other than [`SCRIPT_CRATE`] uses a script engine directly.
+    ScriptEngineOutsideScript {
+        krate: String,
+        dep: String,
+    },
 }
+
+/// The one crate that may use Rhai (docs/design/scripting.md, section 1).
+pub const SCRIPT_CRATE: &str = "craft-script";
+/// Embedded script engines: only [`SCRIPT_CRATE`] may depend on one.
+pub const SCRIPT_ENGINES: &[&str] = &["rhai"];
 
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -242,7 +280,16 @@ impl std::fmt::Display for Violation {
                 write!(f, "{krate}: shared crate must depend only on other shared crates, solidcore and external crates, not workspace crate {dep}")
             }
             Violation::PluginDependsOnSolidCraft { krate, via, dep } => {
-                write!(f, "{krate}: plugin host reaches SolidCraft crate `{dep}` through {via}; plugin crates must be app-agnostic (RFC 0002 §6b)")
+                write!(
+                    f,
+                    "{krate}: reaches SolidCraft crate `{dep}` through {via}; plugin and script crates must be app-agnostic (RFC 0002 §6b, docs/design/scripting.md)"
+                )
+            }
+            Violation::ScriptEngineOutsideScript { krate, dep } => {
+                write!(
+                    f,
+                    "{krate} depends on `{dep}`; only {SCRIPT_CRATE} (crates/script) may embed a script engine: build on its Profile and Runtime (docs/design/scripting.md)"
+                )
             }
         }
     }
@@ -312,6 +359,7 @@ fn check_with(crates: &[Crate], classify: impl Fn(&str) -> Option<Class>) -> Vec
     }
     out.extend(ui_reached_below_l5(crates, &classify));
     out.extend(plugin_reaches_solidcraft(crates));
+    out.extend(script_engine_outside_script(crates));
     out.sort_by_key(|v| v.to_string());
     out.dedup();
     out
@@ -322,7 +370,7 @@ fn check_with(crates: &[Crate], classify: impl Fn(&str) -> Option<Class>) -> Vec
 fn plugin_reaches_solidcraft(crates: &[Crate]) -> Vec<Violation> {
     let by_name: std::collections::HashMap<&str, &Crate> = crates.iter().map(|c| (c.name.as_str(), c)).collect();
     let mut out = Vec::new();
-    for c in crates.iter().filter(|c| matches!(c.name.as_str(), "craft-plugin" | "craft-plugin-wasm")) {
+    for c in crates.iter().filter(|c| matches!(c.name.as_str(), "craft-plugin" | "craft-plugin-wasm" | "craft-script")) {
         let (mut seen, mut todo) = (std::collections::BTreeSet::new(), vec![c.name.as_str()]);
         while let Some(name) = todo.pop() {
             let Some(k) = by_name.get(name) else { continue };
@@ -337,6 +385,21 @@ fn plugin_reaches_solidcraft(crates: &[Crate]) -> Vec<Violation> {
         }
     }
     out
+}
+
+/// One script runtime: no crate but [`SCRIPT_CRATE`] depends on a script engine, in any
+/// dependency kind (a test's engine would be a second one too).
+fn script_engine_outside_script(crates: &[Crate]) -> Vec<Violation> {
+    crates
+        .iter()
+        .filter(|c| c.name != SCRIPT_CRATE)
+        .flat_map(|c| {
+            c.deps
+                .iter()
+                .filter(|d| SCRIPT_ENGINES.contains(&d.name.as_str()))
+                .map(|d| Violation::ScriptEngineOutsideScript { krate: c.name.clone(), dep: d.name.clone() })
+        })
+        .collect()
 }
 
 /// The dependencies `c` builds with (normal and build, not dev), itself left out.
@@ -492,6 +555,82 @@ pub fn seam_check(crates: &[Crate], allow: &str, public: &str) -> Vec<String> {
     for (from, to) in &listed {
         if !used.contains(&(from.clone(), to.clone())) {
             errors.push(format!("{SEAM_LIST}: `{from} -> {to}` is no longer used; remove it from the list"));
+        }
+    }
+    errors.sort();
+    errors.dedup();
+    errors
+}
+
+/// The list of crates other than the kernel adapter that still depend on solidcore crates beyond
+/// the record's data types, each with the reason and the step that removes it.
+pub const ADAPTER_LIST: &str = "xtask/kernel-adapter.txt";
+
+/// The SolidCraft crates that are solidcore's adapter to the kernel interface
+/// (docs/design/kernel-layer.md): only they may depend on solidcore crates beyond
+/// `solidcore-record`.
+pub const ADAPTER_CRATES: &[&str] = &["crates/kernel", "crates/smlib"];
+
+/// The solidcore crate every SolidCraft crate may use: the record's data types, the body format.
+const RECORD: &str = "solidcore-record";
+
+/// The adapter rule: a SolidCraft crate reaches solidcore through the kernel adapter
+/// ([`ADAPTER_CRATES`]), taking solidcore's services from `solidcraft_kernel::services`. Any other
+/// crate's dependency, of any kind, on a solidcore crate other than [`RECORD`] must be named in
+/// `allow` (lines `crate-path -> solidcore-crate  reason`; `#` comments). The list only shrinks: a
+/// listed use that is gone is an error too. Returns the messages, sorted.
+pub fn adapter_check(crates: &[Crate], allow: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut listed: Vec<(String, String)> = Vec::new();
+    for (n, line) in allow.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.splitn(2, " -> ");
+        let (Some(from), Some(rest)) = (it.next(), it.next()) else {
+            errors.push(format!("{ADAPTER_LIST}:{}: expected `crate-path -> solidcore-crate  reason`", n + 1));
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let (Some(to), Some(_reason)) = (parts.next(), parts.next()) else {
+            errors.push(format!("{ADAPTER_LIST}:{}: `{line}` needs a one-line reason after the crate name, naming the step that removes it", n + 1));
+            continue;
+        };
+        listed.push((from.trim().to_owned(), to.to_owned()));
+    }
+    let mut used: Vec<(String, String)> = Vec::new();
+    for c in crates {
+        if is_solidcore_name(&c.name) || c.path.starts_with("solidcore/") || ADAPTER_CRATES.contains(&c.path.as_str()) {
+            continue;
+        }
+        for d in &c.deps {
+            // The record-only adapter is below geom. Its only backend is the public ops API.
+            if c.path == "crates/kernel/services" && d.name == "solidcore-ops" && d.kind == DepKind::Normal {
+                continue;
+            }
+            if d.name == "solidcraft-kernel-services" && c.path != "crates/geom" {
+                errors.push(format!("{} must use solidcraft_kernel::services", c.path));
+            }
+            if !(is_solidcore_name(&d.name) || d.from_solidcore) || d.name == RECORD {
+                continue;
+            }
+            let key = (c.path.clone(), d.name.clone());
+            if used.contains(&key) {
+                continue;
+            }
+            used.push(key.clone());
+            if !listed.contains(&key) {
+                errors.push(format!(
+                    "{} ({}) uses solidcore crate `{}` [{:?}]: only the kernel adapter (crates/kernel) may; take it from solidcraft_kernel::services, or the operation from solidcraft_kernel (docs/design/kernel-layer.md)",
+                    c.path, c.name, d.name, d.kind
+                ));
+            }
+        }
+    }
+    for (from, to) in &listed {
+        if !used.contains(&(from.clone(), to.clone())) {
+            errors.push(format!("{ADAPTER_LIST}: `{from} -> {to}` is no longer used; remove it from the list"));
         }
     }
     errors.sort();
@@ -797,6 +936,26 @@ mod tests {
     }
 
     #[test]
+    fn only_the_script_crate_embeds_a_script_engine() {
+        assert_eq!(classify("craft-script"), Some(Class::Shared));
+        assert!(check(&[c("craft-script", &[("rhai", Normal, false)])]).is_empty());
+        for krate in ["solidcraft-engine", "craft-plugin", "solidcraft-ui-egui"] {
+            for kind in [Normal, Dev, Build] {
+                for workspace in [false, true] {
+                    let v = check(&[c(krate, &[("rhai", kind, workspace)])]);
+                    assert!(
+                        v.iter().any(|v| matches!(v, Violation::ScriptEngineOutsideScript { krate: k, dep } if k == krate && dep == "rhai")),
+                        "{krate} [{kind:?}]"
+                    );
+                }
+            }
+        }
+        // The script crate is app-agnostic too.
+        let v = check(&[c("craft-script", &[("solidcraft-engine", Normal, true)])]);
+        assert!(v.iter().any(|v| matches!(v, Violation::PluginDependsOnSolidCraft { krate, .. } if krate == "craft-script")));
+    }
+
+    #[test]
     fn plugin_crates_must_not_reach_solidcraft_indirectly() {
         let classes = |pkg: &str| if pkg == "generic-helper" { Some(Class::Shared) } else { classify(pkg) };
         let g = [
@@ -833,6 +992,52 @@ mod tests {
         }
         // a solidcore crate with a name this list does not know, found by where it comes from
         assert_eq!(seam_check(&[seam_crate("brand-new-kernel-crate", Normal, true)], "", PUB).len(), 1);
+    }
+
+    fn app_crate(path: &str, dep: &str, kind: DepKind) -> Crate {
+        Crate {
+            name: format!("solidcraft-{}", path.rsplit('/').next().unwrap_or(path)),
+            path: path.into(),
+            deps: vec![Dep { name: dep.into(), kind, workspace: false, from_solidcore: true }],
+        }
+    }
+
+    #[test]
+    fn adapter_direct_ops_use_outside_the_adapter_fails() {
+        for kind in [Normal, Dev, Build] {
+            for dep in ["solidcore-ops", "solidcore-tess", "solidcore-step", "solidcore-cadir", "solidcore"] {
+                let e = adapter_check(&[app_crate("crates/doc", dep, kind)], "");
+                assert_eq!(e.len(), 1, "{dep} {kind:?}");
+                assert!(
+                    e[0].contains("crates/doc") && e[0].contains(&format!("`{dep}`")) && e[0].contains("solidcraft_kernel::services"),
+                    "{}",
+                    e[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adapter_record_and_the_adapter_itself_pass() {
+        assert!(adapter_check(&[app_crate("crates/doc", "solidcore-record", Normal)], "").is_empty());
+        assert!(adapter_check(&[app_crate("crates/kernel/services", "solidcore-ops", Normal)], "").is_empty());
+        assert_eq!(adapter_check(&[app_crate("crates/kernel/services", "solidcore", Normal)], "").len(), 1);
+        for path in ADAPTER_CRATES {
+            assert!(adapter_check(&[app_crate(path, "solidcore-ops", Normal)], "").is_empty(), "{path}");
+        }
+        assert!(adapter_check(&[app_crate("solidcore/crates/solidcore-ops", "solidcore", Normal)], "").is_empty());
+    }
+
+    #[test]
+    fn adapter_listed_use_passes_and_a_gone_one_must_leave() {
+        let list = "# exceptions\ncrates/viewport -> solidcore-tess  shared display crate\n";
+        assert!(adapter_check(&[app_crate("crates/viewport", "solidcore-tess", Normal)], list).is_empty());
+        // listing one crate does not cover another
+        assert_eq!(adapter_check(&[app_crate("crates/viewport", "solidcore-ops", Normal)], list).len(), 2);
+        let e = adapter_check(&[], list);
+        assert!(e.len() == 1 && e[0].contains("no longer used"), "{e:?}");
+        let e = adapter_check(&[app_crate("crates/viewport", "solidcore-tess", Normal)], "crates/viewport -> solidcore-tess\n");
+        assert!(e.iter().any(|m| m.contains("needs a one-line reason")), "{e:?}");
     }
 
     #[test]

@@ -268,6 +268,47 @@ fn saved_gpu_job_routes_before_dispatch_and_reaches_preflight_and_start_without_
 
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
+fn cpu_preflight_warns_about_fully_metallic_surfaces_without_added_lighting() {
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Plate","body_name":"Plate"})).unwrap();
+    s.execute(
+        "render.settings.set",
+        &json!({"name":"CPU","set":{"width":16,"height":16,"job":{"method":"cpu_raytrace","options":{"primary_samples":4}}}}),
+    )
+    .unwrap();
+    let named = json!({"setup":"CPU"});
+    assert!(s.execute("render.preflight", &named).unwrap().get("warnings").is_none());
+    s.execute("appearance.assign", &json!({"bodies":["Plate"],"color":"#b4b8bc","pbr":{"metallic":1,"roughness":0.3,"dielectric_ior":1.5}})).unwrap();
+    let checked = s.execute("render.preflight", &named).unwrap();
+    assert_eq!(
+        checked["warnings"],
+        json!(["Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections."])
+    );
+    for options in
+        [json!({"environment":{"color":[0.1,0.2,0.3],"intensity":1}}), json!({"lights":[{"direction":[0,0,1],"color":[1,1,1],"intensity":2}]})]
+    {
+        let runtime = json!({"integrator":"raytrace","settings":{"width":16,"height":16},"raytrace":options});
+        assert!(s.execute("render.preflight", &runtime).unwrap().get("warnings").is_none(), "{runtime}");
+    }
+    let faces = [[0.0, 34.0, 0.75], [50.0, 34.0, 0.75], [25.0, 0.0, 0.75], [25.0, 68.0, 0.75], [25.0, 34.0, 0.0], [25.0, 34.0, 1.5]];
+    let paint = |s: &mut Session, picks: &[[f64; 3]], metallic| {
+        s.execute(
+            "appearance.assign",
+            &json!({"body":"Plate","faces":picks,"color":"#b4b8bc","pbr":{"metallic":metallic,"roughness":0.3,"dielectric_ior":1.5}}),
+        )
+        .unwrap();
+    };
+    paint(&mut s, &faces[..5], 0);
+    assert_eq!(s.execute("render.preflight", &named).unwrap()["warnings"], checked["warnings"]);
+    paint(&mut s, &faces[5..], 0);
+    assert!(s.execute("render.preflight", &named).unwrap().get("warnings").is_none());
+    paint(&mut s, &faces[5..], 1);
+    assert_eq!(s.execute("render.preflight", &named).unwrap()["warnings"], checked["warnings"]);
+}
+
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
 fn saved_cpu_job_reopens_and_supplies_exact_options_and_one_exposure_to_check_and_start() {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":20,"width":15,"height":10})).unwrap();
@@ -3303,7 +3344,8 @@ mod native_camera_queue_preparation {
     #[test]
     fn native_batch_retained_plan_and_completed_images_allow_a_new_ram_epoch_before_next_capture() {
         let (mut s, _) = fixture(2);
-        let host = CpuHost::for_platform().unwrap();
+        // The exact ledger totals below are this host's: its RAM ledger is its own.
+        let host = CpuHost::for_platform_with_own_memory_ledger().unwrap();
         s.set_render_job_host(Some(host.clone())).unwrap();
         let wait_released = |handle: &solidcraft_render::job::JobHandle| {
             assert_eq!(handle.wait_timeout(std::time::Duration::from_secs(10)).unwrap().progress.phase, Phase::Completed);
@@ -3313,6 +3355,18 @@ mod native_camera_queue_preparation {
             }
             assert!(handle.work_released(), "terminal publication must finish releasing task backing");
         };
+        // Other tests in this process render on native hosts too, and their
+        // leases sit in the process-wide RAM ledger. Hold one there throughout:
+        // the totals checked below must not depend on what runs beside this test.
+        let (mut neighbour, _) = fixture(1);
+        let neighbour_host = CpuHost::for_platform().unwrap();
+        neighbour.set_render_job_host(Some(neighbour_host.clone())).unwrap();
+        let reply = neighbour.execute("render.start", &json!({"settings":{"width":2,"height":2}})).unwrap();
+        let neighbour_handle = neighbour.render_job_handle(serde_json::from_value(reply["job"].clone()).unwrap()).unwrap();
+        wait_released(&neighbour_handle);
+        let neighbour_frame = neighbour_handle.frame().unwrap().unwrap();
+        assert!(neighbour_host.admitted_bytes() > 0, "the neighbour's completed image stays admitted");
+
         let (mut first, worker) = initial(&mut s, json!({}));
         batch::finish_retained(&mut s, &mut first).unwrap();
         let mut plan = batch::take_plan(&mut first).unwrap();
@@ -3348,6 +3402,7 @@ mod native_camera_queue_preparation {
         wait_released(&second_handle);
         assert!(second_handle.frame().unwrap().is_some());
         assert!(!frame.png().is_empty(), "the earlier image remains valid across the next epoch");
+        assert!(!neighbour_frame.png().is_empty());
     }
 
     #[test]

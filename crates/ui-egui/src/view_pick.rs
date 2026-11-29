@@ -85,6 +85,7 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                 .ok_or("view.pick: `point_px` must be a number from 0 to 1024".to_string())? as f32,
         ),
     };
+    let clouds_on = solidcraft_engine::point_cloud_pick::clouds_requested(p)?;
     let cloud_radius = match p.get("cloud_radius") {
         None | Some(Value::Null) => solidcraft_engine::point_cloud_pick::DEFAULT_CLOUD_RADIUS_MM,
         Some(v) => {
@@ -157,7 +158,7 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 
     let mut hits: Vec<Value> = Vec::with_capacity(inputs.len());
     for input in &inputs {
-        let mut cands = face_candidates(app, &st, &bounds, input, &active_bodies, replaced, include_ghosted);
+        let mut cands = face_candidates(app, &st, &bounds, input, &active_bodies, replaced, include_ghosted, None).unwrap_or_default();
         cands.sort_by(|a, b| a.t.total_cmp(&b.t));
         // A section hides the material on the side any plane's normal points at: faces there do
         // not stop a pick, and the cut cap answers where the cut crosses material.
@@ -183,8 +184,13 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
             ),
             _ => (None, None),
         };
-        let cloud_max = if all || wireframe { None } else { face_t.map(|t| t + slack) };
-        let cloud_hits = cloud_candidates(app, &proj, input, cloud_max, point_px, cloud_radius, &section, all);
+        // Whatever is nearest in front hides the cloud: the first kept face or the section's cap.
+        let cover_t = match (kept.first().map(|c| c.t), cap.as_ref().map(|c| c.t)) {
+            (Some(f), Some(c)) => Some(f.min(c)),
+            (f, c) => f.or(c),
+        };
+        let cloud_max = if all || wireframe { None } else { cover_t.map(|t| t + slack) };
+        let cloud_hits = if clouds_on { cloud_candidates(app, &proj, input, cloud_max, point_px, cloud_radius, &section, all) } else { Vec::new() };
         hits.push(match (all, cap, kept) {
             (true, cap, kept) => {
                 let mut rows: Vec<(f64, Value)> = Vec::new();
@@ -229,6 +235,27 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     }))
 }
 
+/// The face visibly under the brush, or no answer yet while its pick index builds.
+pub(crate) fn brush_face(
+    app: &SolveApp,
+    world: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    proj: &crate::viewport::Proj,
+    pos: Pos2,
+    section: &[SectionPlane],
+    ctx: &egui::Context,
+) -> Option<Option<crate::viewport::Hit>> {
+    let (o, d) = proj.ray(pos);
+    let input = Input { raw: &Value::Null, pixel: Some(pos), o, d };
+    let bounds = crate::viewport::body_bounds(app, world);
+    let active = crate::viewport::active_body_names(app);
+    let replaced = app.preview.effective_replaced();
+    let hit = face_candidates(app, world, &bounds, &input, &active, replaced, false, Some(ctx))?
+        .into_iter()
+        .filter(|hit| section_keeps(section, o + d * hit.t))
+        .min_by(|a, b| a.t.total_cmp(&b.t));
+    Some(hit.map(|hit| crate::viewport::Hit::Face { body: hit.body, index: hit.face, point: o + d * hit.t }))
+}
+
 /// The nearest face of every pickable body along the ray, nearest first. Bodies the
 /// viewport hides, ghosts (unless asked for) or stands in for with a preview are skipped,
 /// exactly as the mouse picker skips them.
@@ -240,15 +267,17 @@ fn face_candidates(
     active_bodies: &Option<crate::viewport::ActiveBodyNames>,
     replaced: &[String],
     include_ghosted: bool,
-) -> Vec<Cand> {
+    feedback: Option<&egui::Context>,
+) -> Option<Vec<Cand>> {
     let mut out = Vec::new();
     for (i, b) in st.bodies.iter().enumerate() {
-        if !app.body_visible(&b.name) || replaced.contains(&b.name) {
+        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
             continue;
         }
         let ghosted = crate::viewport::body_faded(app, b, active_bodies);
-        // Ghost Frame Members lets clicks through a member's faces, as the mouse picker does.
-        if (ghosted && !include_ghosted) || crate::viewport::frame_ghosted(app, b) {
+        // Ghost Frame Members lets clicks through a member's faces, as the mouse picker does, and so
+        // does an Isolate's wireframe: only its edges are drawn.
+        if (ghosted && !include_ghosted) || crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) {
             continue;
         }
         if let Some((_, bb)) = bounds.get(i) {
@@ -261,11 +290,15 @@ fn face_candidates(
         // there (a rigid move keeps distances along it), so no moved copy of the mesh is made.
         let (m, place) = b.mesh_in_place();
         let Some((lo, ld)) = crate::viewport::local_ray(&place, input.o, input.d) else { continue };
-        let Some((t, ti)) = crate::pick_index::raycast(app.viewport.pick_index.of(&m).as_deref(), &m, lo, ld) else { continue };
+        let index = app.viewport.pick_index.of(&m);
+        if crate::viewport::postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
+            return None;
+        }
+        let Some((t, ti)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { continue };
         let Some((point, normal)) = refine(&m, ti, t, lo, ld, &place) else { continue };
         out.push(Cand { body: b.name.clone(), face: m.tri_face.get(ti).copied().unwrap_or(0) as usize, point, normal, t, ghosted });
     }
-    out
+    Some(out)
 }
 
 /// The hit point and outward surface normal in world space. A flat face (constant mesh
@@ -393,7 +426,7 @@ pub(crate) fn section_plane_at(app: &SolveApp, pos: Pos2) -> Option<SectionPlane
     let bounds = crate::viewport::body_bounds(app, &st);
     let active_bodies = crate::viewport::active_body_names(app);
     let replaced = app.preview.effective_replaced();
-    let mut cands = face_candidates(app, &st, &bounds, &input, &active_bodies, replaced, false);
+    let mut cands = face_candidates(app, &st, &bounds, &input, &active_bodies, replaced, false, None)?;
     cands.sort_by(|a, b| a.t.total_cmp(&b.t));
     let first_kept = cands.iter().find(|c| section_keeps(&section, c.point)).map(|c| c.t);
     section_cap(app, &st, &bounds, &input, &section, first_kept, false, replaced, &active_bodies).map(|c| c.plane)
@@ -417,14 +450,15 @@ pub(crate) fn body_cut_at(
 ) -> Option<String> {
     let walk_eps = 1e-6 * (1.0 + crate::viewport::scene_radius(app));
     for (i, b) in st.bodies.iter().enumerate() {
-        if !app.body_visible(&b.name) || replaced.contains(&b.name) {
+        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
             continue;
         }
         if !include_ghosted && crate::viewport::body_faded(app, b, active_bodies) {
             continue;
         }
-        // Ghost Frame Members lets picks through a member, its cut too, as `face_candidates` does.
-        if crate::viewport::frame_ghosted(app, b) {
+        // Ghost Frame Members lets picks through a member, its cut too, as `face_candidates` does;
+        // an Isolate's wireframe has no faces to cut.
+        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) {
             continue;
         }
         // A sheet or an open shell has no inside to cut: a ray crossing it once is not within
@@ -492,7 +526,7 @@ fn near_edges(
     let mut best_e: Option<EdgeHit> = None;
     let mut best_v: Option<VertexHit> = None;
     for (i, b) in st.bodies.iter().enumerate() {
-        if !app.body_visible(&b.name) || replaced.contains(&b.name) {
+        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
             continue;
         }
         if !include_ghosted && crate::viewport::body_faded(app, b, active_bodies) {
@@ -524,7 +558,7 @@ fn near_edges(
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
                         if dd <= edge_px + 1.0 && visible(v, body_slack) && best_v.as_ref().is_none_or(|x| dd < x.dist_px) {
-                            best_v = Some(VertexHit { dist_px: dd, point: v });
+                            best_v = Some(VertexHit { body: b.name.clone(), dist_px: dd, point: v });
                         }
                     }
                 }
@@ -540,7 +574,7 @@ fn near_edges(
                 && best_e.as_ref().is_none_or(|x| dd < x.dist_px)
             {
                 let k = seg_param(pos, a, c);
-                best_e = Some(EdgeHit { index: ei, dist_px: dd, point: p0 + (p1 - p0) * f64::from(k) });
+                best_e = Some(EdgeHit { body: b.name.clone(), index: ei, dist_px: dd, point: p0 + (p1 - p0) * f64::from(k) });
             }
         }
     }
@@ -548,12 +582,15 @@ fn near_edges(
 }
 
 struct EdgeHit {
+    /// The body the edge belongs to: a hit reports it only on that body.
+    body: String,
     index: usize,
     dist_px: f32,
     point: Vec3,
 }
 
 struct VertexHit {
+    body: String,
     dist_px: f32,
     point: Vec3,
 }
@@ -606,6 +643,9 @@ fn hit_json(
     edge: Option<&EdgeHit>,
     vertex: Option<&VertexHit>,
 ) -> Value {
+    // An edge or vertex is reported only on the body it belongs to.
+    let edge = edge.filter(|e| e.body == c.body);
+    let vertex = vertex.filter(|v| v.body == c.body);
     let mut j = json!({
         "pixel": input.raw,
         "body": c.body,
@@ -689,7 +729,7 @@ fn cloud_candidates(
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut best_depth = max_depth;
+    // Every cloud is searched to the same depth: the nearest across clouds is chosen after.
     for raw_cloud in solidcraft_engine::view::shown_point_clouds(&app.session) {
         if raw_cloud.is_empty() {
             continue;
@@ -701,28 +741,18 @@ fn cloud_candidates(
             Some(pos) => {
                 let px = point_px.unwrap_or_else(|| ((cloud.point_size as f32) * 0.5 + 2.0).max(6.0));
                 let (a, b) = crate::pick_index::reach(proj, pos, px);
-                solidcraft_engine::point_cloud_pick::pick_cloud_screen(&cloud, index.as_deref(), input.o, input.d, a, b, best_depth, section, |w| {
+                solidcraft_engine::point_cloud_pick::pick_cloud_screen(&cloud, index.as_deref(), input.o, input.d, a, b, max_depth, section, |w| {
                     proj.to_screen(w).map(|sp| sp.distance(pos)).filter(|d| *d <= px)
                 })
                 .map(|(h, dpx)| (h, Some(dpx)))
             }
-            None => solidcraft_engine::point_cloud_pick::pick_cloud_ray(
-                &cloud,
-                index.as_deref(),
-                input.o,
-                input.d,
-                cloud_radius,
-                0.0,
-                best_depth,
-                section,
-            )
-            .map(|h| (h, None)),
-        };
-        if let Some((h, dpx)) = hit {
-            if !all {
-                best_depth = Some(best_depth.map_or(h.depth, |cur| cur.min(h.depth)));
+            None => {
+                solidcraft_engine::point_cloud_pick::pick_cloud_ray(&cloud, index.as_deref(), input.o, input.d, cloud_radius, 0.0, max_depth, section)
+                    .map(|h| (h, None))
             }
-            out.push((h, dpx));
+        };
+        if let Some(h) = hit {
+            out.push(h);
         }
     }
     out.sort_by(|a, b| a.0.depth.total_cmp(&b.0.depth));

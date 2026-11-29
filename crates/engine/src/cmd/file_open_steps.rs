@@ -35,6 +35,13 @@ pub struct OpenSteps {
     checked: Option<Option<solidcraft_io::ProvenanceReport>>,
     /// The file's provenance records, read with the design.
     chain: Option<solidcraft_io::ProvenanceChain>,
+    /// What reading the bodies of linked designs said, of a design saved without them.
+    linked: Vec<String>,
+    /// Whether the design's saves keep the bodies of linked designs ([`Session::linked_bodies`]).
+    linked_bodies: bool,
+    /// The design as a model cache another build computed has it, to show while it is
+    /// evaluated here ([`Self::take_provisional`]).
+    provisional: Option<Session>,
 }
 
 impl OpenSteps {
@@ -64,6 +71,18 @@ impl OpenSteps {
         let signed = file.signed;
         let checked = verify.then_some(file.report);
         super::super::component_link::resolve_design_links(&mut doc, Some(path));
+        let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
+        let linked = super::super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, which);
+        // A cache another build computed is shown while the design is evaluated, as `doc.open`
+        // gives it; never for a signed file, whose signature does not cover a cache.
+        let provisional =
+            file.stale.as_ref().filter(|_| !file.signed).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(|provisional| {
+                let mut provisional = provisional.located_with(Some(path), chain.clone());
+                provisional.disk = disk;
+                provisional
+            });
+        drop(file.stale);
+        let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
         let visibility = std::mem::take(&mut doc.visibility);
@@ -85,8 +104,17 @@ impl OpenSteps {
             model: adopted.unwrap_or_else(|| under(validation)),
             checked,
             chain,
+            linked,
+            linked_bodies,
+            provisional,
         };
         Ok(Some(steps))
+    }
+
+    /// The design as the file's model cache from another build has it ([`Session::provisional`]),
+    /// to show while this build evaluates it: once, and only when the file keeps such a cache.
+    pub fn take_provisional(&mut self) -> Option<Session> {
+        self.provisional.take()
     }
 
     /// The file being opened.
@@ -141,8 +169,9 @@ impl OpenSteps {
             // `Session::opened` keeps.
             self.model.evaluate_shared(&self.doc);
         }
-        let opened = Session::with_model(self.doc, self.visibility, self.model).located_with(Some(&self.path), self.chain.clone());
-        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.chain)
+        let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
+            .located_with(Some(&self.path), self.chain.clone());
+        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.chain, self.linked)
     }
 }
 

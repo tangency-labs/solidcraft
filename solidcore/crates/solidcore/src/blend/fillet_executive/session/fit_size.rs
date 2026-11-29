@@ -35,21 +35,214 @@ use crate::blend::fillet_executive::session::ball_regular::{
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_executive::FitKind;
 use crate::blend::fillet_solver::p1::{
-    test_manifold_tangent_rollover, FilletSolverType, SeamDomain,
+    test_manifold_tangent_rollover, FilletSolverType, FilletSurfaceGeneratorType, SeamDomain,
 };
-use crate::error::{Result, SolidError};
+use crate::error::blend::{BlendFailure, SolverFailure};
+use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
+use crate::query::api_queries::edge_bounding_box;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
-use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "blend::fillet_executive::session::fit_size";
+
+/// A constant concave round on a closed perpendicular extrusion loses its wall rail when
+/// the radius exceeds the wall's height. The centre is one radius above the base plane,
+/// and its wall contact is at the same height because the extrusion's normals are
+/// perpendicular to its axis. At equality the rail can use the cap rim, consuming the wall.
+/// This is a closed bound. Identify the failed side edge as the wall's axial seam, and
+/// require the whole wall to end at one coplanar rim.
+pub(super) fn closed_wall_seam_fit(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &SolverObject,
+    seam: EdgeId,
+) -> Result<Option<f64>> {
+    use crate::curve::curve::CurveKind;
+    let base = solver.base();
+    if rolls_a_ball(solver) != (true, false)
+        || !base.fillet_surface_generator().is_some_and(|generator| {
+            generator.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+        })
+        || base.rolled_faces.iter().any(Option::is_some)
+    {
+        return Ok(None);
+    }
+    let (Some(first), Some(second), Some(offset)) =
+        (base.edgeuse(0)?, base.edgeuse(1)?, base.surface(0)?)
+    else {
+        return Ok(None);
+    };
+    let (Some(blended), Some(first_face), Some(second_face)) = (
+        eu::edge(target, first)?,
+        eu::face(target, first)?,
+        eu::face(target, second)?,
+    ) else {
+        return Ok(None);
+    };
+    if !edge::is_closed(target, blended)? {
+        return Ok(None);
+    }
+    let (Some(first_surface), Some(second_surface)) = (
+        crate::topology::face::p2::surface(target, first_face)?,
+        crate::topology::face::p2::surface(target, second_face)?,
+    ) else {
+        return Ok(None);
+    };
+    let (wall, wall_surface, floor_face, floor) =
+        match (first_surface.kind(), second_surface.kind()) {
+            (wall, SurfaceKind::Plane(floor)) => (first_face, wall, second_face, floor),
+            (SurfaceKind::Plane(floor), wall) => (second_face, wall, first_face, floor),
+            _ => return Ok(None),
+        };
+    // The record adapter can store the extrusion as its exact B-spline net.
+    let axis = match wall_surface {
+        SurfaceKind::SurfOfExtrusion(extrusion) => extrusion.extrusion_vector(),
+        SurfaceKind::BSpline(net) => {
+            use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+            let Some(extrusion) = SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, net, 1.0)?
+            else {
+                return Ok(None);
+            };
+            extrusion.extrusion_vector()
+        }
+        _ => return Ok(None),
+    };
+    let (floor_point, normal, _) = floor.is_planar();
+    let along_normal = |direction: Vec3| {
+        let length = direction.length();
+        length.is_finite()
+            && length > EFF_ZERO
+            && direction.cross(normal).length() <= EFF_ZERO * length
+    };
+    if !along_normal(axis) || !edge::face_on_both_sides(target, seam, wall)? {
+        return Ok(None);
+    }
+    let Some(seam_curve) = edge::evaluation_curve(target, seam)? else {
+        return Ok(None);
+    };
+    // An iso-curve of the extrusion can store the line as a degree-one spline.
+    let linear = match seam_curve.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(curve) => curve.degree()? == 1 && curve.number_control_points()? == 2,
+        _ => false,
+    };
+    let ends = seam_curve.ends(k)?;
+    if !linear || !along_normal(ends.end - ends.start) {
+        return Ok(None);
+    }
+    let wall_edges = crate::topology::face::p4::edges(target, wall, None, false, None)?;
+    let mut far_edges = wall_edges
+        .into_iter()
+        .filter(|&e| e != seam && e != blended);
+    let Some(rim) = far_edges.next() else {
+        return Ok(None);
+    };
+    if far_edges.next().is_some() || !edge::is_closed(target, rim)? {
+        return Ok(None);
+    }
+    let (Some(foot), Some(top)) = (
+        edge::start_vertex(target, blended)?,
+        edge::start_vertex(target, rim)?,
+    ) else {
+        return Ok(None);
+    };
+    let ends = edge::start_end_vertices(target, seam)?;
+    if foot == top || (ends != (Some(foot), Some(top)) && ends != (Some(top), Some(foot))) {
+        return Ok(None);
+    }
+    let mut caps = edge::faces(target, rim, None)?
+        .into_iter()
+        .filter(|&face| face != wall);
+    let Some(cap) = caps.next() else {
+        return Ok(None);
+    };
+    if caps.next().is_some()
+        || cap == floor_face
+        || crate::topology::face::p4::edges(target, cap, None, false, None)?.as_slice() != [rim]
+    {
+        return Ok(None);
+    }
+    let Some(cap_surface) = crate::topology::face::p2::surface(target, cap)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Plane(cap_plane) = cap_surface.kind() else {
+        return Ok(None);
+    };
+    let (cap_point, cap_normal, _) = cap_plane.is_planar();
+    if !along_normal(cap_normal) {
+        return Ok(None);
+    }
+    let height = (cap_point - floor_point).dot(normal).abs();
+    let radius = offset.surface.offset_distance().abs();
+    if !(height.is_finite() && height > 0.0 && radius > height) {
+        return Ok(None);
+    }
+    // The floor rail is at most one radius from the selected edge. Exclude a nearer
+    // floor rim using the exact edge geometry's enclosing boxes, without solving a blend.
+    let mut rail_bound = edge_bounding_box(k, target, blended, false)?;
+    rail_bound.expand_absolute(height);
+    for e in crate::topology::face::p4::edges(target, floor_face, None, false, None)? {
+        if e != blended && !rail_bound.are_disjoint(&edge_bounding_box(k, target, e, false)?, 0.0) {
+            return Ok(None);
+        }
+    }
+    Ok(crate::blend::fillet_solver::p5::is_concave_edge(k, target, blended)?.then_some(height))
+}
+
+/// Why a rail of [`Through`] has its base surface and domain: [`ball_through_at`] refuses a
+/// face index past 1, and both arrays hold one entry per face of the solver.
+const RAIL_IS_A_FACE: &str =
+    "the ball's face index is checked to be 0 or 1, and the bases and domains hold one per face";
+
+/// Why the solver's offset surface is there when [`Through::toward`] reads it:
+/// [`ball_through_at`] reads both before it builds a `Through`, and the drops remove neither.
+const SURFACES_CHECKED: &str =
+    "both offset surfaces of the solver are read before the ball's search starts, and the search removes neither";
+
+/// Why a curve's evaluation holds its tangent: the evaluation asks for the first derivative,
+/// and returns the point and each derivative asked for.
+const FIRST_DERIVATIVE_ASKED: &str =
+    "the curve is evaluated with its first derivative, which the evaluation returns after the point";
+
+/// A reviewed defect, `why` saying why the missing thing is there (status
+/// `SM_ERR_NULL_POINTER`, the fork's `NER`, as the phrase cause it replaces had).
+fn null_defect(why: &'static str) -> SolidError {
+    Failure::new(OP, BlendFailure::Defect { why })
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error()
+}
+
+/// The caller's solver without an offset surface it reads
+/// ([`SolverFailure::OffsetSurfaceMissing`]): the solver is the caller's, built and passed
+/// in through the public fits, so its state is the caller's input. Status
+/// `SM_ERR_NULL_POINTER`, the fork's `NER`, as the phrase cause it replaces had.
+fn offset_surface_missing() -> SolidError {
+    Failure::new(
+        OP,
+        BlendFailure::Solver(SolverFailure::OffsetSurfaceMissing),
+    )
+    .with_status(SM_ERR_NULL_POINTER)
+    .into_error()
+}
+
+/// The target's edge use `id` without its edge: caller-body state.
+fn edgeuse_without_edge(id: EdgeuseId) -> SolidError {
+    SolidError::blend_at(OP, BlendFailure::EdgeUseWithoutEdge, EntityRef::Edgeuse(id))
+}
+
+/// The target's edge `id` without a curve: caller-body state.
+fn edge_without_curve(id: EdgeId) -> SolidError {
+    SolidError::blend_at(OP, BlendFailure::EdgeWithoutCurve, EntityRef::Edge(id))
+}
 
 /// `lSteps`: the steps along an edge or the search.
 const STEPS: usize = 32;
@@ -95,12 +288,12 @@ impl Through {
         let base = self
             .bases
             .get(rail)
-            .ok_or_else(|| SolidError::blend_missing(OP, "the rail's base surface"))?;
+            .ok_or_else(|| null_defect(RAIL_IS_A_FACE))?;
         let mut on = base.evaluate_point(k, uv)?;
         let slot = solver
             .base_mut()
             .surface_mut(rail)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+            .ok_or_else(|| null_defect(SURFACES_CHECKED))?;
         let off = slot.surface.surface.evaluate_point_extending(k, uv)?;
         if let Some(extended) = slot.surface.surface.extended_base_surface() {
             if !base.natural_uv_domain_with_nurb(k)?.contains_point(uv, 0.0)
@@ -127,7 +320,10 @@ impl Through {
 /// # Errors
 ///
 /// Those of the drops and evaluations; `SM_ERR_NULL_POINTER` without both offset surfaces
-/// or an edge curve.
+/// ([`SolverFailure::OffsetSurfaceMissing`]), the solver's edge use
+/// ([`SolverFailure::SolverEdgeUseMissing`]) or an edge curve;
+/// [`BlendFailure::SolverFaceIndexInvalid`](crate::error::blend::BlendFailure::SolverFaceIndexInvalid)
+/// for `lk` past 1.
 pub fn ball_through(
     k: &Kernel,
     target: &Brep,
@@ -151,15 +347,17 @@ fn ball_through_at(
     max: f64,
     ratio: Option<[f64; 2]>,
 ) -> Result<Option<(f64, f64, f64)>> {
+    if lk > 1 {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::SolverFaceIndexInvalid { index: lk },
+        ));
+    }
     let ratio = ratio.unwrap_or([1.0, 1.0]);
     let (bases, radii) = {
         let base = solver.base();
-        let s0 = base
-            .surface(0)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
-        let s1 = base
-            .surface(1)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?;
+        let s0 = base.surface(0)?.ok_or_else(offset_surface_missing)?;
+        let s1 = base.surface(1)?.ok_or_else(offset_surface_missing)?;
         (
             [
                 s0.surface.base_surface().clone(),
@@ -193,10 +391,7 @@ fn ball_through_at(
         foot_at: Point3::UNDEF,
     };
     let (Some(base_k), Some(domain_k)) = (st.bases.get(lk), st.domains.get(lk)) else {
-        return Err(SolidError::blend_missing(
-            OP,
-            "the rail's base surface and domain",
-        ));
+        return Err(null_defect(RAIL_IS_A_FACE));
     };
     let drop = base_k.drop_point::<NoObject>(k, q, domain_k, &DropPointOptions::default())?;
     if !drop.success {
@@ -211,10 +406,7 @@ fn ball_through_at(
     let h = |st: &mut Through, solver: &mut SolverObject, rho: f64| -> Result<Option<f64>> {
         let c = q + n * (rho * ratio_k);
         let (Some(base_j), Some(domain_j)) = (st.bases.get(lj), st.domains.get(lj)) else {
-            return Err(SolidError::blend_missing(
-                OP,
-                "the other rail's base surface and domain",
-            ));
+            return Err(null_defect(RAIL_IS_A_FACE));
         };
         let foot = base_j.drop_point::<NoObject>(
             k,
@@ -265,14 +457,11 @@ fn ball_through_at(
         let _ = h(&mut st, solver, rho)?;
         let chord = q.distance(st.foot_at);
         // the ball's centre square to the filleted edge within it, not past an end
-        let edgeuse = solver
-            .base()
-            .edgeuse(0)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's edge use"))?;
-        let e = eu::edge(target, edgeuse)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the edge use's edge"))?;
-        let curve = edge::evaluation_curve(target, e)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the edge's curve"))?;
+        let edgeuse = solver.base().edgeuse(0)?.ok_or_else(|| {
+            SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
+        })?;
+        let e = eu::edge(target, edgeuse)?.ok_or_else(|| edgeuse_without_edge(edgeuse))?;
+        let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
         let ivl = edge::interval(target, e)?;
         let dropped = curve.drop_point(
             k,
@@ -290,6 +479,126 @@ fn ball_through_at(
         return Ok(found.then_some((rho, chord, dropped.parameter)));
     }
     Ok(None)
+}
+
+/// Not the fork's (#20314): the radius at which the corner of two constant balls `a` and `b`
+/// that roll on one face, meeting at `corner`, leaves that face: the ball of that radius
+/// touching the face at a point of its boundary (an edge not at the corner, nor blended) and
+/// the other face of each, `a`'s and `b`'s ([`ball_through`] of each through that point,
+/// equal there), the least over the boundary. It is the corner's own contact with the face,
+/// placed on the face's boundary; [`largest_size_on_its_faces`] sizes each rail alone and
+/// skips the side edges at its ends, which this contact runs onto. `None` where the two do not
+/// share a face, or no boundary point holds the two balls as one.
+///
+/// # Errors
+///
+/// Those of [`ball_through`] and the topology lookups.
+pub fn corner_leaves_face(
+    k: &Kernel,
+    target: &Brep,
+    a: &mut SolverObject,
+    b: &mut SolverObject,
+    corner: VertexId,
+) -> Result<Option<f64>> {
+    let faces_of = |s: &SolverObject| -> Result<[Option<FaceId>; 2]> {
+        let mut out = [None, None];
+        for (rail, slot) in out.iter_mut().enumerate() {
+            if let Some(edgeuse) = s.base().edgeuse(rail)? {
+                *slot = eu::face(target, edgeuse)?;
+            }
+        }
+        Ok(out)
+    };
+    let blended_of = |s: &SolverObject| -> Result<Option<EdgeId>> {
+        match s.base().edgeuse(0)? {
+            Some(edgeuse) => eu::edge(target, edgeuse),
+            None => Ok(None),
+        }
+    };
+    let (fa, fb) = (faces_of(a)?, faces_of(b)?);
+    let mut shared = None;
+    for (ra, f) in fa.iter().enumerate() {
+        let Some(f) = f else { continue };
+        if let Some(rb) = fb.iter().position(|g| *g == Some(*f)) {
+            shared = Some((*f, ra, rb));
+            break;
+        }
+    }
+    let Some((face, ra, rb)) = shared else {
+        return Ok(None);
+    };
+    let Some(radius) = a
+        .base()
+        .surface(0)?
+        .map(|s| s.surface.offset_distance().abs())
+    else {
+        return Ok(None);
+    };
+    // the bound is looked for up to twice the blend's own size, as for a rail alone
+    let max = 2.0 * radius;
+    let blended = [blended_of(a)?, blended_of(b)?];
+    let mut found: Option<f64> = None;
+    for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
+        if blended.contains(&Some(e)) {
+            continue;
+        }
+        let p0 = edge::vertex(target, e)?;
+        let p1 = edge::other_vertex(target, e, p0)?;
+        if p0 == Some(corner) || p1 == Some(corner) {
+            continue;
+        }
+        let Some(curve) = edge::evaluation_curve(target, e)? else {
+            continue;
+        };
+        let curve = curve.clone();
+        let ivl = edge::interval(target, e)?;
+        // the two balls through the boundary point at t: their radii's difference and mean
+        let gap =
+            |a: &mut SolverObject, b: &mut SolverObject, t: f64| -> Result<Option<(f64, f64)>> {
+                let q = curve.evaluate_point(k, ivl.evaluate(smos_max(0.0, smos_min(1.0, t))))?;
+                let x = ball_through(k, target, a, ra, q, max, None)?;
+                let y = ball_through(k, target, b, rb, q, max, None)?;
+                Ok(match (x, y) {
+                    (Some((x, _)), Some((y, _))) => Some((x - y, 0.5 * (x + y))),
+                    _ => None,
+                })
+            };
+        let mut previous: Option<(f64, f64)> = None;
+        for j in 0..=STEPS {
+            let t = j as f64 / STEPS as f64;
+            let here = gap(a, b, t)?.map(|(d, _)| (t, d));
+            if let (Some((t0, d0)), Some((t1, d1))) = (previous, here) {
+                if d0 == 0.0 || d0.signum() != d1.signum() {
+                    // bisect the sign change of the difference: there the two balls are one
+                    let (mut lo, mut hi, mut dlo) = (t0, t1, d0);
+                    let mut rho = None;
+                    for _ in 0..60 {
+                        let mid = 0.5 * (lo + hi);
+                        let Some((d, mean)) = gap(a, b, mid)? else {
+                            break;
+                        };
+                        rho = Some(mean);
+                        if d == 0.0 {
+                            break;
+                        }
+                        if d.signum() == dlo.signum() {
+                            lo = mid;
+                            dlo = d;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    if let Some(rho) = rho {
+                        if found.is_none_or(|r| rho < r) {
+                            found = Some(rho);
+                        }
+                    }
+                }
+            }
+            previous = here;
+        }
+    }
+    Ok(found)
 }
 
 /// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)`: the largest size at which this
@@ -339,7 +648,7 @@ pub fn largest_size_on_its_faces(
         if on_edge {
             return Ok(None); // a radius law: no single size
         }
-    } else if solver_type == FilletSolverType::ConstDist {
+    } else if solver_type == FilletSolverType::ConstDist && base.station_setback().is_none() {
         kind = FitKind::Chord; // a ball of any radius, sized by its chord
         max = 20.0 * smos_max(off[0], off[1]);
     } else if solver_type == FilletSolverType::ConstRadius && off[0] > 0.0 && off[1] > 0.0 {
@@ -349,8 +658,7 @@ pub fn largest_size_on_its_faces(
     } else {
         return Ok(None);
     }
-    let blended = eu::edge(target, eu0)?
-        .ok_or_else(|| SolidError::blend_missing(OP, "the edge use's edge"))?;
+    let blended = eu::edge(target, eu0)?.ok_or_else(|| edgeuse_without_edge(eu0))?;
     let v0 = edge::vertex(target, blended)?;
     let ends = [v0, edge::other_vertex(target, blended, v0)?];
     let rolled = solver.base().rolled_faces;
@@ -541,7 +849,8 @@ fn rolls_through(
 ///
 /// # Errors
 ///
-/// Those of the section solves, [`ball_through`] and the evaluations.
+/// Those of the section solves, [`ball_through`] and the evaluations; `SM_ERR_NULL_POINTER` without an offset
+/// surface the fit reads ([`SolverFailure::OffsetSurfaceMissing`]).
 pub fn bands_meet_at(
     k: &Kernel,
     target: &mut Brep,
@@ -561,24 +870,23 @@ pub fn bands_meet_at(
     let own = this
         .base()
         .surface(0)?
-        .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?
+        .ok_or_else(offset_surface_missing)?
         .surface
         .offset_distance()
         .abs();
     let other_own = other
         .base()
         .surface(0)?
-        .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?
+        .ok_or_else(offset_surface_missing)?
         .surface
         .offset_distance()
         .abs();
     if !((other_own - own).abs() <= EFF_ZERO * (1.0 + own)) {
         return Ok(None); // no single size: their radii differ
     }
-    let e = eu::edge(target, edgeuse)?
-        .ok_or_else(|| SolidError::blend_missing(OP, "the edge use's edge"))?;
+    let e = eu::edge(target, edgeuse)?.ok_or_else(|| edgeuse_without_edge(edgeuse))?;
     let curve = edge::evaluation_curve(target, e)?
-        .ok_or_else(|| SolidError::blend_missing(OP, "the edge's curve"))?
+        .ok_or_else(|| edge_without_curve(e))?
         .clone();
     let ivl = edge::interval(target, e)?;
     let side = if mine == 0 {
@@ -612,7 +920,7 @@ pub fn bands_meet_at(
             let q = this
                 .base()
                 .surface(mine)?
-                .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?
+                .ok_or_else(offset_surface_missing)?
                 .surface
                 .base_surface()
                 .evaluate_point(k, pnt.uv_pos(side))?;
@@ -722,7 +1030,8 @@ pub struct OnFace<'s> {
 ///
 /// # Errors
 ///
-/// Those of the evaluations, [`ball_through`] and the topology lookups.
+/// Those of the evaluations, [`ball_through`] and the topology lookups; `SM_ERR_NULL_POINTER` without an offset
+/// surface the fit reads ([`SolverFailure::OffsetSurfaceMissing`]).
 pub fn polygon_fit(
     k: &Kernel,
     target: &Brep,
@@ -753,8 +1062,7 @@ pub fn polygon_fit(
     let mut middle = Point3::new(0.0, 0.0, 0.0);
     let mut ends: Vec<(Point3, Point3)> = Vec::new();
     for &e in &edges {
-        let curve = edge::evaluation_curve(target, e)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the edge's curve"))?;
+        let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
         let ivl = edge::interval(target, e)?;
         let a = curve.evaluate_point(k, ivl.min())?;
         let b = curve.evaluate_point(k, ivl.max())?;
@@ -764,8 +1072,7 @@ pub fn polygon_fit(
     // t (ax x + ay y + b) is edge i's ball radius at (x, y)
     let mut lines: Vec<[f64; 4]> = Vec::new();
     for (&e, &(pa, pb)) in edges.iter().zip(&ends) {
-        let curve = edge::evaluation_curve(target, e)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the edge's curve"))?;
+        let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
         let half = curve.evaluate_point(k, edge::interval(target, e)?.evaluate(0.5))?;
         // straight: its middle on the chord
         let chord = pb - pa;
@@ -808,7 +1115,7 @@ pub fn polygon_fit(
             .solver
             .base()
             .surface(0)?
-            .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?
+            .ok_or_else(offset_surface_missing)?
             .surface
             .offset_distance()
             .abs();
@@ -880,7 +1187,8 @@ pub fn polygon_fit(
 ///
 /// # Errors
 ///
-/// Those of the evaluations, [`ball_through`] and the topology lookups.
+/// Those of the evaluations, [`ball_through`] and the topology lookups; `SM_ERR_NULL_POINTER` without an offset
+/// surface the fit reads ([`SolverFailure::OffsetSurfaceMissing`]).
 pub fn circle_top_fit(
     k: &Kernel,
     target: &Brep,
@@ -939,7 +1247,7 @@ pub fn circle_top_fit(
             * solver
                 .base()
                 .surface(0)?
-                .ok_or_else(|| SolidError::blend_missing(OP, "the solver's offset surface"))?
+                .ok_or_else(offset_surface_missing)?
                 .surface
                 .offset_distance()
                 .abs();
@@ -996,7 +1304,7 @@ pub fn corner_takes_per_radius(
         let tangent = pv
             .get(1)
             .copied()
-            .ok_or_else(|| SolidError::blend_missing(OP, "the curve's tangent"))?;
+            .ok_or_else(|| null_defect(FIRST_DERIVATIVE_ASKED))?;
         *d = (if at_start { tangent } else { -tangent }).unitize()?;
     }
     let Some(&along) = dir.get(this) else {
@@ -1219,7 +1527,7 @@ fn arc_candidates(
     radius: f64,
     ends: [(f64, f64); 3],
 ) -> Vec<(f64, f64)> {
-    let angle = |(x, y): (f64, f64)| (y - oy).atan2(x - ox);
+    let angle = |(x, y): (f64, f64)| det::atan2(y - oy, x - ox);
     let turn = |a: f64, from: f64| (a - from).rem_euclid(crate::math::TWO_PI);
     let [s, m, f] = ends.map(angle);
     let [(sx, sy), _, (fx, fy)] = ends;
@@ -1252,10 +1560,10 @@ fn arc_candidates(
     let (vx, vy) = (-ox, -2.0 * r - oy);
     let l = (vx * vx + vy * vy).sqrt();
     if l > radius {
-        let phi = (radius / l).acos();
+        let phi = det::acos(radius / l);
         let (ux, uy) = (vx / l, vy / l);
         for sign in [1.0, -1.0] {
-            let (sn, cs) = (sign * phi).sin_cos();
+            let (sn, cs) = det::sin_cos(sign * phi);
             points.push((
                 ox + radius * (ux * cs - uy * sn),
                 oy + radius * (ux * sn + uy * cs),
@@ -1480,5 +1788,48 @@ mod tests {
         assert!((at(-TIP, 0.0) - TIP * TIP / (4.0 * R)).abs() <= 1e-12 * TIP * TIP);
         assert!((at(-R, -R) - R).abs() <= 1e-12 * R);
         assert!((at(-TIP, -R) - 184.033_068_783_068_8).abs() < 1e-9);
+    }
+
+    /// A face index past the solver's two is the caller's input, refused before it is read:
+    /// `1 - lk` would underflow (a debug panic, a release wrap to a missing surface's
+    /// `SM_ERR_NULL_POINTER`). Review of #20927.
+    #[test]
+    fn a_face_index_past_the_solvers_two_is_invalid_input() {
+        use crate::blend::fillet_executive::session::SolverObject;
+        use crate::blend::fillet_solver::p1::FilletSolver;
+        use crate::blend::fillet_standard_solver::p1::ConstantDistanceFs;
+        let k = crate::Kernel::default();
+        let target = crate::Brep::new();
+        let mut solver = SolverObject::ConstantDistance(Box::new(ConstantDistanceFs {
+            solver: FilletSolver::new(1e-6, 0.5, 0.03),
+            distance: 1.0,
+        }));
+        for lk in [2, 7, usize::MAX] {
+            let e = super::ball_through(
+                &k,
+                &target,
+                &mut solver,
+                lk,
+                crate::math::Point3::new(0.0, 0.0, 0.0),
+                1.0,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                e.blend_failure(),
+                Some(&crate::error::blend::BlendFailure::SolverFaceIndexInvalid { index: lk }),
+                "{e:?}"
+            );
+            assert_eq!(
+                e.kind(),
+                crate::error::ErrorKind::InvalidInput,
+                "lk {lk}: {e:?}"
+            );
+            assert_eq!(
+                e.upstream_status(),
+                Some(crate::error::SM_ERR_INVALID_INPUT),
+                "lk {lk}: {e:?}"
+            );
+        }
     }
 }

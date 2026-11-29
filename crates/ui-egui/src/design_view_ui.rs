@@ -8,11 +8,12 @@
 
 use std::path::Path;
 
-use crate::app_bar::{TabAction, TabMenuRow};
+use crate::app_bar::TabAction;
+use crate::ui_kit::Item;
 use crate::{SolveApp, documents, new_window, ui_kit};
 use solidcraft_views::ViewKind;
 
-/// Menu row ids of a view's right-click menu ([`VIEW_MENU`]).
+/// Menu row ids of a view's right-click menu ([`view_menu_definition`]).
 pub const VIEW_RENAME: &str = "view.rename";
 pub const VIEW_DUPLICATE: &str = "view.duplicate";
 pub const VIEW_BESIDE: &str = "view.beside";
@@ -37,43 +38,70 @@ pub const SWITCHER_OPEN: &str = "switcher.open";
 pub const SWITCHER_REOPEN: &str = "switcher.reopen";
 pub const SWITCHER_AS_TABS: &str = "switcher.as_tabs";
 
-pub const MOVE_TO_WINDOW_MENU: TabMenuRow<'static> = TabMenuRow::new(VIEW_MOVE_TO_WINDOW, "multi_window.move_to_window", "")
-    .with_icon(solidcraft_ui_kit::icons::window_icon(false), None)
-    .for_local_view()
-    .with_children(&[TabMenuRow::new(VIEW_NEW_WINDOW, "multi_window.new_window", "").with_icon(solidcraft_ui_kit::icons::window_icon(false), None)]);
+/// Shared menu definition for moving a view; window choices are filled by the caller.
+pub(crate) fn move_to_window_menu() -> Item {
+    let mut item = tab_menu_rules(
+        tab_menu_item(VIEW_MOVE_TO_WINDOW, "multi_window.move_to_window", "", solidcraft_ui_kit::icons::window_icon(false)),
+        &["needs_local_view"],
+    );
+    item.children = vec![tab_menu_item(VIEW_NEW_WINDOW, "multi_window.new_window", "", solidcraft_ui_kit::icons::window_icon(false))];
+    item
+}
 
-/// A view's right-click menu in three groups set apart by lines: rename, copy and move; close
-/// views; close the design.
-pub const VIEW_MENU: &[TabMenuRow<'static>] = &[
-    TabMenuRow::new(VIEW_RENAME, "Rename view", "F2").with_icon("rename", None).for_local_view(),
-    TabMenuRow::new(VIEW_DUPLICATE, "Duplicate view", "").with_icon("duplicate", None).for_local_view(),
-    TabMenuRow::new("view.compass", "view_compass.visibility", "").separated().for_local_view(),
-    TabMenuRow::new(VIEW_BESIDE, "Show beside", "").with_icon("tiles", None).for_local_view(),
-    TabMenuRow::new("view.place", "design_view.place", "").with_icon("tiles", None).needing_others().for_local_view(),
-    MOVE_TO_WINDOW_MENU,
-    TabMenuRow::new(VIEW_RETURN, "view_menu.return", "").with_icon(solidcraft_ui_kit::icons::window_icon(true), None).needing_remote_view(),
-    TabMenuRow::new(VIEW_CLOSE, "Close view", "Ctrl+W").with_icon("close", None).separated(),
-    TabMenuRow::new(VIEW_CLOSE_OTHERS, "Close other views", "").needing_others().for_local_view(),
-    TabMenuRow::new(VIEW_CLOSE_RIGHT, "Close views to the right", "").needing_others().for_local_view(),
-    TabMenuRow::new(DESIGN_CLOSE, "Close design", "Ctrl+Shift+W").with_icon("close", None).separated(),
-];
+pub(crate) fn tab_menu_item(id: &str, label: &str, key: &str, icon: &str) -> Item {
+    Item::action(id, label, icon).key(key)
+}
+
+pub(crate) fn tab_menu_rules(mut item: Item, rules: &[&str]) -> Item {
+    let mut flags = serde_json::Map::new();
+    for rule in rules {
+        flags.insert((*rule).to_string(), serde_json::Value::Bool(true));
+    }
+    item.params = Some(serde_json::json!({"_tab_menu":flags}));
+    item
+}
+
+/// A view's right-click actions, grouped with ordinary separator nodes.
+pub(crate) fn view_menu_definition() -> Vec<Item> {
+    let local = |item| tab_menu_rules(item, &["needs_local_view"]);
+    let other_local = |item| tab_menu_rules(item, &["needs_local_view", "needs_others"]);
+    vec![
+        local(tab_menu_item(VIEW_RENAME, "Rename view", "F2", "rename")),
+        local(tab_menu_item(VIEW_DUPLICATE, "Duplicate view", "", "duplicate")),
+        Item::sep(),
+        local(tab_menu_item("view.compass", "view_compass.visibility", "", "")),
+        local(tab_menu_item(VIEW_BESIDE, "Show beside", "", "tiles")),
+        other_local(tab_menu_item("view.place", "design_view.place", "", "tiles")),
+        move_to_window_menu(),
+        tab_menu_rules(tab_menu_item(VIEW_RETURN, "view_menu.return", "", solidcraft_ui_kit::icons::window_icon(true)), &["needs_remote_view"]),
+        Item::sep(),
+        tab_menu_item(VIEW_CLOSE, "Close view", "Ctrl+W", "close"),
+        other_local(tab_menu_item(VIEW_CLOSE_OTHERS, "Close other views", "", "")),
+        other_local(tab_menu_item(VIEW_CLOSE_RIGHT, "Close views to the right", "", "")),
+        Item::sep(),
+        tab_menu_item(DESIGN_CLOSE, "Close design", "Ctrl+Shift+W", "close"),
+    ]
+}
 
 pub(crate) fn window_menu_entries(app: &SolveApp) -> Vec<(String, String)> {
     crate::view_windows::window_choices(app).iter().map(|choice| (format!("{WINDOW_PREFIX}{}", choice.id), choice.label.clone())).collect()
 }
 
-pub(crate) fn window_menu_rows<'a>(app: &SolveApp, entries: &'a [(String, String)]) -> Vec<TabMenuRow<'a>> {
+pub(crate) fn window_menu_rows(app: &SolveApp, entries: &[(String, String)]) -> Vec<Item> {
     let current = app.view_windows.current_window();
-    let mut new = MOVE_TO_WINDOW_MENU.children[0];
+    let mut new = tab_menu_item(VIEW_NEW_WINDOW, "multi_window.new_window", "", solidcraft_ui_kit::icons::window_icon(false));
     if !crate::view_windows::can_create(app) {
-        new.disabled_tip = Some(app.tr("multi_window.too_many"));
+        new.enabled = false;
+        new.tip = Some(tr!(app, "multi_window.too_many").to_string());
     }
-    [new, TabMenuRow::heading(app.tr("multi_window.open_windows")).separated()]
+    [new, Item::sep(), Item::heading(tr!(app, "multi_window.open_windows"))]
         .into_iter()
         .chain(entries.iter().map(|(id, label)| {
             let here = window_menu_target(id) == Some(current);
-            let label = if here { app.tr("view_layout.this_window") } else { label };
-            TabMenuRow { checked: here, ..TabMenuRow::new(id, label, "").with_icon(solidcraft_ui_kit::icons::window_icon(here), None) }
+            let label = if here { tr!(app, "view_layout.this_window") } else { label };
+            let mut item = tab_menu_item(id, label, "", solidcraft_ui_kit::icons::window_icon(here));
+            item.checked = Some(here);
+            item
         }))
         .collect()
 }
@@ -82,45 +110,60 @@ pub(crate) fn window_menu_target(id: &str) -> Option<u32> {
     id.strip_prefix(WINDOW_PREFIX)?.parse().ok()
 }
 
-pub(crate) fn view_menu_rows<'a>(app: &SolveApp, window_rows: &'a [TabMenuRow<'a>]) -> Vec<TabMenuRow<'a>> {
+pub(crate) fn view_menu_rows(app: &SolveApp, window_rows: &[Item]) -> Vec<Item> {
     let pop_out = app.view_windows.is_child();
     let can_move = crate::view_windows::supports_pop_out(app);
-    VIEW_MENU
-        .iter()
-        .copied()
+    view_menu_definition()
+        .into_iter()
         .filter(|row| (row.id != VIEW_MOVE_TO_WINDOW || can_move) && (row.id != DESIGN_CLOSE || !pop_out))
-        .map(|row| if row.id == VIEW_MOVE_TO_WINDOW { row.with_children(window_rows) } else { row })
+        .map(|mut row| {
+            if row.id == VIEW_MOVE_TO_WINDOW {
+                row.children = window_rows.to_vec();
+            }
+            row
+        })
         .collect()
 }
 
-/// The "+" menu: a header, one row per view kind with its icon in the kind's accent (`dark` picks
-/// the accent for the menu's ground), then copy the shown view and bring back the last closed one.
-pub fn plus_menu(dark: bool) -> Vec<TabMenuRow<'static>> {
-    let kind = |id, label: &'static str, icon| TabMenuRow::new(id, label, "").with_icon(icon, Some(crate::workspace::view_icon_colour(label, dark)));
+/// The plus menu retains the original view glyphs and their theme-derived colours.
+pub fn plus_menu(dark: bool) -> Vec<Item> {
+    let kind = |id, label: &'static str, icon: &'static str| {
+        let mut item = tab_menu_item(id, label, "", icon);
+        let ink = crate::workspace::view_icon_colour(label, dark);
+        item.icon = ui_kit::ItemIcon::paint_named(icon, move |p, r, opacity| {
+            let mut p = p.clone();
+            p.multiply_opacity(opacity);
+            crate::app_bar::paint_view_glyph(&p, r, icon, ink);
+        });
+        item
+    };
     vec![
-        TabMenuRow::heading("Open as a view"),
+        Item::heading("Open as a view"),
         kind("plus.model", "Model", "model"),
         kind("plus.sheet", "Sheet", "sheet"),
         kind("plus.render", "Render", "render"),
         kind("plus.animation", "Animation", "animation"),
-        TabMenuRow::new(PLUS_BESIDE, "Another angle of this view", "").with_icon("tiles", None).separated(),
-        TabMenuRow::new(PLUS_DUPLICATE, "Duplicate this view", "").with_icon("duplicate", None),
-        TabMenuRow::new(PLUS_REOPEN, "Reopen closed view", "Ctrl+Shift+T").with_icon("reopen", None),
+        Item::sep(),
+        tab_menu_item(PLUS_BESIDE, "Another angle of this view", "", "tiles"),
+        tab_menu_item(PLUS_DUPLICATE, "Duplicate this view", "", "duplicate"),
+        tab_menu_item(PLUS_REOPEN, "Reopen closed view", "Ctrl+Shift+T", "reopen"),
     ]
 }
 
-/// The Layout button's menu: one row for each way to arrange the views in the window.
-pub fn layout_menu() -> Vec<TabMenuRow<'static>> {
-    vec![
-        TabMenuRow::new("layout.single", "Single view", ""),
-        TabMenuRow::new("layout.side_by_side", "Two side by side", ""),
-        TabMenuRow::new("layout.stacked", "Two stacked", ""),
-        TabMenuRow::new("layout.large_and_two", "One large and two small", ""),
-        TabMenuRow::new("layout.grid", "Two by two", ""),
-        TabMenuRow::new("fill.angle", "A new angle of this view", ""),
-        TabMenuRow::new("fill.standard", "Standard angles: front, right, top", ""),
-        TabMenuRow::new("fill.picker", "Empty cells that ask", ""),
+pub fn layout_menu() -> Vec<Item> {
+    [
+        ("layout.single", "Single view"),
+        ("layout.side_by_side", "Two side by side"),
+        ("layout.stacked", "Two stacked"),
+        ("layout.large_and_two", "One large and two small"),
+        ("layout.grid", "Two by two"),
+        ("fill.angle", "A new angle of this view"),
+        ("fill.standard", "Standard angles: front, right, top"),
+        ("fill.picker", "Empty cells that ask"),
     ]
+    .into_iter()
+    .map(|(id, label)| tab_menu_item(id, label, "", ""))
+    .collect()
 }
 
 /// The id of the shown design's view at place `index`.
@@ -136,6 +179,7 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, action: TabAction) -> boo
                 documents::view_activate(app, id);
             }
         }
+        TabAction::CollapseViews(collapsed) => documents::view_collapse(app, collapsed),
         TabAction::ReturnView(i) => {
             if let Some(id) = view_id(app, i) {
                 let window = app.view_windows.current_window();
@@ -222,7 +266,6 @@ fn view_menu(app: &mut SolveApp, index: usize, id: &str) -> bool {
 
 pub(crate) fn window_layout(app: &SolveApp) -> solidcraft_ui_kit::view_layout_menu::LayoutMenu {
     use solidcraft_ui_kit::view_layout_menu::{LayoutMenu, LayoutText, LayoutView, LayoutWindow};
-    use solidcraft_ui_text::tr;
     use solidcraft_views::CameraLinkMode;
 
     let choices = crate::view_windows::window_choices(app);
@@ -257,26 +300,26 @@ pub(crate) fn window_layout(app: &SolveApp) -> solidcraft_ui_kit::view_layout_me
     let matching_saved = crate::view_setups::matching_name(app);
     LayoutMenu {
         text: LayoutText {
-            heading: tr("view_layout.heading").to_owned(),
-            summary_single: tr("view_layout.summary_single").to_owned(),
-            summary: tr("view_layout.summary").to_owned(),
-            this_window: tr("view_layout.this_window").to_owned(),
-            show: tr("view_layout.show").to_owned(),
-            bring: tr("view_layout.bring").to_owned(),
-            windows: tr("view_layout.windows").to_owned(),
-            link: tr("view_layout.link").to_owned(),
-            off: tr("view_layout.off").to_owned(),
-            orientation: tr("view_layout.orientation").to_owned(),
-            zoom: tr("view_layout.zoom").to_owned(),
-            both: tr("view_layout.both").to_owned(),
-            new_cells: tr("view_layout.new_cells").to_owned(),
-            detach: tr("view_layout.detach").to_owned(),
-            equal: tr("view_layout.equal").to_owned(),
-            reset: tr("view_layout.reset").to_owned(),
-            clean: tr("view_layout.clean").to_owned(),
-            save: tr("view_layout.save").to_owned(),
-            saved: tr("view_layout.saved").to_owned(),
-            manage: tr("view_layout.manage").to_owned(),
+            heading: tr!("view_layout.heading").to_owned(),
+            summary_single: template!("view_layout.summary_single").to_owned(),
+            summary: template!("view_layout.summary").to_owned(),
+            this_window: tr!("view_layout.this_window").to_owned(),
+            show: tr!("view_layout.show").to_owned(),
+            bring: tr!("view_layout.bring").to_owned(),
+            windows: template!("view_layout.windows").to_owned(),
+            link: tr!("view_layout.link").to_owned(),
+            off: tr!("view_layout.off").to_owned(),
+            orientation: tr!("view_layout.orientation").to_owned(),
+            zoom: tr!("view_layout.zoom").to_owned(),
+            both: tr!("view_layout.both").to_owned(),
+            new_cells: tr!("view_layout.new_cells").to_owned(),
+            detach: tr!("view_layout.detach").to_owned(),
+            equal: tr!("view_layout.equal").to_owned(),
+            reset: tr!("view_layout.reset").to_owned(),
+            clean: tr!("view_layout.clean").to_owned(),
+            save: tr!("view_layout.save").to_owned(),
+            saved: tr!("view_layout.saved").to_owned(),
+            manage: tr!("view_layout.manage").to_owned(),
         },
         saved,
         matching_saved,
@@ -321,6 +364,9 @@ fn layout_action(app: &mut SolveApp, id: &str) -> bool {
 }
 
 fn plus_row(app: &mut SolveApp, id: &str) -> bool {
+    if crate::sheet_views::menu_action(app, id) {
+        return true;
+    }
     if let Some(kind) = id.strip_prefix("plus.").and_then(ViewKind::from_key) {
         // A Model view is another angle on the design, so "+ Model" always opens a new one; the
         // Render workspace is one place, so it is reused.
@@ -384,9 +430,9 @@ pub(crate) fn move_to_window(app: &mut SolveApp, view: u64, window: serde_json::
 
 pub(crate) fn show_move_error(app: &mut SolveApp, reason: String) {
     let message = match reason.as_str() {
-        "last_view_of_main_window" => app.tr("multi_window.last_view").to_owned(),
-        "too_many_windows" => app.tr("multi_window.too_many").to_owned(),
-        "windows_unavailable" => app.tr("multi_window.unavailable").to_owned(),
+        "last_view_of_main_window" => tr!(app, "multi_window.last_view").to_owned(),
+        "too_many_windows" => tr!(app, "multi_window.too_many").to_owned(),
+        "windows_unavailable" => tr!(app, "multi_window.unavailable").to_owned(),
         _ => reason,
     };
     app.set_status(message, true);
@@ -399,17 +445,17 @@ fn open_new_window(app: &mut SolveApp, view: Option<&str>) {
     let name = crate::i18n::tr_name(&documents::tab_name(app, &app.session));
     let path = app.session.path.clone().filter(|_| !new_window::needs_save_first(app.session.path.as_deref(), app.session.is_dirty()));
     let Some(path) = path else {
-        app.set_status(solidcraft_ui_text::format("ui.new_window.save_first", &[("name", &name)]), false);
+        app.set_status(tr!("ui.new_window.save_first", name = &name), false);
         return;
     };
     match new_window::open_in_new_window(Path::new(&path), view) {
         Ok(()) => {
             documents::close(app, app.docs.active, true);
-            app.set_status(solidcraft_ui_text::format("ui.new_window.opened", &[("name", &name)]), false);
+            app.set_status(tr!("ui.new_window.opened", name = &name), false);
         }
         Err(error) => {
-            let reason = if error == "ui.new_window.unsupported" { solidcraft_ui_text::tr(&error).to_string() } else { error };
-            app.set_status(solidcraft_ui_text::format("ui.new_window.failed", &[("error", &reason)]), true);
+            let reason = if error == "ui.new_window.unsupported" { solidcraft_ui_text::tr_by_id(&error).to_string() } else { error };
+            app.set_status(tr!("ui.new_window.failed", error = &reason), true);
         }
     }
 }
@@ -420,7 +466,7 @@ pub fn closing_detail(views: usize) -> String {
     if views < 2 {
         return String::new();
     }
-    solidcraft_ui_text::format("design_view.close_design_detail", &[("n", &views.to_string())])
+    tr!("design_view.close_design_detail", n = &views.to_string())
 }
 
 /// A band over a view saying something the user may act on, in the words shown.
@@ -444,10 +490,10 @@ pub enum NoticeChoice {
 /// back, Close view (secondary) lets the view go.
 pub fn deleted_sheet_notice(sheet: &str) -> Notice {
     Notice {
-        title: solidcraft_ui_text::format("design_view.sheet_deleted", &[("name", sheet)]),
-        body: solidcraft_ui_text::tr("design_view.sheet_deleted_body").to_string(),
-        primary: solidcraft_ui_text::tr("design_view.undo_delete").to_string(),
-        secondary: solidcraft_ui_text::tr("design_view.close_view").to_string(),
+        title: tr!("design_view.sheet_deleted", name = sheet),
+        body: tr!("design_view.sheet_deleted_body").to_string(),
+        primary: tr!("design_view.undo_delete").to_string(),
+        secondary: tr!("design_view.close_view").to_string(),
     }
 }
 
@@ -455,10 +501,10 @@ pub fn deleted_sheet_notice(sheet: &str) -> Notice {
 /// Save (primary) writes them, Follow live (secondary) makes the sheet show them.
 pub fn stale_source_notice(design: &str) -> Notice {
     Notice {
-        title: solidcraft_ui_text::format("design_view.source_unsaved", &[("name", design)]),
+        title: tr!("design_view.source_unsaved", name = design),
         body: String::new(),
-        primary: solidcraft_ui_text::format("design_view.save_design", &[("name", design)]),
-        secondary: solidcraft_ui_text::tr("design_view.follow_live").to_string(),
+        primary: tr!("design_view.save_design", name = design),
+        secondary: tr!("design_view.follow_live").to_string(),
     }
 }
 
@@ -507,21 +553,23 @@ mod tests {
     fn menu_ids_are_unique_and_plus_rows_name_every_kind() {
         let plus = plus_menu(false);
         let layouts = layout_menu();
-        let ids: Vec<&str> = VIEW_MENU.iter().chain(plus.iter()).chain(layouts.iter()).map(|r| r.id).collect();
+        let view = view_menu_definition();
+        let ids: Vec<&str> = view.iter().chain(plus.iter()).chain(layouts.iter()).filter(|r| !r.is_sep()).map(|r| r.id.as_str()).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), ids.len());
         for kind in ViewKind::ALL {
-            assert!(plus.iter().any(|r| r.id.strip_prefix("plus.") == Some(kind.key()) && r.icon == kind.key() && r.accent.is_some()));
+            assert!(plus.iter().any(|r| r.id.strip_prefix("plus.") == Some(kind.key()) && r.icon == kind.key()));
         }
-        assert!(plus[0].heading, "the menu opens with a header");
-        assert!(plus.iter().filter(|r| r.heading).count() == 1, "and has no other");
+        assert!(plus[0].is_heading(), "the menu opens with a header");
+        assert!(plus.iter().filter(|r| r.is_heading()).count() == 1, "and has no other");
     }
 
     #[test]
     fn view_menu_groups_are_set_apart_by_lines() {
-        let starts: Vec<&str> = VIEW_MENU.iter().filter(|r| r.separator_before).map(|r| r.id).collect();
+        let view = view_menu_definition();
+        let starts: Vec<&str> = view.windows(2).filter(|pair| pair[0].is_sep()).map(|pair| pair[1].id.as_str()).collect();
         assert_eq!(starts, ["view.compass", VIEW_CLOSE, DESIGN_CLOSE]);
     }
 

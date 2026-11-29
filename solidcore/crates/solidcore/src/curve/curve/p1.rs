@@ -32,6 +32,10 @@
 //! - **Range refinement (WR-383).** A refined range end is judged by its fraction's
 //!   distance from one after orienting both parameters; a start is judged from zero.
 //!   A root near the other endpoint cannot collapse the range.
+//! - **Shortest tested span (WR-21657).** `ApproximateCurve` force-passes a span
+//!   shorter than 1/1500 of the range its breaks cover, where `sm_TestSpanAccuracy`
+//!   takes 1/1500 of the curve's natural interval. That limit no longer depends on
+//!   the parameter's scale.
 //! - **Objects.** Solutions name the caller's handles: `GlobalPointSolve` takes the
 //!   handle of the curve (named by the line drop and the tree solutions, upstream
 //!   `this`) and of its analytic replacement ([`GlobalPointSolveOptions`]; upstream
@@ -65,15 +69,16 @@
 //!   Option vectors an operation reads without a `NULL` check are `InvalidInput`
 //!   when missing.
 //! - **Approximation work.** The Hermite approximation keeps upstream's depth-first
-//!   span order, but stops with `SM_ERR` after 8192 subdivisions or when the native
-//!   midpoint formula cannot produce a finite, distinct parameter. The subdivision
-//!   count is total across break intervals: upstream's natural-interval / 1500
-//!   stopping rule permits at most 2047 subdivisions for one in-domain interval.
-//!   Across a partition of the natural interval, the total stays below roughly
-//!   2 x 1500 plus the break count, rather than 2047 per break, leaving margin under
-//!   the 8192 cap. Far-outside breaks can otherwise require trillions of
-//!   spans. The bound limits the pending stack and generated polygon growth, not
-//!   the supplied breaks (including duplicates), which are still visited in order.
+//!   span order, but stops with `SM_ERR` after 8192 subdivisions
+//!   (`CurveFailure::SubdivisionCap`) or when the native midpoint formula cannot
+//!   produce a finite, distinct parameter (`CurveFailure::IntervalNotSplittable`). The subdivision
+//!   count is total across break intervals: the 1/1500 stopping rule, relative to the
+//!   range the breaks cover (see the shortest tested span below), permits at most 2047
+//!   subdivisions for one interval. Across the break intervals the total stays below
+//!   roughly 2 x 1500 plus the break count, rather than 2047 per break, leaving margin
+//!   under the 8192 cap. The bound limits the pending stack and generated polygon
+//!   growth, not the supplied breaks (including duplicates), which are still visited
+//!   in order.
 //! - **Output allocation.** The separate [`MAX_APPROX_SPANS`] appended-span bound
 //!   is retained and returns `InvalidInput` before unbounded control-polygon growth
 //!   (upstream fuzz `curve.curve_p1` fuzz01255 aborted on a 6 GiB allocation).
@@ -105,13 +110,16 @@ use crate::curve::curve::p2::{
     proj_signed_angle, push_point, stack_look, test_step, CpGlobalSolver, Curve, CurveKind,
     CurvePropertyType, TessStepResult, BSPLINE_CURVE_TYPE, CRV_ON_SURF_TYPE,
 };
-use crate::curve::curve::p3::{eval_n, local_curve_intersect, PointSolveOptions};
+use crate::curve::curve::p3::{
+    charge_query_work, eval_n, local_curve_intersect, PointSolveOptions,
+};
 use crate::curve::curve::p4::proj_dist;
 use crate::curve::curve::p5::{local_property_analysis, make_curve_cache};
 use crate::curve::curve_cache::CurveCache;
 use crate::curve::hermite_curve::HermiteCurve;
 use crate::curve::line::TessellationRequest;
-use crate::error::{ignored, Result, SolidError};
+use crate::error::curve::{CurveFailure, FastDropBlock};
+use crate::error::{ignored, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::geom_utility::p1::segment_point_angle_deg_to_perp;
 use crate::geom::geom_utility::p2::ContinuityType;
@@ -147,6 +155,12 @@ const CONTINUITY_ANGLE: f64 = 0.5;
 
 /// Maximum adaptive Hermite subdivisions in one approximation (see deviations).
 const MAX_APPROXIMATION_SUBDIVISIONS: usize = 8192;
+
+/// Why a curve cache this module solves on has a tree: the crate-private slot is filled
+/// only by `make_curve_cache` (here, or earlier from the curve's memo of the same build),
+/// whose build sets the tree (with its top node) whenever it succeeds.
+const BUILT_CACHE_HAS_TREE: &str = "the curve's cache, filled only by make_curve_cache, \
+     has a tree: the build sets it whenever it succeeds";
 
 /// Entry `i` of a three-slot sample array (`d` past its end).
 fn at3<T: Copy>(a: &[T; 3], i: usize, d: T) -> T {
@@ -192,8 +206,9 @@ fn status_value(e: &SolidError) -> f64 {
 ///
 /// # Errors
 ///
-/// `SM_ERR` for a range solution without two variables; `SM_ERR_NULL_POINTER` for
-/// an object that is not a curve; those of the local intersection.
+/// `InvalidInput` for a range solution without two variables (status `SM_ERR`) and for
+/// an object that is not a curve (status `SM_ERR_NULL_POINTER`); those of the local
+/// intersection.
 pub fn refine_cc_solutions<'c, O, F>(
     k: &Kernel,
     solutions: &mut SolutionArray<O>,
@@ -217,17 +232,19 @@ where
         }
 
         if sol.num_variables != 2 {
-            return Err(SolidError::curve_failed(
+            return Err(SolidError::curve(
                 OP_REFINE,
-                "a range solution does not have two variables",
+                CurveFailure::RangeSolutionVariables {
+                    variables: sol.num_variables,
+                },
             ));
         }
 
         let crv1 = curve_of(sol.objects[0]).ok_or_else(|| {
-            SolidError::curve_missing(OP_REFINE, "a range solution's first curve")
+            SolidError::curve(OP_REFINE, CurveFailure::SolutionWithoutCurve { object: 0 })
         })?;
         let crv2 = curve_of(sol.objects[1]).ok_or_else(|| {
-            SolidError::curve_missing(OP_REFINE, "a range solution's second curve")
+            SolidError::curve(OP_REFINE, CurveFailure::SolutionWithoutCurve { object: 1 })
         })?;
 
         let natural_dom1 = crv1.natural_interval();
@@ -320,9 +337,16 @@ pub struct SpanAccuracy {
 /// `sm_TestSpanAccuracy`: whether the Hermite span between `last` and `curr`
 /// (position, first derivative at the parameters `last_t`, `curr_t`) lies within
 /// `approx_tol` of `curve` at 3 samples (7 when the span is forced to pass: shorter
-/// than `SM_EFF_ZERO` scaled or than 1/1500 of the curve's interval). With
-/// `match_parameterization` the distance is taken at equal relative parameters,
-/// else to the closest Hermite point (a failed drop counts as `2 approx_tol`).
+/// than `SM_EFF_ZERO` scaled or than 1/1500 of `fit_length`, the length of the
+/// interval being approximated). With `match_parameterization` the distance is taken
+/// at equal relative parameters, else to the closest Hermite point (a failed drop
+/// counts as `2 approx_tol`).
+///
+/// Upstream takes the curve's natural interval for `fit_length`. A fit over an
+/// interval much shorter than that (a curve on surface lifted over part of its UV
+/// curve, or over a fast parameterisation of it) then forces its spans to pass
+/// untested after the first halvings, so the same curve's fit depended on the
+/// parameter's scale.
 ///
 /// # Errors
 ///
@@ -330,6 +354,7 @@ pub struct SpanAccuracy {
 pub fn test_span_accuracy(
     k: &Kernel,
     curve: &Curve,
+    fit_length: f64,
     last_t: f64,
     last_pv: [Point3; 2],
     curr_t: f64,
@@ -347,7 +372,6 @@ pub fn test_span_accuracy(
     let mut force_pass = false;
     let this_span = curr_t - last_t;
     let t_scale = 1.0 + curr_t.abs();
-    let ivl = curve.natural_interval();
     let min_step = 1500.0;
     let mut num_test_points: u32 = 3;
 
@@ -356,8 +380,8 @@ pub fn test_span_accuracy(
         force_pass = true;
     }
 
-    // Don't let the interval get too small
-    if this_span < (ivl.length()) / min_step {
+    // Don't let the interval get too small (relative to the interval being fitted)
+    if this_span < fit_length / min_step {
         force_pass = true;
     }
 
@@ -546,18 +570,14 @@ impl Curve {
         }
 
         // need 2 breakpoints to define the curve interval
-        let (Some(&first), Some(&last)) = (breaks.first(), breaks.last()) else {
-            return Err(SolidError::curve_failed(
+        let &[first, .., last] = breaks else {
+            return Err(SolidError::curve(
                 OP_APPROX,
-                "there are fewer than two breakpoints",
+                CurveFailure::TooFewBreakpoints {
+                    given: breaks.len(),
+                },
             ));
         };
-        if breaks.len() < 2 {
-            return Err(SolidError::curve_failed(
-                OP_APPROX,
-                "there are fewer than two breakpoints",
-            ));
-        }
 
         // low work - degenerate curves
         if self.is_degenerate(k, EFF_ZERO, None)? {
@@ -572,6 +592,14 @@ impl Curve {
                 achieved_tol: None,
             });
         }
+
+        // the length of the range the breaks cover (first to last, for breaks in
+        // order): test_span_accuracy's shortest tested span is relative to it
+        // (upstream: to the curve's natural interval)
+        let (lo, hi) = breaks
+            .iter()
+            .fold((first, first), |(lo, hi), &b| (lo.min(b), hi.max(b)));
+        let fit_length = hi - lo;
 
         // locals
         let mut stack: Vec<f64> = Vec::with_capacity(256 * 4 * 2);
@@ -631,6 +659,7 @@ impl Curve {
                 let acc = test_span_accuracy(
                     k,
                     self,
+                    fit_length,
                     last_t,
                     last_pv,
                     curr_t,
@@ -663,9 +692,11 @@ impl Curve {
                     pop_stack(&mut stack)?;
                 } else {
                     if subdivisions >= MAX_APPROXIMATION_SUBDIVISIONS {
-                        return Err(SolidError::curve_failed(
+                        return Err(SolidError::curve(
                             OP_APPROX,
-                            "the approximation passed its most subdivisions",
+                            CurveFailure::SubdivisionCap {
+                                limit: MAX_APPROXIMATION_SUBDIVISIONS,
+                            },
                         ));
                     }
                     subdivisions += 1;
@@ -673,9 +704,12 @@ impl Curve {
                     // get param mid point and associated curve pos and tan
                     let mid_t = (last_t + curr_t) / 2.0;
                     if !mid_t.is_finite() || mid_t == last_t || mid_t == curr_t {
-                        return Err(SolidError::curve_failed(
+                        return Err(SolidError::curve(
                             OP_APPROX,
-                            "the midpoint parameter no longer splits the step",
+                            CurveFailure::IntervalNotSplittable {
+                                lo: last_t,
+                                hi: curr_t,
+                            },
                         ));
                     }
                     let mid_pv: [Vec3; 2] = eval_n(k, self, mid_t, 1, true, true)?; // NonZeroTangent values
@@ -1013,10 +1047,27 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
     ///
     /// # Errors
     ///
-    /// `SM_ERR_NULL_POINTER` for a node without data; `InvalidInput` for a missing
+    /// `InvalidInput` with status `SM_ERR_NULL_POINTER` for a curve node without data
+    /// ([`CurveFailure::CurveNodeWithoutData`]); `InvalidInput` for a missing
     /// branch node, curve or option vector or a node that is not a curve leaf; those
     /// of `Unitize`, the signed angle, `AddSortedSolution` and `LocalPropertyAnalysis`.
     pub fn local_solve_branch(&mut self, k: &Kernel, branch: &Branch) -> Result<bool> {
+        if let Some(work) = k.context.proof_work() {
+            if self.base.operation != SolverOperation::Minimize
+                || self.base.solution_requested != SolutionRequested::Single
+                || !self.base.opt_vectors.is_empty()
+                || !self
+                    .base
+                    .proof_work
+                    .as_ref()
+                    .is_some_and(|owner| owner.same_operation(work))
+            {
+                work.disable();
+                return Err(work.stopped(OP_LOCAL));
+            }
+        }
+        // Actual span264, interval16, empty option header24 and fixed leaf slots.
+        charge_query_work(k, Some(264 + 16 + 24 + 128), OP_LOCAL)?;
         // init outputs
         let needs_more_subdivision = false;
         // the fork passes on the statuses below (tangency-labs/smlib 8311f8e)
@@ -1025,9 +1076,9 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
         let point_node = self.base.branch_node(branch, 0)?;
         let curve_node = self.base.branch_node(branch, 1)?;
         if matches!(curve_node.data, NodeData::None) {
-            return Err(SolidError::curve_missing(
+            return Err(SolidError::curve(
                 OP_LOCAL,
-                "the branch's curve node data",
+                CurveFailure::CurveNodeWithoutData,
             ));
         }
         let curve_tree = self.base.tree(1)?;
@@ -1084,14 +1135,18 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
         if (is_zero(bez_ivl.min() - parent_ivl.min()) || is_zero(bez_ivl.max() - parent_ivl.max()))
             && (is_zero(interval.min() - parent_ivl.min())
                 && is_zero(interval.max() - parent_ivl.max()))
-            && curve.is_closed(k, &parent_ivl, 0.0)?
+            && {
+                let closed = curve.is_closed(k, &parent_ivl, 0.0);
+                charge_query_work(k, Some(0), OP_LOCAL)?;
+                closed?
+            }
         {
             // get pCurve1's end continuity. A continuity that cannot be evaluated is no
             // evidence of one: the ends stay discontinuous, upstream's initial value
             // (the fork's `SER` here fails every closed curve that cannot give three
             // derivatives, a conic or a tangent field, so nothing could be dropped onto
             // one; [`SolidError::Unported`] and cancellation still propagate)
-            let continuity = ignored(evaluate_continuity(
+            let continuity = evaluate_continuity(
                 k,
                 curve,
                 parent_ivl.min(),
@@ -1100,8 +1155,10 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
                 parent_ivl.max(),
                 true,
                 CONTINUITY_ANGLE,
-            ))?
-            .map_or(ContinuityType::Discontinuous, |c| c.continuity);
+            );
+            charge_query_work(k, Some(0), OP_LOCAL)?;
+            let continuity =
+                ignored(continuity)?.map_or(ContinuityType::Discontinuous, |c| c.continuity);
             // set span endContinuities as appropriate
             if is_zero(bez_ivl.min() - parent_ivl.min()) {
                 conts[0] = continuity;
@@ -1143,6 +1200,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
                         && (conts[1] as i32) > (ContinuityType::C0 as i32))));
 
         // locals
+        charge_query_work(k, Some(6 * 8 + 24 + 64), OP_LOCAL)?;
         let mut guesses: Vec<f64> = Vec::with_capacity(6);
 
         // get BezierCurve EndPoints and the vector between them (statuses ignored
@@ -1176,6 +1234,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
                 }
 
                 // save this as a solution
+                charge_query_work(k, Some(512), OP_LOCAL)?;
                 let mut solution: Solution<O> = Solution::new();
                 solution.solution_type = SolutionType::SingleValue;
                 solution.nodes[0] = branch[0];
@@ -1222,7 +1281,14 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
                         [point, tangent, ..] => (*point, *tangent),
                         _ => continue,
                     },
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e)
+                        if e.is_unported_or_cancelled()
+                            || k.context
+                                .proof_work()
+                                .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                    {
+                        return Err(e)
+                    }
                     Err(_) => continue,
                 };
                 let outward = if is_start { -tangent } else { tangent };
@@ -1232,7 +1298,14 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
                 let value =
                     match proj_dist(k, curve, parameter, test_pnt, normal, true, Vec3::ZERO, op) {
                         Ok(d) => d,
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(e)
+                            if e.is_unported_or_cancelled()
+                                || k.context
+                                    .proof_work()
+                                    .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                        {
+                            return Err(e)
+                        }
                         Err(_) => continue,
                     };
                 let mut at_end: Solution<O> = Solution::new();
@@ -1290,6 +1363,14 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
         };
 
         // init solution search locals
+        if let Some(work) = k.context.proof_work() {
+            if guesses.len() > 4 {
+                work.disable();
+                return Err(work.stopped(OP_LOCAL));
+            }
+        }
+        // Six fixed solution slots, one scratch solution and bounded guess work.
+        charge_query_work(k, Some(7 * 512 + 24 + 32), OP_LOCAL)?;
         let mut solution: Solution<O> = Solution::new();
         let mut coin_solutions: Vec<Solution<O>> = Vec::with_capacity(6);
         let mut found_solution: bool;
@@ -1328,6 +1409,9 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
 
         // for every guess point
         for i in 0..num_guesses {
+            // Fixed leaf iteration/solution-copy work; native evaluations and
+            // sorted Single insertion are debited at their actual own calls.
+            charge_query_work(k, Some(2 * 512), OP_LOCAL)?;
             let guess = guesses.get(i).copied().unwrap_or(0.0);
 
             // for projected, directed, and signed pivot cases
@@ -1395,7 +1479,14 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
                     &mut solution,
                 ) {
                     Ok(f) => found_solution = f,
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e)
+                        if e.is_unported_or_cancelled()
+                            || k.context
+                                .proof_work()
+                                .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                    {
+                        return Err(e)
+                    }
                     Err(_) => continue, // If error try another guess
                 }
 
@@ -1438,7 +1529,14 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
                         op,
                     ) {
                         Ok(d) => d,
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(e)
+                            if e.is_unported_or_cancelled()
+                                || k.context
+                                    .proof_work()
+                                    .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                        {
+                            return Err(e)
+                        }
                         Err(e) => status_value(&e),
                     };
                 }
@@ -1464,7 +1562,14 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
                         found_solution = f;
                         merge_point_solution(&mut solution, f, &s, local_op);
                     }
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e)
+                        if e.is_unported_or_cancelled()
+                            || k.context
+                                .proof_work()
+                                .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                    {
+                        return Err(e)
+                    }
                     Err(_) => continue, // If have an error move on to next guess
                 }
             }
@@ -1655,7 +1760,14 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
                             continue;
                         }
                     }
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e)
+                        if e.is_unported_or_cancelled()
+                            || k.context
+                                .proof_work()
+                                .is_some_and(crate::geom::context::ProofWork::is_disabled) =>
+                    {
+                        return Err(e)
+                    }
                     // nothing to measure, or a curve without second derivatives: no verdict
                     Ok(None) | Err(_) => {}
                 }
@@ -1685,6 +1797,7 @@ impl<'t, O: SolutionObject + 't> CpGlobalSolver<'t, O> {
             self.add_solution(&solution, by_value_main)?;
         }
 
+        charge_query_work(k, Some(2 * 512), OP_LOCAL)?;
         let by_value_coin = matches!(
             op,
             SolverOperation::Minimize
@@ -1800,7 +1913,10 @@ fn drop_point_fast<O: Copy>(
     handle: Option<O>,
 ) -> Result<Vec<Solution<O>>> {
     match curve.kind() {
-        CurveKind::Line(l) => l.drop_point_fast(interval, op, point, tol, target_distance, handle),
+        CurveKind::Line(l) => {
+            charge_query_work(k, Some(512 + 24), OP_GLOBAL)?;
+            l.drop_point_fast(interval, op, point, tol, target_distance, handle)
+        }
         CurveKind::Ellipse(e) => e.drop_point_fast(
             k,
             interval,
@@ -1812,11 +1928,24 @@ fn drop_point_fast<O: Copy>(
             requested,
             handle,
         ),
-        _ => Err(SolidError::curve_failed(
+        _ => Err(SolidError::curve(
             "curve::curve::p1::drop_point_fast",
-            "the curve kind has no fast point drop",
+            CurveFailure::FastDropUnavailable {
+                reason: FastDropBlock::CurveKind,
+            },
         )),
     }
+}
+
+fn reserve_fast_result_array(k: &Kernel, count: usize, fresh: bool) -> Result<()> {
+    if let Some(work) = k.context.proof_work() {
+        if count > 1 {
+            work.disable();
+            return Err(work.stopped(OP_GLOBAL));
+        }
+    }
+    // Primary capacity4S plus one copiedS; fresh header is not paid twice.
+    charge_query_work(k, Some(5 * 512 + if fresh { 64 } else { 0 }), OP_GLOBAL)
 }
 
 impl Curve {
@@ -1944,6 +2073,16 @@ impl Curve {
         opts: &GlobalPointSolveOptions<'_, O>,
         cache: &mut Option<CurveCache<O>>,
     ) -> Result<SolutionArray<O>> {
+        if let Some(work) = k.context.proof_work() {
+            if op != SolverOperation::Minimize
+                || requested != SolutionRequested::Single
+                || opts.opt_vectors.is_some_and(|v| !v.is_empty())
+                || opts.target_distance.is_some()
+            {
+                work.disable();
+                return Err(work.stopped(OP_GLOBAL));
+            }
+        }
         let target = opts.target_distance;
 
         // (not upstream, #13675) A tangent field switches to its stored end vectors in
@@ -1963,7 +2102,7 @@ impl Curve {
 
         // Try quick solves when MINIMIZING and INTERSECTING (without using curve cache)
         if op == SolverOperation::Minimize || op == SolverOperation::Intersect {
-            if let Some(sols) = ignored(drop_point_fast(
+            let fast = drop_point_fast(
                 k,
                 self,
                 interval,
@@ -1973,7 +2112,10 @@ impl Curve {
                 target,
                 requested,
                 opts.handle,
-            ))? {
+            );
+            charge_query_work(k, Some(0), OP_GLOBAL)?;
+            if let Some(sols) = ignored(fast)? {
+                reserve_fast_result_array(k, sols.len(), true)?;
                 let mut out = SolutionArray::new();
                 for s in &sols {
                     out.add(s);
@@ -1983,28 +2125,37 @@ impl Curve {
         }
 
         // get target curve's cache
+        charge_query_work(k, Some(64), OP_GLOBAL)?;
         let mut solutions: SolutionArray<O> = SolutionArray::new();
-        if cache.is_none() {
-            *cache = Some(match make_curve_cache::<O>(k, self, opts.handle) {
-                Ok(c) => c,
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => return Err(SolidError::curve_missing(OP_GLOBAL, "the curve's cache")),
-            });
-        }
-        let cache = cache
-            .as_mut()
-            .ok_or_else(|| SolidError::curve_missing(OP_GLOBAL, "the curve's cache"))?;
+        let cache = match cache {
+            Some(c) => c,
+            slot @ None => {
+                let built = make_curve_cache::<O>(k, self, opts.handle);
+                charge_query_work(k, Some(0), OP_GLOBAL)?;
+                slot.insert(match built {
+                    Ok(c) => c,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e) => {
+                        return Err(Failure::new(OP_GLOBAL, CurveFailure::CacheNotBuilt)
+                            .caused_by(e)
+                            .into_error())
+                    }
+                })
+            }
+        };
 
         // Analytical Curve Optimization
         if op == SolverOperation::Minimize || op == SolverOperation::Intersect {
-            if let Some(analytic) = cache.analytic_curve(k)? {
+            let analytic = cache.analytic_curve(k);
+            charge_query_work(k, Some(0), OP_GLOBAL)?;
+            if let Some(analytic) = analytic? {
                 // (the cache's analytic curve is this curve when it is analytic)
                 let analytic_handle = if self.is_analytic() {
                     opts.handle
                 } else {
                     opts.analytic_handle
                 };
-                if let Some(sols) = ignored(drop_point_fast(
+                let fast = drop_point_fast(
                     k,
                     analytic,
                     interval,
@@ -2014,7 +2165,10 @@ impl Curve {
                     target,
                     requested,
                     analytic_handle,
-                ))? {
+                );
+                charge_query_work(k, Some(0), OP_GLOBAL)?;
+                if let Some(sols) = ignored(fast)? {
+                    reserve_fast_result_array(k, sols.len(), false)?;
                     for s in &sols {
                         solutions.add(s);
                     }
@@ -2052,20 +2206,32 @@ impl Curve {
 
         // Execute a Point/CurveLeafNode solution for every LeafNode in the target
         // curve's cache.
-        let point_tree: Tree<O> = Tree::from_point(test_point, 0.0, false);
-        let curve_tree = cache
-            .tree()
-            .ok_or_else(|| SolidError::curve_missing(OP_GLOBAL, "the curve cache's tree"))?;
+        let point_tree: Tree<O> =
+            Tree::from_point_with_work(test_point, 0.0, false, k.context.proof_work())?;
+        let curve_tree = cache.tree().ok_or_else(|| {
+            Failure::new(
+                OP_GLOBAL,
+                CurveFailure::Defect {
+                    why: BUILT_CACHE_HAS_TREE,
+                },
+            )
+            .with_status(SM_ERR_NULL_POINTER)
+            .into_error()
+        })?;
 
         // Construct and init global solver
+        // Four fixed record envelopes cover original constructor state/moves.
+        // Point-tree1448, owner setter32 and global setup280 pay their own hooks.
+        charge_query_work(k, Some(4 * 512), OP_GLOBAL)?;
         let mut gs = CpGlobalSolver::new(k, &point_tree, curve_tree, *interval).with_curve(self);
+        gs.base.set_proof_work(k.context.proof_work())?;
         gs.base.fixes = k.fixes;
         gs.zone_tol_3d = opts.zone_tol_3d;
 
         // set atDistance value - when appropriate
         if op == SolverOperation::AtDistance {
             let d = target
-                .ok_or_else(|| SolidError::curve_missing(OP_GLOBAL, "the target distance"))?;
+                .ok_or_else(|| SolidError::curve(OP_GLOBAL, CurveFailure::TargetDistanceMissing))?;
             gs.base.set_at_distance(d);
         }
 
@@ -2636,7 +2802,7 @@ mod tests {
             just_copy_bsplines: false,
         };
         // A negative tolerance still follows native subdivision and force-pass
-        // semantics over the natural interval; it is not replaced or rejected.
+        // semantics over the fitted interval; it is not replaced or rejected.
         let natural = c
             .approximate_curve_base(&k, &[0.0, 1.0], -1e300, &opts)
             .unwrap();
@@ -2646,12 +2812,16 @@ mod tests {
             Vec3::X * 0.5
         );
 
-        // The same stopping rule over an enormous clamped interval would need
-        // trillions of spans, despite this curve having only two control points.
-        assert!(matches!(
-            c.approximate_curve_base(&k, &[0.0, 1e100], -1e300, &opts),
-            Err(e) if crate::error::upstream_status(&e) == Some(1001)
-        ));
+        // The shortest tested span is relative to the fitted interval, so an
+        // enormous interval stops at the same depth as `[0, 1]` (#21657): the fit
+        // keeps the line, as over the natural interval.
+        let enormous = c
+            .approximate_curve_base(&k, &[0.0, 1e100], -1e300, &opts)
+            .unwrap();
+        assert_eq!(
+            format!("{:?}", enormous.curve),
+            format!("{:?}", natural.curve)
+        );
     }
 
     #[test]
@@ -3200,9 +3370,83 @@ mod tests {
         let c = cubic();
         let a = c.evaluate(k, 0.0, 1, true, false).unwrap();
         let b = c.evaluate(k, 1.0, 1, false, false).unwrap();
-        let r =
-            test_span_accuracy(k, &c, 0.0, [a[0], a[1]], 1.0, [b[0], b[1]], 1e-9, true).unwrap();
+        let r = test_span_accuracy(k, &c, 1.0, 0.0, [a[0], a[1]], 1.0, [b[0], b[1]], 1e-9, true)
+            .unwrap();
         assert!(r.passes);
         assert!(r.max_dist < 1e-12);
+    }
+
+    #[test]
+    fn optional_fast_line_result_array_is_priced_before_returning() {
+        use crate::curve::line::Line;
+        use crate::geom::context::ProofWork;
+        let original = Kernel::default();
+        let curve = Curve::from(Line::from_points(Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), 3));
+        let interval = curve.natural_interval();
+        let point = Vec3::new(2.5, 2.0, 0.0);
+        let expected = curve
+            .drop_point(
+                &original,
+                &interval,
+                point,
+                None,
+                1e-8,
+                None,
+                SolverOperation::Minimize,
+            )
+            .unwrap();
+        assert!(expected.success);
+        assert!((expected.parameter - 0.25).abs() < 1e-9);
+        assert!((expected.distance - 2.0).abs() < 1e-9);
+        let allowance = crate::prism::sheet::READ_WORK;
+        let work = ProofWork::new(allowance);
+        let query = original.optional_proof_view(&work).unwrap();
+        // The simple line takes the existing immediate fast return, never a tree.
+        // This headroom admits its one-result Vec but not the outer result array.
+        assert!(work.charge(Some(u64::try_from(allowance - 6400).unwrap())));
+        assert!(!work.is_disabled());
+        assert!(matches!(
+            curve.drop_point(
+                &query,
+                &interval,
+                point,
+                None,
+                1e-8,
+                None,
+                SolverOperation::Minimize,
+            ),
+            Err(SolidError::OutOfFuel { .. })
+        ));
+        assert!(work.is_disabled());
+        let ample = ProofWork::new(allowance);
+        let query = original.optional_proof_view(&ample).unwrap();
+        let actual = curve
+            .drop_point(
+                &query,
+                &interval,
+                point,
+                None,
+                1e-8,
+                None,
+                SolverOperation::Minimize,
+            )
+            .unwrap();
+        assert_eq!(actual.success, expected.success);
+        assert_eq!(actual.parameter.to_bits(), expected.parameter.to_bits());
+        assert_eq!(actual.distance.to_bits(), expected.distance.to_bits());
+        assert!(!ample.is_disabled());
+        let after = curve
+            .drop_point(
+                &original,
+                &interval,
+                point,
+                None,
+                1e-8,
+                None,
+                SolverOperation::Minimize,
+            )
+            .unwrap();
+        assert_eq!(after.parameter.to_bits(), expected.parameter.to_bits());
+        assert_eq!(after.distance.to_bits(), expected.distance.to_bits());
     }
 }

@@ -33,6 +33,7 @@ pub struct AddState {
     pub request_timeout_s: u64,
     /// Optional reasoning effort sent as `reasoning_effort`; empty sends nothing.
     pub reasoning_effort: String,
+    pub openai_responses: bool,
     pub error: Option<String>,
     /// What the fields said when Add was refused: `error` stays only while they still say it.
     refused: Option<AddInputs>,
@@ -52,7 +53,7 @@ pub struct AddState {
 
 /// What the Add dialog's fields say, as far as a refusal can be about them: of the key only
 /// whether one is typed (`add_agent` reads nothing else of it, and no second copy is kept).
-type AddInputs = (AddKind, Protocol, usize, String, String, String, String, bool, u64, String);
+type AddInputs = (AddKind, Protocol, usize, String, String, String, String, bool, u64, String, bool);
 
 impl AddState {
     fn inputs(&self) -> AddInputs {
@@ -67,6 +68,7 @@ impl AddState {
             !self.key.trim().is_empty(),
             self.request_timeout_s,
             self.reasoning_effort.clone(),
+            self.openai_responses,
         )
     }
 
@@ -163,10 +165,10 @@ fn listed_for<'a>(
     key: Option<&ListingKey>,
 ) -> (&'a [acp::ModelInfo], Option<String>) {
     match key.and_then(|key| listings.get(key)) {
-        Some(Ok(models)) if models.is_empty() => (&[], Some(tr("ui.agent_chat_models_none").to_string())),
+        Some(Ok(models)) if models.is_empty() => (&[], Some(tr!("ui.agent_chat_models_none").to_string())),
         Some(Ok(models)) => (models, None),
-        Some(Err(error)) => (&[], Some(trf("ui.agent_chat_models_failed", &[("error", error)]))),
-        None => (&[], key.map(|_| tr("ui.agent_chat_models_listing").to_string())),
+        Some(Err(error)) => (&[], Some(tr!("ui.agent_chat_models_failed", error = error))),
+        None => (&[], key.map(|_| tr!("ui.agent_chat_models_listing").to_string())),
     }
 }
 
@@ -203,7 +205,7 @@ fn start_listing(app: &mut SolveApp, ctx: &egui::Context, key: ListingKey, secre
         state.endpoint_models.clear();
     }
     let Some(http) = app.services.agent_http.clone() else {
-        state.endpoint_models.insert(key, Err(tr("ui.ai_no_http").to_string()));
+        state.endpoint_models.insert(key, Err(tr!("ui.ai_no_http").to_string()));
         return;
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -235,7 +237,7 @@ pub(super) fn poll_listing(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(listing) = &state.listing {
         let result = match listing.rx.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err(tr("ui.ai_no_answer").to_string()),
+            Err(TryRecvError::Disconnected) => Err(tr!("ui.ai_no_answer").to_string()),
             Err(TryRecvError::Empty) => return,
         };
         state.endpoint_models.insert(listing.key.clone(), result);
@@ -244,7 +246,7 @@ pub(super) fn poll_listing(app: &mut SolveApp, ctx: &egui::Context) {
     let Some((key, agent)) = state.card_listing.take() else { return };
     let secrets = app.services.secrets.clone().filter(|_| key.2);
     start_listing(app, ctx, key, move || match secrets {
-        Some(secrets) => secrets.get(&agent).map_err(|e| trf("ui.ai_keychain_error", &[("error", &e)])),
+        Some(secrets) => secrets.get(&agent).map_err(|e| tr!("ui.ai_keychain_error", error = &e)),
         None => Ok(None),
     });
 }
@@ -273,7 +275,7 @@ fn list_for_dialog(app: &mut SolveApp, ctx: &egui::Context) {
     let typed = typed.filter(|_| key.2);
     let stored = app.services.secrets.clone().zip(stored.filter(|_| key.2));
     start_listing(app, ctx, key, move || match stored {
-        Some((secrets, agent)) => secrets.get(&agent).map_err(|e| trf("ui.ai_keychain_error", &[("error", &e)])),
+        Some((secrets, agent)) => secrets.get(&agent).map_err(|e| tr!("ui.ai_keychain_error", error = &e)),
         None => Ok(typed),
     });
 }
@@ -357,7 +359,7 @@ pub(super) fn model_warning(app: &SolveApp) -> Option<String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn capability_warning(model: &str, tools: Option<bool>) -> Option<String> {
-    (tools == Some(false)).then(|| trf("ui.agent_chat_model_no_tools", &[("model", model)]))
+    (tools == Some(false)).then(|| tr!("ui.agent_chat_model_no_tools", model = model))
 }
 
 /// Open the Add agent dialog.
@@ -381,6 +383,7 @@ pub fn open_edit(app: &mut SolveApp, id: &str) -> bool {
         name: c.name.clone(),
         request_timeout_s: c.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S),
         reasoning_effort: c.reasoning_effort.clone(),
+        openai_responses: c.kind == Kind::Api && c.openai_responses,
         editing: Some(c.id.clone()),
         list_again: true,
         ..Default::default()
@@ -413,6 +416,7 @@ pub fn open_edit(app: &mut SolveApp, id: &str) -> bool {
 pub(super) fn choose_preset(s: &mut AddState, protocol: Protocol, index: usize) {
     s.protocol = protocol;
     s.preset = index;
+    s.openai_responses = false;
     if let Some(preset) = agents::presets(protocol).get(index) {
         s.base_url = preset.base_url.to_string();
         s.name = preset.name.to_string();
@@ -424,6 +428,44 @@ pub(super) fn choose_preset(s: &mut AddState, protocol: Protocol, index: usize) 
     s.list_again = true;
     s.insecure_http_url = None;
     s.confirm_insecure_http = None;
+}
+
+/// The host and port of an address a user typed (scheme, path and credentials left out).
+fn host_and_port(url: &str) -> (String, Option<u16>) {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.ends_with(']') || host.starts_with('[') => match port.parse() {
+            Ok(port) => (host.to_string(), Some(port)),
+            Err(_) => (authority.to_string(), None),
+        },
+        _ => (authority.to_string(), None),
+    }
+}
+
+/// The address no longer says what the chosen preset does (the user edited it): the preset becomes
+/// Custom, and a name that was still the preset's own goes (the host is suggested), so "Ollama"
+/// does not stay on another endpoint. A name the user typed is never touched, and the Ollama
+/// preset stays for an address on Ollama's own port (another computer's Ollama, which `ollama`
+/// records).
+pub(super) fn follow_url_edit(s: &mut AddState) {
+    let presets = agents::presets(s.protocol);
+    let Some(preset) = presets.get(s.preset) else { return };
+    let same = |a: &str, b: &str| match (agents::normalize_url(a), agents::normalize_url(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
+    };
+    if same(&s.base_url, preset.base_url) {
+        return;
+    }
+    if s.protocol == Protocol::OpenAi && s.preset == 0 && host_and_port(&s.base_url).1 == host_and_port(preset.base_url).1 {
+        return;
+    }
+    s.preset = presets.len();
+    if s.name == preset.name {
+        s.name = host_and_port(&s.base_url).0;
+    }
 }
 
 /// Run a connection test in the background (it starts the agent briefly, or asks the endpoint
@@ -439,15 +481,22 @@ fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
             });
         }
         Kind::Api => {
-            let Some(http) = app.services.agent_http.clone() else { return Test::Done(Err(TestError::Other(tr("ui.ai_no_http").to_string()))) };
+            let Some(http) = app.services.agent_http.clone() else { return Test::Done(Err(TestError::Other(tr!("ui.ai_no_http").to_string()))) };
             let (url, model) = (e.base_url.clone(), e.model.clone());
             let allow_insecure_http = e.allow_insecure_http;
+            let responses = e.openai_responses;
+            let effort = e.reasoning_effort.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(super::api_client::test_endpoint(&http, &url, key.as_deref(), &model, allow_insecure_http).map_err(TestError::Other));
+                let result = if responses {
+                    super::api_client::test_responses_endpoint(&http, &url, key.as_deref(), &model, allow_insecure_http, &effort)
+                } else {
+                    super::api_client::test_endpoint(&http, &url, key.as_deref(), &model, allow_insecure_http)
+                };
+                let _ = tx.send(result.map_err(TestError::Other));
             });
         }
         Kind::Anthropic => {
-            let Some(http) = app.services.agent_http.clone() else { return Test::Done(Err(TestError::Other(tr("ui.ai_no_http").to_string()))) };
+            let Some(http) = app.services.agent_http.clone() else { return Test::Done(Err(TestError::Other(tr!("ui.ai_no_http").to_string()))) };
             let (url, model) = (e.base_url.clone(), e.model.clone());
             std::thread::spawn(move || {
                 let _ = tx.send(super::api_client::test_anthropic_endpoint(&http, &url, key.as_deref(), &model).map_err(TestError::Other));
@@ -460,21 +509,22 @@ fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
 /// An endpoint's request timeout field: seconds, 30 s to an hour.
 fn timeout_field(ui: &mut egui::Ui, secs: &mut u64, handle: &str) -> bool {
     let r = ui_kit::number_field(ui, secs, agents::MIN_REQUEST_TIMEOUT_S..=agents::MAX_REQUEST_TIMEOUT_S, 5.0, "")
-        .backing_on_hover_text(tr("ui.ai_request_timeout_hint"));
+        .backing_on_hover_text(tr!("ui.ai_request_timeout_hint"));
     r.widget_info(|| {
         let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), *secs as f64);
-        info.label = Some(tr("prefs.assistant_seconds_aria").to_owned());
+        info.label = Some(tr!("prefs.assistant_seconds_aria").to_owned());
         info
     });
-    ui.label(tr("prefs.assistant_seconds"));
+    ui.label(tr!("prefs.assistant_seconds"));
     solidcraft_ui_registry::publish_target(handle, r.rect);
     r.changed()
 }
 
 /// The free-text reasoning effort field with its hover hint; true when the text changed.
-fn effort_field(ui: &mut egui::Ui, effort: &mut String, handle: &str) -> bool {
-    let response = ui_kit::cell_editor(ui, ui.scope_id().with("ai_reasoning_effort"), effort, tr("ui.ai_reasoning_effort_field_hint"), false)
-        .backing_on_hover_text(tr("ui.ai_reasoning_effort_hint"));
+fn effort_field(ui: &mut egui::Ui, effort: &mut String, handle: &str, responses: bool) -> bool {
+    let hint = if responses { "ui.ai_responses_reasoning_effort_hint" } else { "ui.ai_reasoning_effort_hint" };
+    let response = ui_kit::cell_editor(ui, ui.scope_id().with("ai_reasoning_effort"), effort, tr!("ui.ai_reasoning_effort_field_hint"), false)
+        .backing_on_hover_text(tr_by_id(hint));
     solidcraft_ui_registry::publish_target(handle, response.rect);
     response.changed()
 }
@@ -482,7 +532,7 @@ fn effort_field(ui: &mut egui::Ui, effort: &mut String, handle: &str) -> bool {
 fn test_line(ui: &mut egui::Ui, test: &Option<&Test>) {
     match test {
         Some(Test::Running(_)) => {
-            ui_kit::text(ui, tr("ui.ai_testing"), ui_kit::Text::Note("testing"));
+            ui_kit::text(ui, tr!("ui.ai_testing"), ui_kit::Text::Note("testing"));
         }
         Some(Test::Done(Ok(message))) => {
             ui_kit::text(ui, message, ui_kit::Text::Report("test_ok", false));
@@ -498,21 +548,25 @@ fn test_line(ui: &mut egui::Ui, test: &Option<&Test>) {
 /// remain accessible on hover, and high-risk permissions always retain a visible warning.
 pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_page(ui, |ui| {
-        ui_kit::settings_heading(ui, tr("prefs.assistant"), tr("ai.prefs.intro"));
-        ui_kit::settings_section(ui, "assistant_availability", tr("ai.prefs.availability"), |ui| {
+        ui_kit::settings_heading(ui, tr!("prefs.assistant"), tr!("ai.prefs.intro"));
+        ui_kit::settings_section(ui, "assistant_availability", tr!("ai.prefs.availability"), |ui| {
+            let locked = app.policy.locks("ai_features");
             ui.horizontal(|ui| {
-                let response = ui_kit::checkbox(ui, tr("ui.ai_show_features"), &mut app.preferences.ai_features)
-                    .backing_on_hover_text(tr("ui.ai_show_features_note"));
+                let response =
+                    crate::policy::row(ui, locked, |ui| ui_kit::checkbox(ui, tr!("ui.ai_show_features"), &mut app.preferences.ai_features))
+                        .backing_on_hover_text(tr!("ui.ai_show_features_note"));
                 solidcraft_ui_registry::publish_handle("prefs:ai_features", response.rect.center());
-                ui_kit::help_icon(ui, tr("ui.ai_show_features_note"));
+                ui_kit::help_icon(ui, tr!("ui.ai_show_features_note"));
             });
+            let locked = app.policy.locks("ai_toolbar_button");
             ui.add_enabled_ui(app.preferences.ai_features && !cfg!(target_arch = "wasm32"), |ui| {
-                let response = ui_kit::checkbox(ui, tr("ui.ai_toolbar_button"), &mut app.preferences.ai_toolbar_button)
-                    .backing_on_hover_text(tr("ui.ai_toolbar_button_note"));
+                let response =
+                    crate::policy::row(ui, locked, |ui| ui_kit::checkbox(ui, tr!("ui.ai_toolbar_button"), &mut app.preferences.ai_toolbar_button))
+                        .backing_on_hover_text(tr!("ui.ai_toolbar_button_note"));
                 solidcraft_ui_registry::publish_handle("prefs:ai_toolbar_button", response.rect.center());
             });
             if cfg!(target_arch = "wasm32") {
-                ui_kit::text(ui, tr("ui.agent_chat_desktop_only"), ui_kit::Text::Hint("desktop"));
+                ui_kit::text(ui, tr!("ui.agent_chat_desktop_only"), ui_kit::Text::Hint("desktop"));
             }
         });
         ui.add_enabled_ui(app.preferences.ai_features && !cfg!(target_arch = "wasm32"), |ui| {
@@ -526,6 +580,7 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                 agents_section(app, ui);
             }
             instructions_section(app, ui);
+            allowed_folders_section(app, ui);
             panel_section(app, ui);
             connecting_section(app, ui);
         });
@@ -536,7 +591,8 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 fn connecting_section(app: &mut SolveApp, ui: &mut egui::Ui) {
-    ui_kit::settings_section(ui, "assistant_connecting", tr("prefs.assistant_connecting"), |ui| {
+    ui_kit::settings_section(ui, "assistant_connecting", tr!("prefs.assistant_connecting"), |ui| {
+        let connect_locked = app.policy.locks("connect_ai_apps");
         for (label, help, handle, value) in [
             ("ai.prefs.connect_apps", "ai.prefs.connect_apps_note", "connect_ai_apps", &mut app.preferences.connect_ai_apps),
             ("ai.prefs.background_commands", "ui.agent_off_thread_note", "agent_off_thread", &mut app.preferences.agent_off_thread),
@@ -544,9 +600,11 @@ fn connecting_section(app: &mut SolveApp, ui: &mut egui::Ui) {
             ("ai.prefs.open_at_start", "ai.prefs.open_at_start_note", "agent_chat_open_at_start", &mut app.preferences.agent_chat_open_at_start),
         ] {
             ui.horizontal(|ui| {
-                let response = ui_kit::checkbox(ui, tr(label), value).backing_on_hover_text(tr(help));
+                let locked = connect_locked && handle == "connect_ai_apps";
+                let response =
+                    crate::policy::row(ui, locked, |ui| ui_kit::checkbox(ui, tr_by_id(label), value)).backing_on_hover_text(tr_by_id(help));
                 solidcraft_ui_registry::publish_handle(&format!("prefs:{handle}"), response.rect.center());
-                ui_kit::help_icon(ui, tr(help));
+                ui_kit::help_icon(ui, tr_by_id(help));
             });
         }
     });
@@ -554,58 +612,121 @@ fn connecting_section(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// Custom instructions (#8220): text every new chat's system note carries.
 fn instructions_section(app: &mut SolveApp, ui: &mut egui::Ui) {
-    ui_kit::settings_section(ui, "instructions", tr("ai.prefs.instructions"), |ui| {
+    ui_kit::settings_section(ui, "instructions", tr!("ai.prefs.instructions"), |ui| {
         // The shown field keeps one fixed id, so its focus and cursor survive a search. Preferences
         // search also lays the section out unseen first; that copy takes an id of its own place,
         // or egui sees one id twice in the frame (#15902).
         let id = if ui.is_visible() { egui::Id::unique("prefs_agent_instructions") } else { ui.scope_id().with("prefs_agent_instructions") };
         let text = &mut app.preferences.agent_instructions;
-        let response = ui_kit::text_area(ui, tr("ai.prefs.instructions"), id, text, 6, acp::INSTRUCTIONS_LIMIT);
+        let response = ui_kit::text_area(ui, tr!("ai.prefs.instructions"), id, text, 6, acp::INSTRUCTIONS_LIMIT);
         if response.has_focus() {
             // Typed text belongs to the field, not to Preferences search.
             crate::ui_kit::settings_search::note_key_sink(ui.ctx());
         }
         solidcraft_ui_registry::publish_target("prefs:agent_instructions", response.rect);
-        ui_kit::text(ui, tr("ai.prefs.instructions_note"), ui_kit::Text::Hint("instructions"));
+        ui_kit::text(ui, tr!("ai.prefs.instructions_note"), ui_kit::Text::Hint("instructions"));
+    });
+}
+
+/// Extra folders the built-in Assistant's MCP server may reach (`agent_allowed_paths`, #20326).
+fn allowed_folders_section(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let t = solidcraft_theme::Tokens::get();
+    ui_kit::settings_section(ui, "allowed_folders", tr!("ai.prefs.allowed_folders"), |ui| {
+        ui.horizontal_wrapped(|ui| ui_kit::settings_inline_note(ui, tr!("ai.prefs.allowed_folders_note")));
+        if app.preferences.agent_allowed_paths.is_empty() {
+            ui.horizontal_wrapped(|ui| ui_kit::settings_inline_note(ui, tr!("ai.prefs.allowed_folders_none")));
+        } else {
+            let mut remove = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
+                for (i, folder) in app.preferences.agent_allowed_paths.iter().enumerate() {
+                    let chip = ui_kit::SettingsChip {
+                        key: Some(folder),
+                        monospace: true,
+                        remove: Some(tr!("ai.prefs.allowed_folders_remove")),
+                        ..Default::default()
+                    };
+                    let button = ui_kit::settings_chip(ui, folder, chip);
+                    let key = format!("prefs:agent_allowed_folder:{i}:remove");
+                    solidcraft_ui_registry::publish_target(&key, button.rect);
+                    solidcraft_ui_registry::publish_handle(&key, button.rect.center());
+                    if button.clicked() {
+                        remove = Some(i);
+                    }
+                }
+            });
+            if let Some(i) = remove.filter(|i| *i < app.preferences.agent_allowed_paths.len()) {
+                app.preferences.agent_allowed_paths.remove(i);
+            }
+        }
+        ui.horizontal(|ui| {
+            let can_browse = !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some();
+            let add = ui.add_enabled_ui(can_browse, |ui| ui_kit::button(ui, tr!("ai.prefs.allowed_folders_add"), ui_kit::Button::Normal)).inner;
+            solidcraft_ui_registry::publish_target("prefs:agent_allowed_folders:add", add.rect);
+            solidcraft_ui_registry::publish_handle("prefs:agent_allowed_folders:add", add.rect.center());
+            if add.clicked() {
+                let start = app.preferences.agent_allowed_paths.last().cloned().unwrap_or_default();
+                app.pick_folder(&start, |app, folder| {
+                    if let Some(folder) = folder.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                        && !app.preferences.agent_allowed_paths.contains(&folder)
+                    {
+                        app.preferences.agent_allowed_paths.push(folder);
+                    }
+                });
+            }
+            if !app.preferences.agent_allowed_paths.is_empty() {
+                let clear = ui_kit::button(ui, tr!("ai.prefs.allowed_folders_clear"), ui_kit::Button::Normal);
+                solidcraft_ui_registry::publish_target("prefs:agent_allowed_folders:clear", clear.rect);
+                solidcraft_ui_registry::publish_handle("prefs:agent_allowed_folders:clear", clear.rect.center());
+                if clear.clicked() {
+                    app.preferences.agent_allowed_paths.clear();
+                }
+            }
+        });
     });
 }
 
 fn permissions_section(app: &mut SolveApp, ui: &mut egui::Ui) {
-    ui_kit::settings_section(ui, "permissions", tr("ui.ai_permissions"), |ui| {
+    ui_kit::settings_section(ui, "permissions", tr!("ui.ai_permissions"), |ui| {
         let mut selected = Mode::ALL.iter().position(|mode| *mode == app.preferences.ai_permissions).unwrap_or(0);
-        let all_help = format!("{}\n\n{}", tr("prefs.assistant_use_care"), tr("ui.ai_mode_all_note"));
+        let all_help = format!("{}\n\n{}", tr!("prefs.assistant_use_care"), tr!("ui.ai_mode_all_note"));
         let choices = [
             ui_kit::SettingsChoice {
                 icon: None,
                 key: "prefs:ai_mode:ask",
-                title: tr("ai.prefs.permission_ask"),
-                summary: tr("ai.prefs.permission_ask_summary"),
-                detail: tr("ui.ai_mode_ask_note"),
+                title: tr!("ai.prefs.permission_ask"),
+                summary: tr!("ai.prefs.permission_ask_summary"),
+                detail: tr!("ui.ai_mode_ask_note"),
             },
             ui_kit::SettingsChoice {
                 icon: None,
                 key: "prefs:ai_mode:edits",
-                title: tr("ai.prefs.permission_edits"),
-                summary: tr("ai.prefs.permission_edits_summary"),
-                detail: tr("ui.ai_mode_edits_note"),
+                title: tr!("ai.prefs.permission_edits"),
+                summary: tr!("ai.prefs.permission_edits_summary"),
+                detail: tr!("ui.ai_mode_edits_note"),
             },
             ui_kit::SettingsChoice {
                 icon: Some("warning"),
                 key: "prefs:ai_mode:all",
-                title: tr("ai.prefs.permission_all"),
-                summary: tr("ai.prefs.permission_all_summary"),
+                title: tr!("ai.prefs.permission_all"),
+                summary: tr!("ai.prefs.permission_all_summary"),
                 detail: &all_help,
             },
         ];
-        if ui_kit::settings_choices(ui, &choices, &mut selected)
+        let locked = app.policy.locks("ai_permissions");
+        if crate::policy::row(ui, locked, |ui| ui_kit::settings_choices(ui, &choices, &mut selected))
             && let Some(mode) = Mode::ALL.get(selected)
         {
             app.preferences.ai_permissions = *mode;
         }
-        if app.preferences.ai_permissions == Mode::All {
-            ui_kit::text(ui, tr("ui.ai_mode_all_warning"), ui_kit::Text::Report("permissions_warning", true));
+        if locked {
+            // An agent's own mode and the "always allow" answers don't apply (they are kept).
+            ui_kit::text(ui, tr!("policy.ai_permissions_hold"), ui_kit::Text::Hint("permissions_policy"));
         }
-        ui_kit::text(ui, tr("ui.ai_modes_scope"), ui_kit::Text::Hint("permissions_scope"));
+        if app.preferences.ai_permissions == Mode::All {
+            ui_kit::text(ui, tr!("ui.ai_mode_all_warning"), ui_kit::Text::Report("permissions_warning", true));
+        }
+        ui_kit::text(ui, tr!("ui.ai_modes_scope"), ui_kit::Text::Hint("permissions_scope"));
         let remembered: Vec<_> = app
             .preferences
             .agent_always_allow
@@ -613,17 +734,17 @@ fn permissions_section(app: &mut SolveApp, ui: &mut egui::Ui) {
             .filter(|(_, tools)| !tools.is_empty())
             .map(|(agent, tools)| (agent.clone(), tools.clone()))
             .collect();
-        ui_kit::section_count(ui, "always_allowed", tr("ui.ai_always_allowed"), false, Some(remembered.len()), |ui| {
+        ui_kit::section_count(ui, "always_allowed", tr!("ui.ai_always_allowed"), false, Some(remembered.len()), |ui| {
             if remembered.is_empty() {
-                ui_kit::text(ui, tr("ai.prefs.no_saved_approvals"), ui_kit::Text::Hint("none"))
-                    .backing_on_hover_text(tr("ui.ai_always_allowed_none"));
+                ui_kit::text(ui, tr!("ai.prefs.no_saved_approvals"), ui_kit::Text::Hint("none"))
+                    .backing_on_hover_text(tr!("ui.ai_always_allowed_none"));
             }
             let names: std::collections::HashMap<_, _> = agents::entries(app).into_iter().map(|entry| (entry.id, entry.name)).collect();
             for (agent, tools) in remembered {
                 let t = solidcraft_theme::Tokens::get();
                 ui_kit::settings_block(ui, names.get(&agent).unwrap_or(&agent), t.space_24 * 6.0 + t.space_6, |ui| {
                     ui.horizontal(|ui| {
-                        let reset = ui_kit::button(ui, tr("ui.ai_reset"), ui_kit::Button::Small);
+                        let reset = ui_kit::button(ui, tr!("ui.ai_reset"), ui_kit::Button::Small);
                         solidcraft_ui_registry::publish_target(&format!("prefs:ai_approvals_reset:{agent}"), reset.rect);
                         if reset.clicked() {
                             app.preferences.agent_always_allow.remove(&agent);
@@ -638,73 +759,86 @@ fn permissions_section(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = solidcraft_theme::Tokens::get();
-    ui_kit::settings_section(ui, "panel", tr("ui.ai_panel"), |ui| {
-        let label_width = [tr("ui.assistant"), tr("ui.agent_chat_thinking"), tr("ui.agent_chat_turn_limit")]
+    ui_kit::settings_section(ui, "panel", tr!("ui.ai_panel"), |ui| {
+        let label_width = [tr!("ui.assistant"), tr!("ui.agent_chat_tabs"), tr!("ui.agent_chat_thinking"), tr!("ui.agent_chat_turn_limit")]
             .iter()
             .map(|label| ui_kit::ContentWidth::label(ui, label) + t.space_4)
             .fold(0.0, f32::max);
         ui_kit::settings_form(ui, label_width, |ui| {
-            ui_kit::row(ui, tr("ui.assistant"), |ui| {
-                ui_kit::checkbox(ui, tr("ui.agent_chat_own_window"), &mut app.preferences.agent_chat_popped);
+            ui_kit::row(ui, tr!("ui.assistant"), |ui| {
+                ui_kit::checkbox(ui, tr!("ui.agent_chat_own_window"), &mut app.preferences.agent_chat_popped);
             });
-            ui_kit::row(ui, tr("ui.agent_chat_thinking"), |ui| {
-                let response = ui_kit::checkbox(ui, tr("ui.agent_thinking_folded"), &mut app.preferences.agent_thinking_folded)
-                    .backing_on_hover_text(tr("ui.agent_thinking_folded_note"));
+            ui_kit::row(ui, tr!("ui.agent_chat_tabs"), |ui| {
+                let was = app.preferences.agent_shared_session;
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_shared_session"), &mut app.preferences.agent_shared_session)
+                    .backing_on_hover_text(tr!("ui.agent_shared_session_note"));
+                solidcraft_ui_registry::publish_target("prefs:agent_shared_session", response.rect);
+                solidcraft_ui_registry::publish_handle("prefs:agent_shared_session", response.rect.center());
+                if !was && app.preferences.agent_shared_session {
+                    crate::documents::disconnect_background_chats(app, false);
+                }
+            });
+            ui_kit::row(ui, tr!("ui.agent_chat_thinking"), |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_thinking_folded"), &mut app.preferences.agent_thinking_folded)
+                    .backing_on_hover_text(tr!("ui.agent_thinking_folded_note"));
                 solidcraft_ui_registry::publish_handle("prefs:agent_thinking_folded", response.rect.center());
             });
-            ui_kit::row(ui, tr("ui.agent_chat_turn_limit"), |ui| {
-                let p = &mut app.preferences;
-                let previous = usize::from(p.agent_chat_turn_limit != 0);
-                let mut limit = previous;
-                let options = [tr("ui.agent_chat_turn_unlimited"), tr("prefs.assistant_limited")];
-                crate::ui_kit::settings_search::note_current(ui, &options.join(" "));
-                let dropdown_width = ui_kit::ContentWidth::dropdown(ui, &options);
-                let response =
-                    ui_kit::settings_control_width(ui, dropdown_width, |ui| ui_kit::dropdown(ui, "assistant_turn_limit", &mut limit, &options));
-                let query = crate::ui_kit::settings_search::query(ui);
-                if let Some(option) = options
-                    .iter()
-                    .find(|option| option.to_lowercase() == query)
-                    .or_else(|| options.iter().find(|option| crate::ui_kit::settings_search::texts_hit(ui, &[*option])))
-                {
-                    crate::ui_kit::settings_search::remember(ui, option, response.rect);
-                }
-                for option in options {
-                    crate::ui_kit::settings_search::follow(ui, option, response.rect);
-                }
-                solidcraft_ui_registry::publish_target("prefs:agent_chat_turn_limit:mode", response.rect);
-                if limit != previous {
-                    p.agent_chat_turn_limit = if limit == 0 { 0 } else { gate::SEEDED_TURN_LIMIT };
-                }
-                if limit != 0 {
+            let locked = app.policy.locks("agent_chat_turn_limit");
+            ui_kit::row(ui, tr!("ui.agent_chat_turn_limit"), |ui| {
+                crate::policy::row(ui, locked, |ui| {
+                    let p = &mut app.preferences;
+                    let previous = usize::from(p.agent_chat_turn_limit != 0);
+                    let mut limit = previous;
+                    let options = [tr!("ui.agent_chat_turn_unlimited"), tr!("prefs.assistant_limited")];
+                    crate::ui_kit::settings_search::note_current(ui, &options.join(" "));
+                    let dropdown_width = ui_kit::ContentWidth::dropdown(ui, &options);
                     let response =
-                        ui_kit::settings_number(ui, &mut p.agent_chat_turn_limit, 1..=200, 1.0).backing_on_hover_text(tr("ai.prefs.turn_limit_hint"));
-                    response.widget_info(|| {
-                        let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), f64::from(p.agent_chat_turn_limit));
-                        info.label = Some(tr("prefs.assistant_limit").to_owned());
-                        info
-                    });
-                    solidcraft_ui_registry::publish_target("prefs:agent_chat_turn_limit:value", response.rect);
-                }
+                        ui_kit::settings_control_width(ui, dropdown_width, |ui| ui_kit::dropdown(ui, "assistant_turn_limit", &mut limit, &options));
+                    let query = crate::ui_kit::settings_search::query(ui);
+                    if let Some(option) = options
+                        .iter()
+                        .find(|option| option.to_lowercase() == query)
+                        .or_else(|| options.iter().find(|option| crate::ui_kit::settings_search::texts_hit(ui, &[*option])))
+                    {
+                        crate::ui_kit::settings_search::remember(ui, option, response.rect);
+                    }
+                    for option in options {
+                        crate::ui_kit::settings_search::follow(ui, option, response.rect);
+                    }
+                    solidcraft_ui_registry::publish_target("prefs:agent_chat_turn_limit:mode", response.rect);
+                    if limit != previous {
+                        p.agent_chat_turn_limit = if limit == 0 { 0 } else { gate::SEEDED_TURN_LIMIT };
+                    }
+                    if limit != 0 {
+                        let response = ui_kit::settings_number(ui, &mut p.agent_chat_turn_limit, 1..=200, 1.0)
+                            .backing_on_hover_text(tr!("ai.prefs.turn_limit_hint"));
+                        response.widget_info(|| {
+                            let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), f64::from(p.agent_chat_turn_limit));
+                            info.label = Some(tr!("prefs.assistant_limit").to_owned());
+                            info
+                        });
+                        solidcraft_ui_registry::publish_target("prefs:agent_chat_turn_limit:value", response.rect);
+                    }
+                })
             });
         });
-        ui_kit::text(ui, tr("ai.prefs.privacy_note"), ui_kit::Text::Hint("privacy_note"));
+        ui_kit::text(ui, tr!("ai.prefs.privacy_note"), ui_kit::Text::Hint("privacy_note"));
     });
 }
 
 fn pointer_section(app: &mut SolveApp, ui: &mut egui::Ui) {
-    ui_kit::settings_section(ui, "agent_pointer", tr("ui.agent_cursor"), |ui| {
+    ui_kit::settings_section(ui, "agent_pointer", tr!("ui.agent_cursor"), |ui| {
         ui_kit::settings_pair(
             ui,
             |ui| {
-                let response = ui_kit::checkbox(ui, tr("ai.prefs.show_pointer"), &mut app.ui.agent_cursor.show)
+                let response = ui_kit::checkbox(ui, tr!("ai.prefs.show_pointer"), &mut app.ui.agent_cursor.show)
                     .backing_on_hover_text(solidcraft_ui_text::tr_label("Show the pointer an AI agent moves (#35)"));
                 solidcraft_ui_registry::publish_target("prefs:agent_pointer_show", response.rect);
                 ui.add_enabled_ui(app.ui.agent_cursor.show, |ui| {
-                    let speed_label_width = ui_kit::ContentWidth::label(ui, tr("ai.prefs.pointer_speed")) + solidcraft_theme::Tokens::get().space_4;
+                    let speed_label_width = ui_kit::ContentWidth::label(ui, tr!("ai.prefs.pointer_speed")) + solidcraft_theme::Tokens::get().space_4;
                     ui_kit::settings_form(ui, speed_label_width, |ui| {
-                        ui_kit::row(ui, tr("ai.prefs.pointer_speed"), |ui| {
-                            let name = tr("prefs.assistant_pointer_speed");
+                        ui_kit::row(ui, tr!("ai.prefs.pointer_speed"), |ui| {
+                            let name = tr!("prefs.assistant_pointer_speed");
                             crate::ui_kit::settings_search::note_current(ui, name);
                             let response =
                                 ui_kit::named_control(ui, name, |ui| crate::agent_cursor::speed_slider(ui, &mut app.ui.agent_cursor.speed));
@@ -716,19 +850,19 @@ fn pointer_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                             response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), value, name));
                             // The visible row owns Speed and its legacy Motion speed alias. The
                             // native editor's name owns queries that only match Pointer speed.
-                            if !crate::ui_kit::settings_search::texts_hit(ui, &[tr("ai.prefs.pointer_speed")]) {
+                            if !crate::ui_kit::settings_search::texts_hit(ui, &[tr!("ai.prefs.pointer_speed")]) {
                                 crate::ui_kit::settings_search::remember(ui, name, response.rect);
                             }
-                            for label in [tr("ai.prefs.pointer_speed"), name] {
+                            for label in [tr!("ai.prefs.pointer_speed"), name] {
                                 crate::ui_kit::settings_search::follow(ui, label, response.rect);
                             }
                         });
                     });
                     ui.horizontal(|ui| {
-                        let response = ui_kit::checkbox(ui, tr("ai.prefs.follow_camera"), &mut app.ui.agent_cursor.follow_camera)
-                            .backing_on_hover_text(tr("prefs.assistant_follow_help"));
+                        let response = ui_kit::checkbox(ui, tr!("ai.prefs.follow_camera"), &mut app.ui.agent_cursor.follow_camera)
+                            .backing_on_hover_text(tr!("prefs.assistant_follow_help"));
                         solidcraft_ui_registry::publish_target("prefs:agent_pointer_follow", response.rect);
-                        ui_kit::help_icon(ui, tr("prefs.assistant_follow_help"));
+                        ui_kit::help_icon(ui, tr!("prefs.assistant_follow_help"));
                     });
                 });
                 (app.ui.agent_cursor.show, app.ui.agent_cursor.speed.label(), app.ui.agent_cursor.follow_camera)
@@ -744,14 +878,14 @@ fn mcp_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     if cfg!(target_arch = "wasm32") {
         return;
     }
-    ui_kit::settings_section(ui, "mcp_agents", tr("ui.mcp_agents"), |ui| {
+    ui_kit::settings_section(ui, "mcp_agents", tr!("ui.mcp_agents"), |ui| {
         // Dims with AI features off, as it did under Connecting.
         ui.add_enabled_ui(app.preferences.ai_features, |ui| control_channel(app, ui));
         ui.horizontal(|ui| {
             let response =
-                ui_kit::checkbox(ui, tr("ui.mcp_compact"), &mut app.preferences.mcp_compact).backing_on_hover_text(tr("ui.mcp_compact_note"));
+                ui_kit::checkbox(ui, tr!("ui.mcp_compact"), &mut app.preferences.mcp_compact).backing_on_hover_text(tr!("ui.mcp_compact_note"));
             solidcraft_ui_registry::publish_handle("prefs:mcp_compact", response.rect.center());
-            ui_kit::help_icon(ui, tr("ui.mcp_compact_note"));
+            ui_kit::help_icon(ui, tr!("ui.mcp_compact_note"));
         });
     });
 }
@@ -762,42 +896,39 @@ fn control_channel(app: &mut SolveApp, ui: &mut egui::Ui) {
     use crate::control_switch::{MIN_PORT, StartError, Status};
     let status = app.control_switch.status();
     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true), |ui| {
-        let response = ui_kit::checkbox(ui, tr("ai.prefs.allow_control"), &mut app.preferences.agent_control)
-            .backing_on_hover_text(tr("ai.prefs.allow_control_note"));
+        let locked = app.policy.locks("agent_control");
+        let response = crate::policy::row(ui, locked, |ui| ui_kit::checkbox(ui, tr!("ai.prefs.allow_control"), &mut app.preferences.agent_control))
+            .backing_on_hover_text(tr!("ai.prefs.allow_control_note"));
         crate::scenario::publish_handle("prefs:agent_control", response.rect.center());
-        ui_kit::help_icon(ui, tr("ai.prefs.allow_control_note"));
+        ui_kit::help_icon(ui, tr!("ai.prefs.allow_control_note"));
         let port = |port: u16| port.to_string();
         let badge = match &status {
-            Status::Listening(p) => {
-                Some((solidcraft_ui_text::format("ai.prefs.control_listening", &[("port", &port(*p))]), ui_kit::SettingsBadgeTone::Success))
-            }
-            Status::FromLaunch(p) => {
-                Some((solidcraft_ui_text::format("ai.prefs.control_listening", &[("port", &port(*p))]), ui_kit::SettingsBadgeTone::Neutral))
-            }
-            Status::Error(_) => Some((tr("ai.prefs.control_not_listening").to_owned(), ui_kit::SettingsBadgeTone::Warning)),
+            Status::Listening(p) => Some((tr!("ai.prefs.control_listening", port = &port(*p)), ui_kit::SettingsBadgeTone::Success)),
+            Status::FromLaunch(p) => Some((tr!("ai.prefs.control_listening", port = &port(*p)), ui_kit::SettingsBadgeTone::Neutral)),
+            Status::Error(_) => Some((tr!("ai.prefs.control_not_listening").to_owned(), ui_kit::SettingsBadgeTone::Warning)),
             Status::Off => None,
         };
         if let Some((text, tone)) = badge {
             ui_kit::settings_state_badge(ui, &text, tone);
         }
     });
-    let label = tr("ai.prefs.control_port");
+    let label = tr!("ai.prefs.control_port");
     ui_kit::settings_form(ui, ui_kit::ContentWidth::label(ui, label), |ui| {
         ui_kit::row(ui, label, |ui| {
             ui.add_enabled_ui(app.preferences.agent_control, |ui| {
                 let t = solidcraft_theme::Tokens::get();
                 ui_kit::settings_control_width(ui, t.space_24 * 3.0 + t.space_8, |ui| {
                     let response = ui_kit::number_field(ui, &mut app.preferences.agent_control_port, MIN_PORT..=u16::MAX, 1.0, "")
-                        .backing_on_hover_text(tr("ai.prefs.control_port_note"));
+                        .backing_on_hover_text(tr!("ai.prefs.control_port_note"));
                     crate::scenario::publish_target("prefs:agent_control_port", response.rect);
                 });
             });
         });
     });
     let note = match status {
-        Status::FromLaunch(p) => Some(solidcraft_ui_text::format("ai.prefs.control_from_launch", &[("port", &p.to_string())])),
-        Status::Error(StartError::PortTaken(p)) => Some(solidcraft_ui_text::format("ai.prefs.control_port_taken", &[("port", &p.to_string())])),
-        Status::Error(StartError::Failed(e)) => Some(solidcraft_ui_text::format("ai.prefs.control_failed", &[("error", &e)])),
+        Status::FromLaunch(p) => Some(tr!("ai.prefs.control_from_launch", port = &p.to_string())),
+        Status::Error(StartError::PortTaken(p)) => Some(tr!("ai.prefs.control_port_taken", port = &p.to_string())),
+        Status::Error(StartError::Failed(e)) => Some(tr!("ai.prefs.control_failed", error = &e)),
         Status::Listening(_) | Status::Off => None,
     };
     if let Some(note) = note {
@@ -818,14 +949,14 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut reeffort: Option<(String, String)> = None;
     let mut picked_model: Option<(String, ui_kit::Picked)> = None;
     let t = solidcraft_theme::Tokens::get();
-    ui_kit::settings_section_count(ui, "agents", tr("ui.ai_agents"), Some(&all.len().to_string()), |ui| {
+    ui_kit::settings_section_count(ui, "agents", tr!("ui.ai_agents"), Some(&all.len().to_string()), |ui| {
         if app.agent_chat.detecting.is_some() {
-            ui_kit::text(ui, tr("ui.agent_chat_detecting"), ui_kit::Text::Hint("detecting"));
+            ui_kit::text(ui, tr!("ui.agent_chat_detecting"), ui_kit::Text::Hint("detecting"));
         } else if all.is_empty() {
             if super::panel::sandboxed() {
                 super::panel::no_agents(ui);
             } else {
-                ui_kit::empty_box(ui, "assistant_agents", tr("ai.prefs.no_agents"));
+                ui_kit::empty_box(ui, "assistant_agents", tr!("ai.prefs.no_agents"));
             }
         }
         for entry in &all {
@@ -845,111 +976,114 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     let is_default = default.as_deref() == Some(entry.id.as_str());
                                     let choice = ui_kit::button(
                                         ui,
-                                        tr(if is_default { "ui.ai_default" } else { "ai.prefs.make_default" }),
+                                        tr_by_id(if is_default { "ui.ai_default" } else { "ai.prefs.make_default" }),
                                         if is_default { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small },
                                     );
                                     solidcraft_ui_registry::publish_target(&format!("dialog:list:{}", entry.id), choice.rect);
                                     if choice.clicked() {
                                         app.preferences.agent_default = entry.id.clone();
                                     }
-                                    let test_button = ui_kit::button(ui, tr("ui.ai_test"), ui_kit::Button::Small);
+                                    let test_button = ui_kit::button(ui, tr!("ui.ai_test"), ui_kit::Button::Small);
                                     solidcraft_ui_registry::publish_handle(&format!("prefs:ai_test:{}", entry.id), test_button.rect.center());
                                     let tip = match entry.kind {
                                         Kind::Acp => "ui.ai_test_acp_tip",
                                         Kind::Api => "ui.ai_test_api_tip",
                                         Kind::Anthropic => "ui.ai_test_anthropic_tip",
                                     };
-                                    if test_button.backing_on_hover_text(tr(tip)).clicked() {
+                                    if test_button.backing_on_hover_text(tr_by_id(tip)).clicked() {
                                         test = Some(entry.clone());
                                     }
                                     if !entry.found {
-                                        let edit_button = ui_kit::button(ui, tr("ui.ai_edit"), ui_kit::Button::Small);
+                                        let edit_button = ui_kit::button(ui, tr!("ui.ai_edit"), ui_kit::Button::Small);
                                         solidcraft_ui_registry::publish_handle(&format!("prefs:ai_edit:{}", entry.id), edit_button.rect.center());
-                                        if edit_button.backing_on_hover_text(tr("ui.ai_edit_tip")).clicked() {
+                                        if edit_button.backing_on_hover_text(tr!("ui.ai_edit_tip")).clicked() {
                                             edit = Some(entry.id.clone());
                                         }
                                     }
                                     if !entry.found {
-                                        let button = ui_kit::button(ui, tr("ui.ai_remove"), ui_kit::Button::Ghost);
+                                        let button = ui_kit::button(ui, tr!("ui.ai_remove"), ui_kit::Button::Ghost);
                                         solidcraft_ui_registry::publish_target(&format!("prefs:ai_remove:{}", entry.id), button.rect);
                                         if button.clicked() {
                                             remove = Some(entry.id.clone());
                                         }
                                     }
                                     match entry.login {
-                                        "login_found" => ui_kit::settings_badge(ui, tr("ui.agent_chat_login_found"), false),
-                                        "signed_in" => ui_kit::settings_badge(ui, tr("ui.agent_chat_signed_in"), false),
-                                        "key" => ui_kit::settings_badge(ui, tr("ui.agent_chat_key_in_env"), false),
-                                        "signed_out" => ui_kit::settings_badge(ui, tr("ui.agent_chat_not_signed_in"), true),
+                                        "login_found" => ui_kit::settings_badge(ui, tr!("ui.agent_chat_login_found"), false),
+                                        "signed_in" => ui_kit::settings_badge(ui, tr!("ui.agent_chat_signed_in"), false),
+                                        "key" => ui_kit::settings_badge(ui, tr!("ui.agent_chat_key_in_env"), false),
+                                        "signed_out" => ui_kit::settings_badge(ui, tr!("ui.agent_chat_not_signed_in"), true),
                                         _ => {}
                                     }
                                     if !entry.found {
-                                        ui_kit::settings_badge(ui, tr("ui.ai_added"), false);
+                                        ui_kit::settings_badge(ui, tr!("ui.ai_added"), false);
                                     }
                                 },
                             );
                             ui_kit::settings_short_note(ui, &detail).backing_on_hover_text(&entry.id);
                             // Wide enough for an endpoint's "Request timeout" or "Reasoning effort" too,
                             // so all rows line up.
-                            let label_w = [tr("ui.ai_permissions"), tr("ui.ai_request_timeout"), tr("ui.ai_reasoning_effort")]
+                            let label_w = [tr!("ui.ai_permissions"), tr!("ui.ai_request_timeout"), tr!("ui.ai_reasoning_effort")]
                                 .iter()
                                 .map(|label| ui_kit::ContentWidth::label(ui, label) + t.space_4)
                                 .fold(0.0, f32::max);
                             ui_kit::settings_form(ui, label_w, |ui| {
-                                ui_kit::row(ui, tr("ui.ai_permissions"), |ui| {
-                                    let current = app.preferences.agent_permissions.get(&entry.id).copied();
-                                    let shown = current.map_or_else(|| tr("ui.ai_mode_global").to_owned(), |mode| mode.label().to_owned());
-                                    let mut pick: Option<Option<Mode>> = None;
-                                    let options: Vec<_> = std::iter::once(tr("ui.ai_mode_global")).chain(Mode::ALL.map(Mode::label)).collect();
-                                    crate::ui_kit::settings_search::note_current(ui, &options.join(" "));
-                                    let response = ui_kit::settings_control_width(ui, t.space_24 * 9.0 + t.space_4, |ui| {
-                                        ui_kit::dropdown_menu(ui, ("sc_ai_mode", &entry.id), &shown, |ui| {
-                                            if ui_kit::list_picker(ui, "global", tr("ui.ai_mode_global"), current.is_none()).clicked() {
-                                                pick = Some(None);
-                                            }
-                                            for mode in Mode::ALL {
-                                                if ui_kit::list_picker(ui, mode.id(), mode.label(), current == Some(mode)).clicked() {
-                                                    pick = Some(Some(mode));
+                                let locked = app.policy.locks("ai_permissions");
+                                ui_kit::row(ui, tr!("ui.ai_permissions"), |ui| {
+                                    crate::policy::row(ui, locked, |ui| {
+                                        let current = super::agents::mode_shown(app, &entry.id);
+                                        let shown = current.map_or_else(|| tr!("ui.ai_mode_global").to_owned(), |mode| mode.label().to_owned());
+                                        let mut pick: Option<Option<Mode>> = None;
+                                        let options: Vec<_> = std::iter::once(tr!("ui.ai_mode_global")).chain(Mode::ALL.map(Mode::label)).collect();
+                                        crate::ui_kit::settings_search::note_current(ui, &options.join(" "));
+                                        let response = ui_kit::settings_control_width(ui, t.space_24 * 9.0 + t.space_4, |ui| {
+                                            ui_kit::dropdown_menu(ui, ("sc_ai_mode", &entry.id), &shown, |ui| {
+                                                if ui_kit::list_picker(ui, "global", tr!("ui.ai_mode_global"), current.is_none()).clicked() {
+                                                    pick = Some(None);
                                                 }
+                                                for mode in Mode::ALL {
+                                                    if ui_kit::list_picker(ui, mode.id(), mode.label(), current == Some(mode)).clicked() {
+                                                        pick = Some(Some(mode));
+                                                    }
+                                                }
+                                            })
+                                        });
+                                        let query = crate::ui_kit::settings_search::query(ui);
+                                        if let Some(option) = options
+                                            .iter()
+                                            .find(|option| option.to_lowercase() == query)
+                                            .or_else(|| options.iter().find(|option| crate::ui_kit::settings_search::texts_hit(ui, &[*option])))
+                                        {
+                                            crate::ui_kit::settings_search::remember(ui, option, response.rect);
+                                        }
+                                        for option in options {
+                                            crate::ui_kit::settings_search::follow(ui, option, response.rect);
+                                        }
+                                        match pick {
+                                            Some(Some(mode)) => {
+                                                app.preferences.agent_permissions.insert(entry.id.clone(), mode);
                                             }
-                                        })
-                                    });
-                                    let query = crate::ui_kit::settings_search::query(ui);
-                                    if let Some(option) = options
-                                        .iter()
-                                        .find(|option| option.to_lowercase() == query)
-                                        .or_else(|| options.iter().find(|option| crate::ui_kit::settings_search::texts_hit(ui, &[*option])))
-                                    {
-                                        crate::ui_kit::settings_search::remember(ui, option, response.rect);
-                                    }
-                                    for option in options {
-                                        crate::ui_kit::settings_search::follow(ui, option, response.rect);
-                                    }
-                                    match pick {
-                                        Some(Some(mode)) => {
-                                            app.preferences.agent_permissions.insert(entry.id.clone(), mode);
+                                            Some(None) => {
+                                                app.preferences.agent_permissions.remove(&entry.id);
+                                            }
+                                            None => {}
                                         }
-                                        Some(None) => {
-                                            app.preferences.agent_permissions.remove(&entry.id);
-                                        }
-                                        None => {}
-                                    }
+                                    })
                                 });
                             });
                             if entry.kind == Kind::Api
                                 && let Some(c) = app.preferences.agents.iter_mut().find(|c| c.id == entry.id)
                             {
                                 ui_kit::settings_form(ui, label_w, |ui| {
-                                    ui_kit::row(ui, tr("ui.ai_request_timeout"), |ui| {
+                                    ui_kit::row(ui, tr!("ui.ai_request_timeout"), |ui| {
                                         let mut secs = entry.request_timeout_s;
                                         if timeout_field(ui, &mut secs, &format!("prefs:ai_timeout:{}", entry.id)) {
                                             c.request_timeout_s = secs;
                                             retimed = Some((entry.id.clone(), secs));
                                         }
                                     });
-                                    ui_kit::row(ui, tr("ui.ai_reasoning_effort"), |ui| {
+                                    ui_kit::row(ui, tr!("ui.ai_reasoning_effort"), |ui| {
                                         let mut effort = c.reasoning_effort.clone();
-                                        if effort_field(ui, &mut effort, &format!("prefs:ai_reasoning:{}", entry.id)) {
+                                        if effort_field(ui, &mut effort, &format!("prefs:ai_reasoning:{}", entry.id), entry.openai_responses) {
                                             let effort = agents::reasoning_effort(&effort);
                                             c.reasoning_effort = effort.clone();
                                             reeffort = Some((entry.id.clone(), effort));
@@ -958,13 +1092,13 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 });
                             }
                             if app.preferences.agent_permissions.get(&entry.id) == Some(&Mode::All) {
-                                ui_kit::text(ui, tr("ai.prefs.override_all_warning"), ui_kit::Text::Report("agent_permissions_warning", true))
-                                    .backing_on_hover_text(tr("ui.ai_mode_all_warning"));
+                                ui_kit::text(ui, tr!("ai.prefs.override_all_warning"), ui_kit::Text::Report("agent_permissions_warning", true))
+                                    .backing_on_hover_text(tr!("ui.ai_mode_all_warning"));
                             }
                             test_line(ui, &app.agent_chat.settings.tests.get(&entry.id));
                         });
                         if let Some(protocol) = entry.kind.protocol() {
-                            ui_kit::row(ui, tr("ui.ai_model"), |ui| {
+                            ui_kit::row(ui, tr!("ui.ai_model"), |ui| {
                                 let chat = &mut app.agent_chat;
                                 let running = chat.running_id == entry.id && chat.backend.is_some();
                                 let key = listing_key(protocol, &entry.base_url, entry.key, entry.allow_insecure_http);
@@ -1036,12 +1170,12 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            let button = ui_kit::icon_label_button(ui, tr("ui.ai_add_agent"), "plus", true, false);
+            let button = ui_kit::icon_label_button(ui, tr!("ui.ai_add_agent"), "plus", true, false);
             solidcraft_ui_registry::publish_handle("prefs:ai_add", button.rect.center());
             if button.clicked() {
                 open_add(app);
             }
-            if ui_kit::button(ui, tr("ui.agent_chat_refresh"), ui_kit::Button::Enabled(app.agent_chat.detecting.is_none())).clicked() {
+            if ui_kit::button(ui, tr!("ui.agent_chat_refresh"), ui_kit::Button::Enabled(app.agent_chat.detecting.is_none())).clicked() {
                 refresh(app, &ui.ctx().clone());
             }
         });
@@ -1122,13 +1256,13 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
         s.refused = None;
     }
     if let Some(url) = app.agent_chat.settings.add.as_ref().and_then(|s| s.confirm_insecure_http.clone()) {
-        let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_ai_http_consent"), "status_warning", tr("ai.http.allow"))
+        let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_ai_http_consent"), "status_warning", tr!("ai.http.allow"))
             .tone(ui_kit::Tone::Warning)
-            .actions(tr("ai.http.confirm"), tr("ui.cancel"), None)
+            .actions(tr!("ai.http.confirm"), tr!("ui.cancel"), None)
             .selected(ui_kit::Action::Cancel)
             .detail(&url)
             .show(ctx, true, |ui| {
-                ui_kit::text(ui, tr("ai.http.warning"), ui_kit::Text::Report("http_warning", false));
+                ui_kit::text(ui, tr!("ai.http.warning"), ui_kit::Text::Report("http_warning", false));
             });
         for (handle, target) in [("ai_add:http_accept", "dialog:ok"), ("ai_add:http_cancel", "dialog:cancel")] {
             if let Some(rect) = solidcraft_ui_registry::rect_of(target) {
@@ -1158,10 +1292,10 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
     // Editing keeps the agent's kind: the kind switch is for adding only.
     let editing = app.agent_chat.settings.add.as_ref().is_some_and(|s| s.editing.is_some());
     let (title, ok) = if editing { ("ui.ai_edit_agent_title", "ui.ai_save") } else { ("ui.ai_add_agent_title", "ui.ai_add") };
-    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_ai_add"), "settings", tr(title))
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_ai_add"), "settings", tr_by_id(title))
         .cards(2.0)
         .fields()
-        .actions(tr(ok), "Cancel", None)
+        .actions(tr_by_id(ok), "Cancel", None)
         .show(ctx, true, |ui| {
             let Some(s) = app.agent_chat.settings.add.as_mut() else { return };
             if let Some(test) = s.test.as_mut() {
@@ -1169,9 +1303,9 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
             }
             let kinds = [(AddKind::Installed, "ui.ai_add_installed"), (AddKind::Custom, "ui.ai_add_custom"), (AddKind::Api, "ui.ai_add_endpoint")];
             if !editing {
-                ui_kit::row(ui, tr("ui.ai_kind"), |ui| {
+                ui_kit::row(ui, tr!("ui.ai_kind"), |ui| {
                     let mut selected = kinds.iter().position(|(k, _)| *k == s.kind).unwrap_or(0);
-                    let labels = kinds.map(|(_, key)| tr(key));
+                    let labels = kinds.map(|(_, key)| tr_by_id(key));
                     if ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { compact: true, ..Default::default() })
                         && let Some((kind, _)) = kinds.get(selected)
                     {
@@ -1180,7 +1314,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                         s.test = None;
                     }
                     for (_, key) in kinds {
-                        if let Some(at) = solidcraft_ui_registry::handle_at(&format!("dialog:{}:{}", tr("ui.ai_kind"), tr(key))) {
+                        if let Some(at) = solidcraft_ui_registry::handle_at(&format!("dialog:{}:{}", tr!("ui.ai_kind"), tr_by_id(key))) {
                             solidcraft_ui_registry::publish_handle(&format!("ai_add:{key}"), at);
                         }
                     }
@@ -1188,9 +1322,9 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
             }
             match s.kind {
                 AddKind::Installed => {
-                    ui_kit::row(ui, tr("ui.agent_chat_pick"), |ui| {
+                    ui_kit::row(ui, tr!("ui.agent_chat_pick"), |ui| {
                         if found.is_empty() {
-                            ui_kit::text(ui, tr("ui.agent_chat_none_found_short"), ui_kit::Text::Inline);
+                            ui_kit::text(ui, tr!("ui.agent_chat_none_found_short"), ui_kit::Text::Inline);
                         } else {
                             let sel = found.get(s.installed).map(|e| e.name.clone()).unwrap_or_default();
                             ui_kit::dropdown_menu(ui, "sc_ai_add_installed", &sel, |ui| {
@@ -1198,7 +1332,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                                     if ui_kit::list_picker(ui, &e.id, &format!("{}  {}", e.name, e.detail()), s.installed == i).clicked() {
                                         s.installed = i;
                                         s.command = e.argv.iter().map(|a| super::panel::quote(a)).collect::<Vec<_>>().join(" ");
-                                        s.name = format!("{} ({})", e.name, tr("ui.ai_copy_suffix"));
+                                        s.name = format!("{} ({})", e.name, tr!("ui.ai_copy_suffix"));
                                     }
                                 }
                             });
@@ -1208,43 +1342,53 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                         && let Some(e) = found.get(s.installed)
                     {
                         s.command = e.argv.iter().map(|a| super::panel::quote(a)).collect::<Vec<_>>().join(" ");
-                        s.name = format!("{} ({})", e.name, tr("ui.ai_copy_suffix"));
+                        s.name = format!("{} ({})", e.name, tr!("ui.ai_copy_suffix"));
                     }
-                    ui_kit::row(ui, tr("ui.ai_name"), |ui| {
+                    ui_kit::row(ui, tr!("ui.ai_name"), |ui| {
                         ui_kit::text_field(ui, &mut s.name, "");
                     });
-                    ui_kit::row(ui, tr("ui.agent_chat_command"), |ui| {
+                    ui_kit::row(ui, tr!("ui.agent_chat_command"), |ui| {
                         ui_kit::text_field(ui, &mut s.command, "");
                     });
-                    ui_kit::text(ui, tr("ui.ai_add_installed_note"), ui_kit::Text::Note("installed"));
+                    ui_kit::text(ui, tr!("ui.ai_add_installed_note"), ui_kit::Text::Note("installed"));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !editing {
+                        super::panel::missing_agents(
+                            ui,
+                            "sc_ai_add_missing",
+                            tr!("ui.agent_chat_not_installed"),
+                            false,
+                            app.agent_chat.detection.as_ref(),
+                        );
+                    }
                 }
                 AddKind::Custom => {
-                    ui_kit::row(ui, tr("ui.ai_name"), |ui| {
-                        ui_kit::text_field(ui, &mut s.name, tr("ui.ai_name_hint"));
+                    ui_kit::row(ui, tr!("ui.ai_name"), |ui| {
+                        ui_kit::text_field(ui, &mut s.name, tr!("ui.ai_name_hint"));
                     });
-                    ui_kit::row(ui, tr("ui.agent_chat_command"), |ui| {
-                        ui_kit::text_field(ui, &mut s.command, tr("ui.ai_command_hint"));
+                    ui_kit::row(ui, tr!("ui.agent_chat_command"), |ui| {
+                        ui_kit::text_field(ui, &mut s.command, tr!("ui.ai_command_hint"));
                     });
-                    ui_kit::text(ui, tr("ui.agent_chat_custom_hint"), ui_kit::Text::Note("custom"));
+                    ui_kit::text(ui, tr!("ui.agent_chat_custom_hint"), ui_kit::Text::Note("custom"));
                 }
                 AddKind::Api => {
-                    ui_kit::row(ui, tr("ui.ai_protocol"), |ui| {
+                    ui_kit::row(ui, tr!("ui.ai_protocol"), |ui| {
                         let mut selected = if s.protocol == Protocol::Anthropic { 1 } else { 0 };
-                        let labels = [tr("ui.ai_add_api"), tr("ui.ai_add_anthropic")];
+                        let labels = [tr!("ui.ai_add_api"), tr!("ui.ai_add_anthropic")];
                         if ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { compact: true, ..Default::default() })
                             && let Some(protocol) = [Protocol::OpenAi, Protocol::Anthropic].get(selected)
                         {
                             choose_preset(s, *protocol, 0);
                         }
                         for (name, key) in [("openai", "ui.ai_add_api"), ("anthropic", "ui.ai_add_anthropic")] {
-                            if let Some(at) = solidcraft_ui_registry::handle_at(&format!("dialog:{}:{}", tr("ui.ai_protocol"), tr(key))) {
+                            if let Some(at) = solidcraft_ui_registry::handle_at(&format!("dialog:{}:{}", tr!("ui.ai_protocol"), tr_by_id(key))) {
                                 solidcraft_ui_registry::publish_handle(&format!("ai_add:protocol:{name}"), at);
                             }
                         }
                     });
                     let choices: Vec<&str> =
-                        agents::presets(s.protocol).iter().map(|p| p.name).chain(std::iter::once(tr("ui.ai_custom_url"))).collect();
-                    ui_kit::row(ui, tr("ui.ai_preset"), |ui| {
+                        agents::presets(s.protocol).iter().map(|p| p.name).chain(std::iter::once(tr!("ui.ai_custom_url"))).collect();
+                    ui_kit::row(ui, tr!("ui.ai_preset"), |ui| {
                         let picker = ui_kit::dropdown_menu(ui, "sc_ai_add_preset", choices.get(s.preset).copied().unwrap_or_default(), |ui| {
                             for (index, preset) in choices.iter().enumerate() {
                                 let response = ui_kit::list_picker(ui, preset, preset, s.preset == index);
@@ -1256,24 +1400,25 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                         });
                         solidcraft_ui_registry::publish_handle("ai_add:preset", picker.rect.center());
                     });
-                    ui_kit::row(ui, tr("ui.ai_name"), |ui| {
+                    ui_kit::row(ui, tr!("ui.ai_name"), |ui| {
                         ui_kit::text_field(ui, &mut s.name, "");
                     });
-                    ui_kit::row(ui, tr("ui.ai_base_url"), |ui| {
-                        let r = ui_kit::cell_editor(ui, egui::Id::unique("sc_ai_add_url"), &mut s.base_url, tr("ui.ai_url_hint"), false);
+                    ui_kit::row(ui, tr!("ui.ai_base_url"), |ui| {
+                        let r = ui_kit::cell_editor(ui, egui::Id::unique("sc_ai_add_url"), &mut s.base_url, tr!("ui.ai_url_hint"), false);
                         s.list_again |= r.lost_focus();
                         if r.changed() {
+                            follow_url_edit(s);
                             s.insecure_http_url = None;
                             s.confirm_insecure_http = None;
                             s.listing = None;
                             s.test = None;
                         }
                     });
-                    ui_kit::row(ui, tr("ui.ai_model"), |ui| {
+                    ui_kit::row(ui, tr!("ui.ai_model"), |ui| {
                         let (models, note) = listed_for(&app.agent_chat.settings.endpoint_models, s.listing.as_ref());
                         let rows = super::model_rows(models);
                         let choices = model_choices(models, &rows);
-                        let current = if s.model.is_empty() { tr("ui.agent_chat_choose_model") } else { s.model.as_str() };
+                        let current = if s.model.is_empty() { tr!("ui.agent_chat_choose_model") } else { s.model.as_str() };
                         let picker = ui_kit::search_picker(
                             ui,
                             ui_kit::SearchPicker {
@@ -1295,24 +1440,32 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                             s.error = None;
                         }
                     });
-                    ui_kit::row(ui, tr("ui.ai_request_timeout"), |ui| {
+                    ui_kit::row(ui, tr!("ui.ai_request_timeout"), |ui| {
                         timeout_field(ui, &mut s.request_timeout_s, "ai_add:request_timeout");
                     });
-                    ui_kit::row(ui, tr("ui.ai_reasoning_effort"), |ui| {
-                        effort_field(ui, &mut s.reasoning_effort, "ai_add:reasoning_effort");
+                    ui_kit::row(ui, tr!("ui.ai_reasoning_effort"), |ui| {
+                        effort_field(ui, &mut s.reasoning_effort, "ai_add:reasoning_effort", s.openai_responses);
                     });
-                    ui_kit::row(ui, tr("ui.ai_key"), |ui| {
+                    if s.protocol == Protocol::OpenAi && !agents::is_opencode_go(&s.base_url) {
+                        let response = ui_kit::checkbox(ui, tr!("ui.ai_openai_responses"), &mut s.openai_responses)
+                            .backing_on_hover_text(tr!("ui.ai_openai_responses_hint"));
+                        solidcraft_ui_registry::publish_target("ai_add:openai_responses", response.rect);
+                        if response.changed() {
+                            s.test = None;
+                        }
+                    }
+                    ui_kit::row(ui, tr!("ui.ai_key"), |ui| {
                         ui.add_enabled_ui(has_keychain, |ui| {
-                            let hint = tr(if s.saved_key { "ui.ai_key_keep_hint" } else { "ui.ai_key_hint" });
+                            let hint = tr_by_id(if s.saved_key { "ui.ai_key_keep_hint" } else { "ui.ai_key_hint" });
                             let r = ui_kit::password_field(ui, egui::Id::unique("sc_ai_add_key"), &mut s.key, hint);
                             solidcraft_ui_registry::publish_target("ai_add:key", r.rect);
                             s.list_again |= r.lost_focus();
                         });
                     });
-                    ui_kit::text(ui, tr(if has_keychain { "ui.ai_key_note" } else { "ui.ai_no_keychain" }), ui_kit::Text::Note("keychain"));
+                    ui_kit::text(ui, tr_by_id(if has_keychain { "ui.ai_key_note" } else { "ui.ai_no_keychain" }), ui_kit::Text::Note("keychain"));
                     if let Some(url) = s.insecure_http_endpoint() {
                         let mut allow = s.allow_insecure_http();
-                        let r = ui_kit::checkbox(ui, tr("ai.http.allow"), &mut allow).backing_on_hover_text(tr("ai.http.warning"));
+                        let r = ui_kit::checkbox(ui, tr!("ai.http.allow"), &mut allow).backing_on_hover_text(tr!("ai.http.warning"));
                         solidcraft_ui_registry::publish_target("ai_add:allow_insecure_http", r.rect);
                         if r.changed() {
                             if allow {
@@ -1324,7 +1477,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                             s.test = None;
                         }
                     }
-                    if ui_kit::button(ui, tr("ui.ai_test"), ui_kit::Button::Normal).clicked() {
+                    if ui_kit::button(ui, tr!("ui.ai_test"), ui_kit::Button::Normal).clicked() {
                         test = true;
                     }
                     test_line(ui, &s.test.as_ref());
@@ -1362,6 +1515,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                 allow_insecure_http: s.allow_insecure_http(),
                 request_timeout_s: s.request_timeout_s,
                 reasoning_effort: agents::reasoning_effort(&s.reasoning_effort),
+                openai_responses: s.protocol == Protocol::OpenAi && s.openai_responses && !agents::is_opencode_go(&s.base_url),
                 problem: None,
                 install: "",
             };
@@ -1373,7 +1527,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
             });
             let result = match url {
                 Ok(_) if (s.saved_key || key.is_some()) && !agents::key_allowed_for(&e.base_url, e.allow_insecure_http) => {
-                    Test::Done(Err(TestError::Other(tr("ui.ai_key_needs_https").to_string())))
+                    Test::Done(Err(TestError::Other(tr!("ui.ai_key_needs_https").to_string())))
                 }
                 Ok(_) => start_test(app, &e, key),
                 Err(err) => Test::Done(Err(TestError::Other(err))),
@@ -1406,7 +1560,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
     let Some(s) = app.agent_chat.settings.add.as_ref() else { return Ok(()) };
     // The agent being edited must still be there (it may have been removed meanwhile).
     let editing = match &s.editing {
-        Some(id) => Some(app.preferences.agents.iter().position(|c| &c.id == id).ok_or_else(|| tr("ui.ai_edit_gone").to_string())?),
+        Some(id) => Some(app.preferences.agents.iter().position(|c| &c.id == id).ok_or_else(|| tr!("ui.ai_edit_gone").to_string())?),
         None => None,
     };
     let name = s.name.trim().chars().take(80).collect::<String>();
@@ -1416,7 +1570,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
         AddKind::Installed | AddKind::Custom => {
             let cmd = s.command.trim();
             if acp::split_command(cmd).is_empty() {
-                return Err(tr("ui.ai_need_command").to_string());
+                return Err(tr!("ui.ai_need_command").to_string());
             }
             c.kind = Kind::Acp;
             c.command = cmd.chars().take(4096).collect();
@@ -1430,8 +1584,9 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             c.model = s.model.trim().to_string();
             c.request_timeout_s = s.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S);
             c.reasoning_effort = agents::reasoning_effort(&s.reasoning_effort);
+            c.openai_responses = c.kind == Kind::Api && s.openai_responses && !agents::is_opencode_go(&c.base_url);
             if c.model.is_empty() {
-                return Err(tr("ui.ai_need_model").to_string());
+                return Err(tr!("ui.ai_need_model").to_string());
             }
             key = Some(s.key.trim().to_string()).filter(|k| !k.is_empty());
             // Editing with the key field left empty keeps the stored key.
@@ -1440,7 +1595,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             // Subsequent edits to that disabled endpoint must still be possible.
             let same_endpoint = kept && editing.and_then(|at| app.preferences.agents.get(at)).is_some_and(|old| old.base_url == c.base_url);
             if (key.is_some() || (kept && !same_endpoint)) && !agents::key_allowed_for(&c.base_url, c.allow_insecure_http) {
-                return Err(tr("ui.ai_key_needs_https").to_string());
+                return Err(tr!("ui.ai_key_needs_https").to_string());
             }
             c.key = kept;
             c.id = agents::new_id(&app.preferences, c.kind.id());
@@ -1453,8 +1608,8 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
         c.name = c.id.clone();
     }
     if let Some(k) = key {
-        let Some(store) = &app.services.secrets else { return Err(tr("ui.ai_no_keychain").to_string()) };
-        store.set(&c.id, &k).map_err(|e| trf("ui.ai_keychain_error", &[("error", &e)]))?;
+        let Some(store) = &app.services.secrets else { return Err(tr!("ui.ai_no_keychain").to_string()) };
+        store.set(&c.id, &k).map_err(|e| tr!("ui.ai_keychain_error", error = &e))?;
         c.key = true;
     }
     let Some(at) = editing else {
@@ -1462,9 +1617,10 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
         return Ok(());
     };
     match app.preferences.agents.get_mut(at) {
-        None => return Err(tr("ui.ai_edit_gone").to_string()),
+        None => return Err(tr!("ui.ai_edit_gone").to_string()),
         Some(old) => {
             let revoked = old.allow_insecure_http && !c.allow_insecure_http;
+            let changed_protocol = old.openai_responses != c.openai_responses;
             // An endpoint edited into a program (or one whose key was dropped) leaves no key behind.
             if old.key
                 && !c.key
@@ -1481,7 +1637,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             app.agent_chat.login_results.remove(&id);
             // The running conversation takes a new timeout from its next request on; the rest
             // applies the next time the agent connects.
-            if revoked {
+            if revoked || changed_protocol {
                 super::disconnect_endpoint(app, &id);
             } else if app.agent_chat.running_id == id
                 && let Some(b) = app.agent_chat.backend.as_mut()
@@ -1538,8 +1694,8 @@ mod card_tests {
                 for shape in &h.shapes {
                     crate::test_support::each_shape(&shape.shape, &mut |shape| {
                         if let egui::Shape::Text(text) = shape {
-                            scope_visible |= text.galley.job.text == tr("ui.ai_modes_scope");
-                            privacy_visible |= text.galley.job.text == tr("ai.prefs.privacy_note");
+                            scope_visible |= text.galley.job.text == tr!("ui.ai_modes_scope");
+                            privacy_visible |= text.galley.job.text == tr!("ai.prefs.privacy_note");
                             page_font |= text.galley.job.text == "Assistant"
                                 && text
                                     .galley
@@ -1560,7 +1716,16 @@ mod card_tests {
             assert!(scope_visible, "the full localized permission scope remains visible without hovering, including with AI off");
             assert!(privacy_visible, "the localized privacy note remains visible without hovering, including with AI off");
             let mut previous: Option<f32> = None;
-            for key in ["assistant_availability", "permissions", "agents", "instructions", "panel", "assistant_connecting", "agent_pointer"] {
+            for key in [
+                "assistant_availability",
+                "permissions",
+                "agents",
+                "instructions",
+                "allowed_folders",
+                "panel",
+                "assistant_connecting",
+                "agent_pointer",
+            ] {
                 let section = solidcraft_ui_registry::rect_of(&format!("prefs:section:{key}")).unwrap();
                 assert!((section.left() - body.left()).abs() <= 1.0 && (section.right() - body.right()).abs() <= 1.0);
                 assert!((section.height() - (solidcraft_theme::Tokens::get().control_height + solidcraft_theme::Tokens::get().space_2)).abs() <= 1.0);
@@ -1716,21 +1881,21 @@ mod card_tests {
         h.frames(4);
         let tree = h.output.accesskit_update.as_ref().unwrap();
         for label in [
-            tr("ui.ai_toolbar_button"),
-            tr("ai.prefs.allow_control"),
-            tr("ai.prefs.connect_apps"),
-            tr("ai.prefs.background_commands"),
-            tr("ai.prefs.connect_at_start"),
-            tr("ai.prefs.open_at_start"),
-            tr("ai.prefs.show_pointer"),
-            tr("ai.prefs.follow_camera"),
+            tr!("ui.ai_toolbar_button"),
+            tr!("ai.prefs.allow_control"),
+            tr!("ai.prefs.connect_apps"),
+            tr!("ai.prefs.background_commands"),
+            tr!("ai.prefs.connect_at_start"),
+            tr!("ai.prefs.open_at_start"),
+            tr!("ai.prefs.show_pointer"),
+            tr!("ai.prefs.follow_camera"),
         ] {
             let nodes: Vec<_> =
                 tree.nodes.iter().filter(|(_, node)| node.role() == egui::accesskit::Role::CheckBox && node.label() == Some(label)).collect();
             assert_eq!(nodes.len(), 1, "{label} is retained exactly once");
             assert!(nodes[0].1.is_disabled(), "{label} dims when AI is off");
         }
-        assert!(tree.nodes.iter().any(|(_, node)| node.label() == Some(tr("ui.ai_show_features")) && !node.is_disabled()));
+        assert!(tree.nodes.iter().any(|(_, node)| node.label() == Some(tr!("ui.ai_show_features")) && !node.is_disabled()));
         assert!(h.app.agent_chat.detecting.is_none() && h.app.agent_chat.backend.is_none());
         h.step(&json!({"click":{"handle":"prefs:cancel"}})).unwrap();
         assert!(h.app.preferences.ai_features);
@@ -1745,7 +1910,7 @@ mod card_tests {
         h.app.preferences.agent_chat_turn_limit = 37;
         h.call("ui.resize", json!({"width":1600,"height":1400}));
         h.call("ui.prefs", json!({"open":"Assistant"}));
-        h.app.prefs_window.shell.filter = tr("ui.agent_chat_turn_limit").into();
+        h.app.prefs_window.shell.filter = tr!("ui.agent_chat_turn_limit").into();
         h.frames(4);
         for limit in [1, 37, 199, 200] {
             h.app.preferences.agent_chat_turn_limit = limit;
@@ -1753,10 +1918,10 @@ mod card_tests {
             assert_eq!(h.app.preferences.agent_chat_turn_limit, limit, "rendering preserves every supported value");
         }
         h.step(&json!({"click":{"handle":"prefs:agent_chat_turn_limit:mode"}})).unwrap();
-        h.step(&json!({"click":{"handle":format!("dialog:{}:{}", tr("ui.agent_chat_turn_limit"), tr("ui.agent_chat_turn_unlimited"))}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:{}:{}", tr!("ui.agent_chat_turn_limit"), tr!("ui.agent_chat_turn_unlimited"))}})).unwrap();
         assert_eq!(h.app.preferences.agent_chat_turn_limit, 0);
         h.step(&json!({"click":{"handle":"prefs:agent_chat_turn_limit:mode"}})).unwrap();
-        h.step(&json!({"click":{"handle":format!("dialog:{}:{}", tr("ui.agent_chat_turn_limit"), tr("prefs.assistant_limited"))}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:{}:{}", tr!("ui.agent_chat_turn_limit"), tr!("prefs.assistant_limited"))}})).unwrap();
         assert_eq!(h.app.preferences.agent_chat_turn_limit, gate::SEEDED_TURN_LIMIT);
         h.step(&json!({"click":{"handle":"prefs:cancel"}})).unwrap();
         assert_eq!(h.app.preferences.agent_chat_turn_limit, 37);
@@ -2213,7 +2378,7 @@ mod card_tests {
         // An empty command is refused as when adding.
         assert!(open_edit(&mut h.app, "custom-1"));
         h.app.agent_chat.settings.add.as_mut().unwrap().command = "  ".into();
-        assert_eq!(add_agent(&mut h.app), Err(tr("ui.ai_need_command").to_string()));
+        assert_eq!(add_agent(&mut h.app), Err(tr!("ui.ai_need_command").to_string()));
         assert_eq!(h.app.preferences.agents[0].command, "my-agent --acp --verbose");
     }
 
@@ -2222,6 +2387,8 @@ mod card_tests {
     #[test]
     fn edit_keeps_or_replaces_a_stored_key_without_showing_it() {
         let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1280.0, "height": 720.0}));
+        h.call("ui.prefs", json!({"open": "AI"}));
         let keys = std::sync::Arc::new(MemoryKeys::default());
         h.app.services.secrets = Some(keys.clone());
         keys.set("api-1", "test-key-1").unwrap();
@@ -2245,17 +2412,26 @@ mod card_tests {
             assert_eq!(agents::presets(Protocol::OpenAi).get(s.preset).map(|p| p.name), Some("OpenAI"));
             assert_eq!((s.base_url.as_str(), s.model.as_str(), s.request_timeout_s), ("https://api.openai.com/v1", "model-a", 600));
             assert_eq!(s.reasoning_effort, "high", "the chosen effort comes back into the dialog");
+            assert!(!s.openai_responses, "existing agents keep Chat Completions");
         }
-        h.app.agent_chat.settings.add.as_mut().unwrap().model = "model-b".into();
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "ai_add:openai_responses"}})).unwrap();
+        let draft = h.app.agent_chat.settings.add.as_mut().unwrap();
+        assert!(draft.openai_responses);
+        draft.model = "model-b".into();
         add_agent(&mut h.app).unwrap();
         let saved = &h.app.preferences.agents[0];
         assert_eq!((saved.id.as_str(), saved.model.as_str(), saved.key, saved.request_timeout_s), ("api-1", "model-b", true, 600));
         assert_eq!(saved.reasoning_effort, "high", "the effort survives an edit");
+        assert!(saved.openai_responses);
+        assert!(agents::entries(&h.app).iter().any(|e| e.id == "api-1" && e.openai_responses));
         assert_eq!(keys.get("api-1").unwrap().as_deref(), Some("test-key-1"), "an empty field keeps the key");
         // A kept key does not go to a plain-HTTP address elsewhere.
         assert!(open_edit(&mut h.app, "api-1"));
-        h.app.agent_chat.settings.add.as_mut().unwrap().base_url = "http://example.com/v1".into();
-        assert_eq!(add_agent(&mut h.app), Err(tr("ui.ai_key_needs_https").to_string()));
+        let draft = h.app.agent_chat.settings.add.as_mut().unwrap();
+        assert!(draft.openai_responses);
+        draft.base_url = "http://example.com/v1".into();
+        assert_eq!(add_agent(&mut h.app), Err(tr!("ui.ai_key_needs_https").to_string()));
         assert_eq!(h.app.preferences.agents[0].base_url, "https://api.openai.com/v1");
         // A new key replaces the stored one.
         assert!(open_edit(&mut h.app, "api-1"));
@@ -2304,7 +2480,7 @@ mod card_tests {
         control(&mut h.app, &h.ctx, &json!({"edit_dialog": "custom-1"})).unwrap();
         assert_eq!(h.app.agent_chat.settings.add.as_ref().and_then(|s| s.editing.as_deref()), Some("custom-1"));
         h.app.preferences.agents.clear();
-        assert_eq!(add_agent(&mut h.app), Err(tr("ui.ai_edit_gone").to_string()));
+        assert_eq!(add_agent(&mut h.app), Err(tr!("ui.ai_edit_gone").to_string()));
         assert!(h.app.preferences.agents.is_empty());
     }
 
@@ -2613,5 +2789,34 @@ mod card_tests {
         assert_eq!(model(&h).as_deref(), Some("vendor/own"));
         assert_eq!(h.app.preferences.agent_models.get("api-1").map(String::as_str), Some("vendor/own"));
         assert_eq!(seen.lock().unwrap().len(), 1, "listed once");
+    }
+
+    /// Editing the Base URL away from a preset's address makes the preset Custom, and a name that
+    /// was still the preset's own gives way to the host; a name the user typed stays.
+    #[test]
+    fn editing_the_url_away_from_a_preset_follows_it() {
+        let ollama =
+            |url: &str, name: &str| AddState { kind: AddKind::Api, preset: 0, name: name.into(), base_url: url.into(), ..Default::default() };
+        let custom = agents::presets(Protocol::OpenAi).len();
+        let mut s = ollama("http://localhost:11434/v1", "Ollama");
+        follow_url_edit(&mut s);
+        assert_eq!((s.preset, s.name.as_str()), (0, "Ollama"), "an unchanged address keeps the preset");
+        s.base_url = "http://localhost:11434/v1/".into();
+        follow_url_edit(&mut s);
+        assert_eq!(s.preset, 0, "a trailing slash is the same address");
+        s.base_url = "https://api.example.com/v1".into();
+        follow_url_edit(&mut s);
+        assert_eq!((s.preset, s.name.as_str()), (custom, "api.example.com"), "another endpoint is Custom, named by its host");
+        let mut s = ollama("https://api.example.com/v1", "My server");
+        follow_url_edit(&mut s);
+        assert_eq!((s.preset, s.name.as_str()), (custom, "My server"), "a typed name is never overwritten");
+        let mut s = ollama("http://192.168.1.20:11434/v1", "Ollama");
+        follow_url_edit(&mut s);
+        assert_eq!((s.preset, s.name.as_str()), (0, "Ollama"), "another computer's Ollama is still Ollama");
+        let mut s = ollama("", "Ollama");
+        follow_url_edit(&mut s);
+        assert_eq!((s.preset, s.name.as_str()), (custom, ""), "an emptied address leaves no stale name");
+        follow_url_edit(&mut s);
+        assert_eq!(s.preset, custom, "Custom stays Custom");
     }
 }

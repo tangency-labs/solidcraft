@@ -286,38 +286,222 @@ pub fn split_clamped(
 
 /// Split a planar spline while retaining its projected controls, weights and parameter.
 pub fn split_planar(s: &PlanarSpline, limit: usize) -> Result<Vec<PlanarSpline>> {
+    let controls = planar_controls(s)?;
+    let rational = !s.weights.is_empty();
+    Ok(split_clamped(s.degree, &s.knots, &controls, limit)?
+        .into_iter()
+        .map(|(knots, ctrl)| planar_of(s.degree, knots, &ctrl, rational))
+        .collect())
+}
+
+/// The homogeneous control points of a planar spline (`[x w, y w, 0, w]`, all weights one where
+/// it has none).
+fn planar_controls(s: &PlanarSpline) -> Result<Vec<[f64; 4]>> {
     if !s.weights.is_empty() && s.weights.len() != s.points.len() {
         return Err(invalid("weight count"));
     }
-    let controls: Vec<_> = s
-        .points
+    Ok(s.points
         .iter()
         .enumerate()
         .map(|(i, p)| {
             let w = s.weights.get(i).copied().unwrap_or(1.0);
             [p.x * w, p.y * w, 0.0, w]
         })
+        .collect())
+}
+
+/// A planar spline of `degree` from homogeneous controls, keeping weights only where `rational`.
+fn planar_of(degree: usize, knots: Vec<f64>, ctrl: &[[f64; 4]], rational: bool) -> PlanarSpline {
+    PlanarSpline {
+        degree,
+        knots,
+        points: ctrl
+            .iter()
+            .map(|p| crate::math::Vec2::new(p[0] / p[3], p[1] / p[3]))
+            .collect(),
+        weights: if rational {
+            ctrl.iter().map(|p| p[3]).collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// Not upstream: the non-rational planar spline `s` without the copies of its interior knots it
+/// loses exactly: where its pieces meet with one tangent and one speed (a fillet's rail is a
+/// cubic Hermite piece per station, each interior knot three times), one copy goes; more where
+/// it is smoother there. Each removal is kept only when
+/// [`crate::nurbs::b_spline_curve::BSplineCurve::remove_knot_certified`] proves the curve
+/// moved by at most `SM_EFF_ZERO (1 + extent)` (its size) per copy, as a joined intersection
+/// curve's joints are removed (`offset::offset_geometry_creation::remove_joint_copies`). The
+/// moves add up at most (the triangle inequality), and a removal only moves the spans next to
+/// its knot: the curve stays where it was to the copies removed times that bound, nanometres
+/// on a rim of hundreds of pieces. The same curve on fewer control points, with the same domain
+/// and the same knots, fewer copies of them. A rational spline (its basis depends on the
+/// weights) and a polyline (degree 1: its points are corners) come back as they are.
+///
+/// # Errors
+/// `InvalidInput` for a malformed spline; those of the curve construction and the removal.
+pub fn merge_planar_joints(s: &PlanarSpline) -> Result<PlanarSpline> {
+    use crate::nurbs::b_spline_curve::p2::ControlPointForm;
+    use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
+    let ctrl = planar_controls(s)?;
+    validate(s.degree, &s.knots, &ctrl)?;
+    // A rational spline, and a polyline (its interior points are corners a sketch holds).
+    if s.degree < 2 || s.weights.iter().any(|w| *w != 1.0) {
+        return Ok(s.clone());
+    }
+    let mut unique: Vec<f64> = Vec::new();
+    let mut multiplicities: Vec<usize> = Vec::new();
+    for &t in &s.knots {
+        match (unique.last(), multiplicities.last_mut()) {
+            (Some(&u), Some(m)) if u == t => *m += 1,
+            _ => {
+                unique.push(t);
+                multiplicities.push(1);
+            }
+        }
+    }
+    let points: Vec<Vec3> = s.points.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect();
+    let mut curve = BSplineCurve::create_canonical(&CanonicalData {
+        dim: 2,
+        degree: s.degree,
+        control_points: &points,
+        form: BSplineCurveForm::Unspecified,
+        knot_multiplicities: &multiplicities,
+        knots: &unique,
+        knot_type: KnotType::Unspecified,
+        weights: None,
+        trim: None,
+    })?;
+    let (Some(&lo), Some(&hi)) = (s.knots.get(s.degree), s.knots.get(ctrl.len())) else {
+        return Ok(s.clone());
+    };
+    for &at in &unique {
+        if at > lo && at < hi {
+            crate::offset::offset_geometry_creation::remove_joint_copies(
+                &mut curve,
+                at,
+                usize::MAX,
+            )?;
+        }
+    }
+    let (kept, copies) = curve.knots(None)?;
+    let knots: Vec<f64> = kept
+        .iter()
+        .zip(&copies)
+        .flat_map(|(&u, &m)| std::iter::repeat_n(u, m))
         .collect();
-    split_clamped(s.degree, &s.knots, &controls, limit)?
-        .into_iter()
-        .map(|(knots, ctrl)| {
-            let points = ctrl
-                .iter()
-                .map(|p| crate::math::Vec2::new(p[0] / p[3], p[1] / p[3]))
-                .collect();
-            let weights = if s.weights.is_empty() {
-                Vec::new()
-            } else {
-                ctrl.iter().map(|p| p[3]).collect()
-            };
-            Ok(PlanarSpline {
-                degree: s.degree,
-                knots,
-                points,
-                weights,
-            })
+    let merged = (0..curve.number_control_points()?)
+        .map(|i| {
+            let (p, _) = curve.control_point(ControlPointForm::EuclideanRational, i)?;
+            Ok([p.x, p.y, 0.0, 1.0])
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    // Nothing lost: the spline as it was, bit for bit.
+    if merged.len() == ctrl.len() {
+        return Ok(s.clone());
+    }
+    validate(s.degree, &knots, &merged)?;
+    let mut out = planar_of(s.degree, knots, &merged, false);
+    // The ends are the spline's own, bit for bit: a neighbour meets it where it did.
+    if let (Some(a), Some(b)) = (out.points.first_mut(), s.points.first()) {
+        *a = *b;
+    }
+    if let (Some(a), Some(b)) = (out.points.last_mut(), s.points.last()) {
+        *a = *b;
+    }
+    Ok(out)
+}
+
+/// Not upstream: `s` cut exactly (the pieces are its own spans: their controls, weights and
+/// parameter), in order along it, at the interior knot nearest each of `at` that passes within
+/// `rel (1 + extent)` of it, `extent` the largest spread of its control points along x or y (its
+/// size, which a move leaves alone); a point that near an end of `s` cuts nothing. A saved sketch can hold a
+/// projected edge as pieces that a fresh projection gives as one spline; its pieces are named
+/// from outside (a profile's loop), and it keeps them cut where they met, or at the knot nearest
+/// that after the edge moved. `None` when no point of `at` cuts it.
+///
+/// # Errors
+/// `InvalidInput` for a malformed spline or a tolerance not finite and not positive; those of
+/// the slicing.
+pub fn split_planar_at(
+    s: &PlanarSpline,
+    at: &[crate::math::Vec2],
+    rel: f64,
+) -> Result<Option<Vec<PlanarSpline>>> {
+    if !(rel.is_finite() && rel > 0.0) {
+        return Err(invalid("a tolerance not finite and positive"));
+    }
+    let ctrl = planar_controls(s)?;
+    validate(s.degree, &s.knots, &ctrl)?;
+    let spread = |pick: fn(&crate::math::Vec2) -> f64| {
+        let (lo, hi) = s
+            .points
+            .iter()
+            .map(pick)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            });
+        hi - lo
+    };
+    let tol = rel * (1.0 + spread(|p| p.x).max(spread(|p| p.y)));
+    let lo = *s
+        .knots
+        .get(s.degree)
+        .ok_or_else(|| invalid("domain start"))?;
+    let hi = *s
+        .knots
+        .get(ctrl.len())
+        .ok_or_else(|| invalid("domain end"))?;
+    let point = |p: &[f64; 4]| crate::math::Vec2::new(p[0] / p[3], p[1] / p[3]);
+    let (Some(first), Some(last)) = (ctrl.first().map(point), ctrl.last().map(point)) else {
+        return Ok(None);
+    };
+    // Each distinct interior knot with the curve's point there: the last control of the span
+    // ending at it.
+    let mut knot_points: Vec<(f64, crate::math::Vec2)> = Vec::new();
+    for &u in &s.knots {
+        if u <= lo || u >= hi || knot_points.last().is_some_and(|(v, _)| *v == u) {
+            continue;
+        }
+        let (_, head) = segment(s.degree, &s.knots, &ctrl, lo, u)?;
+        if let Some(end) = head.last().filter(|p| p[3] > 0.0) {
+            knot_points.push((u, point(end)));
+        }
+    }
+    let mut cuts: Vec<f64> = at
+        .iter()
+        .filter(|q| q.distance(first) > tol && q.distance(last) > tol)
+        .filter_map(|q| {
+            knot_points
+                .iter()
+                .map(|(u, p)| (*u, q.distance(*p)))
+                .filter(|(_, d)| *d <= tol)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(u, _)| u)
+        })
+        .collect();
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    if cuts.is_empty() {
+        return Ok(None);
+    }
+    let rational = !s.weights.is_empty();
+    std::iter::once(lo)
+        .chain(cuts.iter().copied())
+        .chain(std::iter::once(hi))
+        .collect::<Vec<_>>()
+        .windows(2)
+        .map(|ab| {
+            let [a, b] = ab else {
+                return Err(invalid("invalid cut interval"));
+            };
+            let (knots, piece) = segment(s.degree, &s.knots, &ctrl, *a, *b)?;
+            Ok(planar_of(s.degree, knots, &piece, rational))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
 }
 
 /// Project one native curve interval, preserving its selected direction and exact form.
@@ -340,6 +524,53 @@ pub fn project_curve(
         ends,
     };
     crate::prism::read::planar_curves(&k, &run, frame, tol, work)
+}
+
+/// The exact circular image of a cylinder boundary viewed along its axis.
+/// Its parameter curve may be a shell's marched spline: every span must still
+/// certify its distance to the supporting circle and its selected traversal.
+pub fn cylinder_projection(
+    curve: &Curve,
+    interval: [f64; 2],
+    ends: [Vec3; 2],
+    cylinder: (&Frame, f64),
+    target: &Frame,
+    tol: f64,
+) -> Option<Vec<PlanarPiece>> {
+    let (support, radius) = cylinder;
+    if !crate::prism::profile::frame_is_orthonormal(support)
+        || !crate::prism::profile::frame_is_orthonormal(target)
+    {
+        return None;
+    }
+    let vector = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let axis = vector(support.x_axis).cross(vector(support.y_axis));
+    let normal = vector(target.x_axis).cross(vector(target.y_axis));
+    // Only a projection along the cylinder's axis is its circle. A tilted
+    // projection retains the general native-curve projection path. The two frames come from
+    // different constructions, so their axes agree only to rounding of those; the certificate
+    // below measures the projected spans against the circle itself.
+    let tilt = axis.cross(normal).length();
+    if !tilt.is_finite() || tilt > 1e-9 {
+        return None;
+    }
+    let k = crate::Kernel::default();
+    let native = crate::curve::from_parameters::from_parameters(&k, curve, interval).ok()?;
+    let run = Run {
+        curve: &native.curve,
+        interval: native.interval,
+        forward: true,
+        ends,
+    };
+    crate::prism::read::circular_boundary(
+        &k,
+        &run,
+        target,
+        crate::prism::profile::to_local(target, vector(support.origin)),
+        radius,
+        tol,
+        &mut 262_144,
+    )
 }
 
 /// Whether the selected native curve is readable in a plane parallel to `frame`.
@@ -458,6 +689,7 @@ pub fn circle_projection(
 mod tests {
     use super::*;
     use crate::eval::{CurveEval, EvalCurve};
+    use crate::math::det;
     use crate::math::Vec2;
     use crate::prism::profile::to_local;
 
@@ -493,6 +725,71 @@ mod tests {
                     [p.x * w, p.y * w, 0.0, w]
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn cylinder_support_recovers_marched_minor_and_major_arcs_without_extra_turns() {
+        use crate::prism::profile::Seg2;
+        use std::f64::consts::FRAC_PI_2;
+
+        // The unit quarter-circle cubic has squared radial error
+        // (9k² + 6k - 6)t²(1-t)²(2t-1)², at most (9k² + 6k - 6)/108.
+        // Thus its radial error is below 0.000273, but it is not an exact
+        // rational circle. Only its analytic cylinder supplies that circle.
+        let k = 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
+        assert!((9.0 * k * k + 6.0 * k - 6.0) / 216.0 < 0.000273);
+        for quarters in [1u32, 3, 5] {
+            let mut points = Vec::new();
+            let mut knots = vec![0.0; 4];
+            for quarter in 0..quarters {
+                if quarter > 0 {
+                    knots.extend([f64::from(quarter); 3]);
+                }
+                for (i, [x, y]) in [[1.0, 0.0], [1.0, k], [k, 1.0], [0.0, 1.0]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if quarter > 0 && i == 0 {
+                        continue;
+                    }
+                    let [x, y] = match quarter % 4 {
+                        0 => [x, y],
+                        1 => [-y, x],
+                        2 => [-x, -y],
+                        _ => [y, -x],
+                    };
+                    points.push([x, y, 0.0]);
+                }
+            }
+            knots.extend([f64::from(quarters); 4]);
+            let curve = Curve::Spline { knots, points };
+            let interval = [0.0, f64::from(quarters)];
+            let ends = interval.map(|t| at(&curve, t));
+            let image = |radius| {
+                cylinder_projection(&curve, interval, ends, (&frame(), radius), &frame(), 0.001)
+            };
+            assert!(image(1.1).is_none(), "a different support is not this rim");
+            if quarters == 5 {
+                assert!(
+                    image(1.0).is_none(),
+                    "a turn and a quarter is not a quarter arc"
+                );
+                continue;
+            }
+            let pieces = image(1.0).unwrap();
+            let [PlanarPiece::Seg(Seg2::Arc {
+                center,
+                radius,
+                sweep,
+                ..
+            })] = pieces.as_slice()
+            else {
+                panic!("{pieces:?}")
+            };
+            assert!(center.length() < 1e-12);
+            assert_eq!(*radius, 1.0);
+            assert!((*sweep - f64::from(quarters) * FRAC_PI_2).abs() < 1e-12);
         }
     }
 
@@ -904,7 +1201,7 @@ mod tests {
             .map(|i| {
                 let x = f64::from(i);
                 let w = 1.0 + x * 0.1;
-                [x * w, x.sin() * w, 0.0, w]
+                [x * w, det::sin(x) * w, 0.0, w]
             })
             .collect();
         let pieces = split_clamped(3, &knots, &controls, 5).unwrap();
@@ -947,5 +1244,132 @@ mod tests {
         }
         let (_, trim) = segment(2, &knots, &controls, 0.0, u).unwrap();
         assert!(trim.last().unwrap()[3] > 1.0);
+    }
+
+    /// Hermite pieces of an ellipse, one per station, each interior knot three times: a
+    /// fillet's rail is stored so, hundreds of pieces long.
+    fn hermite_ellipse(pieces: usize) -> PlanarSpline {
+        let at = |t: f64| Vec2::new(30.0 * det::cos(t), 18.0 * det::sin(t));
+        let speed = |t: f64| Vec2::new(-30.0 * det::sin(t), 18.0 * det::cos(t));
+        let step = std::f64::consts::TAU / pieces as f64;
+        let mut points = vec![at(0.0)];
+        let mut knots = vec![0.0; 4];
+        for i in 0..pieces {
+            let (a, b) = (i as f64 * step, (i + 1) as f64 * step);
+            let (pa, pb) = (at(a), if i + 1 == pieces { at(0.0) } else { at(b) });
+            let (da, db) = (speed(a), speed(b));
+            points.push(Vec2::new(
+                pa.x + da.x * step / 3.0,
+                pa.y + da.y * step / 3.0,
+            ));
+            points.push(Vec2::new(
+                pb.x - db.x * step / 3.0,
+                pb.y - db.y * step / 3.0,
+            ));
+            points.push(pb);
+            knots.extend([(i + 1) as f64 * step; 3]);
+        }
+        knots.truncate(knots.len() - 3);
+        knots.extend([std::f64::consts::TAU; 4]);
+        PlanarSpline {
+            degree: 3,
+            knots,
+            points,
+            weights: Vec::new(),
+        }
+    }
+
+    fn eval_planar(s: &PlanarSpline) -> EvalCurve {
+        let controls = s.points.iter().map(|p| [p.x, p.y, 0.0, 1.0]).collect();
+        EvalCurve::new(s.degree, s.knots.clone(), controls)
+    }
+
+    #[test]
+    fn hermite_pieces_merge_into_one_spline_in_place() {
+        let source = hermite_ellipse(40);
+        let merged = merge_planar_joints(&source).unwrap();
+        // One copy of each of the 39 interior knots goes: 3 n + 1 controls become 2 n + 2.
+        assert_eq!(source.points.len(), 121);
+        assert_eq!(merged.points.len(), 82);
+        let mut distinct = merged.knots.clone();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 41, "every station keeps its knot");
+        for u in &distinct[1..40] {
+            assert_eq!(merged.knots.iter().filter(|k| *k == u).count(), 2, "{u}");
+        }
+        assert_eq!(merged.points.first(), source.points.first());
+        assert_eq!(merged.points.last(), source.points.last());
+        let (a, b) = (eval_planar(&source), eval_planar(&merged));
+        for i in 0..=2000 {
+            let t = std::f64::consts::TAU * f64::from(i) / 2000.0;
+            let moved = a.eval(t).unwrap().0.distance(b.eval(t).unwrap().0);
+            assert!(moved < 1e-9, "{moved} at {t}");
+        }
+    }
+
+    #[test]
+    fn a_spline_that_turns_at_a_knot_keeps_it_there() {
+        // An L of two cubic pieces meeting at a right angle at (3, 0).
+        let corner = PlanarSpline {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+            points: [
+                (0.0, 0.0),
+                (1.0, 0.0),
+                (2.0, 0.0),
+                (3.0, 0.0),
+                (3.0, 1.0),
+                (3.0, 2.0),
+                (3.0, 3.0),
+            ]
+            .iter()
+            .map(|(x, y)| Vec2::new(*x, *y))
+            .collect(),
+            weights: Vec::new(),
+        };
+        assert_eq!(merge_planar_joints(&corner).unwrap(), corner);
+        // A rational spline is given back as it is.
+        let mut rational = hermite_ellipse(4);
+        rational.weights = vec![1.0; rational.points.len()];
+        rational.weights[1] = 2.0;
+        assert_eq!(merge_planar_joints(&rational).unwrap(), rational);
+    }
+
+    #[test]
+    fn a_merged_spline_cuts_back_into_its_saved_pieces() {
+        let source = hermite_ellipse(40);
+        let merged = merge_planar_joints(&source).unwrap();
+        // The point at station 25 (a knot of both), where a saved split met.
+        let u = source.knots[4 + 3 * 24];
+        let joint = eval_planar(&source).eval(u).unwrap().0;
+        let at = [Vec2::new(joint.x, joint.y)];
+        let pieces = split_planar_at(&merged, &at, 1e-9).unwrap().unwrap();
+        assert_eq!(pieces.len(), 2);
+        let (head, tail) = (&pieces[0], &pieces[1]);
+        assert_eq!(head.points.first(), merged.points.first());
+        assert_eq!(tail.points.last(), merged.points.last());
+        assert!(head.points.last().unwrap().distance(at[0]) < 1e-9);
+        assert_eq!(head.points.last(), tail.points.first());
+        assert_eq!((head.knots[0], *head.knots.last().unwrap()), (0.0, u));
+        // The pieces are the spline: points along each match it at the same parameter.
+        let whole = eval_planar(&merged);
+        for (piece, (lo, hi)) in [(head, (0.0, u)), (tail, (u, std::f64::consts::TAU))] {
+            let e = eval_planar(piece);
+            for i in 0..=100 {
+                let t = lo + (hi - lo) * f64::from(i) / 100.0;
+                assert!(e.eval(t).unwrap().0.distance(whole.eval(t).unwrap().0) < 1e-9);
+            }
+        }
+        // A held end a little off the knot (the edge moved) still cuts at the nearest knot.
+        let near = [Vec2::new(joint.x + 1e-4, joint.y)];
+        let moved = split_planar_at(&merged, &near, 1e-3).unwrap().unwrap();
+        assert_eq!(moved, pieces);
+        // An end of the spline, or a point away from it, cuts nothing.
+        let end = merged.points[0];
+        assert!(split_planar_at(&merged, &[end], 1e-9).unwrap().is_none());
+        assert!(split_planar_at(&merged, &[Vec2::new(0.0, 0.0)], 1e-9)
+            .unwrap()
+            .is_none());
+        assert!(split_planar_at(&merged, &at, f64::NAN).is_err());
     }
 }
