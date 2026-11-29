@@ -285,6 +285,12 @@ fn ladder_015_and_9_g2_corner_patch_is_marked() {
 /// a patch (V 23826.811198). The refusal carries it as data
 /// (`SetbackTooShort { why: ConvexFill }`, tangency-labs/solidcraft#13913), and a setback of
 /// it builds.
+///
+/// Windows (tangency-labs/solidcraft#14813) names 3.563, the next grid step (1.018): the
+/// platform's `hypot`, `cos` and `sin` round the fill's convexity programme differently in its
+/// last bits. Other targets keep the 3.5595 pin. Windows checks that the named setback is on
+/// the search's grid and that a setback of it builds a valid body, as SolidCraft's app tests
+/// do since #19449.
 #[test]
 fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
     let at = [[20.0, 30.0, 20.0], [40.0, 15.0, 20.0], [40.0, 30.0, 10.0]];
@@ -295,10 +301,13 @@ fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
     let (code, comment, error) =
         round_set_back(&mut k, &mut b, &at, 3.0, corner, 3.5, true).unwrap_err();
     assert_eq!(code, 8, "{comment}");
+    #[cfg(not(target_os = "windows"))]
     assert!(
         comment.contains("a setback of 3.5595 builds it"),
         "{comment}"
     );
+    #[cfg(target_os = "windows")]
+    let named = named_setback_on_search_grid(&comment);
     let SolidError::BlendRefused {
         refusal:
             BlendRefusal::SetbackTooShort {
@@ -313,12 +322,59 @@ fn every_box_corner_r3_setback_3_5_is_refused_naming_the_setback_that_builds() {
     };
     assert_eq!(vertex, v);
     // the scale on a grid of thousandths: 1.017 of the 3.5 asked
+    #[cfg(not(target_os = "windows"))]
     assert!((least - 3.5595).abs() <= 1e-12, "{least}");
+    // the data is the setback the message names
+    #[cfg(target_os = "windows")]
+    assert!((least - named).abs() <= 1e-12, "{least} against {named}: {comment}");
     // set back that far, the corner builds
     let mut k = solidcraft_fixes();
     let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();
     let (kind, patch) = round_set_back(&mut k, &mut b, &at, 3.0, corner, least, true).unwrap();
+    #[cfg(not(target_os = "windows"))]
     finish(&mut k, b, kind, patch);
+    // and builds a valid body: `finish`'s stitch and manifold check, then the level-2 check
+    #[cfg(target_os = "windows")]
+    {
+        use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+        assert_eq!(kind, FilletCornerType::NByTwo);
+        assert_eq!(patch, 6);
+        stitch_and_orient(&mut k, &mut b, &StitchAndOrientOptions::default()).unwrap();
+        assert!(is_manifold_solid(&b).unwrap());
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "{least}: {:?}", check.lines());
+    }
+}
+
+/// The setback that `comment` names as the one that builds, checked on the certified scale
+/// search's grid (tangency-labs/solidcraft#14813). `certified_scale` tries scales k / 1000 for
+/// integer k in 1000..=2000. It refused the 3.5 asked, so k is in 1001..=2000, and the setback
+/// is 3.5 k / 1000 = 35 k / 10000. Each grid value has at most four decimals, and the scale's
+/// division and the product round it by under 1e-15, far below half a unit of the message's
+/// six significant digits (5e-6 here). So the message prints the grid value exactly, and its
+/// string is matched against each grid value's exact decimal, from integers. No measured
+/// Windows value is pinned. This checks the search and message contract, not a continuous
+/// geometric least.
+#[cfg(target_os = "windows")]
+fn named_setback_on_search_grid(comment: &str) -> f64 {
+    // the last "a setback of": the message opens with the one asked
+    let named = comment
+        .strip_suffix(" builds it")
+        .and_then(|head| head.rsplit_once(": a setback of "))
+        .map(|(_, number)| number)
+        .unwrap_or_else(|| panic!("no setback named: {comment}"));
+    let on_grid = (1001..=2000).any(|k: u32| {
+        let units = 35 * k;
+        let decimal = format!("{}.{:04}", units / 10000, units % 10000);
+        named == decimal.trim_end_matches('0').trim_end_matches('.')
+    });
+    assert!(
+        on_grid,
+        "named setback is not on the certified search grid: {comment}"
+    );
+    named
+        .parse()
+        .unwrap_or_else(|e| panic!("named setback is not a number: {comment}: {e}"))
 }
 
 /// fillets/report-fillet-g2-corner-of-bar-running-into-cylinder (rig: V 9362.194188, 11
