@@ -83,8 +83,9 @@ macro_rules! navigation_preferences {
             /// under the cursor). [`migrate`] folds it into `orbit_around` when saved preferences are
             /// read, so an existing choice survives the upgrade; this version only writes `false`.
             orbit_cursor: bool = false, PAGE_NAVIGATION;
-            /// An orbit drag that reaches the edge of the view moves the cursor to the opposite edge and
-            /// keeps turning; false stops the drag at the edge of the screen, as before.
+            /// An orbit drag that reaches the edge of the view, or a drag on a value row's label that
+            /// reaches the edge of the window (#22495), moves the cursor to the opposite edge and keeps
+            /// going; false stops the drag at the edge of the screen, as before.
             orbit_cursor_wrap: bool = true, PAGE_NAVIGATION => check_tr("nav.orbit_cursor_wrap.label");
             /// Shift with two-finger trackpad scrolling orbits the view the other way, both ways at once,
             /// as natural scrolling turns it (#8410).
@@ -93,6 +94,9 @@ macro_rules! navigation_preferences {
             pan_reverse_x: bool = false, PAGE_NAVIGATION => check("ui.reverse_horizontal_pan_direction", "Horizontal two-finger scrolling and the thumb wheel pan the other way");
             /// Vertical trackpad scrolling pans the view the other way (#5240).
             pan_reverse_y: bool = false, PAGE_NAVIGATION => check("ui.reverse_vertical_pan_direction", "Vertical two-finger scrolling pans the other way");
+            /// Lets an Option/Alt-drag rotate a free component or ink stroke. The mouse binding
+            /// still applies when no rotation can start.
+            prefer_option_drag_rotation: bool = false, PAGE_NAVIGATION => check_tr("nav.prefer_option_drag_rotation.label");
             /// The quick menu (`quick_menu`) also opens by itself shortly after a click in the viewport
             /// selects something a command takes (#5501). Off by default: a click only selects.
             quick_menu_after_selection: bool = false, PAGE_NAVIGATION => check_tr("prefs.quick_menu_after_selection");

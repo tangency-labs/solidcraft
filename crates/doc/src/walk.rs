@@ -43,6 +43,26 @@ impl Walk for f64 {}
 impl Walk for usize {}
 impl Walk for u32 {}
 impl Walk for crate::newer_file::RawFeature {}
+impl<T: Walk> Walk for Box<T> {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        self.as_ref().walk_exprs(f)
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        self.as_mut().walk_exprs_mut(f)
+    }
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        self.as_ref().walk_refs(f)
+    }
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        self.as_mut().walk_refs_mut(f)
+    }
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        self.as_ref().walk_geometry(f)
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        self.as_mut().walk_geometry_mut(f)
+    }
+}
 impl Walk for ProfileSel {}
 impl Walk for std::collections::BTreeMap<String, String> {}
 impl Walk for crate::frame::Anchor {}
@@ -60,8 +80,12 @@ impl Walk for crate::document::Operation {}
 impl Walk for crate::hardware_catalog::HardwareKind {}
 impl Walk for solidcraft_kernel::Continuity {}
 impl Walk for solidcraft_kernel::DraftCorner {}
+impl Walk for crate::MorphMapMode {}
+impl Walk for crate::MorphProjection {}
 impl Walk for crate::document::Direction {}
 impl Walk for crate::document::PatternDistance {}
+// A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
+impl Walk for crate::document::SheetPick {}
 impl Walk for crate::document::CellGridMode {}
 impl Walk for solidcore_record::cell_grid::CellShape {}
 impl Walk for solidcore_record::cell_grid::DotGrid {}
@@ -83,6 +107,7 @@ impl Walk for crate::document::ExtendMode {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
+impl Walk for crate::document::FilletTrim {}
 impl Walk for crate::document::ExtrudeConvention {}
 impl Walk for crate::document::FoldSide {}
 impl Walk for crate::document::OffsetEdges {}
@@ -97,6 +122,8 @@ impl Walk for crate::thread_forms::SteepFlank {}
 impl Walk for crate::MoveSpace {}
 // An Align frame's joint origin: picks in its component's coordinates, found by their names.
 impl Walk for Box<crate::joints::JointOrigin> {}
+// A Combine placement's rule (#23542).
+impl Walk for crate::joints::Constraint {}
 
 /// A reference walks itself: a sketch, a feature or a body.
 macro_rules! reference {
