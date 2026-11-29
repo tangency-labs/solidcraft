@@ -13,10 +13,11 @@
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
+use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
-    bridge_walls, extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself,
-    loop_holds, planar_regions_boolean, prism_equivalent, prism_section, region_area, Contour,
-    FillFailure, FillOptions, FillSide, PrismSection,
+    extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
+    planar_regions_boolean, prism_equivalent, prism_section, region_area, Contour, FillFailure,
+    FillOptions, FillSide, PrismSection,
 };
 use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
