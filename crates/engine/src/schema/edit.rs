@@ -1558,8 +1558,10 @@ pub struct TimelineRedefineParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CommandId")]
     pub command: Option<CommandId>,
-    /// That command's parameters. Body and feature patterns also accept `body_name_start` and `body_name_template` as
-    /// `body_names`; both must be nonempty strings and agree if supplied together. Default: none.
+    /// That command's parameters. Body and feature patterns also accept
+    /// `body_name_start`, an integer >= 0 (default 1), and `body_name_template`,
+    /// a nonempty string. `body_name_template` cannot be used with `body_names`.
+    /// Default: none.
     #[serde(default)]
     pub params: Option<CommandParams>,
 }
