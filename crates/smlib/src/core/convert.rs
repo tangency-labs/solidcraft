@@ -1066,11 +1066,7 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
             let part = match bspline_surface_part(k, surface)? {
                 Some(part) => part,
                 None => {
-                    approximated = approximate_face_surface(
-                        k,
-                        surface,
-                        approximation_tolerance(face_tolerance(b, f)?, xsect),
-                    )?;
+                    approximated = approximate_face_surface(k, surface, approximation_tolerance(face_tolerance(b, f)?, xsect))?;
                     bspline_surface_part(k, &approximated)?.ok_or_else(|| bad("an approximated face surface that is not a B-spline"))?
                 }
             };
