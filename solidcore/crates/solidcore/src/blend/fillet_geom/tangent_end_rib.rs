@@ -2333,6 +2333,62 @@ mod tests {
         }
     }
 
+    /// #3694: the 45-degree chamfer `x + y = 33.5` between the faces `y = 30` and `x = 5`, a
+    /// plane whose `v` runs over its whole domain `[0, 1]` from the rail on `y = 30` (`x =
+    /// 3.5`) to the rail on `x = 5` (`y = 28.5`), meets a round of radius 10 about the line
+    /// `y = 20, z = 10` (a rational quarter cylinder along `x`) tangent to `y = 30` at the
+    /// first rail. The rib's far end is on the plane's domain end `v = 1`, past which the
+    /// plane (it clamps its parameters) is not enclosed: the sections' enclosure stays
+    /// within the rib's sections and the curves' widened boxes within the plane's domain,
+    /// so the last span is certified as the others are and the rib is built (it was refused
+    /// as not certified, 1016 spans halved), within the tolerance of both surfaces.
+    #[test]
+    fn a_planar_chamfer_rib_ending_on_the_planes_domain_end_is_built() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::vector2d::Vec2;
+        use crate::surface::plane::Plane;
+
+        let k = Kernel::default();
+        let p = Point3::new;
+        let fillet = Surface::from(Plane::new(
+            p(3.5, 30.0, -5.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, -1.0, 0.0),
+            Vec2::new(45.0, 1.5 * core::f64::consts::SQRT_2),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        ));
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let mut pts = Vec::new();
+        for (y, z) in [(30.0, 10.0), (30.0, 20.0), (20.0, 20.0)] {
+            for x in [2.5, 12.5] {
+                pts.push(p(x, y, z));
+            }
+        }
+        let end = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: 1,
+                control_points: &pts,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&[1.0, 1.0, w, w, 1.0, 1.0]),
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let start = p(3.5, 30.0, 10.0);
+        let other = p(5.0, 28.5, 10.0 + (100.0_f64 - 8.5 * 8.5).sqrt());
+        let tol = 4e-5;
+        let rib = tangent_end_rib(&k, &fillet, &end, 1, start, other, None, false, tol, 0.0)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let worst = farthest_off(&k, &rib, &fillet, &end);
+        assert!(worst <= tol, "{worst:e}");
+    }
+
     /// A rational 45-degree chamfer surface (`u_degree = 1`, `v_degree = 2`) on a vertical
     /// cylinder of radius `r`, spanning `[-10 deg, 80 deg]` in azimuth (`u = 0` on the cylinder
     /// at `z = -width`, `u = 1` at radius `r + width` on `z = 0`), together with the vertical

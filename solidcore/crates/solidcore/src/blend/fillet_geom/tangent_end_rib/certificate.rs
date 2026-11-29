@@ -57,10 +57,12 @@ use crate::blend::fillet_section::certificate::{
 use crate::blend::fillet_section::definition_box::{
     definition_enclosable, definition_partials_over_box, gn_def_face_of, GnDefFace,
 };
-use crate::blend::fillet_section::interval::{cmax, Ivl};
+use crate::blend::fillet_section::interval::{cmax, cmin, Ivl};
 use crate::blend::fillet_section::series::{v_add, v_scale, v_sub, V3};
 use crate::blend::fillet_section::station::{as_b_spline, knot, span, Nurbs, Partials};
 use crate::error::Result;
+use crate::geom::certified::{next_down, next_up};
+use crate::geom::expansion::two_sum;
 use crate::geom::krawczyk::{
     contraction, inverse_of_columns3, krawczyk, krawczyk_region, newton, plus_c_times, Linearised,
 };
@@ -181,6 +183,37 @@ impl<'f> Face<'f> {
             net,
             def: Box::new(RefCell::new(def)),
         }))
+    }
+}
+
+impl Face<'_> {
+    /// The part of the box `u x v` at which the kernel evaluates the face for a parameter
+    /// in it: a face not evaluated past its knots (a plane) clamps a parameter to its
+    /// domain, the nearest one inside, so the box's part inside the domain (the box where
+    /// it misses the domain); any other face, the box.
+    fn evaluated(&self, u: Ivl, v: Ivl) -> (Ivl, Ivl) {
+        let Face::Nurbs {
+            net,
+            past_knots: false,
+        } = self
+        else {
+            return (u, v);
+        };
+        let inside = |x: Ivl, knots: &[f64], p: usize, n: usize| {
+            let (Ok(p), Ok(n)) = (isize::try_from(p), isize::try_from(n)) else {
+                return x;
+            };
+            let (lo, hi) = (cmax(x.lo, knot(knots, p)), cmin(x.hi, knot(knots, n)));
+            if lo <= hi {
+                Ivl::new(lo, hi)
+            } else {
+                x
+            }
+        };
+        (
+            inside(u, &net.u, net.p, net.nu),
+            inside(v, &net.v, net.q, net.nv),
+        )
     }
 }
 
@@ -447,7 +480,34 @@ impl Rib<'_, '_> {
         Some(Ivl::from(s.lambda0) * (Ivl::from(1.0) - power(unit, q)))
     }
 
+    /// `sigma`, `sigma'` and `sigma''` over `t`. Over `t` inside `[0, 1]` sigma's value is
+    /// also within its sections, between `sigma0` and `sigma0 + d_sigma`: `s(t)` rises
+    /// from 0 to 1 there (`sigma_lin` is in `[0, 1]`), so its rounding outward does not
+    /// carry sigma past the rib's last section, the face's domain end at a rail.
     fn sigma(&self, t: Ivl) -> (Ivl, Ivl, Ivl) {
+        let (value, d1, d2) = self.sigma_unclipped(t);
+        if !(0.0 <= t.lo && t.hi <= 1.0) {
+            return (value, d1, d2);
+        }
+        // `sigma0 + d_sigma`, exactly or between the double nearest it and the next one
+        // toward it (Knuth's TwoSum gives the sum's rounding error)
+        let (end, err) = two_sum(self.sigma0, self.d_sigma);
+        let end = if err > 0.0 {
+            Ivl::new(end, next_up(end))
+        } else if err < 0.0 {
+            Ivl::new(next_down(end), end)
+        } else {
+            Ivl::from(end)
+        };
+        let range = Ivl::from(self.sigma0).hull(end);
+        (
+            Ivl::new(cmax(value.lo, range.lo), cmin(value.hi, range.hi)),
+            d1,
+            d2,
+        )
+    }
+
+    fn sigma_unclipped(&self, t: Ivl) -> (Ivl, Ivl, Ivl) {
         let d = Ivl::from(self.d_sigma);
         if self.odd {
             let two = Ivl::from(2.0);
@@ -813,11 +873,22 @@ impl Rib<'_, '_> {
             y: Ivl::from(cy),
             z: Ivl::from(cz),
         });
-        // a UV curve's point and the rib's lie in the box widened by the UV errors
+        // a UV curve's point and the rib's lie in the box widened by the UV errors; a face
+        // that clamps its parameters evaluates the curve's point in the box's part inside
+        // its domain ([`Face::evaluated`]): the rib's point is inside it (its enclosure
+        // here is), and clamping moves no parameter farther from it
         let wide = |x: Ivl, r: f64| x + Ivl::new(-r, r);
         let [ya, yu, yv] = y;
-        let s = self.fillet_over(wide(self.sigma(t).0, cs), wide(ya, ca), 1)?;
-        let e = partials_over(self.end, wide(yu, cu), wide(yv, cv), 1)?;
+        let (sigma, alpha) = (wide(self.sigma(t).0, cs), wide(ya, ca));
+        let (fs, fa) = if self.section == 0 {
+            self.fillet.evaluated(sigma, alpha)
+        } else {
+            let (fa, fs) = self.fillet.evaluated(alpha, sigma);
+            (fs, fa)
+        };
+        let s = self.fillet_over(fs, fa, 1)?;
+        let (eu, ev) = self.end.evaluated(wide(yu, cu), wide(yv, cv));
+        let e = partials_over(self.end, eu, ev, 1)?;
         let d_fil = (Ivl::from(norm(s(1, 0))) * Ivl::from(cs)
             + Ivl::from(norm(s(0, 1))) * Ivl::from(ca))
         .hi;
