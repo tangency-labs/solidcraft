@@ -564,6 +564,24 @@ impl OffsetSurface {
         self.with_current_extension(f)
     }
 
+    /// Not upstream (SolidCraft #19679): the point at which [`OffsetSurface::evaluate_point`]
+    /// reads its base (or the extension in its place) for `uv`: `uv` wrapped across a
+    /// periodic seam, clamped to a singular side or to the domain, as that evaluation picks
+    /// it. The offset point's foot is there: past a periodic seam, the base read at `uv`
+    /// itself clamps to the seam where the offset wraps `uv` across it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetSurface::evaluate_point`]'s choice of surface (an offset nested
+    /// twice, a base that must be extended and is no B-spline, the extension).
+    pub fn evaluated_uv(&self, k: &Kernel, uv: Point2) -> Result<Point2> {
+        self.with_extension(|ext| {
+            let (base, _) = self.nested_base(OP_POINT)?;
+            let (_use_ext, uv, _domain) = self.select_surface(k, ext, base, uv)?;
+            Ok(uv)
+        })
+    }
+
     /// Runs `f` on the surface upstream's `m_pExtendedSurface` holds now: the pending
     /// extension, else the stored one.
     fn with_current_extension<T>(&self, f: impl FnOnce(Option<&Surface>) -> T) -> T {

@@ -705,7 +705,7 @@ impl Writer {
                 Some(record)
             })
             .collect::<Option<Vec<_>>>()?;
-        let r = json!({
+        let mut r = json!({
             "bodies": runs(&bodies), "sketches": runs(&sketches), "body_counter": st.body_counter,
             "reserved_body_names": st.reserved_body_names.iter().collect::<Vec<_>>(),
             "surface_sheets": surface_sheets, "construct": serde_json::to_value(&st.construct).ok()?,
@@ -718,6 +718,10 @@ impl Writer {
             "pattern_left_out": serde_json::to_value(&st.pattern_left_out).ok()?,
             "feature_bodies": serde_json::to_value(&st.feature_bodies).ok()?,
         });
+        // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
+        if !st.member_ends.is_empty() {
+            r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
@@ -1197,9 +1201,16 @@ impl SavedModel {
                     Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
+                // Older saved models have none: a cache is read back only by the source that wrote it.
+                member_ends: match s.get("member_ends") {
+                    Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 named_faces,
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
+                // A Tab and Slot's report is for the evaluation that made it too.
+                tab_slots: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
                 // and takes them as the design's evaluation they were saved as.
@@ -1512,6 +1523,42 @@ impl SavedModel {
 }
 
 impl Model {
+    /// A model that only shows `state`, the final state of a model another build computed for
+    /// `doc` (a stale model cache, whose per-feature results this build cannot take): every
+    /// feature has that state as its result, and none was evaluated here. For a design that is
+    /// only looked at while this build evaluates it: it is never current, so a save keeps
+    /// nothing of it ([`Model::saved_now`]), and it is never evaluated ([`Model::evaluate`]).
+    pub fn showing(doc: &Document, state: Arc<ModelState>) -> Model {
+        let results = doc
+            .features
+            .iter()
+            .map(|f| FeatureResult {
+                id: f.id,
+                name: f.name.clone(),
+                error: None,
+                error_code: None,
+                internal: false,
+                warning: None,
+                import_report: None,
+                repair: None,
+                lost_projections: None,
+                ms: 0.0,
+                skipped: false,
+                stale: false,
+                fingerprint: 0,
+                unkept: false,
+                unkept_error: false,
+                state: state.clone(),
+            })
+            .collect();
+        Model { results, shown_only: true, ..Model::default() }
+    }
+
+    /// Whether this model only shows another build's state ([`Model::showing`]).
+    pub fn is_shown_only(&self) -> bool {
+        self.shown_only
+    }
+
     /// The model a design file kept for `doc` ([`Model::saved`]), taken as `doc`'s evaluation:
     /// every feature's result as saved, nothing evaluated but the features whose state the file
     /// did not keep ([`SavedModel::thinned`]), under the check mode it was evaluated in

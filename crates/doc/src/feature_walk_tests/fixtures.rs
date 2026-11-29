@@ -36,6 +36,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ),
         ("frame_member_turn", json!({"type":"frame_member_turn","member":{"feature":7,"line":"l1"},"angle":"turn.angle"})),
         (
+            "form",
+            json!({"type":"form","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "cage":{"points":[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],"faces":[[0,1,2,3]]},
+                "parameters":{"kind":"face","dimensions":[10,10,10],"segments":[1,1,1]}},"tolerance":"form.tolerance","targets":["B"]}),
+        ),
+        (
             "dogbone",
             json!({"type": "dogbone", "edges": [o], "faces": [o], "diameter": "dogbone.diameter", "style": "minimal", "gap": "dogbone.gap",
                 "max_angle": "dogbone.max_angle", "along": [0, 0, 1]}),
@@ -209,6 +216,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "cell_grid",
             json!({"type": "cell_grid", "sketch": 1, "profiles": {"type": "indices", "indices": [0]}, "sides": "cell_grid.sides", "size": "cell_grid.size", "web": "cell_grid.web", "angle": "cell_grid.angle", "margin": "cell_grid.margin", "anchor": ["cell_grid.x", "cell_grid.y", "cell_grid.z"], "depth": "cell_grid.depth"}),
         ),
+        (
+            "tab_slot",
+            json!({"type": "tab_slot", "tab_plates": [], "slot_plates": [], "next_plate_key": 3, "count": "tab_slot.count", "spacing": "tab_slot.spacing", "tab_width": "tab_slot.tab_width", "end_distance": "tab_slot.end_distance", "clearance": "tab_slot.clearance", "thickness_clearance": "tab_slot.thickness_clearance", "protrusion": "tab_slot.protrusion", "seed": "tab_slot.seed", "width_jitter": "tab_slot.width_jitter", "tip_chamfer": "tab_slot.tip_chamfer"}),
+        ),
         ("sheet_base", json!({"type": "sheet_base", "sketch": 1, "profiles": {"type": "all"}})),
         ("sheet_contour", json!({"type": "sheet_contour", "sketch": 1, "curves": ["l1"], "distance": "contour.distance"})),
         (
@@ -293,6 +304,15 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "surface_midsurface",
             json!({"type": "surface_midsurface", "faces": [o, o], "max_thickness": "smid.max_thickness", "min_thickness": "smid.min_thickness",
                 "suppress_holes_below": "smid.suppress_holes_below"}),
+        ),
+        (
+            "surface_fillet",
+            json!({"type": "surface_fillet", "a": {"body": "B", "point": o}, "b": {"body": "B", "point": o}, "radius": "sfil.radius"}),
+        ),
+        (
+            "surface_chamfer",
+            json!({"type": "surface_chamfer", "a": {"body": "B", "point": o}, "b": {"body": "B", "point": o}, "distance": "schm.distance",
+                "distance2": "schm.distance2", "angle": "schm.angle"}),
         ),
         // The Class-A surface family (surface.blend/boundary/match/fair).
         (
@@ -383,6 +403,9 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
             json!({"body": "B"})
         }
         "sheet_bead" => json!({"body": "B"}),
+        "tab_slot" => {
+            json!({"tab_plates": [{"key": 1, "body": "B", "near": o}], "slot_plates": [{"key": 2, "body": "B"}], "sheet_picks": [{"kind": "joint", "key": 3, "name": "J"}]})
+        }
         "combine" => json!({"target": "B", "tools": ["B"], "tool_features": [7]}),
         "boundary_fill" => json!({"tool_features": [7]}),
         "scale" | "bounding_solid" | "align" | "remove" | "stitch" | "move" => json!({"body_features": [7]}),
@@ -441,6 +464,7 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "scale" => json!({"origin": p(8.0)}),
         "transform_face" => json!({"origin": p(8.0)}),
         "move" => json!({"rotate_axis": [0.0, 1.0, 0.0]}),
+        "split_face" => json!({"wires": ["w1"], "direction": [0.0, 0.6, 0.8]}),
         "unstitch" | "reverse_normal" => json!({"faces": [p(10.0)]}),
         _ => json!({}),
     };

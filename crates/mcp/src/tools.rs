@@ -406,6 +406,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "writer": {"type": "string", "enum": ["solidcraft", "cadmpeg"], "description": "STEP and IGES only: SolidCraft's own writer (default), or cadmpeg's, which writes STEP AP242 with the components and colours but no solid names, and IGES 5.3 with each body where the design shows it; refused for other formats"},
                     "quality": {"type": "string", "enum": ["standard", "fine", "finest"], "description": "stl, stla, obj, 3mf, glb, usd, 3dm, urdf and sdf: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size (default standard)"},
                     "chord": {"type": "number", "minimum": 0.001, "maximum": 1000, "description": "Instead of quality, for the same formats: one chord tolerance for every body, in mm; coarser gives fewer triangles (a simulator's limit on triangles per mesh file). Refused with quality"},
+                    "lay_on_print_faces": {"type": "boolean", "description": "stl, stla and 3mf: write each body that has a print face (body.print_face) laid on it, as a slicer export lays it; the reply's print_faces names the bodies laid (default false: as they lie in the design)"},
                     "mesh_prefix": string("urdf: put before each mesh file name (default: none, so relative to the .urdf)"),
                     "place_meshes": {"type": "boolean", "description": "urdf: write the meshes where mesh_prefix points, making its folder (default false: next to the .urdf)"},
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
@@ -495,6 +496,75 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "show": {"type": "boolean", "description": "Show (true) or hide (false) the cursor"},
                     "speed": {"anyOf": [{"type": "number"}, {"type": "string"}], "description": "1-5 (times the normal speed) or \"instant\" (no animation)"},
                     "follow_camera": {"type": "boolean", "description": "Keep the cursor with the camera as it moves"},
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "assistant_list",
+            "List the Assistant tabs",
+            "The desktop app's design tabs this client may use, each with the state of its built-in Assistant (a per-tab AI chat that does \
+             small local CAD work in that design): `document` (id), `tab_id`, `title`, `path`, `active`, `connected`, `running` (a turn is in \
+             progress), `queued` (messages waiting), `waiting_approvals_count` (questions waiting for the person), `revision` and \
+             `shared_session`. Tabs whose design lies outside this server's folders are not listed. Use it to pick the `document` for \
+             `assistant_read`, `assistant_send` and `assistant_stop`. External MCP clients only; not available in the in-app Assistant. \
+             Needs the desktop app: headless returns an error.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "assistant_read",
+            "Read an Assistant's conversation",
+            "What the built-in Assistant of a design tab said and did: the tab's state (as `assistant_list`), a page of its transcript \
+             (`items`, each with its `index`; `next` is the `since` of the following page), `changes` (a summary of the changes each \
+             turn made: `summary` lines, `steps`, `features`, `undone`), `waiting_approvals` (questions the person still has to answer in \
+             the window; this client cannot answer them), `failures` (failed tool calls and error notices, each with `command`, `params`, \
+             `error`, `document_id` and the design's `revision` now) and `feature_errors` (the features of the design that fail to build \
+             now, with their `error`). Without `since` it returns the newest `limit` items. Read it after `assistant_send` to see what \
+             the Assistant did and whether the design builds. External MCP clients only; not available in the in-app Assistant. Needs \
+             the desktop app: headless returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                    "since": {"type": "integer", "minimum": 0, "description": "The first transcript item to return, by `index` (default: the newest `limit` items); also limits `changes` and `failures` to the newer ones"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Most items to return (default 100)"},
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "assistant_send",
+            "Send a prompt to an Assistant",
+            "Give a small local CAD task to the built-in Assistant of a design tab, as if the person had typed it there: its turn starts \
+             now when it is ready, the prompt queues behind a turn that is running, and an Assistant that is not running is started \
+             first. Returns at once with `status` (`started`, `queued`, `waiting_for_agent` or `connecting`); read the outcome with \
+             `assistant_read`. The person's approvals stay in force: what the Assistant's permission mode asks about waits for them in \
+             the window, and this client cannot answer. The person's message box and attachments are left alone. Refused for a tab \
+             that is not the active one when Preferences > Keep one chat across design tabs is on, while the person has messages \
+             waiting in that Assistant, and while it needs a sign-in. A lost reply is never sent again by this server: read the \
+             conversation before sending twice. External MCP clients only; not available in the in-app Assistant. Needs the desktop \
+             app: headless returns an error.",
+            object(
+                json!({
+                    "prompt": {"type": "string", "minLength": 1, "description": "The task, in plain words"},
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                }),
+                &["prompt"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "assistant_stop",
+            "Stop an Assistant's turn",
+            "Stop the turn the built-in Assistant of a design tab is working on, as its Stop button does: questions waiting for the \
+             person are declined, and messages queued meanwhile stay queued. A prompt still waiting for the agent to start is taken \
+             back. Nothing happens when it is idle. External MCP clients only; not available in the in-app Assistant. Needs the desktop \
+             app: headless returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
                 }),
                 &[],
             ),
@@ -1259,6 +1329,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "writer",
                     "quality",
                     "chord",
+                    "lay_on_print_faces",
                     "mesh_prefix",
                     "place_meshes",
                     "effort",
@@ -1342,6 +1413,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             }
             b.call("ui.agent_cursor", params)
         }
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" => assistant(b, name, a),
         "undo" => exec(b, "edit.undo", json!({})),
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
@@ -1349,6 +1421,25 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite"])),
         other => Err(format!("unknown tool `{other}`")),
     }
+}
+
+/// `assistant_list`, `assistant_read`, `assistant_send` and `assistant_stop` (#23624): the desktop
+/// app's per-tab Assistant, over the `assistant.*` control methods. They are the app's own, so a
+/// headless session says so at once; `assistant_send` is never sent twice (see `Remote`).
+fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<Value, String> {
+    if !b.has_ui() {
+        return Err(format!("{tool}: needs the desktop app (headless has no design tabs, so no per-tab Assistant)"));
+    }
+    let (method, keys): (&str, &[&str]) = match tool {
+        "assistant_list" => ("assistant.list", &[]),
+        "assistant_read" => ("assistant.read", &["document", "since", "limit"]),
+        "assistant_send" => ("assistant.send", &["prompt", "document"]),
+        _ => ("assistant.stop", &["document"]),
+    };
+    if tool == "assistant_send" && str_arg(a, "prompt").is_none_or(|p| p.trim().is_empty()) {
+        return Err("assistant_send: `prompt` must be a non-empty string".into());
+    }
+    b.call(method, pick(a, keys))
 }
 
 /// The command catalog filtered by a case-insensitive substring of id, label, panel or tab
@@ -1569,6 +1660,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "writer",
                     "quality",
                     "chord",
+                    "lay_on_print_faces",
                     "mesh_prefix",
                     "place_meshes",
                     "effort",
@@ -1605,6 +1697,9 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "quit_app" => Err("`quit_app` is a tool, not a command: call it on its own".into()),
         "preferences" => Err("`preferences` is a tool, not a command: call it on its own".into()),
         "agent_cursor" => Err("`agent_cursor` is a tool, not a command: call it on its own".into()),
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" => {
+            Err(format!("`{command}` is a tool, not a command: call it on its own"))
+        }
         "version" => Err("`version` is a tool, not a command: call it on its own".into()),
         // An engine command: the step goes as it is.
         _ => Ok((String::new(), Value::Null, None)),
@@ -1614,6 +1709,10 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
 /// The tool names a `batch` step may not be (or is mapped from): `execute` must not wrap them.
 const TOOL_STEPS: &[&str] = &[
     "agent_cursor",
+    "assistant_list",
+    "assistant_read",
+    "assistant_send",
+    "assistant_stop",
     "batch",
     "body_topology",
     "call_command",
@@ -2147,8 +2246,10 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
                 Some(c)
                     if rollback
                         && b.has_ui()
-                        && (matches!(c, "view.next_tab" | "view.previous_tab" | "document.activate" | "doc.open" | "file.import")
-                            || (c == "file.new" && command_params.and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true))) =>
+                        && (matches!(
+                            c,
+                            "view.next_tab" | "view.previous_tab" | "document.activate" | "document.close" | "doc.open" | "file.import"
+                        ) || (c == "file.new" && command_params.and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true))) =>
                 {
                     Err(format!("`{c}` can change the active design tab: run it separately or use `rollback: false`"))
                 }

@@ -198,13 +198,23 @@ fn is_analytic(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
                 curve.kind,
                 solidcraft_sketch::CurveKind::Line { .. } | solidcraft_sketch::CurveKind::Arc { .. } | solidcraft_sketch::CurveKind::Circle { .. }
             )
-    }) && !sketch.freeform_offsets.iter().any(|offset| offset.output == id)
-        && !sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == id))
+    }) && !is_freeform_offset_output(sketch, id)
 }
 
 /// A loop made only of analytic curves: how many pieces each is cut into does not matter.
 fn is_analytic_loop(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bool {
     !curves.is_empty() && curves.iter().all(|id| is_analytic(sketch, id))
+}
+
+/// Whether curve `id` is an output of one of the sketch's free-form offsets.
+fn is_freeform_offset_output(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
+    sketch.freeform_offsets.iter().any(|offset| offset.output == id)
+        || sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == id))
+}
+
+/// Whether curve `id` is an output of one of the sketch's offsets, free-form or analytic.
+fn is_offset_output(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
+    is_freeform_offset_output(sketch, id) || sketch.offsets.iter().any(|offset| offset.owns_output(id))
 }
 
 fn quoted(ids: &[String]) -> String {
@@ -225,10 +235,13 @@ fn quoted(ids: &[String]) -> String {
 /// Analytic loops (lines, arcs and circles only) may list a curve more than once, as the pieces a
 /// circle was cut into when the loop was saved; the repeats are one curve here, since a sketch
 /// edit changes how many pieces a curve has but not the region it bounds. The outputs of an
-/// analytic offset (`sketch.offsets`) take step 1 only: their loop closes on its own or the pick
-/// is lost, a partial match by identifiers never stands for it. Loops with free-form offset
-/// outputs, free curves (splines, ellipses, conics) and legacy graph-span multisets keep their
-/// exact meaning and never fall back.
+/// analytic offset (`sketch.offsets`) in a loop of lines, arcs and circles take step 1 only: their
+/// loop closes on its own or the pick is lost, a partial match by identifiers never stands for it.
+/// Loops with free-form offset outputs, loops with a free curve (a spline, an ellipse, a conic)
+/// and an analytic offset output, and graph-span multisets of free curves keep their exact
+/// meaning and never fall back; a loop with no offset output that names its free curves once each
+/// (a pick whose curves alone named its profile, or a curve list given by command) falls back as
+/// an analytic one does.
 fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, String)> {
     let sketch = &ss.sketch;
     let analytic_loop = is_analytic_loop(sketch, curves);
@@ -243,13 +256,10 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     if stored.is_empty() || stored.len() != curves.len() || curves.len() > 512 || ss.profiles.len() > 10_000 {
         return None;
     }
-    if stored.iter().any(|id| {
-        sketch.freeform_offsets.iter().any(|offset| offset.output == *id)
-            || sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == *id))
-    }) {
+    if stored.iter().any(|id| is_freeform_offset_output(sketch, id)) {
         return None;
     }
-    let from_offset = stored.iter().any(|id| sketch.offsets.iter().any(|offset| offset.owns_output(id)));
+    let from_offset = stored.iter().any(|id| is_offset_output(sketch, id));
     if from_offset && !analytic_loop {
         return None;
     }
@@ -398,6 +408,7 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
         ProfileSel::WholeBoundaries { profiles } => whole_profile_indices(ss, profiles)?,
         ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
         ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
+        ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
         ProfileSel::Points { points } => {
             let mut indices = Vec::with_capacity(points.len());
             for point in points {
@@ -455,6 +466,109 @@ fn text_region_indices(ss: &SolvedSketch, links: &[String]) -> Result<Vec<usize>
         return Err(DocError::Unknown(format!("letters of the picked text in {}", ss.name)));
     }
     Ok(indices)
+}
+
+/// A link of the sketch that projects a model face's outline ([`ProfileSel::LinkedFaces`]).
+fn is_face_link(link: &solidcraft_sketch::Link) -> bool {
+    link.kind == solidcraft_sketch::LinkKind::Project && matches!(link.source, solidcraft_sketch::LinkSource::Face { .. })
+}
+
+/// The face the projection `link` outlines now, as regions of its curves alone: its outer loop
+/// with its holes. The regions inside its holes are bounded by its curves too, but lie inside its
+/// outer loop, so they are not the face. Its curves stand for the face's edges whatever their
+/// number, kinds and ids after a change rebuilt them. A projection the sketch could not read again
+/// keeps its last outline, and the features built from it say so (`retained_outline_notes`).
+fn linked_face_regions(ss: &SolvedSketch, id: &str) -> Result<Vec<solidcraft_sketch::Profile>> {
+    let sk = &ss.sketch;
+    if !sk.link(id).is_some_and(is_face_link) {
+        return Err(DocError::Unknown(format!("projected face {id} in {}", ss.name)));
+    }
+    if sk.curves.len() > solidcraft_sketch::MAX_LINK_ENTITIES.saturating_mul(4) {
+        return Err(DocError::Invalid(format!("{} has too many curves to find the projected face in", ss.name)));
+    }
+    let mut alone = sk.clone();
+    let mut own = 0usize;
+    for curve in &mut alone.curves {
+        if curve.link.as_deref() == Some(id) {
+            curve.construction = false;
+            own += 1;
+        } else {
+            curve.construction = true;
+        }
+    }
+    let search = solidcraft_sketch::find_profiles_checked(&alone);
+    if own == 0 || search.incomplete {
+        return Err(DocError::Invalid(format!("the outline of the face {} was sketched on makes no profile", ss.name)));
+    }
+    let outer: Vec<solidcraft_sketch::Profile> = search
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(k, profile)| {
+            let inside = profile.region.interior_point();
+            !search.profiles.iter().enumerate().any(|(j, other)| j != *k && other.region.outer.contains(inside))
+        })
+        .map(|(_, profile)| profile.clone())
+        .collect();
+    if outer.is_empty() {
+        return Err(DocError::Invalid(format!("the outline of the face {} was sketched on makes no profile", ss.name)));
+    }
+    Ok(outer)
+}
+
+/// The profiles of `ss` inside the faces the projections `links` outline
+/// ([`ProfileSel::LinkedFaces`]), in profile order. A curve drawn across the face splits it into
+/// profiles that are all taken: together they are the face.
+fn linked_face_indices(ss: &SolvedSketch, links: &[String]) -> Result<Vec<usize>> {
+    if links.is_empty() || links.len() > MAX_SELECTIONS || links.iter().collect::<BTreeSet<_>>().len() != links.len() {
+        return Err(DocError::Invalid("a face profile selection needs a bounded list of different projected faces".into()));
+    }
+    let mut faces = Vec::new();
+    for id in links {
+        faces.extend(linked_face_regions(ss, id)?);
+    }
+    let indices: Vec<usize> = ss
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, profile)| {
+            let inside = profile.region.interior_point();
+            faces.iter().any(|face| face.contains(inside))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() {
+        return Err(DocError::Invalid(format!("no profile of {} lies inside the face it was sketched on", ss.name)));
+    }
+    Ok(indices)
+}
+
+/// The face projections whose faces are exactly the profiles `checked`, when the sketch's profiles
+/// are bounded by those projections' curves alone (a face extrude's sketch, or a sketch on a face
+/// with nothing drawn on it) and every projected face is taken whole; otherwise none, and the pick
+/// is stored as before. A pick that a drawn curve bounds keeps naming the curves it was picked by.
+fn linked_face_capture(ss: &SolvedSketch, checked: &[usize]) -> Option<ProfileSel> {
+    let faces: BTreeSet<&str> = ss.sketch.links.iter().filter(|link| is_face_link(link) && !link.lost).map(|link| link.id.as_str()).collect();
+    if faces.is_empty() || faces.len() > MAX_SELECTIONS {
+        return None;
+    }
+    let link_of: std::collections::HashMap<&str, Option<&str>> =
+        ss.sketch.curves.iter().map(|curve| (curve.id.as_str(), curve.link.as_deref())).collect();
+    let mut links = BTreeSet::new();
+    for (index, profile) in ss.profiles.iter().enumerate() {
+        for id in profile.curve_ids() {
+            let owner = link_of.get(id.as_str()).copied().flatten().filter(|link| faces.contains(link))?;
+            if checked.contains(&index) {
+                links.insert(owner.to_string());
+            }
+        }
+    }
+    let links: Vec<String> = links.into_iter().collect();
+    let mut found = linked_face_indices(ss, &links).ok()?;
+    let mut picked = checked.to_vec();
+    found.sort_unstable();
+    picked.sort_unstable();
+    (found == picked).then_some(ProfileSel::LinkedFaces { links })
 }
 
 /// The texts whose letters are exactly the profiles `checked`, when every one of them is a letter
@@ -711,7 +825,9 @@ fn sided_fallback(
 }
 
 /// Persist selected complete offset boundaries by association identity. Mixed selections
-/// retain exact ordinary loops and the complete reserved role set of each offset boundary.
+/// retain ordinary loops (one with a free curve and no offset output, whose curves alone name its
+/// profile, is saved as those curves once each) and the complete reserved role set of each offset
+/// boundary.
 pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result<ProfileSel> {
     let checked = profile_selection_indices(ss, &ProfileSel::Indices { indices: indices.to_vec() })?;
     if checked.is_empty() || checked.iter().collect::<BTreeSet<_>>().len() != checked.len() {
@@ -719,6 +835,9 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
     }
     if let Some(texts) = text_capture(ss, &checked) {
         return Ok(texts);
+    }
+    if let Some(faces) = linked_face_capture(ss, &checked) {
+        return Ok(faces);
     }
     // Capture adaptive free-form boundaries only with complete source provenance,
     // including every hole. Ordinary analytic captures keep their historical form.
@@ -754,9 +873,10 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
         if curves.is_empty() {
             return Ok(ProfileSel::Indices { indices: indices.to_vec() });
         }
-        // Ordinary free-form loops retain one curve ID per exact span. That
-        // historical multiset is valid profile identity, but is not a candidate
-        // for the unique reserved-role set of a topology-aware association.
+        // Ordinary free-form loops retain one curve ID per exact span (unless
+        // their curves alone name the profile, below). That historical multiset
+        // is valid profile identity, but is not a candidate for the unique
+        // reserved-role set of a topology-aware association.
         let association =
             if curves.iter().collect::<BTreeSet<_>>().len() == curves.len() { ss.sketch.offset_boundary_for_curves(curves)? } else { None };
         if let Some(id) = association {
@@ -776,7 +896,18 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
                 // Twins: the curves can't tell them apart, the sides of those curves may (#22548).
                 return Ok(sided_capture(ss, &picked).unwrap_or_else(|| ProfileSel::Indices { indices: indices.to_vec() }));
             }
-            loops.push(curves.clone());
+            // A loop with a free curve (a conic, an ellipse, a spline) and no offset output whose
+            // curves alone name its profile is saved as those curves, once each, as an analytic
+            // loop is read: how many spans a free curve is flattened into follows its size, so a
+            // span count saved with the loop would lose the pick when a parameter resizes the
+            // sketch, although the same curves still bound one region. The counts are kept where
+            // they are what tells the profile from another bounded by the same curves.
+            let distinct = solidcraft_sketch::distinct_curves(curves);
+            let by_curves = distinct.len() != curves.len()
+                && !is_analytic_loop(&ss.sketch, curves)
+                && !curves.iter().any(|id| is_offset_output(&ss.sketch, id))
+                && solidcraft_sketch::profile_by_curves(&ss.profiles, &distinct) == Ok(index);
+            loops.push(if by_curves { distinct } else { curves.clone() });
             offset_loops.push(false);
         }
     }
@@ -888,6 +1019,8 @@ mod tests {
                         symmetric_offset: false,
                         through_all: false,
                         second_follows_first: false,
+                        through_all_to_corner: false,
+                        through_all_by_direction: false,
                         taper: None,
                         taper2: None,
                         corner: Default::default(),
@@ -1156,6 +1289,8 @@ mod tests {
                         symmetric_offset: false,
                         through_all: false,
                         second_follows_first: false,
+                        through_all_to_corner: false,
+                        through_all_by_direction: false,
                         taper: None,
                         taper2: None,
                         corner: Default::default(),

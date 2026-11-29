@@ -893,6 +893,50 @@ fn two_large_cylinders_touching_along_a_line_union() {
     }
 }
 
+/// tangency-labs/solidcraft#18235: two equal cylinders of radius 5 along z from −30 to 30, at
+/// x = 26 and x = 36 − ε, so that they overlap by ε, united, with the seam where solidcore puts
+/// a cylinder's (on the touching line) and where SolidCraft does (`rod`). Up to the contact
+/// tolerance (1e-5), at it too, the walls touch along one line and the coplanar caps' rims at
+/// one point (docs/booleans.md §6). At exactly 1e-5 each cylinder's rim point at the touch lies
+/// the tolerance inside the other's cap, a rounding past it: the face classification took it
+/// for a point inside that cap, each cap got an isolated vertex at its own rim vertex, and the
+/// union failed the check (`SmFace` tests 32 and 39). The point is on the rim, as the contact
+/// says, and the union is the two valid solids touching along the line, of the two volumes
+/// 2 · π · 5² · 60 (the lens they share is under 6e-6 mm³).
+#[test]
+fn two_cylinders_overlapping_by_up_to_the_tolerance_unite_as_touching() {
+    all_fixes();
+    let want = 2.0 * PI * 25.0 * 60.0;
+    for eps in [1e-7, 5e-6, 1e-5] {
+        let pairs = [
+            (
+                solidcore_ops::make_cylinder([26.0, 0.0, -30.0], 5.0, 60.0).unwrap(),
+                solidcore_ops::make_cylinder([36.0 - eps, 0.0, -30.0], 5.0, 60.0).unwrap(),
+                [7, 8, 4],
+            ),
+            (
+                round_tripped(&rod([26.0, 0.0, -30.0], 5.0, 60.0)),
+                round_tripped(&rod([36.0 - eps, 0.0, -30.0], 5.0, 60.0)),
+                [6, 10, 6],
+            ),
+        ];
+        for (a, b, counts) in pairs {
+            let u = boolean(a, b, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{eps}: {e:?}"))
+                .unwrap();
+            let report = u.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{eps}: {}", report.text);
+            assert_eq!(u.solid_count().unwrap(), 2, "{eps}");
+            assert_eq!(u.counts().unwrap(), counts, "{eps}");
+            assert!(
+                near(volume(&u), want),
+                "{eps}: {}, closed form {want}",
+                volume(&u)
+            );
+        }
+    }
+}
+
 /// Two equal holes of radius 0.9 crossing at right angles in a 25 x 20.9 x 4.5 block, one
 /// along z, the other along y with its axis `d` off the first's along x
 /// (tangency-labs/solidcraft#18475). At d = 0 the walls cross in two ellipses; for nonzero d
@@ -1831,8 +1875,8 @@ fn a_coil_cut_from_a_circle_on_a_shafts_end_face_builds_like_its_mirror_image() 
     let (pitch, turns) = (3.0, 6.0);
     // SolidCraft's coil tolerance: a ten-thousandth of the pitch
     let tolerance = pitch * 1e-4;
-    let lens = r * r * ((d * d + r * r - big * big) / (2.0 * d * r)).acos()
-        + big * big * ((d * d + big * big - r * r) / (2.0 * d * big)).acos()
+    let lens = r * r * det::acos((d * d + r * r - big * big) / (2.0 * d * r))
+        + big * big * det::acos((d * d + big * big - r * r) / (2.0 * d * big))
         - ((-d + r + big) * (d + r - big) * (d - r + big) * (d + r + big)).sqrt() / 2.0;
     let exact = PI * big * big * height - pitch * turns * lens;
     let cut = |s: f64| {
@@ -2612,6 +2656,106 @@ fn a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut() {
             frustum - notch_in_the_seam_cones_rim(at),
             1e-9,
         );
+    }
+}
+
+/// SolidCraft's cone of #22814, as `solid.cone` and `solid.fillet` build it (the operands its
+/// boolean was handed, `data/issue_22814_*.smb`): the frustum of
+/// [`a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut`], its top rim rounded r 0.05,
+/// less the r 0.06 notch from z = 999.5 to the top, centred on the r 0.5 circle at the angle
+/// (0.06 + d) / 0.5 from the seam (the half plane y = 0, x > 0), for d = 2e-5 (the issue's
+/// script), turned about +z to d = 1e-5, 0 and -1e-5. The notch's wall dips across the round's
+/// seam by up to 1.2e-4 between where it meets the seam at the round's foot and higher up the
+/// round. Its curve runs within tolerance of the seam from the foot and is kept on the seam
+/// there; that run ends where the curve leaves the seam, 3.5e-5 from it, and the boolean puts
+/// the run's end vertex on the seam. The step after the merge's cleanup that moves a vertex onto
+/// the corner its faces define then moved that vertex 3.5e-5 off the seam, onto the wall's
+/// corner with the round, and the round's seam test refused the result (test 36, "Face Near
+/// missing Seam"). Each turn is one valid solid of 7 faces, 16 edges and 11 vertices (15 edges
+/// and 10 vertices at d = -1e-5).
+/// V = the rounded frustum less the notch: the frustum up to where the round meets the cone and
+/// the round's torus above it, by Pappus in closed form, less the integral over z of the area
+/// the notch's disc shares with the profile's circle there (two circles' lens, in closed form),
+/// by Simpson's rule (over z on the cone and over the round's angle on the torus, where z would
+/// have a square-root end). Turning the notch about the axis leaves V as it is.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_round_notch_beside_a_rounded_cone_rims_seam_is_cut() {
+    all_fixes();
+    let read = |smb: &[u8]| Body::from_smb(smb.to_vec(), false).unwrap();
+    let (r_base, r_top, height, round, r) = (3.0, 0.5, 1000.0_f64, 0.05, 0.06);
+    // the cone's slope, the round's centre circle (radius `rc` at height `zc`) and where it
+    // meets the cone (height `zt`): the centre lies `round` from the top and from the cone
+    let slope = (r_base - r_top) / height;
+    let norm = det::hypot(1.0, slope);
+    let zc = height - round;
+    let rc = r_top + slope * round - round * norm;
+    let zt = zc + round * slope / norm;
+    let cone_at = |z: f64| r_top + slope * (height - z);
+    let (a, b) = (r_base, cone_at(zt));
+    let frustum = PI * zt / 3.0 * (a * a + a * b + b * b);
+    // the integral over t = z - zc of π (rc + sqrt(round² - t²))²
+    let torus = |t: f64| {
+        let root = (round * round - t * t).max(0.0).sqrt();
+        (rc * rc + round * round) * t - t * t * t / 3.0
+            + rc * (t * root + round * round * det::asin(t / round))
+    };
+    let rounded = frustum + PI * (torus(round) - torus(zt - zc));
+    let c = [0.496_401_923_285_664_5, 0.059_875_959_769_286_58];
+    let d = det::hypot(c[0], c[1]);
+    let lens = |big: f64| {
+        let a = big * big * det::acos((d * d + big * big - r * r) / (2.0 * d * big));
+        let b = r * r * det::acos((d * d + r * r - big * big) / (2.0 * d * r));
+        let k = (-d + big + r) * (d + big - r) * (d - big + r) * (d + big + r);
+        a + b - 0.5 * k.sqrt()
+    };
+    let simpson = |f: &dyn Fn(f64) -> f64, lo: f64, hi: f64| {
+        let n = 2000;
+        let h = (hi - lo) / f64::from(n);
+        (0..=n)
+            .map(|i| {
+                let w = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                w * f(lo + f64::from(i) * h)
+            })
+            .sum::<f64>()
+            * h
+            / 3.0
+    };
+    let on_cone = simpson(&|z| lens(cone_at(z)), height - 0.5, zt);
+    let on_round = simpson(
+        &|th| lens(rc + round * det::cos(th)) * round * det::cos(th),
+        det::asin((zt - zc) / round),
+        PI / 2.0,
+    );
+    let want = rounded - on_cone - on_round;
+    let cone = include_bytes!("data/issue_22814_rounded_cone.smb");
+    for (d, counts) in [
+        (2e-5, [7, 16, 11]),
+        (1e-5, [7, 16, 11]),
+        (0.0, [7, 16, 11]),
+        (-1e-5_f64, [7, 15, 10]),
+    ] {
+        let notch = read(include_bytes!("data/issue_22814_notch.smb"));
+        // the turn about +z that takes the notch's centre from d = 2e-5 to d (`p' = p·A`)
+        let (s, co) = det::sin_cos((d - 2e-5) / r_top);
+        notch
+            .transform(&[
+                [co, s, 0.0, 0.0],
+                [-s, co, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        let cut = boolean(read(cone), notch, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        one_valid_solid_of_volume(&cut, counts, want, 1e-9);
     }
 }
 
@@ -4783,6 +4927,40 @@ fn a_boss_overhanging_a_half_torus_flat_face_by_a_tolerance_at_its_seam_joins() 
     }
 }
 
+/// tangency-labs/solidcraft#18235: a half torus of radii 30 and 8 (cut flat at z = 0), and
+/// two pins of radius 0.95 and height 1.9 joined in turn under its flat face at x = 36.4,
+/// their axes 1.9 − ε apart so that they overlap by ε, all through their records as SolidCraft
+/// hands them on. At ε = 1e-5, exactly the contact tolerance, the second join failed the check
+/// (`SmFace` tests 32 and 39), as the two cylinders of
+/// `two_cylinders_overlapping_by_up_to_the_tolerance_unite_as_touching` did: each pin's rim
+/// point at the touch lay the tolerance inside the other's bottom, and each bottom got an
+/// isolated vertex there. The join is one valid solid of the volumes added,
+/// π² · 30 · 8² + 2 · π · 0.95² · 1.9 (the pins' lens is under 1e-7 mm³).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn two_pins_overlapping_by_the_tolerance_join_under_a_half_torus() {
+    all_fixes();
+    let want = PI * PI * 30.0 * 64.0 + 2.0 * PI * 0.95 * 0.95 * 1.9;
+    for eps in [5e-6, 1e-5] {
+        let torus = round_tripped(&torus_above(30.0, 8.0, 0.0));
+        let first = round_tripped(&rod([36.4, -0.95 + eps / 2.0, -1.9], 0.95, 1.9));
+        let one = boolean(torus, first, BooleanOp::Union).unwrap().unwrap();
+        let second = round_tripped(&rod([36.4, 0.95 - eps / 2.0, -1.9], 0.95, 1.9));
+        let two = boolean(round_tripped(&one), second, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{eps}: {e:?}"))
+            .unwrap();
+        let report = two.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{eps}: {}", report.text);
+        assert_eq!(two.solid_count().unwrap(), 1, "{eps}");
+        assert_eq!(two.counts().unwrap(), [6, 13, 8], "{eps}");
+        assert!(
+            near(volume(&two), want),
+            "{eps}: {}, closed form {want}",
+            volume(&two)
+        );
+    }
+}
+
 /// Stress corpus S2170: a boss of radius 0.12 and height 0.24 joined on the top face (z = 3,
 /// a rim of radius 1) of a frustum of radii 2 and 1, at x = 0.88001, so that it overhangs the
 /// rim by exactly the contact tolerance (1e-5); the operands through their records, as
@@ -4813,6 +4991,113 @@ fn a_boss_overhanging_a_frustums_rim_by_exactly_the_tolerance_joins() {
         "{}, closed form {want}",
         volume(&joined)
     );
+}
+
+/// #22816 (stress corpus S7573): a frustum of the same radii with its top rim rounded by a variable
+/// radius, 0.14 at (1, 0, 3) rising linearly to 0.28 half way round and back (SolidCraft's
+/// `type: variable` with `mid: [[0.5, 0.28]]`), less a Ø0.2 hole 0.8 deep from the top whose
+/// rim runs across the round. The hole at (0, -0.85) failed ("the traced UV control polygon
+/// is not proved inside the surface domain"): the drop of the round's tangent edge on the top
+/// face onto the round clamped its ends onto the round's boundary, and the UV tangent kept
+/// across that boundary put a control point of the span outside the domain, by 2e-16 here
+/// and by 7e-7 for the hole at (-0.8, 0.3). The mirror holes at (0, 0.85) and (-0.8, -0.3)
+/// built. Each cut is one valid solid (Level 2), and by the part's mirror symmetry in y (the
+/// law takes the same radius at angles θ and -θ) each hole's volume is its mirror's. Both
+/// lie between the closed forms that bound them: the frustum 7π, less the rim's constant
+/// round of 0.28 (0.14), the corner's area r²(cot(α/2) - (π - α)/2) (α the rim's angle,
+/// cos α = -1/√10) turned about z at its centroid (Pappus), and less the hole's column
+/// through z 2.2..3 (through z 2.2..2.72, below every round).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_hole_through_a_variable_round_on_a_frustums_rim_cuts_on_either_side() {
+    all_fixes();
+    // the frustum as SolidCraft's cone makes it: its half section turned about -z, which
+    // runs the rim's parameter, and the round's, clockwise from the seam at +x
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let section = [
+        line([0.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+        line([2.0, 0.0, 0.0], [1.0, 0.0, 3.0]),
+        line([1.0, 0.0, 3.0], [0.0, 0.0, 3.0]),
+        line([0.0, 0.0, 3.0], [0.0, 0.0, 0.0]),
+    ];
+    let rounded = || {
+        let b = round_tripped(&revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap());
+        let rim = solidcore_ops::pick::edges(&b, &[[0.0, -1.0, 3.0]], 1e-6)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::fillet_variable_from(
+            &b,
+            rim[0],
+            [1.0, 0.0, 3.0],
+            1,
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+            &[0.14, 0.28, 0.14],
+        )
+        .unwrap();
+        round_tripped(&b)
+    };
+    // the round removed from the rim (1, 3) at radius r, turned about z at its centroid
+    let alpha = (-1.0 / 10.0_f64.sqrt()).acos();
+    let removed = |r: f64| {
+        let t = r / (alpha / 2.0).tan();
+        let (u1, u2) = ([-1.0, 0.0], [1.0 / 10.0_f64.sqrt(), -3.0 / 10.0_f64.sqrt()]);
+        let bis = [u1[0] + u2[0], u1[1] + u2[1]];
+        let n = bis[0].hypot(bis[1]);
+        let d = r / (alpha / 2.0).sin();
+        let c = [1.0 + bis[0] / n * d, 3.0 + bis[1] / n * d];
+        // the corner, the two tangent points and the arc between them, as a polygon fine
+        // enough that its centroid is the region's to far below the bounds' slack
+        let a1 = (3.0 - c[1]).atan2(1.0 - t - c[0]);
+        let a2 = (3.0 + u2[1] * t - c[1]).atan2(1.0 + u2[0] * t - c[0]);
+        let da = (a2 - a1 + PI).rem_euclid(TAU) - PI;
+        let mut pts = vec![[1.0, 3.0], [1.0 - t, 3.0]];
+        pts.extend((1..4000).map(|k| {
+            let a = a1 + da * f64::from(k) / 4000.0;
+            [c[0] + r * a.cos(), c[1] + r * a.sin()]
+        }));
+        pts.push([1.0 + u2[0] * t, 3.0 + u2[1] * t]);
+        let (mut area, mut moment) = (0.0, 0.0);
+        for (p, q) in pts.iter().zip(pts.iter().cycle().skip(1)) {
+            let cross = p[0] * q[1] - q[0] * p[1];
+            area += cross / 2.0;
+            moment += (p[0] + q[0]) * cross / 6.0;
+        }
+        let closed = r * r * (1.0 / (alpha / 2.0).tan() - (PI - alpha) / 2.0);
+        assert!(
+            (area.abs() - closed).abs() <= 1e-6 * closed,
+            "{area} {closed}"
+        );
+        TAU * moment.abs()
+    };
+    let column = |h: f64| PI * 0.1 * 0.1 * h;
+    let frustum = 7.0 * PI;
+    let (low, high) = (
+        frustum - removed(0.28) - column(0.8),
+        frustum - removed(0.14) - column(0.52),
+    );
+    for [x, y] in [[0.0, 0.85], [-0.8, 0.3]] {
+        let mut volumes = Vec::new();
+        for side in [-1.0, 1.0] {
+            let hole = round_tripped(&rod([x, side * y, 2.2], 0.1, 0.8));
+            let cut = boolean(rounded(), hole, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("({x}, {}): {e:?}", side * y))
+                .unwrap();
+            let report = cut.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "({x}, {}): {}", side * y, report.text);
+            assert_eq!(cut.solid_count().unwrap(), 1, "({x}, {})", side * y);
+            let v = volume(&cut);
+            assert!(
+                low < v && v < high,
+                "({x}, {}): {v} not in {low}..{high}",
+                side * y
+            );
+            volumes.push(v);
+        }
+        assert!(
+            near(volumes[0], volumes[1]),
+            "({x}, ±{y}): {volumes:?} differ by more than the mirror allows"
+        );
+    }
 }
 
 /// #18274: the r 2 ball cut flat at z 1.2 (a cap edge of radius 1.6), less a notch of radius
@@ -5916,6 +6201,83 @@ fn a_fitted_loft_insert_with_a_knife_on_the_floor_gets_through_imprint_and_relat
     }
 }
 
+/// Cutting a pocket whose top face is coplanar with the target and whose boundary has two
+/// parallel edges separated by `d in (1e-5, 2e-5]` must not split the pocket's own edge at
+/// unrelated vertices across the gap during coincident face-pair classification, regardless of
+/// whether either operand was round-tripped through `to_record`/`from_record` (which puts the
+/// coplanar cap face first in canonical order).
+#[test]
+fn coplanar_pocket_with_narrow_gap_cuts_cleanly_across_record_roundtrip() {
+    all_fixes();
+    let d = 1.3169768e-5;
+    let b1 = make_box([-16.5, -47.5, -102.25], [33.0, 95.0, 102.25]).unwrap();
+    // Build a C-shaped pocket at 10x scale so the narrow wall (10*d > 2e-5) is cleanly
+    // preserved by the setup cut, then scale by 0.1 so the two parallel edges on z = 0 are
+    // separated by d = 1.3169768e-5 (in (1e-5, 2e-5]).
+    let s = 10.0;
+    let b2_outer = make_box(
+        [-14.625 * s, -45.375 * s, -100.5 * s],
+        [29.25 * s, 90.75 * s, 100.5 * s],
+    )
+    .unwrap();
+    let notch = make_box(
+        [-20.0 * s, 37.875 * s, -101.0 * s],
+        [(34.625 - d) * s, 2.0 * s, 102.0 * s],
+    )
+    .unwrap();
+    let b2 = boolean(b2_outer, notch, BooleanOp::Subtract)
+        .unwrap()
+        .expect("non-empty pocket");
+    let inv = 1.0 / s;
+    b2.transform(&[
+        [inv, 0.0, 0.0, 0.0],
+        [0.0, inv, 0.0, 0.0],
+        [0.0, 0.0, inv, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    assert_eq!(
+        b2.counts().unwrap(),
+        [10, 24, 16],
+        "pocket must keep its narrow wall"
+    );
+    // Closed-form volume: b1 (33 * 95 * 102.25) - (b2_outer (29.25 * 90.75 * 100.5) - notch
+    // ((29.25 - d) * 2 * 100.5)) = 59662.03125 - 201 * d. The narrow wall's volume is
+    // 201 * d ~= 2.65e-3, so a 1e-4 bound catches wall loss.
+    let expected_vol = 59662.03125 - 201.0 * d;
+    let (rec1, _) = b1.to_record().unwrap();
+    let (rec2, _) = b2.to_record().unwrap();
+    let (b1_rt, _) = Body::from_record(&rec1, true).unwrap();
+    let (b2_rt, _) = Body::from_record(&rec2, true).unwrap();
+    for (name, a, b) in [
+        ("native_native", b1.copy().unwrap(), b2.copy().unwrap()),
+        ("rt_native", b1_rt.copy().unwrap(), b2.copy().unwrap()),
+        ("native_rt", b1.copy().unwrap(), b2_rt.copy().unwrap()),
+        ("rt_rt", b1_rt, b2_rt),
+    ] {
+        let r = boolean(a, b, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            .expect("non-empty cut");
+        let rep = r.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{name}: {}", rep.text);
+        assert!(r.is_manifold_solid().unwrap(), "{name}: not manifold solid");
+        let vol = volume(&r);
+        assert!(
+            (vol - expected_vol).abs() < 1e-4,
+            "{name}: got {vol}, want {expected_vol} (b2_counts={:?}, r_counts={:?})",
+            b2.counts(),
+            r.counts()
+        );
+        // 6 outer faces + 1 pocket floor + 8 C-shaped pocket walls = 15 faces, 36 edges, 24 verts.
+        assert_eq!(
+            r.counts().unwrap(),
+            [15, 36, 24],
+            "{name}: unexpected counts (b2_counts={:?})",
+            b2.counts()
+        );
+    }
+}
+
 #[test]
 fn make_other_faces_handles_many_disjoint_touching_and_nested_solids() {
     all_fixes();
@@ -6168,4 +6530,209 @@ fn faceted_sphere_plane_split_produces_both_halves() {
         "sum {} != full {full_vol}",
         pos_vol + neg_vol
     );
+}
+
+/// Two 9 mm-diameter circular tubes meeting end-to-end across a shared planar cut at z = 0:
+/// both coaxial (0 deg tilt) and with the first tube tilted 1 deg so its cut cap is a nearly
+/// circular ellipse grazing the second tube's circular start cap. Joining them via `boolean`,
+/// `union_copies`, and `union_all` produces a single valid solid whose volume is the sum.
+#[test]
+fn coincident_tubes_on_shared_cut_plane_join_cleanly() {
+    all_fixes();
+    let radius = 4.5;
+    for (tilt_deg, s, c) in [
+        (0.0_f64, 0.0_f64, 1.0_f64),
+        (
+            1.0_f64,
+            0.017_452_406_437_283_51_f64,
+            0.999_847_695_156_391_3_f64,
+        ),
+    ] {
+        let make_pair = || {
+            let tube_a = if tilt_deg == 0.0 {
+                solidcore_ops::make_cylinder([0.0, 0.0, -20.0], radius, 20.0).unwrap()
+            } else {
+                let raw = solidcore_ops::make_cylinder([0.0, 0.0, -25.0], radius, 30.0).unwrap();
+                raw.transform(&[
+                    [c, 0.0, -s, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [s, 0.0, c, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+                .unwrap();
+                let cut_halfspace = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+                boolean(raw, cut_halfspace, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap()
+            };
+            let tube_b = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], radius, 20.0).unwrap();
+            (tube_a, tube_b)
+        };
+
+        let (a0, b0) = make_pair();
+        let expected_vol = volume(&a0) + volume(&b0);
+
+        let via_copies = union_copies(&a0, &b0)
+            .unwrap_or_else(|e| panic!("tilt {tilt_deg} deg union_copies: {e:?}"))
+            .unwrap();
+        assert_eq!(via_copies.solid_count().unwrap(), 1, "tilt {tilt_deg} deg");
+        assert!(
+            via_copies.check(CheckLevel::All).unwrap().is_valid(),
+            "tilt {tilt_deg} deg union_copies check"
+        );
+        assert!(
+            (volume(&via_copies) - expected_vol).abs() <= 1e-5 * expected_vol,
+            "tilt {tilt_deg} deg union_copies: {} vs {expected_vol}",
+            volume(&via_copies)
+        );
+
+        let (a1, b1) = make_pair();
+        let via_boolean = boolean(a1, b1, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("tilt {tilt_deg} deg boolean: {e:?}"))
+            .unwrap();
+        assert_eq!(via_boolean.solid_count().unwrap(), 1, "tilt {tilt_deg} deg");
+        assert!(
+            via_boolean.check(CheckLevel::All).unwrap().is_valid(),
+            "tilt {tilt_deg} deg boolean check"
+        );
+        assert!(
+            (volume(&via_boolean) - expected_vol).abs() <= 1e-5 * expected_vol,
+            "tilt {tilt_deg} deg boolean: {} vs {expected_vol}",
+            volume(&via_boolean)
+        );
+
+        let (a2, b2) = make_pair();
+        let via_all = union_all(vec![a2, b2])
+            .unwrap_or_else(|e| panic!("tilt {tilt_deg} deg union_all: {e:?}"));
+        assert_eq!(via_all.solid_count().unwrap(), 1, "tilt {tilt_deg} deg");
+        assert!(
+            via_all.check(CheckLevel::All).unwrap().is_valid(),
+            "tilt {tilt_deg} deg union_all check"
+        );
+        assert!(
+            (volume(&via_all) - expected_vol).abs() <= 1e-5 * expected_vol,
+            "tilt {tilt_deg} deg union_all: {} vs {expected_vol}",
+            volume(&via_all)
+        );
+    }
+}
+
+/// Issue #21113: a symmetric hollow cylindrical enclosure with two curved-wall-flush tabs
+/// already joined on the +X inner wall joins the YZ-mirrored copies of both tabs onto the
+/// opposite (-X) curved inner wall cleanly via `boolean`, `union_copies`, and `union_all`.
+#[test]
+fn mirrored_tabs_join_opposite_curved_wall_of_hollow_cylinder() {
+    all_fixes();
+    let mirror_yz = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let make_tab = |y0: f64| {
+        let outer = solidcore_ops::make_cylinder([0.0, 0.0, 4.0], 25.0, 12.0).unwrap();
+        let inner = solidcore_ops::make_cylinder([0.0, 0.0, 3.0], 20.0, 14.0).unwrap();
+        let ring = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
+        let clip = make_box([15.0, y0, 4.0], [12.0, 8.0, 12.0]).unwrap();
+        boolean(ring, clip, BooleanOp::Intersect).unwrap().unwrap()
+    };
+    let make_inputs = || {
+        let outer = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], 30.0, 20.0).unwrap();
+        let inner = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 25.0, 22.0).unwrap();
+        let housing = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
+        let seed_upper = make_tab(4.0);
+        let seed_lower = make_tab(-12.0);
+        let with_seeds = union_all(vec![housing, seed_upper, seed_lower]).unwrap();
+        let mirror_upper = make_tab(4.0);
+        mirror_upper.transform(&mirror_yz).unwrap();
+        let mirror_lower = make_tab(-12.0);
+        mirror_lower.transform(&mirror_yz).unwrap();
+        (with_seeds, mirror_upper, mirror_lower)
+    };
+
+    let (base0, m1_0, m2_0) = make_inputs();
+    let expected_vol = volume(&base0) + volume(&m1_0) + volume(&m2_0);
+
+    // 1. Sequential `union_copies`
+    let step1 = union_copies(&base0, &m1_0).unwrap().unwrap();
+    let via_copies = union_copies(&step1, &m2_0).unwrap().unwrap();
+    assert_eq!(via_copies.solid_count().unwrap(), 1);
+    assert!(via_copies.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        (volume(&via_copies) - expected_vol).abs() <= 1e-5 * expected_vol,
+        "union_copies: {} vs {expected_vol}",
+        volume(&via_copies)
+    );
+
+    // 2. Sequential `boolean`
+    let (base1, m1_1, m2_1) = make_inputs();
+    let step1 = boolean(base1, m1_1, BooleanOp::Union).unwrap().unwrap();
+    let via_boolean = boolean(step1, m2_1, BooleanOp::Union).unwrap().unwrap();
+    assert_eq!(via_boolean.solid_count().unwrap(), 1);
+    assert!(via_boolean.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        (volume(&via_boolean) - expected_vol).abs() <= 1e-5 * expected_vol,
+        "boolean: {} vs {expected_vol}",
+        volume(&via_boolean)
+    );
+
+    // 3. Batched `union_all`
+    let (base2, m1_2, m2_2) = make_inputs();
+    let via_all = union_all(vec![base2, m1_2, m2_2]).unwrap();
+    assert_eq!(via_all.solid_count().unwrap(), 1);
+    assert!(via_all.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        (volume(&via_all) - expected_vol).abs() <= 1e-5 * expected_vol,
+        "union_all: {} vs {expected_vol}",
+        volume(&via_all)
+    );
+}
+
+/// solidcraft#19692 (stress corpus S7991): a ball r 1080 less a cylinder r 235, 960 high from
+/// z = -360, whose axis stands at x = 844.9999 or 844.9998, so its far side is 1e-4 or 2e-4
+/// inside the sphere where the sphere's seam meridian (+X) runs. The surfaces cross there at
+/// about 4.3e-4 or 6.1e-4 rad, on the seam at z = +-sqrt(1080^2 - (c + 235)^2). Every
+/// boundary of a surface crossed at under 6.1e-4 rad (upstream's "2 deg" read as degrees)
+/// passed as tangent to the curve, so that crossing on the seam was taken for a touching
+/// point, and the curve's two pieces either side of the seam stopped short of it, 2e-4 apart:
+/// the difference was refused ("no radial edge use is left after culling"). Turned away from
+/// the seam, or 3e-4 inside, it built.
+///
+/// V = (4/3) pi 1080^3 less the integral over z in [-360, 600] of the lens of the sphere's
+/// section, a disc r sqrt(1080^2 - z^2), and the cylinder's disc r 235 at distance c (the
+/// circles' two segment areas, exact per section, integrated by adaptive quadrature at 30
+/// digits, split at the seam crossings): 154977876.0433787458 for c = 844.9999 and
+/// 154977899.2258393060 for c = 844.9998.
+#[test]
+#[allow(clippy::disallowed_methods)] // the seam's turn places the test body, not ops geometry
+fn a_cylinder_just_inside_a_ball_at_its_seam_is_cut_from_it() {
+    all_fixes();
+    let ball = 4.0 / 3.0 * PI * det::powi(1080.0_f64, 3);
+    for (c, cut) in [
+        (844.9999, 154_977_876.043_378_75),
+        (844.9998, 154_977_899.225_839_3),
+    ] {
+        let sphere = make_sphere([0.0; 3], 1080.0).unwrap();
+        let hole = solidcore_ops::make_cylinder([0.0; 3], 235.0, 960.0).unwrap();
+        // the cylinder's seam turned 0.6131 rad about its axis, as SolidCraft's are
+        let (s, k) = det::sin_cos(0.6131_f64);
+        hole.transform(&[
+            [k, s, 0.0, 0.0],
+            [-s, k, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [c, 0.0, -360.0, 1.0],
+        ])
+        .unwrap();
+        let d = boolean(sphere, hole, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{c}: {e}"))
+            .unwrap();
+        let want = ball - cut;
+        assert!(
+            (volume(&d) - want).abs() <= 1e-9 * want,
+            "{c}: {} {want}",
+            volume(&d)
+        );
+        assert!(d.is_manifold_solid().unwrap(), "{c}");
+        assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{c}");
+    }
 }

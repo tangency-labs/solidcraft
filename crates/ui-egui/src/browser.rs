@@ -554,9 +554,12 @@ fn find_group(app: &SolveApp, id: u64) -> Option<&solidcraft_engine::doc::Browse
 /// World bodies of a component picked in the tree. The root is the whole design; a nested
 /// component is its own placement, including bodies inside it.
 pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
-    let present: Vec<String> = crate::open_meshing::session_world(&app.session).bodies.iter().map(|b| b.name.clone()).collect();
-    let mut names = if id == 0 {
-        present.clone()
+    let world = crate::open_meshing::session_world(&app.session);
+    // Sets, not lists: the root of a design of thousands of bodies otherwise compared every name
+    // with every other, twice, each time a row asked.
+    let present: std::collections::HashSet<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
+    let names: Vec<String> = if id == 0 {
+        world.bodies.iter().map(|b| b.name.clone()).collect()
     } else {
         let mut names = Vec::new();
         let path = app.session.doc.first_path(id);
@@ -568,14 +571,8 @@ pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
         names.extend(crate::context_menu::component_bodies(app, id));
         names
     };
-    names.retain(|n| present.contains(n) && !app.session.body_removed_later(n));
-    let mut kept = Vec::new();
-    for name in names {
-        if !kept.contains(&name) {
-            kept.push(name);
-        }
-    }
-    kept
+    let mut seen = std::collections::HashSet::new();
+    names.into_iter().filter(|n| present.contains(n.as_str()) && !app.session.body_removed_later(n) && seen.insert(n.clone())).collect()
 }
 
 /// A component row's visibility control acts on the whole Browser multi-selection if the
@@ -583,15 +580,8 @@ pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
 pub(crate) fn selected_component_bodies(app: &SolveApp, clicked: u64) -> Vec<String> {
     let selected = &app.tree.picked_components;
     let ids = if clicked != 0 && selected.contains(&clicked) && selected.len() > 1 { selected.clone() } else { vec![clicked] };
-    let mut bodies = Vec::new();
-    for id in ids {
-        for name in bodies_of_component(app, id) {
-            if !bodies.contains(&name) {
-                bodies.push(name);
-            }
-        }
-    }
-    bodies
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter().flat_map(|id| bodies_of_component(app, id)).filter(|name| seen.insert(name.clone())).collect()
 }
 
 /// A placement row's visibility control also acts on the selected occurrences when the
@@ -2170,7 +2160,7 @@ fn component_rows_inner(
         acts.menu = Some((p, Target::Component { id }));
     }
     if let Some((d, _, source)) = r.dropped_as::<ItemDrag>() {
-        acts.drop_from(source, DropAction::Component { to: id, folder: d.folder, keys: d.keys.clone() });
+        acts.drop_from(source, DropAction::Component { to: id, folder: d.folder, keys: d.keys.clone(), path: None });
     } else if let Some((d, _, source)) = r.dropped_as::<PlacementDrag>() {
         let occurrence = d.path.last().copied().unwrap_or(0);
         acts.drop_from(source, DropAction::Reparent { occurrence, path: d.path.clone(), parent: id, parent_path: None });
@@ -2394,7 +2384,7 @@ fn occurrence_rows_inner(
         acts.menu = Some((p, Target::Occurrence { path: path.to_vec() }));
     }
     if let Some((d, _, source)) = r.dropped_as::<ItemDrag>() {
-        acts.drop_from(source, DropAction::Component { to: placement.component, folder: d.folder, keys: d.keys.clone() });
+        acts.drop_from(source, DropAction::Component { to: placement.component, folder: d.folder, keys: d.keys.clone(), path: Some(path.to_vec()) });
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
         let dragged = d.path.last().copied().unwrap_or(0);
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
@@ -2924,7 +2914,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         if r.slow_rename {
             start_inline_rename(app, crate::context_menu::RenameWhat::Canvas(id), r.name_at());
         } else if r.double && locked {
-            app.set_status(solidcraft_ui_text::tr("browser.canvas_locked"), true);
+            app.set_status(tr!("browser.canvas_locked"), true);
         } else if r.double {
             app.tree.canvas_panel = Some(CanvasPanel::new(app, id, false));
         }
@@ -2949,9 +2939,9 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let visible = canvas.is_some_and(|c| c.visible);
     // A locked canvas (#12310) is not moved, calibrated or deleted until it is unlocked.
     let locked = canvas.is_some_and(|c| c.locked);
-    let why = locked.then(|| solidcraft_ui_text::tr("browser.canvas_locked").to_string());
+    let why = locked.then(|| tr!("browser.canvas_locked").to_string());
     // An anchored canvas is placed by its sketch's points: change the sketch instead.
-    let follows = canvas.is_some_and(|c| c.anchor.is_some()).then(|| solidcraft_ui_text::tr("browser.canvas_anchored").to_string());
+    let follows = canvas.is_some_and(|c| c.anchor.is_some()).then(|| tr!("browser.canvas_anchored").to_string());
     let placed = why.clone().or(follows);
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
@@ -3170,11 +3160,7 @@ impl Entry {
             row_key: format!("b:{world}"),
             patterns: None,
             // A part the modelling kernel refuses says so (Repair Part is in its menu).
-            label: if b.body.smlib_refused().is_some() {
-                solidcraft_ui_text::format("browser.needs_repair", &[("name", &b.name)])
-            } else {
-                b.name.clone()
-            },
+            label: if b.body.smlib_refused().is_some() { tr!("browser.needs_repair", name = &b.name) } else { b.name.clone() },
             icon,
             tip: Some(tip),
             visible: app.body_visible(&world),
@@ -3203,9 +3189,9 @@ impl Entry {
             patterns: (crate::sketch_pattern_tree::has_patterns(app, f.id) || crate::sketch_link_tree::has_links(app, f.id))
                 .then(|| format!("s:{}/patterns", f.id)),
             label: if lost {
-                solidcraft_ui_text::format("browser.sketch_attachment_lost", &[("name", &crate::i18n::tr_name(&f.name))])
+                tr!("browser.sketch_attachment_lost", name = &crate::i18n::tr_name(&f.name))
             } else if active {
-                solidcraft_ui_text::format("browser.sketch_editing", &[("name", &crate::i18n::tr_name(&f.name))])
+                tr!("browser.sketch_editing", name = &crate::i18n::tr_name(&f.name))
             } else {
                 f.name.clone()
             },
@@ -3534,7 +3520,7 @@ fn folder_rows_at(
                         order: order_before(&data.top_order, &d.entries(), None),
                     }
                 } else {
-                    DropAction::Component { to: comp, folder: d.folder, keys: d.keys.clone() }
+                    DropAction::Component { to: comp, folder: d.folder, keys: d.keys.clone(), path: path.map(<[u64]>::to_vec) }
                 },
             );
         }
@@ -3594,8 +3580,7 @@ fn folder_level(
         } else {
             &group.label
         };
-        let count =
-            if render && !gopen { solidcraft_ui_text::format("render.tree_more", &[("count", &group.count.to_string())]) } else { String::new() };
+        let count = if render && !gopen { tr!("render.tree_more", count = &group.count.to_string()) } else { String::new() };
         // The top of the row puts the drop before the group; the rest puts it inside.
         let level_of = app.session.doc.group_level(id);
         let fits = |d: &ItemDrag, parent_level: usize| {
@@ -4053,11 +4038,13 @@ enum DropAction {
         groups: Vec<u64>,
         order: Vec<BrowserEntry>,
     },
-    /// Into another component (bodies and sketches).
+    /// Into another component (bodies and sketches), dropped on the row of the placement `path`:
+    /// that placement places the bodies, which a component placed more than once needs.
     Component {
         to: u64,
         folder: &'static str,
         keys: Vec<String>,
+        path: Option<Vec<u64>>,
     },
     /// A placement moved into another component (or the design, `parent` 0).
     Reparent {
@@ -4096,9 +4083,15 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
             let order: Vec<Value> = order.iter().map(entry_json).collect();
             let _ = app.run("browser.order", json!({ "component": comp, "folder": folder, "order": order }));
         }
-        DropAction::Component { to, folder, keys } => {
+        DropAction::Component { to, folder, keys, path } => {
             let _ = match folder {
-                "bodies" => app.run("component.move_bodies", json!({ "bodies": keys, "component": to })),
+                "bodies" => {
+                    let mut params = json!({ "bodies": keys, "component": to });
+                    if let Some(path) = path {
+                        params["component_path"] = json!(path);
+                    }
+                    app.run("component.move_bodies", params)
+                }
                 "sketches" => {
                     // Ids, as numbers: a string is a sketch's name first, and a sketch may be named like another one's id.
                     let ids: Vec<u64> = keys.iter().filter_map(|k| k.parse().ok()).collect();
@@ -4208,7 +4201,8 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
             painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(0.85));
             painter.galley(r.min + vec2(3.0, 1.0), galley, col);
             if rect.contains(tc) {
-                drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), text: r });
+                let driven = c.driven.then(|| c.driven_param.clone()).flatten();
+                drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r });
             }
         }
     }

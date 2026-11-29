@@ -120,6 +120,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             Patch {
                 continuity: Continuity,
             },
+            RefinedWeld,
             Unstitch,
             ReverseNormal,
             /// `mode`: an index into [`RULED_MODES`].
@@ -159,6 +160,7 @@ impl Surf {
             Surf::Blend { .. } => "BLEND SURFACE",
             Surf::Boundary { .. } => "BOUNDARY SURFACE",
             Surf::Patch { .. } => "PATCH",
+            Surf::RefinedWeld => "cmd.form.refined_weld",
             Surf::Unstitch => "UNSTITCH",
             Surf::ReverseNormal => "REVERSE NORMAL",
             Surf::Ruled { .. } => "RULED SURFACE",
@@ -216,7 +218,7 @@ pub(crate) fn continuity_row_explained(
 
 /// The hover text of a continuity choice: each order's own line, which names its code.
 pub(crate) fn continuity_tip(allowed: &[Continuity]) -> String {
-    allowed.iter().map(|g| solidcraft_ui_text::tr(g.tip_id())).collect::<Vec<_>>().join("\n")
+    allowed.iter().map(|g| solidcraft_ui_text::tr_by_id(g.tip_id())).collect::<Vec<_>>().join("\n")
 }
 
 /// What each dialog's continuity rows offer: the orders its construction builds, from the
@@ -229,7 +231,7 @@ fn patch_orders() -> Vec<Continuity> {
 /// faces meet each other with different curvatures (tangent only: no surface smooth at the corner
 /// has both curvatures there).
 fn patch_continuity_tip() -> String {
-    format!("{}\n{}", continuity_tip(&patch_orders()), solidcraft_ui_text::tr("ui.patch_continuity_corner_tip"))
+    format!("{}\n{}", continuity_tip(&patch_orders()), tr!("ui.patch_continuity_corner_tip"))
 }
 
 fn blend_orders() -> Vec<Continuity> {
@@ -306,6 +308,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
                 SelInput::new("Pass through", VERTICES | FACES | SNAP_POINTS, true),
             ]
         }
+        Surf::RefinedWeld => vec![SelInput::new("forms.weld.sources", BODIES, true).tip("forms.weld.pick_help")],
         Surf::Unstitch => vec![SelInput::new("Body, or faces to take out", BODIES | FACES, true)],
         Surf::ReverseNormal => vec![SelInput::new("Surface, or faces to turn over", BODIES | FACES, true)],
         Surf::Ruled { .. } => {
@@ -350,6 +353,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false },
         "surface.patch" => Surf::Patch { continuity: Continuity::G0 },
+        "form.refined_weld" => Surf::RefinedWeld,
         "surface.unstitch" => Surf::Unstitch,
         "surface.reverse_normal" => Surf::ReverseNormal,
         "surface.ruled" => {
@@ -398,7 +402,7 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active:
             );
         }
         Surf::Stitch { tolerance } => {
-            enter |= hint_row(ui, "Tolerance", tolerance, solidcraft_ui_text::tr("ui.stitch_tolerance_hint"));
+            enter |= hint_row(ui, "Tolerance", tolerance, tr!("ui.stitch_tolerance_hint"));
         }
         Surf::Thicken { thickness, symmetric, operation } => {
             enter |= expr_row(ui, "Thickness", thickness);
@@ -525,7 +529,7 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active:
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(ui, opts, "ss"),
         Surf::Loft { rail_fit } => crate::dialogs_sweep::rail_fit_row(ui, "sl", rail_fit),
-        Surf::SplitFace | Surf::Unstitch | Surf::ReverseNormal => {}
+        Surf::SplitFace | Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
     }
     enter
 }
@@ -1020,6 +1024,31 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             put(&mut p, &[("tolerance", tolerance)]);
             ("surface.stitch", p)
         }
+        Surf::RefinedWeld => {
+            let names = items(inputs, 0).body_names();
+            let [a, b] = names.as_slice() else { return Err(tr!(app, "forms.weld.select_two").to_owned()) };
+            // World picks identify the source features. The authored seam lives
+            // in their shared component definition and applies to each instance.
+            let model = app.session.world_state().map_err(|error| error.to_string())?;
+            let source = |name: &str| {
+                model
+                    .body(name)
+                    .filter(|body| body.component == app.session.active_component && body.body.is_surface())
+                    .filter(|body| {
+                        app.session.doc.feature(body.feature).is_some_and(|feature| {
+                            matches!(&feature.kind, FeatureKind::Form { definition, operation: solidcraft_engine::doc::Operation::NewBody, .. }
+                                if definition.hierarchy.is_some())
+                        })
+                    })
+                    .map(|body| body.feature)
+                    .ok_or_else(|| tr!(app, "forms.weld.select_two").to_owned())
+            };
+            let features = [source(a)?, source(b)?];
+            if features[0] == features[1] {
+                return Err(tr!(app, "forms.weld.select_two").to_owned());
+            }
+            ("form.refined_weld", json!({"features":features}))
+        }
         Surf::Thicken { .. } => {
             need(0, "the surfaces to thicken")?;
             let mut p = json!({});
@@ -1049,12 +1078,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             ("surface.extend", p)
         }
         Surf::Trim { extend, stitch, direction, face_normal } => {
-            let need_trim = |i: usize, message| {
+            let need_trim = |i: usize, message: solidcraft_ui_text::Msg| {
                 if items(inputs, i).is_empty() { Err(app.tr(message).to_string()) } else { Ok(()) }
             };
-            need_trim(0, "ui.trim_select_surface")?;
-            need_trim(2, "ui.trim_select_keep")?;
-            let body = items(inputs, 0).body_names().into_iter().next().ok_or_else(|| app.tr("ui.trim_select_surface").to_string())?;
+            need_trim(0, msg!("ui.trim_select_surface"))?;
+            need_trim(2, msg!("ui.trim_select_keep"))?;
+            let body = items(inputs, 0).body_names().into_iter().next().ok_or_else(|| tr!(app, "ui.trim_select_surface").to_string())?;
             // One point keeps its side, several the regions they pick.
             let points = |i: usize| -> Option<Value> {
                 let pts: Vec<Value> =
@@ -1065,12 +1094,14 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     _ => Some(json!(pts)),
                 }
             };
-            let mut p =
-                Map::from_iter([("body".into(), json!(body)), ("keep".into(), points(2).ok_or_else(|| app.tr("ui.trim_select_keep").to_string())?)]);
+            let mut p = Map::from_iter([
+                ("body".into(), json!(body)),
+                ("keep".into(), points(2).ok_or_else(|| tr!(app, "ui.trim_select_keep").to_string())?),
+            ]);
             if let Some(other) = items(inputs, 3).body_names().into_iter().next() {
-                need_trim(4, "ui.trim_select_other_keep")?;
+                need_trim(4, msg!("ui.trim_select_other_keep"))?;
                 p.insert("with".into(), json!(other));
-                p.insert("keep_with".into(), points(4).ok_or_else(|| app.tr("ui.trim_select_other_keep").to_string())?);
+                p.insert("keep_with".into(), points(4).ok_or_else(|| tr!(app, "ui.trim_select_other_keep").to_string())?);
                 if *extend {
                     p.insert("extend".into(), json!(true));
                 }
@@ -1078,7 +1109,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     p.insert("stitch".into(), json!(true));
                 }
             } else {
-                need_trim(1, "ui.trim_select_tool")?;
+                need_trim(1, msg!("ui.trim_select_tool"))?;
                 let picks = items(inputs, 1);
                 let curves: Vec<String> =
                     picks.iter().filter_map(|x| if let Sel::SketchCurve { id, .. } = x { Some(id.clone()) } else { None }).collect();
@@ -1091,13 +1122,13 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                             let (key, t) = tool(app, Some(one))?;
                             p.insert(key.into(), t);
                         }
-                        _ => return Err(app.tr("ui.trim_one_tool").to_string()),
+                        _ => return Err(tr!(app, "ui.trim_one_tool").to_string()),
                     }
                 } else {
                     if curves.len() != picks.len() {
-                        return Err(app.tr("ui.trim_one_tool").to_string());
+                        return Err(tr!(app, "ui.trim_one_tool").to_string());
                     }
-                    let sketch = crate::dialogs::picks_sketch(app, picks, None).ok_or_else(|| app.tr("ui.trim_curve_sketch").to_string())?;
+                    let sketch = crate::dialogs::picks_sketch(app, picks, None).ok_or_else(|| tr!(app, "ui.trim_curve_sketch").to_string())?;
                     let mut c = Map::from_iter([("sketch".into(), json!(sketch)), ("curves".into(), json!(curves))]);
                     // What the dialog does not show is kept as the feature was made (Edit Feature).
                     if *face_normal {
@@ -1471,7 +1502,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             };
             (if matches!(kind, FeatureKind::Unstitch { .. }) { Surf::Unstitch } else { Surf::ReverseNormal }, vec![sels])
         }
-        FeatureKind::Stitch { bodies, body_features, .. } => {
+        FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
             (Surf::simple_restore(kind)?, vec![crate::dialogs::body_and_feature_sels(bodies, body_features)])
         }
         FeatureKind::Thicken { bodies, body_features, targets, target_features, .. } => {
@@ -1631,6 +1662,48 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refined_weld_dialog_uses_two_saved_refined_forms_in_pick_order() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let created = app.session.execute("component.create", &json!({"name":"Form skins"})).unwrap();
+        let component = created["component"].as_u64().unwrap();
+        let first = created["occurrence"].as_u64().unwrap();
+        let mut sources = Vec::new();
+        for name in ["First skin", "Second skin"] {
+            app.session.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+            app.session.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+            let committed = app.session.execute("form.prototype.commit", &json!({"name":name,"tolerance":0.05})).unwrap();
+            let feature = committed["feature"].as_u64().unwrap();
+            let body = committed["created_bodies"][0].as_str().unwrap().to_owned();
+            sources.push((feature, Sel::Body { name: body }));
+        }
+        app.session.execute("component.activate", &json!({"component":0})).unwrap();
+        app.session.execute("occurrence.copy", &json!({"occurrence":first,"translate":[0,0,30]})).unwrap();
+        app.session.execute("component.activate", &json!({"component":component})).unwrap();
+        assert!(app.session.active_occurrence_path.is_none());
+        let dialog = crate::dialogs::Dialog::for_command(&app, "form.refined_weld").unwrap();
+        assert_eq!(dialog.command(), Some("form.refined_weld"));
+        let (kind, mut picks) = start(&app, "form.refined_weld").unwrap();
+        let Kind::Surface(k) = kind else { panic!("expected a Surface dialog") };
+        assert_eq!(k, Surf::RefinedWeld);
+        picks[0].items.push(sources[1].1.clone());
+        assert!(commands(&app, &k, &picks, &Map::new()).is_err());
+        let world = app.session.world_state().unwrap();
+        let placed = |feature| {
+            let name = world.bodies.iter().find(|body| body.feature == feature && body.definition_name() != body.name).unwrap().name.clone();
+            Sel::Body { name }
+        };
+        picks[0].items.push(placed(sources[1].0));
+        assert!(commands(&app, &k, &picks, &Map::new()).is_err(), "two instances of the same feature do not create two sources");
+        picks[0].items[1] = placed(sources[0].0);
+        let before = app.session.doc.to_json();
+        assert_eq!(
+            commands(&app, &k, &picks, &Map::new()).unwrap(),
+            vec![("form.refined_weld".to_owned(), json!({"features":[sources[1].0,sources[0].0]}))]
+        );
+        assert_eq!(app.session.doc.to_json(), before);
+    }
 
     /// Whether `text` names a continuity by its code (G0 … G4).
     fn coded(text: &str) -> bool {
