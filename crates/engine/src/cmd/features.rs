@@ -670,7 +670,9 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     let parts = string_list_or_default(p, "participants");
     let implicit_all = grouped.is_some() && !st.bodies.iter().any(|body| !body.envelope && s.doc.model_body_component(body) == s.active_component);
     let mut bodies: Vec<_> = if !parts.is_empty() {
-        st.bodies.iter().filter(|b| parts.contains(&b.name)).collect()
+        // The Extrude window names every shown body: thousands on a large design.
+        let parts: std::collections::HashSet<&str> = parts.iter().map(String::as_str).collect();
+        st.bodies.iter().filter(|b| parts.contains(b.name.as_str())).collect()
     } else if implicit_all {
         // As the evaluator's `*`: every body but the envelopes, which only stand in for checks.
         st.bodies.iter().filter(|b| !b.envelope).collect()
@@ -694,9 +696,18 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     // A profile's points are in the active component's frame; a body placed differently (in a
     // moved or turned component) is probed where it is shown. Face picks are in `st`'s frame.
     let frames: Vec<Option<solidcraft_doc::Mat>> = bodies.iter().map(|b| if grouped.is_some() { None } else { into_body_frame(s, b) }).collect();
+    // A point is inside a body only within its exact box: the others are not asked. On a design
+    // of thousands of bodies every update of an extrude's distance classified the probes against
+    // each of them, about a second an update.
+    let boxes: Vec<Option<solidcraft_geom::Aabb3>> = bodies.iter().map(|b| inside_box(&b.body)).collect();
     let inside = |q: Vec3| {
-        bodies.iter().zip(&frames).any(|(b, m)| {
+        bodies.iter().zip(&frames).zip(&boxes).any(|((b, m), bx)| {
             let pt = m.as_ref().map_or(q, |m| solidcraft_doc::apply_point(m, q));
+            if bx.as_ref().is_some_and(|bx| !bx.contains(pt)) {
+                return false;
+            }
+            #[cfg(test)]
+            AUTO_OPERATION_POINT_TESTS.with(|n| n.set(n.get() + 1));
             matches!(b.body.classify_point(pt), Ok(solidcraft_kernel::PointClass::Inside))
         })
     };
@@ -719,6 +730,31 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         // Default additions to Join and let the boolean merge the actual geometry.
         Some("join")
     }
+}
+
+/// The box outside which [`solidcraft_kernel::Body::classify_point`] never finds `body`'s
+/// material: its exact box grown by twice its record's tolerance, as [`solidcraft_kernel::apart`]
+/// takes it. `None` (classify every point) for a mesh body, whose box is its triangles' and
+/// whose parity test can count a point outside an open mesh as inside, for a body another
+/// kernel holds, and when the box cannot be measured.
+fn inside_box(body: &solidcraft_kernel::Body) -> Option<solidcraft_geom::Aabb3> {
+    if body.is_mesh() || body.held_body().is_some() {
+        return None;
+    }
+    let bx = body.exact_bounds().ok()?.inflated(2.0 * body.record().tolerance);
+    // A box with a coordinate that is not a number would hold no point: classify every one instead.
+    [bx.min.x, bx.min.y, bx.min.z, bx.max.x, bx.max.y, bx.max.z].iter().all(|c| !c.is_nan()).then_some(bx)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AUTO_OPERATION_POINT_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many points [`auto_operation`] classified against a body on this thread (tests).
+#[cfg(test)]
+pub(crate) fn auto_operation_point_tests() -> usize {
+    AUTO_OPERATION_POINT_TESTS.with(std::cell::Cell::get)
 }
 
 /// How far a Through All extrude with no distance reaches from `base`, signed by its
