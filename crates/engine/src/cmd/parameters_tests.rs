@@ -452,6 +452,13 @@ fn completion_matches_parameters_anywhere_in_their_name() {
     // Functions keep matching from the start: `in` is not `sin(`.
     let c = run(&mut s, "parameters.complete", json!({"prefix": "in"}));
     assert!(!c["suggestions"].as_array().unwrap().iter().any(|x| x["text"] == "sin("), "{c}");
+
+    // The expression boxes ask for several prefixes at once, with the parameters listed once
+    // for them all: each answer is the command's for that prefix.
+    let prefixes: Vec<String> = ["", "2 * side", "THICK", "id", "in", "m", "xyz"].iter().map(|p| p.to_string()).collect();
+    let each = crate::parameter_completions(&s, &prefixes);
+    let asked: Vec<Value> = prefixes.iter().map(|p| run(&mut s, "parameters.complete", json!({"prefix": p}))).collect();
+    assert_eq!(each, asked);
 }
 
 #[test]
