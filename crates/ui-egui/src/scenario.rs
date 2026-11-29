@@ -451,15 +451,12 @@ impl Harness {
                 return Ok(point);
             }
             // The sketch palette's options scroll the same way (under its pinned footer, or above
-            // the area). A widget counts as scrolled-out option content when it lies in the options'
-            // columns, inside the palette's card when that is known, and within the scrolled-out
-            // content's height above or below the visible area.
+            // the area). A widget in the options' columns within the scrolled-out content's height
+            // above or below the visible area is taken for an option; accessibility bounds are not
+            // clipped, so such an option may lie outside the palette's card. A widget of another
+            // card in that band only scrolls the options to their end before it is clicked.
             let palette = || {
-                let card = rect_of("sketch_palette:outer");
                 rect_of("sketch_palette:options").filter(|body| {
-                    if card.is_some_and(|card| !card.contains(at)) {
-                        return false;
-                    }
                     let scroll = count_of("sketch_palette:options:scroll_y").unwrap_or(0.0);
                     let below = count_of("sketch_palette:options:content_height").unwrap_or(0.0) - scroll - f64::from(body.height());
                     let (y, top, bottom) = (f64::from(at.y), f64::from(body.top()), f64::from(body.bottom()));
