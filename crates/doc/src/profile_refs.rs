@@ -398,6 +398,7 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
         ProfileSel::WholeBoundaries { profiles } => whole_profile_indices(ss, profiles)?,
         ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
         ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
+        ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
         ProfileSel::Points { points } => {
             let mut indices = Vec::with_capacity(points.len());
             for point in points {
@@ -455,6 +456,109 @@ fn text_region_indices(ss: &SolvedSketch, links: &[String]) -> Result<Vec<usize>
         return Err(DocError::Unknown(format!("letters of the picked text in {}", ss.name)));
     }
     Ok(indices)
+}
+
+/// A link of the sketch that projects a model face's outline ([`ProfileSel::LinkedFaces`]).
+fn is_face_link(link: &solidcraft_sketch::Link) -> bool {
+    link.kind == solidcraft_sketch::LinkKind::Project && matches!(link.source, solidcraft_sketch::LinkSource::Face { .. })
+}
+
+/// The face the projection `link` outlines now, as regions of its curves alone: its outer loop
+/// with its holes. The regions inside its holes are bounded by its curves too, but lie inside its
+/// outer loop, so they are not the face. Its curves stand for the face's edges whatever their
+/// number, kinds and ids after a change rebuilt them. A projection the sketch could not read again
+/// keeps its last outline, and the features built from it say so (`retained_outline_notes`).
+fn linked_face_regions(ss: &SolvedSketch, id: &str) -> Result<Vec<solidcraft_sketch::Profile>> {
+    let sk = &ss.sketch;
+    if !sk.link(id).is_some_and(is_face_link) {
+        return Err(DocError::Unknown(format!("projected face {id} in {}", ss.name)));
+    }
+    if sk.curves.len() > solidcraft_sketch::MAX_LINK_ENTITIES.saturating_mul(4) {
+        return Err(DocError::Invalid(format!("{} has too many curves to find the projected face in", ss.name)));
+    }
+    let mut alone = sk.clone();
+    let mut own = 0usize;
+    for curve in &mut alone.curves {
+        if curve.link.as_deref() == Some(id) {
+            curve.construction = false;
+            own += 1;
+        } else {
+            curve.construction = true;
+        }
+    }
+    let search = solidcraft_sketch::find_profiles_checked(&alone);
+    if own == 0 || search.incomplete {
+        return Err(DocError::Invalid(format!("the outline of the face {} was sketched on makes no profile", ss.name)));
+    }
+    let outer: Vec<solidcraft_sketch::Profile> = search
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(k, profile)| {
+            let inside = profile.region.interior_point();
+            !search.profiles.iter().enumerate().any(|(j, other)| j != *k && other.region.outer.contains(inside))
+        })
+        .map(|(_, profile)| profile.clone())
+        .collect();
+    if outer.is_empty() {
+        return Err(DocError::Invalid(format!("the outline of the face {} was sketched on makes no profile", ss.name)));
+    }
+    Ok(outer)
+}
+
+/// The profiles of `ss` inside the faces the projections `links` outline
+/// ([`ProfileSel::LinkedFaces`]), in profile order. A curve drawn across the face splits it into
+/// profiles that are all taken: together they are the face.
+fn linked_face_indices(ss: &SolvedSketch, links: &[String]) -> Result<Vec<usize>> {
+    if links.is_empty() || links.len() > MAX_SELECTIONS || links.iter().collect::<BTreeSet<_>>().len() != links.len() {
+        return Err(DocError::Invalid("a face profile selection needs a bounded list of different projected faces".into()));
+    }
+    let mut faces = Vec::new();
+    for id in links {
+        faces.extend(linked_face_regions(ss, id)?);
+    }
+    let indices: Vec<usize> = ss
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, profile)| {
+            let inside = profile.region.interior_point();
+            faces.iter().any(|face| face.contains(inside))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() {
+        return Err(DocError::Invalid(format!("no profile of {} lies inside the face it was sketched on", ss.name)));
+    }
+    Ok(indices)
+}
+
+/// The face projections whose faces are exactly the profiles `checked`, when the sketch's profiles
+/// are bounded by those projections' curves alone (a face extrude's sketch, or a sketch on a face
+/// with nothing drawn on it) and every projected face is taken whole; otherwise none, and the pick
+/// is stored as before. A pick that a drawn curve bounds keeps naming the curves it was picked by.
+fn linked_face_capture(ss: &SolvedSketch, checked: &[usize]) -> Option<ProfileSel> {
+    let faces: BTreeSet<&str> = ss.sketch.links.iter().filter(|link| is_face_link(link) && !link.lost).map(|link| link.id.as_str()).collect();
+    if faces.is_empty() || faces.len() > MAX_SELECTIONS {
+        return None;
+    }
+    let link_of: std::collections::HashMap<&str, Option<&str>> =
+        ss.sketch.curves.iter().map(|curve| (curve.id.as_str(), curve.link.as_deref())).collect();
+    let mut links = BTreeSet::new();
+    for (index, profile) in ss.profiles.iter().enumerate() {
+        for id in profile.curve_ids() {
+            let owner = link_of.get(id.as_str()).copied().flatten().filter(|link| faces.contains(link))?;
+            if checked.contains(&index) {
+                links.insert(owner.to_string());
+            }
+        }
+    }
+    let links: Vec<String> = links.into_iter().collect();
+    let mut found = linked_face_indices(ss, &links).ok()?;
+    let mut picked = checked.to_vec();
+    found.sort_unstable();
+    picked.sort_unstable();
+    (found == picked).then_some(ProfileSel::LinkedFaces { links })
 }
 
 /// The texts whose letters are exactly the profiles `checked`, when every one of them is a letter
@@ -719,6 +823,9 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
     }
     if let Some(texts) = text_capture(ss, &checked) {
         return Ok(texts);
+    }
+    if let Some(faces) = linked_face_capture(ss, &checked) {
+        return Ok(faces);
     }
     // Capture adaptive free-form boundaries only with complete source provenance,
     // including every hole. Ordinary analytic captures keep their historical form.

@@ -1436,6 +1436,7 @@ fn a_combine_with_a_placed_copys_tool_keeps_its_result_when_other_placements_are
         offset_edges: OffsetEdges::Sharp,
         offset_faces: Vec::new(),
         offset_radius: None,
+        placement: Vec::new(),
     };
     let combine = doc.add_feature(kind, None).unwrap();
     model.evaluate(&doc);
@@ -3593,6 +3594,10 @@ fn a_flange_lays_its_sheet_out_once() {
         bend_relief_shape: None,
         corners: Vec::new(),
         offset: None,
+        start_setback: None,
+        end_setback: None,
+        start_extension: None,
+        end_extension: None,
     };
     for p in [Vec3::new(75.0, 0.0, 2.5), Vec3::new(75.0, 100.0, 2.5), Vec3::new(0.0, 50.0, 2.5), Vec3::new(150.0, 50.0, 2.5)] {
         // The pick is named as the engine names it, on the model as it is.
@@ -4584,6 +4589,7 @@ fn boxes_joined(n: usize, pitch: f64) -> (Model, u64, Counts) {
                 offset_edges: OffsetEdges::Sharp,
                 offset_faces: Vec::new(),
                 offset_radius: None,
+                placement: Vec::new(),
             },
             None,
         )
@@ -4896,6 +4902,79 @@ fn a_save_while_an_import_is_checked_keeps_no_model_and_does_not_wait() {
     assert_eq!(feature["warning"], serde_json::json!(crate::eval::import_warning(&["fails SMLib's check"])));
     assert_eq!(feature["import_report"]["issues"][0]["detail"], "fails SMLib's check", "kept with what the check found");
     assert_eq!(saved.records, model.saved(&doc).unwrap().records, "as a save that waited keeps it");
+}
+
+/// The operations panel's Cancel of an import's check: its run ends stopped, nothing it found
+/// is kept (the import stays as read, and is checked again when it is evaluated), and it is not
+/// shown as a warning or a repair.
+#[test]
+fn a_cancelled_import_check_keeps_nothing_it_found() {
+    let doc = placed_imports(1);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let import = doc.features[0].id;
+    let end = model.running_import_check_for_tests(import);
+    let (id, checks) = model.running_import_checks().next().expect("the check is an operation");
+    assert_eq!(id, import);
+    assert!(checks.progress().is_some(), "the operations panel has its progress");
+    assert!(model.cancel_import_check(import));
+    assert!(checks.cancelling(), "the row says it is stopping");
+    let issue = kernel::ImportIssue {
+        kind: kernel::IssueKind::NeedsRepair,
+        item: Some(1),
+        part: String::new(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "would need repair".into(),
+    };
+    end(vec![issue]);
+    assert!(!model.checking_imports());
+    model.settle_import_checks();
+    let r = model.result(import).expect("the import is still there");
+    assert!(r.import_report.as_ref().is_none_or(|i| i.issues.is_empty()), "nothing it found is kept: {:?}", r.import_report);
+    assert!(r.warning.as_deref().is_none_or(|w| !w.contains("would need repair")), "{:?}", r.warning);
+    assert!(r.stale, "the import is evaluated again, so a replacement check runs");
+    assert!(model.saved_if_checked(&doc).is_none(), "no model until it is checked again");
+}
+
+/// A feature-check batch that ends within a second never shows an operations row, so a short
+/// check after an edit does not flash over the view.
+#[test]
+fn a_short_feature_check_does_not_show_a_row() {
+    let mut doc = Document::new("short feature check");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let end = model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+    assert!(model.checking_features(), "the check runs");
+    assert!(model.running_feature_checks().is_none(), "under a second: no row");
+    assert!(model.cancel_feature_checks(), "the batch can still be cancelled");
+    model.settle_feature_checks(true);
+    assert!(!model.checking_features());
+    drop(end);
+}
+
+/// The operations panel's Cancel of the SMLib checks of the last features' bodies: the batch
+/// stops, its held results are dropped, and the features are marked stale to be checked again,
+/// so no model is kept until then.
+#[test]
+fn a_cancelled_feature_check_marks_the_features_stale_and_keeps_no_model() {
+    let mut doc = Document::new("cancelled feature check");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(!model.checking_features(), "the evaluation waited for its check");
+    let end = model.running_feature_checks_for_tests(std::time::Duration::from_secs(2));
+    let progress = model.running_feature_checks().expect("the check is an operation");
+    assert_eq!((progress.done, progress.total, progress.cancelling), (0, 1, false));
+    assert!(model.cancel_feature_checks());
+    assert!(model.running_feature_checks().expect("still running").cancelling, "the row says it is stopping");
+    model.settle_feature_checks(true);
+    assert!(!model.checking_features());
+    assert!(model.is_stale(), "the feature is checked again");
+    assert!(model.saved_if_checked(&doc).is_none(), "no model until it is checked again");
+    drop(end);
 }
 
 /// #20633: a window is woken once when an import's check of its parts ends, and not at all while
@@ -7006,6 +7085,64 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     place(&mut legacy, cap, rigid(Vec3::new(0.0, 0.0, -50.0), Vec3::ZERO, Vec3::Z, 0.0));
     let legacy_after = placement_digest(&legacy, legacy.feature(anchored_sketch).unwrap(), Some(&legacy_model.state_before(anchored_sketch)));
     assert_ne!(legacy_after, legacy_before, "uncaptured legacy FaceAnchor must stay live across motion");
+}
+
+/// An offset curve in a face (`LinkSource::FaceOffset`) whose source is a foreign sketch pinned in
+/// `Link::sketch_placements` reads that sketch at its captured placement, as a direct or
+/// intersected sketch curve does: moving the sketch's component leaves the offset's placement
+/// digest alone, while the same offset with no pin still follows the moved sketch.
+#[test]
+fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
+    use solidcraft_sketch::{LinkKind, LinkSource, SketchPlacement};
+
+    let mut doc = Document::new("offset of a pinned foreign sketch");
+    let housing = doc.add_component(Some("Housing"), 0).unwrap();
+    let cap = doc.add_component(Some("Cap"), 0).unwrap();
+    let housing_box = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(-20.0, -20.0, -20.0)),
+                length: "40".into(),
+                width: "40".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+            },
+            Some("HousingBody"),
+        )
+        .unwrap();
+    doc.feature_mut(housing_box).unwrap().component = housing;
+    let cap_sketch_id = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(6.0, 4.0)), Some("CapSketch")).unwrap();
+    doc.feature_mut(cap_sketch_id).unwrap().component = cap;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let housing_body = state.bodies.iter().find(|b| b.feature == housing_box).unwrap().name.clone();
+    let cap_curve = doc.sketch(cap_sketch_id).unwrap().curves[0].id.clone();
+    let from = LinkSource::SketchCurve { sketch: cap_sketch_id, curve: cap_curve };
+    let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &from).unwrap();
+    let offset = LinkSource::FaceOffset { body: housing_body, at: Vec3::new(1.0, 1.0, 0.0), from: Box::new(from), distance: 2.0, tolerance: None };
+
+    let offset_sketch = |pinned: bool, name: &str, doc: &mut Document| {
+        let mut sk = Sketch::new();
+        let id = sk.add_link(LinkKind::Project, offset.clone(), &resolved.geom).unwrap();
+        if pinned && let Some(link) = sk.links.iter_mut().find(|l| l.id == id) {
+            link.sketch_placements.push(SketchPlacement { sketch: cap_sketch_id, placement: IDENTITY });
+        }
+        let f = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some(name)).unwrap();
+        doc.feature_mut(f).unwrap().component = housing;
+        f
+    };
+    let pinned = offset_sketch(true, "PinnedOffset", &mut doc);
+    let unpinned = offset_sketch(false, "UnpinnedOffset", &mut doc);
+    model.evaluate(&doc);
+
+    let digest = |doc: &Document, id: u64| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)));
+    let (pinned_before, unpinned_before) = (digest(&doc, pinned), digest(&doc, unpinned));
+    place(&mut doc, cap, rigid(Vec3::new(0.0, 0.0, -30.0), Vec3::ZERO, Vec3::Z, 0.0));
+    assert_eq!(digest(&doc, pinned), pinned_before, "moving the pinned sketch's component must not rebuild the offset");
+    assert_ne!(digest(&doc, unpinned), unpinned_before, "an offset of an unpinned foreign sketch must follow its component");
 }
 
 /// Appending features to a growing multi-body timeline must not make `Model::release_left`

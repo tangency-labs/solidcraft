@@ -123,7 +123,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MotionStudySaved>)
         .params(
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys: [{joint, index?, points: [[step, value], …]}] \
-         (values: degrees for angles, mm for distances, or expressions)",
+         (values: degrees for angles, mm for distances, or expressions; expressions naming parameters are kept and re-evaluated when parameters or configurations change)",
         ),
     CommandSpec::new("motion.play", "Play Motion Study", crate::checked!("motion.play", play))
         .icon("play")
@@ -993,15 +993,23 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if pts.is_empty() || pts.len() > 10_000 {
                 return Err(bad(cmd, "a key needs 1…10000 points"));
             }
-            let mut points = Vec::new();
+            let mut raw_points = Vec::new();
             for pt in pts {
                 let (Some(st), Some(v)) = (pt.get(0).and_then(Value::as_f64).filter(|x| x.is_finite() && x.abs() < 1e9), pt.get(1)) else {
                     return Err(bad(cmd, "points are [step, value]"));
                 };
-                points.push((st, value(s, v, kind.is_angle(index), cmd)?));
+                raw_points.push((st, value(s, v, kind.is_angle(index), cmd)?, super::joints::typed(Some(v))));
             }
-            points.sort_by(|a, b| a.0.total_cmp(&b.0));
-            keys.push(StudyKey { joint, index, points });
+            raw_points.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut points = Vec::with_capacity(raw_points.len());
+            let mut exprs = Vec::with_capacity(raw_points.len());
+            for (st, val, expr) in raw_points {
+                points.push((st, val));
+                exprs.push(expr);
+            }
+            let mut key = StudyKey { joint, index, points, exprs };
+            key.normalize_exprs();
+            keys.push(key);
         }
     }
     let doc = s.doc_mut();
@@ -1039,6 +1047,15 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     typed_reply(cmd, MotionStudySaved { study: out.id, name: out.name, steps: out.steps, keys: out.keys.len(), param_warnings: Vec::new() })
+}
+
+/// Resolves any parametric expressions in `m` against `s`'s current parameters.
+pub(crate) fn resolve_study(s: &Session, m: &MotionStudy, cmd: &str) -> Result<MotionStudy> {
+    if !m.keys.iter().any(StudyKey::has_exprs) {
+        return Ok(m.clone());
+    }
+    let params = joints::Params::new(&s.doc);
+    solidcraft_doc::motion::expressed_study(&params, &s.doc, m).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Joint values of a study at a step: (joint, full value vector).
@@ -1097,6 +1114,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.play";
     let i = study_index(s, p, cmd)?;
     let m = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = resolve_study(s, &m, cmd)?;
     let step = p.get("step").and_then(Value::as_f64).filter(|x| x.is_finite()).ok_or_else(|| bad(cmd, "`step` must be a number"))?;
     let want = values_at(s, &m, step.clamp(0.0, f64::from(m.steps)));
     let given = keyed(&m);
@@ -1154,6 +1172,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.export";
     let i = study_index(s, p, cmd)?;
     let m = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = resolve_study(s, &m, cmd)?;
     let samples = match p.get("samples") {
         Some(v) => v.as_f64().filter(|n| n.is_finite() && *n >= 2.0 && *n <= 10_000.0).ok_or_else(|| bad(cmd, "`samples` must be 2…10000"))? as usize,
         None => (m.steps as usize + 1).min(10_000),
@@ -1306,6 +1325,7 @@ fn motion_plan(s: &Session, p: &Value, cmd: &str) -> Result<(usize, BTreeSet<(u6
         (Some(_), Some(_)) => return Err(bad(cmd, "give `study` or `joint`, not both")),
         (Some(_), None) => {
             let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+            let m = resolve_study(s, &m, cmd)?;
             let n = (m.steps as usize).saturating_add(1);
             (n, keyed(&m), Box::new(move |t, k, n| values_at(t, &m, f64::from(m.steps) * k as f64 / (n - 1) as f64)))
         }
@@ -1428,22 +1448,28 @@ fn list_studies(s: &mut Session, _p: &Value) -> Result<Value> {
 /// for angles, mm for distances, like `joint.list`'s values — each key with its joint's name,
 /// so a listed study can be fed back to `motion.study` unchanged.
 fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
+    let params = joints::Params::new(&s.doc);
+    let mut errors = Vec::new();
     let keys = m
         .keys
         .iter()
         .map(|k| {
             let joint = s.doc.assembly.joints.iter().find(|j| j.id == k.joint);
             let angle = joint.is_some_and(|j| j.kind.is_angle(k.index));
+            let (pts, key_errors) = solidcraft_doc::motion::expressed_key_points_lenient(&params, &m.name, k, joint);
+            errors.extend(key_errors);
+            let expressions = if k.has_exprs() { (0..pts.len()).map(|i| k.expr(i).map(str::to_string)).collect() } else { Vec::new() };
             MotionStudyKeyInfo {
                 joint: k.joint,
                 joint_name: joint.map(|j| j.name.clone()).unwrap_or_else(|| k.joint.to_string()),
                 index: k.index,
                 unit: if angle { "deg" } else { "mm" }.into(),
-                points: k.points.iter().map(|(step, v)| [*step, if angle { v.to_degrees() } else { *v }]).collect(),
+                points: pts.into_iter().map(|(step, v)| [step, if angle { v.to_degrees() } else { v }]).collect(),
+                expressions,
             }
         })
         .collect();
-    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys }
+    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys, errors }
 }
 
 fn delete_study(s: &mut Session, p: &Value) -> Result<Value> {
