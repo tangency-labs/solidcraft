@@ -27,7 +27,7 @@ use super::profile::{
 use super::read::{
     arc_before_line, circular_boundary, planar_curves, planar_pieces, PlanarPiece, Run,
 };
-use super::sheet::{region_loops, sheet_regions};
+use super::sheet::{region_loops, sheet_regions, weld_lines};
 use crate::boolean::api_brep::{boolean_2d, Boolean2dOutcome};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::eval::Frame;
@@ -1430,6 +1430,114 @@ fn sheet(k: &mut Kernel, region: &Region2, tol: f64) -> Brep {
     acc
 }
 
+/// A line ending a hair from an arc's start is welded onto the arc only when the move fits the
+/// line's own tolerance: a looser arc does not pull a tighter line off its curve. Two lines
+/// meet at their shared vertex.
+#[test]
+fn a_line_is_welded_no_further_than_its_own_tolerance() {
+    let gap = 5e-6;
+    let line = Seg2::Line {
+        a: p(0.0, 0.0),
+        b: p(10.0, 0.0),
+    };
+    // a half circle from (10, gap) back to (0, gap), over the line
+    let arc = Seg2::Arc {
+        center: p(5.0, gap),
+        radius: 5.0,
+        start: 0.0,
+        sweep: PI,
+    };
+    let corners = [None, Some(p(10.0, 0.0))];
+    // the line read at 1e-7, the arc at 1e-5: the 5e-6 move is fifty times the line's
+    let segs = [(None, line), (None, arc)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
+    weld_lines(&mut segs, &corners, &[1e-7, 1e-5]);
+    assert_eq!(segs[0].1, line, "{segs:?}");
+    assert_eq!(segs[1].1, arc);
+    // the line read at 1e-5 too: it ends on the arc's start, moved by the gap
+    let segs = [(None, line), (None, arc)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
+    weld_lines(&mut segs, &corners, &[1e-5, 1e-5]);
+    assert_eq!(segs[0].1.end(), arc.start(), "{segs:?}");
+    assert!(segs[0].1.end().distance(p(10.0, 0.0)) <= 1e-5);
+    assert_eq!(segs[1].1, arc);
+    // two lines a hair apart meet at their vertex, each moved within its tolerance
+    let up = Seg2::Line {
+        a: p(10.0, gap),
+        b: p(10.0, 10.0),
+    };
+    let vertex = p(10.0, gap / 2.0);
+    let segs = [(None, line), (None, up)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
+    weld_lines(&mut segs, &[None, Some(vertex)], &[1e-5, 1e-5]);
+    assert_eq!((segs[0].1.end(), segs[1].1.start()), (vertex, vertex));
+    let segs = [(None, line), (None, up)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
+    weld_lines(&mut segs, &[None, Some(vertex)], &[1e-5, 1e-7]);
+    assert_eq!((segs[0].1, segs[1].1), (line, up), "{segs:?}");
+}
+
+/// A join left open because the weld would move a line further than its tolerance does not
+/// decide the loop's turning: its area is the same wherever the loop lies. A thin strip whose
+/// line meets its arc 5e-6 apart, placed at the origin and 1000 mm along x.
+#[test]
+fn a_loop_left_open_by_the_weld_has_the_same_area_wherever_it_lies() {
+    let gap = 5e-6;
+    let top = gap + 1e-4;
+    let mut areas = Vec::new();
+    for x in [0.0, 1000.0] {
+        let segs = [
+            (
+                None,
+                Seg2::Line {
+                    a: p(x, 0.0),
+                    b: p(x + 10.0, 0.0),
+                },
+            ),
+            (
+                None,
+                Seg2::Arc {
+                    center: p(x + 9.9999, gap),
+                    radius: 1e-4,
+                    start: 0.0,
+                    sweep: FRAC_PI_2,
+                },
+            ),
+            (
+                None,
+                Seg2::Line {
+                    a: p(x + 9.9999, top),
+                    b: p(x, top),
+                },
+            ),
+            (
+                None,
+                Seg2::Line {
+                    a: p(x, top),
+                    b: p(x, 0.0),
+                },
+            ),
+        ];
+        let corners = [Some(p(x, 0.0)), Some(p(x + 10.0, 0.0)), None, None];
+        let mut segs = segs.map(|(v, s)| (v, s, ()));
+        weld_lines(&mut segs, &corners, &[1e-7, 1e-5, 1e-7, 1e-7]);
+        // the line is not moved onto the arc: the loop stays open there
+        assert_eq!(segs[0].1.end(), p(x + 10.0, 0.0));
+        let lp = Loop2 {
+            segs: segs.iter().map(|(_, s, ())| *s).collect(),
+        };
+        assert!(!lp.is_closed(1e-9));
+        let area = lp.signed_area().unwrap();
+        assert_eq!(area.sign(), Some(true), "at x = {x}: {area:?}");
+        areas.push(area.value);
+    }
+    // the strip less the corner the quarter circle cuts off
+    let want = 10.0 * top - 1e-4 * 1e-4 * (1.0 - PI / 4.0);
+    for a in areas {
+        assert!((a - want).abs() < 1e-9, "{a} against {want}");
+    }
+}
+
 #[test]
 fn sheets_combined_read_back_as_their_regions() {
     let mut k = Kernel::default();
@@ -1617,6 +1725,117 @@ fn discontinuous_splines_are_not_read() {
         assert!(read(&k, &c, c.natural_interval(), true, &xy(), 1e-5).is_none());
     }
     assert_eq!(refused, 2, "both jumps refused where they are made");
+}
+
+#[test]
+fn a_region_reaches_along_a_direction_as_far_as_its_outer_loop() {
+    let x = p(1.0, 0.0);
+    let y = p(0.0, 1.0);
+    let diag = p(FRAC_1_SQRT_2, FRAC_1_SQRT_2);
+    // A rectangle: its sides; a hole changes nothing.
+    let mut r = rectangle(p(-2.0, 1.0), p(4.0, 7.0));
+    assert_eq!(r.extent_along(x, 1e-9), Some((-2.0, 4.0)));
+    assert_eq!(r.extent_along(y, 1e-9), Some((1.0, 7.0)));
+    r.holes
+        .push(polygon(&[p(0.0, 2.0), p(0.0, 3.0), p(1.0, 3.0)]));
+    assert_eq!(r.extent_along(x, 1e-9), Some((-2.0, 4.0)));
+    let (lo, hi) = r.extent_along(diag, 1e-9).unwrap();
+    assert!((lo + FRAC_1_SQRT_2).abs() < 1e-12 && (hi - 11.0 * FRAC_1_SQRT_2).abs() < 1e-12);
+    // A half disc of radius 2 about the origin, the arc on top: up to 2, across to +-2; the arc
+    // runs past +-x only at its ends, so along x it is exact too.
+    let half = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(-2.0, 0.0),
+                    b: p(2.0, 0.0),
+                },
+                Seg2::Arc {
+                    center: p(0.0, 0.0),
+                    radius: 2.0,
+                    start: 0.0,
+                    sweep: PI,
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    assert_eq!(half.extent_along(y, 1e-9), Some((0.0, 2.0)));
+    let (lo, hi) = half.extent_along(x, 1e-9).unwrap();
+    assert!(
+        (lo + 2.0).abs() < 1e-12 && (hi - 2.0).abs() < 1e-12,
+        "{lo} {hi}"
+    );
+    // The same arc run clockwise from pi back to 0 holds the same top.
+    let cw = Seg2::Arc {
+        center: p(0.0, 0.0),
+        radius: 2.0,
+        start: PI,
+        sweep: -PI,
+    };
+    let back = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                cw,
+                Seg2::Line {
+                    a: p(2.0, 0.0),
+                    b: p(-2.0, 0.0),
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    assert_eq!(back.extent_along(y, 1e-9), Some((0.0, 2.0)));
+    // A cubic bulge from (0,0) to (3,0) with inner points at height 4: its top is 3 (at t = 1/2),
+    // under its hull's 4, found within eps.
+    let bulge = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Cubic {
+                    p0: p(0.0, 0.0),
+                    p1: p(1.0, 4.0),
+                    p2: p(2.0, 4.0),
+                    p3: p(3.0, 0.0),
+                },
+                Seg2::Line {
+                    a: p(3.0, 0.0),
+                    b: p(0.0, 0.0),
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    let (lo, hi) = bulge.extent_along(y, 1e-9).unwrap();
+    assert!(lo == 0.0 && (hi - 3.0).abs() <= 1e-9, "{lo} {hi}");
+    // A conic quarter circle (apex weight cos 45) reaches its radius along the diagonal.
+    let quarter = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Conic {
+                    a: p(1.0, 0.0),
+                    apex: p(1.0, 1.0),
+                    b: p(0.0, 1.0),
+                    w: FRAC_1_SQRT_2,
+                },
+                Seg2::Line {
+                    a: p(0.0, 1.0),
+                    b: p(0.0, 0.0),
+                },
+                Seg2::Line {
+                    a: p(0.0, 0.0),
+                    b: p(1.0, 0.0),
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    let (_, hi) = quarter.extent_along(diag, 1e-9).unwrap();
+    assert!((hi - 1.0).abs() <= 1e-9, "{hi}");
+    // Refusals: a direction that is not a unit vector, a bad eps, no outer loop.
+    assert_eq!(r.extent_along(p(2.0, 0.0), 1e-9), None);
+    assert_eq!(r.extent_along(p(f64::NAN, 0.0), 1e-9), None);
+    assert_eq!(r.extent_along(x, 0.0), None);
+    assert_eq!(Region2::default().extent_along(x, 1e-9), None);
 }
 
 #[test]
@@ -4373,6 +4592,75 @@ mod arc_conversion_regressions {
     }
 }
 
+/// Two regions share area when a piece of one boundary lies clear inside the other, or when
+/// their boundaries run together the same way; touching along an edge or at a corner is none.
+#[test]
+fn regions_overlap_only_where_they_share_area() {
+    use super::profile::regions_overlap;
+    let eps = 1e-6;
+    let sq = rectangle(p(0.0, 0.0), p(2.0, 2.0));
+    // a plus sign: no corner of one inside the other
+    let wide = rectangle(p(-1.0, 0.5), p(3.0, 1.5));
+    let tall = rectangle(p(0.5, -1.0), p(1.5, 3.0));
+    assert_eq!(regions_overlap(&wide, &tall, eps), Some(true));
+    // one inside the other, either way round
+    let inner = rectangle(p(0.5, 0.5), p(1.0, 1.0));
+    assert_eq!(regions_overlap(&sq, &inner, eps), Some(true));
+    assert_eq!(regions_overlap(&inner, &sq, eps), Some(true));
+    // the same region
+    assert_eq!(regions_overlap(&sq, &sq.clone(), eps), Some(true));
+    // touching along an edge, at a corner, apart
+    let right = rectangle(p(2.0, 0.0), p(4.0, 2.0));
+    let corner = rectangle(p(2.0, 2.0), p(3.0, 3.0));
+    let apart = rectangle(p(5.0, 5.0), p(6.0, 6.0));
+    assert_eq!(regions_overlap(&sq, &right, eps), Some(false));
+    assert_eq!(regions_overlap(&sq, &corner, eps), Some(false));
+    assert_eq!(regions_overlap(&sq, &apart, eps), Some(false));
+    // an inner square sitting in a hole: no shared area
+    let framed = Region2 {
+        outer: rectangle(p(-2.0, -2.0), p(4.0, 4.0)).outer,
+        holes: vec![sq.outer.reversed()],
+    };
+    assert_eq!(regions_overlap(&framed, &inner, eps), Some(false));
+    // a circle crossing the square's edge
+    let disc = Region2 {
+        outer: circle(p(2.0, 1.0), 0.5),
+        holes: vec![],
+    };
+    assert_eq!(regions_overlap(&sq, &disc, eps), Some(true));
+    assert_eq!(regions_overlap(&sq, &inner, 0.0), None);
+}
+
+/// A boundary running along the other one is kept whole, not halved down to `eps`: two equal
+/// squares give one near chord per edge, two squares sharing an edge a few (the shared edge and
+/// a short piece at each corner where the boundaries part), so the pair check stays small.
+#[test]
+fn regions_overlap_keeps_shared_edges_whole() {
+    use super::profile::pieces_against;
+    let eps = 1e-6;
+    let sq = rectangle(p(0.0, 0.0), p(2.0, 2.0));
+    let right = rectangle(p(2.0, 0.0), p(4.0, 2.0));
+    let (inside, near) = pieces_against(&sq, &sq.clone(), eps).unwrap();
+    assert!(!inside);
+    assert_eq!(near.len(), 4);
+    let (inside, near) = pieces_against(&sq, &right, eps).unwrap();
+    assert!(!inside);
+    assert!((1..=8).contains(&near.len()), "{} near chords", near.len());
+    // a circle crossing the square's edge: the stretch of the edge inside the circle is clear of
+    // the circle's flattened boundary (not of its arcs' hull boxes), so it is found inside
+    let disc = Region2 {
+        outer: circle(p(2.0, 1.0), 0.5),
+        holes: vec![],
+    };
+    let (inside, near) = pieces_against(&sq, &disc, eps).unwrap();
+    assert!(inside);
+    assert!(near.len() <= 16, "{} near chords", near.len());
+    // a curved boundary running along an equal one is kept whole once flat
+    let (inside, near) = pieces_against(&disc, &disc.clone(), 1e-3).unwrap();
+    assert!(!inside);
+    assert!(near.len() <= 256, "{} near chords", near.len());
+}
+
 #[test]
 fn symmetric_offset_intervals_and_probes_are_symmetric_about_sketch_plane() {
     assert_eq!(
@@ -5371,4 +5659,30 @@ fn gusset_plan_keeps_the_joint_offset_contacts_and_fabrication_cuts() {
     }
     let negative = gusset::plan([&a, &b], dimensions, Placement::Negative).unwrap();
     assert_eq!((negative.start, negative.end), (-6.0, 0.0));
+}
+
+/// Two long edges running side by side closer than `eps` but not within `eps / 2` would halve
+/// down to `eps` along their whole length; the walk stops at its piece cap and leaves the
+/// overlap undecided instead of running out of memory.
+#[test]
+fn regions_overlap_caps_a_long_near_parallel_gap() {
+    use super::profile::regions_overlap;
+    let eps = 1e-6;
+    let low = rectangle(p(0.0, 0.0), p(128.0, 1.0));
+    let high = rectangle(p(0.0, 1.0 + 0.75 * eps), p(128.0, 2.0));
+    assert_eq!(regions_overlap(&low, &high, eps), None);
+}
+
+/// Two regions thinner than `eps` stacked on a shared edge have boundaries running together the
+/// same way, but no area in common: they are not reported as sharing area. Equal regions still
+/// are.
+#[test]
+fn regions_overlap_thin_regions_touching_along_an_edge_share_no_area() {
+    use super::profile::regions_overlap;
+    let eps = 1e-6;
+    let low = rectangle(p(0.0, 0.0), p(2.0, 0.25 * eps));
+    let high = rectangle(p(0.0, 0.25 * eps), p(2.0, 0.5 * eps));
+    assert_ne!(regions_overlap(&low, &high, eps), Some(true));
+    let sq = rectangle(p(0.0, 0.0), p(2.0, 2.0));
+    assert_eq!(regions_overlap(&sq, &sq.clone(), eps), Some(true));
 }
