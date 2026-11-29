@@ -1524,7 +1524,9 @@ fn station_anchors<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 /// station a period apart. They take the period's two ends as seam points do, and are taken
 /// only where each foot re-solved there is within `tol` of its given one, so that the
 /// station is the seam's within the station test's tolerance; s and s + period themselves
-/// would run the stations past the closed edge's interval, where it has no extension. Other
+/// would run the stations past the closed edge's interval, where it has no extension. Where
+/// either is not found there (or its seam side not read), the stations stay as given. The two
+/// run the edge's own direction, as two seam points do. Other
 /// given points not both at the seam are left as they are (a trace across the seam is not
 /// taken: `StationsNotMonotone` decides it).
 ///
@@ -1578,19 +1580,33 @@ fn seam_stations<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         // edge, against it down
         let along = if up { 1.0 } else { -1.0 };
         let arriving = slot != 0;
+        let mut sided = Ok(());
         for (srf, guess) in [SrfIndex::First, SrfIndex::Second]
             .into_iter()
             .zip(guesses.iter_mut())
         {
-            *guess = seam_side(v, k, srf, *guess, p.uv_deriv(srf) * along, arriving)?;
+            match seam_side(v, k, srf, *guess, p.uv_deriv(srf) * along, arriving) {
+                Ok(g) => *guess = g,
+                Err(e) => sided = Err(e),
+            }
         }
-        let mut q = v.station_point(k, s, guesses)?.ok_or_else(|| {
-            SolidError::blend_solver(OP_DLI, SolverFailure::StationNotSolved { s })
-        })?;
-        if twice && !together(feet(&q), feet(&p)) {
-            // not the given station a period on: left to the monotone check
-            return Ok(());
-        }
+        let station = match sided {
+            Ok(()) => v.station_point(k, s, guesses),
+            Err(e) => Err(e),
+        };
+        let mut q = match station {
+            Ok(Some(q)) if !twice || together(feet(&q), feet(&p)) => q,
+            // the one station given twice is not found a period on: the stations as given,
+            // left to the monotone check, as before
+            _ if twice => return Ok(()),
+            Ok(_) => {
+                return Err(SolidError::blend_solver(
+                    OP_DLI,
+                    SolverFailure::StationNotSolved { s },
+                ))
+            }
+            Err(e) => return Err(e),
+        };
         q.point_type = p.point_type;
         q.curve_parameter = p.curve_parameter;
         solved.push((id, s, slot, q));
