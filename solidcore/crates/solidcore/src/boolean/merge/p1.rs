@@ -1111,9 +1111,16 @@ pub(crate) fn boolean_post_process_with_notifications(
 /// - leaves a gap of `xsect_tol` or more to any of its faces, or of more than half the vertex's
 ///   tolerance to the end of any incident edge curve (both measured with the vertex put
 ///   at the point for the measurement only): a partial move would stay invalid.
+/// - (#22814) leaves a seam of one of its faces that the vertex is on ([`seams_at`]). A seam
+///   bounds no material (docs/booleans.md, "Seams and poles"), and the boolean put the vertex
+///   there on purpose (`resolve_vertex_definition`, #18274): it ends an edge that runs along
+///   the seam. Off the seam by more than `1000 * EFF_ZERO`, it is a near miss of the seam,
+///   and the face's seam test refuses the body (test 36, "Face Near missing Seam"). A notch
+///   whose wall leaves a round's seam 3.5e-5 from it had its vertex moved there, onto the
+///   wall's corner with the round.
 ///
 /// # Errors
-/// Those of the vertex/face gap and corner calculations.
+/// Those of the vertex/face gap and corner calculations, and of the seam queries.
 fn face_corner_to_move_to(
     k: &Kernel,
     brep: &mut Brep,
@@ -1139,12 +1146,60 @@ fn face_corner_to_move_to(
     if target.distance(old) > tolerance / 2.0 {
         return Ok(None);
     }
+    let on = seams_at(k, brep, v, old)?;
+    if !on.is_empty() {
+        let after = seams_at(k, brep, v, target)?;
+        if on.iter().any(|seam| !after.contains(seam)) {
+            return Ok(None);
+        }
+    }
     brep.vertex_mut(v)?.point = target;
     let cured = corner_cures_gaps(k, brep, v, tolerance / 2.0);
     brep.vertex_mut(v)?.point = old;
     let cured = cured?;
     reset_vertex_face_gaps(brep, v)?;
     Ok(cured.then_some(target))
+}
+
+/// Not upstream (#22814): the seams of the faces of `v` that `point` lies on, as (face, the
+/// parameter direction the seam is constant in): `point` dropped onto the face's surface
+/// within `1000 * EFF_ZERO` of it and on the surface's seam within that distance
+/// (`IsOnSeam`), the near miss the seam test reads (`has_near_misses`). A face whose surface
+/// `point` does not drop onto that closely gives none.
+///
+/// # Errors
+/// Those of the vertex's face walk and of the surfaces' `DropPoint` and `IsOnSeam`.
+fn seams_at(
+    k: &Kernel,
+    brep: &Brep,
+    v: VertexId,
+    point: Point3,
+) -> Result<Vec<(FaceId, crate::nurbs::b_spline_surface::p1::SurfParamType)>> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let near_miss = 1000.0 * crate::math::EFF_ZERO;
+    let mut seams = Vec::new();
+    for f in vertex::faces(brep, v)? {
+        let Some(surface) = brep.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let dropped =
+            surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+        // Written to accept: a NaN gap is not within the near miss.
+        if !(dropped.success && dropped.gap < near_miss) {
+            continue;
+        }
+        let seam = surface.is_on_seam(k, dropped.result_uv, Some(near_miss))?;
+        if seam.on_seam
+            && matches!(seam.seam_dir, SurfParamType::U | SurfParamType::V)
+            && !seams.contains(&(f, seam.seam_dir))
+        {
+            seams.push((f, seam.seam_dir));
+        }
+    }
+    Ok(seams)
 }
 
 /// Not upstream (#16532): the point that minimises the largest gap to the faces of `v`, from
