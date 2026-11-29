@@ -149,6 +149,24 @@ fn a_name_in_the_older_form_still_finds_the_face_it_names() {
     assert_eq!(matches(&names, 1, "F3:inner:F2:top"), None);
 }
 
+/// A blend whose edge's second side was split after the design was saved names that piece inside
+/// its parentheses (`F5:blend(F2:+x|F2:+z#[F6:-y])`); the older form wrote that qualifier at the
+/// end (`F5:blend:F2:+x|F2:+z#[F6:-y]`), where it made the face a piece of the blend of the whole
+/// sides. A name saved as that blend (`F5:blend:F2:+x|F2:+z`) still finds it, and only it (#14977).
+#[test]
+fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
+    let names = qualify(named(&["F5:blend(F2:+x|F2:+z#[F6:-y])", "F2:+x", "F2:+z#[F6:-y]", "F5:blend(F2:+x|F2:+y)"]), &[]);
+    assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), Some(Match::Piece), "the older form names the blend it was");
+    assert_eq!(matches(&names, 0, "F5:blend(F2:+x|F2:+z)"), Some(Match::Piece), "the current form as well");
+    // The blend of another edge, and another feature's blend, are not that face.
+    assert_eq!(matches(&names, 3, "F5:blend:F2:+x|F2:+z"), None);
+    assert_eq!(matches(&names, 0, "F7:blend:F2:+x|F2:+z"), None);
+    // A qualifier on the edge's first side was never at the end of the older form's name: the
+    // name finds no more than it did then.
+    let names = qualify(named(&["F5:blend(F2:+x#[F6:-y]|F2:+z)", "F2:+x#[F6:-y]", "F2:+z"]), &[]);
+    assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), None);
+}
+
 #[test]
 fn a_merged_face_takes_the_shared_stem_or_the_first_name_and_answers_to_the_others() {
     let m = merged(named(&["top#[a]", "top#[b]"])).unwrap();

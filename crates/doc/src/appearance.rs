@@ -524,6 +524,12 @@ impl Document {
                     }
                     continue;
                 }
+                // The feature that made the face is deleted, suppressed or rolled back: the face is
+                // gone, so the look waits unattached instead of moving to whatever face is near its
+                // point (#23861).
+                if self.face_maker_out_of_effect(n) {
+                    continue;
+                }
             }
             if !f.strict_name
                 && let Some(i) = face_index_at(b, p)
@@ -531,6 +537,17 @@ impl Document {
                 out.retain(|(j, _)| *j != i);
                 out.push((i, look));
             }
+        }
+    }
+
+    /// Whether the feature named by a face name's `F<n>:` is deleted, suppressed or after the
+    /// rollback marker, so none of its faces can be on a body now.
+    fn face_maker_out_of_effect(&self, face_name: &str) -> bool {
+        let Some(id) = crate::persistent_name::made_by(face_name) else { return false };
+        let limit = self.marker.unwrap_or(self.features.len()).min(self.features.len());
+        match self.features.iter().position(|f| f.id == id) {
+            None => true,
+            Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
         }
     }
 }
