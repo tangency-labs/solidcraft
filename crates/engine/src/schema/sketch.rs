@@ -687,20 +687,21 @@ two_operands! {
     what: "a curve id"
 }
 
-/// Make two curves equal (two lines the same length, two circles or arcs the same radius), or
-/// each of a list of curves equal to the first, in one undo step.
+/// Make two curves equal (two lines the same length, two circles or arcs the same radius, two
+/// ellipses the same size), or each of a list of curves equal to the first, in one undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = equal_required)]
 pub struct EqualParams {
-    /// A line, circle or arc, or a model edge. Read when `curves` is not given.
+    /// A line, circle, arc or ellipse, or a model edge. Read when `curves` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub a: Option<Operand>,
-    /// The other line, circle or arc, as `a`. Read when `curves` is not given.
+    /// The other line, circle, arc or ellipse, of the same kind as `a` (a circle and an arc go
+    /// together). Read when `curves` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub b: Option<Operand>,
-    /// 2 to 200 lines, circles or arcs (ids), each made equal to the first. When the key is given
+    /// 2 to 200 lines, circles or arcs, or ellipses (ids), each made equal to the first. When the key is given
     /// (`null` too), `a` and `b` are ignored, and so is `if_redundant`.
     #[serde(default)]
     pub curves: Option<Names>,
@@ -725,7 +726,7 @@ impl<'de> Deserialize<'de> for EqualParams {
             if m.contains_key("curves") {
                 let curves = names_of(&m, "curves")?;
                 if !(2..=200).contains(&curves.as_ref().map_or(0, |c| c.0.len())) {
-                    return refuse("`curves` must list 2 to 200 lines or circles/arcs");
+                    return refuse("`curves` must list 2 to 200 lines, circles/arcs or ellipses");
                 }
                 return Ok(Self { a: None, b: None, curves, if_redundant: None, sketch: sketch_of(&m)? });
             }
