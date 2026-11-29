@@ -69,7 +69,7 @@ impl ChamferSize {
         match *self {
             Self::Distances([a, b]) => a.max(b),
             Self::DistanceAngle { distance, angle } if angle < PI / 2.0 => {
-                distance.max(distance * angle.tan())
+                distance.max(distance * det::tan(angle))
             }
             Self::DistanceAngle { distance, .. } => distance,
             Self::Chord(c) => c / std::f64::consts::SQRT_2,
