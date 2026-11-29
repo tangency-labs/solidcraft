@@ -6243,7 +6243,8 @@ pub(super) fn sweep_rails(s: &Session, p: &Value, cmd: &str, path_sketch: Option
 }
 
 /// A sweep's or a loft's (`what`) `rails` (a sweep's one or two, a loft's 1…16 `{sketch?, curves}`, each rail's sketch
-/// `default_sketch` when it names none) and `rail_fit` (scale | stretch).
+/// `default_sketch` when it names none) and `rail_fit` (scale | stretch). A rail's curve is an id
+/// of the rail's sketch, or `{sketch, curve}` for a piece drawn in another sketch (#15267).
 pub(super) fn guide_rails(s: &Session, p: &Value, cmd: &str, what: &str, default_sketch: Option<u64>) -> Result<(Vec<SweepRail>, RailFit)> {
     let rail_fit = match p.get("rail_fit") {
         None | Some(Value::Null) => RailFit::Scale,
@@ -6269,13 +6270,43 @@ pub(super) fn guide_rails(s: &Session, p: &Value, cmd: &str, what: &str, default
             (None, None) => return Err(bad(cmd, "each rail needs the `sketch` its curves are in")),
             (Some(_), _) => sketch_id(s, rail.get("sketch"), cmd, "rails[].sketch")?,
         };
-        let curves = string_list(cmd, rail, "curves")?;
-        if curves.is_empty() || curves.len() > 1000 {
-            return Err(bad(cmd, "each rail's `curves` must list 1…1000 curve ids in order"));
-        }
+        let curves = rail_curves_form(cmd, rail)?
+            .into_iter()
+            .map(|(of, curve)| match of {
+                None => Ok(solidcraft_doc::PathEntry::OfPathSketch(curve)),
+                Some(of) => match sketch_id(s, Some(of), cmd, "rails[].curves[].sketch")? {
+                    other if other == sketch => Ok(solidcraft_doc::PathEntry::OfPathSketch(curve)),
+                    other => Ok(solidcraft_doc::PathEntry::OfSketch { sketch: SketchId(other), curve }),
+                },
+            })
+            .collect::<Result<Vec<_>>>()?;
         rails.push(SweepRail { sketch: SketchId(sketch), curves });
     }
     Ok((rails, rail_fit))
+}
+
+/// One rail's `curves` as given, before a sketch is looked up: 1…1000 curves in order, each its
+/// id and, for a curve of another sketch (`{sketch, curve}`, #15267), that sketch as given.
+pub(crate) fn rail_curves_form<'a>(cmd: &str, rail: &'a Value) -> Result<Vec<(Option<&'a Value>, String)>> {
+    let curves: Vec<(Option<&Value>, String)> = match rail.get("curves") {
+        Some(Value::Array(pieces)) if pieces.iter().any(Value::is_object) => pieces
+            .iter()
+            .map(|piece| match piece {
+                Value::String(id) => Ok((None, id.clone())),
+                Value::Object(o) => match (o.get("curve").and_then(Value::as_str), o.get("sketch")) {
+                    (Some(curve), sketch) if sketch_key(sketch).is_some() => Ok((sketch, curve.to_string())),
+                    (Some(_), _) => Err(bad(cmd, "`rails[].curves[].sketch` must be a sketch id or name")),
+                    (None, _) => Err(bad(cmd, "each rail curve must be a curve id or {sketch, curve}")),
+                },
+                _ => Err(bad(cmd, "each rail curve must be a curve id or {sketch, curve}")),
+            })
+            .collect::<Result<_>>()?,
+        _ => string_list(cmd, rail, "curves")?.into_iter().map(|id| (None, id)).collect(),
+    };
+    if curves.is_empty() || curves.len() > 1000 {
+        return Err(bad(cmd, "each rail's `curves` must list 1…1000 curve ids in order"));
+    }
+    Ok(curves)
 }
 
 /// Guide rails' `rail_fit` as given (not `null`): scale or stretch, in any case. The error is

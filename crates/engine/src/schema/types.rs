@@ -1549,13 +1549,10 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
             Some(sketch) if crate::cmd::sketch_key(Some(sketch)).is_none() => return Some(whole("`rails[].sketch` must be a sketch id or name")),
             _ => {}
         }
-        let curves = match params::string_list(params::UNKNOWN_COMMAND, rail, "curves") {
-            Ok(curves) => curves,
+        match crate::cmd::rail_curves_form(params::UNKNOWN_COMMAND, rail) {
+            Ok(_) => {}
             Err(crate::EngineError::BadParams { msg, .. }) => return Some(whole(msg)),
             Err(e) => return Some(whole(e)),
-        };
-        if curves.is_empty() || curves.len() > 1000 {
-            return Some(whole("each rail's `curves` must list 1…1000 curve ids in order"));
         }
         if let Some(key) = rail.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curves"))) {
             let key = super::check::truncate(key, 64);
@@ -1563,6 +1560,19 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
         }
     }
     None
+}
+
+/// The schema of one rail's `curves`: curve ids of the rail's sketch, or `{sketch, curve}` for a
+/// piece of the rail drawn in another sketch (#15267); one id may be given as text.
+pub(super) fn rail_curves_schema() -> Value {
+    let piece = json!({"anyOf": [
+        {"type": "string"},
+        {"type": "object", "required": ["sketch", "curve"], "properties": {
+            "sketch": {"description": "The sketch the curve is in.", "type": ["number", "string"]},
+            "curve": {"type": "string"}
+        }}
+    ]});
+    json!({"anyOf": [{"type": "string"}, {"type": "array", "items": piece, "minItems": 1, "maxItems": 1000}]})
 }
 
 /// A sweep's guide `rails`, as `features::guide_rails` reads them before it looks the sketches up,
@@ -1588,8 +1598,9 @@ impl JsonSchema for SweepRails {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let sketch = generator.subschema_for::<SketchRef>();
+        let curves = rail_curves_schema();
         json_schema!({
-            "description": "One or two guide rails, each {\"sketch\"?: the sketch its curves are in (default: the path's sketch), \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}.",
+            "description": "One or two guide rails, each {\"sketch\"?: the sketch its curves are in (default: the path's sketch), \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end.",
             "type": "array",
             "minItems": 1,
             "maxItems": 2,
@@ -1597,7 +1608,7 @@ impl JsonSchema for SweepRails {
                 "type": "object",
                 "properties": {
                     "sketch": {"anyOf": [sketch, {"type": "null"}]},
-                    "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1000}]}
+                    "curves": curves
                 },
                 "required": ["curves"],
                 "additionalProperties": false

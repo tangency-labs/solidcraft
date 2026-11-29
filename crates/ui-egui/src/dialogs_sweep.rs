@@ -7,7 +7,7 @@ use crate::ui_kit::{choice_row, expr_row, expr_row_positive};
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::{Expr, Mat, RailFit, SweepOrientation, SweepRail};
+use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::MAX_LOFT_RAILS;
 
@@ -200,7 +200,11 @@ pub fn profile_sketch(items: &[Sel], active: Option<u64>) -> Option<u64> {
 
 /// A feature's stored rails as one selection per rail (`active`: the sketch being edited).
 pub fn rail_sels(rails: &[SweepRail], active: Option<u64>) -> Vec<Vec<Sel>> {
-    rails.iter().map(|r| r.curves.iter().map(|id| crate::selection::curve_pick(id, r.sketch.0, active)).collect()).collect()
+    let pick = |r: &SweepRail, entry: &PathEntry| {
+        let (sketch, id) = entry.split(r.sketch);
+        crate::selection::curve_pick(id, sketch.0, active)
+    };
+    rails.iter().map(|r| r.curves.iter().map(|entry| pick(r, entry)).collect()).collect()
 }
 
 /// The option rows; true when Enter was pressed in a field.
@@ -233,7 +237,9 @@ pub fn rail_fit_index(fit: RailFit) -> usize {
 }
 
 /// The picked rails (each in the sketch its curves are in) and the fit (`fit`, an index into
-/// [`RAIL_FITS`]), added to `p`; whether any rail was picked.
+/// [`RAIL_FITS`]), added to `p`; whether any rail was picked. A rail picked in several sketches
+/// (#15267) is in its first curve's sketch, and each curve of another sketch is given with that
+/// sketch.
 pub fn rail_params(app: &SolveApp, fit: usize, rails: &[&[Sel]], p: &mut Value) -> Result<bool, String> {
     let mut given = Vec::new();
     for sels in rails.iter().copied() {
@@ -241,7 +247,20 @@ pub fn rail_params(app: &SolveApp, fit: usize, rails: &[&[Sel]], p: &mut Value) 
         if curves.is_empty() {
             continue;
         }
-        let sketch = crate::dialogs::picks_sketch(app, sels, None).ok_or("each rail's curves must be in one sketch")?;
+        // The curves of one sketch are looked up together, as before: an id two sketches share
+        // is the one of the sketch that holds the whole rail.
+        if let Some(sketch) = crate::dialogs::picks_sketch(app, sels, None) {
+            given.push(json!({"sketch": sketch, "curves": curves}));
+            continue;
+        }
+        let mut pieces: Vec<(&String, u64)> = Vec::new();
+        for sel in sels {
+            let Sel::SketchCurve { id, .. } = sel else { continue };
+            let sketch = crate::dialogs::picks_sketch(app, std::slice::from_ref(sel), None).ok_or("each rail's curves must be in one sketch")?;
+            pieces.push((id, sketch));
+        }
+        let Some(&(_, sketch)) = pieces.first() else { continue };
+        let curves: Vec<Value> = pieces.into_iter().map(|(id, sk)| if sk == sketch { json!(id) } else { json!({"sketch": sk, "curve": id}) }).collect();
         given.push(json!({"sketch": sketch, "curves": curves}));
     }
     if given.is_empty() {

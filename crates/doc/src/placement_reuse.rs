@@ -449,14 +449,14 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             no_attachments(f)
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
-                && rails.iter().all(|r| own_sketch(doc, components, r.sketch.0, f.component))
+                && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
         FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _ } => {
             no_attachments(f)
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
-                && rails.iter().all(|r| own_sketch(doc, components, r.sketch.0, f.component))
+                && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
         FeatureKind::Fillet { edges: _, radius: _, body, style: _, fit: _, corner: _, setbacks: _, turn: _, tangent_chain: _, edge_radii: _ }
