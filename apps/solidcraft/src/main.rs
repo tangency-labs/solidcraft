@@ -54,6 +54,7 @@ mod space_mouse;
 mod startup;
 #[cfg(unix)]
 mod system_quit;
+mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
 
@@ -565,6 +566,8 @@ impl eframe::App for App {
     }
     /// The app is closing: work still running beside the window ends first, then the session.
     fn on_exit(&mut self) {
+        // The quit is under way: a crash from here on (a driver tearing down) starts nothing again.
+        watchdog::leaving();
         // Closed from the start page before the 3D view was ready: as a close from the starting
         // page, a close the user asked for is no failed start (#1210), nor is an OOM loss (#23651).
         if let Some(dir) = self.starting.take() {
@@ -1579,6 +1582,17 @@ fn main() -> eframe::Result {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
     }
+    // macOS: the helper that starts the app again after a crash; it never shows anything.
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == watchdog::WATCH_ARG) {
+        watchdog::helper();
+    }
+    // Windows and Linux: a launch that opens the app runs it as a child and starts it again after
+    // a crash (returns only in that child, or when not watching).
+    #[cfg(not(target_os = "macos"))]
+    watchdog::supervise();
+    // A start after a crash: open what the crashed run had open.
+    let restart = watchdog::claim().flatten();
     #[cfg(target_os = "macos")]
     objc2_foundation::NSProcessInfo::processInfo().setProcessName(objc2_foundation::ns_string!("SolidCraft"));
     mark("main");
@@ -1665,6 +1679,15 @@ fn main() -> eframe::Result {
             }
             _ => files.push(a),
         }
+    }
+    // A start after a crash comes back to the crashed run's designs, not to the files and link the
+    // first start was given (opening one may be what crashed it); with no record of them it opens
+    // those files again. Safe mode, asked for, recovers nothing by itself.
+    let restore: Option<Vec<solidcraft_engine::recovery::Run>> = restart.as_ref().filter(|r| r.restore && !safe_mode).map(|r| r.crashed.clone());
+    let launch_files = if restart.is_some() { std::mem::take(&mut files) } else { Vec::new() };
+    let launch_read_only: Vec<String> = if read_only { launch_files.iter().map(|f| single_instance::absolute(f)).collect() } else { Vec::new() };
+    if restart.is_some() {
+        links.clear();
     }
     // Files given while SolidCraft already runs open in that window, and this launch ends (#18055).
     // Not with a control port, the sample or safe mode, which want a window of their own; no answer
@@ -1850,6 +1873,34 @@ fn main() -> eframe::Result {
     }
     let probe_confirm = probe.confirm.clone();
     let wgpu_options = wgpu_options(cpu_renderer, backend_launch.backend.as_deref());
+    // A start after a crash: the design files to reopen (those that stopped a start while being
+    // reopened left out, #5064), and what to say: what happened and whether anything was lost,
+    // from the crashed runs' records and the last one's journal, read before it becomes a report below.
+    let mut restore_files = Vec::new();
+    if let Some(restart) = &restart {
+        let mut behind = None;
+        if let (Some(runs), Some(dir)) = (&restore, solidcraft_engine::recovery::default_dir()) {
+            let stuck = solidcraft_engine::recovery::stuck_reopen(&dir);
+            if !stuck.is_empty() {
+                solidcraft_engine::recovery::clear_reopen(&dir);
+                notes.push(format!(
+                    "The last session stopped while reopening {}. It was not reopened this time; open it yourself if you need it.",
+                    stuck.join(", ")
+                ));
+            }
+            let reopen = watchdog::files_to_reopen(&dir, runs, &stuck);
+            behind = reopen.behind;
+            restore_files = if reopen.recorded {
+                reopen.files
+            } else {
+                launch_files.iter().map(|f| single_instance::absolute(f)).filter(|f| !stuck.contains(f)).collect()
+            };
+        }
+        let dead = restart.crashed.last().and_then(watchdog::dead_session);
+        let note = watchdog::note(restart, behind, dead.as_ref());
+        log::warn!("{note}");
+        notes.push(note);
+    }
     // Crashes leave a report in the crash folder (solidcraft_engine::crash, docs/crash-reports.md).
     let crashed = solidcraft_engine::crash::default_dir()
         .map(|dir| {
@@ -1869,6 +1920,8 @@ fn main() -> eframe::Result {
     native_crash::install();
     #[cfg(target_os = "macos")]
     native_crash_macos::install();
+    #[cfg(target_os = "macos")]
+    watchdog::start_helper(solidcraft_engine::crash::native_paths().map(|(native, _)| native), restart.as_ref());
     // Windows with only OpenGL to start: the system title bar instead of ours (#2063).
     let started = match &wgpu_options.wgpu_setup {
         eframe::egui_wgpu::WgpuSetup::CreateNew(setup) => setup.instance_descriptor.backends,
@@ -2150,7 +2203,12 @@ fn main() -> eframe::Result {
             notes.push(language.format("prefs.background_shader_after_loss", &[("name", &app.preferences.background_shader)]));
             app.preferences.background_shader.clear();
         }
-        let files = if files.is_empty() && !sample && control_port.is_none() {
+        // After a crash: the design files the crashed run had open (its unsaved ones are recovered
+        // below), marked as reopening as the last session's are (#5064).
+        let files = if let (Some(_), Some(dir)) = (&restore, recovery_dir.as_deref()) {
+            solidcraft_engine::recovery::begin_reopen(dir, &restore_files);
+            restore_files
+        } else if files.is_empty() && !sample && control_port.is_none() {
             let (reopen, skipped) = solidcraft_ui_egui::documents::reopen_plan(&app, recovery_dir.as_deref());
             if !skipped.is_empty() {
                 let names: Vec<String> = skipped
@@ -2210,7 +2268,8 @@ fn main() -> eframe::Result {
                 // the files given at launch included.
                 solidcraft_ui_egui::open_elsewhere::start(app);
                 for (i, f) in files.iter().enumerate() {
-                    if i < read_only_count {
+                    // After a crash, the files the first start opened read-only open read-only again.
+                    if i < read_only_count || launch_read_only.contains(f) {
                         app.open_chosen_file_read_only(f);
                     } else {
                         app.open_chosen_file(f);
@@ -2235,13 +2294,26 @@ fn main() -> eframe::Result {
                 if let Some(dir) = recovery_dir.as_ref() {
                     solidcraft_ui_egui::recovery_ui::start(app, dir, std::time::Duration::MAX);
                     solidcraft_ui_egui::prefs::set_autosave(app);
+                    // The copies follow every change, so a start after a crash loses nothing.
+                    if let Some(autosave) = app.autosave.as_mut() {
+                        autosave.keep_current = true;
+                    }
+                    solidcraft_engine::recovery::prune_open_designs(dir);
+                    // After a crash: its unsaved designs come back without asking.
+                    if let Some(runs) = &restore {
+                        solidcraft_ui_egui::recovery_ui::restore_after_crash(app, runs);
+                    }
                     // Safe mode keeps autosaving but offers nothing: the entries wait for a normal start.
                     if safe_mode {
                         app.recoverable.clear();
                     }
                 }
                 // Tell the user about crashes since the last start (after the recovery offer is set up).
-                solidcraft_ui_egui::crash_ui::announce(app, &crashed);
+                // A start that restored the designs after a crash says so in its note instead of
+                // opening the crash report; the report is listed there as any other.
+                if restore.is_none() {
+                    solidcraft_ui_egui::crash_ui::announce(app, &crashed);
+                }
                 if !notes.is_empty() {
                     app.set_status(notes.join(" "), true);
                 }
