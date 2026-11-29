@@ -1447,6 +1447,19 @@ fn interference_box_sweep_matches_every_pair_check() {
     assert_eq!((pairs.len(), skipped), (10, every.len() - 10));
 }
 
+/// A pair `keep` rejects counts neither against the limit nor in what was left out.
+#[test]
+fn overlapping_pairs_where_applies_the_limit_after_keep() {
+    use solidcraft_geom::Aabb3;
+    let cube = |x: f64| Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 1.0, 1.0, 1.0) };
+    // Two pairs of overlapping boxes: (0, 1) and (2, 3).
+    let boxes = [cube(0.0), cube(0.5), cube(10.0), cube(10.5)];
+    assert_eq!(super::overlapping_pairs(&boxes, 1), (vec![(0, 1)], 1));
+    let (pairs, skipped) = super::overlapping_pairs_where(&boxes, 1, |i, _| i != 0);
+    assert_eq!((pairs, skipped), (vec![(2, 3)], 0));
+    assert_eq!(super::overlapping_pairs_where(&boxes, 1, |_, _| true), super::overlapping_pairs(&boxes, 1));
+}
+
 /// A small block in a new component: a part of a linkage, where only its joints matter.
 pub(super) fn part(s: &mut Session, name: &str, corner: [f64; 3]) {
     run(s, "component.activate", json!({"component": "root"}));
