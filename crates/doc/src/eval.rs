@@ -14125,11 +14125,11 @@ fn feature_tools_with_constructor(
             let to_end_face = to_face.filter(|face| !extent.to.is_some_and(|p| on_edge_without_cap(&tst, *face, p.0, n)));
             // Extended, a pick on the edge between a wall the extrusion runs along and a face that can end
             // it (the pick snaps onto the wall) takes that face, as the plain To does: its surface is the
-            // one carried on, not the wall's.
+            // one carried on, not the wall's. A design saved before it keeps the face the pick snapped to.
             let (to_face, to_end_face) = match (to_face, extent.to) {
-                (Some(face), Some(p)) if extent.extend_to_face => match edge_pick(&tst, face, p.0, n)? {
-                    EdgePick::Face(end) => (Some((face.0, end)), Some((face.0, end))),
-                    EdgePick::NotEdge | EdgePick::Both => (to_face, to_end_face),
+                (Some(face), Some(p)) if extent.extend_to_face && !extent.to_snapped_face => match edge_pick(&tst, face, p.0, n) {
+                    kernel::points::EdgeEnd::Face(end) => (Some((face.0, end)), Some((face.0, end))),
+                    kernel::points::EdgeEnd::NotEdge | kernel::points::EdgeEnd::Both => (to_face, to_end_face),
                 },
                 _ => (to_face, to_end_face),
             };
@@ -20089,69 +20089,19 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
     near.len() > 1 && normals.iter().any(|fnrm| fnrm.dot(n).abs() < 1e-6) && !normals.iter().any(|fnrm| fnrm.cross(n).len() < 1e-6)
 }
 
-/// What a To pick on or near an edge between faces stands for.
-enum EdgePick {
-    /// Not an edge pick: the face the pick resolved to stands.
-    NotEdge,
-    /// The one face at the edge that can end the cut.
-    Face(usize),
-    /// An edge between two flat faces at an angle that both can end it (a ridge or a valley): no face to
-    /// choose, so the pick's own level stands.
-    Both,
-}
-
-/// Whether the pick `p` (a point snapped onto a face a little way from where it was made) is an edge
-/// pick, by the pick's own reach and not a share of the body's size: the edge of the body nearest `p` by
-/// exact distance ([`kernel::comb_edge_near`]), within the pick tolerance ([`crate::appearance::pick_tolerance`])
-/// and clearly nearer than any edge between other faces (a pick midway between two edges is none of them).
-/// Of the faces at that edge, the one the extrusion does not run along ends the cut; two flat faces at an
-/// angle that both can, a ridge or a valley, are [`EdgePick::Both`].
-fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> Result<EdgePick> {
-    let Some(b) = st.bodies.get(face.0) else { return Ok(EdgePick::NotEdge) };
+/// What an extended To pick `p` on face `face` stands for when it is made on or near an edge
+/// between faces: the kernel's answer ([`kernel::points::edge_end`]) by exact distances to the
+/// body's edges within the pick's own reach ([`crate::appearance::pick_tolerance`]), and from the
+/// faces' exact surfaces, which of them the extrusion along `n` runs along. A mesh body, or a
+/// record the kernel cannot read, has no edge pick: the face the pick resolved to stands, as it
+/// did before edge picks took the face that ends the cut.
+fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> kernel::points::EdgeEnd {
+    let Some(b) = st.bodies.get(face.0) else { return kernel::points::EdgeEnd::NotEdge };
     if b.body.is_mesh() {
-        return Ok(EdgePick::NotEdge);
+        return kernel::points::EdgeEnd::NotEdge;
     }
-    let record = b.body.record();
-    let faces_of = |e: usize| -> std::collections::BTreeSet<usize> {
-        record.edges.get(e).map(|e| e.uses.iter().map(|u| u.face as usize).collect()).unwrap_or_default()
-    };
-    let Some((d, e)) = kernel::comb_edge_near(&b.body, p)? else { return Ok(EdgePick::NotEdge) };
-    if d > crate::appearance::pick_tolerance(b) {
-        return Ok(EdgePick::NotEdge);
-    }
-    let mut at = faces_of(e);
-    // Edges as near as that one, to the body's tolerance, are the same pick (a vertex: all its edges): their
-    // faces together. An edge between other faces clearly farther does not count; one not clearly farther
-    // (within four times) says the pick is none of them.
-    let tol = record.tolerance.max(1e-9) + 1e-7 * b.body.size();
-    for other in 0..record.edges.len() {
-        if other == e {
-            continue;
-        }
-        let Some(dist) = kernel::edge_distance(&b.body, other, p)? else { continue };
-        if dist <= d + tol {
-            at.extend(faces_of(other));
-        } else if dist < 4.0 * d && !faces_of(other).is_subset(&at) {
-            return Ok(EdgePick::NotEdge);
-        }
-    }
-    let ends: Vec<usize> = at.iter().copied().filter(|f| !runs_along(st, (face.0, *f), n)).collect();
-    match ends.as_slice() {
-        [only] => Ok(EdgePick::Face(*only)),
-        [] => Ok(EdgePick::NotEdge),
-        many => {
-            let normals: Vec<Vec3> = many
-                .iter()
-                .filter_map(|f| match kernel::face_surface(&b.body, *f) {
-                    Some(kernel::FaceSurface::Plane { normal, .. }) => Some(normal.vec()),
-                    _ => None,
-                })
-                .collect();
-            let angled =
-                normals.len() == many.len() && normals.iter().enumerate().any(|(i, a)| normals.iter().skip(i + 1).any(|c| a.cross(*c).len() > 1e-6));
-            Ok(if angled { EdgePick::Both } else { EdgePick::NotEdge })
-        }
-    }
+    kernel::points::edge_end(b.body.record(), [p.x, p.y, p.z], [n.x, n.y, n.z], crate::appearance::pick_tolerance(b))
+        .unwrap_or(kernel::points::EdgeEnd::NotEdge)
 }
 
 /// The body of `face` when that face is not a plane (with `n`: not a plane square to `n`), so To

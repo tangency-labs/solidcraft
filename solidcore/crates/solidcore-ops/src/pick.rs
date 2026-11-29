@@ -366,6 +366,169 @@ pub fn stored_edge(record: &Record, edge: usize, point: [f64; 3]) -> Result<bool
         .is_some_and(|p| p.distance <= tolerance))
 }
 
+/// What a pick for the end of an extrusion stands for, made on or near an edge between faces
+/// ([`edge_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeEnd {
+    /// Not an edge pick: the face the pick lies on stands.
+    NotEdge,
+    /// The one face at the edge that can end the extrusion, by its index in the record.
+    Face(usize),
+    /// An edge between flat faces at an angle that both can end it (a ridge or a valley): no
+    /// face to choose, so the pick's own level stands.
+    Both,
+}
+
+impl Answer for EdgeEnd {}
+
+/// Whether a distance is within `slack` of the nearest one: the same place.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "two of the kernel's distances compared with a tolerance, not a geometric quantity (docs/layers.md)"
+)]
+fn as_near(distance: f64, nearest: f64, slack: f64) -> bool {
+    distance <= nearest + slack
+}
+
+/// Whether a distance is less than four times the nearest one: not clearly farther.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "two of the kernel's distances compared, not a geometric quantity (docs/layers.md)"
+)]
+fn not_clearly_farther(distance: f64, nearest: f64) -> bool {
+    distance < 4.0 * nearest
+}
+
+/// How far apart two distances may be and still name one place: the record's tolerance and a
+/// ten-millionth of the body's exact box diagonal.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "scales the kernel's measured diagonal for a workflow tolerance, not a geometric quantity (docs/layers.md)"
+)]
+fn same_place_slack(body: &Body, record_tolerance: f64) -> Result<f64> {
+    let (lo, hi) = body.bounds()?;
+    let diagonal = box_max_distance_to_point(lo, hi, lo)?;
+    let slack = record_tolerance.max(1e-9) + 1e-7 * diagonal;
+    if !slack.is_finite() {
+        return Err(Error::Argument);
+    }
+    Ok(slack)
+}
+
+/// The faces an edge of the record lies between.
+fn faces_of(record: &Record, edge: usize) -> std::collections::BTreeSet<usize> {
+    record
+        .edges
+        .get(edge)
+        .map(|e| e.uses.iter().map(|u| u.face as usize).collect())
+        .unwrap_or_default()
+}
+
+/// A periodic face's own seam: an edge all of whose two or more uses are on one face.
+fn seam(record: &Record, edge: usize) -> bool {
+    record.edges.get(edge).is_some_and(|e| {
+        e.uses.len() >= 2
+            && e.uses
+                .iter()
+                .all(|u| e.uses.first().is_some_and(|f| f.face == u.face))
+    })
+}
+
+/// A face's surface, given by value for the kernel's measures; `None` for one the conversion
+/// refuses.
+fn surface_of(record: &Record, face: usize) -> Option<solidcore::eval::Surface> {
+    record
+        .faces
+        .get(face)
+        .and_then(|f| solidcore_convert::surface(&f.surface).ok())
+}
+
+/// What a pick `point` for the end of an extrusion along `direction` stands for when it lies on
+/// or near an edge of `record`: the edge nearest it by the kernel's exact closest-point solve
+/// (`SmApiEdgeClosestPoint`; a periodic face's own seam is no edge between faces), within
+/// `tolerance` and clearly nearer than any edge between other faces (one less than four times
+/// as far says the pick is none of them). Edges as near as that one, to the record's
+/// tolerance and a ten-millionth of the body's size, are the same pick (a vertex: all its
+/// edges), their faces together. Of the faces there, one the extrusion does not run along
+/// ([`solidcore::eval::sweep_along::runs_along`]) ends it ([`EdgeEnd::Face`]); several that
+/// are flat and meet at an angle ([`solidcore::eval::sweep_along::planes_meet_at_angle`]) are
+/// [`EdgeEnd::Both`]; otherwise the pick is [`EdgeEnd::NotEdge`].
+///
+/// The record must be a B-rep; callers holding mesh bodies must reject them before this call.
+///
+/// # Errors
+/// [`Error::Argument`] for a coordinate that is not finite, a direction of no length or a
+/// tolerance not finite, positive and below [`MAX_TOLERANCE`]; those of [`Body::from_record`],
+/// [`Body::bounds`] and [`Body::edge_closest_point`].
+pub fn edge_end(
+    record: &Record,
+    point: [f64; 3],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<EdgeEnd> {
+    checked(&[point, direction], tolerance)?;
+    let direction = crate::measure::unit_direction(direction).ok_or(Error::Argument)?;
+    let runs_along = |face: usize| -> Result<bool> {
+        match surface_of(record, face) {
+            Some(s) => {
+                solidcore::eval::sweep_along::runs_along(&s, direction).ok_or(Error::Argument)
+            }
+            None => Ok(false),
+        }
+    };
+    let (body, order) = Body::from_record(record, true)?;
+    let mut distances = Vec::with_capacity(record.edges.len());
+    for e in 0..record.edges.len() {
+        if seam(record, e) {
+            continue;
+        }
+        if let Some(c) = body.edge_closest_point(&order, e, point)? {
+            if c.distance.is_finite() {
+                distances.push((e, c.distance));
+            }
+        }
+    }
+    let Some(&(nearest, d)) = distances.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else {
+        return Ok(EdgeEnd::NotEdge);
+    };
+    if d > tolerance {
+        return Ok(EdgeEnd::NotEdge);
+    }
+    let slack = same_place_slack(&body, record.tolerance)?;
+    let mut at = faces_of(record, nearest);
+    for &(other, dist) in &distances {
+        if other == nearest {
+            continue;
+        }
+        if as_near(dist, d, slack) {
+            at.extend(faces_of(record, other));
+        } else if not_clearly_farther(dist, d) && !faces_of(record, other).is_subset(&at) {
+            return Ok(EdgeEnd::NotEdge);
+        }
+    }
+    let mut ends = Vec::new();
+    for &f in &at {
+        if !runs_along(f)? {
+            ends.push(f);
+        }
+    }
+    Ok(match ends.as_slice() {
+        [only] => EdgeEnd::Face(*only),
+        [] => EdgeEnd::NotEdge,
+        many => {
+            let surfaces: Option<Vec<_>> = many.iter().map(|&f| surface_of(record, f)).collect();
+            let angled = surfaces
+                .and_then(|s| solidcore::eval::sweep_along::planes_meet_at_angle(&s))
+                .unwrap_or(false);
+            if angled {
+                EdgeEnd::Both
+            } else {
+                EdgeEnd::NotEdge
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,6 +705,68 @@ mod tests {
         );
         assert_eq!(
             vertices(&b, &[[0.0, f64::INFINITY, 0.0]], 0.1),
+            Err(Error::Argument)
+        );
+    }
+
+    /// On a 10 x 20 x 30 box swept along z: a pick on a top edge (between the top and a side the
+    /// sweep runs along) and one on a top corner take the top face, the one face there that ends
+    /// the sweep; along x both faces at the edge are run along, so it is no edge pick; slanted,
+    /// neither is, and the two square planes meet at an angle. A pick on the top's middle is
+    /// farther than the tolerance from every edge, and one half way between two edges is none of
+    /// them.
+    #[test]
+    fn an_edge_pick_for_an_extrusion_takes_the_face_that_ends_it() {
+        let body = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+        let (record, order) = body.to_record().unwrap();
+        let top_point = [5.0, 10.0, 30.0];
+        let top = (0..record.faces.len())
+            .find(|&f| {
+                body.point_on_face(&order, f, top_point, 1e-6)
+                    .unwrap()
+                    .is_some()
+            })
+            .unwrap();
+        let z = [0.0, 0.0, 1.0];
+        assert_eq!(
+            edge_end(&record, [5.0, 0.0, 30.0], z, 1.0).unwrap(),
+            EdgeEnd::Face(top)
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, 0.01, 29.99], z, 1.0).unwrap(),
+            EdgeEnd::Face(top)
+        );
+        assert_eq!(
+            edge_end(&record, [0.0, 0.0, 30.0], z, 1.0).unwrap(),
+            EdgeEnd::Face(top)
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, 0.0, 30.0], [1.0, 0.0, 0.0], 1.0).unwrap(),
+            EdgeEnd::NotEdge
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, 0.0, 30.0], [0.0, 1.0, 1.0], 1.0).unwrap(),
+            EdgeEnd::Both
+        );
+        assert_eq!(
+            edge_end(&record, top_point, z, 1.0).unwrap(),
+            EdgeEnd::NotEdge
+        );
+        // 5 from the edges at x 0 and 10, 10 from those at y 0 and 20: not clearly nearer
+        assert_eq!(
+            edge_end(&record, top_point, z, 6.0).unwrap(),
+            EdgeEnd::NotEdge
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, 0.0, 30.0], [0.0; 3], 1.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, f64::NAN, 30.0], z, 1.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            edge_end(&record, [5.0, 0.0, 30.0], z, 0.0),
             Err(Error::Argument)
         );
     }
