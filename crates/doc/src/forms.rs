@@ -3377,6 +3377,40 @@ mod tests {
         assert!(report.sampled_deviation_mm <= 0.01);
     }
 
+    /// Sewing a Form must not go through a record that keeps every loose patch as a shell of its
+    /// own: the record's validation cap is `MAX_SHELLS` shells, and a Form with more patches than
+    /// that is still one closed solid. 6x6x1 is 1,104 patches, just over the cap; 8x6x1 is 1,472.
+    #[test]
+    fn sphere_with_more_patches_than_the_record_shell_cap_finishes() {
+        use solidcore_record::brep::MAX_SHELLS;
+        for segments in [[6, 6, 1], [8, 6, 1]] {
+            let parameters = Parameters { kind: "sphere".into(), dimensions: [40.0; 3], segments, ..Default::default() };
+            let definition = Definition {
+                cage: parameters.build().unwrap(),
+                parameters,
+                imported: None,
+                pipe: None,
+                profile: None,
+                matching: None,
+                placement: Default::default(),
+                symmetry: None,
+                hierarchy: None,
+            };
+            assert!(definition.cage.faces.len() > MAX_SHELLS, "{} patches must pass the {}-shell cap", definition.cage.faces.len(), MAX_SHELLS);
+            let tolerance = 0.05;
+            let (body, report) = convert(&definition, tolerance).unwrap_or_else(|error| panic!("{segments:?}: {error}"));
+            assert!(report.solid && !body.is_surface() && !body.is_mesh(), "{segments:?}");
+            assert_eq!(body.shell_count(), 1, "{segments:?}");
+            assert!(report.sampled_deviation_mm <= tolerance, "{segments:?}");
+            // The closed form: a 40 mm sphere holds 4/3 * pi * 20^3, and a fit no further than
+            // `tolerance` from it changes the volume by at most its surface area times that.
+            let sphere = 4.0 / 3.0 * std::f64::consts::PI * 20.0f64.powi(3);
+            let band = 4.0 * std::f64::consts::PI * (20.0 + tolerance).powi(2) * tolerance;
+            let volume = crate::kernel::measure(&body).unwrap().volume;
+            assert!((volume - sphere).abs() <= 2.0 * band, "{segments:?}: volume {volume}, {sphere} +-{band}");
+        }
+    }
+
     #[test]
     fn subdivision_box_is_a_cad_solid_and_plane_stays_open() {
         for kind in ["box", "plane"] {

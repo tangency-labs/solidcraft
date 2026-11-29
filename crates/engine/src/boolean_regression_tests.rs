@@ -2457,13 +2457,38 @@ fn outer_top_fillet_after_the_inner_round_builds_one_closed_body() {
 /// the side of `inside` with `chain: false`, which gives a fit spline of 97 points (the small arch)
 /// or 193 (the large ones), and closed with two short lines between the ends. `last` is the
 /// offset's last point.
-fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, last: &str) -> [(&'static str, Value); 6] {
+/// An arch closed by its 1 mm offset toward `inside`, as #15701's scripts drew it. The offset is
+/// given as the spline through the nodes that script's Offset made, `divisions` uniform spans of
+/// each piece of the arch at the exact 1 mm normal (16 for the small arch, 97 nodes; 32 for the
+/// large ones, 193): the sections the loft was reported on, whatever node count Offset picks now.
+fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize) -> [(&'static str, Value); 6] {
+    use solidcore_record::Vec2;
+    let mut sketch = solidcraft_sketch::Sketch::new();
+    let points: Vec<usize> =
+        arch.as_array().unwrap().iter().map(|p| sketch.add_point(Vec2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap()), None).unwrap()).collect();
+    let spline = solidcraft_sketch::CurveKind::Spline { pts: points, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let source = sketch.add_curve(spline, None).unwrap();
+    let pieces = sketch.exact_segs(source).unwrap();
+    let inside = Vec2::new(inside[0].as_f64().unwrap(), inside[1].as_f64().unwrap());
+    let normal_point = |seg: &solidcore_record::Seg2, t: f64, d: f64| seg.point_at(t) + seg.derivative(t).normalized().unwrap().perp() * d;
+    // The side `inside` lies on, as Offset's `side` picks it: nearer the offset crown.
+    let crown = &pieces[pieces.len() / 2];
+    let d = if normal_point(crown, 0.0, 1.0).dist(inside) < normal_point(crown, 0.0, -1.0).dist(inside) { 1.0 } else { -1.0 };
+    let mut nodes = vec![normal_point(&pieces[0], 0.0, d)];
+    for piece in &pieces {
+        for i in 1..=divisions {
+            nodes.push(normal_point(piece, i as f64 / divisions as f64, d));
+        }
+    }
+    let nodes: Vec<[f64; 2]> = nodes.iter().map(|p| [p.x, p.y]).collect();
+    let count = arch.as_array().unwrap().len();
+    let (first, last) = (format!("p{}", count + 1), format!("p{}", count + nodes.len()));
     [
         ("sketch.create", json!({"plane": "YZ", "offset": x, "name": name})),
         ("sketch.spline.fit_point", json!({"points": arch})),
-        ("sketch.offset", json!({"curves": ["s1"], "distance": 1, "side": inside, "chain": false})),
-        ("sketch.line", json!({"points": ["p1", "p8"]})),
-        ("sketch.line", json!({"points": ["p7", last]})),
+        ("sketch.spline.fit_point", json!({"points": nodes})),
+        ("sketch.line", json!({"points": ["p1", first]})),
+        ("sketch.line", json!({"points": [format!("p{count}"), last]})),
         ("sketch.finish", json!({})),
     ]
 }
@@ -2481,9 +2506,9 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, last: &str) -> [(
 #[test]
 fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_legs() {
     use solidcore_record::Vec3;
-    let small = offset_arch("Q1", 1.0, json!([[-10, -18], [-9, -12], [-6, -6], [0, -4], [6, -6], [9, -12], [10, -18]]), json!([0, -12]), "p104");
-    let high = offset_arch("Q2", 80.0, json!([[-60, -18], [-58, 0], [-45, 18], [0, 28], [45, 18], [58, 0], [60, -18]]), json!([0, 0]), "p200");
-    let low = offset_arch("Q3", 196.0, json!([[-50, -18], [-49, -8], [-38, 4], [0, 10], [38, 4], [49, -8], [50, -18]]), json!([0, -5]), "p200");
+    let small = offset_arch("Q1", 1.0, json!([[-10, -18], [-9, -12], [-6, -6], [0, -4], [6, -6], [9, -12], [10, -18]]), json!([0, -12]), 16);
+    let high = offset_arch("Q2", 80.0, json!([[-60, -18], [-58, 0], [-45, 18], [0, 28], [45, 18], [58, 0], [60, -18]]), json!([0, 0]), 32);
+    let low = offset_arch("Q3", 196.0, json!([[-50, -18], [-49, -8], [-38, 4], [0, 10], [38, 4], [49, -8], [50, -18]]), json!([0, -5]), 32);
     let trim = [
         ("sketch.create", json!({"plane": "XZ", "name": "RimTrim"})),
         ("sketch.spline.fit_point", json!({"points": [[-5, 15.5], [45, 8], [90, 3], [140, 8], [200, 15.5]]})),
@@ -2861,4 +2886,29 @@ fn a_notch_through_a_thin_round_on_a_large_half_torus_is_cut() {
     let class = |x: f64, y: f64, z: f64| body.classify_point(solidcore_record::Vec3::new(x, y, z)).unwrap();
     assert_eq!(class(0.0, 500.46, 0.05), Outside, "the notch");
     assert_eq!(class(0.0, 500.38, 0.05), Inside, "beside the notch");
+}
+
+/// #6472: a cradle whose trough, a cylinder of radius 100 along y with its axis at x = 109,
+/// z = 100, touches the bottom plane along x = 109 (where the cradle's bottom is split), is
+/// joined with a box [20, 198] x [20, 70] x [0, 25] that fills the trough. The bottom face of the
+/// cradle inside the box lies on the box's bottom, and every point the union classifies on its
+/// edges is on the box's boundary; a ray fired from the one on the split line runs along the
+/// box's edge there, missed its start and found the box's inside, so the union deleted the face
+/// and refused the join ("the union deleted face 8 and the solid it bounded merged into the
+/// outside"). Points on the other body's boundary are not classified to a region now, and the
+/// join builds. It adds the trough's 50 mm between y = 20 and 70: its cross-section is the
+/// circle's segment below z = 25, 75 from the axis, S = 100² acos(0.75) - 75 sqrt(100² - 75²).
+/// The design is the reporter's `YooPai_FilBox_4L_Cradle` up to that join.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cradle-trough-fill-union.sc");
+    let mut s = Session::default();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(opened["errors"], 0, "{opened}");
+    let joined = volume(&s, "Body1");
+    s.execute("timeline.roll_to", &json!({"feature": "Extrude3"})).unwrap();
+    let cradle = volume(&s, "Body1");
+    let segment = 100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let want = cradle + 50.0 * segment;
+    assert!((joined - want).abs() < 1e-6, "{joined} against {want} (cradle {cradle})");
 }
