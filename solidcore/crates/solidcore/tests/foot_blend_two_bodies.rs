@@ -13,7 +13,9 @@
 //! tries is left unproved), and a web too low for the leg (a station with no toe) are refused
 //! with the leg that fits; two plates butted flush, and a face that leaves the joint away from
 //! the corner, meet in no corner; a joint off one of the faces, or over a hole in it, the same
-//! face twice, and a face on a region the kernel is unsure of are refused.
+//! face twice, and a face on a region the kernel is unsure of are refused. Two parts made by
+//! booleans (some edge uses without their uv curves, which a classification on the part would
+//! make in it) keep their file whether the bead is built or refused.
 //!
 //! The tolerances: a bead's edges lie within [`WELD_FIT_TOLERANCE`] of the exact toes and
 //! root (its section face is fitted to it); the plates' beads are planes, on which the
@@ -638,4 +640,64 @@ fn pocket_refused_with_the_leg_that_fits(bottom: f64) {
         .toes_on_bodies(&k, [&rod, &plate], [fit.size, LEG], &[])
         .unwrap();
     assert!(state(&k, &rod, &plate) == before, "a part changed");
+}
+
+/// Two parts made by booleans, which leave some edge uses without their uv curves (saved as
+/// none) that the kernel makes on demand when a point is classified on a face: an L of walls
+/// (x in [0, 50], y in [0, 10] and x in [0, 10], y in [0, 50], 40 high) standing on a separate
+/// floor ([-60, 60]^2 x [-10, 0], with a stub [40, 60]^2 x [0, 5] on its top). The walls' face
+/// at y = 10 and the floor's top meet along y = 10, z = 0. Both parts keep their file and their
+/// state through `of_faces`, `toes_on_bodies` and `body` where the bead is built (x from 20 to
+/// 45), and through `of_faces` where it is refused (the joint run on to x = 70, past the walls'
+/// end): each side is read on a copy of its part.
+#[test]
+fn parts_made_by_booleans_are_only_read_whether_the_bead_is_built_or_refused() {
+    use solidcore::boolean::api_brep::boolean_union;
+    let mut k = kernel();
+    let a = block(&mut k, [0.0; 3], [50.0, 10.0, 40.0]);
+    let b = block(&mut k, [0.0; 3], [10.0, 50.0, 40.0]);
+    let walls = boolean_union(&mut k, a, b).unwrap();
+    let plate = block(&mut k, [-60.0, -60.0, -10.0], [120.0, 120.0, 10.0]);
+    let stub = block(&mut k, [40.0, 40.0, 0.0], [20.0, 20.0, 5.0]);
+    let floor = boolean_union(&mut k, plate, stub).unwrap();
+    let without = [&walls, &floor]
+        .iter()
+        .any(|p| String::from_utf8_lossy(&smb(&k, p)).contains(" 9999999 "));
+    assert!(
+        without,
+        "every edge use of both parts has its uv curve: the test checks nothing"
+    );
+    let side = face_at(&k, &walls, [30.0, 10.0, 0.0], [30.0, 10.0, 40.0]);
+    let top = face_at(&k, &floor, [0.0, -60.0, 0.0], [-60.0, 0.0, 0.0]);
+    let before = state(&k, &walls, &floor);
+    let joint = line([20.0, 10.0, 0.0], [45.0, 10.0, 0.0]);
+    let blend = FootBlend::of_faces(&k, &walls, side, &floor, top, &joint).unwrap();
+    assert!(
+        state(&k, &walls, &floor) == before,
+        "a part changed in of_faces"
+    );
+    blend
+        .toes_on_bodies(&k, [&walls, &floor], [LEG, LEG], &[])
+        .unwrap();
+    assert!(
+        state(&k, &walls, &floor) == before,
+        "a part changed in toes_on_bodies"
+    );
+    blend
+        .body(&mut k, [LEG, LEG], 0.0, WELD_FIT_TOLERANCE)
+        .unwrap();
+    assert!(
+        state(&k, &walls, &floor) == before,
+        "a part changed in body"
+    );
+    let past = line([20.0, 10.0, 0.0], [70.0, 10.0, 0.0]);
+    let got = FootBlend::of_faces(&k, &walls, side, &floor, top, &past);
+    assert!(
+        got.is_err(),
+        "the joint past the walls' end was not refused"
+    );
+    assert!(
+        state(&k, &walls, &floor) == before,
+        "a part changed in a refused of_faces: {got:?}"
+    );
 }

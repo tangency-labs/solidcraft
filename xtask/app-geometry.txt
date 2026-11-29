@@ -860,7 +860,7 @@ crates/io/src/threemf.rs:flatten triangles
 crates/io/src/threemf.rs:indexed triangles
 crates/io/src/threemf.rs:parse_model triangles
 crates/io/src/threemf.rs:read_3mf triangles
-crates/io/src/threemf.rs:weld_tagged dot
+crates/io/src/threemf.rs:weld_tagged_lines dot
 crates/io/src/urdf.rs:append triangles
 crates/io/src/urdf.rs:inertial dot
 crates/io/src/urdf.rs:metres triangles
@@ -973,7 +973,8 @@ crates/kernel/src/fill.rs:conic_on dot
 crates/kernel/src/fill.rs:matched_patch dot
 crates/kernel/src/fill.rs:normal_curvature dot
 crates/kernel/src/fill.rs:planar cross,dot,normalized
-crates/kernel/src/helix.rs:helix_profile atan2,cross,dot,normalized
+crates/kernel/src/helix.rs:check_turns_clear atan2,cross,dot,normalized
+crates/kernel/src/helix.rs:helix_profile normalized
 crates/kernel/src/helix.rs:rot cross,dot
 crates/kernel/src/helix.rs:sweep_helix_mesh normalized,triangles
 crates/kernel/src/iges_in.rs:Tr::arc atan2
