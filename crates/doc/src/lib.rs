@@ -48,6 +48,7 @@ pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
 pub mod format;
 mod format_offsets;
+pub mod forms;
 pub mod frame;
 pub mod frame_cope;
 pub mod frame_corners;
@@ -162,10 +163,12 @@ pub mod thread_forms;
 pub mod tolerance;
 pub mod weld_fusion;
 pub mod weld_groove;
+pub mod weld_plug;
 pub mod weld_projection;
 pub mod weld_seam;
 pub mod weld_spot;
 pub mod weld_stake;
+pub mod weld_tolerance;
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;
@@ -225,6 +228,8 @@ pub use eval::curve_pick_error;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
 pub use eval::edge_refs;
+pub use eval::emboss_box;
+pub use eval::emboss_middle;
 pub use eval::emboss_placement;
 pub use eval::face_point_names;
 pub use eval::face_point_state;
@@ -243,6 +248,7 @@ pub use eval::parse_metric_thread;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
 pub use eval::reconcile_component_patterns;
+pub use eval::refined_symmetric_uses_half_walls;
 pub use eval::revolve_extent;
 pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
@@ -273,6 +279,7 @@ pub use names::FeatureId;
 pub use names::FeatureName;
 pub use names::SketchId;
 pub use names::copy_name;
+pub use params::DrivenParam;
 pub use params::ParamRow;
 pub use params::ParamUser;
 pub use params::cycles;
@@ -299,6 +306,8 @@ pub enum DocError {
     Expr(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("the {axis} axis does not lie in the sketch plane")]
+    WorldRevolveAxisOutsideSketchPlane { axis: &'static str },
     #[error("unknown {0}")]
     Unknown(String),
     #[error(transparent)]
