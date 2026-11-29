@@ -100,6 +100,7 @@ pub mod hole_stacks;
 pub mod joint_turn;
 pub mod keep_edge;
 pub mod label;
+pub mod line_split;
 pub mod measure;
 pub mod mesh;
 pub mod mesh_edit;

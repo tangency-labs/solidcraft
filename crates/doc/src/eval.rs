@@ -3739,6 +3739,10 @@ impl PlacementReads {
                 self.link_with_pins(doc, st, a, pinned_sketches);
                 self.link_with_pins(doc, st, b, pinned_sketches);
             }
+            L::FaceOffset { body, from, .. } => {
+                self.body(doc, st, body);
+                self.link_with_pins(doc, st, from, pinned_sketches);
+            }
             // In the sketch's own frame: the component's origin, axes and planes, its own axes, text.
             // A construction point is kept in its own component's frame: the sketch reads where
             // that component is placed (#12075).
@@ -4130,6 +4134,10 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
         L::Intersection { a, b } => {
             link_reads(st, a, read)?;
             link_reads(st, b, read)
+        }
+        L::FaceOffset { body: b, from, .. } => {
+            body(b, read)?;
+            link_reads(st, from, read)
         }
         // Kept in its own component's frame, which these reads do not follow: key on the whole model.
         L::ConstructionPoint { .. } => None,
@@ -8953,6 +8961,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         | ProfileSel::OffsetBoundaries { .. }
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
+        | ProfileSel::LinkedFaces { .. }
         | ProfileSel::SidedCurves { .. } => crate::profile_selection_indices_lenient(ss, sel)?
             .0
             .into_iter()
@@ -9910,6 +9919,13 @@ fn apply_traced_with(
         }
         for (k, t) in tools.into_iter().enumerate() {
             let name = new_name(state, f, k);
+            // A pipe that is a body of its own, and a pattern's or mirror's copy of one, still
+            // answers to the numbered names it was saved under (#12485).
+            let pipe = |id: u64| {
+                let g = if id == f.id { Some(f) } else { doc.feature(id) };
+                g.is_some_and(|g| matches!(g.kind, FeatureKind::Pipe { .. }))
+            };
+            let t = t.with_numbered_names(f.id, pipe);
             state.bodies.push(ModelBody::traced_new(name, t, f.id));
         }
         return Ok(());
@@ -15025,15 +15041,14 @@ fn feature_tools_with_constructor(
             }
             regions.iter().map(|r| Ok(tool(r, kernel::sweep_with(&ss.plane, r, &segs, &ctl)?))).collect()
         }
-        FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, operation, .. } => {
+        FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, .. } => {
             let r = val(vals, diameter, Kind::Length)? / 2.0;
             if !(r > 1e-6) {
                 return Err(DocError::Invalid("pipe diameter must be positive".into()));
             }
             let region = pipe_region(vals, r, wall)?;
             // Its faces are named as a sweep's caps and a cylinder's wall are (#14897).
-            let own_body = *operation == Operation::NewBody;
-            let tool = |body: Body| crate::lineage::pipe_tool(body, region.outer.segs.len(), own_body);
+            let tool = |body: Body| crate::lineage::pipe_tool(body, region.outer.segs.len());
             // The path is a chain of a body's edges (#16084), in the chain's own order, or the
             // curves of a sketch.
             let segs = match path_body {
@@ -20763,6 +20778,34 @@ pub(crate) fn with_retained_notes(doc: &Document, warning: Option<String>, f: &F
     warning
 }
 
+/// The bodies a Join takes part in: its stored `targets`, where the body a face extrude was
+/// made on is the body its face is on now. A join that split the face off with the material
+/// around it into a body of its own (`Body1 (2)`) moves the face's attachment there
+/// ([`Document::anchored_body`]), and the extrude joins the face's material, as one made on it
+/// afresh would.
+fn joined_face_targets(doc: &Document, st: &ModelState, f: &Feature, operation: Operation, targets: Vec<String>) -> Vec<String> {
+    let FeatureKind::Extrude { sketch, .. } = &f.kind else { return targets };
+    if operation != Operation::Join {
+        return targets;
+    }
+    let anchor = doc.feature(sketch.0).and_then(|sketch| match &sketch.kind {
+        FeatureKind::Sketch { plane, sketch } if sketch.links.iter().any(|link| link.auto_face) => crate::face_anchor::plane_face_anchor(plane),
+        _ => None,
+    });
+    let Some(anchor) = anchor else { return targets };
+    let Some(now) = doc.anchored_body(st, &anchor.target).map(|body| body.name.clone()).filter(|now| *now != anchor.target.body) else {
+        return targets;
+    };
+    let mut out: Vec<String> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let target = if target == anchor.target.body { now.clone() } else { target };
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
+}
+
 /// [`eval_feature`] for one kind of feature. `heal` is the tolerance heal preference the
 /// evaluation read once ([`Model::heals`]): Repair heals first as it says, whatever the
 /// preference became since.
@@ -20932,7 +20975,8 @@ fn eval_feature_kind(
         | FeatureKind::Loft { operation, targets, .. }
         | FeatureKind::Coil { operation, targets, .. }
         | FeatureKind::Sweep { operation, targets, .. } => {
-            refuse_ambiguous_targets(doc, st, f, &crate::plain(targets))?;
+            let targets = &joined_face_targets(doc, st, f, *operation, crate::plain(targets));
+            refuse_ambiguous_targets(doc, st, f, targets)?;
             let mut constructor = None;
             let mut to_body = Vec::new();
             let tools = feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning)?;
@@ -20959,9 +21003,9 @@ fn eval_feature_kind(
                 && let Some(c) = &constructor
             {
                 let reach: Vec<_> = tools.iter().map(|t| more::exact_box(&t.body)).collect();
-                more::surface_thin_layer_refused(st, &reach, &c.plane, c.interval, &crate::plain(targets))?;
+                more::surface_thin_layer_refused(st, &reach, &c.plane, c.interval, targets)?;
                 if *operation == Operation::Cut {
-                    more::surface_corner_graze_refused(f, st, &crate::plain(targets), c)?;
+                    more::surface_corner_graze_refused(f, st, targets, c)?;
                 }
                 st.cut_extents.insert(f.id, (c.plane, c.interval));
             }
@@ -20973,14 +21017,14 @@ fn eval_feature_kind(
                 && !st.surface_sheets.is_empty()
             {
                 let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
-                more::surface_taper_refused(st, &bodies, constructor.as_ref(), &crate::plain(targets), *operation)?;
+                more::surface_taper_refused(st, &bodies, constructor.as_ref(), targets, *operation)?;
             }
             // A cut square through flat panels of sheets made from surfaces goes into their outlines.
             if *operation == Operation::Cut && matches!(f.kind, FeatureKind::Extrude { .. }) && !st.surface_sheets.is_empty() {
                 let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
-                let handled = more::surface_prism_cut(f, st, &bodies, &crate::plain(targets), constructor.as_ref())?;
+                let handled = more::surface_prism_cut(f, st, &bodies, targets, constructor.as_ref())?;
                 if !handled.is_empty() {
-                    apply_beside_sheet_cut(doc, st, f, tools, *operation, &crate::plain(targets), &handled)?;
+                    apply_beside_sheet_cut(doc, st, f, tools, *operation, targets, &handled)?;
                     unchanged(st, warning);
                     return Ok(());
                 }
@@ -20992,14 +21036,14 @@ fn eval_feature_kind(
                 && to_body.is_empty()
                 && matches!(f.kind, FeatureKind::Extrude { .. })
                 && !st.surface_sheets.is_empty()
-                && !more::surface_sheet_join(f, st, &crate::plain(targets), constructor.as_ref())?.is_empty()
+                && !more::surface_sheet_join(f, st, targets, constructor.as_ref())?.is_empty()
             {
                 return Ok(());
             }
             // A Join extrude to an object joins that object too (#6424): the tool and the body
             // it runs to are one body, not only the body the profile was sketched on.
             let extra: Vec<String> = if *operation == Operation::Join { to_body } else { Vec::new() };
-            apply_traced_with(doc, st, f, tools, *operation, &crate::plain(targets), &extra)?;
+            apply_traced_with(doc, st, f, tools, *operation, targets, &extra)?;
             unchanged(st, warning);
             Ok(())
         }

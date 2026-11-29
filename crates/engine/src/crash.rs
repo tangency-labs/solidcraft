@@ -319,8 +319,12 @@ fn frames(bt: &str) -> Vec<String> {
             out.push(sym.to_string());
         }
     }
-    // Drop the hook and the panic machinery on top (everything up to where the panic began),
-    // everything below the thread's start, and the standard library's own frames between.
+    clean(out)
+}
+
+/// Drops the hook and the panic machinery on top (everything up to where the panic began),
+/// everything below the thread's start, and the standard library's own frames between.
+fn clean(out: Vec<String>) -> Vec<String> {
     let entry = ["panicking::begin_panic", "panic::panic_any", "rust_begin_unwind", "core::panicking::", "__rust_end_short_backtrace"];
     let skip = out.iter().take(40).rposition(|f| entry.iter().any(|e| f.contains(e))).map_or(0, |i| i + 1);
     let mut v: Vec<String> = out.into_iter().skip(skip).collect();
@@ -330,6 +334,17 @@ fn frames(bt: &str) -> Vec<String> {
     v.retain(|f| !f.contains("(rustc/"));
     v.truncate(MAX_FRAMES);
     v
+}
+
+/// This run's backtrace as frames: named from the app bundle's symbol index when it carries one
+/// ([`crate::crash_symbols`], the stripped release app), else from the running binary's own
+/// symbol table, as a development build has.
+fn backtrace_frames() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(frames) = crate::crash_symbols::frames() {
+        return clean(frames);
+    }
+    frames(&Backtrace::force_capture().to_string())
 }
 
 /// Install the panic hook and start this run's journal; reports the runs that crashed without a
@@ -719,7 +734,7 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
         return quiet;
     }
     let thread = std::thread::current().name().unwrap_or("(unnamed)").to_string();
-    let backtrace = frames(&Backtrace::force_capture().to_string());
+    let backtrace = backtrace_frames();
     let p = Panic { message, location, thread, backtrace, recovered, on_pool, signature: sig };
     let suppress = if in_command {
         // Reported with the design and the command when the outermost command ends.
@@ -906,7 +921,8 @@ pub(crate) fn command_done(
         let kind = if p.recovered { "kernel_panic_recovered" } else { "command_panic" };
         let (openable, left_out) = drawing::openable(before);
         // A container, as the design's own file is: it carries binary data a JSON design can't.
-        let design = solidcraft_io::write_design_container(&openable).ok();
+        // Kept even when it would not open again: that may be the fault.
+        let design = solidcraft_io::write_design_container_as_is(&openable).ok();
         let replay = json!({ "commands": [{ "command": id, "params": params }], "ids": ids });
         let recent = if journaled { read_live_journal(state).recent } else { Vec::new() };
         let extra = Extra {
