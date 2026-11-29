@@ -167,6 +167,17 @@ impl Lineage {
         Lineage::of(tool, Operand::Made(vec![Vec::new(); tool.face_count()]))
     }
 
+    /// A modelled thread's groove `tool`: one screw sweep's square ends named `start` and `end`,
+    /// as a sweep's caps are, its other faces with no role, as [`Lineage::unnamed`] leaves them.
+    /// The flat face a groove leaves where it stops inside its face is then named exactly and
+    /// takes a sketch (#6578). A tool made by more than the sweep (grooves joined for several
+    /// starts or both hands, whose ends nothing tells apart, or a groove trimmed at a shoulder)
+    /// stays unnamed.
+    pub(crate) fn groove(tool: &Body) -> Lineage {
+        let roles = tool.history().and_then(|history| ProfileRoles::swept(None, None).of(history)).filter(|roles| roles.len() == tool.face_count());
+        roles.map_or_else(|| Lineage::unnamed(tool), |roles| Lineage::of(tool, Operand::Made(roles)))
+    }
+
     /// The lineages of `pieces`, the lumps of `whole` (whose lineage is `lineage`): their faces
     /// named after the whole's, worked out once for the whole, so pieces of one face that end up
     /// in different bodies are told apart. `None` for a piece whose history is not known.
