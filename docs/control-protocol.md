@@ -404,8 +404,8 @@ the summary component, using explicit specimen newest metadata. The
 native menu and activate its footer. These specimens are not persistent engine
 results; actual production sources currently supply at most three Mode items.
 
-For tests of a lost graphics device, `ui.gpu_fixture {"action":"lose_device"}` destroys the
-window's graphics device on the next frame, as a driver reset would lose it. On SolidCraft's own
+For tests of a lost graphics device, `ui.gpu_fixture {"action":"lose_device"}` reports the
+window's graphics device lost on the next frame, as a driver reset is reported. On SolidCraft's own
 window runner the app makes a new device and keeps the designs as they are; on eframe's runner it
 closes and starts again. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
 devices replaced this session), `software` (the session now draws on the software renderer),

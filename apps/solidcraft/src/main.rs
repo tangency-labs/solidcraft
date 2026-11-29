@@ -315,15 +315,15 @@ impl eframe::App for App {
             }
             return;
         }
-        // `ui.gpu_fixture lose_device`: the device goes as a driver reset would take it.
+        // `ui.gpu_fixture lose_device`: the window device's loss is reported as its lost callback
+        // reports a driver reset. The device itself is not destroyed: `Device::destroy` on
+        // Direct3D 12 leaves the device's objects waiting on work that never finishes, so dropping
+        // them never returns, which a driver reset (a removed device) doesn't do.
         if std::mem::take(&mut self.solve.graphics.lose_device)
-            && let Some(rs) = frame.wgpu_render_state()
+            && let Some(gpu) = &self.gpu
         {
-            log::warn!("graphics: destroying the window's device, as ui.gpu_fixture asked");
-            rs.device.destroy();
-            if let Some(gpu) = &self.gpu {
-                gpu.lost.mark("Destroyed: ui.gpu_fixture");
-            }
+            log::warn!("graphics: the window's device is reported lost, as ui.gpu_fixture asked");
+            gpu.lost.mark("Lost: ui.gpu_fixture");
         }
         self.watch_device();
         self.continue_recovery(ctx);

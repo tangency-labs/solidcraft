@@ -1168,8 +1168,8 @@ fn ui_icon_audit(_app: &mut SolveApp, p: &Value) -> Outcome {
     ok(json!({"requested": requested}))
 }
 
-/// `ui.gpu_fixture {action}`, for tests of a lost graphics device: `lose_device` destroys the
-/// window's device on the next frame, as a driver reset would lose it; `state` says how many lost
+/// `ui.gpu_fixture {action}`, for tests of a lost graphics device: `lose_device` reports the
+/// window's device lost on the next frame, as its lost callback reports a driver reset; `state` says how many lost
 /// devices this session replaced, whether it now draws on the software renderer, and whether the
 /// 3D view's pipelines took the model scene.
 fn ui_gpu_fixture(app: &mut SolveApp, p: &Value) -> Outcome {
