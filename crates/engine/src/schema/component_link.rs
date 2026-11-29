@@ -68,6 +68,24 @@ fn component<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ComponentRef>, D:
     component_key(d, "component")
 }
 
+/// `realign` of `component.update_links`, with the handler's message for anything else.
+fn realign<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(word) if matches!(word.as_str(), "names" | "materials" | "all") => Ok(Some(word)),
+        _ => Err(D::Error::custom(whole("`realign` must be names, materials or all"))),
+    }
+}
+
+/// `dry_run` of `component.update_links`, with the handler's message for anything else.
+fn dry_run<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(flag) => Ok(Some(flag)),
+        _ => Err(D::Error::custom(whole("`dry_run` must be true or false"))),
+    }
+}
+
 /// `occurrence`, a placement by its id, with the handler's message for anything else.
 fn placement<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     Value::deserialize(d)?.as_u64().map(Some).ok_or_else(|| D::Error::custom(whole("`occurrence` must be a placement id")))
@@ -431,10 +449,36 @@ pub struct UpdateLinksKeys {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "linked_bodies_schema")]
     pub linked_bodies: Option<String>,
+    /// Also bring the linked designs' bodies, as the design holds them, back in line with the
+    /// linked files: `names` makes each body follow the body it is in the linked design (told by
+    /// its name when that is the same and unique, else by its volume and centre of mass in the
+    /// design's own frame, one to one, also when the design has more or fewer bodies than before;
+    /// an ambiguous body is refused and left as it is), then take the name the design gives it
+    /// (swaps and chains of names included); `materials` gives each body its design's material,
+    /// also over a material chosen in this design, and imports the material definitions this
+    /// design lacks; `all` does both. Only linked designs are realigned, not STEP or importer
+    /// links. The whole update, with this, is one undo step. Left out: the update runs as it
+    /// always did.
+    #[serde(default, deserialize_with = "realign", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "realign_schema")]
+    pub realign: Option<String>,
+    /// Change nothing: read the linked designs and report what the update (and `realign`) would
+    /// change, as `updated`, `unchanged` and `realigned` say. Default false.
+    #[serde(default, deserialize_with = "dry_run", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "dry_run_schema")]
+    pub dry_run: Option<bool>,
 }
 
 fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type": "string", "enum": ["all", "folder"]})
+}
+
+fn dry_run_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"type": "boolean"})
+}
+
+fn realign_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"type": "string", "enum": ["names", "materials", "all"]})
 }
 
 /// `component.update_links`' parameters: [`UpdateLinksKeys`], with `component` and `components`
@@ -477,6 +521,53 @@ pub struct UpdateLinksResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// With `realign`: every change it made, or, with `dry_run`, would make.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub realigned: Vec<RealignChange>,
+    /// With `realign`: what it did not realign, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RealignRefusal>,
+    /// Set (true) when `dry_run` ran: nothing was changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// One change `component.update_links` with `realign` makes to a linked component.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RealignChange {
+    /// The linked component, by id.
+    pub component: u64,
+    /// The component's name.
+    pub name: String,
+    /// What changed: `identity` (a body now follows the body it is in the linked design, though
+    /// that design lists or names it otherwise), `name` (a body takes its design's name),
+    /// `material` (a body takes its design's material) or `material_definition` (a material the
+    /// design defines is added to this design's library).
+    pub kind: String,
+    /// The body this design calls it (`name`: the name before; `material_definition`: the
+    /// body of the linked design that uses it).
+    pub body: String,
+    /// What it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// What it is, or would be.
+    pub to: String,
+    /// How the body was told from the others of its design: `name` or `geometry`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_by: Option<String>,
+}
+
+/// What `component.update_links` with `realign` left as it was.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RealignRefusal {
+    /// The linked component, by id.
+    pub component: u64,
+    /// The component's name.
+    pub name: String,
+    /// The bodies concerned, by the names the linked design gives them or this design gives them.
+    pub bodies: Vec<String>,
+    /// Why.
+    pub reason: String,
 }
 
 /// A linked design `component.update_links` could not read: its component keeps its bodies.
@@ -846,6 +937,106 @@ pub enum LinkInfo {
         state: LinkState,
         reason: String,
     },
+}
+
+/// Compare what linked components hold of their designs with the design files on disk, and
+/// change nothing. Without `component`, every linked component is checked.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct LinksCheckParams {
+    /// One linked component, by id or name.
+    #[serde(default, deserialize_with = "component", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentRef")]
+    pub component: Option<ComponentRef>,
+}
+
+/// What `component.links_check` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LinksCheckResult {
+    /// One entry per linked component checked.
+    pub links: Vec<LinkCheck>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Where a linked component stands against its design file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkCheckStatus {
+    /// The file is what the link last read, and the bodies are as it gives them.
+    Clean,
+    /// The file is no longer what the link last read (`component.update_links` reads it again).
+    Stale,
+    /// The file is what the link last read, but a body here differs from the file's, or a
+    /// material it uses is missing from this design.
+    Diverged,
+    /// Not compared: the file can't be read, is not a design, or the link holds no bodies.
+    Unchecked,
+}
+
+/// One linked component against its design file.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LinkCheck {
+    /// The component, by id.
+    pub component: u64,
+    pub name: Option<String>,
+    /// The link as stored.
+    pub path: String,
+    pub status: LinkCheckStatus,
+    /// Whether the file is no longer what this design last read, as `component.links` says;
+    /// null when that can't be told.
+    pub changed: Option<bool>,
+    /// Why the link was not compared (`unchecked`), or could not be told apart further.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What differs, among `names`, `materials`, `geometry` and `bodies` (a body added to or
+    /// removed from the design).
+    pub diverged: Vec<String>,
+    /// The bodies that differ.
+    pub bodies: Vec<BodyDrift>,
+    /// Materials the design file defines that this design's library lacks.
+    pub missing_materials: Vec<MissingMaterial>,
+    /// What the check noticed.
+    pub warnings: Vec<String>,
+}
+
+/// A body that differs between this design and its design file.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyDrift {
+    /// The body as this design names it; null for a body only the file has.
+    pub body: Option<String>,
+    /// The body as the file names it; null for a body only this design has.
+    pub child: Option<String>,
+    /// How the two were told to be one body: `name` (the same name, unique on both sides) or
+    /// `geometry` (the same volume and centre of mass, one to one). Null when they were not.
+    pub matched_by: Option<String>,
+    /// How they differ, among `name`, `material`, `geometry`, `added` (only the file has it),
+    /// `removed` (only this design has it) and `ambiguous` (the geometry fits several bodies,
+    /// so it is not told which).
+    pub differs: Vec<String>,
+    /// The material this design gives the body.
+    pub material: Option<String>,
+    /// The material the file gives it.
+    pub child_material: Option<String>,
+    /// The volume this design holds, in mm³.
+    pub volume_mm3: Option<f64>,
+    /// The volume the file gives, in mm³.
+    pub child_volume_mm3: Option<f64>,
+    /// The centre of mass this design holds, in the design file's own frame, in mm.
+    pub center_mm: Option<[f64; 3]>,
+    /// The centre of mass the file gives, in mm.
+    pub child_center_mm: Option<[f64; 3]>,
+}
+
+/// A material a design file defines that this design's library lacks.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MissingMaterial {
+    pub name: String,
+    /// Density, g/cm³.
+    pub density_g_cm3: f64,
+    /// The bodies of the file that use it.
+    pub bodies: Vec<String>,
 }
 
 /// Move a component's history, subcomponents and their joints into a design file of its own and

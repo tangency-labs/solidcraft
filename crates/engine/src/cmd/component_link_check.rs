@@ -1,0 +1,833 @@
+//! `component.links_check`, and what `component.update_links` does with `realign` (#24249).
+//!
+//! A linked component holds a copy of its design's bodies: their B-rep records, the names this
+//! design gives them, the materials they take and what the link last took from each. The check
+//! reads the design file again (as Update Links does, through the same readers and the same
+//! folder rules) and says where the two differ, without changing anything. Whether the file is no
+//! longer what the link read is `component.links`' own answer (its `changed`), not worked out again.
+//!
+//! Bodies are told apart by identity first: the same name, once on each side. The others by
+//! geometry: the same volume and centre of mass in the design's own frame, within a tolerance,
+//! each body with one other and refused where it fits several. Never by place in the list.
+//!
+//! `realign` runs inside Update Links: the update replaces the bodies as it always did, except
+//! that, with `names`, a body that changed name in its design (or moved in its list) is found by
+//! that identity or that geometry and keeps what this design says of it (joints, features,
+//! materials) instead of what the place in the list used to carry. Then the bodies take the names
+//! the design gives them (through `body.rename`'s own rename), and with `materials` the materials,
+//! importing the definitions this design lacks.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde_json::{Value, json};
+use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties};
+
+use super::{
+    ImportSource, LinkedRead, Opening, SourceProperties, component_key, feature_body_context, inherit_material, link_inherited_linked_copies,
+    link_refused, linked_stem, list_links, material_fingerprint, old_source_body_names, read_link, reply, resolve, same_material_properties,
+    source_bodies,
+};
+use crate::params::bad;
+use crate::schema::component_link::{BodyDrift, LinkCheck, LinkCheckStatus, LinksCheckResult, MissingMaterial, RealignChange, RealignRefusal};
+use crate::{Result, Session};
+
+/// Volumes closer than this, relative to their size, are the same.
+const VOLUME_TOLERANCE: f64 = 1e-5;
+/// Centres of mass closer than this (mm) are the same.
+const CENTER_TOLERANCE_MM: f64 = 1e-3;
+
+/// A body's volume (mm³) and centre of mass (mm), in the frame of the design file it comes from.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    volume: f64,
+    center: [f64; 3],
+}
+
+impl Shape {
+    /// Whether `other` is this solid: the same volume and centre of mass, within measuring noise.
+    fn same(&self, other: &Shape) -> bool {
+        (self.volume - other.volume).abs() <= VOLUME_TOLERANCE * (1.0 + self.volume.abs().max(other.volume.abs()))
+            && self.center.iter().zip(&other.center).all(|(a, b)| (a - b).abs() <= CENTER_TOLERANCE_MM)
+    }
+}
+
+/// A body of a design's payload: the name its source gives it, and its shape when it can be measured.
+#[derive(Clone, Debug)]
+struct Held {
+    name: String,
+    shape: Option<Shape>,
+}
+
+/// The shapes of the bodies a payload (STEP text or records) builds, in order.
+fn payload_shapes(step: &str, records: Option<&solidcraft_kernel::ImportRecords>) -> Option<Vec<Option<Shape>>> {
+    let import = match records {
+        Some(records) => solidcraft_kernel::records_import_shared(records).ok()?,
+        None if !step.is_empty() => solidcraft_kernel::step_import_shared(step).ok()?,
+        None => return None,
+    };
+    Some(import_shapes(&import))
+}
+
+/// The shapes of the bodies of an import already read, in order.
+fn import_shapes(import: &solidcraft_kernel::StepImport) -> Vec<Option<Shape>> {
+    import
+        .bodies
+        .iter()
+        .map(|b| {
+            solidcraft_kernel::measure_mass(&b.body).ok().map(|m| Shape { volume: m.volume, center: [m.centroid.x, m.centroid.y, m.centroid.z] })
+        })
+        .collect()
+}
+
+/// `names` as bodies with these `shapes`; with no shapes where there are not as many.
+fn with_shapes(names: Vec<String>, shapes: Option<Vec<Option<Shape>>>) -> Vec<Held> {
+    match shapes.filter(|shapes| shapes.len() == names.len()) {
+        Some(shapes) => names.into_iter().zip(shapes).map(|(name, shape)| Held { name, shape }).collect(),
+        None => names.into_iter().map(|name| Held { name, shape: None }).collect(),
+    }
+}
+
+/// The bodies of a payload, `names` giving each its name; with no shapes where the payload does
+/// not build as many bodies as there are names.
+fn held_bodies(step: &str, records: Option<&solidcraft_kernel::ImportRecords>, names: Vec<String>) -> Vec<Held> {
+    with_shapes(names, payload_shapes(step, records))
+}
+
+/// The bodies of an import already read, `names` giving each its name.
+fn held_of_import(import: &solidcraft_kernel::StepImport, names: Vec<String>) -> Vec<Held> {
+    with_shapes(names, Some(import_shapes(import)))
+}
+
+/// How two bodies were told to be one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Via {
+    /// The same name, once on each side.
+    Name,
+    /// The same volume and centre of mass, and no other body that fits either.
+    Geometry,
+}
+
+impl Via {
+    fn word(self) -> &'static str {
+        match self {
+            Via::Name => "name",
+            Via::Geometry => "geometry",
+        }
+    }
+}
+
+/// What [`pair_bodies`] made of two lists of bodies.
+struct Pairing {
+    /// `(held, file, how)`, in the file's order: one body of each, never twice.
+    pairs: Vec<(usize, usize, Via)>,
+    /// Bodies of `held` whose geometry fits several bodies of the file, or one that fits another
+    /// body of `held` as well: not told, and left unpaired.
+    ambiguous: Vec<(usize, Vec<usize>)>,
+    /// Bodies of `held` nothing in the file is.
+    unmatched_held: Vec<usize>,
+    /// Bodies of the file nothing in `held` is.
+    unmatched_file: Vec<usize>,
+}
+
+/// Pair the bodies of `held` (what a design holds) with those of `file` (what the design file
+/// gives), one to one: first those with the same name, unique on both sides, then those with the
+/// same volume and centre of mass that fit no other body. A body that fits several is not paired.
+fn pair_bodies(held: &[Held], file: &[Held]) -> Pairing {
+    let unique = |bodies: &[Held]| -> HashMap<String, usize> {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for body in bodies {
+            *counts.entry(body.name.as_str()).or_insert(0) += 1;
+        }
+        bodies
+            .iter()
+            .enumerate()
+            .filter(|(_, body)| !body.name.is_empty() && counts.get(body.name.as_str()) == Some(&1))
+            .map(|(i, body)| (body.name.clone(), i))
+            .collect()
+    };
+    let (held_names, file_names) = (unique(held), unique(file));
+    let mut found: Vec<Option<(usize, Via)>> = vec![None; held.len()];
+    let mut taken = vec![false; file.len()];
+    for (i, body) in held.iter().enumerate() {
+        if held_names.get(&body.name) == Some(&i)
+            && let Some(&j) = file_names.get(&body.name)
+        {
+            if let Some(slot) = found.get_mut(i) {
+                *slot = Some((j, Via::Name));
+            }
+            if let Some(flag) = taken.get_mut(j) {
+                *flag = true;
+            }
+        }
+    }
+    let free_held: Vec<usize> = (0..held.len()).filter(|i| found.get(*i).is_some_and(Option::is_none)).collect();
+    let free_file: Vec<usize> = (0..file.len()).filter(|j| !taken.get(*j).copied().unwrap_or(true)).collect();
+    let fits = |i: usize, j: usize| match (held.get(i).and_then(|b| b.shape.as_ref()), file.get(j).and_then(|b| b.shape.as_ref())) {
+        (Some(a), Some(b)) => a.same(b),
+        _ => false,
+    };
+    let mut ambiguous: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &i in &free_held {
+        let candidates: Vec<usize> = free_file.iter().copied().filter(|&j| fits(i, j)).collect();
+        if candidates.len() == 1 && free_held.iter().filter(|&&k| fits(k, candidates[0])).count() == 1 {
+            if let Some(slot) = found.get_mut(i) {
+                *slot = Some((candidates[0], Via::Geometry));
+            }
+        } else if !candidates.is_empty() {
+            ambiguous.push((i, candidates));
+        }
+    }
+    let mut pairs: Vec<(usize, usize, Via)> = found.iter().enumerate().filter_map(|(i, m)| m.map(|(j, via)| (i, j, via))).collect();
+    pairs.sort_by_key(|(_, j, _)| *j);
+    let matched_file: HashSet<usize> = pairs.iter().map(|(_, j, _)| *j).collect();
+    let ambiguous_held: HashSet<usize> = ambiguous.iter().map(|(i, _)| *i).collect();
+    let ambiguous_file: HashSet<usize> = ambiguous.iter().flat_map(|(_, candidates)| candidates.iter().copied()).collect();
+    let unmatched_held = (0..held.len()).filter(|i| found.get(*i).is_some_and(Option::is_none) && !ambiguous_held.contains(i)).collect();
+    let unmatched_file = (0..file.len()).filter(|j| !matched_file.contains(j) && !ambiguous_file.contains(j)).collect();
+    Pairing { pairs, ambiguous, unmatched_held, unmatched_file }
+}
+
+/// Whether a body of this design that has the material `parent` takes what its design file
+/// gives: the same built-in material, or a definition with the same properties (this design may
+/// hold it as a `(linked N)` copy of the same name).
+fn materials_agree(doc: &Document, parent: &str, source: &SourceProperties) -> bool {
+    match &source.definition {
+        None => parent.eq_ignore_ascii_case(&source.material),
+        Some(definition) => doc.user_material(parent).is_some_and(|held| {
+            linked_stem(&held.name).eq_ignore_ascii_case(linked_stem(&definition.name)) && same_material_properties(definition, held)
+        }),
+    }
+}
+
+/// `component.links_check`.
+pub(super) fn links_check(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "component.links_check";
+    let only = match p.get("component") {
+        None => None,
+        Some(_) => Some(component_key(s, p, "component", cmd)?),
+    };
+    if let Some(c) = only
+        && !s.doc.links.contains_key(&c)
+    {
+        let name = s.doc.components.iter().find(|x| x.id == c).map_or_else(|| c.to_string(), |x| x.name.clone());
+        return Err(bad(cmd, format!("{name}: that component is not linked to a design")));
+    }
+    // A linked design saved without the bodies of its own links reads them as it opens.
+    let _reading = Opening::enter(s.path.as_deref(), LinkedRead::All);
+    // Which files are no longer what their link read is `component.links`' own comparison.
+    let listing = list_links(s, &json!({}))?;
+    let s = &*s;
+    let validation = s.validation();
+    let mut links = Vec::new();
+    for (comp, link) in &s.doc.links {
+        if only.is_some_and(|c| c != *comp) {
+            continue;
+        }
+        if solidcraft_doc::progress::cancelled() {
+            break;
+        }
+        let changed = listing["links"]
+            .as_array()
+            .and_then(|all| all.iter().find(|entry| entry["component"].as_u64() == Some(*comp)))
+            .and_then(|entry| entry["changed"].as_bool());
+        links.push(check_link(s, *comp, link, changed, validation));
+    }
+    reply(cmd, LinksCheckResult { links, param_warnings: Vec::new() })
+}
+
+/// One link against its design file.
+fn check_link(s: &Session, comp: u64, link: &DesignLink, changed: Option<bool>, validation: solidcraft_kernel::Validation) -> LinkCheck {
+    let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
+    let mut check = LinkCheck {
+        component: comp,
+        name,
+        path: link.path.clone(),
+        status: LinkCheckStatus::Unchecked,
+        changed,
+        reason: None,
+        diverged: Vec::new(),
+        bodies: Vec::new(),
+        missing_materials: Vec::new(),
+        warnings: Vec::new(),
+    };
+    match compare(s, comp, link, validation, &mut check) {
+        Ok(()) => {
+            check.status = if changed == Some(true) {
+                LinkCheckStatus::Stale
+            } else if check.diverged.is_empty() && check.missing_materials.is_empty() {
+                LinkCheckStatus::Clean
+            } else {
+                LinkCheckStatus::Diverged
+            };
+        }
+        Err(why) => {
+            // A file that changed is stale whether or not its bodies can be compared.
+            check.status = if changed == Some(true) { LinkCheckStatus::Stale } else { LinkCheckStatus::Unchecked };
+            check.reason = Some(why);
+        }
+    }
+    check
+}
+
+/// Fill `check` with how the bodies `link` holds differ from the design file it names, or say why
+/// they can't be compared.
+fn compare(
+    s: &Session,
+    comp: u64,
+    link: &DesignLink,
+    validation: solidcraft_kernel::Validation,
+    check: &mut LinkCheck,
+) -> std::result::Result<(), String> {
+    let own = s.path.as_deref();
+    if link.path.is_empty() {
+        return Err("its design came from this session and has no file".into());
+    }
+    if !link.is_design() {
+        return Err("the file is a STEP file or an importer's, not a design: only its change is told".into());
+    }
+    link_refused(own, &link.path).map_err(|e| e.to_string())?;
+    let file = resolve(own, &link.path);
+    let gone = || "its linked bodies are gone; break the link or insert the design again".to_string();
+    let feature = s.doc.feature(link.feature).filter(|f| f.component == comp).ok_or_else(gone)?;
+    let FeatureKind::Import { step, records, .. } = &feature.kind else { return Err(gone()) };
+    let shown = file.display().to_string();
+    let held_names = old_source_body_names(step, records.as_deref(), &shown, solidcraft_io::StepNames::default())
+        .filter(|names| !names.is_empty())
+        .ok_or_else(|| "this design holds none of its bodies (it was saved without them): run component.update_links".to_string())?;
+    let held = held_bodies(step, records.as_deref(), held_names);
+    let bytes = read_link(&file, own, false).map_err(|e| e.to_string())?;
+    // Read as Update Links reads it: a link that keeps the design's components holds the bodies of
+    // each component's first placement only, so the file's bodies are taken the same way.
+    let structure = super::tree::Keep::of(link.tree.as_ref()).structure();
+    let ((_, read, _, _, properties, _, notes), _, _) =
+        source_bodies(&file, &bytes, link, false, validation, structure, false).map_err(|e| e.to_string())?;
+    check.warnings.extend(read.warnings.iter().cloned());
+    check.warnings.extend(notes);
+    let file_bodies = held_of_import(&read.import, read.body_names.clone());
+    let (effective, _) = feature_body_context(s, link.feature);
+    let assembly = |i: usize| effective.get(i).filter(|n| !n.is_empty()).cloned().or_else(|| held.get(i).map(|b| b.name.clone())).unwrap_or_default();
+    let volume = |shape: Option<&Shape>| shape.map(|x| x.volume);
+    let center = |shape: Option<&Shape>| shape.map(|x| x.center);
+    let pairing = pair_bodies(&held, &file_bodies);
+    let (mut names, mut materials, mut geometry, mut bodies) = (false, false, false, false);
+    for &(i, j, via) in &pairing.pairs {
+        let (Some(mine), Some(theirs)) = (held.get(i), file_bodies.get(j)) else { continue };
+        let body = assembly(i);
+        let parent_material = s.doc.body_material(&body);
+        let source = properties.get(j);
+        let mut differs: Vec<String> = Vec::new();
+        if body != theirs.name {
+            differs.push("name".into());
+            names = true;
+        }
+        if source.is_some_and(|source| !materials_agree(&s.doc, &parent_material, source)) {
+            differs.push("material".into());
+            materials = true;
+        }
+        if let (Some(a), Some(b)) = (&mine.shape, &theirs.shape)
+            && !a.same(b)
+        {
+            differs.push("geometry".into());
+            geometry = true;
+        }
+        if !differs.is_empty() {
+            check.bodies.push(BodyDrift {
+                body: Some(body),
+                child: Some(theirs.name.clone()),
+                matched_by: Some(via.word().into()),
+                differs,
+                material: Some(parent_material),
+                child_material: source.map(|source| source.material.clone()),
+                volume_mm3: volume(mine.shape.as_ref()),
+                child_volume_mm3: volume(theirs.shape.as_ref()),
+                center_mm: center(mine.shape.as_ref()),
+                child_center_mm: center(theirs.shape.as_ref()),
+            });
+        }
+    }
+    for &i in &pairing.unmatched_held {
+        let Some(mine) = held.get(i) else { continue };
+        let body = assembly(i);
+        check.bodies.push(BodyDrift {
+            material: Some(s.doc.body_material(&body)),
+            body: Some(body),
+            child: None,
+            matched_by: None,
+            differs: vec!["removed".into()],
+            child_material: None,
+            volume_mm3: volume(mine.shape.as_ref()),
+            child_volume_mm3: None,
+            center_mm: center(mine.shape.as_ref()),
+            child_center_mm: None,
+        });
+        bodies = true;
+    }
+    for (i, candidates) in &pairing.ambiguous {
+        let Some(mine) = held.get(*i) else { continue };
+        let body = assembly(*i);
+        let fitting: Vec<String> = candidates.iter().filter_map(|j| file_bodies.get(*j)).map(|b| b.name.clone()).collect();
+        check.bodies.push(BodyDrift {
+            material: Some(s.doc.body_material(&body)),
+            body: Some(body),
+            child: Some(fitting.join(", ")),
+            matched_by: None,
+            differs: vec!["ambiguous".into()],
+            child_material: None,
+            volume_mm3: volume(mine.shape.as_ref()),
+            child_volume_mm3: None,
+            center_mm: center(mine.shape.as_ref()),
+            child_center_mm: None,
+        });
+        bodies = true;
+    }
+    for &j in &pairing.unmatched_file {
+        let Some(theirs) = file_bodies.get(j) else { continue };
+        check.bodies.push(BodyDrift {
+            body: None,
+            child: Some(theirs.name.clone()),
+            matched_by: None,
+            differs: vec!["added".into()],
+            material: None,
+            child_material: properties.get(j).map(|source| source.material.clone()),
+            volume_mm3: None,
+            child_volume_mm3: volume(theirs.shape.as_ref()),
+            center_mm: None,
+            child_center_mm: center(theirs.shape.as_ref()),
+        });
+        bodies = true;
+    }
+    // Materials the file defines that this design's library does not have.
+    let mut missing: BTreeMap<String, (f64, Vec<String>)> = BTreeMap::new();
+    for (j, source) in properties.iter().enumerate() {
+        let Some(definition) = &source.definition else { continue };
+        if s.doc.material_name(&definition.name).is_none() {
+            let user = file_bodies.get(j).map_or_else(|| format!("#{j}"), |b| b.name.clone());
+            missing.entry(definition.name.clone()).or_insert_with(|| (definition.density, Vec::new())).1.push(user);
+        }
+    }
+    materials |= !missing.is_empty();
+    check.missing_materials = missing.into_iter().map(|(name, (density, bodies))| MissingMaterial { name, density_g_cm3: density, bodies }).collect();
+    for (flag, word) in [(names, "names"), (materials, "materials"), (geometry, "geometry"), (bodies, "bodies")] {
+        if flag {
+            check.diverged.push(word.into());
+        }
+    }
+    Ok(())
+}
+
+/// What `component.update_links` decided about the bodies of a link, for its `realigned` and
+/// `refused` lists.
+pub(super) enum Event {
+    /// A body of this design now follows the body it is in the linked design.
+    Followed { component: u64, name: String, body: String, was: String, now: String, via: Via },
+    /// Bodies the update could not tell apart or match.
+    Refused { component: u64, name: String, bodies: Vec<String>, reason: String },
+}
+
+/// What `component.update_links` was asked to realign, and what it noted on the way.
+#[derive(Default)]
+pub(super) struct RealignState {
+    /// Bodies follow their identity, then take their design's names.
+    pub(super) names: bool,
+    /// Bodies take their design's materials.
+    pub(super) materials: bool,
+    /// What each linked design gave, per body, as the update read it.
+    pub(super) captured: Vec<(u64, Vec<SourceProperties>)>,
+    /// What the update decided about each link's bodies as it replaced them.
+    pub(super) events: Vec<Event>,
+    /// `(component, body of its design by place)` of the bodies the update could not tell from
+    /// the others: they keep the names they have, as nothing says which body they were.
+    pub(super) unsettled: HashSet<(u64, usize)>,
+}
+
+/// `realign` and `dry_run` of `component.update_links`: what to realign (nothing: neither) and
+/// whether to change nothing.
+pub(super) fn realign_request(p: &Value, cmd: &str) -> Result<(RealignState, bool)> {
+    let (names, materials) = match p.get("realign") {
+        None | Some(Value::Null) => (false, false),
+        Some(Value::String(word)) if word == "names" => (true, false),
+        Some(Value::String(word)) if word == "materials" => (false, true),
+        Some(Value::String(word)) if word == "all" => (true, true),
+        Some(_) => return Err(bad(cmd, "`realign` must be names, materials or all")),
+    };
+    let dry_run = match p.get("dry_run") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(bad(cmd, "`dry_run` must be true or false")),
+    };
+    Ok((RealignState { names, materials, ..Default::default() }, dry_run))
+}
+
+/// What the update does with the order of a link's bodies.
+pub(super) enum Order {
+    /// Not decided here: the update works the order out as it always did.
+    Unknown,
+    /// Every body keeps its place.
+    Stays,
+    /// `order[j]` is the place the design's body `j` had when the link last read it.
+    Moved(Vec<usize>),
+}
+
+/// Where each body of a linked design was when the link last read it, for a design that kept its
+/// number of bodies: the bodies told apart by their name, else by their geometry, one to one
+/// (see [`pair_bodies`]). A body that cannot be told keeps the place the update gives it, by
+/// position, as it always did, and is noted as refused. `old` is the payload the link held,
+/// `old_names` the names this design gave its bodies, `new_kind` and `new_names` what the design
+/// gives now.
+pub(super) fn realign_order(
+    state: &mut RealignState,
+    comp: u64,
+    cname: &str,
+    old: &ImportSource,
+    new_import: &solidcraft_kernel::StepImport,
+    file: &str,
+    old_names: &[String],
+    new_names: &[String],
+) -> Order {
+    if old_names.len() != new_names.len() {
+        return Order::Unknown;
+    }
+    let Some(places) = identity_places(state, comp, cname, old, new_import, file, old_names, new_names) else { return Order::Unknown };
+    let taken: HashSet<usize> = places.iter().flatten().copied().collect();
+    let mut free = (0..old_names.len()).filter(|k| !taken.contains(k));
+    let order: Option<Vec<usize>> = places.iter().map(|place| place.or_else(|| free.next())).collect();
+    let Some(order) = order else { return Order::Unknown };
+    if order.iter().enumerate().any(|(j, k)| j != *k) { Order::Moved(order) } else { Order::Stays }
+}
+
+/// For each body the design gives now (`new_names`, built in `new_import`), the place the body it
+/// is had in `old_names` when the link last read it, told by its name or its geometry
+/// ([`pair_bodies`]); `None` for a body nothing says. Notes what it followed and what it refused.
+/// `None` when the held bodies' names cannot be read, or are not one to each of `old_names`.
+pub(super) fn identity_places(
+    state: &mut RealignState,
+    comp: u64,
+    cname: &str,
+    old: &ImportSource,
+    new_import: &solidcraft_kernel::StepImport,
+    file: &str,
+    old_names: &[String],
+    new_names: &[String],
+) -> Option<Vec<Option<usize>>> {
+    let was = old_source_body_names(&old.0, old.1.as_deref(), file, solidcraft_io::StepNames::default())?;
+    if was.len() != old_names.len() {
+        return None;
+    }
+    let old_held = held_bodies(&old.0, old.1.as_deref(), was);
+    let new_held = held_of_import(new_import, new_names.to_vec());
+    let pairing = pair_bodies(&old_held, &new_held);
+    let mut places: Vec<Option<usize>> = vec![None; new_held.len()];
+    for &(i, j, via) in &pairing.pairs {
+        if let Some(place) = places.get_mut(j) {
+            *place = Some(i);
+        }
+        let (Some(before), Some(after)) = (old_held.get(i), new_held.get(j)) else { continue };
+        if i != j || before.name != after.name {
+            let carried = old_names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| before.name.clone());
+            state.events.push(Event::Followed {
+                component: comp,
+                name: cname.to_string(),
+                body: carried,
+                was: before.name.clone(),
+                now: after.name.clone(),
+                via,
+            });
+        }
+    }
+    for (i, candidates) in &pairing.ambiguous {
+        let mut bodies: Vec<String> = old_held.get(*i).map(|b| b.name.clone()).into_iter().collect();
+        bodies.extend(candidates.iter().filter_map(|j| new_held.get(*j)).map(|b| b.name.clone()));
+        state.events.push(Event::Refused {
+            component: comp,
+            name: cname.to_string(),
+            bodies,
+            reason: "its volume and centre of mass fit several bodies of the design, so it is not told which is which; they keep the places the update gave them"
+                .into(),
+        });
+    }
+    if !pairing.unmatched_held.is_empty() && !(pairing.unmatched_file.is_empty() && pairing.ambiguous.is_empty()) {
+        let bodies = pairing
+            .unmatched_held
+            .iter()
+            .filter_map(|i| old_held.get(*i))
+            .chain(pairing.unmatched_file.iter().filter_map(|j| new_held.get(*j)))
+            .map(|b| b.name.clone())
+            .collect();
+        state.events.push(Event::Refused {
+            component: comp,
+            name: cname.to_string(),
+            bodies,
+            reason: "no body of the design has the name or the volume and centre of mass of these, so they keep the places the update gave them"
+                .into(),
+        });
+    }
+    let ambiguous_file = pairing.ambiguous.iter().flat_map(|(_, candidates)| candidates.iter().copied());
+    for j in pairing.unmatched_file.iter().copied().chain(ambiguous_file) {
+        state.unsettled.insert((comp, j));
+    }
+    Some(places)
+}
+
+/// What `realign` does after the update has replaced the bodies: the bodies take the names and
+/// the materials their designs give them. Returns every change made and every body refused.
+pub(super) fn realign_after(s: &mut Session, state: RealignState) -> Result<(Vec<RealignChange>, Vec<RealignRefusal>)> {
+    let mut changes: Vec<RealignChange> = Vec::new();
+    let mut refused: Vec<RealignRefusal> = Vec::new();
+    for event in state.events {
+        match event {
+            Event::Followed { component, name, body, was, now, via } => changes.push(RealignChange {
+                component,
+                name,
+                kind: "identity".into(),
+                body,
+                from: Some(was),
+                to: now,
+                matched_by: Some(via.word().into()),
+            }),
+            Event::Refused { component, name, bodies, reason } => refused.push(RealignRefusal { component, name, bodies, reason }),
+        }
+    }
+    if !(state.names || state.materials) {
+        return Ok((changes, refused));
+    }
+    let before = s.doc.clone();
+    let mut done: HashSet<u64> = HashSet::new();
+    for (comp, properties) in &state.captured {
+        if !done.insert(*comp) {
+            continue;
+        }
+        let Some(link) = s.doc.links.get(comp).cloned() else { continue };
+        if !link.is_design() || link.path.is_empty() {
+            continue;
+        }
+        let name = s.doc.components.iter().find(|c| c.id == *comp).map(|c| c.name.clone()).unwrap_or_default();
+        if state.names {
+            let unsettled: HashSet<usize> = state.unsettled.iter().filter(|(c, _)| c == comp).map(|(_, j)| *j).collect();
+            rename_bodies(s, *comp, &name, &link, &unsettled, &mut changes, &mut refused);
+        }
+        if state.materials {
+            realign_materials(s, *comp, &name, &link, properties, &mut changes, &mut refused)?;
+        }
+    }
+    // Nothing to change leaves the design as it was, with no undo step of its own.
+    if *s.doc == *before {
+        s.doc = before;
+    } else {
+        s.refresh();
+    }
+    Ok((changes, refused))
+}
+
+/// The bodies of `link`'s feature that are in the model now, by the names this design gives them.
+fn alive_bodies(s: &Session, feature: u64) -> HashSet<String> {
+    s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect()
+}
+
+/// The bodies of a linked design take the names their design gives them, through the rename
+/// `body.rename` does, so the materials, looks and later features that name a body follow it. A
+/// body that cannot take its name (another body has it) keeps its name and is refused, and so does
+/// one the update could not tell from the others (`unsettled`, by place in the design).
+fn rename_bodies(
+    s: &mut Session,
+    comp: u64,
+    name: &str,
+    link: &DesignLink,
+    unsettled: &HashSet<usize>,
+    changes: &mut Vec<RealignChange>,
+    refused: &mut Vec<RealignRefusal>,
+) {
+    let file = resolve(s.path.as_deref(), &link.path).display().to_string();
+    let sources = match s.doc.feature(link.feature).map(|f| &f.kind) {
+        Some(FeatureKind::Import { step, records, .. }) => {
+            old_source_body_names(step, records.as_deref(), &file, solidcraft_io::StepNames::default())
+        }
+        _ => None,
+    };
+    let Some(sources) = sources else { return };
+    let (assembly, _) = feature_body_context(s, link.feature);
+    let alive = alive_bodies(s, link.feature);
+    let mut blocked: Vec<(String, String, String)> = Vec::new();
+    for (slot, source) in sources.iter().enumerate() {
+        let to = source.trim();
+        let Some(from) = assembly.get(slot).filter(|n| !n.is_empty() && alive.contains(n.as_str())).cloned() else { continue };
+        if to.is_empty() || from == to || unsettled.contains(&slot) {
+            continue;
+        }
+        blocked.push((from, to.to_string(), String::new()));
+    }
+    let renamed = |from: &str, to: &str| RealignChange {
+        component: comp,
+        name: name.to_string(),
+        kind: "name".into(),
+        body: from.to_string(),
+        from: Some(from.to_string()),
+        to: to.to_string(),
+        matched_by: None,
+    };
+    let refusal = |from: String, to: String, why: &str| RealignRefusal {
+        component: comp,
+        name: name.to_string(),
+        reason: format!("{from} keeps its name instead of {to}: {why}"),
+        bodies: vec![from, to],
+    };
+    // A name another body has now may be free once that body is renamed (a chain): go on while
+    // some rename goes through.
+    loop {
+        let tried = blocked.len();
+        let mut next = Vec::new();
+        for (from, to, _) in blocked {
+            match rename_now(s, &from, &to) {
+                Ok(()) => changes.push(renamed(&from, &to)),
+                Err(why) => next.push((from, to, why)),
+            }
+        }
+        blocked = next;
+        if blocked.is_empty() || blocked.len() == tried {
+            break;
+        }
+    }
+    // What is left is blocked by a body that stays as it is, or is a cycle (a swap). Only a rename
+    // whose target is the name another blocked rename gives up can be part of a cycle: refuse the
+    // others, then look again, since refusing one can break a chain.
+    loop {
+        let gives_up: HashSet<String> = blocked.iter().map(|(from, _, _)| from.clone()).collect();
+        let (cycle, stuck): (Vec<_>, Vec<_>) = blocked.into_iter().partition(|(_, to, _)| gives_up.contains(to));
+        let stable = stuck.is_empty();
+        for (from, to, why) in stuck {
+            refused.push(refusal(from, to, &why));
+        }
+        blocked = cycle;
+        if stable {
+            break;
+        }
+    }
+    if blocked.is_empty() {
+        return;
+    }
+    // Each body of a cycle steps aside to a name of its own, then takes its name. All of them or
+    // none: a failure puts the design back as it was before the first step.
+    let snapshot = s.doc.clone();
+    let mark = changes.len();
+    let mut staged: Vec<(String, String, String)> = Vec::new();
+    let mut failure: Option<String> = None;
+    for (from, to, _) in &blocked {
+        let aside = format!("{from} (renaming)");
+        match rename_now(s, from, &aside) {
+            Ok(()) => staged.push((from.clone(), aside, to.clone())),
+            Err(why) => {
+                failure = Some(why);
+                break;
+            }
+        }
+    }
+    if failure.is_none() {
+        for (from, aside, to) in &staged {
+            match rename_now(s, aside, to) {
+                Ok(()) => changes.push(renamed(from, to)),
+                Err(why) => {
+                    failure = Some(why);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(why) = failure {
+        s.doc = snapshot;
+        s.refresh();
+        changes.truncate(mark);
+        let why = format!("the swap of names it belongs to could not be done ({why}), so none of it was");
+        for (from, to, _) in blocked {
+            refused.push(refusal(from, to, &why));
+        }
+    }
+}
+
+/// Rename the body `from` to `to`, as `body.rename` does. The design is as it was when it can't.
+/// The model is refreshed after a rename, which the next one reads.
+fn rename_now(s: &mut Session, from: &str, to: &str) -> std::result::Result<(), String> {
+    let held = s.doc.clone();
+    match super::super::browser::rename_one(s, "component.update_links", from, to) {
+        Ok(_) => {
+            s.refresh();
+            Ok(())
+        }
+        Err(e) => {
+            if !std::sync::Arc::ptr_eq(&s.doc, &held) {
+                s.doc = held;
+                s.refresh();
+            }
+            Err(e.to_string())
+        }
+    }
+}
+
+/// The bodies of a linked design take the materials their design gives them, and the definitions
+/// of those this design lacks come into its library (a definition this design already has with
+/// other properties is added as a `(linked N)` copy, as inheriting a material always does).
+fn realign_materials(
+    s: &mut Session,
+    comp: u64,
+    name: &str,
+    link: &DesignLink,
+    properties: &[SourceProperties],
+    changes: &mut Vec<RealignChange>,
+    refused: &mut Vec<RealignRefusal>,
+) -> Result<()> {
+    let (assembly, _) = feature_body_context(s, link.feature);
+    let alive = alive_bodies(s, link.feature);
+    let candidates = link_inherited_linked_copies(&s.doc);
+    let mut inherited = s.doc.links.get(&comp).map(|l| l.inherited.clone()).unwrap_or_default();
+    if inherited.len() < properties.len() {
+        inherited.resize(properties.len(), LinkedBodyProperties::default());
+    }
+    let mut baseline_changed = false;
+    for (slot, source) in properties.iter().enumerate() {
+        let Some(body) = assembly.get(slot).filter(|n| !n.is_empty() && alive.contains(n.as_str())).cloned() else { continue };
+        let previous = inherited.get(slot).map(|held| held.material.clone()).filter(|m| !m.is_empty());
+        let known = s.doc.user_materials.len();
+        let wanted = match inherit_material(s.doc_mut(), source, previous.as_deref(), &candidates) {
+            Ok(material) => material,
+            Err(e) => {
+                refused.push(RealignRefusal { component: comp, name: name.to_string(), bodies: vec![body], reason: e.to_string() });
+                continue;
+            }
+        };
+        if s.doc.user_materials.len() > known {
+            changes.push(RealignChange {
+                component: comp,
+                name: name.to_string(),
+                kind: "material_definition".into(),
+                body: body.clone(),
+                from: None,
+                to: wanted.clone(),
+                matched_by: None,
+            });
+        }
+        let current = s.doc.body_material(&body);
+        if !current.eq_ignore_ascii_case(&wanted) {
+            s.doc_mut().materials.insert(body.clone(), wanted.clone());
+            changes.push(RealignChange {
+                component: comp,
+                name: name.to_string(),
+                kind: "material".into(),
+                body: body.clone(),
+                from: Some(current),
+                to: wanted.clone(),
+                matched_by: None,
+            });
+        }
+        // What the link last took from the body follows, so a later update starts from it.
+        let fingerprint = material_fingerprint(&s.doc, &wanted)?;
+        if let Some(held) = inherited.get_mut(slot)
+            && (held.material != wanted || held.material_fingerprint != fingerprint)
+        {
+            held.material.clone_from(&wanted);
+            held.material_fingerprint = fingerprint;
+            baseline_changed = true;
+        }
+    }
+    if baseline_changed && let Some(kept) = s.doc_mut().links.get_mut(&comp) {
+        kept.inherited = inherited;
+    }
+    Ok(())
+}

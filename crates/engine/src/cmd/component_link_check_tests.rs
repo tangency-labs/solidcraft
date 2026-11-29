@@ -1,0 +1,422 @@
+//! `component.links_check` and the `realign` and `dry_run` of `component.update_links` (#24249).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::Session;
+
+fn run(s: &mut Session, command: &str, params: Value) -> Value {
+    s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+}
+
+fn folder(case: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("solidcraft-links-check-{case}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A body of a design: its name, edge length, x position and material.
+type Part = (&'static str, u32, u32, &'static str);
+
+/// A saved design of boxes, in this build order, apart from each other.
+fn boxes(path: &Path, parts: &[Part]) {
+    let mut s = Session::default();
+    for (name, size, x, material) in parts {
+        run(&mut s, "solid.box", json!({"length": size, "width": size, "height": size, "body_name": name, "corner": [x, 0, 0]}));
+        run(&mut s, "material.assign", json!({"bodies": [name], "material": material}));
+    }
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+/// Like `boxes` of `Plate` (10) and `Lid` (20), with `Plate` named `plate` and made of the
+/// material `material` this design defines, of this density.
+fn defined(path: &Path, plate: &str, material: &str, density: f64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": plate, "corner": [0, 0, 0]}));
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: material.into(), density, appearance: None, physical_card: None });
+    run(&mut s, "material.assign", json!({"bodies": [plate], "material": material}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Lid", "corner": [50, 0, 0]}));
+    run(&mut s, "material.assign", json!({"bodies": ["Lid"], "material": "Aluminum"}));
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+/// Two bodies on top of each other, equal in everything but their names.
+fn twins(path: &Path, first: &str, second: &str) {
+    let mut s = Session::default();
+    for name in [first, second] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": name, "operation": "new"}));
+    }
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+const V1: [Part; 2] = [("Plate", 10, 0, "Steel"), ("Lid", 20, 50, "Aluminum")];
+
+/// The design `v1` saved in a folder of its own, and a session that links it as `Sub`: the
+/// folder, the file, the session and the component.
+fn linked(case: &str, v1: &[Part]) -> (PathBuf, PathBuf, Session, u64) {
+    let dir = folder(case);
+    let file = dir.join("child.sc");
+    boxes(&file, v1);
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}))["component"].as_u64().unwrap();
+    (dir, file, s, component)
+}
+
+/// The design saved over by another version of itself, as `build` writes it.
+fn change(dir: &Path, file: &Path, build: impl FnOnce(&Path)) {
+    let next = dir.join("next.sc");
+    build(&next);
+    std::fs::copy(&next, file).unwrap();
+}
+
+/// Each body of `component` by name: its volume rounded to mm³ and its material.
+fn bodies_of(s: &Session, component: u64) -> BTreeMap<String, (i64, String)> {
+    s.model
+        .state()
+        .bodies
+        .iter()
+        .filter(|b| b.component == component)
+        .map(|b| (b.name.clone(), (b.volume().unwrap_or_default().round() as i64, s.doc.body_material(&b.name))))
+        .collect()
+}
+
+fn names_of(s: &Session, component: u64) -> Vec<String> {
+    bodies_of(s, component).into_keys().collect()
+}
+
+fn kinds(reply: &Value) -> Vec<String> {
+    reply["realigned"].as_array().map(|all| all.iter().filter_map(|c| c["kind"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn change_of<'a>(reply: &'a Value, kind: &str) -> &'a Value {
+    reply["realigned"].as_array().and_then(|all| all.iter().find(|c| c["kind"] == kind)).unwrap_or_else(|| panic!("no `{kind}` change in {reply}"))
+}
+
+#[test]
+fn a_link_that_is_what_the_file_gives_checks_clean() {
+    let (dir, _, mut s, component) = linked("clean", &V1);
+    let checked = run(&mut s, "component.links_check", json!({}));
+    let link = &checked["links"][0];
+    assert_eq!(checked["links"].as_array().map(Vec::len), Some(1), "{checked}");
+    assert_eq!(link["component"], component, "{checked}");
+    assert_eq!(link["status"], "clean", "{checked}");
+    assert_eq!(link["changed"], false, "{checked}");
+    assert_eq!(link["diverged"], json!([]), "{checked}");
+    assert_eq!(link["bodies"], json!([]), "{checked}");
+    assert_eq!(link["missing_materials"], json!([]), "{checked}");
+    // Asking for one component is the same answer; a component that is not linked is refused.
+    assert_eq!(run(&mut s, "component.links_check", json!({"component": "Sub"}))["links"][0]["status"], "clean");
+    assert!(s.execute("component.links_check", &json!({"component": "Nope"})).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_body_the_child_renamed_is_found_by_its_geometry() {
+    let (dir, file, mut s, _) = linked("renamed", &V1);
+    change(&dir, &file, |p| boxes(p, &[("Base", 10, 0, "Steel"), ("Lid", 20, 50, "Aluminum")]));
+    let checked = run(&mut s, "component.links_check", json!({}));
+    let link = &checked["links"][0];
+    assert_eq!(link["status"], "stale", "{checked}");
+    assert_eq!(link["changed"], true, "{checked}");
+    assert_eq!(link["diverged"], json!(["names"]), "{checked}");
+    let drift = link["bodies"].as_array().unwrap();
+    assert_eq!(drift.len(), 1, "{checked}");
+    assert_eq!(drift[0]["body"], "Plate", "{checked}");
+    assert_eq!(drift[0]["child"], "Base", "{checked}");
+    assert_eq!(drift[0]["matched_by"], "geometry", "{checked}");
+    assert_eq!(drift[0]["differs"], json!(["name"]), "{checked}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_change_of_material_alone_makes_the_link_stale() {
+    let (dir, file, mut s, _) = linked("material-only", &V1);
+    change(&dir, &file, |p| boxes(p, &[("Plate", 10, 0, "Brass"), ("Lid", 20, 50, "Aluminum")]));
+    let checked = run(&mut s, "component.links_check", json!({}));
+    let link = &checked["links"][0];
+    assert_eq!(link["status"], "stale", "{checked}");
+    assert_eq!(link["changed"], true, "{checked}");
+    assert_eq!(link["diverged"], json!(["materials"]), "{checked}");
+    assert_eq!(link["bodies"].as_array().map(Vec::len), Some(1), "{checked}");
+    let drift = &link["bodies"][0];
+    assert_eq!(drift["body"], "Plate", "{checked}");
+    assert_eq!(drift["matched_by"], "name", "{checked}");
+    assert_eq!(drift["differs"], json!(["material"]), "{checked}");
+    assert_eq!(drift["material"], "Steel", "{checked}");
+    assert_eq!(drift["child_material"], "Brass", "{checked}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_change_of_geometry_is_reported_with_both_measures() {
+    let (dir, file, mut s, _) = linked("geometry", &V1);
+    change(&dir, &file, |p| boxes(p, &[("Plate", 12, 0, "Steel"), ("Lid", 20, 50, "Aluminum")]));
+    let checked = run(&mut s, "component.links_check", json!({}));
+    let link = &checked["links"][0];
+    assert_eq!(link["status"], "stale", "{checked}");
+    assert_eq!(link["diverged"], json!(["geometry"]), "{checked}");
+    let drift = &link["bodies"][0];
+    assert_eq!(drift["body"], "Plate", "{checked}");
+    assert_eq!(drift["differs"], json!(["geometry"]), "{checked}");
+    assert!((drift["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-3, "{checked}");
+    assert!((drift["child_volume_mm3"].as_f64().unwrap() - 1728.0).abs() < 1e-3, "{checked}");
+    assert!((drift["center_mm"][0].as_f64().unwrap() - 5.0).abs() < 1e-3, "{checked}");
+    assert!((drift["child_center_mm"][0].as_f64().unwrap() - 6.0).abs() < 1e-3, "{checked}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_material_the_child_defines_and_this_design_lacks_is_reported() {
+    let (dir, file, mut s, _) = linked("missing-material", &V1);
+    change(&dir, &file, |p| defined(p, "Plate", "Workshop alloy", 4.2));
+    let checked = run(&mut s, "component.links_check", json!({}));
+    let link = &checked["links"][0];
+    assert_eq!(link["status"], "stale", "{checked}");
+    assert_eq!(link["diverged"], json!(["materials"]), "{checked}");
+    let missing = link["missing_materials"].as_array().unwrap();
+    assert_eq!(missing.len(), 1, "{checked}");
+    assert_eq!(missing[0]["name"], "Workshop alloy", "{checked}");
+    assert!((missing[0]["density_g_cm3"].as_f64().unwrap() - 4.2).abs() < 1e-9, "{checked}");
+    assert_eq!(missing[0]["bodies"], json!(["Plate"]), "{checked}");
+    // Updating brings the definition in: nothing is missing then, and the link is clean.
+    run(&mut s, "component.update_links", json!({}));
+    let after = run(&mut s, "component.links_check", json!({}));
+    assert_eq!(after["links"][0]["missing_materials"], json!([]), "{after}");
+    assert_eq!(after["links"][0]["status"], "clean", "{after}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_that_is_gone_is_not_compared() {
+    let (dir, file, mut s, _) = linked("gone", &V1);
+    std::fs::remove_file(&file).unwrap();
+    let checked = run(&mut s, "component.links_check", json!({}));
+    let link = &checked["links"][0];
+    assert_eq!(link["status"], "unchecked", "{checked}");
+    assert!(link["reason"].is_string(), "{checked}");
+    assert_eq!(link["bodies"], json!([]), "{checked}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn realign_names_gives_a_renamed_body_its_new_name_in_one_undo_step() {
+    let (dir, file, mut s, component) = linked("realign-names", &V1);
+    change(&dir, &file, |p| boxes(p, &[("Base", 10, 0, "Steel"), ("Lid", 20, 50, "Aluminum")]));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    assert_eq!(updated["refused"], Value::Null, "nothing is refused: {updated}");
+    let rename = change_of(&updated, "name");
+    assert_eq!((&rename["from"], &rename["to"]), (&json!("Plate"), &json!("Base")), "{updated}");
+    assert_eq!(change_of(&updated, "identity")["matched_by"], "geometry", "{updated}");
+    assert!(updated.get("dry_run").is_none(), "{updated}");
+    assert_eq!(names_of(&s, component), ["Base", "Lid"]);
+    assert_eq!(run(&mut s, "component.links_check", json!({}))["links"][0]["status"], "clean");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names_of(&s, component), ["Lid", "Plate"], "one undo step takes the update and the rename back");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn realign_names_keeps_what_each_body_carries_when_the_child_lists_them_in_another_order() {
+    let v1 = [("PartA", 10, 0, "Aluminum"), ("PartB", 20, 50, "Steel"), ("PartC", 30, 100, "Brass")];
+    let (dir, file, mut s, component) = linked("realign-reordered", &v1);
+    run(&mut s, "body.rename", json!({"body": "PartB", "name": "Bracket"}));
+    // Every body renamed and the list turned round: only the geometry tells which is which.
+    change(&dir, &file, |p| boxes(p, &[("Gamma", 30, 100, "Brass"), ("Alpha", 10, 0, "Aluminum"), ("Beta", 20, 50, "Steel")]));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    assert_eq!(updated["refused"], Value::Null, "{updated}");
+    let want = [("Alpha", (1000, "Aluminum")), ("Beta", (8000, "Steel")), ("Gamma", (27000, "Brass"))];
+    assert_eq!(bodies_of(&s, component), BTreeMap::from(want.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))), "{updated}");
+    assert_eq!(kinds(&updated).iter().filter(|k| *k == "name").count(), 3, "{updated}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn realign_materials_imports_the_definition_and_overrides_a_local_material() {
+    let (dir, file, mut s, component) = linked("realign-materials", &V1);
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Brass"}));
+    change(&dir, &file, |p| defined(p, "Plate", "Workshop alloy", 4.2));
+    // The update alone keeps what this design chose for the body.
+    let (dir_plain, file_plain, mut plain, _) = linked("realign-materials-plain", &V1);
+    run(&mut plain, "material.assign", json!({"bodies": ["Plate"], "material": "Brass"}));
+    change(&dir_plain, &file_plain, |p| defined(p, "Plate", "Workshop alloy", 4.2));
+    run(&mut plain, "component.update_links", json!({}));
+    assert_eq!(plain.doc.body_material("Plate"), "Brass");
+    let _ = std::fs::remove_dir_all(dir_plain);
+    let updated = run(&mut s, "component.update_links", json!({"realign": "materials"}));
+    assert_eq!(updated["refused"], Value::Null, "{updated}");
+    assert_eq!(s.doc.body_material("Plate"), "Workshop alloy", "{updated}");
+    assert_eq!(s.doc.user_material("Workshop alloy").map(|m| m.density), Some(4.2), "{updated}");
+    assert_eq!(names_of(&s, component), ["Lid", "Plate"], "materials leave the names alone");
+    let material = change_of(&updated, "material");
+    assert_eq!((&material["from"], &material["to"]), (&json!("Brass"), &json!("Workshop alloy")), "{updated}");
+    assert_eq!(change_of(&updated, "material_definition")["to"], "Workshop alloy", "{updated}");
+    assert!(!kinds(&updated).iter().any(|k| k == "name"), "{updated}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn realign_all_does_both_and_is_one_undo_step() {
+    let (dir, file, mut s, component) = linked("realign-all", &V1);
+    // A material chosen in this design stays through the update alone.
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Brass"}));
+    change(&dir, &file, |p| defined(p, "Base", "Workshop alloy", 4.2));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "all"}));
+    assert_eq!(updated["refused"], Value::Null, "{updated}");
+    assert_eq!(updated["updated"], json!(["Sub"]), "{updated}");
+    for kind in ["identity", "name", "material", "material_definition"] {
+        change_of(&updated, kind);
+    }
+    assert_eq!(names_of(&s, component), ["Base", "Lid"]);
+    assert_eq!(s.doc.body_material("Base"), "Workshop alloy");
+    let checked = run(&mut s, "component.links_check", json!({}));
+    assert_eq!(checked["links"][0]["status"], "clean", "{checked}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names_of(&s, component), ["Lid", "Plate"]);
+    assert_eq!(s.doc.body_material("Plate"), "Brass");
+    assert!(s.doc.user_material("Workshop alloy").is_none(), "the definition went with the step");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dry_run_reports_what_realign_would_do_and_changes_nothing() {
+    let (dir, file, mut s, component) = linked("dry-run", &V1);
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Brass"}));
+    change(&dir, &file, |p| defined(p, "Base", "Workshop alloy", 4.2));
+    let before = s.doc.clone();
+    let dry = run(&mut s, "component.update_links", json!({"realign": "all", "dry_run": true}));
+    assert_eq!(dry["dry_run"], true, "{dry}");
+    assert_eq!(dry["updated"], json!(["Sub"]), "{dry}");
+    for kind in ["identity", "name", "material", "material_definition"] {
+        change_of(&dry, kind);
+    }
+    assert!(*s.doc == *before, "the design is as it was");
+    assert_eq!(names_of(&s, component), ["Lid", "Plate"]);
+    assert_eq!(s.doc.body_material("Plate"), "Brass");
+    assert!(s.doc.user_material("Workshop alloy").is_none());
+    assert_eq!(run(&mut s, "component.links_check", json!({}))["links"][0]["status"], "stale", "the file has not been read");
+    // What it said is what the real call then does.
+    let done = run(&mut s, "component.update_links", json!({"realign": "all"}));
+    assert_eq!(done["realigned"], dry["realigned"]);
+    assert_eq!(done["updated"], dry["updated"]);
+    // Without `realign`, `dry_run` reports the update and changes nothing too.
+    let (dir2, file2, mut other, component2) = linked("dry-run-update", &V1);
+    change(&dir2, &file2, |p| boxes(p, &[("Plate", 12, 0, "Steel"), ("Lid", 20, 50, "Aluminum")]));
+    let volumes = bodies_of(&other, component2);
+    let dry = run(&mut other, "component.update_links", json!({"dry_run": true}));
+    assert_eq!((dry["dry_run"].as_bool(), &dry["updated"]), (Some(true), &json!(["Sub"])), "{dry}");
+    assert!(dry.get("realigned").is_none(), "{dry}");
+    assert_eq!(bodies_of(&other, component2), volumes);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[test]
+fn bodies_that_geometry_cannot_tell_apart_are_refused_and_keep_their_names() {
+    let dir = folder("ambiguous");
+    let file = dir.join("child.sc");
+    twins(&file, "A", "B");
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}))["component"].as_u64().unwrap();
+    assert_eq!(names_of(&s, component), ["A", "B"]);
+    change(&dir, &file, |p| twins(p, "C", "D"));
+    let checked = run(&mut s, "component.links_check", json!({}));
+    let drift = checked["links"][0]["bodies"].as_array().unwrap();
+    assert_eq!(drift.len(), 2, "{checked}");
+    assert!(drift.iter().all(|d| d["differs"] == json!(["ambiguous"]) && d["matched_by"].is_null()), "{checked}");
+    let updated = run(&mut s, "component.update_links", json!({"realign": "all"}));
+    let refused = updated["refused"].as_array().unwrap_or_else(|| panic!("{updated}"));
+    assert!(!refused.is_empty(), "{updated}");
+    assert!(refused.iter().all(|r| r["component"] == component && r["reason"].as_str().is_some_and(|why| why.contains("fit several"))), "{updated}");
+    assert!(!kinds(&updated).iter().any(|k| k == "name" || k == "identity"), "{updated}");
+    assert_eq!(names_of(&s, component), ["A", "B"], "nothing says which twin is which, so the names stay");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn update_links_without_realign_replies_and_names_as_it_always_did() {
+    let (dir_a, file_a, mut plain, component) = linked("unchanged-a", &V1);
+    let (dir_b, file_b, mut explicit, component_b) = linked("unchanged-b", &V1);
+    for (dir, file) in [(&dir_a, &file_a), (&dir_b, &file_b)] {
+        change(dir, file, |p| boxes(p, &[("Base", 10, 0, "Brass"), ("Lid", 20, 50, "Aluminum")]));
+    }
+    let first = run(&mut plain, "component.update_links", json!({}));
+    let second = run(&mut explicit, "component.update_links", json!({"dry_run": false}));
+    assert_eq!(first, second);
+    let mut keys: Vec<&str> = first.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["failed", "unchanged", "updated", "warnings"], "{first}");
+    assert_eq!(first["updated"], json!(["Sub"]), "{first}");
+    // The bodies keep the names this design gave them, and take the material the design gives.
+    assert_eq!(names_of(&plain, component), ["Lid", "Plate"]);
+    assert_eq!(plain.doc.body_material("Plate"), "Brass");
+    assert_eq!(names_of(&explicit, component_b), ["Lid", "Plate"]);
+    let _ = std::fs::remove_dir_all(dir_a);
+    let _ = std::fs::remove_dir_all(dir_b);
+}
+
+#[test]
+fn realign_and_dry_run_take_only_what_they_name() {
+    let (dir, _, mut s, _) = linked("bad-keys", &V1);
+    assert!(s.execute("component.update_links", &json!({"realign": "everything"})).is_err());
+    assert!(s.execute("component.update_links", &json!({"realign": 3})).is_err());
+    assert!(s.execute("component.update_links", &json!({"dry_run": "yes"})).is_err());
+    // Null is the same as leaving them out.
+    let reply = run(&mut s, "component.update_links", json!({"realign": null, "dry_run": null}));
+    assert_eq!(reply["unchanged"], json!(["Sub"]), "{reply}");
+    assert!(reply.get("dry_run").is_none(), "{reply}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn realign_names_resolves_a_swap_of_names() {
+    let (dir, _, mut s, component) = linked("swap", &V1);
+    // This design swapped the names of the two bodies, through a third.
+    run(&mut s, "body.rename", json!({"body": "Plate", "name": "Tmp"}));
+    run(&mut s, "body.rename", json!({"body": "Lid", "name": "Plate"}));
+    run(&mut s, "body.rename", json!({"body": "Tmp", "name": "Lid"}));
+    let want = [("Lid", (1000, "Steel")), ("Plate", (8000, "Aluminum"))];
+    assert_eq!(bodies_of(&s, component), BTreeMap::from(want.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    assert_eq!(updated["refused"], Value::Null, "{updated}");
+    assert_eq!(kinds(&updated).iter().filter(|k| *k == "name").count(), 2, "{updated}");
+    let want = [("Lid", (8000, "Aluminum")), ("Plate", (1000, "Steel"))];
+    assert_eq!(bodies_of(&s, component), BTreeMap::from(want.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))), "{updated}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_rename_blocked_by_a_body_that_stays_is_refused_not_stepped_aside() {
+    let dir = folder("blocked");
+    let file = dir.join("child.sc");
+    boxes(&file, &V1);
+    let mut s = Session::default();
+    // This design has a body of its own called `Base`, which stays.
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Base", "corner": [500, 0, 0]}));
+    let component = run(&mut s, "component.insert_design", json!({"path": file, "name": "Sub"}))["component"].as_u64().unwrap();
+    change(&dir, &file, |p| boxes(p, &[("Base", 10, 0, "Steel"), ("Lid", 20, 50, "Aluminum")]));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    let refused = updated["refused"].as_array().unwrap_or_else(|| panic!("{updated}"));
+    assert!(refused.iter().any(|r| r["reason"].as_str().is_some_and(|why| why.contains("Plate keeps its name instead of Base"))), "{updated}");
+    assert!(!kinds(&updated).iter().any(|k| k == "name"), "{updated}");
+    assert_eq!(names_of(&s, component), ["Lid", "Plate"]);
+    assert!(s.model.state().bodies.iter().any(|b| b.name == "Base" && b.component != component), "the body of this design stays");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn realign_names_follows_a_renamed_body_when_the_child_also_adds_one() {
+    let (dir, file, mut s, component) = linked("realign-count", &V1);
+    // A material chosen in this design for the body the child is about to rename.
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Brass"}));
+    change(&dir, &file, |p| boxes(p, &[("Base", 10, 0, "Steel"), ("Lid", 20, 50, "Aluminum"), ("Extra", 30, 100, "Steel")]));
+    let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    assert_eq!(updated["refused"], Value::Null, "{updated}");
+    assert_eq!(change_of(&updated, "identity")["matched_by"], "geometry", "{updated}");
+    assert_eq!(change_of(&updated, "name")["to"], "Base", "{updated}");
+    let want = [("Base", (1000, "Brass")), ("Extra", (27000, "Steel")), ("Lid", (8000, "Aluminum"))];
+    assert_eq!(bodies_of(&s, component), BTreeMap::from(want.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))), "{updated}");
+    let _ = std::fs::remove_dir_all(dir);
+}

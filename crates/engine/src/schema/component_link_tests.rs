@@ -8,6 +8,7 @@ use super::{
     LinkModeParams, LinksParams, LinksResult, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, UpdateLinksParams,
     UpdateLinksResult,
 };
+use super::{LinksCheckParams, LinksCheckResult};
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -36,7 +37,7 @@ fn schemas_and_the_key_check_agree() {
             "translate",
         ],
     );
-    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "dry_run", "linked_bodies", "realign"]);
     assert_keys(input_schema_for::<RelinkParams>(), &["component", "configuration", "flexible", "names", "occurrence", "path", "structure"]);
     assert_keys(input_schema_for::<LinkModeParams>(), &["component", "flexible", "occurrence", "structure"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
@@ -388,4 +389,46 @@ fn extract_copies_and_replace_replies_match_the_output_schema() {
     matches(output_schema_for::<ReplaceWithLinkResult>(), "component.replace_with_link", &replaced);
     assert_eq!(run("component.copies", json!({"component": plate}))["copies"], json!([]));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `component.links_check` and the `realign` and `dry_run` of `component.update_links` (#24249):
+/// their keys, and real replies that match their output schemas, carrying no warning.
+#[test]
+fn links_check_and_realign_replies_match_their_schemas() {
+    assert_keys(input_schema_for::<LinksCheckParams>(), &["component"]);
+    let dir = folder("links-check");
+    let file = dir.join("a.solidcraft");
+    save_box(&file, 10);
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run("component.insert_design", json!({"path": file, "name": "A"}));
+    let clean = run("component.links_check", json!({}));
+    assert_eq!(clean["links"][0]["status"], "clean", "{clean}");
+    matches(output_schema_for::<LinksCheckResult>(), "component.links_check", &clean);
+    save_box(&file, 25);
+    let stale = run("component.links_check", json!({"component": "A"}));
+    assert_eq!(stale["links"][0]["status"], "stale", "{stale}");
+    assert_eq!(stale["links"][0]["diverged"], json!(["geometry"]), "{stale}");
+    matches(output_schema_for::<LinksCheckResult>(), "component.links_check", &stale);
+    let dry = run("component.update_links", json!({"realign": "all", "dry_run": true}));
+    assert_eq!(dry["dry_run"], true, "{dry}");
+    assert_eq!(dry["updated"], json!(["A"]), "{dry}");
+    matches(output_schema_for::<UpdateLinksResult>(), "component.update_links", &dry);
+    let done = run("component.update_links", json!({"realign": "all"}));
+    assert_eq!(done["updated"], json!(["A"]), "{done}");
+    assert!(done.get("dry_run").is_none(), "{done}");
+    matches(output_schema_for::<UpdateLinksResult>(), "component.update_links", &done);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn links_check_strict_keeps_todays_errors() {
+    assert_strict_keeps_todays_errors(&[
+        ("component.links_check", json!({"component": true})),
+        ("component.links_check", json!({"component": null})),
+        ("component.links_check", json!({"component": "Nope"})),
+        ("component.update_links", json!({"realign": "everything"})),
+        ("component.update_links", json!({"realign": 3})),
+        ("component.update_links", json!({"dry_run": "yes"})),
+    ]);
 }

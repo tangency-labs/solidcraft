@@ -311,9 +311,12 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // let the existing placement diagnostic explain the unavailable world.
     let was_empty = fit_command && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
     app.docs.camera_recalled = false;
+    // Read before the run, which takes the parameters.
+    let dry_run = params.get("dry_run").and_then(Value::as_bool) == Some(true);
     let r = app.run(id, params);
     // Update Links in a part edited in place reads the assembly around it too, as its button does.
-    if r.is_ok() && is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() {
+    // A dry run changes nothing, so there is nothing to refresh.
+    if r.is_ok() && is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() && !dry_run {
         crate::edit_in_place::refresh(app);
     }
     if r.is_ok()
