@@ -27,7 +27,7 @@ use crate::layers::Crate;
 pub const ALLOWLIST: &str = "xtask/kernel-coupling.txt";
 
 /// The crates on the kernel side of the interface, which may name solidcore.
-const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore"];
+const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore", "crates/kernel/services"];
 
 /// App crates that rename a solidcore dependency (`sc = { package = "solidcore-record" }`): the
 /// reference count reads solidcore's own crate names, so a renamed key would hide its uses. Each
