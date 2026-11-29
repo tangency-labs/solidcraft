@@ -81,6 +81,14 @@ pub struct PartsInsertParams {
     /// the start chamfered; slower, and refused past 80 turns).
     #[serde(default)]
     pub thread: Option<String>,
+    #[serde(default, deserialize_with = "super::fastener_checks::min_edge_distance")]
+    #[schemars(schema_with = "super::fastener_checks::min_edge_distance_schema")]
+    pub min_edge_distance_mm: Option<f64>,
+    /// Also check that a socket or hex key can reach each placed fastener's head or drive
+    /// (default false: not checked). The reply gets `checks`, and `warnings` for what is blocked;
+    /// the part is placed either way.
+    #[serde(default)]
+    pub check_tool_clearance: Option<bool>,
 }
 
 /// Resolve bore picks before placing custom hardware. Each pick names its world body.
@@ -318,9 +326,18 @@ pub struct InsertedPart {
     /// world coordinates and in pick order: the direction that was chosen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directions: Vec<[f64; 3]>,
+    /// Notes on the placement: what the automatic length did, and, with `min_edge_distance_mm`
+    /// or `check_tool_clearance`, a line for each hole nearer the outside than asked, each tool
+    /// that is blocked and each check that could not be made. The part is placed anyway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// With `min_edge_distance_mm` or `check_tool_clearance`: what `inspect.fastener_checks`
+    /// says of each part just placed, in placement order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<super::fastener_checks::FastenerCheck>>,
 }
 
 /// What `parts.resize` returns.

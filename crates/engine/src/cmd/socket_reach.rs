@@ -76,29 +76,19 @@ pub(crate) fn space(s: &Session, pick: Vec3, diameter: f64, length: f64, flip: b
     Ok(Space { origin, direction, body })
 }
 
-fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "inspect.socket_reach";
-    let size = |k: &str| -> Result<f64> {
-        num(p, k)
-            .filter(|x| *x > 0.0 && *x <= MAX_SIZE)
-            .ok_or_else(|| bad(cmd, format!("`{k}` must be a length in mm above 0 and at most {MAX_SIZE}")))
-    };
-    let (diameter, length) = (size("diameter")?, size("length")?);
-    let flip = match p.get("flip") {
-        None | Some(Value::Null) => false,
-        Some(_) => bool_(p, "flip").ok_or_else(|| bad(cmd, "`flip` must be true or false"))?,
-    };
-    let ignore = string_list(cmd, p, "ignore")?;
-    let pick = p.get("edge").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, "`edge` must be a point [x, y, z] on a circular edge"))?;
-    let st = s.world_state()?;
-    if st.bodies.len() > MAX_BODIES {
-        return Err(bad(cmd, format!("at most {MAX_BODIES} bodies")));
-    }
-    if let Some(n) = ignore.iter().find(|n| st.body(n).is_none()) {
-        return Err(bad(cmd, format!("no body `{n}`")));
-    }
-    let Space { origin, direction, body: space } = space(s, pick, diameter, length, flip, cmd)?;
-    let space_box = solidcraft_kernel::measure(&space).map_err(|e| bad(cmd, e.to_string()))?.bbox;
+/// The solid bodies of `st` other than `ignore` that take volume from the socket's `space`, the
+/// largest first, and the bodies that could not be checked, each with why. A body taking no more
+/// than a contact's volume does not block. `length` is the space's, `cmd` names the command in
+/// its errors. Shared with `inspect.fastener_checks`.
+pub(crate) fn blockers(
+    st: &solidcraft_doc::ModelState,
+    space: &Space,
+    length: f64,
+    ignore: &[String],
+    cmd: &str,
+) -> Result<(Vec<Blocker>, Vec<Unchecked>)> {
+    let (origin, direction) = (space.origin, space.direction);
+    let space_box = solidcraft_kernel::measure(&space.body).map_err(|e| bad(cmd, e.to_string()))?.bbox;
     let mut blocked = Vec::new();
     let mut unchecked = Vec::new();
     for b in &st.bodies {
@@ -114,7 +104,7 @@ fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
         if b.body.exact_bounds().is_ok_and(|bounds| solidcraft_geom::mesh_distance::box_gap(&bounds, &space_box) > 0.0) {
             continue;
         }
-        let shared = match solidcraft_kernel::boolean(&b.body, &space, solidcraft_kernel::BoolOp::Intersect) {
+        let shared = match solidcraft_kernel::boolean(&b.body, &space.body, solidcraft_kernel::BoolOp::Intersect) {
             Ok(Some(shared)) => shared,
             Ok(None) => continue,
             Err(e) => {
@@ -138,6 +128,33 @@ fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
         blocked.push(Blocker { body: b.name.clone(), volume_mm3: m.volume, from_mm: from, bbox: [[lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]] });
     }
     blocked.sort_by(|a, b| b.volume_mm3.total_cmp(&a.volume_mm3));
+    Ok((blocked, unchecked))
+}
+
+fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.socket_reach";
+    let size = |k: &str| -> Result<f64> {
+        num(p, k)
+            .filter(|x| *x > 0.0 && *x <= MAX_SIZE)
+            .ok_or_else(|| bad(cmd, format!("`{k}` must be a length in mm above 0 and at most {MAX_SIZE}")))
+    };
+    let (diameter, length) = (size("diameter")?, size("length")?);
+    let flip = match p.get("flip") {
+        None | Some(Value::Null) => false,
+        Some(_) => bool_(p, "flip").ok_or_else(|| bad(cmd, "`flip` must be true or false"))?,
+    };
+    let ignore = string_list(cmd, p, "ignore")?;
+    let pick = p.get("edge").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, "`edge` must be a point [x, y, z] on a circular edge"))?;
+    let st = s.world_state()?;
+    if st.bodies.len() > MAX_BODIES {
+        return Err(bad(cmd, format!("at most {MAX_BODIES} bodies")));
+    }
+    if let Some(n) = ignore.iter().find(|n| st.body(n).is_none()) {
+        return Err(bad(cmd, format!("no body `{n}`")));
+    }
+    let space = space(s, pick, diameter, length, flip, cmd)?;
+    let (blocked, unchecked) = blockers(&st, &space, length, &ignore, cmd)?;
+    let (origin, direction) = (space.origin, space.direction);
     let reply = SocketReach {
         origin: [origin.x, origin.y, origin.z],
         direction: [direction.x, direction.y, direction.z],

@@ -64,6 +64,7 @@ mod drawing_view;
 mod edit;
 mod envelopes;
 mod face;
+mod fastener_checks;
 mod features;
 mod features_more;
 mod hole_stacks;
@@ -706,6 +707,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(clearance::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
+    v.extend(fastener_checks::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());

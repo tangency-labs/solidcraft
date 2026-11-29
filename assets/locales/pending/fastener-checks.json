@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect.fastener_checks": "Fastener Checks"
+  },
+  "de": {
+    "cmd.inspect.fastener_checks": "Verbindungselemente prüfen"
+  },
+  "ko": {
+    "cmd.inspect.fastener_checks": "체결 부품 검사"
+  },
+  "ar": {
+    "cmd.inspect.fastener_checks": "فحوصات المثبّتات"
+  },
+  "he": {
+    "cmd.inspect.fastener_checks": "בדיקות מחברים"
+  },
+  "ja": {
+    "cmd.inspect.fastener_checks": "締結部品チェック"
+  },
+  "vi": {
+    "cmd.inspect.fastener_checks": "Kiểm tra chi tiết lắp xiết"
+  },
+  "zh": {
+    "cmd.inspect.fastener_checks": "紧固件检查"
+  }
+}

@@ -42,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("fastener")
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
-        .params("the Insert Part dialog's command (same as parts.insert): family, size, length?, at?|point?+direction? (from the shank's tip toward the head), flip?, name?, material?"),
+        .params("the Insert Part dialog's command (same as parts.insert): family, size, length?, at?|point?+direction? (from the shank's tip toward the head), flip?, name?, material?, min_edge_distance_mm?, check_tool_clearance? (both off by default: the reply then adds checks, as inspect.fastener_checks gives them, and warnings; the part is placed either way)"),
     CommandSpec::new("parts.insert", "Insert Part", crate::checked!("parts.insert", insert_atomic)).begins_edit()
         .icon("fastener")
         .contract(&INSERT_CONTRACT)
@@ -63,7 +63,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          finish?, supplier?, catalog_part_number?: text of at most 200 characters, kept on the component (the finish is its BOM finish; the others are BOM properties); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
          turns) → component, occurrence, thread? (how the thread was made, for a part with a metric thread), joint?, directions (each placement's head direction in the world, the one \
-         chosen), and with at: occurrences, joints (one per pick, in pick order)",
+         chosen), and with at: occurrences, joints (one per pick, in pick order); min_edge_distance_mm?, check_tool_clearance? (both off by default: the reply then adds checks and warnings, as parts.fastener's)",
         ),
     CommandSpec::new("parts.seats", "Resolve Fastener Seats", crate::checked!("parts.seats", resolve_seats))
         .icon("fastener")
@@ -1473,6 +1473,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let mode = thread_mode(p, cmd, &family, ThreadMode::Cosmetic)?;
     let catalog = Catalog::read(p, &family, cmd)?;
     check_turns(&family, &sh, mode).map_err(|e| bad(cmd, e))?;
+    let check_opts = super::fastener_checks::options(p, cmd)?;
     // A pick on a hole's rim also touches its end face: step onto the wall just inside the rim.
     // Each hole's occurrence is found before the part exists, so a pick off every body fails the
     // insert before anything is made.
@@ -1516,7 +1517,9 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         occurrences: None,
         joints: None,
         directions: Vec::new(),
+        warnings: Vec::new(),
         param_warnings: Vec::new(),
+        checks: None,
     };
     out.param_warnings = catalog.warnings(&canonical);
     // The part's −z (its shank) mates with the seat's outward z; flipped, its +z does.
@@ -1579,6 +1582,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     if out.directions.is_empty() {
         out.directions = vec![head_direction(s, occ)];
     }
+    super::fastener_checks::add_checks(s, &check_opts, cmd, &mut out);
     reply(cmd, out)
 }
 
@@ -1946,6 +1950,51 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let thread = threaded(&part.family).then(|| mode.id().to_string());
     reply(cmd, ResizedPart { component: comp, name, size, length: shape_len(&sh), thread, param_warnings: warnings })
+}
+
+/// Where a tool takes hold of a placed standard part (#24216), in the part's own frame: its
+/// seating plane is z = 0 and its head points to +z.
+pub(super) struct Drive {
+    /// A hex key into a socket in the head, not a socket about a hex head or nut.
+    pub key: bool,
+    /// The hex's width across flats, in mm: the key's size, or the head's or nut's.
+    pub across_flats: f64,
+    /// How far above the seating plane the drive's top lies, in mm.
+    pub top: f64,
+}
+
+/// The drive of a standard part of this family, size and length; none for a part a tool does not
+/// turn (a washer, a bearing, a pin).
+pub(super) fn drive(family: &str, size: &str, length: Option<f64>) -> Option<Drive> {
+    match shape(family, size, length).ok()? {
+        Shape::Screw { head: Head::Hex { s, k }, .. } => Some(Drive { key: false, across_flats: s, top: k }),
+        Shape::Screw { head: Head::Round { k, .. } | Head::Dome { k, .. }, socket: Some((s, _)), .. } => {
+            Some(Drive { key: true, across_flats: s, top: k })
+        }
+        Shape::Screw { head: Head::Countersunk { .. }, socket: Some((s, _)), .. } | Shape::Rod { socket: Some((s, _)), .. } => {
+            Some(Drive { key: true, across_flats: s, top: 0.0 })
+        }
+        Shape::Nut { s, m, .. } => Some(Drive { key: false, across_flats: s, top: m }),
+        _ => None,
+    }
+}
+
+/// The radius of the smallest cylinder about a standard part's axis that holds it (mm): its head,
+/// across the corners of a hex, or its shank, or the outside of a nut, washer or bearing.
+pub(super) fn envelope_radius(family: &str, size: &str, length: Option<f64>) -> Option<f64> {
+    let hex = |s: f64| s / 3f64.sqrt();
+    Some(match shape(family, size, length).ok()? {
+        Shape::Screw { d, head, .. } => {
+            let head = match head {
+                Head::Round { dk, .. } | Head::Dome { dk, .. } | Head::Countersunk { dk, .. } => dk / 2.0,
+                Head::Hex { s, .. } => hex(s),
+            };
+            head.max(d / 2.0)
+        }
+        Shape::Nut { s, .. } => hex(s),
+        Shape::Ring { d_out, .. } => d_out / 2.0,
+        Shape::Rod { d, .. } => d / 2.0,
+    })
 }
 
 #[cfg(test)]
