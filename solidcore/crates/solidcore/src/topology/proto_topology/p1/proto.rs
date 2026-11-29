@@ -3767,10 +3767,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 tgt_domain,
                 tol,
             )?;
-            let ball = self
-                .pv(start)?
-                .tolerance(k)
-                .min(self.pv(end)?.tolerance(k));
+            let ball = self.pv(start)?.tolerance(k).min(self.pv(end)?.tolerance(k));
             if gap.is_some_and(|g| g > TWO_BRANCHES_BEYOND_REACH * reach && g > ball)
                 && !self.midpoint_in_end_ball(k, geometry, d, start, end)?
             {
